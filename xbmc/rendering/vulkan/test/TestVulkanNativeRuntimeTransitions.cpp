@@ -17,6 +17,34 @@ private:
 struct JoinedNativeRuntimeFixtureState
 {
   KODI::RENDERING::VULKAN::TEST::NativeGraphState nativeGraph;
+  struct PresentationFeedbackObservation
+  {
+    uint64_t expectedFeedbackId{};
+    uint64_t expectedAuthorityIdentity{};
+    uint64_t requestedFeedbackId{};
+    uint64_t associatedFeedbackId{};
+    uint64_t associatedAuthorityIdentity{};
+    unsigned int requests{};
+    unsigned int associations{};
+
+    uint64_t Request(bool requestFeedback)
+    {
+      if (!requestFeedback)
+        return 0;
+      ++requests;
+      requestedFeedbackId = expectedFeedbackId;
+      return requestedFeedbackId;
+    }
+
+    bool Associate(uint64_t feedbackId, uint64_t authorityIdentity)
+    {
+      ++associations;
+      associatedFeedbackId = feedbackId;
+      associatedAuthorityIdentity = authorityIdentity;
+      return feedbackId == expectedFeedbackId &&
+             authorityIdentity == expectedAuthorityIdentity;
+    }
+  } presentationFeedback;
   struct GuiSnapshotObservation
   {
     KODI::VIDEO::GuiCompositeParticipant participant;
@@ -36,6 +64,49 @@ struct JoinedNativeRuntimeFixtureState
     return videoAttachment.emplace();
   }
 };
+
+void InstallExactStartupFeedbackAssociation(
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system,
+    JoinedNativeRuntimeFixtureState::PresentationFeedbackObservation& observation)
+{
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+  WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
+      system,
+      [&observation](bool requestFeedback, bool) { return observation.Request(requestFeedback); },
+      [&observation](uint64_t feedbackId, uint64_t authorityIdentity) {
+        return observation.Associate(feedbackId, authorityIdentity);
+      },
+      [](uint64_t feedbackId, uint64_t authorityIdentity) {
+        return feedbackId != 0 && authorityIdentity != 0;
+      },
+      {}, {});
+}
+
+void QueueNativePresentationFeedback(
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system,
+    const KODI::WINDOWING::WAYLAND::CWinSystemWayland::NativePresentationFeedback& feedback)
+{
+  // This models only callback delivery into the Wayland system's owner-thread inbox. It does not
+  // consume feedback, advance the runtime controller or grant presentation authority.
+  KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::
+      DeliverNativePresentationFeedback(system, feedback);
+}
+
+void ExpectPresentedFirstPresentationFeedbackRecorded(
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system)
+{
+  using KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+            VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED)
+      << "outcome="
+      << (WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system)
+              ? static_cast<int>(
+                    *WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system))
+              : -1)
+      << " promotionConsumed="
+      << WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system);
+}
 
 void PrepareProgressiveSdrPicture(VideoPicture& picture, const VideoPictureIdentity& identity)
 {
@@ -2001,18 +2072,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   }
 
   constexpr uint64_t startupFeedbackId = 6999;
-  uint64_t startupAssociatedFeedbackId{};
-  uint64_t startupAssociatedAuthority{};
-  WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
-      system,
-      [](bool requestFeedback, bool) { return requestFeedback ? startupFeedbackId : 0; },
-      [&startupAssociatedFeedbackId, &startupAssociatedAuthority](uint64_t id,
-                                                                  uint64_t authority) {
-        startupAssociatedFeedbackId = id;
-        startupAssociatedAuthority = authority;
-        return id == startupFeedbackId && authority != 0;
-      },
-      [](uint64_t id, uint64_t authority) { return id != 0 && authority != 0; }, {}, {});
+  auto& startupFeedback = fixtureState.presentationFeedback;
+  startupFeedback.expectedFeedbackId = startupFeedbackId;
+  startupFeedback.expectedAuthorityIdentity = startupFpa->feedbackProvenanceIdentity;
+  InstallExactStartupFeedbackAssociation(system, startupFeedback);
   bool callbackPermissionReady = true;
   if (qualifyNonblockingCallbackGate)
   {
@@ -2065,17 +2128,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         });
     WaylandVulkanOutputRealizationTestAccess::SetWsiAcquireRetryHooksForTesting(
         system,
-        [&feedbackRequests](bool requestFeedback, bool) {
+        [&feedbackRequests, &startupFeedback](bool requestFeedback, bool) {
           if (!requestFeedback)
             return uint64_t{0};
           ++feedbackRequests;
-          return startupFeedbackId;
+          return startupFeedback.Request(true);
         },
-        [&startupAssociatedFeedbackId, &startupAssociatedAuthority](uint64_t id,
-                                                                    uint64_t authority) {
-          startupAssociatedFeedbackId = id;
-          startupAssociatedAuthority = authority;
-          return id == startupFeedbackId && authority != 0;
+        [&startupFeedback](uint64_t id, uint64_t authority) {
+          return startupFeedback.Associate(id, authority);
         },
         [](uint64_t id) { return id != 0; }, [&callbackArms] { ++callbackArms; },
         [&callbackCancels] { ++callbackCancels; });
@@ -2249,7 +2309,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       << " firstAttempt="
       << static_cast<int>(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(
              system))
-      << " associatedFeedback=" << startupAssociatedFeedbackId
+      << " associatedFeedback=" << startupFeedback.associatedFeedbackId
       << " pendingFpa=" << static_cast<bool>(
              WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system))
       << " coordinator=" << static_cast<int>(activeRuntime->FrameCoordinator()->State())
@@ -2270,18 +2330,34 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       << (initialSdrOutput ? initialSdrOutput->outputTransformGeneration : 0)
       << " realizationGeneration="
       << (initialSdrOutput ? initialSdrOutput->realizationGeneration : 0);
-  EXPECT_EQ(startupAssociatedFeedbackId, startupFeedbackId);
-  EXPECT_EQ(startupAssociatedAuthority, startupFpa->feedbackProvenanceIdentity);
+  EXPECT_EQ(startupFeedback.requestedFeedbackId, startupFeedbackId);
+  EXPECT_EQ(startupFeedback.associatedFeedbackId, startupFeedbackId);
+  EXPECT_EQ(startupFeedback.associatedAuthorityIdentity,
+            startupFpa->feedbackProvenanceIdentity);
+  EXPECT_GT(startupFeedback.requests, 0U);
+  EXPECT_GT(startupFeedback.associations, 0U);
   const auto beforeStartupPresented = system.GetPresentationTargetAuthority().Snapshot();
   EXPECT_FALSE(beforeStartupPresented.active)
       << "native submission is not physical presentation proof";
   ASSERT_TRUE(beforeStartupPresented.preparing);
   EXPECT_EQ(beforeStartupPresented.preparing->identity, startupFpa->candidateTarget.identity);
 
-  WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+  EXPECT_EQ(
+      WaylandVulkanOutputRealizationTestAccess::PendingNativePresentationFeedbackCount(system), 0U);
+  QueueNativePresentationFeedback(
       system, {startupFeedbackId, startupFpa->feedbackProvenanceIdentity,
                CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
                16666667, 1});
+  EXPECT_EQ(
+      WaylandVulkanOutputRealizationTestAccess::PendingNativePresentationFeedbackCount(system), 1U)
+      << "physical callback delivery queues evidence; it does not consume or promote it";
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system));
+  const auto afterCallbackDelivery = system.GetPresentationTargetAuthority().Snapshot();
+  EXPECT_FALSE(afterCallbackDelivery.active)
+      << "queued physical feedback has no owner-thread authority effect";
+  ASSERT_TRUE(afterCallbackDelivery.preparing);
+  EXPECT_EQ(afterCallbackDelivery.preparing->generation, startupFpa->candidateTarget.generation);
+  EXPECT_EQ(afterCallbackDelivery.preparing->identity, startupFpa->candidateTarget.identity);
   if (qualifyNativeVideoAdmissionAtStartup && !qualifyOwnPendingVideoTransitionAdmission)
   {
     // Reproduce VideoPlayer::PreInit in the narrow interval after authentic compositor feedback
@@ -2338,16 +2414,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   }
   ASSERT_TRUE(system.BeginRender())
       << "owner-thread render progression must consume exact initial PRESENTED feedback";
-  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
-            VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED)
-      << "outcome="
-      << (WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system)
-              ? static_cast<int>(
-                    *WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(
-                        system))
-              : -1)
-      << " promotionConsumed="
-      << WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system);
+  EXPECT_EQ(
+      WaylandVulkanOutputRealizationTestAccess::PendingNativePresentationFeedbackCount(system), 0U)
+      << "owner-thread BeginRender consumes the queued callback before controller progression";
+  ExpectPresentedFirstPresentationFeedbackRecorded(system);
 
   const auto startupPta = system.GetPresentationTargetAuthority().Snapshot();
   ASSERT_TRUE(startupPta.active);
