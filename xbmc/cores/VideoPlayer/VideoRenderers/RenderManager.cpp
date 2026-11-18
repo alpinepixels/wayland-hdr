@@ -5607,8 +5607,9 @@ bool CRenderManager::Configure()
   // Renderer construction and configuration are backend operations.
   // m_rendererLifecycleMutex remains held, but no RenderManager
   // state/presentation/data lock crosses this boundary.
+  std::string configuredRendererId;
   CBaseRenderer* configuredRenderer =
-      CreateRenderer(configPicture.videoBuffer);
+      CreateRenderer(configPicture.videoBuffer, &configuredRendererId);
 
   bool result{false};
   CRenderInfo info{};
@@ -5752,6 +5753,11 @@ bool CRenderManager::Configure()
     colorCapabilities = configuredRenderer->GetColorCapabilities();
     KODI::VIDEO::RendererPresentationCapabilities capabilities;
     capabilities.rendererExecutionGeneration = bind.generation;
+    // The factory reports the actual selected ID, including fallback. Publish
+    // it only in the successful, history-qualified capability snapshot,
+    // after execution lifetime binding.
+    if (historySupported && !configuredRendererId.empty())
+      capabilities.selectedRendererId = configuredRendererId;
     const int activeRenderMethod = m_activeRenderMethod.load();
     if (activeRenderMethod != RENDER_METHOD_AUTO)
       capabilities.activeRenderMethod = activeRenderMethod;
@@ -7785,8 +7791,12 @@ bool CRenderManager::PrepareRendererFlushForAsyncExecution(const RenderFlushRequ
   return true;
 }
 
-CBaseRenderer* CRenderManager::CreateRenderer(CVideoBuffer* buffer)
+CBaseRenderer* CRenderManager::CreateRenderer(CVideoBuffer* buffer,
+                                              std::string* rendererIdOut)
 {
+  if (rendererIdOut)
+    rendererIdOut->clear();
+
   if (!ValidateRendererLifecycleThread())
   {
     CLog::LogF(LOGERROR, "renderer creation rejected from a non-owner thread");
@@ -7818,8 +7828,12 @@ CBaseRenderer* CRenderManager::CreateRenderer(CVideoBuffer* buffer)
                                                      m_rendererCreationContext,
                                                      &selectedRendererId);
   if (renderer)
+  {
+    if (rendererIdOut && !selectedRendererId.empty())
+      *rendererIdOut = selectedRendererId;
     CLog::Log(LOGINFO, "VIDEORENDER: selected renderer '{}' mode={} origin={}", selectedRendererId,
               VIDEOPLAYER::ToString(selection.selection), VIDEOPLAYER::ToString(selection.origin));
+  }
   else
     CLog::Log(LOGERROR,
               "VIDEORENDER: renderer selection unavailable mode={} origin={} requested='{}'",

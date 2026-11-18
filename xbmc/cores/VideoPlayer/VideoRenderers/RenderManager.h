@@ -840,7 +840,8 @@ protected:
   bool IsGuiLayer();
 
   bool Configure();
-  CBaseRenderer* CreateRenderer(CVideoBuffer* buffer);
+  CBaseRenderer* CreateRenderer(CVideoBuffer* buffer,
+                                std::string* selectedRendererId = nullptr);
   bool DeleteRenderer();
   static bool IsPreparedRendererExecutionCurrent(uint64_t preparedGeneration,
                                                  uint64_t currentGeneration)

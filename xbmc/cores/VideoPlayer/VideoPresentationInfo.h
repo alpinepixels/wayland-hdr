@@ -63,6 +63,10 @@ struct RendererPresentationCapabilities
   // semantic generation held inside colorCapabilities.
   uint64_t rendererExecutionGeneration{0};
   std::optional<int> activeRenderMethod;
+  // Exact factory ID of the successfully configured renderer for this execution
+  // lifetime. This is not the requested renderer setting or graphics API.
+  // It remains absent for PreInit, failed and stale configuration transactions.
+  std::optional<std::string> selectedRendererId;
   // Colour capability authority is published independently by the colour
   // policy snapshot owner and is joined only when its generation matches the
   // exact current frame.
