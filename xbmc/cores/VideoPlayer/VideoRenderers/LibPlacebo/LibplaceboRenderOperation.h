@@ -67,6 +67,15 @@ struct LibplaceboRenderRequest
   }
 };
 
+// An observation of the input supplied to a completed libplacebo call, not a
+// claim of physical presentation or pixel-level Dolby Vision correctness.
+enum class LibplaceboDolbyVisionInputEvidence : uint8_t
+{
+  UNOBSERVED,
+  ATTACHED,
+  ABSENT,
+};
+
 /*!\brief Typed outcome for one exact render operation. */
 struct LibplaceboRenderResult
 {
@@ -84,6 +93,19 @@ struct LibplaceboRenderResult
   LibplaceboOperationStatus status{LibplaceboOperationStatus::BACKEND_ERROR};
   std::optional<RendererCompletionToken> completion;
   std::optional<LibplaceboPostRenderReceipt> postRenderReceipt;
+  // Populated only when rendering AND execution finalisation succeed. This
+  // result is bound to 'work'; downstream owners must still qualify the exact
+  // presentation, renderer generation, completion and display authority.
+  LibplaceboDolbyVisionInputEvidence dolbyVisionInput{LibplaceboDolbyVisionInputEvidence::UNOBSERVED};
+  // Executor-side qualification may reject a render after the core accepted
+  // it (for example a required HDR containment hook). Never retain a
+  // positive RPU observation for rejected work.
+  void ClearDolbyVisionEvidenceOnFailure() noexcept
+  {
+    if (status != LibplaceboOperationStatus::SUCCESS)
+      dolbyVisionInput = LibplaceboDolbyVisionInputEvidence::UNOBSERVED;
+  }
+
   KODI::VIDEO::VideoReconstructionGainQualification reconstructionGain;
   KODI::VIDEO::VideoSignalContainmentQualification hdr10Containment;
   KODI::VIDEO::VideoSignalContainmentQualification outputDomainContainment;

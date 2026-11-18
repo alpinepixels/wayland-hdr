@@ -267,6 +267,10 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
 
   KODI::UTILS::FlightVideoSpan renderImageSpan{
       KODI::UTILS::FlightVideoStage::PL_RENDER_IMAGE, flightIdentity};
+  // Observe the actual frame handed to libplacebo, not source side-data or
+  // a policy intention. A later failed render/finalize must not expose this
+  // as successful execution evidence.
+  const bool doviInputAttached = request.sourceFrame->repr.dovi != nullptr;
   const bool submitted =
       m_rendererApi.render(m_renderer, request.sourceFrame, request.targetFrame, renderParams);
   renderImageSpan.SetResult(submitted ? 1 : 0);
@@ -287,11 +291,18 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
                                         RendererCompletionState::PENDING};
   // A successful return only proves submission. A false return can follow GPU
   // activity, so both paths retain exact PENDING containment ownership.
-  return {authority.work,
-          submitted && executionFinalized ? LibplaceboOperationStatus::SUCCESS
-                                           : LibplaceboOperationStatus::BACKEND_ERROR,
-          pending,
-          postRenderReceipt.IsValid() ? std::optional{postRenderReceipt} : std::nullopt};
+  LibplaceboRenderResult result{
+      authority.work,
+      submitted && executionFinalized ? LibplaceboOperationStatus::SUCCESS
+                                      : LibplaceboOperationStatus::BACKEND_ERROR,
+      pending,
+      postRenderReceipt.IsValid() ? std::optional{postRenderReceipt} : std::nullopt};
+  if (result.status == LibplaceboOperationStatus::SUCCESS)
+  {
+    result.dolbyVisionInput = doviInputAttached ? LibplaceboDolbyVisionInputEvidence::ATTACHED
+                                              : LibplaceboDolbyVisionInputEvidence::ABSENT;
+  }
+  return result;
 }
 
 void CLibplaceboRenderCore::Shutdown()

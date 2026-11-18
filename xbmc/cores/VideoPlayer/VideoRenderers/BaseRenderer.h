@@ -76,6 +76,10 @@ struct RendererDolbyExecutionObservation
   bool enhancementResourceAttached{false};
   bool nlqActive{false};
   bool renderSubmitted{false};
+  // Exact-work libplacebo input witness, not source metadata, native presentation,
+  // or pixel-level proof. nullopt means no qualified completed-render observation.
+  // true: repr.dovi was attached; false: the completed render had no repr.dovi.
+  std::optional<bool> qualifiedRpuRenderInputAttached;
 };
 
 struct RendererDolbyEnhancementObservation

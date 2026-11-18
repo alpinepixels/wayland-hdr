@@ -1421,6 +1421,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     const KODI::VIDEO::LIBPLACEBO::PresentationTransaction& transaction)
 {
   StandaloneTargetRealizationResult outcome;
+  std::optional<KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionInputEvidence> renderedDolbyInput;
   if (!backend.IsReady() || !graph.slots || !graph.executor || !graph.core ||
       !graph.completionProvider || !graph.softwareImporter || !graph.vaapiImporter ||
       backend.executionContext.contextGeneration != graph.contextGeneration ||
@@ -1873,7 +1874,8 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           true,
           outcome.realization.enhancementImportedRepresentation.has_value(),
           process->source.dolbyVisionReshape.hasNlq,
-          render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS};
+          render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS,
+          std::nullopt};
     }
 
 
@@ -1937,6 +1939,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                  render.work.workGeneration);
       return outcome;
     }
+    renderedDolbyInput = render.dolbyVisionInput;
 
     const KODI::VIDEO::VideoOutputColorState* desiredOutput = nullptr;
     if (const auto* process = execution.ProcessRequest())
@@ -2134,6 +2137,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
               render.work.workGeneration);
           return outcome;
         }
+        renderedDolbyInput = render.dolbyVisionInput;
       }
     }
   }
@@ -2173,7 +2177,26 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       producer.facts.format ==
           KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
   if (outcome.producerReady)
+  {
     outcome.realization.processingTarget = producer.facts.format;
+
+    // Only the render issued by this realization call can provide the witness.
+    // Existing already-presentable content has no freshly qualified RPU result.
+    if (outcome.realization.dolbyExecution && renderedDolbyInput)
+    {
+      switch (*renderedDolbyInput)
+      {
+        case KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionInputEvidence::ATTACHED:
+          outcome.realization.dolbyExecution->qualifiedRpuRenderInputAttached = true;
+          break;
+        case KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionInputEvidence::ABSENT:
+          outcome.realization.dolbyExecution->qualifiedRpuRenderInputAttached = false;
+          break;
+        case KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionInputEvidence::UNOBSERVED:
+          break;
+      }
+    }
+  }
   return outcome;
 }
 } // namespace

@@ -1282,6 +1282,10 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   }
 
 
+  // A later executor qualification can downgrade a successful libplacebo
+  // operation. Fail closed before result publication or completion attachment.
+  result.ClearDolbyVisionEvidenceOnFailure();
+
   if (!result.completion)
   {
     // The core rejected before calling pl_render_image, so no GPU issue is

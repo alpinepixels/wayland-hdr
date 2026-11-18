@@ -355,6 +355,66 @@ TEST_F(LibplaceboRenderCoreTest, SuccessfulRenderIsSubmittedButRemainsPhysically
   EXPECT_EQ(result.completion->state, RendererCompletionState::PENDING);
 }
 
+TEST_F(LibplaceboRenderCoreTest, ExactRpuInputWitnessRequiresSuccessfulFinalization)
+{
+  CLibplaceboRenderCore core{RendererApi(), ExecutionApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  auto request = ExecutionRequest();
+  pl_frame frame = *request.sourceFrame;
+  pl_dovi_metadata dovi{};
+  frame.repr.dovi = &dovi;
+  request.sourceFrame = &frame;
+
+  const auto success = core.ExecuteRenderRequest(request);
+  EXPECT_EQ(success.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(success.dolbyVisionInput, LibplaceboDolbyVisionInputEvidence::ATTACHED);
+  EXPECT_EQ(success.work, request.authority.work);
+
+  g_observation.finalizeSucceeds = false;
+  const auto finalizeFailure = core.ExecuteRenderRequest(request);
+  EXPECT_EQ(finalizeFailure.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_EQ(finalizeFailure.dolbyVisionInput, LibplaceboDolbyVisionInputEvidence::UNOBSERVED);
+
+  g_observation.finalizeSucceeds = true;
+  g_observation.renderSucceeds = false;
+  const auto renderFailure = core.ExecuteRenderRequest(request);
+  EXPECT_EQ(renderFailure.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_EQ(renderFailure.dolbyVisionInput, LibplaceboDolbyVisionInputEvidence::UNOBSERVED);
+}
+
+TEST_F(LibplaceboRenderCoreTest, DownstreamRejectionClearsRpuEvidence)
+{
+  LibplaceboRenderResult result{};
+  result.status = LibplaceboOperationStatus::SUCCESS;
+  result.dolbyVisionInput = LibplaceboDolbyVisionInputEvidence::ATTACHED;
+  result.ClearDolbyVisionEvidenceOnFailure();
+  EXPECT_EQ(result.dolbyVisionInput, LibplaceboDolbyVisionInputEvidence::ATTACHED);
+
+  result.status = LibplaceboOperationStatus::BACKEND_ERROR;
+  result.ClearDolbyVisionEvidenceOnFailure();
+  EXPECT_EQ(result.dolbyVisionInput, LibplaceboDolbyVisionInputEvidence::UNOBSERVED);
+
+  result.status = LibplaceboOperationStatus::SUCCESS;
+  result.dolbyVisionInput = LibplaceboDolbyVisionInputEvidence::ABSENT;
+  result.ClearDolbyVisionEvidenceOnFailure();
+  EXPECT_EQ(result.dolbyVisionInput, LibplaceboDolbyVisionInputEvidence::ABSENT);
+}
+
+TEST_F(LibplaceboRenderCoreTest, DirectFrameWithoutRpuRecordsAbsentInput)
+{
+  CLibplaceboRenderCore core{RendererApi(), ExecutionApi()};
+  ASSERT_TRUE(core.Initialize(ReadySnapshot()));
+
+  auto request = ExecutionRequest();
+  pl_frame frame = *request.sourceFrame;
+  frame.repr.dovi = nullptr;
+  request.sourceFrame = &frame;
+  const auto result = core.ExecuteRenderRequest(request);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(result.dolbyVisionInput, LibplaceboDolbyVisionInputEvidence::ABSENT);
+}
+
 TEST_F(LibplaceboRenderCoreTest, NeutralExecutionDoesNotRequireNativeApi)
 {
   CLibplaceboRenderCore core{RendererApi()};
