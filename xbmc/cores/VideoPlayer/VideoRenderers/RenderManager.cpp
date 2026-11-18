@@ -17,6 +17,7 @@
 
 #include <cassert>
 #include <atomic>
+#include <chrono>
 #include <bit>
 #include <cmath>
 
@@ -57,11 +58,35 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <typeinfo>
 
 namespace
 {
+// O3B.1 is opt-in, rate-limited diagnostic observation only. It never affects
+// output authorization, scheduling, playback, or the current Media Info model.
+[[nodiscard]] bool MediaInfoO3B1SampleDue() noexcept
+{
+  static const bool enabled = [] {
+    const char* value = std::getenv("KODI_MEDIAINFO_O3B1");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  if (!enabled)
+    return false;
+  using Clock = std::chrono::steady_clock;
+  static std::atomic<std::int64_t> nextLogNs{0};
+  static std::atomic<unsigned> count{0};
+  const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       Clock::now().time_since_epoch()).count();
+  auto next = nextLogNs.load(std::memory_order_relaxed);
+  if (now < next ||
+      !nextLogNs.compare_exchange_strong(next, now + 5000000000LL,
+                                         std::memory_order_relaxed))
+    return false;
+  return count.fetch_add(1, std::memory_order_relaxed) < 24;
+}
+
 KODI::VIDEO::DolbyVisionReshapePreference GetP81RouteOverride()
 {
   // RenderManager rebuilds policy snapshots per picture. The process environment is immutable
@@ -1260,8 +1285,12 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   }
 
   VideoPresentationInfo info;
+  const bool o3b1Sample = MediaInfoO3B1SampleDue();
   if (!current.identity.IsPresentationAdmissible() || !current.handle.HasGeneration())
   {
+    if (o3b1Sample)
+      CLog::Log(LOGINFO, "MEDIAINFO-O3B1 join reason=FRAME_UNAVAILABLE admissible={} handle={}",
+                current.identity.IsPresentationAdmissible(), current.handle.HasGeneration());
     std::unique_lock lock(m_statelock);
     m_lastDolbyVisionSourceDiagnostic.clear();
     return info;
@@ -1307,6 +1336,10 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   }
 
   const auto targetRealization = GetPresentationTargetRealizationObservation();
+  std::string o3b1Join;
+  std::string o3b2Targets;
+  bool o3b3ActiveEncodingAccepted{false};
+  bool o3b5SdrEncodingAccepted{false};
 
   {
     std::unique_lock lock(m_presentlock);
@@ -1363,19 +1396,165 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
       }
     }
 
+    if (o3b1Sample)
+    {
+      const auto* observed = realizedOutput ? &realizedOutput->authorization : nullptr;
+      const auto* expected = command ? &command->authorization : nullptr;
+      const bool exact = observed && expected &&
+                         HasSameQualifiedPhysicalAuthorization(*observed, *expected);
+      const bool target = realizedOutput &&
+                          realizedOutput->authorization.targetUse == current.targetUse;
+      o3b1Join = StringUtils::Format(
+          "frame={}:{}:{} command={} transport={} currentCommand={} output={} status={} "
+          "encoding={} lifetime={} binding={} imageGen={} "
+          "owner={} request={} epoch={} sequence={} timeline={} handle={} "
+          "rendererGen={} displayGen={} settingsGen={} targetUse={} exactAuth={} correlated={} "
+          "outputAuth={}:{}:{}",
+          current.identity.epoch, current.identity.sequence, current.identity.timelineGeneration,
+          command.has_value(), command && command->IsTransportValid(), currentCommand,
+          realizedOutput.has_value(),
+          realizedOutput ? static_cast<int>(realizedOutput->status) : -1,
+          realizedOutput && realizedOutput->encoding
+              ? static_cast<int>(*realizedOutput->encoding) : -1,
+          realizedOutput ? realizedOutput->outputLifetimeGeneration : 0,
+          realizedOutput ? realizedOutput->bindingGeneration : 0,
+          realizedOutput ? realizedOutput->imageDescriptionGeneration : 0,
+          observed && expected && observed->owner == expected->owner,
+          observed && expected && observed->runtimeOutputRequest == expected->runtimeOutputRequest,
+          observed && expected && observed->identity.epoch == expected->identity.epoch,
+          observed && expected && observed->identity.sequence == expected->identity.sequence,
+          observed && expected &&
+              observed->identity.timelineGeneration == expected->identity.timelineGeneration,
+          observed && expected && observed->handle == expected->handle,
+          observed && expected &&
+              observed->rendererGeneration == expected->rendererGeneration,
+          observed && expected && observed->displayGeneration == expected->displayGeneration,
+          observed && expected && observed->settingsGeneration == expected->settingsGeneration,
+          target, exact, currentCommand && exact && target,
+          observed ? observed->identity.epoch : 0,
+          observed ? observed->identity.sequence : 0,
+          observed ? observed->identity.timelineGeneration : 0);
+    }
+    if (o3b1Sample)
+    {
+      // O3B.2: Compare complete target-use tuples. Physical output resource
+      // lifetime and per-frame authorisation remain independent: this log
+      // does not reclassify either one as current or modify the existing join.
+      const auto targetSnapshot = m_presentationTargetAuthority.Snapshot();
+      std::optional<PresentationTargetUseCorrelation> activeUse;
+      if (targetSnapshot.active)
+        activeUse = PresentationTargetUseCorrelation{targetSnapshot.active->generation,
+                                                     targetSnapshot.active->identity};
+
+      const auto* frameUse = current.targetUse ? &*current.targetUse : nullptr;
+      const auto* commandUse = command && command->authorization.targetUse
+                                   ? &*command->authorization.targetUse : nullptr;
+      const auto* physicalUse = realizedOutput && realizedOutput->authorization.targetUse
+                                    ? &*realizedOutput->authorization.targetUse : nullptr;
+      const auto* active = activeUse ? &*activeUse : nullptr;
+
+      const auto describe = [](const PresentationTargetUseCorrelation* use) -> std::string {
+        if (!use)
+          return "ABSENT";
+        const auto& identity = use->targetIdentity;
+        return StringUtils::Format(
+            "gen={} surface={} drawable={} output={},{},{},{},{} format={},{},{} valid={}",
+            use->targetGeneration.value, identity.surface.generation, identity.drawable.value,
+            static_cast<int>(identity.output.surfaceEncoding),
+            static_cast<int>(identity.output.primaries),
+            static_cast<int>(identity.output.transfer),
+            static_cast<int>(identity.output.range),
+            static_cast<int>(identity.output.targetEncoding),
+            static_cast<int>(identity.formatAlpha.componentModel),
+            static_cast<int>(identity.formatAlpha.precision),
+            static_cast<int>(identity.formatAlpha.alpha), use->IsValid());
+      };
+      const auto compare = [](const PresentationTargetUseCorrelation* lhs,
+                              const PresentationTargetUseCorrelation* rhs) -> std::string {
+        if (!lhs || !rhs)
+          return "ABSENT";
+        return StringUtils::Format(
+            "generation={} surface={} drawable={} output={} format={} complete={}",
+            lhs->targetGeneration == rhs->targetGeneration,
+            lhs->targetIdentity.surface == rhs->targetIdentity.surface,
+            lhs->targetIdentity.drawable == rhs->targetIdentity.drawable,
+            lhs->targetIdentity.output == rhs->targetIdentity.output,
+            lhs->targetIdentity.formatAlpha == rhs->targetIdentity.formatAlpha,
+            *lhs == *rhs);
+      };
+      o3b2Targets = StringUtils::Format(
+          "frame=[{}] command=[{}] physical=[{}] ptaActive=[{}] "
+          "frameActive=[{}] commandActive=[{}] physicalActive=[{}] "
+          "framePhysical=[{}] commandPhysical=[{}] frameCommand=[{}] "
+          "resourceLifetime={} binding={} imageDescriptionGen={} activeState={} "
+          "commandSource={}:{}:{} commandMatchesCurrentSource={} "
+          "commandMatchesCurrentHandle={} commandRendererCurrent={} "
+          "commandDisplayCurrent={} commandSettingsCurrent={}",
+          describe(frameUse), describe(commandUse), describe(physicalUse), describe(active),
+          compare(frameUse, active), compare(commandUse, active), compare(physicalUse, active),
+          compare(frameUse, physicalUse), compare(commandUse, physicalUse),
+          compare(frameUse, commandUse),
+          realizedOutput ? realizedOutput->outputLifetimeGeneration : 0,
+          realizedOutput ? realizedOutput->bindingGeneration : 0,
+          realizedOutput ? realizedOutput->imageDescriptionGeneration : 0,
+          targetSnapshot.active.has_value(),
+          command ? command->authorization.identity.epoch : 0,
+          command ? command->authorization.identity.sequence : 0,
+          command ? command->authorization.identity.timelineGeneration : 0,
+          command && command->authorization.identity == current.identity,
+          command && command->authorization.handle == current.handle,
+          command &&
+              command->authorization.rendererGeneration == current.colorPolicy.rendererGeneration,
+          command && command->authorization.displayGeneration == current.colorPolicy.displayGeneration,
+          command && command->authorization.settingsGeneration == current.colorPolicy.settingsGeneration);
+    }
     if (realizedOutput)
     {
-      const bool targetUseMatches =
-          realizedOutput->authorization.targetUse == current.targetUse;
-      const bool currentCorrelation =
-          currentCommand &&
-          HasSameQualifiedPhysicalAuthorization(realizedOutput->authorization,
-                                                command->authorization) &&
-          targetUseMatches;
-      if (!currentCorrelation)
+      // Physical-output colour is a lifetime observation, not a statement
+      // that this specific picture has been presented. The retained command
+      // is the original activation authorization; the current frame's
+      // per-picture targetUse is NOT synthesized or substituted here.
+      const auto targetSnapshot = m_presentationTargetAuthority.Snapshot();
+      if (command && command->IsTransportValid() && targetSnapshot.active)
+      {
+        const PresentationTargetUseCorrelation activeTarget{
+            targetSnapshot.active->generation, targetSnapshot.active->identity};
+        if (realizedOutput->encoding == OutputSurfaceEncoding::SDR)
+          o3b5SdrEncodingAccepted = IsActivePhysicalSdrOutputForMediaInfo(
+              *realizedOutput, command->authorization, activeTarget, current.identity,
+              current.colorPolicy.rendererGeneration, current.colorPolicy.displayGeneration,
+              current.colorPolicy.settingsGeneration);
+        else
+          o3b3ActiveEncodingAccepted = IsActivePhysicalOutputEncodingForMediaInfo(
+              *realizedOutput, command->authorization, activeTarget, current.identity,
+              current.colorPolicy.rendererGeneration, current.colorPolicy.displayGeneration,
+              current.colorPolicy.settingsGeneration);
+      }
+      if (!o3b3ActiveEncodingAccepted && !o3b5SdrEncodingAccepted)
         realizedOutput->status = VideoRealizedOutputStatus::UNCORRELATED;
       info.realizedOutput = *realizedOutput;
     }
+  }
+  // Emit after releasing the presentation lock, never inside the authority join.
+  if (o3b1Sample)
+  {
+    CLog::Log(LOGINFO, "MEDIAINFO-O3B1 join {}", o3b1Join);
+    CLog::Log(LOGINFO, "MEDIAINFO-O3B2 targets {}", o3b2Targets);
+    CLog::Log(LOGINFO, "MEDIAINFO-O3B3 active-output-report={} frameTargetUse={} "
+                       "physicalEncoding={}",
+              o3b3ActiveEncodingAccepted, current.targetUse.has_value(),
+              realizedOutput && realizedOutput->encoding
+                  ? static_cast<int>(*realizedOutput->encoding) : -1);
+    CLog::Log(LOGINFO, "MEDIAINFO-O3B5 sdr-output-report={} proof={} ticket={} "
+                       "presented-target={} frame={}:{}:{}",
+              o3b5SdrEncodingAccepted,
+              realizedOutput && realizedOutput->sdrPhysicalCompletion.has_value(),
+              realizedOutput && realizedOutput->sdrPhysicalCompletion
+                  ? realizedOutput->sdrPhysicalCompletion->ticketId : 0,
+              realizedOutput && realizedOutput->sdrPhysicalCompletion &&
+                  realizedOutput->sdrPhysicalCompletion->presentedTarget.has_value(),
+              current.identity.epoch, current.identity.sequence,
+              current.identity.timelineGeneration);
   }
   info.geometry = geometry;
   if (info.geometry)
@@ -1390,6 +1569,62 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
       rendererCapabilities->rendererExecutionGeneration == observedRendererExecutionGeneration)
   {
     info.rendererCapabilities = *rendererCapabilities;
+  }
+
+
+  // O2-D1: read-only, sampled Media Info identity diagnostic.
+  // No authorization, renderer, scheduler or output state is mutated.
+  if (o3b1Sample)
+  {
+    const auto generation = info.rendererCapabilities.rendererExecutionGeneration;
+    const auto& selectedId = info.rendererCapabilities.selectedRendererId;
+
+    const bool ticketExact =
+        info.workTicket && info.workTicket->source == info.identity &&
+        info.workTicket->handle == info.handle;
+    const bool ticketGenerationMatch =
+        info.workTicket && info.workTicket->rendererExecutionGeneration == generation;
+
+    const bool resultExact =
+        info.rendererExecution && info.rendererExecution->identity == info.identity &&
+        info.rendererExecution->handle == info.handle;
+    const bool resultGenerationMatch =
+        resultExact &&
+        info.rendererExecution->rendererExecutionGeneration == generation;
+
+    const bool knownFactory =
+        selectedId && (*selectedId == "vulkan-native" ||
+                       *selectedId == "standalone-libplacebo");
+
+    const bool rendererAuthority =
+        generation != 0 && selectedId.has_value() &&
+        (ticketGenerationMatch || resultGenerationMatch);
+
+    CLog::Log(
+        LOGINFO,
+        "MEDIAINFO-O2D1 frame={}:{}:{} decoderRoute={} published={} "
+        "publishedGen={} liveGen={} joinedGen={} selectedId='{}' "
+        "knownFactory={} ticket={} ticketGen={} ticketExact={} "
+        "ticketGenMatch={} result={} resultGen={} resultExact={} "
+        "resultGenMatch={} rendererAuthority={}",
+        info.identity.epoch, info.identity.sequence,
+        info.identity.timelineGeneration,
+        static_cast<int>(info.decoderRoute),
+        rendererCapabilities.has_value(),
+        rendererCapabilities ? rendererCapabilities->rendererExecutionGeneration : 0,
+        observedRendererExecutionGeneration,
+        generation,
+        selectedId.value_or("ABSENT"),
+        knownFactory,
+        info.workTicket.has_value(),
+        info.workTicket ? info.workTicket->rendererExecutionGeneration : 0,
+        ticketExact,
+        ticketGenerationMatch,
+        info.rendererExecution.has_value(),
+        info.rendererExecution ? info.rendererExecution->rendererExecutionGeneration : 0,
+        resultExact,
+        resultGenerationMatch,
+        rendererAuthority);
   }
 
   // Colour authority is a separate semantic domain. Join it only when the
@@ -5879,6 +6114,15 @@ bool CRenderManager::Configure()
     SetSchedulerLifecycleLocked(
         KODI::VIDEO::PresentationLifecycleState::RUNNING);
     SetConfigurationResult(true);
+
+    // Single event per successful configuration: observable evidence that the
+    // selected factory ID was published with this renderer execution lifetime.
+    if (m_publishedRendererCapabilities && m_publishedRendererCapabilities->selectedRendererId)
+    {
+      CLog::Log(LOGINFO, "MEDIAINFO-O1A renderer-id-published id='{}' executionGeneration={}",
+                *m_publishedRendererCapabilities->selectedRendererId,
+                m_publishedRendererCapabilities->rendererExecutionGeneration);
+    }
 
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
@@ -12886,6 +13130,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.colorPolicy, submission.disposition, submittingFrame.qualifiedResources,
           submittingFrame.captureSourceMetadata, submittingFrame.sourceCodedFormat);
 
+      // Reconstructed retirement records must keep the original picture fact.
+      // The rejected submission cannot acquire a newer decoder's identity.
       retainedFrame.decoderRoute = submittingFrame.decoderRoute;
       if (TransitionSlotToRetiring(
               retainedFrame, RenderSlotState::SUBMITTING,

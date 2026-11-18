@@ -10774,8 +10774,11 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
       current.identity, current.handle,
       CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager)};
   result.dolbyExecution = RendererDolbyExecutionObservation{
-      true, true, false, false, true};
+      true, true, false, false, true, true};
 
+  // Synthetic transport test: the new bit must be copied only with the
+  // accepted realization for this exact current presentation. This does not
+  // qualify source-side RPU decoding or physical native presentation.
   ASSERT_TRUE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, result));
   const auto info = manager.GetVideoPresentationInfo();
   ASSERT_TRUE(info.importedRepresentation.has_value());
@@ -10791,6 +10794,9 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_EQ(info.rendererExecution->rendererExecutionGeneration,
             CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager));
   EXPECT_TRUE(info.rendererExecution->HasPresentationDraw());
+  ASSERT_TRUE(info.rendererExecution->dolbyExecution.has_value());
+  ASSERT_TRUE(info.rendererExecution->dolbyExecution->qualifiedRpuRenderInputAttached.has_value());
+  EXPECT_TRUE(*info.rendererExecution->dolbyExecution->qualifiedRpuRenderInputAttached);
   const auto& runtimeRecords = CTestRenderManagerFlushAccess::RuntimeQualificationRecords(manager);
   ASSERT_EQ(runtimeRecords.size(), 1U);
   EXPECT_EQ(runtimeRecords.back().evidence.sessionId,
@@ -10821,6 +10827,8 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   auto staleIdentityResult = RendererFrameRealizationResult::ImportedRepresentationPublished(stale);
   staleIdentityResult.processingTarget =
       KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  staleIdentityResult.dolbyExecution = RendererDolbyExecutionObservation{
+      true, true, false, false, true, false};
   EXPECT_FALSE(
       CTestRenderManagerFlushAccess::HandleRealizationResult(manager, staleIdentityResult));
   const auto staleInfo = manager.GetVideoPresentationInfo();
@@ -10829,17 +10837,29 @@ TEST(TestRenderManagerRealization, ExactImportedRepresentationAttachesToCurrentO
   EXPECT_EQ(staleInfo.rendererExecution->identity.sequence, current.identity.sequence);
   EXPECT_EQ(staleInfo.rendererExecution->identity.timelineGeneration,
             current.identity.timelineGeneration);
+  ASSERT_TRUE(staleInfo.rendererExecution->dolbyExecution.has_value());
+  ASSERT_TRUE(staleInfo.rendererExecution->dolbyExecution->qualifiedRpuRenderInputAttached.has_value());
+  EXPECT_TRUE(*staleInfo.rendererExecution->dolbyExecution->qualifiedRpuRenderInputAttached);
   stale = observation;
   stale.handle.generation++;
   auto staleHandleResult = RendererFrameRealizationResult::ImportedRepresentationPublished(stale);
   staleHandleResult.processingTarget =
       KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  staleHandleResult.dolbyExecution = RendererDolbyExecutionObservation{
+      true, true, false, false, true, false};
   EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, staleHandleResult));
   stale = observation;
   stale.rendererExecutionGeneration++;
   auto staleResult = RendererFrameRealizationResult::ImportedRepresentationPublished(stale);
   staleResult.processingTarget = KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+  staleResult.dolbyExecution = RendererDolbyExecutionObservation{
+      true, true, false, false, true, false};
   EXPECT_FALSE(CTestRenderManagerFlushAccess::HandleRealizationResult(manager, staleResult));
+  const auto afterStale = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(afterStale.rendererExecution.has_value());
+  ASSERT_TRUE(afterStale.rendererExecution->dolbyExecution.has_value());
+  ASSERT_TRUE(afterStale.rendererExecution->dolbyExecution->qualifiedRpuRenderInputAttached.has_value());
+  EXPECT_TRUE(*afterStale.rendererExecution->dolbyExecution->qualifiedRpuRenderInputAttached);
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 

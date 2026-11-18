@@ -143,6 +143,8 @@ struct VideoPresentationInfo
   std::optional<VideoFieldExecutionSample> selectedFieldSample;
   std::optional<VideoPresentationPermit> presentationPermit{};
   uint64_t sourcePacketSequence{0};
+  // Provenance of this exact current primary picture; independent of the
+  // latest codec state and of the graphics renderer's selected factory ID.
   VideoDecoderRoute decoderRoute{VideoDecoderRoute::UNKNOWN};
   // Player-owned exact snapshot of the streams which can be selected.
   std::optional<unsigned int> selectableVideoStreamCount;
