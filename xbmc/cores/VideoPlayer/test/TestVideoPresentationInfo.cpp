@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoPresentationInfo.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoSettingsCapabilities.h"
 
 #include <gtest/gtest.h>
@@ -38,6 +39,52 @@ CurrentOutputAuthorizationCommand MakeObservationCommand()
   return command;
 }
 } // unnamed namespace
+
+TEST(TestVideoPresentationInfo, DecoderProvenanceDefaultsUnknown)
+{
+  VideoPicture picture;
+  VideoPresentationInfo presentation;
+  EXPECT_EQ(picture.decoderRoute, VideoDecoderRoute::UNKNOWN);
+  EXPECT_EQ(presentation.decoderRoute, VideoDecoderRoute::UNKNOWN);
+}
+
+TEST(TestVideoPresentationInfo, DecoderProvenanceSurvivesDelayedPictureCopies)
+{
+  // PendingPrimaryContributorQueue retains and releases primary pictures
+  // through the same CopyRef method. A decoder reopen may occur in between.
+  VideoPicture decoded;
+  decoded.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  VideoPicture pending;
+  pending.CopyRef(decoded);
+  decoded.Reset();
+  decoded.decoderRoute = VideoDecoderRoute::SOFTWARE;
+
+  VideoPicture released;
+  released.CopyRef(pending);
+  EXPECT_EQ(released.decoderRoute, VideoDecoderRoute::VULKAN_VIDEO);
+  EXPECT_EQ(decoded.decoderRoute, VideoDecoderRoute::SOFTWARE);
+  pending.Reset();
+  EXPECT_EQ(pending.decoderRoute, VideoDecoderRoute::UNKNOWN);
+  EXPECT_EQ(released.decoderRoute, VideoDecoderRoute::VULKAN_VIDEO);
+}
+
+TEST(TestVideoPresentationInfo, DecoderProvenanceCopiesAndResetsWithoutResourceOwnership)
+{
+  VideoPicture original;
+  original.decoderRoute = VideoDecoderRoute::VAAPI;
+  VideoPicture params;
+  params.SetParams(original);
+  EXPECT_EQ(params.decoderRoute, VideoDecoderRoute::VAAPI);
+  params.ResetFrameMetadata();
+  EXPECT_EQ(params.decoderRoute, VideoDecoderRoute::UNKNOWN);
+
+  VideoPresentationInfo snapshot;
+  snapshot.decoderRoute = original.decoderRoute;
+  const VideoPresentationInfo retained = snapshot;
+  EXPECT_EQ(retained.decoderRoute, VideoDecoderRoute::VAAPI);
+  snapshot.decoderRoute = VideoDecoderRoute::OTHER_HARDWARE;
+  EXPECT_EQ(retained.decoderRoute, VideoDecoderRoute::VAAPI);
+}
 
 TEST(TestVideoPresentationInfo, DefaultApplicabilityIsConservative)
 {

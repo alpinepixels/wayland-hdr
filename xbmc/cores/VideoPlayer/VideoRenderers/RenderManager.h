@@ -1017,6 +1017,7 @@ protected:
 
     VideoPictureIdentity identity;
     uint64_t sourcePacketSequence{0};
+    KODI::VIDEO::VideoDecoderRoute decoderRoute{KODI::VIDEO::VideoDecoderRoute::UNKNOWN};
     RenderFrameHandle handle;
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
     // Captured after rendering this exact slot. Retaining it with the slot lets

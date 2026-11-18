@@ -1279,6 +1279,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.presentationPermit = current.presentationPermit;
   info.candidateFrameExecutionAuthorization = current.candidateFrameExecutionAuthorization;
   info.sourcePacketSequence = current.sourcePacketSequence;
+  info.decoderRoute = current.decoderRoute;
   info.source = MakeQualifiedVideoSource(
       current.identity, current.sourceColorState, current.sourceCodedFormat, current.sourceScanState,
       current.sourceTemporalState, current.sourceDisplayGeometry);
@@ -1516,6 +1517,7 @@ CRenderManager::GetRetainedVideoPresentationInfo() const
   info.handle = past.handle;
   info.workTicket = past.workTicket;
   info.sourcePacketSequence = past.sourcePacketSequence;
+  info.decoderRoute = past.decoderRoute;
   info.source = MakeQualifiedVideoSource(
       past.identity, past.sourceColorState, past.sourceCodedFormat, past.sourceScanState,
       past.sourceTemporalState, past.sourceDisplayGeometry);
@@ -10352,6 +10354,7 @@ bool CRenderManager::HandleRendererFrameRealizationResult(
   failureInfo.identity = current->identity;
   failureInfo.handle = current->handle;
   failureInfo.sourcePacketSequence = current->sourcePacketSequence;
+  failureInfo.decoderRoute = current->decoderRoute;
   failureInfo.source = MakeQualifiedVideoSource(
       current->identity, current->sourceColorState, current->sourceCodedFormat,
       current->sourceScanState,
@@ -12038,6 +12041,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       {picture.hasDisplayMetadata, picture.displayMetadata, picture.hasLightMetadata,
        picture.lightMetadata},
       picture.sourceCodedFormat);
+  submittingFrame.decoderRoute = picture.decoderRoute;
   submittingFrame.fieldRequirement = fieldRequirement;
   m_slots[index].presentation = submittingFrame;
 
@@ -12859,7 +12863,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     if (submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED)
     {
-      const PresentationFrame retainedFrame = PresentationFrame::Create(
+      PresentationFrame retainedFrame = PresentationFrame::Create(
           submittingFrame.identity, submittingFrame.sourcePacketSequence, submittingFrame.handle,
           submittingFrame.sourceColorState, submittingFrame.sourceScanState,
           submittingFrame.executionScanState, submittingFrame.sourceTemporalState,
@@ -12868,6 +12872,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           submittingFrame.colorPolicy, submission.disposition, submittingFrame.qualifiedResources,
           submittingFrame.captureSourceMetadata, submittingFrame.sourceCodedFormat);
 
+      retainedFrame.decoderRoute = submittingFrame.decoderRoute;
       if (TransitionSlotToRetiring(
               retainedFrame, RenderSlotState::SUBMITTING,
               RenderSlotTransitionReason::SUBMISSION_CANCELLATION,
@@ -13070,6 +13075,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       displayField, presentmethod, request, submittingFrame.colorPolicy, submissionDisposition,
       submittingFrame.qualifiedResources, submittingFrame.captureSourceMetadata,
       submittingFrame.sourceCodedFormat);
+  queuedFrame.decoderRoute = submittingFrame.decoderRoute;
   queuedFrame.fieldRequirement = submittingFrame.fieldRequirement;
   // The work ticket was minted after renderer admission, while the slot was SUBMITTING.
   // Preserve that exact authority when the accepted submission becomes QUEUED; otherwise the

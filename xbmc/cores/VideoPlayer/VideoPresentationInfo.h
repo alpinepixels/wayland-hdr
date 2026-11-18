@@ -9,6 +9,7 @@
 #pragma once
 
 #include "VideoColorPolicy.h"
+#include "VideoDecoderRoute.h"
 #include "VideoPresentationGeometry.h"
 #include "VideoExecutionScanState.h"
 #include "ImportedVideoRepresentation.h"
@@ -138,6 +139,7 @@ struct VideoPresentationInfo
   std::optional<VideoFieldExecutionSample> selectedFieldSample;
   std::optional<VideoPresentationPermit> presentationPermit{};
   uint64_t sourcePacketSequence{0};
+  VideoDecoderRoute decoderRoute{VideoDecoderRoute::UNKNOWN};
   // Player-owned exact snapshot of the streams which can be selected.
   std::optional<unsigned int> selectableVideoStreamCount;
 
