@@ -264,6 +264,99 @@ std::string Renderer(int method)
   }
 }
 
+std::string DecoderRoute(KODI::VIDEO::VideoDecoderRoute route)
+{
+  switch (route)
+  {
+    case KODI::VIDEO::VideoDecoderRoute::VULKAN_VIDEO:
+      return "Vulkan Video";
+    case KODI::VIDEO::VideoDecoderRoute::VAAPI:
+      return "VAAPI";
+    case KODI::VIDEO::VideoDecoderRoute::SOFTWARE:
+      return "Software";
+    case KODI::VIDEO::VideoDecoderRoute::OTHER_HARDWARE:
+      return "Other hardware";
+    case KODI::VIDEO::VideoDecoderRoute::UNKNOWN:
+      return {};
+  }
+  return {};
+}
+
+// Factory identity is published only after successful renderer configuration.
+// This table intentionally omits unqualified or platform-dependent factory IDs.
+std::string GraphicsBackend(std::string_view rendererId)
+{
+  if (rendererId == "vulkan-native")
+    return "Vulkan";
+  if (rendererId == "standalone-libplacebo")
+    return "OpenGL";
+  return {};
+}
+
+bool HasExactRendererAuthority(const VideoPresentationInfo& presentation)
+{
+  const auto& capabilities = presentation.rendererCapabilities;
+  const auto generation = capabilities.rendererExecutionGeneration;
+  if (generation == 0 || !capabilities.selectedRendererId)
+    return false;
+
+  // A current work ticket or renderer result must identify this exact renderer
+  // execution lifetime. Never join a current decoder to a future renderer.
+  const bool matchingTicket = presentation.workTicket &&
+                              presentation.workTicket->rendererExecutionGeneration == generation;
+  const bool matchingResult = presentation.rendererExecution &&
+                              presentation.rendererExecution->rendererExecutionGeneration == generation &&
+                              presentation.rendererExecution->identity == presentation.identity &&
+                              presentation.rendererExecution->handle == presentation.handle;
+  return matchingTicket || matchingResult;
+}
+
+// Configuration is a separate observation from exact-frame execution.
+// Without a frame witness, show independently labelled facts rather than
+// claiming that the configured renderer executed the current picture.
+bool HasConfiguredRendererWithoutFrameWitness(const VideoPresentationInfo& presentation)
+{
+  const auto& capabilities = presentation.rendererCapabilities;
+  return capabilities.rendererExecutionGeneration != 0 &&
+         capabilities.selectedRendererId.has_value() &&
+         !GraphicsBackend(*capabilities.selectedRendererId).empty() &&
+         !presentation.workTicket && !presentation.rendererExecution;
+}
+
+std::string VideoPipeline(const VideoPresentationInfo& presentation)
+{
+  const bool exact = HasExactRendererAuthority(presentation);
+  const bool configuredOnly = HasConfiguredRendererWithoutFrameWitness(presentation);
+  if (!exact && !configuredOnly)
+    return {};
+
+  const auto graphics = GraphicsBackend(*presentation.rendererCapabilities.selectedRendererId);
+  const auto decoder = DecoderRoute(presentation.decoderRoute);
+  if (graphics.empty() || decoder.empty())
+    return {};
+
+  if (exact)
+    return graphics + " / " + decoder;
+
+  // These are two separate observations, not an end-to-end execution claim.
+  return decoder + " (picture) • " + graphics + " (configured)";
+}
+
+std::string ProcessingEngine(const VideoPresentationInfo& presentation)
+{
+  const bool exact = HasExactRendererAuthority(presentation);
+  const bool configuredOnly = HasConfiguredRendererWithoutFrameWitness(presentation);
+  if (!exact && !configuredOnly)
+    return {};
+
+  const auto& id = *presentation.rendererCapabilities.selectedRendererId;
+  if (id != "vulkan-native" && id != "standalone-libplacebo")
+    return {};
+
+  // Engine identity does not establish which processing operations ran.
+  return exact ? "libplacebo" : "libplacebo (configured)";
+}
+
 std::string Scaling(VideoScaleRelationship relationship)
 {
   switch (relationship)
@@ -386,19 +479,17 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
   const auto codec = KnownValue(source.coded.codec);
   const auto profile = KnownValue(source.coded.profile);
 
-  std::string structure;
-  if (color.dolbyVision)
-  {
-    if (color.dolbyVision->baseLayerPresent)
-      structure = "BL";
-    if (color.dolbyVision->enhancementLayerPresent)
-      structure += (structure.empty() ? "" : " + ") + std::string{"EL"};
-    if (color.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
-      structure += (structure.empty() ? "" : " + ") + std::string{"RPU"};
-  }
-
   Add(view.normalSource, PlayerInfoVideoField::FORMAT, sourceFormat);
-  Add(view.normalSource, PlayerInfoVideoField::STRUCTURE, structure);
+
+  std::string metadata;
+  if (color.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
+    metadata = "RPU";
+  if (color.staticMetadata.masteringDisplay || color.staticMetadata.contentLight)
+    metadata += (metadata.empty() ? "" : " • ") + std::string{"HDR static metadata"};
+  if (color.dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata())
+    metadata += (metadata.empty() ? "" : " • ") + std::string{"HDR10+"};
+  Add(view.normalSource, PlayerInfoVideoField::METADATA, metadata);
+
   Add(view.normalSource, PlayerInfoVideoField::CODEC, NormalVideoCodec(codec, profile));
   const auto picture = Size(layout.visibleWidth, layout.visibleHeight);
   const auto frameRate = FrameRate(source.temporal);
@@ -419,33 +510,23 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
       color.layout.sampleDepth != 0 ? std::to_string(color.layout.sampleDepth) + "-bit"
                                     : std::string{});
 
-  std::string metadata;
-  if (color.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
-    metadata = "RPU";
-  if (color.staticMetadata.masteringDisplay || color.staticMetadata.contentLight)
-    metadata += (metadata.empty() ? "" : " • ") + std::string{"HDR static metadata"};
-  if (color.dynamicMetadata.hdr10Plus.HasUsableDynamicMetadata())
-    metadata += (metadata.empty() ? "" : " • ") + std::string{"HDR10+"};
-  Add(view.normalSource, PlayerInfoVideoField::METADATA, metadata);
-
-  if (presentation.importedRepresentation &&
-      presentation.importedRepresentation->representation.IsStructurallyValid())
-    Add(view.normalOutput, PlayerInfoVideoField::DECODE,
-        ImportKind(presentation.importedRepresentation->representation.kind));
-  if (presentation.rendererCapabilities.activeRenderMethod)
-    Add(view.normalOutput, PlayerInfoVideoField::RENDERER,
-        Renderer(*presentation.rendererCapabilities.activeRenderMethod));
+  // Only join exact-picture decoder provenance with this frame's configured
+  // renderer lifetime. Imported surface representation is not a decoder ID.
+  Add(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE, VideoPipeline(presentation));
+  Add(view.normalOutput, PlayerInfoVideoField::PROCESSING, ProcessingEngine(presentation));
 
   const auto& policy = presentation.colorPolicy;
-  if (policy.processing.toneMap == ToneMapMode::NONE &&
+  const bool toneMappingNotRequired =
+      policy.processing.toneMap == ToneMapMode::NONE &&
       policy.disposition == PolicyDisposition::SUPPORTED &&
       policy.execution == ColorExecutionDisposition::DIRECT &&
       ((color.classification == VideoSourceClassification::SDR &&
         policy.desiredOutput.mode == VideoOutputMode::SDR) ||
        (color.classification == VideoSourceClassification::HDR10 &&
-        policy.desiredOutput.mode == VideoOutputMode::HDR_PQ)))
-    Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, {},
-        PlayerInfoVideoValueState::NOT_REQUIRED);
+        policy.desiredOutput.mode == VideoOutputMode::HDR_PQ));
+  Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, {},
+      toneMappingNotRequired ? PlayerInfoVideoValueState::NOT_REQUIRED
+                             : PlayerInfoVideoValueState::UNVERIFIED);
 
   const auto outputEncoding = RealizedOutputEncoding(presentation);
   Add(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT,
@@ -483,6 +564,24 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
     Add(hdrRows, PlayerInfoVideoField::FORMAT, sourceFormat);
     if (color.dolbyVision)
     {
+      // Summarize only component facts known for this Dolby Vision source.
+      // FEL/MEL identifies the EL type, not verified output processing.
+      std::string structure;
+      if (color.dolbyVision->baseLayerPresent)
+        structure = "BL";
+      if (color.dolbyVision->enhancementLayerPresent)
+      {
+        std::string enhancement = "EL";
+        if (color.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::REQUIRED)
+          enhancement += " (FEL)";
+        else if (color.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE)
+          enhancement += " (MEL)";
+        structure += (structure.empty() ? "" : " + ") + enhancement;
+      }
+      if (color.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata())
+        structure += (structure.empty() ? "" : " + ") + std::string{"RPU"};
+      Add(hdrRows, PlayerInfoVideoField::STRUCTURE, structure);
+
       Add(hdrRows, PlayerInfoVideoField::HDR_PROFILE,
           "P" + std::to_string(color.dolbyVision->profile));
       if (color.dolbyVision->level != 0)

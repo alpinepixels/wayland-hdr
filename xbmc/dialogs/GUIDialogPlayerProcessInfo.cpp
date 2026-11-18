@@ -39,6 +39,84 @@ constexpr int CONTROL_AUDIO_SOURCE{5563};
 constexpr int CONTROL_AUDIO_OUTPUT{5564};
 constexpr int CONTROL_VIDEO_TECHNICAL{5565};
 
+// The dialog may observe FEL only after a current, structurally identified P7 FEL frame.
+// Do not consume the single capture attempt on an earlier SDR/HDR10/unknown frame.
+bool IsConfirmedFel(const KODI::VIDEO::VideoPresentationInfo& presentation)
+{
+  if (!presentation.IsCurrent())
+    return false;
+
+  const auto& source = presentation.source.color;
+  return source.classification == KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
+         source.dolbyVision && source.dolbyVision->profile == 7 &&
+         source.dolbyVision->baseLayerPresent && source.dolbyVision->enhancementLayerPresent &&
+         source.dolbyVision->residualRequirement ==
+             KODI::VIDEO::DolbyVisionResidualRequirement::REQUIRED &&
+         source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata();
+}
+
+KODI::VIDEO::FelCaptureAuthority CaptureAuthority(
+    const KODI::VIDEO::VideoPresentationInfo& presentation)
+{
+  KODI::VIDEO::FelCaptureAuthority authority;
+  authority.sourceLifetime = VideoSourceLifetimeIdentity::FromPicture(presentation.identity);
+  authority.rendererExecutionGeneration =
+      presentation.rendererCapabilities.rendererExecutionGeneration;
+  authority.rendererPolicyGeneration = presentation.colorPolicy.rendererGeneration;
+  authority.displayGeneration = presentation.colorPolicy.displayGeneration;
+  authority.settingsGeneration = presentation.colorPolicy.settingsGeneration;
+  if (presentation.targetUse)
+    authority.presentationTargetGeneration = presentation.targetUse->targetGeneration.value;
+  return authority;
+}
+
+bool CaptureAuthorityReady(const KODI::VIDEO::FelCaptureAuthority& authority)
+{
+  return authority.sourceLifetime.IsValid() && authority.rendererExecutionGeneration != 0 &&
+         authority.rendererPolicyGeneration != 0 && authority.displayGeneration != 0 &&
+         authority.settingsGeneration != 0;
+}
+
+bool CaptureAuthorityMatches(const KODI::VIDEO::VideoPresentationInfo& presentation,
+                             const KODI::VIDEO::FelCaptureAuthority& authority)
+{
+  if (!presentation.IsCurrent())
+    return false;
+
+  const auto current = CaptureAuthority(presentation);
+  return current.sourceLifetime == authority.sourceLifetime &&
+         current.rendererExecutionGeneration == authority.rendererExecutionGeneration &&
+         current.rendererPolicyGeneration == authority.rendererPolicyGeneration &&
+         current.displayGeneration == authority.displayGeneration &&
+         current.settingsGeneration == authority.settingsGeneration &&
+         (authority.presentationTargetGeneration == 0 ||
+          (presentation.targetUse &&
+           current.presentationTargetGeneration == authority.presentationTargetGeneration));
+}
+
+// Localisation IDs describe only the exact evidence in FelCaptureSnapshot.
+int FelVerificationStatusId(const KODI::VIDEO::FelCaptureSnapshot* capture)
+{
+  if (!capture || capture->outcome == KODI::VIDEO::FelCaptureOutcome::PENDING)
+    return 39283; // Pending
+  if (capture->outcome == KODI::VIDEO::FelCaptureOutcome::INVALIDATED)
+    return 39284; // Capture invalidated
+  const bool exactFelInputsBound =
+      capture->libplaceboInputStatus == "BOUND_TO_EXACT_PRODUCTION_FRAME";
+  const bool exactProductionSubmission =
+      capture->productionTargetStatus == "EXACT_PRODUCTION_TARGET_CONTENT_SUBMISSION_ACCEPTED";
+  if (capture->presentationStatus == "CONFIRMED_EXACT_PRESENTED_FEEDBACK")
+    return exactFelInputsBound && exactProductionSubmission
+               ? 39293 // Exact FEL path reached the presented frame; pixels unverified
+               : 39285; // P7 frame presented; FEL path unverified
+  if (capture->presentationStatus == "DISCARDED_EXACT_FEEDBACK")
+    return 39286; // P7 frame discarded; FEL path unverified
+  if (exactFelInputsBound)
+    return exactProductionSubmission ? 39287 // Submitted, presentation unverified
+                                     : 39288; // Inputs bound, presentation unverified
+  return 39289; // Partial, presentation unverified
+}
+
 std::uint64_t AddFingerprint(std::uint64_t result, std::uint64_t value)
 {
   for (unsigned int i = 0; i < sizeof(value); ++i)
@@ -72,6 +150,8 @@ std::string VideoRowValue(const PlayerInfoVideoRow& row)
       return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(1223);
     case PlayerInfoVideoValueState::NOT_REQUIRED:
       return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39238);
+    case PlayerInfoVideoValueState::UNVERIFIED:
+      return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39292);
   }
   return {};
 }
@@ -139,112 +219,38 @@ void AppendFelCaptureRows(PlayerInfoVideoViewModel& view,
   using KODI::VIDEO::FelCaptureOutcome;
   if (!capture)
   {
-    AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::HDR_PROFILE,
-              "One-shot capture armed; waiting for an exact Profile 7 FEL frame");
     return;
   }
 
   const std::string source = capture->sourceStatus == "UNVERIFIED"
                                  ? "UNVERIFIED • " + capture->terminalReason
                                  : capture->sourceStatus;
-  AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::HDR_PROFILE,
-            source + (capture->picture.IsPresentationAdmissible()
-                          ? " • frame=" + std::to_string(capture->picture.epoch) + ":" +
-                                std::to_string(capture->picture.sequence) + ":" +
-                                std::to_string(capture->picture.timelineGeneration)
-                          : std::string{}));
-  AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::BASE_LAYER,
-            CaptureContributorValue(capture->baseLayer, capture->baseLayerStatus) +
-                (capture->packet.packedAccessUnitObserved || capture->packet.blRpuAccessUnitObserved
-                     ? " • packed/BL-RPU packet=" +
-                           std::to_string(capture->packet.packedStreamId) + "/" +
-                           std::to_string(capture->packet.blRpuStreamId) + " sizes=" +
-                           std::to_string(capture->packet.packedAccessUnitSize) + "/" +
-                           std::to_string(capture->packet.blRpuAccessUnitSize) + " decoder-epochs=" +
-                           std::to_string(capture->packet.packedDecoderEpoch) + "/" +
-                           std::to_string(capture->packet.blRpuDecoderEpoch)
-                     : " • compressed packet facts unavailable"));
-  AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::ENHANCEMENT_LAYER,
-            CaptureContributorValue(capture->enhancementLayer,
-                                    capture->enhancementLayerStatus) +
-                (capture->packet.enhancementAccessUnitObserved
-                     ? " • EL packet=" +
-                           std::to_string(capture->packet.enhancementStreamId) + " size=" +
-                           std::to_string(capture->packet.enhancementAccessUnitSize) +
-                           " decoder-epoch=" +
-                           std::to_string(capture->packet.enhancementDecoderEpoch)
-                     : " • EL compressed packet fact unavailable"));
-  AddFelRow(view.technical, PlayerInfoVideoSection::HDR, PlayerInfoVideoField::RPU,
-            capture->rpuStatus + " • bytes=" + std::to_string(capture->rpuPayloadSize) +
-                (capture->rpuSha256.empty()
-                     ? std::string{}
-                     : " • SHA-256 " + capture->rpuSha256));
-  AddFelRow(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING,
-            PlayerInfoVideoField::PROCESSING,
-            "libplacebo: " + capture->libplaceboInputStatus);
-  AddFelRow(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING,
-            PlayerInfoVideoField::PROCESSING,
-            std::string("Residual: ") +
-                (capture->residualInputActive ? "NLQ active in exact libplacebo input; "
-                                              : "NLQ input UNVERIFIED; ") +
-                capture->residualExecutionStatus);
-  AddFelRow(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING,
-            PlayerInfoVideoField::PROCESSING,
-            "Reconstructed pixels: " + capture->reconstructedPixelStatus);
-  AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
-            PlayerInfoVideoField::RENDER_TARGET,
-            "Production target: " + capture->productionTargetStatus +
-                (capture->renderContextGeneration == 0
-                     ? std::string{}
-                     : " • context=" + std::to_string(capture->renderBackend) + "/" +
-                           std::to_string(capture->renderPhysicalDevice) + "/" +
-                           std::to_string(capture->renderContextGeneration)) +
-                (capture->targetGeneration == 0
-                     ? std::string{}
-                     : " • target-generation " + std::to_string(capture->targetGeneration)) +
-                (capture->targetContentGeneration == 0
-                     ? std::string{}
-                     : " • content-generation " +
-                           std::to_string(capture->targetContentGeneration)) +
-                (capture->workGeneration == 0
-                     ? std::string{}
-                     : " • work-generation " + std::to_string(capture->workGeneration)));
-  AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
-            PlayerInfoVideoField::VIDEO_OUTPUT,
-            "Composition: " + capture->compositionStatus);
-  AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
-            PlayerInfoVideoField::VIDEO_OUTPUT,
-            "Presentation: " + capture->presentationStatus +
-                (capture->feedbackId == 0
-                     ? std::string{}
-                     : " • feedback " + std::to_string(capture->feedbackId)) +
-                (capture->presentationTargetGeneration == 0
-                     ? std::string{}
-                     : " • presentation-target-generation " +
-                           std::to_string(capture->presentationTargetGeneration)) +
-                (capture->nativeAttempt.IsValid()
-                     ? " • surface/swapchain/image/serial=" +
-                           std::to_string(capture->nativeAttempt.surfaceGeneration) + "/" +
-                           std::to_string(capture->nativeAttempt.swapchainGeneration) + "/" +
-                           std::to_string(capture->nativeAttempt.imageGeneration) + "/" +
-                           std::to_string(capture->nativeAttempt.serial)
-                     : std::string{}) +
-                (capture->outputIdentity.IsValid()
-                     ? " • runtime=" + std::to_string(capture->outputIdentity.runtimeOwnerIdentity) +
-                           "/" + std::to_string(capture->outputIdentity.runtimeGeneration) +
-                           " • output-target=" +
-                           std::to_string(capture->outputIdentity.targetGeneration) +
-                           " • image=" + std::to_string(capture->outputIdentity.imageGeneration) +
-                           " • ticket=" +
-                           std::to_string(capture->outputIdentity.workTicketIdentity.value)
-                     : std::string{}));
   if (capture->outcome == FelCaptureOutcome::INVALIDATED)
   {
-    AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
-              PlayerInfoVideoField::VIDEO_OUTPUT,
-              "Capture invalidated: " + capture->terminalReason);
   }
+
+  // Human-readable FEL capture facts. A capture is a historical exact-frame
+  // observation, not a perpetual match to the live scrolling frame number.
+  if (capture->rpuStatus == "VALID_EXACT_FRAME")
+    AddFelRow(view.technical, PlayerInfoVideoSection::HDR,
+              PlayerInfoVideoField::RPU, "Valid · captured frame");
+
+  const bool exactProcessingInput =
+      capture->libplaceboInputStatus == "BOUND_TO_EXACT_PRODUCTION_FRAME";
+  if (exactProcessingInput)
+    AddFelRow(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING,
+              PlayerInfoVideoField::PROCESSING, "libplacebo · captured frame matched");
+  if (exactProcessingInput && capture->residualInputActive)
+    AddFelRow(view.technical, PlayerInfoVideoSection::VIDEO_PROCESSING,
+              PlayerInfoVideoField::PROCESSING, "FEL residual · NLQ active");
+  if (capture->productionTargetStatus == "SUBMISSION_ACCEPTED")
+    AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
+              PlayerInfoVideoField::RENDER_TARGET, "Render submission · Accepted");
+  if (capture->presentationStatus == "CONFIRMED_EXACT_PRESENTED_FEEDBACK")
+    AddFelRow(view.technical, PlayerInfoVideoSection::PRESENTATION,
+              PlayerInfoVideoField::VIDEO_OUTPUT, "Frame presentation · Confirmed");
 }
+
 
 std::uint64_t FingerprintTechnical(
     const std::vector<PlayerInfoVideoSectionModel>& sections)
@@ -283,8 +289,12 @@ std::optional<int> VideoFieldLabel(PlayerInfoVideoField field)
       return 39280;
     case PlayerInfoVideoField::METADATA:
       return 39281;
+    case PlayerInfoVideoField::FEL_VERIFICATION:
+      return 39282;
     case PlayerInfoVideoField::DECODE:
       return 39218;
+    case PlayerInfoVideoField::VIDEO_PIPELINE:
+      return 39294;
     case PlayerInfoVideoField::RENDERER:
       return 39219;
     case PlayerInfoVideoField::PROCESSING:
@@ -499,25 +509,11 @@ void CGUIDialogPlayerProcessInfo::OnInitWindow()
   CGUIDialog::OnInitWindow();
   if (m_felCaptureRequestId != 0)
     KODI::VIDEO::FelVideoCapture::GetInstance().Cancel(m_felCaptureRequestId);
+  m_felCaptureRequestId = 0;
   m_felCaptureSnapshot.reset();
   m_felCaptureAuthority.reset();
-  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
-  const auto presentation = appPlayer ? appPlayer->GetVideoPresentationInfo()
-                                      : KODI::VIDEO::VideoPresentationInfo{};
-  KODI::VIDEO::FelCaptureAuthority authority;
-  if (presentation.IsCurrent())
-  {
-    authority.sourceLifetime = VideoSourceLifetimeIdentity::FromPicture(presentation.identity);
-    authority.rendererExecutionGeneration =
-        presentation.rendererCapabilities.rendererExecutionGeneration;
-    authority.rendererPolicyGeneration = presentation.colorPolicy.rendererGeneration;
-    authority.displayGeneration = presentation.colorPolicy.displayGeneration;
-    authority.settingsGeneration = presentation.colorPolicy.settingsGeneration;
-    if (presentation.targetUse)
-      authority.presentationTargetGeneration = presentation.targetUse->targetGeneration.value;
-  }
-  m_felCaptureAuthority = authority;
-  m_felCaptureRequestId = KODI::VIDEO::FelVideoCapture::GetInstance().Begin(authority);
+  // Arm only when a current P7 FEL presentation and its authority are available.
+  // DoProcess performs that one-shot decision without blocking window opening.
   SetInvalid();
 }
 
@@ -546,32 +542,44 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
   const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
   const auto presentation = appPlayer ? appPlayer->GetVideoPresentationInfo()
                                       : KODI::VIDEO::VideoPresentationInfo{};
+  const bool felSource = IsConfirmedFel(presentation);
+  auto& capture = KODI::VIDEO::FelVideoCapture::GetInstance();
+
+  // One capture per dialog opening. Non-FEL and incomplete source classifications
+  // do not consume the attempt; wait for both FEL and its exact authority.
+  if (felSource && m_felCaptureRequestId == 0)
+  {
+    const auto authority = CaptureAuthority(presentation);
+    if (CaptureAuthorityReady(authority))
+    {
+      m_felCaptureRequestId = capture.Begin(authority);
+      m_felCaptureAuthority = authority;
+    }
+  }
+
   if (m_felCaptureRequestId != 0 && !m_felCaptureSnapshot)
   {
-    if (presentation.IsCurrent() &&
-        (!m_felCaptureAuthority ||
-         VideoSourceLifetimeIdentity::FromPicture(presentation.identity) !=
-             m_felCaptureAuthority->sourceLifetime ||
-         presentation.rendererCapabilities.rendererExecutionGeneration !=
-             m_felCaptureAuthority->rendererExecutionGeneration ||
-         presentation.colorPolicy.rendererGeneration !=
-             m_felCaptureAuthority->rendererPolicyGeneration ||
-         presentation.colorPolicy.displayGeneration != m_felCaptureAuthority->displayGeneration ||
-         presentation.colorPolicy.settingsGeneration != m_felCaptureAuthority->settingsGeneration ||
-         (m_felCaptureAuthority->presentationTargetGeneration != 0 &&
-          (!presentation.targetUse ||
-           presentation.targetUse->targetGeneration.value !=
-               m_felCaptureAuthority->presentationTargetGeneration))))
+    // Cancel only this dialog's request when an observed current presentation
+    // changes generation. A temporary no-current gap is not a generation change.
+    if (presentation.IsCurrent() && m_felCaptureAuthority &&
+        !CaptureAuthorityMatches(presentation, *m_felCaptureAuthority))
     {
-      KODI::VIDEO::FelVideoCapture::GetInstance().Invalidate(
-          0, 0, "PLAYBACK_OR_RENDERER_GENERATION_CHANGED_BEFORE_CAPTURE_COMPLETED");
+      capture.Cancel(m_felCaptureRequestId);
+      m_felCaptureAuthority.reset();
     }
-    m_felCaptureSnapshot =
-        KODI::VIDEO::FelVideoCapture::GetInstance().GetSnapshot(m_felCaptureRequestId);
+    m_felCaptureSnapshot = capture.GetSnapshot(m_felCaptureRequestId);
   }
+
   RefreshVideoState(presentation);
-  AppendFelCaptureRows(m_videoRefresh.viewModel,
-                       m_felCaptureSnapshot.get());
+  if (felSource)
+  {
+    const bool sameAuthority = m_felCaptureAuthority &&
+                               CaptureAuthorityMatches(presentation, *m_felCaptureAuthority);
+    const auto* evidence = sameAuthority ? m_felCaptureSnapshot.get() : nullptr;
+
+    if (sameAuthority && m_felCaptureRequestId != 0)
+      AppendFelCaptureRows(m_videoRefresh.viewModel, evidence);
+  }
 
   std::optional<KODI::AUDIO::AudioPresentationInfo> audioPresentation;
   if (auto* activeAE = CServiceBroker::GetActiveAE())
