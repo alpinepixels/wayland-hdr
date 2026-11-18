@@ -156,11 +156,47 @@ MakeWaylandAuthoritativeSdrUnsetOutputIdentity(const WaylandSdrUnsetOutputQualif
          SameActivationAuthorization(left.authorization, right.authorization);
 }
 
+// Owner-sourced proof of an SDR unset that actually completed. This is never
+// constructed by the logical-model commit or by the Media Info observer.
+struct WaylandSdrCommittedPhysicalCompletion
+{
+  uint64_t ticketId{0};
+  WaylandActivationMutationOutcome outcome{WaylandActivationMutationOutcome::INVALID};
+  uint64_t surfaceMailboxRequestGeneration{0};
+  uint64_t surfaceLifetimeToken{0};
+  uint64_t outputLifetimeGeneration{0};
+  uint64_t bindingGeneration{0};
+  PresentationSurfaceIdentity surface;
+  KODI::WINDOWING::PresentationDrawableGeneration drawable;
+  std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> presentedTarget;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return ticketId != 0 &&
+           outcome == WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS &&
+           surfaceMailboxRequestGeneration != 0 && surfaceLifetimeToken != 0 &&
+           outputLifetimeGeneration != 0 && bindingGeneration != 0 &&
+           surface.IsValid() && drawable.IsValid() &&
+           (!presentedTarget ||
+            (presentedTarget->IsValid() &&
+             presentedTarget->targetIdentity.surface == surface &&
+             presentedTarget->targetIdentity.drawable == drawable &&
+             presentedTarget->targetIdentity.output.surfaceEncoding ==
+                 KODI::VIDEO::OutputSurfaceEncoding::SDR));
+  }
+};
+
 struct WaylandAuthoritativeActiveOutputSnapshot
 {
   WaylandAuthoritativeActiveOutputIdentity identity;
   WaylandAuthoritativeActiveOutputState state{
       WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE};
+  // Observed only from the coordinator-owned active physical resource (or a
+  // committed SDR unset), never copied from the requested output policy.
+  std::optional<KODI::VIDEO::OutputSurfaceEncoding> committedEncoding{};
+  // Present only when CommitSdrTransition installed this physical SDR state.
+  // Replaced or revoked atomically with m_current, not separately cached.
+  std::optional<WaylandSdrCommittedPhysicalCompletion> sdrPhysicalCompletion{};
 
   [[nodiscard]] bool IsValid() const
   {
@@ -633,7 +669,37 @@ public:
   [[nodiscard]] std::optional<WaylandAuthoritativeActiveOutputSnapshot> GetSnapshot() const
   {
     std::scoped_lock lock(m_mutex);
-    return m_current;
+    if (!m_current)
+      return std::nullopt;
+
+    auto observation = *m_current;
+    // Never trust externally submitted logical-model snapshot encoding.
+    // The physical coordinator alone determines reportable colour output.
+    observation.committedEncoding.reset();
+    if (!observation.IsValid())
+      return observation;
+    if (observation.identity.IsSdrUnset())
+    {
+      const auto& proof = observation.sdrPhysicalCompletion;
+      const auto& id = observation.identity;
+      if (proof && proof->IsValid() &&
+          proof->surfaceMailboxRequestGeneration == id.surfaceMailboxRequestGeneration &&
+          proof->surfaceLifetimeToken == id.surfaceLifetimeToken &&
+          proof->outputLifetimeGeneration == id.outputLifetimeGeneration &&
+          proof->bindingGeneration == id.bindingGeneration)
+        observation.committedEncoding = KODI::VIDEO::OutputSurfaceEncoding::SDR;
+    }
+    else if (observation.identity.IsImageDescription() && m_activePhysical &&
+             m_activePhysicalPreparation &&
+             m_activePhysical->GetPreparedResourceGeneration() ==
+                 observation.identity.GetPreparedResourceGeneration())
+    {
+      // The immutable preparation was transferred alongside this exact
+      // physical handle on authoritative commit. Equivalent successors retain
+      // the same handle and physical description, not a new requested policy.
+      observation.committedEncoding = m_activePhysicalPreparation->parameters.encoding;
+    }
+    return observation;
   }
 
   // The coordinator is the sole production output owner. This platform-neutral
@@ -1124,9 +1190,26 @@ public:
       return {WaylandSdrTransitionCommitStatus::STALE, false};
     }
 
-    const WaylandAuthoritativeActiveOutputSnapshot sdrSnapshot{
-        MakeWaylandAuthoritativeSdrUnsetOutputIdentity(lease.qualification.desired),
+    const auto& desired = lease.qualification.desired;
+    WaylandSdrCommittedPhysicalCompletion physicalProof;
+    physicalProof.ticketId = evidence.ticketId;
+    physicalProof.outcome = evidence.outcome;
+    physicalProof.surfaceMailboxRequestGeneration = desired.surfaceMailboxRequestGeneration;
+    physicalProof.surfaceLifetimeToken = desired.surfaceLifetimeToken;
+    physicalProof.outputLifetimeGeneration = desired.outputLifetimeGeneration;
+    physicalProof.bindingGeneration = desired.bindingGeneration;
+    physicalProof.surface = desired.surfaceIdentity;
+    physicalProof.drawable = desired.drawable;
+    if (presented)
+      physicalProof.presentedTarget = KODI::VIDEO::PresentationTargetUseCorrelation{
+          presented->targetGeneration, presented->targetIdentity};
+    // Observation is fail-closed, but an invalid optional Media Info proof must
+    // NEVER change the existing native commit's admission or result.
+    WaylandAuthoritativeActiveOutputSnapshot sdrSnapshot{
+        MakeWaylandAuthoritativeSdrUnsetOutputIdentity(desired),
         WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE};
+    if (physicalProof.IsValid())
+      sdrSnapshot.sdrPhysicalCompletion = physicalProof;
     bool retirementAttemptRequired{false};
     if (m_activePhysical)
     {
@@ -1625,6 +1708,9 @@ public:
     m_restorationLease.reset();
     m_supersessionDivergence.reset();
     m_current = candidate;
+    // This old logical-model test hook cannot establish native completion.
+    m_current->sdrPhysicalCompletion.reset();
+    m_current->committedEncoding.reset();
     return replacing ? WaylandActiveOutputCommitStatus::REPLACED
                      : WaylandActiveOutputCommitStatus::INSTALLED;
   }
