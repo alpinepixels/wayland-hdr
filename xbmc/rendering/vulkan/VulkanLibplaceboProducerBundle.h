@@ -304,6 +304,8 @@ private:
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_work;
   std::optional<::VideoPictureIdentity> m_source;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_workTicket{};
+  // Exact render-work evidence; cleared with the producer transaction.
+  std::optional<bool> m_qualifiedRpuRenderInputAttached{};
   std::optional<KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservation> m_targetReservation;
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_revokedCompletedWork;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity m_signalEnvelopePolicy;

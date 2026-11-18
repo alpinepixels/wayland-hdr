@@ -37,6 +37,9 @@ struct VulkanCompletedVideoTarget
   // Present only for a colour-qualified Bob field output. The decoded source
   // identity remains unchanged; this distinguishes its two rendered samples.
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
+  // Qualified libplacebo render-input observation; not physical presentation.
+  // nullopt means the producer had no trustworthy execution observation.
+  std::optional<bool> qualifiedRpuRenderInputAttached{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -122,6 +125,9 @@ struct VulkanCompletedVideoTargetView
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity signalEnvelopePolicy;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
+  // Qualified libplacebo render-input observation; not physical presentation.
+  // nullopt means the producer had no trustworthy execution observation.
+  std::optional<bool> qualifiedRpuRenderInputAttached{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -158,6 +164,7 @@ struct VulkanCompletedVideoTargetView
           target.consumerLayout, target.executionContext, target.source, target.targetGeneration,
           target.imageGeneration, target.usage, target.color, target.referenceWhiteIsSdr,
           target.alphaOpaque, target.signalEnvelope, target.signalEnvelopePolicy,
-          target.workTicket, target.fieldOutputOperation};
+          target.workTicket, target.fieldOutputOperation,
+          target.qualifiedRpuRenderInputAttached};
 }
 } // namespace KODI::RENDERING::VULKAN

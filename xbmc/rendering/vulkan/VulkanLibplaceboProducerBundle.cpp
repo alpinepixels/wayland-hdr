@@ -784,6 +784,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       return result;
     }
 
+
     // Reuse the layered presentation lease already used by standalone
     // libplacebo. The lease identity is the exact decoded EL packet sequence
     // and its decoder epoch, distinct from the BL presentation/slot identity.
@@ -1328,6 +1329,14 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=TARGET_COMMIT success=true");
   m_targetReservation = targetReservation;
   m_work = render.work;
+  m_qualifiedRpuRenderInputAttached.reset();
+  if (render.status == LibplaceboOperationStatus::SUCCESS && render.completion)
+  {
+    if (render.dolbyVisionInput == LibplaceboDolbyVisionInputEvidence::ATTACHED)
+      m_qualifiedRpuRenderInputAttached = true;
+    else if (render.dolbyVisionInput == LibplaceboDolbyVisionInputEvidence::ABSENT)
+      m_qualifiedRpuRenderInputAttached = false;
+  }
   m_source = picture.identity;
   m_workTicket = execution.contributors.presentationWorkTicket;
   if (picture.vulkanDecodedPicture)
@@ -1968,6 +1977,7 @@ void VulkanLibplaceboProducerBundle::ClearCompletedTransaction() noexcept
   m_work.reset();
   m_source.reset();
   m_workTicket.reset();
+  m_qualifiedRpuRenderInputAttached.reset();
   m_targetReservation.reset();
   m_revokedCompletedWork.reset();
   m_pendingReconcileDiagnosticPolls = 0;
@@ -2328,7 +2338,8 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInter
             : KODI::VIDEO::LinearSignalEnvelope::Unknown(
                   color, target.Descriptor().identity.targetGeneration),
         m_signalEnvelopePolicy,
-        workTicket};
+        workTicket,
+        m_qualifiedRpuRenderInputAttached};
     static_cast<void>(completion);
     if (preparationSnapshot)
     {

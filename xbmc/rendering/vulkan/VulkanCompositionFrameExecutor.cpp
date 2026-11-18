@@ -166,6 +166,20 @@ VulkanCompletedVideoTargetView VulkanCompositionFrameExecutor::VideoReadView() c
                                                   : VulkanCompletedVideoTargetView{};
 }
 
+std::optional<bool> VulkanCompositionFrameExecutor::QualifiedRpuInputForCurrentVideoRead() const noexcept
+{
+  if (!IsVideoCompositionMode(m_input.compositionMode) || !HasVideoReadLease() ||
+      !m_input.workTicket || !m_input.workTicket->IsValid())
+    return std::nullopt;
+  const auto view = VideoReadView();
+  if (!view.IsStructurallyValid() || view.source != m_input.source ||
+      view.workTicket != m_input.workTicket ||
+      view.executionContext != m_executionContext ||
+      view.fieldOutputOperation != m_input.fieldOutputOperation)
+    return std::nullopt;
+  return view.qualifiedRpuRenderInputAttached;
+}
+
 VulkanCompletedVideoTargetReadStatus VulkanCompositionFrameExecutor::MarkVideoReadPending(
     const VulkanCompletionToken& token) noexcept
 {
@@ -208,6 +222,7 @@ void VulkanCompositionFrameExecutor::ReleasePreIssue() noexcept
   m_guiLease.reset();
   m_videoLease.reset();
   m_preparationVideoLease.reset();
+  m_submittedQualifiedRpuRenderInputAttached.reset();
 }
 
 bool AbortRecording(VulkanCommandPool& commandPool,
@@ -230,6 +245,7 @@ void VulkanCompositionFrameExecutor::ContainIssued() noexcept
   m_outputLease.reset();
   m_videoLease.reset();
   m_preparationVideoLease.reset();
+  m_submittedQualifiedRpuRenderInputAttached.reset();
   m_state = VulkanCompositionFrameStatus::CONTAINED;
 }
 
@@ -364,6 +380,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   }
 
   m_input = std::move(input);
+  m_submittedQualifiedRpuRenderInputAttached.reset();
   if (HasGuiCompositionInput(m_input.compositionMode))
   {
     m_guiIdentity = m_input.guiLease.Identity();
@@ -857,6 +874,9 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     }
   }
 
+  // A video read may cease to be readable once its GPU dependency is marked pending.
+  // Snapshot exact render-input evidence while the admitted lease is still readable.
+  m_submittedQualifiedRpuRenderInputAttached = QualifiedRpuInputForCurrentVideoRead();
   if (IsVideoCompositionMode(m_input.compositionMode) &&
       MarkVideoReadPending(m_token) != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
   {
@@ -1009,7 +1029,8 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
                                                          m_input.workTicket, m_token,
                                                          m_completionDependency,
                                                          m_guiContentIdentity,
-                                                         m_input.fieldOutputOperation});
+                                                         m_input.fieldOutputOperation,
+                                                         m_submittedQualifiedRpuRenderInputAttached});
     m_outputLease.reset();
   }
   m_guiLease.reset();
@@ -1086,7 +1107,8 @@ VulkanCompositionFrameExecutor::TakePendingVideoGui() noexcept
                                          m_input.mode, true, true,
                                          m_compositionSignalEnvelope, m_input.source,
                                          m_input.workTicket, m_token, m_completionDependency,
-                                         m_guiContentIdentity, m_input.fieldOutputOperation};
+                                         m_guiContentIdentity, m_input.fieldOutputOperation,
+                                         m_submittedQualifiedRpuRenderInputAttached};
   m_outputLease.reset();
   if (!pending.IsValid())
   {
@@ -1114,7 +1136,8 @@ VulkanCompositionFrameExecutor::TakePendingGuiOnly() noexcept
                                          m_input.mode, m_input.guiReferenceWhiteIsSdr,
                                          m_input.guiPremultipliedAlpha,
                                          m_compositionSignalEnvelope, std::nullopt, std::nullopt,
-                                         m_token, m_completionDependency, m_guiContentIdentity};
+                                         m_token, m_completionDependency, m_guiContentIdentity,
+                                         std::nullopt, std::nullopt};
   m_outputLease.reset();
   if (!pending.IsValid())
   {
@@ -1142,6 +1165,7 @@ bool VulkanCompositionFrameExecutor::RearmForNextFrame() noexcept
   m_recording = {};
   m_completionDependency = {};
   m_input = {};
+  m_submittedQualifiedRpuRenderInputAttached.reset();
   m_guiIdentity = {};
   m_guiContentIdentity.reset();
   m_outputIdentity = {};

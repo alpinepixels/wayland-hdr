@@ -281,7 +281,8 @@ TEST(VulkanCompletedVideoTargetPublicationTest, PublishesExactPoolTargetAndIsIde
   Complete(fixture, *reservation.target, work);
 
   VulkanCompletedVideoTargetPublication publication;
-  const auto candidate = Candidate(fixture, *reservation.target, work);
+  auto candidate = Candidate(fixture, *reservation.target, work);
+  candidate.qualifiedRpuRenderInputAttached = true;
   EXPECT_EQ(publication.Publish(fixture.pool, *reservation.target, candidate,
                                 VideoSourceLifetimeIdentity::FromPicture(fixture.source)),
             VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
@@ -289,6 +290,8 @@ TEST(VulkanCompletedVideoTargetPublicationTest, PublishesExactPoolTargetAndIsIde
   EXPECT_EQ(publication.Current()->image, Image);
   EXPECT_EQ(publication.Current()->consumerImageView, View);
   EXPECT_EQ(publication.Current()->consumerLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  ASSERT_TRUE(publication.Current()->qualifiedRpuRenderInputAttached.has_value());
+  EXPECT_TRUE(*publication.Current()->qualifiedRpuRenderInputAttached);
   EXPECT_EQ(publication.Publish(fixture.pool, *reservation.target, candidate,
                                 VideoSourceLifetimeIdentity::FromPicture(fixture.source)),
             VulkanCompletedVideoTargetPublicationStatus::ALREADY_CURRENT);
@@ -895,6 +898,9 @@ TEST(VulkanCompletedVideoTargetPublicationTest, StableReadIsRetainedAndReconcile
   ASSERT_EQ(publication.AcquireStableRead(Context(), fixture.source, *completion, lease),
             VulkanCompletedVideoTargetReadStatus::ACQUIRED);
   EXPECT_EQ(lease.View().image, Image);
+  // No execution witness was supplied for this independent target; absence
+  // must remain unobserved rather than being promoted to base-layer-only.
+  EXPECT_FALSE(lease.View().qualifiedRpuRenderInputAttached.has_value());
   VulkanCompletionToken token;
   ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
   ASSERT_EQ(lease.MarkReadPending(token), VulkanCompletedVideoTargetReadStatus::ACQUIRED);

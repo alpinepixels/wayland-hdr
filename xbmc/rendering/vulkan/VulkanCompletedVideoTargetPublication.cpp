@@ -267,7 +267,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
                                        candidate.producerCompletion,
                                        candidate.signalEnvelopePolicy,
                                        candidate.workTicket,
-                                       candidate.work.fieldRealization.outputOperation};
+                                       candidate.work.fieldRealization.outputOperation,
+                                       candidate.qualifiedRpuRenderInputAttached};
   if (!completed.IsStructurallyValid())
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
   if (!pool.PromoteStable(candidate.work,
@@ -383,7 +384,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
                                        candidate.producerCompletion,
                                        candidate.signalEnvelopePolicy,
                                        candidate.workTicket,
-                                       candidate.work.fieldRealization.outputOperation};
+                                       candidate.work.fieldRealization.outputOperation,
+                                       candidate.qualifiedRpuRenderInputAttached};
   if (!completed.IsStructurallyValid())
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
   m_retained.push_back({completed, candidate.work, &pool});
@@ -717,7 +719,8 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
                                       candidate.producerCompletion,
                                       candidate.signalEnvelopePolicy,
                                       candidate.workTicket,
-                                      candidate.work.fieldRealization.outputOperation};
+                                      candidate.work.fieldRealization.outputOperation,
+                                      candidate.qualifiedRpuRenderInputAttached};
   if (!prepared.IsStructurallyValid())
   {
     static_cast<void>(targetLease.Cancel());

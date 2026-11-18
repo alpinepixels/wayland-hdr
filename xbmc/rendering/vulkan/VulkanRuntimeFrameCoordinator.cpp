@@ -1690,7 +1690,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
         completed.referenceWhiteIsSdr, completed.alphaPremultiplied,
         completed.signalEnvelope, completed.videoSourceIdentity, completed.workTicket,
         completed.producerCompletion, completed.producerDependency,
-        completed.guiContentIdentity, completed.fieldOutputOperation};
+        completed.guiContentIdentity, completed.fieldOutputOperation,
+        completed.qualifiedRpuRenderInputAttached};
     if (!pending.IsValid())
       return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
     m_compositionTarget.reset();
