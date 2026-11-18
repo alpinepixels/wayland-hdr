@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanLibplaceboProducerBundle.h"
 
+#include "cores/VideoPlayer/FelVideoCapture.h"
 #include "cores/VideoPlayer/QualifiedLayeredSourceInputs.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/QualifiedLayeredPresentationResources.h"
@@ -784,6 +785,15 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       return result;
     }
 
+    // P2: Observe only the exact FEL primary/enhancement/RPU contributor set,
+    // before either decoded owner can be consumed by the importer. The capture
+    // is one-shot and performs no pixel reads; without an armed request its
+    // initial atomic guard makes this a no-op for normal playback.
+    if (KODI::VIDEO::FelVideoCapture::GetInstance().ObserveQualifiedPicture(
+            picture, execution, *request))
+      CLog::Log(LOGINFO, "MEDIAINFO-O3A FEL picture-selected source={}:{}:{}",
+                picture.identity.epoch, picture.identity.sequence,
+                picture.identity.timelineGeneration);
 
     // Reuse the layered presentation lease already used by standalone
     // libplacebo. The lease identity is the exact decoded EL packet sequence
@@ -1339,6 +1349,18 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   }
   m_source = picture.identity;
   m_workTicket = execution.contributors.presentationWorkTicket;
+  if (mandatoryFel)
+  {
+    // P4: The target-pool commit is accepted and the exact work identity is
+    // now retained. P3 is observed separately by the shared libplacebo executor;
+    // neither this call nor the work result implies GPU completion or pixels.
+    const bool submitted = render.status == LibplaceboOperationStatus::SUCCESS &&
+                           render.completion.has_value();
+    KODI::VIDEO::FelVideoCapture::GetInstance().ObserveRenderResult(
+        picture.identity, targetReservation.target->Descriptor().identity.targetGeneration,
+        render.work.workGeneration, "production-target", submitted,
+        submitted ? nullptr : "VULKAN_RENDER_SUBMISSION_NOT_CONFIRMED");
+  }
   if (picture.vulkanDecodedPicture)
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGINFO,
