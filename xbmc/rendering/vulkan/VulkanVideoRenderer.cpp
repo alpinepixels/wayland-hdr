@@ -538,11 +538,22 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   if (!SameOutputState(request.desiredOutput, acknowledgement.output))
     return reject(RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE,
                   "OUTPUT_SIGNAL_MISMATCH");
-  if (request.disposition != PolicyDisposition::SUPPORTED ||
-      request.execution != ColorExecutionDisposition::QUALIFIED ||
-      request.safeFallbackExecution != SafeFallbackExecution::NONE ||
+  // The same two qualified colour-processor shapes the shared libplacebo
+  // contract and the GL executors admit: exact qualified execution, or a
+  // policy-authorised safe fallback that is itself qualified processing.
+  // Which operations are admissible stays with the operation arms below.
+  const bool exactQualified = request.disposition == PolicyDisposition::SUPPORTED &&
+                              request.execution == ColorExecutionDisposition::QUALIFIED &&
+                              request.safeFallbackExecution == SafeFallbackExecution::NONE;
+  const bool qualifiedFallback =
+      request.disposition == PolicyDisposition::SAFE_FALLBACK &&
+      request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+      request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING;
+  if ((!exactQualified && !qualifiedFallback) ||
       request.processing.path != ProcessingPath::COLOR_PROCESSOR)
-    return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
+    return reject(request.execution == ColorExecutionDisposition::SAFE_FALLBACK
+                      ? RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED
+                      : RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
                   "QUALIFIED_PROCESSING_UNSUPPORTED");
   const bool hdr10ToPq =
       request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
@@ -562,6 +573,17 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       request.processing.dynamicMetadata == DynamicMetadataMode::PROCESS &&
       request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
       KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability() == Hdr10PlusCapability::PROCESS &&
+      KODI::VIDEO::LIBPLACEBO::IsS082Hdr10PlusOrHlgProcessingAdmitted(request);
+  // HLG-to-PQ is owned by the shared libplacebo S082 contract, which the GL
+  // executors and this graph's producer already execute. It covers both a
+  // plain HLG source (exact) and an HLG-compatible Dolby Vision base layer
+  // (qualified safe fallback); do not restate its source or processing shape
+  // here. Only the PQ target is admitted: this executor does not yet own an
+  // HLG-to-SDR operation, and GetColorCapabilities() advertises exactly this.
+  const bool hlgToPq =
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+      request.processing.toneMap == ToneMapMode::HLG_TO_PQ &&
       KODI::VIDEO::LIBPLACEBO::IsS082Hdr10PlusOrHlgProcessingAdmitted(request);
   const bool sdrToPqReferenceWhite =
       request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
@@ -592,11 +614,18 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
       graph->DolbyVisionCapability() == DolbyVisionProcessingCapability::RESIDUAL_FEL &&
       KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(request);
-  if (!hdr10ToPq && !hdr10PlusToPq && !sdrToPqReferenceWhite &&
+  // A qualified safe fallback is admitted only by an arm that proves its
+  // fallback operation through the shared contract.
+  if (qualifiedFallback && !hlgToPq)
+    return reject(RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED,
+                  "QUALIFIED_FALLBACK_ROUTE_UNSUPPORTED");
+  if (!hdr10ToPq && !hdr10PlusToPq && !hlgToPq && !sdrToPqReferenceWhite &&
       !dolbyVisionReshapeToPq && !dolbyVisionFelToPq)
     return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
                   request.source.classification == VideoSourceClassification::SDR
                       ? "SDR_TO_PQ_REFERENCE_WHITE_ROUTE_UNSUPPORTED"
+                  : request.source.classification == VideoSourceClassification::HLG
+                      ? "HLG_PQ_ROUTE_UNSUPPORTED"
                       : "HDR10_PQ_ROUTE_UNSUPPORTED");
 
   KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
@@ -608,7 +637,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
       request.handle.ToString(), request.rendererGeneration, request.rendererExecutionGeneration,
       acknowledgement.runtimeGeneration,
       acknowledgement.outputPolicy ? acknowledgement.outputPolicy->generation : 0);
-  return {RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
+  return {qualifiedFallback ? RendererQualifiedExecutionDisposition::AUTHORIZED_SAFE_FALLBACK
+                            : RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
           RendererQualifiedExecutionRejection::NONE, request.identity, request.handle,
           request.rendererGeneration, request.rendererExecutionGeneration, std::nullopt,
           std::nullopt};
@@ -981,6 +1011,15 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
       graph->SupportsSoftwareImport(), graph->SupportsHardwareImport(),
       graph->SupportsFieldAwareExecution());
   capabilities.renderTargetMode = graph->Producer().ColorMode();
+  // HLG-to-PQ needs the imported linear-composition execution that PQ output
+  // processing uses. HLG-to-SDR is not an operation of this executor yet.
+  capabilities.hlg =
+      (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
+       capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
+              capabilities.renderTargetMode ==
+                  KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT
+          ? KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ
+          : KODI::VIDEO::HlgProcessingCapability::NONE;
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
   capabilities.dolbyVision = graph->DolbyVisionCapability();
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();

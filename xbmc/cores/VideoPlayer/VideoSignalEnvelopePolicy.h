@@ -680,10 +680,17 @@ ResolveLibplaceboPqOutputDomainSignalEnvelopePolicy(
   const auto& processing = request.processing;
 
   diagnostics.routeEligibilityEvaluated = true;
+  // Both qualified colour-processor shapes produce the same PQ output domain:
+  // exact qualified execution and a policy-authorised qualified-processing
+  // safe fallback (for example an HLG-compatible Dolby Vision base layer).
+  // A direct-presentation fallback is not a processing operation.
   diagnostics.routeAuthorizedProcessingOperation =
-      request.execution == ColorExecutionDisposition::QUALIFIED &&
-      request.disposition == PolicyDisposition::SUPPORTED &&
-      request.safeFallbackExecution == SafeFallbackExecution::NONE &&
+      ((request.execution == ColorExecutionDisposition::QUALIFIED &&
+        request.disposition == PolicyDisposition::SUPPORTED &&
+        request.safeFallbackExecution == SafeFallbackExecution::NONE) ||
+       (request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+        request.disposition == PolicyDisposition::SAFE_FALLBACK &&
+        request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING)) &&
       processing.path == ProcessingPath::COLOR_PROCESSOR &&
       IsVideoColorProcessingStateValid(processing);
   diagnostics.routeRequiredDynamicMetadataValid =
