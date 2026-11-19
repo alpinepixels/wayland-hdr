@@ -27,6 +27,7 @@
 #include "settings/SettingsComponent.h"
 #include "threads/SingleLock.h"
 #include "utils/ColorUtils.h"
+#include "utils/FlightRecorder.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 #include "utils/XMLUtils.h"
@@ -37,6 +38,22 @@
 #include <ranges>
 
 using namespace KODI;
+
+namespace
+{
+// Diagnostic only (GUI_NAVIGATION flight profile): which control the window
+// believes owns keyboard focus, and how it got there.
+std::string DescribeFocusControl(const CGUIControl* control)
+{
+  if (!control)
+    return "none";
+  const CGUIControl* parent = control->GetParentControl();
+  return StringUtils::Format("{}:type={}:parent={}:visible={}:canFocus={}:hasFocus={}",
+                             control->GetID(), static_cast<int>(control->GetControlType()),
+                             parent ? parent->GetID() : -1, control->IsVisible(),
+                             control->CanFocus(), control->HasFocus());
+}
+} // namespace
 
 bool CGUIWindow::icompare::operator()(const std::string &s1, const std::string &s2) const
 {
@@ -433,6 +450,13 @@ bool CGUIWindow::OnAction(const CAction &action)
     return EVENT_RESULT_UNHANDLED != OnMouseAction(action);
 
   CGUIControl *focusedControl = GetFocusedControl();
+  const bool traceFocus = UTILS::FlightGuiNavigationSnapshotTraceEnabled();
+  if (traceFocus)
+    CLog::Log(LOGINFO,
+              "GUI-FOCUS-DIAG stage=ACTION_ENTRY window={} action={} focused={} "
+              "windowFocusedId={} defaultControl={}",
+              GetID(), action.GetID(), DescribeFocusControl(focusedControl), m_focusedControl,
+              m_defaultControl);
      if (focusedControl)
      {
     while (focusedControl && focusedControl != this)
@@ -460,12 +484,31 @@ bool CGUIWindow::OnAction(const CAction &action)
   }
     else
   {
-    // no control has focus?
-    // set focus to the default control then
-    CGUIMessage msg(GUI_MSG_SETFOCUS, GetID(), GetID(), m_defaultControl);
-    OnMessage(msg);
+    // No control has focus, for example because the pointer moved off the
+    // focused control onto something that cannot take focus. Restore it in the
+    // order CGUIControlGroup's GUI_MSG_SETFOCUS already owns: the last focused
+    // control, then the default control, then any focusable control. The
+    // default alone is not enough: a media window's default view (50) can be
+    // hidden by the active view type, leaving the keyboard with nothing to drive.
+    int restoreControl = 0;
+    if (!m_defaultAlways && m_focusedControl && GetFirstFocusableControl(m_focusedControl))
+      restoreControl = m_focusedControl;
+    else if (m_defaultControl && GetFirstFocusableControl(m_defaultControl))
+      restoreControl = m_defaultControl;
+    else if (const CGUIControl* const anyFocusable = GetFirstFocusableControl(0))
+      restoreControl = anyFocusable->GetID();
+    if (restoreControl)
+    {
+      CGUIMessage msg(GUI_MSG_SETFOCUS, GetID(), restoreControl);
+      OnMessage(msg);
+    }
 
     focusedControl = GetFocusedControl();
+    if (traceFocus)
+      CLog::Log(LOGINFO,
+                "GUI-FOCUS-DIAG stage=DEFAULT_FOCUS_RESTORE window={} action={} target={} "
+                "focused={}",
+                GetID(), action.GetID(), restoreControl, DescribeFocusControl(focusedControl));
     
     while (focusedControl && focusedControl != this)
     {
@@ -512,6 +555,10 @@ bool CGUIWindow::OnAction(const CAction &action)
       break;
   }
 
+  if (traceFocus)
+    CLog::Log(LOGINFO,
+              "GUI-FOCUS-DIAG stage=ACTION_UNHANDLED window={} action={} focused={}", GetID(),
+              action.GetID(), DescribeFocusControl(GetFocusedControl()));
   return false;
 }
 
@@ -548,9 +595,32 @@ EVENT_RESULT CGUIWindow::OnMouseAction(const CAction &action)
     }
   }
 
+  const bool traceFocus = UTILS::FlightGuiNavigationSnapshotTraceEnabled();
+  const CGUIControl* const focusBefore = traceFocus ? GetFocusedControl() : nullptr;
+
   UnfocusFromPoint(mousePoint);
 
-  return SendMouseEvent(mousePoint, event);
+  const CGUIControl* const focusAfterUnfocus = traceFocus ? GetFocusedControl() : nullptr;
+  if (traceFocus && focusAfterUnfocus != focusBefore)
+    CLog::Log(LOGINFO,
+              "GUI-FOCUS-DIAG stage=MOUSE_UNFOCUS window={} action={} point={:.0f},{:.0f} "
+              "before={} after={}",
+              GetID(), action.GetID(), mousePoint.x, mousePoint.y,
+              DescribeFocusControl(focusBefore), DescribeFocusControl(focusAfterUnfocus));
+
+  const EVENT_RESULT result = SendMouseEvent(mousePoint, event);
+
+  if (traceFocus)
+  {
+    const CGUIControl* const focusAfterEvent = GetFocusedControl();
+    if (focusAfterEvent != focusAfterUnfocus)
+      CLog::Log(LOGINFO,
+                "GUI-FOCUS-DIAG stage=MOUSE_FOCUS window={} action={} point={:.0f},{:.0f} "
+                "result={} before={} after={}",
+                GetID(), action.GetID(), mousePoint.x, mousePoint.y, static_cast<int>(result),
+                DescribeFocusControl(focusAfterUnfocus), DescribeFocusControl(focusAfterEvent));
+  }
+  return result;
 }
 
 EVENT_RESULT CGUIWindow::OnMouseEvent(const CPoint& point, const MOUSE::CMouseEvent& event)
