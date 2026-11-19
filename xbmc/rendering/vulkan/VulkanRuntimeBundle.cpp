@@ -742,6 +742,23 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
     return false;
 
   ProgressNativeFrame(NativeFrameProgressMode::DRAIN);
+
+  // A queued VIDEO_GUI preparation belongs to a producer ticket that final shutdown has revoked:
+  // no frame will ever adopt it. Retire it through the same owner path as video-graph detach,
+  // which reconciles any submitted preparation through its exact GPU completion before
+  // releasing the completed composition lease. Without this, a prepared frame that was never
+  // adopted keeps its composition target COMPLETE and the runtime never becomes quiescent.
+  if (m_finalShutdownGuiRetirementAuthorized && !m_physicalSuccessorGuiHandoffAuthorized &&
+      m_frameCoordinator && m_frameCoordinator->HasQueuedVideoGuiTransaction())
+  {
+    const auto retired = m_frameCoordinator->ProgressQueuedVideoGuiPreparationForDetach();
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-FINAL-SHUTDOWN-VIDEO-PREPARATION owner={} runtimeGeneration={} result={}",
+        m_ownerInstanceIdentity.value, m_generation,
+        retired == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ? "RETIRED" : "WAITING");
+  }
+
   // After all *accepted* GPU and native consumers are terminal, an unpresented
   // current GUI content lease is no longer usable on final shutdown. It otherwise
   // keeps the GUI graph non-quiescent and drives the controller into terminal
