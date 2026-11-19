@@ -3,6 +3,7 @@
 
 #include "VulkanGuiFrameBridge.h"
 
+#include "cores/VideoPlayer/VideoRenderers/OverlayRendererVulkan.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 
 #include "guilib/GUIFontTTFVulkan.h"
@@ -85,6 +86,9 @@ CRenderSystemVulkan::PrepareHostActivation(VulkanRuntimeBundle& bundle,
     prepared.maxTextureSize = capabilities.maxTextureSize;
     prepared.textureRegistration = CGUITextureVulkan::PrepareRegistration();
     prepared.fontFactory = CGUIFontTTFVulkan::PrepareFactory();
+    // Subtitles and the debug OSD are GUI producers too: draw them through
+    // the same Vulkan GUI path instead of the compiled-in GL overlay backend.
+    prepared.overlayFactory = OVERLAY::PrepareVulkanOverlayFactory();
     if (bridge)
       prepared.drawSink = [this, bridge](const GUITextureDrawItem& item)
       { SubmitGuiTextureDrawItem(item, *bridge); };
@@ -113,6 +117,7 @@ void CRenderSystemVulkan::CommitHostActivation(HostActivationTicket ticket) noex
 
   CGUITextureVulkan::CommitRegistration(std::move(prepared.textureRegistration));
   CGUIFontTTFVulkan::CommitFactory(std::move(prepared.fontFactory));
+  OVERLAY::COverlay::RegisterFactory(std::move(prepared.overlayFactory));
   if (prepared.bundle)
     prepared.bundle->CommitPreparedActivation();
   m_bundle = prepared.bundle;

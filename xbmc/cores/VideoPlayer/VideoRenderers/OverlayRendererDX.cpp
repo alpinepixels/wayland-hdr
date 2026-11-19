@@ -61,7 +61,7 @@ static bool LoadTexture(int width, int height, int stride
   return true;
 }
 
-std::shared_ptr<COverlay> COverlay::Create(ASS_Image* images, float width, float height)
+std::shared_ptr<COverlay> COverlay::CreateCompiled(ASS_Image* images, float width, float height)
 {
   return std::make_shared<COverlayQuadsDX>(images, width, height);
 }
@@ -206,7 +206,7 @@ void COverlayQuadsDX::Render(SRenderState &state)
   pGUIShader->RestoreBuffers();
 }
 
-std::shared_ptr<COverlay> COverlay::Create(const CDVDOverlayImage& o, CRect& rSource)
+std::shared_ptr<COverlay> COverlay::CreateCompiled(const CDVDOverlayImage& o, CRect& rSource)
 {
   return std::make_shared<COverlayImageDX>(o, rSource);
 }
@@ -284,7 +284,7 @@ COverlayImageDX::COverlayImageDX(const CDVDOverlayImage& o, CRect& rSource)
   }
 }
 
-std::shared_ptr<COverlay> COverlay::Create(const CDVDOverlaySpu& o)
+std::shared_ptr<COverlay> COverlay::CreateCompiled(const CDVDOverlaySpu& o)
 {
   return std::make_shared<COverlayImageDX>(o);
 }

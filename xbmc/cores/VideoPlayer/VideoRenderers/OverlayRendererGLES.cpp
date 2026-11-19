@@ -138,7 +138,7 @@ static void LoadTexture(GLenum target,
   *v = (GLfloat)height / height2;
 }
 
-std::shared_ptr<COverlay> COverlay::Create(const CDVDOverlayImage& o, CRect& rSource)
+std::shared_ptr<COverlay> COverlay::CreateCompiled(const CDVDOverlayImage& o, CRect& rSource)
 {
   return std::make_shared<COverlayTextureGLES>(o, rSource);
 }
@@ -242,7 +242,7 @@ COverlayTextureGLES::COverlayTextureGLES(const CDVDOverlayImage& o, CRect& rSour
   }
 }
 
-std::shared_ptr<COverlay> COverlay::Create(const CDVDOverlaySpu& o)
+std::shared_ptr<COverlay> COverlay::CreateCompiled(const CDVDOverlaySpu& o)
 {
   return std::make_shared<COverlayTextureGLES>(o);
 }
@@ -276,7 +276,7 @@ COverlayTextureGLES::COverlayTextureGLES(const CDVDOverlaySpu& o)
   m_pma = !!USE_PREMULTIPLIED_ALPHA;
 }
 
-std::shared_ptr<COverlay> COverlay::Create(ASS_Image* images, float width, float height)
+std::shared_ptr<COverlay> COverlay::CreateCompiled(ASS_Image* images, float width, float height)
 {
   return std::make_shared<COverlayGlyphGLES>(images, width, height);
 }

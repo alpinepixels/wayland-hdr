@@ -10,6 +10,7 @@
 #pragma once
 
 #include "BaseRenderer.h"
+#include "OverlayRendererFactory.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
 #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
 #include "settings/SubtitlesSettings.h"
@@ -56,6 +57,16 @@ namespace OVERLAY {
     static std::shared_ptr<COverlay> Create(const CDVDOverlaySpu& o);
     static std::shared_ptr<COverlay> Create(ASS_Image* images, float width, float height);
 
+    using Factory = COverlayFactory;
+
+    /*!
+     * \brief Register the overlay constructors of the render system drawing the GUI.
+     *  Used, like CGUITexture::Register and CGUIFontTTF::RegisterFactory, by a
+     *  render system whose GUI is not drawn by the compiled-in backend.
+     */
+    static void RegisterFactory(Factory factory) noexcept;
+    static void ClearFactory() noexcept;
+
     COverlay();
     virtual ~COverlay();
 
@@ -99,6 +110,14 @@ namespace OVERLAY {
      * \return True if the ratio refer to a 4/3 resolution, otherwise false
      */
     bool IsSquareResolution(float resRatio) { return resRatio > 1.22f && resRatio < 1.34f; }
+
+  private:
+    // The compiled-in backend (GL, GLES or DX), used when no complete factory is registered.
+    static std::shared_ptr<COverlay> CreateCompiled(const CDVDOverlayImage& o, CRect& rSource);
+    static std::shared_ptr<COverlay> CreateCompiled(const CDVDOverlaySpu& o);
+    static std::shared_ptr<COverlay> CreateCompiled(ASS_Image* images, float width, float height);
+
+    static Factory m_factory;
   };
 
   class CRenderer : public Observer

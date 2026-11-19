@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanRuntimeBundle.h"
+#include "cores/VideoPlayer/VideoRenderers/OverlayRendererFactory.h"
 #include "guilib/GUITextureVulkan.h"
 #include "rendering/RenderSystem.h"
 
@@ -113,6 +114,7 @@ private:
     CGUITextureVulkan::DrawSink drawSink;
     CGUITextureVulkan::Registration textureRegistration;
     std::function<CGUIFontTTF*(const std::string&)> fontFactory;
+    OVERLAY::COverlayFactory overlayFactory;
     CRenderManager* renderManager{};
     VIDEOPLAYER::RendererCreationContext rendererContext;
     std::string vendor;

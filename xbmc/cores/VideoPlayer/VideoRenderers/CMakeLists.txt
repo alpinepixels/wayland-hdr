@@ -2,6 +2,7 @@ set(SOURCES BaseRenderer.cpp
             ColorManager.cpp
             OverlayRenderer.cpp
             OverlayRendererUtil.cpp
+            OverlayRendererVulkan.cpp
             PresentationScheduler.cpp
             PresentationTimingSnapshot.cpp
             RenderCapture.cpp
@@ -16,7 +17,9 @@ set(HEADERS BaseRenderer.h
             ColorManager.h
             DebugInfo.h
             OverlayRenderer.h
+            OverlayRendererFactory.h
             OverlayRendererUtil.h
+            OverlayRendererVulkan.h
             PresentationScheduler.h
             PresentationCadenceTrace.h
             PresentationTimingSnapshot.h

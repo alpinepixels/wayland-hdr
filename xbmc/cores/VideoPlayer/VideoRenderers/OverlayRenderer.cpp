@@ -46,6 +46,34 @@ COverlay::COverlay()
 
 COverlay::~COverlay() = default;
 
+COverlay::Factory COverlay::m_factory;
+
+void COverlay::RegisterFactory(Factory factory) noexcept
+{
+  m_factory = std::move(factory);
+}
+
+void COverlay::ClearFactory() noexcept
+{
+  m_factory = {};
+}
+
+std::shared_ptr<COverlay> COverlay::Create(const CDVDOverlayImage& o, CRect& rSource)
+{
+  return m_factory.IsComplete() ? m_factory.image(o, rSource) : CreateCompiled(o, rSource);
+}
+
+std::shared_ptr<COverlay> COverlay::Create(const CDVDOverlaySpu& o)
+{
+  return m_factory.IsComplete() ? m_factory.spu(o) : CreateCompiled(o);
+}
+
+std::shared_ptr<COverlay> COverlay::Create(ASS_Image* images, float width, float height)
+{
+  return m_factory.IsComplete() ? m_factory.libass(images, width, height)
+                                : CreateCompiled(images, width, height);
+}
+
 void OVERLAY::MarkDirty()
 {
   CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
