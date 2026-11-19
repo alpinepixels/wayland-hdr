@@ -698,9 +698,23 @@ void CPythonInvoker::onExecutionDone()
   {
     CLog::Log(LOGDEBUG, "{}({}, {})", __FUNCTION__, GetId(), m_sourceFile);
 
+    // Shutdown diagnostics: wall time of each teardown step. Measurement only; logged under
+    // the "shutdown" debug log component, so it is silent unless that component is enabled.
+    auto stepStart = std::chrono::steady_clock::now();
+    const auto timedStep = [&](const char* step)
+    {
+      const auto now = std::chrono::steady_clock::now();
+      CLog::Log(LOGINFO, LOGSHUTDOWN, "PYTHON-TEARDOWN({}, {}) step={} ms={}", GetId(), m_sourceFile,
+                step,
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - stepStart).count());
+      stepStart = now;
+    };
+
     PyEval_RestoreThread(m_threadState);
+    timedStep("acquire-gil");
 
     onDeinitialization();
+    timedStep("deinitialization");
 
     // Clear any lingering Python error state early, so it cannot affect
     // the garbage collection or module dictionary clearing below.
@@ -708,6 +722,7 @@ void CPythonInvoker::onExecutionDone()
 
     // Force a full GC cycle unconditionally before teardown.
     PyGC_Collect();
+    timedStep("gc-before-clear");
 
     // Pre-clear all module dictionaries before calling Py_EndInterpreter.
     // This ensures SWIG destructors fire cleanly while the interpreter
@@ -716,15 +731,18 @@ void CPythonInvoker::onExecutionDone()
     PyObject* modules = PyImport_GetModuleDict();
     if (modules)
       PyDict_Clear(modules);
+    timedStep("clear-modules");
 
     // Collect any objects that became unreachable after dict clearing.
     PyGC_Collect();
+    timedStep("gc-after-clear");
 
     // Clear any Python error that may have been set by finalizers or
     // the previous GC, to avoid debug asserts inside Py_EndInterpreter.
     PyErr_Clear();
 
     Py_EndInterpreter(m_threadState);
+    timedStep("end-interpreter");
 
     // If objects remain, log them. The language hook is still registered,
     // so destructor callbacks during cleanup unregister from this hook,

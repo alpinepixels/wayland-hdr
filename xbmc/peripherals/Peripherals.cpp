@@ -18,6 +18,7 @@
 #include "bus/PeripheralBus.h"
 #include "bus/PeripheralBusUSB.h"
 
+#include <chrono>
 #include <mutex>
 #include <utility>
 #if defined(TARGET_ANDROID)
@@ -75,6 +76,24 @@ using namespace KODI;
 using namespace JOYSTICK;
 using namespace PERIPHERALS;
 using namespace XFILE;
+
+namespace
+{
+// Shutdown diagnostics: wall time of one stop step, logged so a single shutdown shows which
+// owner the time belongs to. Measurement only; it never changes the order or waits. Logged
+// under the "shutdown" debug log component, so it is silent unless that component is enabled.
+template<typename Step>
+void TimedShutdownStep(const char* stage, const char* subject, Step&& step)
+{
+  const auto start = std::chrono::steady_clock::now();
+  step();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  CLog::Log(LOGINFO, LOGSHUTDOWN, "SHUTDOWN-TIMING stage={} subject={} ms={}", stage, subject,
+            elapsed);
+}
+} // namespace
 
 CPeripherals::CPeripherals(CInputManager& inputManager,
                            GAME::CControllerManager& controllerProfiles)
@@ -153,7 +172,7 @@ void CPeripherals::Clear()
 {
   CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
 
-  m_eventScanner->Stop();
+  TimedShutdownStep("peripherals/event-scanner", "", [&] { m_eventScanner->Stop(); });
 
   // avoid deadlocks by copying all busses into a temporary variable and destroying them from there
   std::vector<PeripheralBusPtr> busses;
@@ -165,7 +184,13 @@ void CPeripherals::Clear()
   }
 
   for (const auto& bus : busses)
-    bus->Clear();
+    TimedShutdownStep("peripherals/bus", PeripheralTypeTranslator::BusTypeToString(bus->Type()),
+                      [&] { bus->Clear(); });
+  for (auto& bus : busses)
+  {
+    const char* const type = PeripheralTypeTranslator::BusTypeToString(bus->Type());
+    TimedShutdownStep("peripherals/bus-release", type, [&] { bus.reset(); });
+  }
   busses.clear();
 
   {

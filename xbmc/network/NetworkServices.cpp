@@ -84,6 +84,23 @@ using namespace UPNP;
 
 using KODI::MESSAGING::HELPERS::DialogResponse;
 
+namespace
+{
+// Shutdown diagnostics: wall time of one stop step, logged so a single shutdown shows which
+// owner the time belongs to. Measurement only; it never changes the order or waits. Logged
+// under the "shutdown" debug log component, so it is silent unless that component is enabled.
+template<typename Step>
+void TimedShutdownStep(const char* stage, Step&& step)
+{
+  const auto start = std::chrono::steady_clock::now();
+  step();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  CLog::Log(LOGINFO, LOGSHUTDOWN, "SHUTDOWN-TIMING stage={} ms={}", stage, elapsed);
+}
+} // namespace
+
 CNetworkServices::CNetworkServices()
 #ifdef HAS_WEB_SERVER
   : m_webserver(*new CWebServer),
@@ -588,17 +605,22 @@ void CNetworkServices::Stop(bool bWait)
 {
   if (bWait)
   {
-    StopUPnP(bWait);
-    StopZeroconf();
-    StopWebserver();
-    StopRss();
+    TimedShutdownStep("network/upnp", [&] { StopUPnP(bWait); });
+    TimedShutdownStep("network/zeroconf", [&] { StopZeroconf(); });
+    TimedShutdownStep("network/webserver", [&] { StopWebserver(); });
+    TimedShutdownStep("network/rss", [&] { StopRss(); });
   }
 
-  StopEventServer(bWait, false);
-  StopJSONRPCServer(bWait);
-  StopAirPlayServer(bWait);
-  StopAirTunesServer(bWait);
-  StopWSDiscovery();
+  TimedShutdownStep(bWait ? "network/eventserver/wait" : "network/eventserver/signal",
+                    [&] { StopEventServer(bWait, false); });
+  TimedShutdownStep(bWait ? "network/jsonrpc/wait" : "network/jsonrpc/signal",
+                    [&] { StopJSONRPCServer(bWait); });
+  TimedShutdownStep(bWait ? "network/airplay/wait" : "network/airplay/signal",
+                    [&] { StopAirPlayServer(bWait); });
+  TimedShutdownStep(bWait ? "network/airtunes/wait" : "network/airtunes/signal",
+                    [&] { StopAirTunesServer(bWait); });
+  TimedShutdownStep(bWait ? "network/wsdiscovery/wait" : "network/wsdiscovery/signal",
+                    [&] { StopWSDiscovery(); });
 }
 
 bool CNetworkServices::StartServer(enum ESERVERS server, bool start)

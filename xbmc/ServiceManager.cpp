@@ -49,9 +49,27 @@
 #include "utils/log.h"
 #include "weather/WeatherManager.h"
 
+#include <chrono>
 #include <memory>
 
 using namespace KODI;
+
+namespace
+{
+// Shutdown diagnostics: wall time of one stop step, logged so a single shutdown shows which
+// owner the time belongs to. Measurement only; it never changes the order or waits. Logged
+// under the "shutdown" debug log component, so it is silent unless that component is enabled.
+template<typename Step>
+void TimedShutdownStep(const char* stage, Step&& step)
+{
+  const auto start = std::chrono::steady_clock::now();
+  step();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  CLog::Log(LOGINFO, LOGSHUTDOWN, "SHUTDOWN-TIMING stage={} ms={}", stage, elapsed);
+}
+} // namespace
 
 CServiceManager::CServiceManager()
   : m_fileExtensionProvider(std::make_unique<CFileExtensionProvider>())
@@ -255,17 +273,22 @@ void CServiceManager::DeinitStageThree()
 
   init_level = 2;
 #if !defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
-  m_DetectDVDType->StopThread();
-  m_DetectDVDType.reset();
+  TimedShutdownStep("service-manager/detect-dvd", [&] {
+    m_DetectDVDType->StopThread();
+    m_DetectDVDType.reset();
+  });
 #endif
-  m_playerCoreFactory.reset();
-  m_PVRManager->Deinit();
-  m_contextMenuManager->Deinit();
-  m_gameServices->Deinitialize();
-  m_gameServices.reset();
-  m_peripherals->Clear();
+  TimedShutdownStep("service-manager/player-core-factory", [&] { m_playerCoreFactory.reset(); });
+  TimedShutdownStep("service-manager/pvr", [&] { m_PVRManager->Deinit(); });
+  TimedShutdownStep("service-manager/context-menu", [&] { m_contextMenuManager->Deinit(); });
+  TimedShutdownStep("service-manager/game-services", [&] {
+    m_gameServices->Deinitialize();
+    m_gameServices.reset();
+  });
+  TimedShutdownStep("service-manager/peripherals", [&] { m_peripherals->Clear(); });
 
-  m_Platform->DeinitStageThree();
+  TimedShutdownStep("service-manager/platform-stage-three",
+                    [&] { m_Platform->DeinitStageThree(); });
 }
 
 void CServiceManager::DeinitStageTwo()

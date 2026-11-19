@@ -2468,6 +2468,7 @@ int CApplication::Run()
     iterationSpan.SetResult(m_bStop ? 0 : 1);
   }
 
+  CLog::Log(LOGINFO, LOGSHUTDOWN, "SHUTDOWN-TIMING stage=run-loop-exited");
   if (!Cleanup())
   {
     // A window-system quiescence failure leaves it as the last owner able to
@@ -2482,33 +2483,56 @@ int CApplication::Run()
   return m_ExitCode;
 }
 
+namespace
+{
+// Shutdown diagnostics: wall time of one stop step, logged so a single shutdown shows which
+// owner the time belongs to. Measurement only; it never changes the order or waits. Logged
+// under the "shutdown" debug log component, so it is silent unless that component is enabled.
+template<typename Step>
+void TimedShutdownStep(const char* stage, Step&& step)
+{
+  const auto start = std::chrono::steady_clock::now();
+  step();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  CLog::Log(LOGINFO, LOGSHUTDOWN, "SHUTDOWN-TIMING stage={} ms={}", stage, elapsed);
+}
+} // namespace
+
 bool CApplication::Cleanup()
 {
   try
   {
-    ResetCurrentItem();
-    StopPlaying();
+    TimedShutdownStep("cleanup/reset-current-item", [&] { ResetCurrentItem(); });
+    TimedShutdownStep("cleanup/stop-playing", [&] { StopPlaying(); });
 
     if (m_ServiceManager)
-      m_ServiceManager->DeinitStageThree();
+      TimedShutdownStep("cleanup/service-manager-stage-three",
+                        [&] { m_ServiceManager->DeinitStageThree(); });
 
 #ifdef HAVE_LIBBLURAY
-    CServiceBroker::UnregisterBlurayDiscCache();
+    TimedShutdownStep("cleanup/bluray-disc-cache",
+                      [&] { CServiceBroker::UnregisterBlurayDiscCache(); });
 #endif
 
-    CServiceBroker::UnregisterSpeechRecognition();
+    TimedShutdownStep("cleanup/speech-recognition",
+                      [&] { CServiceBroker::UnregisterSpeechRecognition(); });
 
     CLog::Log(LOGINFO, "unload skin");
-    GetComponent<CApplicationSkinHandling>()->UnloadSkin();
+    TimedShutdownStep("cleanup/unload-skin",
+                      [&] { GetComponent<CApplicationSkinHandling>()->UnloadSkin(); });
 
-    CServiceBroker::UnregisterTextureCache();
+    TimedShutdownStep("cleanup/texture-cache", [&] { CServiceBroker::UnregisterTextureCache(); });
 
-    CServiceBroker::UnregisterCaptureService();
+    TimedShutdownStep("cleanup/capture-service",
+                      [&] { CServiceBroker::UnregisterCaptureService(); });
 
     // stop all remaining scripts; must be done after skin has been unloaded,
     // not before some windows still need it when deinitializing during skin
     // unloading
-    CScriptInvocationManager::GetInstance().Uninitialize();
+    TimedShutdownStep("cleanup/script-invocation-uninitialize",
+                      [&] { CScriptInvocationManager::GetInstance().Uninitialize(); });
 
     const auto appPower = GetComponent<CApplicationPowerHandling>();
     appPower->m_globalScreensaverInhibitor.Release();
@@ -2518,11 +2542,13 @@ bool CApplication::Cleanup()
     // including windows queued for deferred deletion, before tearing down
     // the render system or native window they depend on.
     if (m_pGUI)
-      m_pGUI->GetWindowManager().DestroyWindows();
+      TimedShutdownStep("cleanup/destroy-windows",
+                        [&] { m_pGUI->GetWindowManager().DestroyWindows(); });
 
     CRenderSystemBase* renderSystem = CServiceBroker::GetRenderSystem();
     if (renderSystem)
-      renderSystem->DestroyRenderSystem();
+      TimedShutdownStep("cleanup/destroy-render-system",
+                        [&] { renderSystem->DestroyRenderSystem(); });
 
     CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
     if (winSystem)
@@ -2531,7 +2557,10 @@ bool CApplication::Cleanup()
       // context is still current. DestroyWindow() may unbind/destroy the
       // drawable, so give the backend one fail-closed preparation boundary
       // before that execution authority disappears.
-      if (!winSystem->PrepareWindowSystemDestruction())
+      bool windowSystemPrepared = false;
+      TimedShutdownStep("cleanup/prepare-window-system-destruction",
+                        [&] { windowSystemPrepared = winSystem->PrepareWindowSystemDestruction(); });
+      if (!windowSystemPrepared)
       {
         KODI_VULKAN_DIAGNOSTIC_LOG(
             LOGERROR,
@@ -2545,7 +2574,10 @@ bool CApplication::Cleanup()
         m_systemNeutralOutputCompletionLedger->CancelPending();
       winSystem->SetSystemNeutralOutputCompletionLedger({});
 
-      if (!winSystem->DestroyWindow())
+      bool windowDestroyed = false;
+      TimedShutdownStep("cleanup/destroy-window",
+                        [&] { windowDestroyed = winSystem->DestroyWindow(); });
+      if (!windowDestroyed)
       {
         KODI_VULKAN_DIAGNOSTIC_LOG(
             LOGERROR, "APPLICATION-QUIESCENCE window destruction left unresolved physical work");
@@ -2562,16 +2594,19 @@ bool CApplication::Cleanup()
     //  shown are no real leaks, as parts of the app
     //  are still allocated.
 
-    CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Clear();
-    CLangCodeExpander::Clear();
-    g_charsetConverter.clear();
-    g_directoryCache.Clear();
-    //CServiceBroker::GetInputManager().ClearKeymaps(); //! @todo
-    CEventServer::RemoveInstance();
-    CServiceBroker::GetPlaylistPlayer().Clear();
+    TimedShutdownStep("cleanup/unload-sections", [&] {
+      CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Clear();
+      CLangCodeExpander::Clear();
+      g_charsetConverter.clear();
+      g_directoryCache.Clear();
+      //CServiceBroker::GetInputManager().ClearKeymaps(); //! @todo
+      CEventServer::RemoveInstance();
+      CServiceBroker::GetPlaylistPlayer().Clear();
+    });
 
     if (m_ServiceManager)
-      m_ServiceManager->DeinitStageTwo();
+      TimedShutdownStep("cleanup/service-manager-stage-two",
+                        [&] { m_ServiceManager->DeinitStageTwo(); });
 
 #ifdef TARGET_POSIX
     CXHandle::DumpObjectTracker();
@@ -2588,13 +2623,18 @@ bool CApplication::Cleanup()
 
     if (m_pGUI)
     {
-      m_pGUI->Deinit();
-      m_pGUI.reset();
+      TimedShutdownStep("cleanup/gui-deinit", [&] {
+        m_pGUI->Deinit();
+        m_pGUI.reset();
+      });
     }
 
     if (winSystem)
     {
-      if (!winSystem->DestroyWindowSystem())
+      bool windowSystemDestroyed = false;
+      TimedShutdownStep("cleanup/destroy-window-system",
+                        [&] { windowSystemDestroyed = winSystem->DestroyWindowSystem(); });
+      if (!windowSystemDestroyed)
       {
         KODI_VULKAN_DIAGNOSTIC_LOG(
             LOGERROR,
@@ -2609,24 +2649,30 @@ bool CApplication::Cleanup()
     // Cleanup was called more than once on exit during my tests
     if (m_ServiceManager)
     {
-      m_ServiceManager->DeinitStageOne();
-      m_ServiceManager.reset();
+      TimedShutdownStep("cleanup/service-manager-stage-one", [&] {
+        m_ServiceManager->DeinitStageOne();
+        m_ServiceManager.reset();
+      });
     }
 
-    CServiceBroker::UnregisterDNSNameCache();
+    TimedShutdownStep("cleanup/final-services", [&] {
+      CServiceBroker::UnregisterDNSNameCache();
+      CServiceBroker::UnregisterKeyboardLayoutManager();
+      CServiceBroker::UnregisterAppMessenger();
+    });
 
-    CServiceBroker::UnregisterKeyboardLayoutManager();
+    TimedShutdownStep("cleanup/announcement-manager", [&] {
+      CServiceBroker::UnregisterAnnouncementManager();
+      m_pAnnouncementManager->Deinitialize();
+      m_pAnnouncementManager.reset();
+    });
 
-    CServiceBroker::UnregisterAppMessenger();
+    TimedShutdownStep("cleanup/job-manager", [&] {
+      CServiceBroker::UnregisterJobManager();
+      CServiceBroker::UnregisterCPUInfo();
+    });
 
-    CServiceBroker::UnregisterAnnouncementManager();
-    m_pAnnouncementManager->Deinitialize();
-    m_pAnnouncementManager.reset();
-
-    CServiceBroker::UnregisterJobManager();
-    CServiceBroker::UnregisterCPUInfo();
-
-    UnregisterSettings();
+    TimedShutdownStep("cleanup/settings", [&] { UnregisterSettings(); });
 
     m_bInitializing = true;
 
@@ -2638,6 +2684,7 @@ bool CApplication::Cleanup()
     return false;
   }
 }
+
 
 bool CApplication::Stop(int exitCode)
 {
@@ -2655,7 +2702,7 @@ bool CApplication::Stop(int exitCode)
 
   CLog::Log(LOGINFO, "Stopping player");
   const auto appPlayer = GetComponent<CApplicationPlayer>();
-  appPlayer->ClosePlayer();
+  TimedShutdownStep("app/close-player", [&] { appPlayer->ClosePlayer(); });
 
   {
     // close inbound port
@@ -2679,12 +2726,16 @@ bool CApplication::Stop(int exitCode)
 
     CVariant vExitCode(CVariant::VariantTypeObject);
     vExitCode["exitcode"] = exitCode;
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnQuit", vExitCode);
+    TimedShutdownStep("app/announce-quit", [&] {
+      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnQuit",
+                                                         vExitCode);
+    });
 
     // Abort any active screensaver
-    GetComponent<CApplicationPowerHandling>()->WakeUpScreenSaverAndDPMS();
+    TimedShutdownStep("app/wake-screensaver",
+                      [&] { GetComponent<CApplicationPowerHandling>()->WakeUpScreenSaverAndDPMS(); });
 
-    g_alarmClock.StopThread();
+    TimedShutdownStep("app/alarm-clock", [&] { g_alarmClock.StopThread(); });
 
     CLog::Log(LOGINFO, "Storing total System Uptime");
     g_sysinfo.SetTotalUptime(g_sysinfo.GetTotalUptime() +
@@ -2695,7 +2746,8 @@ bool CApplication::Stop(int exitCode)
             CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetSettingsFile()))
     {
       CLog::Log(LOGINFO, "Saving settings");
-      CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+      TimedShutdownStep("app/save-settings",
+                        [&] { CServiceBroker::GetSettingsComponent()->GetSettings()->Save(); });
     }
     else
       CLog::Log(LOGINFO, "Not saving settings (settings.xml is not present)");
@@ -2708,28 +2760,32 @@ bool CApplication::Stop(int exitCode)
     {
       auto skin = gui->GetSkinInfo();
       if (skin)
-        skin->SaveSettings();
+        TimedShutdownStep("app/save-skin-settings", [&] { skin->SaveSettings(); });
     }
 
     m_bStop = true;
     // Add this here to keep the same ordering behaviour for now
     // Needs cleaning up
-    CServiceBroker::GetAppMessenger()->Stop();
+    TimedShutdownStep("app/messenger-stop", [&] { CServiceBroker::GetAppMessenger()->Stop(); });
     m_AppFocused = false;
     m_ExitCode = exitCode;
     CLog::Log(LOGINFO, "Stopping all");
 
     // Stop scanning before the job manager is cancelled below
     // otherwise scans underway are not stopped
-    CMusicLibraryQueue::GetInstance().CancelAllJobs();
-    CVideoLibraryQueue::GetInstance().CancelAllJobs();
+    TimedShutdownStep("app/library-jobs", [&] {
+      CMusicLibraryQueue::GetInstance().CancelAllJobs();
+      CVideoLibraryQueue::GetInstance().CancelAllJobs();
+    });
 
     // cancel any jobs from the jobmanager
-    CServiceBroker::GetJobManager()->CancelJobs();
+    TimedShutdownStep("app/job-manager-cancel", [&] { CServiceBroker::GetJobManager()->CancelJobs(); });
 
-    CServiceBroker::GetAppMessenger()->Cleanup();
+    TimedShutdownStep("app/messenger-cleanup", [&] { CServiceBroker::GetAppMessenger()->Cleanup(); });
 
-    m_ServiceManager->GetNetwork().NetworkMessage(CNetworkBase::SERVICES_DOWN, 0);
+    TimedShutdownStep("app/network-services-down", [&] {
+      m_ServiceManager->GetNetwork().NetworkMessage(CNetworkBase::SERVICES_DOWN, 0);
+    });
 
 #ifdef HAS_ZEROCONF
     if (CZeroconfBrowser::IsInstantiated())
@@ -2740,11 +2796,13 @@ bool CApplication::Stop(int exitCode)
     }
 #endif
 
-    for (const auto& vfsAddon : CServiceBroker::GetVFSAddonCache().GetAddonInstances())
-      vfsAddon->DisconnectAll();
+    TimedShutdownStep("app/vfs-addons-disconnect", [&] {
+      for (const auto& vfsAddon : CServiceBroker::GetVFSAddonCache().GetAddonInstances())
+        vfsAddon->DisconnectAll();
+    });
 
 #if defined(TARGET_POSIX) && defined(HAS_FILESYSTEM_SMB)
-    smb.Deinit();
+    TimedShutdownStep("app/smb-deinit", [&] { smb.Deinit(); });
 #endif
 
     {
@@ -2758,10 +2816,11 @@ bool CApplication::Stop(int exitCode)
         admitScriptThreads.emplace(winSystem->GetGfxContext());
 
       // Stop services before unloading Python
-      CServiceBroker::GetServiceAddons().Stop();
+      TimedShutdownStep("app/service-addons", [&] { CServiceBroker::GetServiceAddons().Stop(); });
 
       // Stop any other python scripts that may be looping waiting for monitor.abortRequested()
-      CScriptInvocationManager::GetInstance().StopRunningScripts();
+      TimedShutdownStep("app/running-scripts",
+                        [&] { CScriptInvocationManager::GetInstance().StopRunningScripts(); });
     }
 
     // unregister action listeners
@@ -2773,9 +2832,11 @@ bool CApplication::Stop(int exitCode)
       gui->GetAudioManager().DeInitialize();
 
     // shutdown the AudioEngine
-    CServiceBroker::UnregisterAE();
-    m_pActiveAE->Shutdown();
-    m_pActiveAE.reset();
+    TimedShutdownStep("app/audio-engine", [&] {
+      CServiceBroker::UnregisterAE();
+      m_pActiveAE->Shutdown();
+      m_pActiveAE.reset();
+    });
 
     CLog::Log(LOGINFO, "Application stopped");
   }

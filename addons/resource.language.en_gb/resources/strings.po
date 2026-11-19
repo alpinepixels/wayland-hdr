@@ -24658,7 +24658,11 @@ msgctxt "#39138"
 msgid "The amount of artwork automatically selected - [Maximum] all local images and remote art; [Basic] save space on limited devices or when using a simple skin; [Custom] configured by user for detailed control; [None] no art"
 msgstr ""
 
-#empty string with id 39139
+#. Label for component level debug logging setting
+#: xbmc/utils/log.cpp
+msgctxt "#39139"
+msgid "Verbose logging for the [B]Shutdown[/B] component"
+msgstr ""
 
 #. Value of setting with label #39137 "Artwork level"
 #: system/settings/settings.xml
