@@ -192,6 +192,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 
 #include <tinyxml.h>
@@ -2078,7 +2079,11 @@ int CApplication::Run()
   std::chrono::time_point<std::chrono::steady_clock> lastFrameTime;
   std::chrono::milliseconds frameTime;
   const unsigned int noRenderFrameTime = 15; // Simulates ~66fps
-  const auto appWakePort = m_pMsgHandling;
+  // Borrow, do not share: m_pMsgHandling lives for the whole application, and
+  // Stop() (reached from a message handled inside this loop) waits until it is
+  // the port's only owner. A shared copy here made that wait always run to its
+  // one-second timeout and log "CAppPort still in use".
+  CApplicationMessageHandling* const appWakePort = m_pMsgHandling.get();
 
   CFileItemList& playlist = CServiceBroker::GetAppParams()->GetPlaylist();
   if (playlist.Size() > 0)
@@ -2742,11 +2747,22 @@ bool CApplication::Stop(int exitCode)
     smb.Deinit();
 #endif
 
-    // Stop services before unloading Python
-    CServiceBroker::GetServiceAddons().Stop();
+    {
+      // Admit script threads to the GUI while stopping them. The frame-move guard was released
+      // above, but this owner still holds the graphics context from the iteration that handled
+      // the quit message. A script blocked on it in its last GUI call (a window property or an
+      // info label) cannot reach its abort check, so the stop below would wait on a thread that
+      // is waiting on this one. Process() and StopPlaying() admit them the same way.
+      std::optional<CSingleExit> admitScriptThreads;
+      if (CWinSystemBase* const winSystem = CServiceBroker::GetWinSystem())
+        admitScriptThreads.emplace(winSystem->GetGfxContext());
 
-    // Stop any other python scripts that may be looping waiting for monitor.abortRequested()
-    CScriptInvocationManager::GetInstance().StopRunningScripts();
+      // Stop services before unloading Python
+      CServiceBroker::GetServiceAddons().Stop();
+
+      // Stop any other python scripts that may be looping waiting for monitor.abortRequested()
+      CScriptInvocationManager::GetInstance().StopRunningScripts();
+    }
 
     // unregister action listeners
     const auto appListener = GetComponent<CApplicationActionListeners>();
