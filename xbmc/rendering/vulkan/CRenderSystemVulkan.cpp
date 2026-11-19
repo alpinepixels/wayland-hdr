@@ -35,6 +35,8 @@ bool CRenderSystemVulkan::AttachRuntimeBundle(VulkanRuntimeBundle& bundle) noexc
   m_RenderVersion = caps.version;
   m_RenderVersionMajor = static_cast<int>(caps.versionMajor);
   m_RenderVersionMinor = static_cast<int>(caps.versionMinor);
+  if (m_maxTextureSize != caps.maxTextureSize)
+    CLog::Log(LOGINFO, "Vulkan: Maximum texture size: {}", caps.maxTextureSize);
   m_maxTextureSize = caps.maxTextureSize;
   return true;
 }
@@ -134,6 +136,8 @@ void CRenderSystemVulkan::CommitHostActivation(HostActivationTicket ticket) noex
   m_RenderVersion = std::move(prepared.version);
   m_RenderVersionMajor = prepared.versionMajor;
   m_RenderVersionMinor = prepared.versionMinor;
+  if (m_maxTextureSize != prepared.maxTextureSize)
+    CLog::Log(LOGINFO, "Vulkan: Maximum texture size: {}", prepared.maxTextureSize);
   m_maxTextureSize = prepared.maxTextureSize;
   m_bRenderCreated = true;
   m_state = {};
@@ -196,6 +200,8 @@ bool CRenderSystemVulkan::InitRenderSystem()
   m_RenderVersion = caps.version;
   m_RenderVersionMajor = static_cast<int>(caps.versionMajor);
   m_RenderVersionMinor = static_cast<int>(caps.versionMinor);
+  if (m_maxTextureSize != caps.maxTextureSize)
+    CLog::Log(LOGINFO, "Vulkan: Maximum texture size: {}", caps.maxTextureSize);
   m_maxTextureSize = caps.maxTextureSize;
   m_bRenderCreated = true;
   m_state = {};

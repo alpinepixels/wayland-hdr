@@ -155,7 +155,8 @@ VulkanDevice::VulkanDevice(VkInstance instance,
                            PFN_vkDeviceWaitIdle waitIdle,
                            std::shared_ptr<const VulkanEnabledFeatureChain> enabledFeatures,
                            std::vector<VulkanDeviceQueueFamily> queueFamilies,
-                           float timestampPeriod) noexcept
+                           float timestampPeriod,
+                           uint32_t maxImageDimension2D) noexcept
   : m_instance(instance),
     m_physicalDevice(physicalDevice),
     m_device(device),
@@ -193,6 +194,7 @@ VulkanDevice::VulkanDevice(VkInstance instance,
                                       : std::make_shared<VulkanEnabledFeatureChain>()),
     m_queueFamilies(std::move(queueFamilies)),
     m_timelineSemaphoreMaxValueDifference(timelineSemaphoreMaxValueDifference),
+    m_maxImageDimension2D(maxImageDimension2D),
     m_apiVersion(apiVersion),
     m_dynamicRenderingCommands(dynamicRenderingCommands),
     m_waitIdle(waitIdle)
@@ -240,6 +242,7 @@ VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
     m_queueFamilies(std::move(other.m_queueFamilies)),
     m_capabilities(other.m_capabilities),
     m_timelineSemaphoreMaxValueDifference(other.m_timelineSemaphoreMaxValueDifference),
+    m_maxImageDimension2D(other.m_maxImageDimension2D),
     m_apiVersion(other.m_apiVersion),
     m_dynamicRenderingCommands(other.m_dynamicRenderingCommands),
     m_waitIdle(other.m_waitIdle)
@@ -274,6 +277,7 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept
     m_queueFamilies = std::move(other.m_queueFamilies);
     m_capabilities = other.m_capabilities;
     m_timelineSemaphoreMaxValueDifference = other.m_timelineSemaphoreMaxValueDifference;
+    m_maxImageDimension2D = other.m_maxImageDimension2D;
     m_dynamicRenderingCommands = other.m_dynamicRenderingCommands;
     m_waitIdle = other.m_waitIdle;
     other.m_instance = VK_NULL_HANDLE;
@@ -626,7 +630,8 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
       queues.presentFamily, graphicsQueue, presentQueue, identity, std::move(enabledExtensions),
       timelineProperties.maxTimelineSemaphoreValueDifference, dynamicRenderingCommands,
       selected.apiVersion, api.waitIdle, std::move(enabledFeatureChain),
-      std::move(createdQueueFamilies), deviceProperties.properties.limits.timestampPeriod);
+      std::move(createdQueueFamilies), deviceProperties.properties.limits.timestampPeriod,
+      deviceProperties.properties.limits.maxImageDimension2D);
   result.status = queues.status == VulkanQueueSelectionStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       ? VulkanDeviceStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       : VulkanDeviceStatus::SUCCESS_SPLIT_GRAPHICS_PRESENT;

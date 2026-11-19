@@ -204,7 +204,8 @@ public:
                PFN_vkDeviceWaitIdle waitIdle = vkDeviceWaitIdle,
                std::shared_ptr<const VulkanEnabledFeatureChain> enabledFeatures = {},
                std::vector<VulkanDeviceQueueFamily> queueFamilies = {},
-               float timestampPeriod = 0.0F) noexcept;
+               float timestampPeriod = 0.0F,
+               uint32_t maxImageDimension2D = 0) noexcept;
   ~VulkanDevice();
   VulkanDevice(const VulkanDevice&) = delete;
   VulkanDevice& operator=(const VulkanDevice&) = delete;
@@ -248,6 +249,8 @@ public:
   {
     return m_timelineSemaphoreMaxValueDifference;
   }
+  //! VkPhysicalDeviceLimits::maxImageDimension2D, or 0 when not queried.
+  [[nodiscard]] uint32_t MaxImageDimension2D() const noexcept { return m_maxImageDimension2D; }
   [[nodiscard]] const VulkanDynamicRenderingCommands& DynamicRenderingCommands() const noexcept
   {
     return m_dynamicRenderingCommands;
@@ -271,6 +274,7 @@ private:
   std::vector<VulkanDeviceQueueFamily> m_queueFamilies;
   VulkanDeviceCapabilitySnapshot m_capabilities;
   uint64_t m_timelineSemaphoreMaxValueDifference{UINT64_MAX};
+  uint32_t m_maxImageDimension2D{0};
   uint32_t m_apiVersion{VK_API_VERSION_1_3};
   VulkanDynamicRenderingCommands m_dynamicRenderingCommands;
   PFN_vkDeviceWaitIdle m_waitIdle{vkDeviceWaitIdle};

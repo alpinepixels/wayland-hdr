@@ -294,6 +294,12 @@ VulkanRuntimeBundle::CreateNative(NativeGraphSet graphSet)
   if (!ownerIdentity)
     return {NativeCreateStatus::OWNER_IDENTITY_EXHAUSTED, nullptr};
   bundle->m_ownerInstanceIdentity = *ownerIdentity;
+  // The render system's maximum texture size is the device's 2D image limit,
+  // as CRenderSystemGL probes GL's. Without it the 2048 placeholder applies and
+  // CTexture clamps every larger GUI texture (4K artwork, subtitle atlases).
+  if (const uint32_t maxImageDimension = foundation->Device().MaxImageDimension2D();
+      maxImageDimension != 0)
+    bundle->m_capabilities.maxTextureSize = maxImageDimension;
   bundle->m_native = std::move(graphSet);
   const VulkanCommandOrigin commandOrigin{ownerIdentity->value, bundle->m_generation, identity,
                                           true};
