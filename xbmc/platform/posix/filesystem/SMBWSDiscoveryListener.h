@@ -100,6 +100,15 @@ private:
   // Socket FD for send/recv
   int fd;
 
+  // Wakes Process() out of select() when the listener is stopping, so Stop()
+  // does not wait for the select timeout (up to 3 s).
+  void WakeProcess();
+  // Self-pipe selected beside the socket. The lock keeps Stop() from writing to
+  // a descriptor Cleanup() has closed.
+  CCriticalSection crit_wake;
+  int m_wakeRead{-1};
+  int m_wakeWrite{-1};
+
   std::vector<Command> m_commandbuffer;
 
   CCriticalSection crit_commandqueue;

@@ -12,7 +12,11 @@ extern "C" {
 #include <libudev.h>
 }
 #include <cassert>
+#include <cerrno>
+#include <cstdint>
 #include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include "utils/log.h"
 
 #ifndef USB_CLASS_PER_INTERFACE
@@ -73,11 +77,33 @@ CPeripheralBusUSB::CPeripheralBusUSB(CPeripherals& manager) :
 
   m_udev          = NULL;
   m_udevMon       = NULL;
+
+  m_wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (m_wakeFd < 0)
+    CLog::Log(LOGWARNING, "{} - wake eventfd unavailable, stop waits for poll timeout",
+              __FUNCTION__);
 }
 
 CPeripheralBusUSB::~CPeripheralBusUSB(void)
 {
+  StopThread(false);
+  WakeProcess();
   StopThread(true);
+
+  if (m_wakeFd >= 0)
+    close(m_wakeFd);
+  m_wakeFd = -1;
+}
+
+void CPeripheralBusUSB::WakeProcess()
+{
+  if (m_wakeFd < 0)
+    return;
+  const uint64_t wake = 1;
+  if (write(m_wakeFd, &wake, sizeof(wake)) < 0)
+  {
+    // A saturated counter already holds a pending wake.
+  }
 }
 
 bool CPeripheralBusUSB::PerformDeviceScan(PeripheralScanResults &results)
@@ -212,7 +238,10 @@ void CPeripheralBusUSB::Process(void)
 
 void CPeripheralBusUSB::Clear(void)
 {
+  // Request the stop, wake poll(), then let the base class wait: without the wake the join
+  // waits for the poll timeout on every shutdown.
   StopThread(false);
+  WakeProcess();
 
   CPeripheralBus::Clear();
 }
@@ -227,14 +256,41 @@ bool CPeripheralBusUSB::WaitForUpdate()
     return false;
   }
 
-  /* poll for udev changes */
-  struct pollfd pollFd;
-  pollFd.fd = udevFd;
-  pollFd.events = POLLIN;
-  int iPollResult;
-  while (!m_bStop && ((iPollResult = poll(&pollFd, 1, 100)) <= 0))
-    if (errno != EINTR && iPollResult != 0)
+  /* poll for udev changes, or for a stop request on the wake eventfd */
+  struct pollfd pollFds[2] = {};
+  pollFds[0].fd = udevFd;
+  pollFds[0].events = POLLIN;
+  pollFds[1].fd = m_wakeFd;
+  pollFds[1].events = POLLIN;
+  const nfds_t pollCount = m_wakeFd >= 0 ? 2 : 1;
+  while (!m_bStop)
+  {
+    pollFds[0].revents = 0;
+    pollFds[1].revents = 0;
+    const int iPollResult = poll(pollFds, pollCount, 100);
+    if (iPollResult < 0)
+    {
+      if (errno == EINTR)
+        continue;
       break;
+    }
+    if (iPollResult == 0)
+      continue;
+
+    if (pollCount > 1 && (pollFds[1].revents & POLLIN))
+    {
+      uint64_t drained = 0;
+      if (read(m_wakeFd, &drained, sizeof(drained)) < 0)
+      {
+        // Nothing left to drain.
+      }
+    }
+
+    // Any monitor readiness (an event, or an error the read below reports) leaves the wait as
+    // before; a wake alone re-checks m_bStop.
+    if (pollFds[0].revents != 0)
+      break;
+  }
 
   /* the thread is being stopped, so just return false */
   if (m_bStop)

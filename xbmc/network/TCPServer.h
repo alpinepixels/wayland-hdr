@@ -45,10 +45,14 @@ namespace JSONRPC
     void Process() override;
   private:
     CTCPServer(int port, bool nonlocal);
+    ~CTCPServer() override;
     bool Initialize();
     bool InitializeBlue();
     bool InitializeTCP();
     void Deinitialize();
+    // Make a sleeping select() in Process() return, so a stop request is seen at once rather
+    // than when the select timeout next expires.
+    void WakeProcess();
 
     class CTCPClient : public IClient
     {
@@ -113,6 +117,13 @@ namespace JSONRPC
     int m_port;
     bool m_nonlocal;
     void* m_sdpd;
+#if defined(TARGET_POSIX)
+    // Self-pipe watched by Process() next to the server and client sockets. StopServer()
+    // writes one byte after requesting the stop; Process() drains it and checks m_bStop.
+    int m_wakeRead{-1};
+    int m_wakeWrite{-1};
+    CCriticalSection m_wakeCritSection;
+#endif
 
     static CTCPServer *ServerInstance;
   };

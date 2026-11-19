@@ -26,6 +26,7 @@
 #include <utility>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <fmt/format.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -161,6 +162,10 @@ CWSDiscoveryListenerUDP::~CWSDiscoveryListenerUDP()
 
 void CWSDiscoveryListenerUDP::Stop()
 {
+  // Request the stop, wake select(), then wait: without the wake the join
+  // lasted until select's 3 s timeout expired.
+  StopThread(false);
+  WakeProcess();
   StopThread(true);
   CLog::Log(LOGINFO, "CWSDiscoveryListenerUDP::Stop - Stopped");
 }
@@ -191,6 +196,16 @@ void CWSDiscoveryListenerUDP::Process()
     CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
               "CWSDiscoveryListenerUDP::Process - Socket Creation failed");
     return;
+  }
+
+  int wakePipe[2];
+  if (pipe(wakePipe) == 0)
+  {
+    fcntl(wakePipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(wakePipe[1], F_SETFL, O_NONBLOCK);
+    std::unique_lock lock(crit_wake);
+    m_wakeRead = wakePipe[0];
+    m_wakeWrite = wakePipe[1];
   }
 
   // set socket reuse
@@ -257,10 +272,17 @@ void CWSDiscoveryListenerUDP::Process()
 
   while (!m_bStop)
   {
+    FD_ZERO(&rset);
     FD_SET(fd, &rset);
+    int maxFd = fd;
+    if (m_wakeRead >= 0)
+    {
+      FD_SET(m_wakeRead, &rset);
+      maxFd = std::max(fd, m_wakeRead);
+    }
     timeout.tv_sec = 3;
     timeout.tv_usec = 0;
-    nready = select((fd + 1), &rset, NULL, NULL, &timeout);
+    nready = select((maxFd + 1), &rset, NULL, NULL, &timeout);
 
     if (nready < 0)
       break;
@@ -294,9 +316,31 @@ void CWSDiscoveryListenerUDP::Process()
   return;
 }
 
+void CWSDiscoveryListenerUDP::WakeProcess()
+{
+  std::unique_lock lock(crit_wake);
+  if (m_wakeWrite < 0)
+    return;
+  const char wake = 0;
+  if (write(m_wakeWrite, &wake, 1) < 0)
+  {
+    // A full pipe already holds a pending wake.
+  }
+}
+
 void CWSDiscoveryListenerUDP::Cleanup(bool aborted)
 {
   close(fd);
+
+  {
+    std::unique_lock lock(crit_wake);
+    if (m_wakeRead >= 0)
+      close(m_wakeRead);
+    if (m_wakeWrite >= 0)
+      close(m_wakeWrite);
+    m_wakeRead = -1;
+    m_wakeWrite = -1;
+  }
 
   if (aborted)
   {

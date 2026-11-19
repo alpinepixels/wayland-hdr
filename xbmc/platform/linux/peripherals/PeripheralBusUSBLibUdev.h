@@ -36,8 +36,14 @@ namespace PERIPHERALS
 
     void Process(void) override;
     bool WaitForUpdate(void);
+    // Make a sleeping poll() in WaitForUpdate() return, so a stop request is seen at once
+    // rather than when the poll timeout next expires.
+    void WakeProcess();
 
     struct udev *        m_udev;
     struct udev_monitor *m_udevMon;
+    // eventfd watched by WaitForUpdate() next to the udev monitor. Stopping the thread
+    // signals it after requesting the stop; WaitForUpdate() drains it and checks m_bStop.
+    int m_wakeFd{-1};
   };
 }

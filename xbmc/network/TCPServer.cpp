@@ -23,6 +23,8 @@
 #include <stdlib.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <memory.h>
 #include <netinet/in.h>
 
@@ -80,7 +82,12 @@ void CTCPServer::StopServer(bool bWait)
 {
   if (ServerInstance)
   {
-    ServerInstance->StopThread(bWait);
+    // Request the stop, wake select(), then wait: without the wake the join waits for the
+    // select timeout (up to one second) on every shutdown.
+    ServerInstance->StopThread(false);
+    ServerInstance->WakeProcess();
+    if (bWait)
+      ServerInstance->StopThread(true);
     if (bWait)
     {
       delete ServerInstance;
@@ -102,6 +109,49 @@ CTCPServer::CTCPServer(int port, bool nonlocal) : CThread("TCPServer")
   m_port = port;
   m_nonlocal = nonlocal;
   m_sdpd = NULL;
+
+#if defined(TARGET_POSIX)
+  int wakePipe[2];
+  if (pipe(wakePipe) == 0)
+  {
+    fcntl(wakePipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(wakePipe[1], F_SETFL, O_NONBLOCK);
+    fcntl(wakePipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(wakePipe[1], F_SETFD, FD_CLOEXEC);
+    std::unique_lock lock(m_wakeCritSection);
+    m_wakeRead = wakePipe[0];
+    m_wakeWrite = wakePipe[1];
+  }
+  else
+    CLog::Log(LOGWARNING, "JSONRPC Server: wake pipe unavailable, stop waits for select timeout");
+#endif
+}
+
+CTCPServer::~CTCPServer()
+{
+#if defined(TARGET_POSIX)
+  std::unique_lock lock(m_wakeCritSection);
+  if (m_wakeRead >= 0)
+    close(m_wakeRead);
+  if (m_wakeWrite >= 0)
+    close(m_wakeWrite);
+  m_wakeRead = -1;
+  m_wakeWrite = -1;
+#endif
+}
+
+void CTCPServer::WakeProcess()
+{
+#if defined(TARGET_POSIX)
+  std::unique_lock lock(m_wakeCritSection);
+  if (m_wakeWrite < 0)
+    return;
+  const char wake = 0;
+  if (write(m_wakeWrite, &wake, 1) < 0)
+  {
+    // A full pipe already holds a pending wake.
+  }
+#endif
 }
 
 void CTCPServer::Process()
@@ -137,7 +187,32 @@ void CTCPServer::Process()
       }
     }
 
+#if defined(TARGET_POSIX)
+    int wakeRead = -1;
+    {
+      std::unique_lock lock(m_wakeCritSection);
+      wakeRead = m_wakeRead;
+    }
+    if (wakeRead >= 0)
+    {
+      FD_SET(wakeRead, &rfds);
+      if (wakeRead > (intptr_t)max_fd)
+        max_fd = wakeRead;
+    }
+#endif
+
     int res = select((intptr_t)max_fd+1, &rfds, NULL, NULL, &to);
+#if defined(TARGET_POSIX)
+    if (res > 0 && wakeRead >= 0 && FD_ISSET(wakeRead, &rfds))
+    {
+      char drain[16];
+      while (read(wakeRead, drain, sizeof(drain)) > 0)
+      {
+      }
+      if (m_bStop)
+        break;
+    }
+#endif
     if (res < 0)
     {
       CLog::Log(LOGERROR, "JSONRPC Server: Select failed");
