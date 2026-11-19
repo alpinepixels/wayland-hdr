@@ -214,6 +214,9 @@ namespace OVERLAY {
     // Build a COverlay (cached or freshly created) from the libass output
     // already produced by PrepareOverlays. Does not call ass_render_frame.
     std::shared_ptr<COverlay> ConvertLibass(SElement& e);
+    // The element of the slot PrepareOverlays rendered this frame that holds
+    // the same libass container as e, or e itself when that slot is e's.
+    SElement& PreparedLibassElement(SElement& e);
 
     void CreateSubtitlesStyle();
 
@@ -257,5 +260,7 @@ namespace OVERLAY {
     // to detect arrival/disappearance transitions (image/SPU have no
     // per-frame change signal of their own, unlike libass detect_change).
     bool m_prevHadImageSpu{false};
+    // Slot whose libass output PrepareOverlays cached this frame.
+    int m_preparedIdx{-1};
   };
 }

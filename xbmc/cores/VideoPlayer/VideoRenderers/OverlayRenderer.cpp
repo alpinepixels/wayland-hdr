@@ -501,6 +501,16 @@ void CRenderer::PrepareOverlays(int idx)
   if (idx < 0 || idx >= NUM_BUFFERS)
     return;
 
+  // One libass container is shared by the elements of every slot, and each
+  // ass_render_frame invalidates every image list libass returned before. Clear
+  // the cached lists of all slots, not only this one, so a slot prepared on an
+  // earlier frame never keeps a dangling ASS_Image*. Rendering a different slot
+  // than the one prepared reads this slot's output (PreparedLibassElement).
+  for (auto& buffer : m_buffers)
+    for (auto& element : buffer)
+      element.renderedImages = nullptr;
+  m_preparedIdx = idx;
+
   bool doMarkDirty = false;
   bool hasImageSpu = false;
   for (auto& e : m_buffers[idx])
@@ -673,6 +683,19 @@ void CRenderer::PrepareOverlays(int idx)
     MarkDirty();
 }
 
+CRenderer::SElement& CRenderer::PreparedLibassElement(SElement& e)
+{
+  if (e.renderedImages || m_preparedIdx < 0 || m_preparedIdx >= NUM_BUFFERS)
+    return e;
+
+  for (auto& prepared : m_buffers[m_preparedIdx])
+  {
+    if (prepared.overlay_dvd == e.overlay_dvd)
+      return prepared;
+  }
+  return e;
+}
+
 std::shared_ptr<COverlay> CRenderer::ConvertLibass(SElement& e)
 {
   // If no images not execute the renderer
@@ -718,7 +741,7 @@ std::shared_ptr<COverlay> CRenderer::Convert(SElement& e)
 
     // Build the COverlay from libass output PrepareOverlays cached on e
     // earlier this frame; avoids re-entering libass during render.
-    r = ConvertLibass(e);
+    r = ConvertLibass(PreparedLibassElement(e));
 
     if (!r)
       return nullptr;
