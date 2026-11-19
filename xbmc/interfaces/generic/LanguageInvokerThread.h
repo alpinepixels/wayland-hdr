@@ -37,6 +37,7 @@ public:
 protected:
   bool execute(const std::string &script, const std::vector<std::string> &arguments) override;
   bool stop(bool wait) override;
+  void requestStop() override;
 
   void OnStartup() override;
   void Process() override;

@@ -49,6 +49,7 @@
 #include "XBPython.h"
 
 #include <cassert>
+#include <set>
 #include <chrono>
 #include <iterator>
 
@@ -404,6 +405,13 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
 
   if (m_threadState)
   {
+    // Wait on the threads themselves: each sub-thread state below belongs to a
+    // threading.Thread whose completion join() observes. The scan then normally finds nothing
+    // left; it remains for sub-threads the threading module does not track.
+    lock.unlock();
+    JoinScriptThreads();
+    lock.lock();
+
     // make sure all sub threads have finished
     for (PyThreadState* old = nullptr; m_threadState != nullptr;)
     {
@@ -468,6 +476,100 @@ FILE* CPythonInvoker::PyFile_AsFileWithMode(PyObject* py_file, const char* mode)
   }
 
   return f;
+}
+
+void CPythonInvoker::requestStop()
+{
+  std::unique_lock lock(m_critical);
+  if (m_threadState == nullptr || !IsRunning())
+    return;
+
+  // The same abort notification stop() sends, without waiting. The state moves to Stopping,
+  // so a following stop() skips a second notification and only observes completion.
+  m_stop = true;
+  setState(InvokerStateStopping);
+  lock.unlock();
+
+  PyThreadState* ts = PyThreadState_New(m_threadState->interp);
+  if (ts == nullptr)
+  {
+    CLog::LogF(LOGERROR, "({}, {}) PyThreadState_New failed", GetId(), m_sourceFile);
+    return;
+  }
+
+  PyEval_RestoreThread(ts);
+  if (m_addon)
+  {
+    CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): trigger Monitor abort request", GetId(),
+              m_sourceFile);
+    AbortNotification();
+  }
+  PyThreadState_Clear(ts);
+  PyThreadState_DeleteCurrent();
+}
+
+void CPythonInvoker::JoinScriptThreads()
+{
+  PyObject* threading = PyImport_ImportModule("threading");
+  if (!threading)
+  {
+    PyErr_Clear();
+    return;
+  }
+
+  // Join only what the scan below would wait for: threads that own a thread state in this
+  // interpreter, other than the invoker's own. The threading module also lists entries that
+  // are not such threads. The invoker itself appears as a _DummyThread, and the sub-interpreter
+  // has a _MainThread record that names no live thread of its own: its completion is only
+  // signalled when the interpreter ends, so joining it never returns.
+  // Each thread is joined once; a pass that joins nothing ends the wait here.
+  std::set<unsigned long> alreadyJoined;
+  for (bool joined = true; joined;)
+  {
+    joined = false;
+
+    std::set<unsigned long> subThreads;
+    for (PyThreadState* s = PyInterpreterState_ThreadHead(m_threadState->interp); s;
+         s = PyThreadState_Next(s))
+    {
+      if (s != m_threadState)
+        subThreads.insert(static_cast<unsigned long>(s->thread_id));
+    }
+    if (subThreads.empty())
+      break;
+
+    PyObject* threads = PyObject_CallMethod(threading, "enumerate", nullptr);
+    if (!threads || !PyList_Check(threads))
+    {
+      PyErr_Clear();
+      Py_XDECREF(threads);
+      break;
+    }
+
+    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(threads); ++i)
+    {
+      PyObject* thread = PyList_GET_ITEM(threads, i);
+      PyObject* ident = PyObject_GetAttrString(thread, "ident");
+      const unsigned long threadId =
+          ident && PyLong_Check(ident) ? PyLong_AsUnsignedLong(ident) : 0;
+      Py_XDECREF(ident);
+      PyErr_Clear();
+      if (threadId == 0 || subThreads.count(threadId) == 0 || !alreadyJoined.insert(threadId).second)
+        continue;
+
+      PyObject* result = PyObject_CallMethod(thread, "join", nullptr);
+      if (result)
+      {
+        Py_DECREF(result);
+        joined = true;
+      }
+      else
+        PyErr_Clear();
+    }
+    Py_DECREF(threads);
+  }
+
+  Py_DECREF(threading);
 }
 
 bool CPythonInvoker::stop(bool abort)

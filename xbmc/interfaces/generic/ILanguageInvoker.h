@@ -36,6 +36,14 @@ public:
 
   virtual bool Execute(const std::string &script, const std::vector<std::string> &arguments = std::vector<std::string>());
   virtual bool Stop(bool abort = false);
+  /*!
+   * \brief Ask the script to abort without waiting for it to finish.
+   *
+   * Stop() still owns completion: it waits for the script's stopped event and, if needed,
+   * escalates. Requesting first lets several scripts wind down concurrently instead of one
+   * after another.
+   */
+  void RequestStop() { requestStop(); }
   virtual bool IsStopping() const;
 
   void SetId(int id) { m_id = id; }
@@ -57,6 +65,7 @@ protected:
 
   virtual bool execute(const std::string &script, const std::vector<std::string> &arguments) = 0;
   virtual bool stop(bool abort) = 0;
+  virtual void requestStop() {}
 
   virtual void pulseGlobalEvent();
   virtual bool onExecutionInitialized();

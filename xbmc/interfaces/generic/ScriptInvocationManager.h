@@ -112,6 +112,10 @@ public:
                   uint32_t timeoutMs = 0,
                   bool waitShutdown = false);
   bool Stop(int scriptId, bool wait = false);
+  /*!
+   *\brief Ask a script to abort without waiting; Stop() then observes its completion.
+  */
+  void RequestStop(int scriptId);
   bool Stop(const std::string &scriptPath, bool wait = false);
 
   /*!

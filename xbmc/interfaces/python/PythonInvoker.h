@@ -36,6 +36,7 @@ protected:
   bool execute(const std::string& script, const std::vector<std::string>& arguments) override;
   virtual void executeScript(FILE* fp, const std::string& script, PyObject* moduleDict);
   bool stop(bool abort) override;
+  void requestStop() override;
   void onExecutionDone() override;
   void onExecutionFailed() override;
 
@@ -56,6 +57,10 @@ protected:
   CCriticalSection m_critical;
 
 private:
+  // Join the threading.Thread objects behind the script's sub-thread states, so the wait below
+  // ends with each thread's own completion. Must be called with the GIL held; join() releases
+  // it while it waits.
+  void JoinScriptThreads();
   void getAddonModuleDeps(const ADDON::AddonPtr& addon, std::set<std::string>& paths);
   bool execute(const std::string& script, std::vector<std::wstring>& arguments);
   FILE* PyFile_AsFileWithMode(PyObject* py_file, const char* mode);

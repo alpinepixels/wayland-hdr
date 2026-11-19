@@ -85,6 +85,12 @@ bool CLanguageInvokerThread::stop(bool wait)
   return result;
 }
 
+void CLanguageInvokerThread::requestStop()
+{
+  if (m_invoker && CThread::IsRunning() && m_invoker->GetState() < InvokerStateExecutionDone)
+    m_invoker->RequestStop();
+}
+
 void CLanguageInvokerThread::OnStartup()
 {
   if (m_invoker == NULL)

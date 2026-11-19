@@ -104,6 +104,11 @@ void CServiceAddonManager::Stop()
   m_addonMgr.Events().Unsubscribe(this);
   m_addonMgr.UnloadEvents().Unsubscribe(this);
   std::unique_lock lock(m_criticalSection);
+  // Ask every service to abort first, then observe each completion: the services wind down
+  // concurrently, so the total is the slowest service rather than the sum of all of them.
+  // Each Stop() still waits for its own exact stopped event; nothing is cut short.
+  for (const auto& service : m_services)
+    CScriptInvocationManager::GetInstance().RequestStop(service.second);
   for (const auto& service : m_services)
   {
     Stop(service);

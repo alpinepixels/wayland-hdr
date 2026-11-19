@@ -346,6 +346,16 @@ bool CScriptInvocationManager::Stop(int scriptId, bool wait /* = false */)
   return stopped;
 }
 
+void CScriptInvocationManager::RequestStop(int scriptId)
+{
+  if (scriptId < 0)
+    return;
+
+  std::unique_lock lock(m_critSection);
+  if (auto invokerThread = getInvokerThread(scriptId).thread)
+    invokerThread->RequestStop();
+}
+
 void CScriptInvocationManager::StopRunningScripts(bool wait /* = false */)
 {
   std::ranges::for_each(m_scripts,
