@@ -761,7 +761,7 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
   {
   int targetControl = message.GetControlId();
 
-  if (targetControl == GetID() && m_defaultControl)
+  if (targetControl == GetID())
     targetControl = m_defaultControl;
 
   if (targetControl)

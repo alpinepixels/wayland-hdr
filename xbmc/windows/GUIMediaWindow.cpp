@@ -1257,62 +1257,68 @@ void CGUIMediaWindow::ShowShareErrorMessage(CFileItem* pItem) const
  */
 bool CGUIMediaWindow::GoParentFolder()
 {
-  if (m_vecItems->IsVirtualDirectoryRoot())
-    return false;
-
-  if (URIUtils::PathEquals(m_vecItems->GetPath(), GetRootPath()))
-    return false;
-
-  //m_history.DumpPathHistory();
-
-  const std::string currentPath = m_vecItems->GetPath();
-  std::string parentPath = m_history.GetParentPath();
-  // Check if a) the current folder is on the stack more than once, (parent is
-  // often same as current), OR
-  // b) the parent is an xml file (happens when ActivateWindow() called with
-  // a node file) and so current path is the result of expanding the xml.
-  // Keep going until there's nothing left or they dont match anymore.
-  while (!parentPath.empty() &&
-         (URIUtils::PathEquals(parentPath, currentPath, true) ||
-          StringUtils::EndsWith(parentPath, ".xml/") || StringUtils::EndsWith(parentPath, ".xml")))
+  // Empty listings can require walking many history entries. Keep the traversal
+  // iterative so each parent does not consume another GUI-thread stack frame.
+  while (true)
   {
-    m_history.RemoveParentPath();
-    parentPath = m_history.GetParentPath();
-  }
+    if (m_vecItems->IsVirtualDirectoryRoot())
+      return false;
 
-  // remove the current filter but only if the parent
-  // item doesn't have a filter as well
-  CURL filterUrl(m_strFilterPath);
-  if (filterUrl.HasOption("filter"))
-  {
-    CURL parentUrl(m_history.GetParentPath("", true));
-    if (!parentUrl.HasOption("filter"))
+    if (URIUtils::PathEquals(m_vecItems->GetPath(), GetRootPath()))
+      return false;
+
+    //m_history.DumpPathHistory();
+
+    const std::string currentPath = m_vecItems->GetPath();
+    std::string parentPath = m_history.GetParentPath();
+    // Check if a) the current folder is on the stack more than once, (parent is
+    // often same as current), OR
+    // b) the parent is an xml file (happens when ActivateWindow() called with
+    // a node file) and so current path is the result of expanding the xml.
+    // Keep going until there's nothing left or they dont match anymore.
+    while (!parentPath.empty() &&
+           (URIUtils::PathEquals(parentPath, currentPath, true) ||
+            StringUtils::EndsWith(parentPath, ".xml/") || StringUtils::EndsWith(parentPath, ".xml")))
     {
-      // we need to overwrite m_strFilterPath because
-      // Refresh() will set updateFilterPath to false
-      m_strFilterPath.clear();
-      Refresh();
-      return true;
+      m_history.RemoveParentPath();
+      parentPath = m_history.GetParentPath();
     }
+
+    // remove the current filter but only if the parent
+    // item doesn't have a filter as well
+    CURL filterUrl(m_strFilterPath);
+    if (filterUrl.HasOption("filter"))
+    {
+      CURL parentUrl(m_history.GetParentPath("", true));
+      if (!parentUrl.HasOption("filter"))
+      {
+        // we need to overwrite m_strFilterPath because
+        // Refresh() will set updateFilterPath to false
+        m_strFilterPath.clear();
+        Refresh();
+        return true;
+      }
+    }
+
+    // pop directory path from the stack
+    m_strFilterPath = m_history.GetParentPath("", true);
+    m_history.RemoveParentPath();
+
+    if (!Update(parentPath, false))
+      return false;
+
+    // No items to show so go another level up without recursing
+    if (!m_vecItems->GetPath().empty() &&
+        (m_filter.IsEmpty() ? m_vecItems->Size() : m_unfilteredItems->Size()) <= 0)
+    {
+      CGUIDialogKaiToast::QueueNotification(
+          CGUIDialogKaiToast::Info,
+          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(2080),
+          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(2081));
+      continue;
+    }
+    return true;
   }
-
-  // pop directory path from the stack
-  m_strFilterPath = m_history.GetParentPath("", true);
-  m_history.RemoveParentPath();
-
-  if (!Update(parentPath, false))
-    return false;
-
-  // No items to show so go another level up
-  if (!m_vecItems->GetPath().empty() && (m_filter.IsEmpty() ? m_vecItems->Size() : m_unfilteredItems->Size()) <= 0)
-  {
-    CGUIDialogKaiToast::QueueNotification(
-        CGUIDialogKaiToast::Info,
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(2080),
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(2081));
-    return GoParentFolder();
-  }
-  return true;
 }
 
 void CGUIMediaWindow::SaveSelectedItemInHistory()
