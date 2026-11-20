@@ -170,7 +170,8 @@ struct VulkanVideoOutputCandidatePreparation
   {
     using namespace KODI::VIDEO;
     const auto domain = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
-                                                       scope.desiredOutputState.mode);
+                                                       scope.desiredOutputState.mode,
+                                                       scope.gamescopeWsiHdr10.has_value());
     const bool exactFrameAuthorization =
         frameAuthorization && frameAuthorization->IsValid() &&
         HasSameCandidateOutputEnvironment(frameAuthorization->candidateScope, scope) &&
@@ -203,15 +204,18 @@ struct VulkanVideoOutputCandidatePreparation
             scope.imageDescriptionResourceGeneration &&
         preparation.metadata.kind == domain->metadataKind &&
         (domain->imageDescriptionResourceRequired ||
-         (preparation.metadata.staticMetadata == OutputPreparationSupport::UNSUPPORTED &&
-          preparation.metadata.nativeHlg == OutputPreparationSupport::UNSUPPORTED));
+         (scope.gamescopeWsiHdr10.has_value()
+              ? (preparation.metadata.staticMetadata == OutputPreparationSupport::SUPPORTED &&
+                 preparation.metadata.nativeHlg == OutputPreparationSupport::UNSUPPORTED)
+              : (preparation.metadata.staticMetadata == OutputPreparationSupport::UNSUPPORTED &&
+                 preparation.metadata.nativeHlg == OutputPreparationSupport::UNSUPPORTED)));
     const bool exactTarget =
         domain && preparation.target.generation != 0 &&
         preparation.target.executionContextGeneration == scope.executionContextGeneration &&
         preparation.target.encoding == domain->targetEncoding &&
         preparation.target.range == scope.presentationIdentity.output.range &&
         preparation.target.allocationWidth != 0 && preparation.target.allocationHeight != 0 &&
-        (domain->imageDescriptionResourceRequired
+        (domain->surfaceEncoding == OutputSurfaceEncoding::PQ
              ? (preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT ||
                 preparation.target.format == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER)
              : (preparation.target.format == VideoRenderTargetFormat::RGBA8 ||
@@ -270,7 +274,8 @@ struct VulkanVideoOutputActivationAuthority
     using namespace KODI::VIDEO;
     const auto& scope = candidatePreparation.scope;
     const auto domain = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
-                                                       scope.desiredOutputState.mode);
+                                                       scope.desiredOutputState.mode,
+                                                       scope.gamescopeWsiHdr10.has_value());
     if (!intent.IsValid() || !candidatePreparation.IsValid() ||
         scope.sourceIdentity.epoch != intent.sourceIdentity.epoch ||
         scope.sourceIdentity.sequence != intent.sourceIdentity.sequence ||
@@ -399,6 +404,15 @@ public:
   }
   //! Progress platform-owned state before BeginRender takes its freshness snapshot.
   virtual void ProgressRuntimeStateBeforeRender() noexcept {}
+  //! The native Wayland owner must re-probe this exact PREPARING candidate
+  //! at irreversible commit. The earlier SDR PRESENTED receipt may establish
+  //! surface/output association, but can never authorize successor frames.
+  [[nodiscard]] virtual std::optional<VulkanGamescopePqAuthorityCandidate>
+  RefreshGamescopePqAuthorityForCommit(
+      const VulkanRuntimeBundle&, const VulkanRuntimeBundle*, bool) noexcept
+  {
+    return std::nullopt;
+  }
   //! Revalidates the exact generic output candidate and its existing coordinator correlation
   //! immediately before GUI-only ARM. This grants no physical presentation currentness.
   [[nodiscard]] virtual bool IsRuntimeOutputCandidateArmCurrent(

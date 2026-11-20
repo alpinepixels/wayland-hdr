@@ -1,6 +1,7 @@
 #include "VulkanVideoRenderer.h"
 
 #include "VulkanVideoRenderTargetPreparation.h"
+#include "VulkanGamescopePqActivation.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/VulkanBackgroundVideoTrace.h"
 
@@ -165,6 +166,30 @@ const char* OutputSignalSupportFailure(
       else
         return "OUTPUT_IMAGE_DESCRIPTION_METADATA_POLICY_UNSUPPORTED";
 
+      // Gamescope's native WSI owns PQ colour signalling and does not publish a
+      // wp_image_description_v1. Validate its separate, exact prepared transport
+      // instead of demanding an impossible Wayland object. This is a *preflight*
+      // for renderer admission, not a PRESENTED receipt or a substitute for the
+      // committing owner's live Gamescope authority re-read.
+      if (runtime && runtime->PreparedGamescopePqVideoSignal())
+      {
+        const auto& signal = *runtime->PreparedGamescopePqVideoSignal();
+        const auto& target = runtime->OutputPresentationTargetIdentity();
+        const auto* foundation = runtime->Foundation();
+        const VulkanGamescopePqTargetIdentity runtimeTarget{
+            signal.authority.target.connectionGeneration,
+            signal.authority.target.outputGeneration, target.surface.generation,
+            target.drawable.value, runtime->OwnerInstanceIdentity().value,
+            runtime->Generation(),
+            foundation ? foundation->Device().ExecutionContext()
+                       : GraphicsExecutionContextIdentity{}};
+        const auto check = CheckGamescopePqVideoSignalPreparation(
+            signal.authority, signal.surface, runtimeTarget, signal.representation);
+        if (check != VulkanGamescopePqVideoSignalCheck::READY ||
+            runtime->CandidateImageDescription())
+          return "GAMESCOPE_PQ_PREPARATION_NOT_CURRENT";
+        return nullptr;
+      }
       if (!runtime || !runtime->CandidateImageDescription())
         return "CANDIDATE_IMAGE_DESCRIPTION_UNAVAILABLE";
       {

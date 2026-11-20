@@ -5600,9 +5600,19 @@ bool VulkanRuntimeGenerationController::CommitHostAndRuntime(void* context) noex
   if (transaction.candidate->HasNativeGraph())
   {
     transaction.presentationCommitAttempted = true;
+    // This callback returns current authority from the existing Wayland owner;
+    // it is not a cached preparation candidate and does not add a scheduler.
+    const auto refreshGamescopeAuthority = [&controller, &transaction]() noexcept
+        -> std::optional<VulkanGamescopePqAuthorityCandidate> {
+      return controller.m_host.RefreshGamescopePqAuthorityForCommit(
+          *transaction.candidate,
+          transaction.initial ? nullptr : controller.m_currentRuntime.get(),
+          !transaction.initial && transaction.outputPreparation.previousSurfaceDestroyed);
+    };
     const auto presentation = transaction.candidate->CommitPresentation(
         transaction.initial ? nullptr : controller.m_currentRuntime.get(),
-        !transaction.initial && transaction.outputPreparation.previousSurfaceDestroyed);
+        !transaction.initial && transaction.outputPreparation.previousSurfaceDestroyed,
+        refreshGamescopeAuthority);
     transaction.presentationCommitResult = presentation;
     if (!presentation.Succeeded())
     {

@@ -1,4 +1,5 @@
 #include "VulkanRuntimeBundle.h"
+#include "VulkanGamescopePqActivation.h"
 #include "VulkanVideoDiagnosticMode.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "utils/VulkanDiagnosticControl.h"
@@ -1218,8 +1219,49 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
     const auto commandOrigin = CommandOrigin();
     graphResult.second->SetCommandOrigin(commandOrigin);
 
-    result.waylandTargetStatus = m_native.wayland->PreparePqPresentation(
-        contract.range, contract.channelDepth, presentationGeneration);
+    // The ordinary Kodi-owned PQ path still prepares its own Wayland image
+    // description. A named Gamescope PQ path instead requires current, runtime-
+    // bound compositor/WSI authority and structurally valid signal metadata.
+    // Neither path creates a swapchain or publishes physical presentation here.
+    if (input.gamescopePqAuthority)
+    {
+      const auto& authority = *input.gamescopePqAuthority;
+      const auto* const owner = m_native.wayland->SurfaceOwner();
+      const bool exactTarget = owner && m_realizationKey &&
+          authority.target.runtimeCandidate == m_ownerInstanceIdentity.value &&
+          authority.target.runtimeGeneration == m_generation &&
+          authority.target.surfaceIdentity == owner->SurfaceIdentity().generation &&
+          authority.target.drawableGeneration == m_realizationKey->drawable.value &&
+          authority.target.executionContext == foundation->Device().ExecutionContext();
+      if (!exactTarget || input.candidateImageDescription ||
+          !input.gamescopePqStaticMetadata || !input.gamescopePqSignalCertificate ||
+          !input.gamescopePqSignalCertificate->Matches(
+              authority, m_outputPolicy->authorityIdentity, m_outputPolicy->generation) ||
+          !KODI::VIDEO::HasSameStaticHdrMetadata(
+              input.gamescopePqSignalCertificate->signal.staticMetadata,
+              *input.gamescopePqStaticMetadata) ||
+          CheckGamescopePqPreparationHandoff(
+              authority, m_native.wayland->SurfaceFacts(), authority.target,
+              m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ,
+              input.gamescopePqStaticMetadata->IsStructurallyValid()) !=
+              VulkanGamescopePqHandoffCheck::READY_FOR_PREPARATION)
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+        return result;
+      }
+      result.waylandTargetStatus = m_native.wayland->PrepareGamescopePqPresentation(
+          contract.range, contract.channelDepth, presentationGeneration, authority);
+    }
+    else
+    {
+      if (input.gamescopePqStaticMetadata || input.gamescopePqSignalCertificate)
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+        return result;
+      }
+      result.waylandTargetStatus = m_native.wayland->PreparePqPresentation(
+          contract.range, contract.channelDepth, presentationGeneration);
+    }
     if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
     {
       result.status = VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED;
@@ -1244,9 +1286,33 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
       return result;
     }
 
+    // Snapshot the exact Gamescope-native transport on this owner thread.
+    // VideoPlayer may borrow the published runtime but must never read live
+    // WaylandTarget state, which can change during commit/revocation.
+    if (input.gamescopePqAuthority)
+    {
+      const auto& authority = m_native.wayland->PreparedGamescopePqAuthority();
+      const auto& representation = m_native.wayland->PreparedPqPresentationRepresentation();
+      if (!authority || !representation ||
+          CheckGamescopePqVideoSignalPreparation(
+              *authority, m_native.wayland->SurfaceFacts(), input.gamescopePqAuthority->target,
+              representation) != VulkanGamescopePqVideoSignalCheck::READY)
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+        return result;
+      }
+      m_preparedGamescopePqVideoSignal =
+          VulkanGamescopePqPreparedVideoSignal{*authority, m_native.wayland->SurfaceFacts(),
+                                              *representation};
+    }
+
     m_native.pqOutput = std::move(graphResult.second);
     m_native.pqPresentation = std::move(pqPresentationResult.second);
     m_candidateImageDescription = input.candidateImageDescription;
+    // Policy data, not VkHdrMetadataEXT and not permission to submit. C2 must
+    // validate and convert it against the currently selected HDR output.
+    m_preparedGamescopePqStaticMetadata = input.gamescopePqStaticMetadata;
+    m_preparedGamescopePqSignalCertificate = input.gamescopePqSignalCertificate;
     m_pqOutputContract = std::move(contract);
     m_pendingPresentationGeneration = presentationGeneration;
     m_pendingPresentationApi = input.presentationApi;
@@ -1426,7 +1492,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
 
 VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
     VulkanRuntimeBundle* predecessor,
-    bool predecessorSurfaceDestructionAuthorized) noexcept
+    bool predecessorSurfaceDestructionAuthorized,
+    const VulkanRuntimeWaylandTarget::GamescopePqAuthorityRefresh& refreshGamescopeAuthority) noexcept
 {
   m_presentationCommitEntered = true;
   VulkanRuntimeOutputRealizationResult result;
@@ -1443,6 +1510,34 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   {
     if (m_native.pqOutput && m_pqOutputContract)
       result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE;
+    return result;
+  }
+
+  // The exact owner-side policy certificate controls whether HDR metadata is
+  // submitted. Never infer OMIT from a blank metadata payload or a null pointer.
+  // Neither branch grants presentation or weakens the live Gamescope WSI checks.
+  const bool gamescopePq =
+      pqRoute && m_native.wayland->PreparedGamescopePqAuthority().has_value();
+  if (gamescopePq)
+  {
+    const auto& preparedAuthority = *m_native.wayland->PreparedGamescopePqAuthority();
+    if (!m_outputPolicy || !m_preparedGamescopePqStaticMetadata ||
+        !m_preparedGamescopePqSignalCertificate || !refreshGamescopeAuthority ||
+        !m_preparedGamescopePqSignalCertificate->Matches(
+            preparedAuthority, m_outputPolicy->authorityIdentity, m_outputPolicy->generation) ||
+        !KODI::VIDEO::HasSameStaticHdrMetadata(
+            m_preparedGamescopePqSignalCertificate->signal.staticMetadata,
+            *m_preparedGamescopePqStaticMetadata))
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+      result.waylandTargetStatus = VulkanRuntimeWaylandTargetStatus::HDR_METADATA_INVALID;
+      return result;
+    }
+  }
+  else if (m_preparedGamescopePqStaticMetadata || m_preparedGamescopePqSignalCertificate)
+  {
+    // Ordinary KWin PQ and SDR cannot consume Gamescope's policy certificate.
+    result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
     return result;
   }
 
@@ -1521,12 +1616,21 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   // This call is the irreversible presentation-generation boundary. From this point onward,
   // failure is fail-closed; the predecessor is never described as resumable.
   result.irreversiblePresentationAttemptStarted = true;
-  result.waylandTargetStatus = pqRoute
-                                   ? m_native.wayland->CommitPresentation(swapchainGeneration,
-                                                                          oldSwapchain)
-                                   : m_native.wayland->RealizeOutput(
-                                         m_outputTransform, m_pendingPresentationGeneration,
-                                         swapchainGeneration, oldSwapchain);
+  if (gamescopePq)
+  {
+    // The WSI owner validates the sealed policy and the live Gamescope output
+    // before AND after swapchain creation. Metadata is dispatched only when
+    // the exact certificate says PRESERVE_EQUIVALENT_SOURCE.
+    result.waylandTargetStatus = m_native.wayland->CommitGamescopePqPresentation(
+        swapchainGeneration, refreshGamescopeAuthority,
+        *m_preparedGamescopePqSignalCertificate, oldSwapchain);
+  }
+  else if (pqRoute)
+    result.waylandTargetStatus =
+        m_native.wayland->CommitPresentation(swapchainGeneration, oldSwapchain);
+  else
+    result.waylandTargetStatus = m_native.wayland->RealizeOutput(
+        m_outputTransform, m_pendingPresentationGeneration, swapchainGeneration, oldSwapchain);
   if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
   {
     result.status = VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED;

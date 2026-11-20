@@ -9723,6 +9723,14 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       {
         metadataReadyEvidence = true;
       }
+      else if (command.candidatePreparationScope &&
+               KODI::VIDEO::IsGamescopeWsiHdr10MetadataWithoutDescription(
+                   *command.candidatePreparationScope, preparation.metadata))
+      {
+        // WSI-owned PQ has a validated candidate witness, not a Kodi image-description
+        // object. Report NOT_REQUIRED for precisely this candidate correlation.
+        metadataReadyEvidence = true;
+      }
       else if (preparation.metadata.kind ==
                    KODI::VIDEO::OutputMetadataPreparationKind::PREPARED_RESOURCE &&
                preparation.metadata.preparedResourceGeneration != 0)

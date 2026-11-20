@@ -12,6 +12,7 @@
 #include <vector>
 #include "VulkanRuntimeFoundation.h"
 #include "VulkanRuntimeWaylandTarget.h"
+#include "VulkanGamescopePqActivation.h"
 #include "VulkanRuntimeGuiGraph.h"
 #include "VulkanRuntimeVideoGraph.h"
 #include "VulkanRuntimeCompositionGraph.h"
@@ -300,6 +301,13 @@ public:
     uint64_t swapchainGeneration{};
     std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
         candidateImageDescription;
+    // Gamescope-only PQ preparation. The native window owner must have
+    // freshly probed this *successor* runtime against the selected output;
+    // the associated metadata remains policy data until Stage 2D-C2 commit.
+    std::optional<VulkanGamescopePqAuthorityCandidate> gamescopePqAuthority;
+    std::optional<KODI::VIDEO::VideoStaticHdrMetadata> gamescopePqStaticMetadata;
+    // Explicit, provenance-bound policy decision; an empty metadata payload alone is not OMIT.
+    std::optional<VulkanGamescopePqSignalCertificate> gamescopePqSignalCertificate;
   };
 
   struct Callbacks
@@ -653,6 +661,26 @@ public:
   {
     return m_pqOutputContract;
   }
+  //! Immutable owner-thread preparation certificate for VideoPlayer. No live
+  //! WaylandTarget reads, committed-swapchain claim or presentation permission.
+  [[nodiscard]] const std::optional<VulkanGamescopePqPreparedVideoSignal>&
+  PreparedGamescopePqVideoSignal() const noexcept
+  {
+    return m_preparedGamescopePqVideoSignal;
+  }
+  //! Stage 2D-C1 raw policy metadata snapshot. C2 must revalidate the output,
+  //! convert this to VkHdrMetadataEXT and submit via the WSI-owned route.
+  //! Its presence grants no presentation/promotion authority.
+  [[nodiscard]] const std::optional<KODI::VIDEO::VideoStaticHdrMetadata>&
+  PreparedGamescopePqStaticMetadata() const noexcept
+  {
+    return m_preparedGamescopePqStaticMetadata;
+  }
+  [[nodiscard]] const std::optional<VulkanGamescopePqSignalCertificate>&
+  PreparedGamescopePqSignalCertificate() const noexcept
+  {
+    return m_preparedGamescopePqSignalCertificate;
+  }
   [[nodiscard]] const VulkanOutputTransformContract& OutputTransform() const noexcept
   {
     return m_outputTransform;
@@ -952,7 +980,9 @@ public:
       const OutputRealizationInput& input) noexcept;
   [[nodiscard]] VulkanRuntimeOutputRealizationResult CommitPresentation(
       VulkanRuntimeBundle* predecessor,
-      bool predecessorSurfaceDestructionAuthorized = false) noexcept;
+      bool predecessorSurfaceDestructionAuthorized = false,
+      const VulkanRuntimeWaylandTarget::GamescopePqAuthorityRefresh& refreshGamescopeAuthority =
+          {}) noexcept;
   [[nodiscard]] VulkanRuntimeVideoGraphAttachResult AttachVideoGraph(
       const VulkanLibplaceboProducerBundleRequest& request) noexcept;
   //! Roll back a newly attached, not-yet-used video graph during admission.
@@ -1190,6 +1220,11 @@ private:
   bool m_unsubmittedPresentationRevoked{};
   uint64_t m_nextOutputPoolGeneration{1};
   std::optional<VulkanRuntimePqOutputContract> m_pqOutputContract;
+  // Set once during owner-thread preparation; thereafter read-only for this
+  // runtime lifetime so the video thread cannot race live surface refreshes.
+  std::optional<VulkanGamescopePqPreparedVideoSignal> m_preparedGamescopePqVideoSignal;
+  std::optional<KODI::VIDEO::VideoStaticHdrMetadata> m_preparedGamescopePqStaticMetadata;
+  std::optional<VulkanGamescopePqSignalCertificate> m_preparedGamescopePqSignalCertificate;
   bool m_presentationCommitEntered{};
   VideoGuiCompositionDiagnosticState m_lastVideoGuiCompositionDiagnostic;
 };
