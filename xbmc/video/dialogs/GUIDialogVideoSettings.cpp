@@ -39,6 +39,7 @@
 
 #include <array>
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #define SETTING_VIDEO_VIEW_MODE           "video.viewmode"
@@ -442,6 +443,30 @@ void CGUIDialogVideoSettings::RefreshVideoSettingOptions(
     m_lastSelectableVideoStreamCount = streamCount;
     UpdateSettingControl(SETTING_VIDEO_STREAM);
   }
+
+  int toneMapMethods = -1;
+  if (presentation.IsCurrent() && presentation.rendererCapabilities.colorCapabilities &&
+      presentation.rendererCapabilities.colorCapabilities->toneMapMethods)
+    toneMapMethods = static_cast<int>(
+        *presentation.rendererCapabilities.colorCapabilities->toneMapMethods);
+
+  const auto appPlayer =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  if (appPlayer)
+  {
+    const auto videoSettings = appPlayer->GetVideoSettings();
+    const float parameter = std::isfinite(videoSettings.m_ToneMapParam)
+                                ? videoSettings.m_ToneMapParam
+                                : -1.0F;
+    const auto optionState = std::make_tuple(toneMapMethods,
+                                             static_cast<int>(videoSettings.m_ToneMapMethod),
+                                             parameter);
+    if (optionState != m_lastToneMapOptionState)
+    {
+      m_lastToneMapOptionState = optionState;
+      UpdateSettingControl(SETTING_VIDEO_TONEMAP_METHOD);
+    }
+  }
 }
 
 void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
@@ -556,8 +581,17 @@ void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSett
   else if (settingId == SETTING_VIDEO_TONEMAP_METHOD)
   {
     CVideoSettings vs = appPlayer->GetVideoSettings();
+    const auto method = static_cast<KODI::VIDEO::VideoToneMapMethod>(
+        std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
     vs.m_ToneMapMethod = static_cast<ETONEMAPMETHOD>(
         std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
+    // A deliberate method change selects that method's canonical parameter.
+    // Persisted values are not rewritten on load: in particular, legacy
+    // Reinhard 1.0 remains visible as unsupported until the user changes it.
+    if (method != KODI::VIDEO::VideoToneMapMethod::ACES &&
+        !KODI::VIDEO::IsVideoToneMapParameterValid(method, vs.m_ToneMapParam))
+      vs.m_ToneMapParam = static_cast<float>(
+          KODI::VIDEO::GetDefaultVideoToneMapParameter(method));
     appPlayer->SetVideoSettings(vs);
   }
   else if (settingId == SETTING_VIDEO_TONEMAP_PARAM)
@@ -857,16 +891,57 @@ void CGUIDialogVideoSettings::InitializeSettings()
   AddToggle(groupVideo, SETTING_VIDEO_NONLIN_STRETCH, 659, SettingLevel::Basic,
             videoSettings.m_CustomNonLinStretch);
 
-  // tone mapping
-  TranslatableIntegerSettingOptions toneMapEntries;
-  toneMapEntries.emplace_back(36554, VS_TONEMAPMETHOD_OFF);
-  toneMapEntries.emplace_back(36555, VS_TONEMAPMETHOD_REINHARD);
-  toneMapEntries.emplace_back(36557, VS_TONEMAPMETHOD_ACES);
-  toneMapEntries.emplace_back(36558, VS_TONEMAPMETHOD_HABLE);
+  // Keep global/default and per-video values intact. The active renderer filters methods it
+  // cannot execute; an unsupported saved selection remains visible with an explicit warning.
+  const IntegerSettingOptionsFiller toneMapOptions =
+      [](const std::shared_ptr<const CSetting>& /*setting*/, IntegerSettingOptions& options,
+         int& current)
+  {
+    const auto appPlayer =
+        CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+    if (!appPlayer)
+      return;
+
+    const auto presentation = appPlayer->GetVideoPresentationInfo();
+    KODI::VIDEO::RendererColorCapabilities renderer;
+    if (presentation.IsCurrent() && presentation.rendererCapabilities.colorCapabilities)
+      renderer = *presentation.rendererCapabilities.colorCapabilities;
+
+    const auto videoSettings = appPlayer->GetVideoSettings();
+    const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
+    const std::array<std::pair<int, KODI::VIDEO::VideoToneMapMethod>, 4> entries{{
+        {36554, KODI::VIDEO::VideoToneMapMethod::OFF},
+        {36555, KODI::VIDEO::VideoToneMapMethod::REINHARD},
+        {36557, KODI::VIDEO::VideoToneMapMethod::ACES},
+        {36558, KODI::VIDEO::VideoToneMapMethod::HABLE},
+    }};
+    bool currentMethodKnown = false;
+    for (const auto& [labelId, method] : entries)
+    {
+      const int value = static_cast<int>(method);
+      const bool methodSupported = KODI::VIDEO::IsVideoToneMapMethodSupported(renderer, method);
+      const bool currentParameterUnsupported =
+          value == current &&
+          !KODI::VIDEO::IsVideoToneMapParameterValid(method, videoSettings.m_ToneMapParam);
+      const bool unsupported = !methodSupported || currentParameterUnsupported;
+      if (value == current)
+        currentMethodKnown = true;
+      if (unsupported && value != current)
+        continue;
+
+      std::string label = strings.Get(labelId);
+      if (unsupported)
+        label += " (" + strings.Get(36559) + ")";
+      options.emplace_back(std::move(label), value);
+    }
+
+    if (!currentMethodKnown)
+      options.emplace_back(strings.Get(36559), current);
+  };
   AddSpinner(groupVideo, SETTING_VIDEO_TONEMAP_METHOD, 36553, SettingLevel::Basic,
-             videoSettings.m_ToneMapMethod, toneMapEntries);
+             videoSettings.m_ToneMapMethod, toneMapOptions);
   AddSlider(groupVideo, SETTING_VIDEO_TONEMAP_PARAM, 36556, SettingLevel::Basic,
-            videoSettings.m_ToneMapParam, "{:2.2f}", 0.1f, 0.1f, 5.0f, 36556, usePopup);
+            videoSettings.m_ToneMapParam, "{:1.3f}", 0.001f, 0.001f, 5.0f, 36556, usePopup);
 
   // HDR source peak detection. The raw preference is always exposed here;
   // source safety and renderer capability remain authoritative in color policy.

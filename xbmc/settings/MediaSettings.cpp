@@ -11,6 +11,7 @@
 #include "PlayListPlayer.h"
 #include "ServiceBroker.h"
 #include "TextureCache.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "cores/RetroPlayer/RetroPlayerUtils.h"
 #include "dialogs/GUIDialogFileBrowser.h"
 #include "interfaces/AnnouncementManager.h"
@@ -106,8 +107,40 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
       toneMapMethod = VS_TONEMAPMETHOD_HABLE;
     m_defaultVideoSettings.m_ToneMapMethod = static_cast<ETONEMAPMETHOD>(toneMapMethod);
 
-    if (!XMLUtils::GetFloat(pElement, "tonemapparam", m_defaultVideoSettings.m_ToneMapParam, 0.1f, 5.0f))
-      m_defaultVideoSettings.m_ToneMapParam = 1.0f;
+    const auto* toneMapParameterElement = pElement->FirstChildElement("tonemapparam");
+    if (!toneMapParameterElement)
+    {
+      KODI::VIDEO::VideoToneMapMethod method = KODI::VIDEO::VideoToneMapMethod::OFF;
+      switch (m_defaultVideoSettings.m_ToneMapMethod)
+      {
+        case VS_TONEMAPMETHOD_REINHARD:
+          method = KODI::VIDEO::VideoToneMapMethod::REINHARD;
+          break;
+        case VS_TONEMAPMETHOD_HABLE:
+          method = KODI::VIDEO::VideoToneMapMethod::HABLE;
+          break;
+        case VS_TONEMAPMETHOD_ACES:
+          method = KODI::VIDEO::VideoToneMapMethod::ACES;
+          break;
+        case VS_TONEMAPMETHOD_OFF:
+        default:
+          method = KODI::VIDEO::VideoToneMapMethod::OFF;
+          break;
+      }
+      m_defaultVideoSettings.m_ToneMapParam = static_cast<float>(
+          KODI::VIDEO::GetDefaultVideoToneMapParameter(method));
+    }
+    else
+    {
+      float savedParameter{};
+      // Preserve explicitly saved values, including legacy Reinhard 1.0, for
+      // the policy validator to reject. Malformed/out-of-range XML receives an
+      // invalid sentinel instead of being silently rewritten to a valid curve.
+      m_defaultVideoSettings.m_ToneMapParam =
+          XMLUtils::GetFloat(pElement, "tonemapparam", savedParameter, 0.001f, 5.0f)
+              ? savedParameter
+              : 0.0f;
+    }
 
     int peakDetectionPreference;
     if (!XMLUtils::GetInt(pElement, "peakdetection", peakDetectionPreference,

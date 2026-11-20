@@ -16,6 +16,7 @@
 #include <bitset>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -71,6 +72,7 @@ private:
       m_lastScalingMethods;
   std::optional<std::bitset<KODI::VIDEO::RENDER_FEATURE_CAPABILITY_COUNT>> m_lastRenderFeatures;
   std::optional<unsigned int> m_lastSelectableVideoStreamCount;
+  std::optional<std::tuple<int, int, float>> m_lastToneMapOptionState;
   bool m_contextHelpVisible = false;
   std::string m_playbackSourceLabel;
   std::string m_contextPlaybackStatus;

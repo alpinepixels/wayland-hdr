@@ -213,6 +213,7 @@ VideoColorPolicySettings Settings()
   VideoColorPolicySettings settings;
   settings.generation = 13;
   settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  settings.toneMapParameter = static_cast<float>(VIDEO_REINHARD_CONTRAST_DEFAULT);
   return settings;
 }
 
@@ -531,24 +532,178 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::LIBPLACEBO_DEFAULTS);
+  EXPECT_EQ(result.hdrOutputPreference, HdrOutputPreference::AUTO);
+  EXPECT_TRUE(result.displayHdrEnabled);
+  EXPECT_FALSE(result.sdrOutputRequested);
+  EXPECT_EQ(result.toneMapPreference, VideoToneMapMethod::REINHARD);
+  EXPECT_TRUE(result.canToneMapEvaluated);
+  EXPECT_TRUE(result.canToneMap);
 
   auto settings = Settings();
   settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
   settings.toneMapMethod = VideoToneMapMethod::HABLE;
-  settings.toneMapParameter = 2.25F;
+  settings.toneMapParameter = 1.0F;
   result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
   EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
   EXPECT_EQ(result.processing.colorMap.toneMapMethod, VideoToneMapMethod::HABLE);
-  EXPECT_DOUBLE_EQ(result.processing.colorMap.toneMapParameter, 2.25);
+  EXPECT_DOUBLE_EQ(result.processing.colorMap.toneMapParameter, 1.0);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(result.hdrOutputPreference, HdrOutputPreference::FORCE_SDR);
+  EXPECT_TRUE(result.displayHdrEnabled);
+  EXPECT_TRUE(result.sdrOutputRequested);
+  EXPECT_EQ(result.toneMapPreference, VideoToneMapMethod::HABLE);
+  EXPECT_TRUE(result.canToneMapEvaluated);
+  EXPECT_TRUE(result.canToneMap);
+
+  settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  settings.toneMapParameter = 0.5F;
+  settings.hdrOutputPreference = HdrOutputPreference::AUTO;
+  result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), SdrDisplay(), settings);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(result.hdrOutputPreference, HdrOutputPreference::AUTO);
+  EXPECT_FALSE(result.displayHdrEnabled);
+  EXPECT_TRUE(result.sdrOutputRequested);
+  EXPECT_TRUE(result.canToneMapEvaluated);
+  EXPECT_TRUE(result.canToneMap);
 
   auto renderer = Renderer();
   renderer.pqToneMapping = false;
   result = Resolve(Source(VideoSourceClassification::HDR10), renderer, SdrDisplay());
   EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, UnsupportedToneMapSelectionsFailClosedWithSpecificReason)
+{
+  auto settings = Settings();
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  auto renderer = Renderer();
+  renderer.toneMapMethods = VideoToneMapMethodCapability::REINHARD |
+                            VideoToneMapMethodCapability::HABLE;
+  settings.toneMapMethod = VideoToneMapMethod::ACES;
+  auto result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_METHOD_UNSUPPORTED);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::INVALID);
+
+  settings.toneMapMethod = VideoToneMapMethod::HABLE;
+  settings.toneMapParameter = 2.25F;
+  result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_METHOD_UNSUPPORTED);
+
+  settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  settings.toneMapParameter = 0.45F;
+  result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+}
+
+TEST(TestVideoColorPolicy, Hdr10ToneMapCapabilityDoesNotAuthorizeOtherHdrClasses)
+{
+  auto settings = Settings();
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  auto renderer = Renderer();
+  renderer.pqToneMapping = true;
+  renderer.hlg = HlgProcessingCapability::NONE;
+
+  const auto hdr10Plus = Resolve(Source(VideoSourceClassification::HDR10_PLUS), renderer,
+                                 HdrDisplay(), settings);
+  EXPECT_NE(hdr10Plus.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_NE(hdr10Plus.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+
+  const auto hlg = Resolve(Source(VideoSourceClassification::HLG), renderer, HdrDisplay(), settings);
+  EXPECT_NE(hlg.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+
+  const auto p81 = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1), renderer,
+                           HdrDisplay(), settings);
+  EXPECT_NE(p81.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+}
+
+TEST(TestVideoColorPolicy, ExactRendererToneMapMethodsConstrainHdr10SdrAdmission)
+{
+  auto settings = Settings();
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  auto renderer = Renderer();
+  renderer.toneMapMethods = VideoToneMapMethodCapability::REINHARD |
+                            VideoToneMapMethodCapability::HABLE;
+
+  settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  settings.toneMapParameter = 0.7F;
+  auto result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(),
+                        settings);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+
+  settings.toneMapMethod = VideoToneMapMethod::HABLE;
+  settings.toneMapParameter = 1.0F;
+  result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+
+  settings.toneMapParameter = 1.25F;
+  result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_METHOD_UNSUPPORTED);
+
+  settings.toneMapMethod = VideoToneMapMethod::ACES;
+  settings.toneMapParameter = 1.0F;
+  result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_METHOD_UNSUPPORTED);
+
+  renderer.toneMapMethods = VideoToneMapMethodCapability::NONE;
+  settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, ReinhardUsesLibplaceboContractAndRejectsLegacyOne)
+{
+  const auto renderer = Renderer();
+  EXPECT_DOUBLE_EQ(GetDefaultVideoToneMapParameter(VideoToneMapMethod::REINHARD), 0.5);
+  EXPECT_DOUBLE_EQ(GetDefaultVideoToneMapParameter(VideoToneMapMethod::OFF), 1.0);
+  EXPECT_DOUBLE_EQ(GetDefaultVideoToneMapParameter(VideoToneMapMethod::HABLE), 1.0);
+  EXPECT_TRUE(IsVideoToneMapParameterValid(VideoToneMapMethod::REINHARD,
+                                           VIDEO_REINHARD_CONTRAST_MIN));
+  EXPECT_TRUE(IsVideoToneMapParameterValid(VideoToneMapMethod::REINHARD,
+                                           VIDEO_REINHARD_CONTRAST_DEFAULT));
+  EXPECT_TRUE(IsVideoToneMapParameterValid(VideoToneMapMethod::REINHARD,
+                                           VIDEO_REINHARD_CONTRAST_MAX));
+  EXPECT_FALSE(IsVideoToneMapParameterValid(VideoToneMapMethod::REINHARD, 0.0));
+  EXPECT_FALSE(IsVideoToneMapParameterValid(VideoToneMapMethod::REINHARD, 0.0009));
+  EXPECT_FALSE(IsVideoToneMapParameterValid(VideoToneMapMethod::REINHARD, 0.991));
+  EXPECT_FALSE(IsVideoToneMapParameterValid(VideoToneMapMethod::REINHARD, 1.0));
+  EXPECT_TRUE(IsVideoToneMapParameterValid(VideoToneMapMethod::HABLE, 1.0));
+  EXPECT_FALSE(IsVideoToneMapParameterValid(VideoToneMapMethod::HABLE, 0.5));
+
+  auto settings = Settings();
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  for (const float parameter : {0.001F, 0.5F, 0.99F})
+  {
+    settings.toneMapParameter = parameter;
+    const auto result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(),
+                                settings);
+    ASSERT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+    EXPECT_DOUBLE_EQ(result.processing.colorMap.toneMapParameter, parameter);
+  }
+
+  // A raw saved per-video/global value is retained, but it cannot authorize
+  // HDR-to-SDR processing until the user selects a valid contrast.
+  for (const float legacyOrInvalid : {0.0009F, 0.991F, 1.0F})
+  {
+    settings.toneMapParameter = legacyOrInvalid;
+    const auto result = Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(),
+                                settings);
+    EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+    EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_METHOD_UNSUPPORTED);
+    EXPECT_FLOAT_EQ(result.toneMapPreferenceParameter, legacyOrInvalid);
+  }
 }
 
 TEST(TestVideoColorPolicy, PeakDetectionIsQualifiedOnlyForPlainHdr10PqProcessing)
@@ -868,7 +1023,7 @@ TEST(TestVideoColorPolicy, HlgRequiresAProvenNativeOrConversionPath)
   EXPECT_EQ(result.reason, PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
 }
 
-TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
+TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndDoesNotInheritHdr10SdrToneMapping)
 {
   constexpr uint64_t kRendererExecutionGeneration{5};
   auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
@@ -937,11 +1092,9 @@ TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndMandatoryReshape)
   EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
 
   result = Resolve(source, Renderer(), SdrDisplay(), Settings());
-  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
-  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
-  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
-  EXPECT_EQ(result.processing.colorMap.toneMapMethod, VideoToneMapMethod::REINHARD);
-  EXPECT_EQ(result.processing.fallback.mode, VideoColorFallbackMode::NONE);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::INVALID);
 }
 
 TEST(TestVideoColorPolicy, Profile5QualifiedReshapeDoesNotRequireContainerColourTriplet)
@@ -1430,14 +1583,13 @@ TEST(TestVideoColorPolicy, Profile84PrefersReshapeAndUsesProvenHlgBaseFallback)
   EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
 }
 
-TEST(TestVideoColorPolicy, Profile81SdrUsesExplicitToneMapping)
+TEST(TestVideoColorPolicy, Profile81SdrDoesNotInheritHdr10ToneMapping)
 {
   const auto result = Resolve(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1),
                               Renderer(), SdrDisplay(), Settings());
-  EXPECT_EQ(result.disposition, PolicyDisposition::SUPPORTED);
-  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
-  EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
-  EXPECT_EQ(result.processing.colorMap.toneMapMethod, VideoToneMapMethod::REINHARD);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::INVALID);
 }
 
 TEST(TestVideoColorPolicy, UnsupportedDolbyVisionUsesOwnedParsedMappingWithoutRawRpu)

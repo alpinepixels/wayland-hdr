@@ -11131,6 +11131,35 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
   }
   const auto scanMode =
       KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
+  const auto recordPolicyDecision = [&picture](
+                                        const KODI::VIDEO::VideoColorPolicyResult& policy)
+  {
+    if (!KODI::UTILS::FlightRecorderIsEnabled())
+      return;
+
+    const uint64_t policyInputs =
+        static_cast<uint64_t>(policy.hdrOutputPreference) |
+        (static_cast<uint64_t>(policy.displayHdrEnabled) << 8U) |
+        (static_cast<uint64_t>(policy.toneMapPreference) << 16U) |
+        (static_cast<uint64_t>(policy.sdrOutputRequested) << 24U) |
+        (static_cast<uint64_t>(policy.colorProcessorAllowed) << 25U) |
+        (static_cast<uint64_t>(policy.canToneMapEvaluated) << 26U) |
+        (static_cast<uint64_t>(policy.canToneMap) << 27U);
+    const uint64_t policyOutcome =
+        static_cast<uint64_t>(policy.disposition) |
+        (static_cast<uint64_t>(policy.execution) << 8U) |
+        (static_cast<uint64_t>(policy.safeFallbackExecution) << 16U);
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_RENDERER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(policy.disposition),
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoQualificationReason::POLICY_DECISION),
+        {picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+         policy.rendererGeneration, policy.displayGeneration, policy.settingsGeneration,
+         static_cast<uint64_t>(picture.sourceColorState.classification), policyInputs,
+         policyOutcome, static_cast<uint64_t>(policy.reason),
+         static_cast<uint64_t>(policy.desiredOutput.encoding),
+         static_cast<uint64_t>(policy.processing.toneMap)});
+  };
 
   if (!scanMode)
   {
@@ -11148,16 +11177,24 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
     policy.rendererGeneration = snapshots.renderer.generation;
     policy.displayGeneration = snapshots.display.generation;
     policy.settingsGeneration = snapshots.settings.generation;
+    policy.hdrOutputPreference = snapshots.settings.hdrOutputPreference;
+    policy.displayHdrEnabled = snapshots.display.hdrEnabled;
+    policy.sdrOutputRequested =
+        snapshots.settings.hdrOutputPreference == KODI::VIDEO::HdrOutputPreference::FORCE_SDR ||
+        !snapshots.display.hdrEnabled;
+    policy.toneMapPreference = snapshots.settings.toneMapMethod;
 
     if (snapshots.hasOutputEnvironment)
       policy.outputEnvironment = snapshots.outputEnvironment;
 
+    recordPolicyDecision(policy);
     return policy;
   }
 
   auto policy = KODI::VIDEO::ResolveVideoColorPolicy({picture.sourceColorState, *scanMode},
                                                        snapshots.renderer, snapshots.display,
                                                        snapshots.settings);
+  recordPolicyDecision(policy);
   if (snapshots.hasOutputEnvironment)
     policy.outputEnvironment = snapshots.outputEnvironment;
 

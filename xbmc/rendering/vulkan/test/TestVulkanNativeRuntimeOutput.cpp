@@ -793,7 +793,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
             KODI::VIDEO::LIBPLACEBO::LibplaceboDolbyVisionCapability());
   EXPECT_EQ(rendererCapabilities.hdr10Plus,
             KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability());
-  EXPECT_FALSE(rendererCapabilities.pqToneMapping);
+  EXPECT_EQ(rendererCapabilities.renderTargetMode,
+            KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT);
+  EXPECT_TRUE(rendererCapabilities.pqToneMapping);
+  EXPECT_EQ(rendererCapabilities.toneMapMethods,
+            std::optional<KODI::VIDEO::VideoToneMapMethodCapability>{
+                KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
+                KODI::VIDEO::VideoToneMapMethodCapability::HABLE});
   EXPECT_FALSE(rendererCapabilities.peakDetection);
 
   ASSERT_TRUE(bundle.OutputEnvironment());

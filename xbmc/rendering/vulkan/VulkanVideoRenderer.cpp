@@ -1020,6 +1020,15 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
                   KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT
           ? KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ
           : KODI::VIDEO::HlgProcessingCapability::NONE;
+  capabilities.pqToneMapping =
+      (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
+       capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
+      capabilities.renderTargetMode ==
+          KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  capabilities.toneMapMethods = capabilities.pqToneMapping
+                                    ? KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
+                                          KODI::VIDEO::VideoToneMapMethodCapability::HABLE
+                                    : KODI::VIDEO::VideoToneMapMethodCapability::NONE;
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
   capabilities.dolbyVision = graph->DolbyVisionCapability();
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();

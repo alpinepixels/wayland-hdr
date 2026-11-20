@@ -590,6 +590,11 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
                       .reinhard_contrast,
                   0.45F);
 
+  auto invalidReinhard = reinhard;
+  invalidReinhard.processing.colorMap.toneMapParameter = 1.0;
+  EXPECT_EQ(builder.Build(invalidReinhard).status,
+            LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST);
+
   auto hable = reinhard;
   hable.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
   hable.processing.colorMap.toneMapParameter = 1.0;
@@ -599,7 +604,7 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
             &pl_tone_map_hable);
   hable.processing.colorMap.toneMapParameter = 0.75;
   EXPECT_EQ(builder.Build(hable).status,
-            LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING);
+            LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST);
 
   auto aces = reinhard;
   aces.processing.colorMap.toneMapMethod = VideoToneMapMethod::ACES;

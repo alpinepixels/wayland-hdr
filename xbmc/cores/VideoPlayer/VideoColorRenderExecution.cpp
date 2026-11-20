@@ -75,6 +75,12 @@ VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
       state.colorMap.toneMapMethod != VideoToneMapMethod::ACES &&
       state.colorMap.toneMapMethod != VideoToneMapMethod::HABLE)
     return VideoColorProcessingInvalidReason::INVALID_TONE_MAP_METHOD;
+  if (state.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
+      (state.colorMap.toneMapMethod == VideoToneMapMethod::REINHARD ||
+       state.colorMap.toneMapMethod == VideoToneMapMethod::HABLE) &&
+      !IsVideoToneMapParameterValid(state.colorMap.toneMapMethod,
+                                    state.colorMap.toneMapParameter))
+    return VideoColorProcessingInvalidReason::UNSUPPORTED_TONE_MAP_PARAMETER;
   if (state.colorMap.mode != VideoColorMapMode::EXPLICIT_TONE_MAP &&
       (state.colorMap.toneMapMethod != VideoToneMapMethod::OFF ||
        state.colorMap.toneMapParameter != 1.0))

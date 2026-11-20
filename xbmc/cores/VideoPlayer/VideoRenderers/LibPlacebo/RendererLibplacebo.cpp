@@ -2716,6 +2716,9 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
   capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   capabilities.pqToneMapping = true;
+  capabilities.toneMapMethods =
+      KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
+      KODI::VIDEO::VideoToneMapMethodCapability::HABLE;
   capabilities.peakDetection =
       KODI::VIDEO::LIBPLACEBO::CanExecuteLibplaceboPeakDetection(
           m_graph->backend->Snapshot().gpu);
