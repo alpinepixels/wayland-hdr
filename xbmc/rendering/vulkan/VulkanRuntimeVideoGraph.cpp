@@ -148,6 +148,341 @@ private:
 
 namespace KODI::RENDERING::VULKAN
 {
+VulkanRuntimeVideoGraph::OperationClaimStatus
+VulkanRuntimeVideoGraph::TryAcquireOperationClaim(OperationClaim& claim) noexcept
+{
+  if (claim)
+    return OperationClaimStatus::BUSY;
+  if (!m_operationOrder.TryAcquire())
+    return OperationClaimStatus::BUSY;
+  claim = OperationClaim{this};
+  return OperationClaimStatus::ACQUIRED;
+}
+
+VulkanRuntimeVideoGraph::ProducerStateObservation
+VulkanRuntimeVideoGraph::ObserveProducerState() const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return {};
+  return ObserveProducerStateOwned(claim);
+}
+
+VulkanRuntimeVideoGraph::ProducerStateObservation
+VulkanRuntimeVideoGraph::ObserveProducerStateOwned(const OperationClaim& claim) const noexcept
+{
+  if (!claim.IsFor(*this))
+    return {};
+  ProducerStateFacts facts;
+  facts.producerTransactionActive = m_producer && m_producer->HasActiveTransaction();
+  if (m_producer)
+  {
+    facts.pendingWorkTicket = m_producer->PendingWorkTicket();
+    facts.preparedCandidateTicket = m_producer->PreparedCandidateTicket();
+    facts.flightIdentity = m_producer->CurrentFlightIdentity();
+    facts.outstandingReadOwnership = m_producer->Publication().HasOutstandingReadOwnership();
+  }
+  facts.pendingSubmission = m_pendingSubmission.has_value();
+  if (m_pendingSubmission)
+  {
+    facts.pendingSource = m_pendingSubmission->identity;
+    facts.pendingHandle = m_pendingSubmission->handle;
+  }
+  facts.pendingBobOperation = static_cast<bool>(m_pendingBobOperation);
+  {
+    std::unique_lock preparedReadLock{m_preparationReadMutex, std::try_to_lock};
+    if (!preparedReadLock.owns_lock())
+      return {};
+    facts.preparedRead = m_preparationRead && m_preparationRead->IsValid();
+  }
+  return {OperationClaimStatus::ACQUIRED, std::move(facts)};
+}
+
+bool VulkanRuntimeVideoGraph::ProducerTransactionMayBeActive() const noexcept
+{
+  const auto observation = ObserveProducerState();
+  return observation.status != OperationClaimStatus::ACQUIRED || !observation.facts ||
+         observation.facts->producerTransactionActive;
+}
+
+VulkanRuntimeVideoGraph::AttachmentPendingStatus
+VulkanRuntimeVideoGraph::SetAttachmentPending() noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return AttachmentPendingStatus::BUSY;
+  const auto state = ObserveProducerStateOwned(claim);
+  if (!state.facts || state.facts->producerTransactionActive || state.facts->pendingSubmission ||
+      state.facts->pendingBobOperation)
+    return AttachmentPendingStatus::NOT_PRISTINE;
+  auto expected = VulkanVideoGraphAttachmentState::ACTIVE;
+  return m_attachmentState.compare_exchange_strong(
+             expected, VulkanVideoGraphAttachmentState::PENDING, std::memory_order_acq_rel)
+             ? AttachmentPendingStatus::PENDING
+             : AttachmentPendingStatus::NOT_PRISTINE;
+}
+
+bool VulkanRuntimeVideoGraph::HasOutstandingOwnership() const noexcept
+{
+  const auto observation = ObserveProducerState();
+  if (observation.status != OperationClaimStatus::ACQUIRED || !observation.facts)
+    return true;
+  return observation.facts->producerTransactionActive || observation.facts->pendingSubmission ||
+         observation.facts->pendingBobOperation || observation.facts->outstandingReadOwnership;
+}
+
+bool VulkanRuntimeVideoGraph::HasOutstandingPublicationOwnership() const noexcept
+{
+  const auto observation = ObserveProducerState();
+  return observation.status != OperationClaimStatus::ACQUIRED || !observation.facts ||
+         observation.facts->outstandingReadOwnership;
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot>
+VulkanRuntimeVideoGraph::ObserveExactPublicationOwned(
+    const OperationClaim& claim,
+    const VideoPictureIdentity& source,
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> operation,
+    uint64_t rendererExecutionGeneration) const noexcept
+{
+  if (!claim.IsFor(*this) || !m_producer)
+    return std::nullopt;
+  return m_producer->Publication().ObserveExact(source, std::move(operation), m_runtimeGeneration,
+                                                 rendererExecutionGeneration);
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot>
+VulkanRuntimeVideoGraph::ObserveExactPublication(
+    const VideoPictureIdentity& source,
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> operation,
+    uint64_t rendererExecutionGeneration) const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return std::nullopt;
+  return ObserveExactPublicationOwned(claim, source, std::move(operation),
+                                     rendererExecutionGeneration);
+}
+
+VulkanRuntimeVideoGraph::PublicationObservation
+VulkanRuntimeVideoGraph::ObserveCurrentAndExactPublication(
+    const VideoPictureIdentity& source,
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> operation,
+    uint64_t rendererExecutionGeneration) const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return {};
+
+  PublicationObservation observation;
+  observation.status = OperationClaimStatus::ACQUIRED;
+  observation.current = ObserveCurrentPublicationOwned(claim, rendererExecutionGeneration);
+  observation.exact = ObserveExactPublicationOwned(claim, source, std::move(operation),
+                                                   rendererExecutionGeneration);
+  return observation;
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot>
+VulkanRuntimeVideoGraph::ObserveCurrentPublicationOwned(
+    const OperationClaim& claim, uint64_t rendererExecutionGeneration) const noexcept
+{
+  if (!claim.IsFor(*this) || !m_producer)
+    return std::nullopt;
+  return m_producer->Publication().ObserveCurrent(m_runtimeGeneration,
+                                                   rendererExecutionGeneration);
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot>
+VulkanRuntimeVideoGraph::ObserveCurrentPublication(
+    uint64_t rendererExecutionGeneration) const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return std::nullopt;
+  return ObserveCurrentPublicationOwned(claim, rendererExecutionGeneration);
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot>
+VulkanRuntimeVideoGraph::ObserveForOutputPreparationOwned(
+    const OperationClaim& claim,
+    const VideoPictureIdentity& source,
+    uint64_t rendererExecutionGeneration) const noexcept
+{
+  if (!claim.IsFor(*this) || !m_producer)
+    return std::nullopt;
+  return m_producer->Publication().ObserveForOutputPreparation(
+      source, m_runtimeGeneration, rendererExecutionGeneration);
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot>
+VulkanRuntimeVideoGraph::ObserveForOutputPreparation(
+    const VideoPictureIdentity& source, uint64_t rendererExecutionGeneration) const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return std::nullopt;
+  return ObserveForOutputPreparationOwned(claim, source, rendererExecutionGeneration);
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot> VulkanRuntimeVideoGraph::ObserveExactCurrent(
+    const KODI::VIDEO::VideoPresentationInfo& current) const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+          OperationClaimStatus::ACQUIRED ||
+      !m_producer)
+    return std::nullopt;
+  return m_producer->Publication().ObserveExactCurrent(current, m_runtimeGeneration);
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot> VulkanRuntimeVideoGraph::ObserveExactCurrent(
+    const KODI::VIDEO::VideoPresentationInfo& current,
+    const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation) const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+          OperationClaimStatus::ACQUIRED ||
+      !m_producer)
+    return std::nullopt;
+  return m_producer->Publication().ObserveExactCurrent(current, operation, m_runtimeGeneration);
+}
+
+std::optional<VulkanCompletedVideoTargetSnapshot>
+VulkanRuntimeVideoGraph::ObserveExactCurrentSource(
+    const KODI::VIDEO::VideoPresentationInfo& current) const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+          OperationClaimStatus::ACQUIRED ||
+      !m_producer)
+    return std::nullopt;
+  return m_producer->Publication().ObserveExactCurrentSource(current, m_runtimeGeneration);
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::AcquireExactRead(
+    const VulkanCompletedVideoTargetSnapshot& snapshot,
+    VulkanCompletionAuthority& completion,
+    VulkanCompletedVideoTargetReadLease& lease) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return VulkanCompletedVideoTargetReadStatus::CPU_BUSY;
+  return AcquireExactReadImpl(snapshot, completion, lease);
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::AcquireExactReadImpl(
+    const VulkanCompletedVideoTargetSnapshot& snapshot,
+    VulkanCompletionAuthority& completion,
+    VulkanCompletedVideoTargetReadLease& lease) noexcept
+{
+  if (m_testNextExactReadStatus)
+  {
+    const auto status = *m_testNextExactReadStatus;
+    m_testNextExactReadStatus.reset();
+    if (status != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+      return status;
+  }
+  if (!m_producer || snapshot.key.runtimeGeneration != m_runtimeGeneration ||
+      snapshot.key.executionContext != m_identity)
+    return VulkanCompletedVideoTargetReadStatus::STALE_CONTEXT;
+  return m_producer->Publication().AcquireStableRead(snapshot, m_identity, completion, lease);
+}
+
+VulkanVideoReadLeaseOwnership VulkanRuntimeVideoGraph::ObserveReadLeaseOwnership(
+    const VulkanCompletedVideoTargetSnapshot& snapshot,
+    const VulkanCompletedVideoTargetReadLease& lease) const noexcept
+{
+  // The claim orders this read against the producer transaction. Failing to obtain it says
+  // only that the producer is mid-transaction; report that as BUSY so callers keep it apart
+  // from a lease that is genuinely no longer the publication's.
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return VulkanVideoReadLeaseOwnership::BUSY;
+  return m_producer && snapshot.key.runtimeGeneration == m_runtimeGeneration &&
+                 snapshot.key.executionContext == m_identity &&
+                 m_producer->Publication().IsExactReadLease(snapshot, lease)
+             ? VulkanVideoReadLeaseOwnership::OWNED
+             : VulkanVideoReadLeaseOwnership::NOT_OWNED;
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::PollReadCompletions() noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return VulkanCompletedVideoTargetReadStatus::CPU_BUSY;
+  return m_producer ? m_producer->Publication().PollReadCompletions()
+                    : VulkanCompletedVideoTargetReadStatus::INVALID_LEASE;
+}
+
+bool VulkanRuntimeVideoGraph::HasPendingSubmission() const noexcept
+{
+  const auto observation = ObserveProducerState();
+  return observation.status != OperationClaimStatus::ACQUIRED || !observation.facts ||
+         observation.facts->pendingSubmission;
+}
+
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+VulkanRuntimeVideoGraph::PreparedCandidateTicket() const noexcept
+{
+  const auto observation = ObserveProducerState();
+  return observation.facts ? observation.facts->preparedCandidateTicket : std::nullopt;
+}
+
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+VulkanRuntimeVideoGraph::PreparationCandidateTicket() const noexcept
+{
+  const auto observation = ObserveProducerState();
+  if (!observation.facts)
+    return std::nullopt;
+  return observation.facts->preparedCandidateTicket
+             ? observation.facts->preparedCandidateTicket
+             : observation.facts->producerTransactionActive ? observation.facts->pendingWorkTicket
+                                                             : std::nullopt;
+}
+
+void VulkanRuntimeVideoGraph::SetCanonicalSourceLifetimeAuthorityLocked(
+    ::VideoSourceLifetimeIdentity lifetime) noexcept
+{
+  const auto previous = m_canonicalSourceLifetimeAuthority;
+  if (lifetime.IsValid())
+    m_canonicalSourceLifetimeAuthority = lifetime;
+  else
+    m_canonicalSourceLifetimeAuthority.reset();
+  if (previous != m_canonicalSourceLifetimeAuthority)
+  {
+    ++m_canonicalSourceLifetimeAuthorityGeneration;
+    if (m_canonicalSourceLifetimeAuthorityGeneration == 0)
+      ++m_canonicalSourceLifetimeAuthorityGeneration;
+  }
+}
+
+void VulkanRuntimeVideoGraph::SetCanonicalSourceLifetimeAuthorityPair(
+    VulkanRuntimeVideoGraph* first,
+    VulkanRuntimeVideoGraph* second,
+    ::VideoSourceLifetimeIdentity lifetime) noexcept
+{
+  if (first && second && first != second)
+  {
+    std::scoped_lock lock(first->m_sourceLifetimeMutex, second->m_sourceLifetimeMutex);
+    first->SetCanonicalSourceLifetimeAuthorityLocked(lifetime);
+    second->SetCanonicalSourceLifetimeAuthorityLocked(lifetime);
+    return;
+  }
+
+  auto* const graph = first ? first : second;
+  if (!graph)
+    return;
+
+  std::lock_guard lock(graph->m_sourceLifetimeMutex);
+  graph->SetCanonicalSourceLifetimeAuthorityLocked(lifetime);
+}
+
 struct VulkanRuntimeVideoGraph::PendingBobOperation
 {
   VideoPicture picture;
@@ -213,8 +548,59 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
     std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
         successorField) noexcept
 {
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+  {
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::CPU_BUSY;
+    return result;
+  }
+  return SubmitImpl(claim, picture, execution, std::move(field), color, width, height,
+                    std::move(successorField));
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitOwned(
+    OperationClaim& claim,
+    const VideoPicture& picture,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+    const KODI::VIDEO::VideoColorRenderRequest& color,
+    uint32_t width,
+    uint32_t height,
+    std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
+        successorField) noexcept
+{
+  if (!claim.IsFor(*this))
+  {
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::CPU_BUSY;
+    result.rejectionPredicate = "GRAPH_OPERATION_CLAIM_MISSING_OR_STALE";
+    return result;
+  }
+  return SubmitImpl(claim, picture, execution, std::move(field), color, width, height,
+                    std::move(successorField));
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitImpl(
+    OperationClaim& claim,
+    const VideoPicture& picture,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+    const KODI::VIDEO::VideoColorRenderRequest& color,
+    uint32_t width,
+    uint32_t height,
+    std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
+        successorField) noexcept
+{
   using namespace KODI::VIDEO;
   using namespace KODI::VIDEO::LIBPLACEBO;
+  if (!claim.IsFor(*this))
+  {
+    LibplaceboRenderResult result;
+    result.status = LibplaceboOperationStatus::CPU_BUSY;
+    result.rejectionPredicate = "GRAPH_OPERATION_CLAIM_MISSING_OR_STALE";
+    return result;
+  }
   const auto retry = []
   {
     LibplaceboRenderResult result;
@@ -341,13 +727,14 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Submit(
            field.field != RendererFieldSelection::FULL || field.outputOperation)
     return reject("NON_BOB_EXECUTION_HAS_FIELD_OPERATION");
 
-  auto result = SubmitOperation(picture, execution, std::move(field), color, width, height);
+  auto result = SubmitOperation(claim, picture, execution, std::move(field), color, width, height);
   if (result.status == LibplaceboOperationStatus::SUCCESS && pendingBob)
     m_pendingBobOperation = std::move(pendingBob);
   return result;
 }
 
 KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitOperation(
+    OperationClaim& claim,
     const VideoPicture& picture,
     const KODI::VIDEO::QualifiedVideoExecution& execution,
     KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
@@ -355,6 +742,12 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
     uint32_t width,
     uint32_t height) noexcept
 {
+  if (!claim.IsFor(*this))
+  {
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
+    result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::CPU_BUSY;
+    return result;
+  }
   const auto* const ticket = execution.contributors.presentationWorkTicket
                                  ? &*execution.contributors.presentationWorkTicket
                                  : nullptr;
@@ -478,6 +871,17 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
 KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
 VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
 {
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
+  return ReconcilePendingSubmissionOwned(claim);
+}
+
+KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(OperationClaim& claim) noexcept
+{
+  if (!claim.IsFor(*this))
+    return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
   if (!m_producer)
     return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
 
@@ -486,7 +890,7 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
   // consumer of a source can remain retained indefinitely after its completion is signalled.
   m_producer->ProgressReadCompletions();
   if (!m_pendingSubmission)
-    return ProgressPendingBobOperation();
+    return ProgressPendingBobOperation(claim);
 
   const auto pending = *m_pendingSubmission;
   // Keep the authority snapshot serialized with the actual completion and
@@ -496,6 +900,7 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
   std::optional<::VideoSourceLifetimeIdentity> canonicalLifetime;
   canonicalLifetime = m_canonicalSourceLifetimeAuthority;
   const uint64_t canonicalAuthorityGeneration = m_canonicalSourceLifetimeAuthorityGeneration;
+  const auto publicationSource = PublicationSourceAuthoritySnapshot();
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
              "VULKAN-VIDEO-COMPLETION RECONCILE_ENTER source={}:{}:{} "
              "presentationSource={}:{}:{} presentationSourcePresent={} "
@@ -504,15 +909,15 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
              "owner=runtime_graph",
              pending.identity.epoch, pending.identity.sequence,
              pending.identity.timelineGeneration,
-             m_publicationSourceAuthority ? m_publicationSourceAuthority->epoch : 0,
-             m_publicationSourceAuthority ? m_publicationSourceAuthority->sequence : 0,
-             m_publicationSourceAuthority ? m_publicationSourceAuthority->timelineGeneration : 0,
-             m_publicationSourceAuthority.has_value(),
+             publicationSource ? publicationSource->epoch : 0,
+             publicationSource ? publicationSource->sequence : 0,
+             publicationSource ? publicationSource->timelineGeneration : 0,
+             publicationSource.has_value(),
              canonicalLifetime ? canonicalLifetime->epoch : 0,
              canonicalLifetime ? canonicalLifetime->timelineGeneration : 0,
              canonicalLifetime.has_value(), canonicalAuthorityGeneration,
              pending.handle.ToString());
-  const auto currentSource = m_publicationSourceAuthority.value_or(::VideoPictureIdentity{});
+  const auto currentSource = publicationSource.value_or(::VideoPictureIdentity{});
   const auto currentLifetime = canonicalLifetime.value_or(::VideoSourceLifetimeIdentity{});
   KODI::UTILS::FlightVideoSpan reconcileSpan{
       KODI::UTILS::FlightVideoStage::GRAPH_COMPLETION_RECONCILE,
@@ -544,7 +949,7 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
     lifetimeLock.unlock();
     if (m_pendingBobOperation)
     {
-      const auto nextField = ProgressPendingBobOperation();
+      const auto nextField = ProgressPendingBobOperation(claim);
       if (nextField.status ==
           KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING)
         return nextField;
@@ -556,25 +961,26 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
 }
 
 KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
-VulkanRuntimeVideoGraph::ProgressPendingBobOperation() noexcept
+VulkanRuntimeVideoGraph::ProgressPendingBobOperation(OperationClaim& claim) noexcept
 {
   using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult;
   using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
   using KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
-  if (!m_pendingBobOperation)
+  if (!claim.IsFor(*this) || !m_pendingBobOperation)
     return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
   const auto dropBob = [this](const char* reason, RendererCompletionReconcileStatus status)
   {
     const auto& source = m_pendingBobOperation->picture.identity;
+    const auto publicationSource = PublicationSourceAuthoritySnapshot();
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,
         "VULKAN-VIDEO-BOB successor=DROPPED reason={} source={}:{}:{} "
         "publicationSource={}:{}:{} publicationSourcePresent={}",
         reason, source.epoch, source.sequence, source.timelineGeneration,
-        m_publicationSourceAuthority ? m_publicationSourceAuthority->epoch : 0,
-        m_publicationSourceAuthority ? m_publicationSourceAuthority->sequence : 0,
-        m_publicationSourceAuthority ? m_publicationSourceAuthority->timelineGeneration : 0,
-        m_publicationSourceAuthority.has_value());
+        publicationSource ? publicationSource->epoch : 0,
+        publicationSource ? publicationSource->sequence : 0,
+        publicationSource ? publicationSource->timelineGeneration : 0,
+        publicationSource.has_value());
     m_pendingBobOperation.reset();
     return RendererCompletionReconcileResult{status, 0, 0, 0};
   };
@@ -615,11 +1021,14 @@ VulkanRuntimeVideoGraph::ProgressPendingBobOperation() noexcept
   if (m_producer->HasPreparedCandidate(*ticket) ||
       m_pendingBobOperation->waitForFirstFieldAdoption)
     return {RendererCompletionReconcileStatus::PENDING, 0, 1, 0};
-  if (!m_producer->Publication().FindExact(source, m_pendingBobOperation->firstFieldOperation))
+  if (!ObserveExactPublicationOwned(claim, source,
+                                    m_pendingBobOperation->firstFieldOperation,
+                                    m_pendingBobOperation->firstFieldOperation
+                                        .rendererExecutionGeneration))
     return dropBob("FIRST_FIELD_OUTPUT_NOT_LIVE",
                    RendererCompletionReconcileStatus::STALE_IDENTITY);
 
-  const auto result = SubmitOperation(m_pendingBobOperation->picture,
+  const auto result = SubmitOperation(claim, m_pendingBobOperation->picture,
                                       m_pendingBobOperation->execution,
                                       m_pendingBobOperation->successorField,
                                       m_pendingBobOperation->color,
@@ -627,6 +1036,15 @@ VulkanRuntimeVideoGraph::ProgressPendingBobOperation() noexcept
                                       m_pendingBobOperation->height);
   if (result.status == LibplaceboOperationStatus::SUCCESS)
     m_pendingBobOperation.reset();
+  else if (result.status == LibplaceboOperationStatus::CPU_BUSY)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGDEBUG,
+        "VULKAN-VIDEO-BOB successor=DEFERRED reason=GRAPH_OPERATION_BUSY "
+        "source={}:{}:{} ticket={}",
+        source.epoch, source.sequence, source.timelineGeneration, ticket->identity.value);
+    return {RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
+  }
   else if (result.status != LibplaceboOperationStatus::RETRY_LATER)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
@@ -641,21 +1059,35 @@ VulkanRuntimeVideoGraph::ProgressPendingBobOperation() noexcept
   return {RendererCompletionReconcileStatus::PENDING, 0, 1, 0};
 }
 
-KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
-VulkanRuntimeVideoGraph::ReconcilePendingSubmissionForPreparation(
-    CRenderManager& renderManager,
-    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
+KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult VulkanRuntimeVideoGraph::
+    ReconcilePendingSubmissionForPreparation(
+        CRenderManager& renderManager,
+        const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
 {
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
+  return ReconcilePendingSubmissionForPreparationOwned(claim, renderManager, snapshot);
+}
+
+KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult VulkanRuntimeVideoGraph::
+    ReconcilePendingSubmissionForPreparationOwned(
+        OperationClaim& claim,
+        CRenderManager& renderManager,
+        const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
+{
+  using KODI::VIDEO::VideoPresentationWorkTicketState;
   using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult;
   using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
-  using KODI::VIDEO::VideoPresentationWorkTicketState;
+  if (!claim.IsFor(*this))
+    return {RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
   if (!m_producer || !snapshot.IsValid() || !m_runtimeValid ||
       !m_runtimeValid->load(std::memory_order_acquire) ||
       AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork())
     return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
 
   const auto pending = m_pendingSubmission;
-  const auto& producerTicket = m_producer->PendingWorkTicket();
+  const auto producerTicket = m_producer->PendingWorkTicket();
   const auto current = renderManager.GetVideoPresentationInfo();
   if (current.valid == false || current.current == false ||
       current.identity == snapshot.workTicket.source ||
@@ -666,7 +1098,10 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionForPreparation(
 
   if (pending)
   {
-    if (!producerTicket || *producerTicket != snapshot.workTicket ||
+    const bool submissionStillInFlight = producerTicket && *producerTicket == snapshot.workTicket;
+    const bool alreadyReconciled =
+        !producerTicket && m_producer->HasPreparedCandidate(snapshot.workTicket);
+    if ((!submissionStillInFlight && !alreadyReconciled) ||
         pending->identity != snapshot.workTicket.source ||
         pending->handle != snapshot.workTicket.handle)
       return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
@@ -686,47 +1121,58 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionForPreparation(
       canonicalLifetime->timelineGeneration != snapshot.workTicket.timelineGeneration)
     return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
 
-  if (!pending)
+  // A previous producer reconciliation can complete before the graph retains
+  // the exact preparation read. Keep m_pendingSubmission until that read is
+  // acquired, so CPU_BUSY/PENDING never follows a terminalized graph request.
+  // On retry, recognize the already prepared exact ticket and retry only the
+  // read transfer instead of reconciling a producer transaction a second time.
+  if (!pending || (!producerTicket && m_producer->HasPreparedCandidate(snapshot.workTicket)))
   {
-    const auto read = RetainPreparedRead(renderManager, snapshot);
+    const auto read = RetainPreparedReadImpl(claim, renderManager, snapshot);
+    if (read == VulkanCompletedVideoTargetReadStatus::CPU_BUSY)
+      return {RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
     if (read == VulkanCompletedVideoTargetReadStatus::STALE_SOURCE)
-      static_cast<void>(RevokePreparedCandidate(snapshot.workTicket));
+      static_cast<void>(RevokePreparedCandidate(claim, snapshot.workTicket));
+    if (read == VulkanCompletedVideoTargetReadStatus::ACQUIRED && pending)
+      m_pendingSubmission.reset();
     bool lifetimeStillCurrent{};
     {
       std::lock_guard lifetimeLock(m_sourceLifetimeMutex);
-      lifetimeStillCurrent =
-          canonicalGeneration == m_canonicalSourceLifetimeAuthorityGeneration &&
-          canonicalLifetime == m_canonicalSourceLifetimeAuthority;
+      lifetimeStillCurrent = canonicalGeneration == m_canonicalSourceLifetimeAuthorityGeneration &&
+                             canonicalLifetime == m_canonicalSourceLifetimeAuthority;
     }
     if (!lifetimeStillCurrent)
     {
-      static_cast<void>(RevokePreparedCandidate(snapshot.workTicket));
+      static_cast<void>(RevokePreparedCandidate(claim, snapshot.workTicket));
       return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
     }
     return read == VulkanCompletedVideoTargetReadStatus::ACQUIRED
-               ? RendererCompletionReconcileResult{RendererCompletionReconcileStatus::SUCCESS, 0,
-                                                   0, 0}
-               : RendererCompletionReconcileResult{RendererCompletionReconcileStatus::PENDING, 0,
-                                                   1, 0};
+               ? RendererCompletionReconcileResult{RendererCompletionReconcileStatus::SUCCESS, 0, 0,
+                                                   0}
+               : RendererCompletionReconcileResult{RendererCompletionReconcileStatus::PENDING, 0, 1,
+                                                   0};
   }
 
   KODI::UTILS::FlightVideoSpan reconcileSpan{
       KODI::UTILS::FlightVideoStage::GRAPH_COMPLETION_RECONCILE,
       m_producer->CurrentFlightIdentity()};
-  const auto result = m_producer->ReconcileForPreparation(
-      renderManager, snapshot, current.identity, pending->color);
+  const auto result = m_producer->ReconcileForPreparation(renderManager, snapshot, current.identity,
+                                                          pending->color);
   reconcileSpan.SetResult(static_cast<uint16_t>(result.status));
   reconcileSpan.Finish();
-  if (result.status == RendererCompletionReconcileStatus::SUCCESS ||
-      result.status == RendererCompletionReconcileStatus::CONTAINED)
+  if (result.status == RendererCompletionReconcileStatus::CONTAINED)
     m_pendingSubmission.reset();
   if (result.status == RendererCompletionReconcileStatus::SUCCESS)
   {
-    const auto read = RetainPreparedRead(renderManager, snapshot);
+    const auto read = RetainPreparedReadImpl(claim, renderManager, snapshot);
+    if (read == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+      m_pendingSubmission.reset();
     if (read != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
     {
+      if (read == VulkanCompletedVideoTargetReadStatus::CPU_BUSY)
+        return {RendererCompletionReconcileStatus::CPU_BUSY, result.completed, 0, result.contained};
       if (read == VulkanCompletedVideoTargetReadStatus::STALE_SOURCE)
-        static_cast<void>(RevokePreparedCandidate(snapshot.workTicket));
+        static_cast<void>(RevokePreparedCandidate(claim, snapshot.workTicket));
       return {read == VulkanCompletedVideoTargetReadStatus::PENDING
                   ? RendererCompletionReconcileStatus::PENDING
                   : RendererCompletionReconcileStatus::STALE_IDENTITY,
@@ -736,15 +1182,14 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionForPreparation(
   bool lifetimeStillCurrent{};
   {
     std::lock_guard lifetimeLock(m_sourceLifetimeMutex);
-    lifetimeStillCurrent =
-        canonicalGeneration == m_canonicalSourceLifetimeAuthorityGeneration &&
-        canonicalLifetime == m_canonicalSourceLifetimeAuthority;
+    lifetimeStillCurrent = canonicalGeneration == m_canonicalSourceLifetimeAuthorityGeneration &&
+                           canonicalLifetime == m_canonicalSourceLifetimeAuthority;
   }
   if (!lifetimeStillCurrent)
   {
-    static_cast<void>(RevokePreparedCandidate(snapshot.workTicket));
-    return {RendererCompletionReconcileStatus::STALE_IDENTITY, result.completed,
-            result.pending, result.contained};
+    static_cast<void>(RevokePreparedCandidate(claim, snapshot.workTicket));
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, result.completed, result.pending,
+            result.contained};
   }
   KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
       KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
@@ -764,8 +1209,21 @@ VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::AcquirePreparation
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
     VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept
 {
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return VulkanCompletedVideoTargetReadStatus::CPU_BUSY;
+  return AcquirePreparationReadImpl(claim, renderManager, snapshot, lease);
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::AcquirePreparationReadImpl(
+    OperationClaim& claim,
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept
+{
   lease = {};
-  if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+  if (!claim.IsFor(*this) || !m_producer || !m_runtimeValid ||
+      !m_runtimeValid->load(std::memory_order_acquire) ||
       AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork() ||
       !snapshot.IsValid() ||
       renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
@@ -779,17 +1237,32 @@ VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::RetainPreparedRead
     CRenderManager& renderManager,
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
 {
-  if (!snapshot.IsValid() ||
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return VulkanCompletedVideoTargetReadStatus::CPU_BUSY;
+  return RetainPreparedReadOwned(claim, renderManager, snapshot);
+}
+
+VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::RetainPreparedReadImpl(
+    OperationClaim& claim,
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
+{
+  if (!claim.IsFor(*this) || !snapshot.IsValid() ||
       renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
           KODI::VIDEO::VideoPresentationWorkTicketState::VALID ||
       !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot))
     return VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
+
+  std::unique_lock preparedReadLock{m_preparationReadMutex, std::try_to_lock};
+  if (!preparedReadLock.owns_lock())
+    return VulkanCompletedVideoTargetReadStatus::CPU_BUSY;
   if (m_preparationRead && m_preparationRead->IsValid())
     return m_preparationRead->WorkTicket() == snapshot.workTicket
                ? VulkanCompletedVideoTargetReadStatus::ACQUIRED
                : VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
   VulkanCompletedVideoTargetPreparationReadLease lease;
-  const auto status = AcquirePreparationRead(renderManager, snapshot, lease);
+  const auto status = AcquirePreparationReadImpl(claim, renderManager, snapshot, lease);
   if (status == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
   {
     m_preparationRead.emplace(std::move(lease));
@@ -802,52 +1275,134 @@ VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::RetainPreparedRead
   return status;
 }
 
-std::optional<VulkanCompletedVideoTargetPreparationReadLease>
-VulkanRuntimeVideoGraph::TakePreparedRead(
-    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+VulkanCompletedVideoTargetReadStatus VulkanRuntimeVideoGraph::RetainPreparedReadOwned(
+    OperationClaim& claim,
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
 {
-  if (!m_preparationRead || !m_preparationRead->IsValid() ||
-      m_preparationRead->WorkTicket() != ticket)
-    return std::nullopt;
-  auto lease = std::move(*m_preparationRead);
-  m_preparationRead.reset();
-  return lease;
+  return RetainPreparedReadImpl(claim, renderManager, snapshot);
 }
 
-void VulkanRuntimeVideoGraph::ProgressPreparedRead(CRenderManager& renderManager) noexcept
+VulkanPreparedReadObservation VulkanRuntimeVideoGraph::ObservePreparedRead() const noexcept
 {
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return {VulkanPreparedReadAccessStatus::BUSY, std::nullopt};
+  std::unique_lock preparedReadLock{m_preparationReadMutex, std::try_to_lock};
+  if (!preparedReadLock.owns_lock())
+    return {VulkanPreparedReadAccessStatus::BUSY, std::nullopt};
+  if (!m_preparationRead)
+    return {VulkanPreparedReadAccessStatus::ABSENT, std::nullopt};
+  if (!m_preparationRead->IsValid())
+    return {VulkanPreparedReadAccessStatus::STALE, std::nullopt};
+
+  const auto view = m_preparationRead->View();
+  VulkanPreparedReadFacts facts{m_preparationRead->WorkTicket(),
+                                m_preparationRead->Identity(),
+                                view.source,
+                                view.publicationIdentity,
+                                view.targetGeneration,
+                                view.imageGeneration,
+                                view.extent};
+  return {VulkanPreparedReadAccessStatus::ACQUIRED, std::move(facts)};
+}
+
+VulkanPreparedReadTransfer VulkanRuntimeVideoGraph::TakePreparedRead(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return {VulkanPreparedReadAccessStatus::BUSY, std::nullopt};
+  return TakePreparedReadOwned(claim, ticket);
+}
+
+VulkanPreparedReadTransfer VulkanRuntimeVideoGraph::TakePreparedReadOwned(
+    OperationClaim& claim,
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  if (!claim.IsFor(*this))
+    return {VulkanPreparedReadAccessStatus::BUSY, std::nullopt};
+  std::unique_lock preparedReadLock{m_preparationReadMutex, std::try_to_lock};
+  if (!preparedReadLock.owns_lock())
+    return {VulkanPreparedReadAccessStatus::BUSY, std::nullopt};
+  if (!m_preparationRead)
+    return {VulkanPreparedReadAccessStatus::ABSENT, std::nullopt};
+  if (!m_preparationRead->IsValid() || m_preparationRead->WorkTicket() != ticket)
+    return {VulkanPreparedReadAccessStatus::STALE, std::nullopt};
+  auto lease = std::move(*m_preparationRead);
+  m_preparationRead.reset();
+  return {VulkanPreparedReadAccessStatus::ACQUIRED, std::move(lease)};
+}
+
+VulkanPreparedReadAccessStatus VulkanRuntimeVideoGraph::ProgressPreparedRead(
+    CRenderManager& renderManager) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return VulkanPreparedReadAccessStatus::BUSY;
+  return ProgressPreparedReadOwned(claim, renderManager);
+}
+
+VulkanPreparedReadAccessStatus VulkanRuntimeVideoGraph::ProgressPreparedReadOwned(
+    OperationClaim& claim,
+    CRenderManager& renderManager) noexcept
+{
+  if (!claim.IsFor(*this))
+    return VulkanPreparedReadAccessStatus::BUSY;
+  std::unique_lock preparedReadLock{m_preparationReadMutex, std::try_to_lock};
+  if (!preparedReadLock.owns_lock())
+    return VulkanPreparedReadAccessStatus::BUSY;
   if (!m_preparationRead || !m_preparationRead->IsValid())
   {
     m_preparationRead.reset();
-    return;
+    return VulkanPreparedReadAccessStatus::ABSENT;
   }
   const auto& snapshot = m_preparationRead->PreparationSnapshot();
   if (renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) ==
           KODI::VIDEO::VideoPresentationWorkTicketState::VALID &&
       renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot))
-    return;
+    return VulkanPreparedReadAccessStatus::ACQUIRED;
 
   const auto source = snapshot.workTicket.source;
   const auto workTicket = snapshot.workTicket;
   const auto ticket = workTicket.identity.value;
   const auto release = m_preparationRead->ReleaseUnconsumed();
+  if (release == VulkanCompletedVideoTargetReadStatus::CPU_BUSY)
+    return VulkanPreparedReadAccessStatus::BUSY;
   if (release == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
     m_preparationRead.reset();
   const bool candidateRevoked = release == VulkanCompletedVideoTargetReadStatus::ACQUIRED &&
-                                RevokePreparedCandidate(workTicket);
+                                RevokePreparedCandidateImpl(workTicket, preparedReadLock);
   KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
-      candidateRevoked ? LOGDEBUG : LOGWARNING,
+      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, candidateRevoked ? LOGDEBUG : LOGWARNING,
       "VULKAN-VIDEO-PREPARATION queued_read_revoked source={}:{}:{} ticket={} "
       "result={} candidateRetired={} targetRetainedByOtherOwners={}",
-      source.epoch, source.sequence, source.timelineGeneration, ticket,
-      static_cast<int>(release), candidateRevoked,
-      !candidateRevoked);
+      source.epoch, source.sequence, source.timelineGeneration, ticket, static_cast<int>(release),
+      candidateRevoked, !candidateRevoked);
+  return release == VulkanCompletedVideoTargetReadStatus::ACQUIRED
+             ? VulkanPreparedReadAccessStatus::STALE
+             : VulkanPreparedReadAccessStatus::BUSY;
 }
 
 bool VulkanRuntimeVideoGraph::RevokePreparedCandidate(
+    OperationClaim& claim,
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
 {
+  if (!claim.IsFor(*this))
+    return false;
+  std::unique_lock preparedReadLock{m_preparationReadMutex, std::try_to_lock};
+  if (!preparedReadLock.owns_lock())
+    return false;
+  return RevokePreparedCandidateImpl(ticket, preparedReadLock);
+}
+
+bool VulkanRuntimeVideoGraph::RevokePreparedCandidateImpl(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    std::unique_lock<std::mutex>& preparedReadLock) noexcept
+{
+  if (!preparedReadLock.owns_lock())
+    return false;
   if (!m_producer)
     return false;
   if (m_preparationRead && m_preparationRead->WorkTicket() == ticket)
@@ -883,11 +1438,36 @@ VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPrepar
     CRenderManager& renderManager,
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
 {
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return VulkanCompletedVideoTargetPublicationStatus::CPU_BUSY;
+  return AdoptPreparedOwned(claim, renderManager, snapshot);
+}
+
+VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPreparedOwned(
+    OperationClaim& claim,
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
+{
+  if (!claim.IsFor(*this))
+    return VulkanCompletedVideoTargetPublicationStatus::CPU_BUSY;
+  std::unique_lock preparedReadLock{m_preparationReadMutex, std::try_to_lock};
+  if (!preparedReadLock.owns_lock())
+    return VulkanCompletedVideoTargetPublicationStatus::CPU_BUSY;
+  return AdoptPreparedImpl(claim, renderManager, snapshot);
+}
+
+VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPreparedImpl(
+    OperationClaim& claim,
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept
+{
+  if (!claim.IsFor(*this))
+    return VulkanCompletedVideoTargetPublicationStatus::CPU_BUSY;
   const auto current = renderManager.GetVideoPresentationInfo();
   if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
       AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !current.valid ||
-      !current.current ||
-      current.identity != snapshot.workTicket.source || !current.workTicket ||
+      !current.current || current.identity != snapshot.workTicket.source || !current.workTicket ||
       *current.workTicket != snapshot.workTicket ||
       renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
           KODI::VIDEO::VideoPresentationWorkTicketState::VALID ||
@@ -921,6 +1501,19 @@ VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPrepar
 RendererRetirementNotificationStatus VulkanRuntimeVideoGraph::RetireFrame(
     const RenderFrameHandle& handle, RendererRetirementReason reason)
 {
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return RendererRetirementNotificationStatus::OPERATION_BUSY;
+  return RetireFrameOwned(claim, handle, reason);
+}
+
+RendererRetirementNotificationStatus VulkanRuntimeVideoGraph::RetireFrameOwned(
+    OperationClaim& claim,
+    const RenderFrameHandle& handle,
+    RendererRetirementReason reason)
+{
+  if (!claim.IsFor(*this))
+    return RendererRetirementNotificationStatus::OPERATION_BUSY;
   if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
     return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
   return m_producer->RetireRendererFrame(handle, reason);
@@ -928,6 +1521,17 @@ RendererRetirementNotificationStatus VulkanRuntimeVideoGraph::RetireFrame(
 
 RendererReleaseStatus VulkanRuntimeVideoGraph::TryReleaseBuffer(const RenderFrameHandle& handle)
 {
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return RendererReleaseStatus::PENDING_OPERATION;
+  return TryReleaseBufferOwned(claim, handle);
+}
+
+RendererReleaseStatus VulkanRuntimeVideoGraph::TryReleaseBufferOwned(
+    OperationClaim& claim, const RenderFrameHandle& handle)
+{
+  if (!claim.IsFor(*this))
+    return RendererReleaseStatus::PENDING_OPERATION;
   if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
     return RendererReleaseStatus::SYNC_ERROR;
   if (!m_softwareImporter || !m_vaapiImporter)

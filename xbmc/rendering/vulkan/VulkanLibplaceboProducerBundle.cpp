@@ -220,6 +220,7 @@ const char* OperationStatusName(LibplaceboOperationStatus status) noexcept
   {
     case SUCCESS: return "SUCCESS";
     case RETRY_LATER: return "RETRY_LATER";
+    case CPU_BUSY: return "CPU_BUSY";
     case UNSUPPORTED: return "UNSUPPORTED";
     case INVALID_REQUEST: return "INVALID_REQUEST";
     case STALE_CONTEXT: return "STALE_CONTEXT";
@@ -827,10 +828,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   // occupy two slots, so a full RenderManager queue of first fields leaves no slot for any
   // second field and playback deadlocks.
   RendererSlotHandle retainedSlot;
+  const auto retainedExecutionForField =
+      m_slots->FindRetainedExecution(*execution.Handle(), snapshot.executionContext,
+                                     &retainedSlot);
   const bool successorFieldFromRetainedSlot =
       field.pass == RendererFieldPass::FIELD1 && !layeredResources && !mandatoryFel &&
-      m_slots->FindRetainedExecution(*execution.Handle(), snapshot.executionContext,
-                                     &retainedSlot) != nullptr;
+      retainedExecutionForField.has_value();
 
   RendererSlotAcquireResult staged;
   std::optional<LibplaceboImportedResourceLayout> importedLayoutSource;

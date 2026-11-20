@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -1318,6 +1319,10 @@ TEST(VulkanLibplaceboProducerBundleTest,
   state.completionCounter = firstMarker;
   const auto firstCompletion = ReconcileAtIdentityLifetime(*bundle, picture.identity, outputColor);
   ASSERT_EQ(firstCompletion.status, RendererCompletionReconcileStatus::SUCCESS);
+  EXPECT_EQ(importer.releases, 0)
+      << "FIELD0 completion does not retire the decoded source while FIELD1 still needs it";
+  EXPECT_EQ(bundle->Slots().FindSlotsForPresentation(color.handle, device.ExecutionContext()).size(),
+            1U);
   const auto* firstTarget = bundle->Publication().FindExact(picture.identity, *field0Operation);
   ASSERT_NE(firstTarget, nullptr);
   const auto firstTargetGeneration = firstTarget->targetGeneration;
@@ -1331,7 +1336,9 @@ TEST(VulkanLibplaceboProducerBundleTest,
                                                  320, 180, 47);
   ASSERT_EQ(second.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_EQ(second.work.fieldRealization.outputOperation, field1Operation);
-  EXPECT_NE(second.work.slot, first.work.slot);
+  EXPECT_EQ(second.work.slot, first.work.slot)
+      << "FIELD1 deliberately borrows FIELD0's retained exact source slot";
+  EXPECT_NE(second.work.workGeneration, first.work.workGeneration);
   const auto secondMarker = state.submittedMarker;
   ASSERT_GT(secondMarker, firstMarker);
   state.completionCounter = secondMarker;
@@ -1355,11 +1362,12 @@ TEST(VulkanLibplaceboProducerBundleTest,
   EXPECT_EQ(publishedField0->workTicket, publishedField1->workTicket);
   EXPECT_EQ(bundle->Publication().FindExact(picture.identity), nullptr)
       << "source-only lookup cannot choose a field output";
-  EXPECT_EQ(state.sourceImportCalls, 2);
+  EXPECT_EQ(state.sourceImportCalls, 1)
+      << "both Bob passes consume the same imported decoded picture";
   EXPECT_EQ(importer.releases, 0)
       << "the original source stays imported while both field work records are live";
   ASSERT_EQ(bundle->Slots().FindSlotsForPresentation(color.handle, device.ExecutionContext()).size(),
-            2U);
+            1U);
 
   ASSERT_EQ(bundle->RetireRendererFrame(color.handle, RendererRetirementReason::SHUTDOWN),
             RendererRetirementNotificationStatus::ACCEPTED);
@@ -1367,7 +1375,8 @@ TEST(VulkanLibplaceboProducerBundleTest,
   EXPECT_EQ(bundle->Publication().FindExact(picture.identity, *field1Operation), nullptr);
   EXPECT_EQ(bundle->ReleaseRendererFrame(color.handle, importer, importer),
             RendererReleaseStatus::RELEASED);
-  EXPECT_EQ(importer.releases, 2);
+  EXPECT_EQ(importer.releases, 1)
+      << "the shared import is released once, after both exact field operations are terminal";
   EXPECT_TRUE(bundle->Slots().FindSlotsForPresentation(color.handle, device.ExecutionContext()).empty());
 
   bundle.reset();
@@ -2594,10 +2603,11 @@ TEST(VulkanLibplaceboProducerBundleTest,
   g_state = &state;
   auto device = MakeDevice();
   auto request = MakeRequest(device);
-  request.targetPoolCapacity = 2;
+  request.targetPoolCapacity = 2; // Two renderer frames; four targets allow two Bob outputs each.
   auto result = VulkanLibplaceboProducerBundle::Create(request);
   ASSERT_TRUE(result.Succeeded());
   auto bundle = std::move(result.bundle);
+  ASSERT_EQ(bundle->TargetPool().Capacity(), 4U);
   SourceImporter importer;
   const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
                                                       RendererFieldPass::FRAME};
@@ -2605,22 +2615,66 @@ TEST(VulkanLibplaceboProducerBundleTest,
       GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
       GuiColorDomainQualification::QUALIFIED};
 
-  auto colorA = Request();
-  VideoPicture pictureA;
-  pictureA.identity = colorA.identity;
-  pictureA.sourceColorState = colorA.source;
-  const auto renderA = bundle->ExecuteProduction(
-      pictureA, QualifiedVideoExecution::Process(colorA), field, colorA, importer, 320, 180);
-  ASSERT_EQ(renderA.status, LibplaceboOperationStatus::SUCCESS);
-  state.completionCounter = state.submittedMarker;
-  ASSERT_EQ(ReconcileAtIdentityLifetime(*bundle, pictureA.identity, colorDomain).status,
-            RendererCompletionReconcileStatus::SUCCESS);
-  ASSERT_TRUE(bundle->Publication().Current());
-  EXPECT_EQ(bundle->Publication().Current()->source, pictureA.identity);
+  struct HeldTargetUse
+  {
+    LibplaceboRenderTargetResource* target{};
+    LibplaceboRenderTargetIdentity targetIdentity;
+    RendererWorkIdentity work;
+    RendererPresentationUseIdentity use;
+  };
+  const auto holdUseAndReleaseSource = [&](const auto& rendered,
+                                           const VideoPictureIdentity& source,
+                                           uint64_t useValue) -> std::optional<HeldTargetUse> {
+    auto* const target = bundle->TargetPool().Find(rendered.work);
+    if (!target || !target->CurrentContent())
+      return std::nullopt;
+    const RendererPresentationUseIdentity use{
+        source, rendered.work, target->CurrentContent()->identity,
+        target->Descriptor().identity, Identity, useValue};
+    if (target->ReservePresentationUse(use) != LibplaceboRenderTargetStatus::SUCCESS ||
+        target->SubmitPresentationUse(use, true) != LibplaceboRenderTargetStatus::SUCCESS)
+      return std::nullopt;
+    bundle->TargetPool().MarkPresentationUse(rendered.work);
+    const auto frame = rendered.work.resource.primaryHandle;
+    if (!frame ||
+        bundle->RetireRendererFrame(*frame, RendererRetirementReason::PRESENTATION_SUPERSEDED) !=
+            RendererRetirementNotificationStatus::ACCEPTED ||
+        bundle->ReleaseRendererFrame(*frame, importer, importer) != RendererReleaseStatus::RELEASED)
+      return std::nullopt;
+    return HeldTargetUse{target, target->Descriptor().identity, rendered.work, use};
+  };
+  const auto produceHeldSource = [&](uint64_t sequence, int handleIndex, uint64_t handleGeneration,
+                                     uint64_t useValue) -> std::optional<HeldTargetUse> {
+    auto color = Request();
+    color.identity = {1, sequence, 3};
+    color.handle = {handleIndex, handleGeneration};
+    VideoPicture picture;
+    picture.identity = color.identity;
+    picture.sourceColorState = color.source;
+    const auto rendered = bundle->ExecuteProduction(
+        picture, QualifiedVideoExecution::Process(color), field, color, importer, 320, 180);
+    if (rendered.status != LibplaceboOperationStatus::SUCCESS)
+      return std::nullopt;
+    state.completionCounter = state.submittedMarker;
+    if (ReconcileAtIdentityLifetime(*bundle, picture.identity, colorDomain).status !=
+        RendererCompletionReconcileStatus::SUCCESS)
+      return std::nullopt;
+    return holdUseAndReleaseSource(rendered, picture.identity, useValue);
+  };
 
+  // Fill three of the four physical targets with distinct exact presentation uses.
+  // Releasing each decoded source frees its renderer slot but cannot free its target.
+  const auto heldA = produceHeldSource(2, 0, 4, 301);
+  ASSERT_TRUE(heldA);
+  const auto heldX = produceHeldSource(3, 1, 5, 302);
+  ASSERT_TRUE(heldX);
+  const auto heldY = produceHeldSource(4, 0, 6, 303);
+  ASSERT_TRUE(heldY);
+
+  // B occupies the fourth target and remains the current completed publication.
   auto colorB = Request();
-  colorB.identity = {1, 3, 3};
-  colorB.handle = {1, 5};
+  colorB.identity = {1, 5, 3};
+  colorB.handle = {1, 7};
   VideoPicture pictureB;
   pictureB.identity = colorB.identity;
   pictureB.sourceColorState = colorB.source;
@@ -2632,30 +2686,17 @@ TEST(VulkanLibplaceboProducerBundleTest,
             RendererCompletionReconcileStatus::SUCCESS);
   ASSERT_TRUE(bundle->Publication().Current());
   EXPECT_EQ(bundle->Publication().Current()->source, pictureB.identity);
-
-  // A's source lifetime ends, but an exact pending presentation-use record
-  // continues to own its target independently of B's completed target.
-  auto* const targetA = bundle->TargetPool().Find(renderA.work);
-  ASSERT_NE(targetA, nullptr);
-  ASSERT_TRUE(targetA->CurrentContent());
-  const RendererPresentationUseIdentity useA{
-      pictureA.identity, renderA.work, targetA->CurrentContent()->identity,
-      targetA->Descriptor().identity, Identity, 301};
-  ASSERT_EQ(targetA->ReservePresentationUse(useA), LibplaceboRenderTargetStatus::SUCCESS);
-  ASSERT_EQ(targetA->SubmitPresentationUse(useA, true), LibplaceboRenderTargetStatus::SUCCESS);
-  bundle->TargetPool().MarkPresentationUse(renderA.work);
-  const auto frameA = *renderA.work.resource.primaryHandle;
-  ASSERT_EQ(bundle->RetireRendererFrame(frameA, RendererRetirementReason::PRESENTATION_SUPERSEDED),
-            RendererRetirementNotificationStatus::ACCEPTED);
-  ASSERT_EQ(bundle->ReleaseRendererFrame(frameA, importer, importer),
-            RendererReleaseStatus::RELEASED);
-  EXPECT_NE(bundle->TargetPool().Find(renderA.work), nullptr);
+  auto* const targetB = bundle->TargetPool().Find(renderB.work);
+  ASSERT_NE(targetB, nullptr);
+  EXPECT_NE(heldA->targetIdentity, targetB->Descriptor().identity);
+  EXPECT_NE(heldX->targetIdentity, targetB->Descriptor().identity);
+  EXPECT_NE(heldY->targetIdentity, targetB->Descriptor().identity);
 
   // C passes exact graph/import admission, then receives bounded target
-  // backpressure. No C GPU command is submitted and B remains published.
+  // backpressure. All four exact target uses remain live and B stays published.
   auto colorC = Request();
-  colorC.identity = {1, 4, 3};
-  colorC.handle = {0, 6};
+  colorC.identity = {1, 6, 3};
+  colorC.handle = {0, 8};
   VideoPicture pictureC;
   pictureC.identity = colorC.identity;
   pictureC.sourceColorState = colorC.source;
@@ -2667,16 +2708,25 @@ TEST(VulkanLibplaceboProducerBundleTest,
   ASSERT_TRUE(bundle->Publication().Current());
   EXPECT_EQ(bundle->Publication().Current()->source, pictureB.identity);
   EXPECT_EQ(state.sourceImportCalls, importsBeforeC + 1);
-  EXPECT_EQ(state.submittedMarker, 2U);
-  EXPECT_EQ(importer.releases, 2);
+  EXPECT_EQ(state.submittedMarker, 4U);
+  EXPECT_EQ(importer.releases, 4);
+  EXPECT_EQ(targetB->Descriptor().identity.targetGeneration,
+            bundle->Publication().Current()->targetGeneration);
+  const auto* const targetBPhysical = GetVulkanLibplaceboRenderTargetPhysicalResource(*targetB);
+  ASSERT_NE(targetBPhysical, nullptr);
+  EXPECT_EQ(targetBPhysical->ImageGeneration(),
+            bundle->Publication().Current()->imageGeneration);
+  EXPECT_EQ(heldA->target->CurrentContent()->identity.renderedWork, heldA->work);
+  EXPECT_EQ(heldX->target->CurrentContent()->identity.renderedWork, heldX->work);
+  EXPECT_EQ(heldY->target->CurrentContent()->identity.renderedWork, heldY->work);
 
   // Only A's exact consumer completion allows target reclamation. Retry the
   // retained decoded C source with a fresh renderer-slot generation.
-  ASSERT_EQ(targetA->ReconcilePresentationUse(
-                {Identity, useA, RendererCompletionState::COMPLETE}),
+  ASSERT_EQ(heldA->target->ReconcilePresentationUse(
+                {Identity, heldA->use, RendererCompletionState::COMPLETE}),
             LibplaceboRenderTargetStatus::SUCCESS);
   auto retryColorC = colorC;
-  retryColorC.handle = {0, 7};
+  retryColorC.handle = {0, 9};
   const auto retryC = bundle->ExecuteProduction(
       pictureC, QualifiedVideoExecution::Process(retryColorC), field, retryColorC, importer, 320,
       180);
@@ -2686,8 +2736,14 @@ TEST(VulkanLibplaceboProducerBundleTest,
             RendererCompletionReconcileStatus::SUCCESS);
   ASSERT_TRUE(bundle->Publication().Current());
   EXPECT_EQ(bundle->Publication().Current()->source, pictureC.identity);
-  EXPECT_EQ(state.submittedMarker, 3U);
+  EXPECT_EQ(state.submittedMarker, 5U);
 
+  ASSERT_EQ(heldX->target->ReconcilePresentationUse(
+                {Identity, heldX->use, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(heldY->target->ReconcilePresentationUse(
+                {Identity, heldY->use, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
   const auto frameB = *renderB.work.resource.primaryHandle;
   ASSERT_EQ(bundle->RetireRendererFrame(frameB, RendererRetirementReason::PRESENTATION_SUPERSEDED),
             RendererRetirementNotificationStatus::ACCEPTED);
@@ -2698,8 +2754,9 @@ TEST(VulkanLibplaceboProducerBundleTest,
             RendererRetirementNotificationStatus::ACCEPTED);
   ASSERT_EQ(bundle->ReleaseRendererFrame(frameC, importer, importer),
             RendererReleaseStatus::RELEASED);
+  bundle->TargetPool().Reclaim(device.ExecutionContext());
   bundle.reset();
-  EXPECT_EQ(importer.releases, 4);
+  EXPECT_EQ(importer.releases, 6);
   g_state = nullptr;
 }
 

@@ -2,7 +2,8 @@ set(SOURCES TestVulkanLifetime.cpp
             TestVulkanNativeOutputPolicy.cpp
             TestVulkanPresentationState.cpp
             TestVulkanDecodeCapability.cpp
-            TestVulkanBackendLease.cpp)
+            TestVulkanBackendLease.cpp
+            TestVulkanOperationOrderGate.cpp)
 
 if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanDeviceSelection.cpp TestVulkanInstance.cpp
