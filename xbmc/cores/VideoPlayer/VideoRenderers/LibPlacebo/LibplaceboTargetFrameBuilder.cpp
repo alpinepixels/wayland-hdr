@@ -4,6 +4,7 @@
 #include "LibplaceboFELCapability.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 
 #include <cmath>
 #include <optional>
@@ -314,6 +315,12 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_709;
       frame.color.transfer = targetTransfer;
+      // The Kodi SDR linear working unit and libplacebo PL_HDR_NORM both define 1.0 as
+      // 203 nits. State that standard SDR white explicitly so tone mapping does not depend on
+      // an implicit metadata default. The SDR output pass applies BT.1886 exactly once.
+      static_assert(KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT == PL_COLOR_SDR_WHITE);
+      frame.color.hdr.max_luma = PL_COLOR_SDR_WHITE;
+      frame.color.hdr.min_luma = PL_COLOR_SDR_WHITE / PL_COLOR_SDR_CONTRAST;
       break;
     case KODI::VIDEO::OutputEncoding::PQ_BT2020:
     {
@@ -384,6 +391,9 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::BuildDirect(
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_709;
       frame.color.transfer = targetTransfer;
+      static_assert(KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT == PL_COLOR_SDR_WHITE);
+      frame.color.hdr.max_luma = PL_COLOR_SDR_WHITE;
+      frame.color.hdr.min_luma = PL_COLOR_SDR_WHITE / PL_COLOR_SDR_CONTRAST;
       break;
     case KODI::VIDEO::OutputEncoding::PQ_BT2020:
     {

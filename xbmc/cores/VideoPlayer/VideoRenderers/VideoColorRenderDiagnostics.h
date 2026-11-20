@@ -119,6 +119,8 @@ enum class ColorCompositeStage
       return "NONFINITE_TONE_MAP_PARAMETER";
     case VideoColorProcessingInvalidReason::NONPOSITIVE_TONE_MAP_PARAMETER:
       return "NONPOSITIVE_TONE_MAP_PARAMETER";
+    case VideoColorProcessingInvalidReason::UNSUPPORTED_TONE_MAP_PARAMETER:
+      return "UNSUPPORTED_TONE_MAP_PARAMETER";
     case VideoColorProcessingInvalidReason::PROCESSING_PATH_UNSPECIFIED:
       return "PROCESSING_PATH_UNSPECIFIED";
     case VideoColorProcessingInvalidReason::DISABLED_TONE_MAP_NOT_CANONICAL:

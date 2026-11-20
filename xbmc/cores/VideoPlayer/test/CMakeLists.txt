@@ -141,6 +141,8 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo AND TARGET ${APP_NAME_LC}::OpenGl)
 endif()
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo AND CORE_SYSTEM_NAME STREQUAL linux)
+  get_filename_component(src_path TestLibplaceboHdrSdrPixelQualification.cpp ABSOLUTE)
+  set(test_sources "${src_path}" ${test_sources} CACHE STRING "" FORCE)
   if(EXISTS "${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/decode/VulkanDecodedPicture.cpp")
     get_filename_component(src_path TestVulkanLibplaceboFrameImporter.cpp ABSOLUTE)
     set(test_sources "${src_path}" ${test_sources} CACHE STRING "" FORCE)

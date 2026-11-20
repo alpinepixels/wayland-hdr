@@ -149,10 +149,16 @@ KODI::VIDEO::VideoColorRenderRequest LinuxQualifiedExecutionRequest()
   request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
   request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
   request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
-  request.processing.colorMap.toneMapParameter = 1.25;
+  request.processing.colorMap.toneMapParameter = 1.0;
 
   request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
   request.desiredOutput.mode = VideoOutputMode::SDR;
+
+  const auto sourceScan = MakeVideoSourceScanStateFromFrame(false, false);
+  request.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      sourceScan, MakeVideoExecutionScanStateFromSource(sourceScan),
+      MakeVideoSourceTemporalState(24, 1, false, false, 0),
+      VideoScanDeinterlaceIntent::NONE);
 
   return request;
 }
