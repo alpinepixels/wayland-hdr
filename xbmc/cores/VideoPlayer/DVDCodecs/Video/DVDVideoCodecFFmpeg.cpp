@@ -955,6 +955,20 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
     }
   }
 
+  // A forced Vulkan decode has no other route. When no Vulkan decode session could be armed
+  // for this codec (Vulkan Video has no decoder for it, or this device lacks one), refuse the
+  // open here, once and with the reason, instead of opening FFmpeg and failing every packet in
+  // get_format while the player shows nothing.
+  if (decodeOverride == StartupDecodeOverride::VULKAN && !m_vulkanDecodeSession)
+  {
+    CLog::Log(LOGERROR,
+              "VIDEO-DECODE requested=VULKAN forced=true result=UNAVAILABLE "
+              "reason=NO_VULKAN_DECODER codec={}",
+              hints.codec);
+    avcodec_free_context(&m_pCodecContext);
+    return false;
+  }
+
   if (avcodec_open2(m_pCodecContext, pCodec, nullptr) < 0)
   {
     if (m_vulkanDecodeSession)
