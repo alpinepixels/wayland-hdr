@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -122,6 +123,9 @@ struct VulkanRuntimeLocalQuiescenceCertificate
   bool nativeTrackingRequired{};
   VulkanCommandOrigin runtime;
   VulkanRuntimeOutstandingOwnership graphOwnership;
+  // A still-enqueued native present belongs to the retained predecessor.
+  // Never use this exception to authorize resource destruction or shutdown.
+  bool deferredNativePresentRelease{};
   std::optional<VulkanGuiRetainedContentLeaseIdentity> retainedGuiContent;
   VulkanGuiRetainedContentQualification retainedGuiQualification;
   VulkanCommandShutdownObservation foundationCommands;
@@ -149,6 +153,18 @@ struct VulkanRuntimeLocalQuiescenceCertificate
         return false;
     }
     return true;
+  }
+
+  [[nodiscard]] bool IsCompleteForSuccessorHandoff() const noexcept
+  {
+    if (!deferredNativePresentRelease || !graphOwnership.presentation)
+      return false;
+    // Recheck every other graph/command prerequisite. The strict IsComplete()
+    // remains unchanged and must still be used for physical retirement.
+    auto withoutDeferredWsi = *this;
+    withoutDeferredWsi.deferredNativePresentRelease = false;
+    withoutDeferredWsi.graphOwnership.presentation = false;
+    return withoutDeferredWsi.IsComplete();
   }
 };
 
@@ -1033,7 +1049,8 @@ public:
       KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
       uint64_t diagnosticOpportunityIdentity = 0,
       const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding = nullptr,
-      const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent = {}) noexcept;
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -1053,10 +1070,17 @@ public:
   [[nodiscard]] bool FinishRetire() noexcept;
 
 private:
+  friend class VulkanRuntimeExecutionAuthority;
   friend class VulkanRuntimeGenerationController;
   friend class TEST::VulkanRuntimeBundleTestAccess;
   friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
   friend class KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  //! Acquire a storage pin before returning the graph pointer. expectedGraph, when supplied,
+  //! must be the exact graph already protected by another pin (for example the output ack).
+  [[nodiscard]] VulkanRuntimeVideoGraph* AcquireVideoGraphStoragePin(
+      const VulkanRuntimeVideoGraph* expectedGraph = nullptr) noexcept;
+  void ReleaseVideoGraphStoragePin() noexcept;
 
   //! After an exact source-less GUI_ONLY PQ publication was accepted by native presentation,
   //! offer the newly available publication slot to the existing coordinator once. This does
@@ -1154,7 +1178,8 @@ private:
       KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
       uint64_t diagnosticOpportunityIdentity = 0,
       VulkanCompletedSdrOutputPublication* candidateSdrPublication = nullptr,
-      const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent = {}) noexcept;
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   bool m_quiescenceReached{};
@@ -1199,6 +1224,11 @@ private:
   uint64_t m_pendingSwapchainGeneration{};
   NativeGraphSet m_native;
   MovableVideoGraphPointer m_videoExecutionGraph;
+  // Serializes raw graph-pointer acquisition with unique_ptr detachment. Pins only cover scoped
+  // CPU admission/submission; producer/GPU ownership remains under the graph's existing contract.
+  mutable std::mutex m_videoGraphStorageMutex;
+  size_t m_videoGraphStoragePins{};
+  bool m_videoGraphDetachPending{};
   // Declared after m_native so this candidate-scoped Wayland resource retires before the
   // candidate's other runtime graph owners are destroyed.
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>

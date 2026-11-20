@@ -438,7 +438,8 @@ void VulkanRuntimeGenerationController::RefreshPendingEnvironmentTransitionObser
       !m_state.ShutdownRequested() && !m_activationTransaction &&
       !m_pendingFirstPresentationAuthority && !m_stagedPreparationFailure &&
       !m_deferredSuccessorAdmission && !m_recipe.outputTransitionCorrelation &&
-      !m_recipe.videoOutputPreparationIntent && outputRequestStillNamesActiveRuntime &&
+      (!m_recipe.videoOutputPreparationIntent || exactSdrGuiToVideoGuiRequestSuccessor) &&
+      outputRequestStillNamesActiveRuntime &&
       activeEnvironment->Identity().IsValid() &&
       m_recipe.outputEnvironment.Identity().IsValid() &&
       activeEnvironment->Identity() != m_recipe.outputEnvironment.Identity() &&
@@ -4415,6 +4416,38 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     return VulkanRuntimeGenerationProgress::SHUTDOWN;
   }
 
+  // A recipe refresh can revoke a staged successor after ProgressActiveRuntime() has
+  // already passed its normal stale-candidate retirement check. Do not let a replacement
+  // activation cross host preparation/commit while that exact stale owner is still draining:
+  // the deferred first-presentation authority is evaluated only once, at commit, and requires
+  // the staged-successor slot to be empty. A COMMITTING transaction is still reversible when
+  // its output gate returned BUSY before invoking CommitHostAndRuntime; release those tickets
+  // and retry them after the superseded owner reaches its existing terminal retirement boundary.
+  const bool activationCommitStillReversible =
+      transaction.phase != Phase::COMMITTING ||
+      (!transaction.presentationCommitAttempted && !transaction.presentationCommitted);
+  if (m_stagedSuccessor && m_stagedSuccessor->stale && activationCommitStillReversible)
+  {
+    const bool hostTicketCancelled = transaction.hostTicket.has_value();
+    const bool runtimeTicketCancelled = transaction.runtimeTicket.has_value();
+    if (transaction.hostTicket)
+    {
+      m_host.CancelHostActivation(*transaction.hostTicket);
+      transaction.hostTicket.reset();
+    }
+    if (transaction.runtimeTicket)
+    {
+      m_state.CancelPublication(*transaction.runtimeTicket);
+      transaction.runtimeTicket.reset();
+    }
+    if (transaction.phase == Phase::COMMITTING)
+      transaction.phase = Phase::RESERVED;
+    if (!ProgressStagedSuccessorRetirement())
+      return VulkanRuntimeGenerationProgress::WAITING;
+    if (hostTicketCancelled || runtimeTicketCancelled)
+      return VulkanRuntimeGenerationProgress::WAITING;
+  }
+
   const auto snapshot = m_host.AcquireSnapshot();
   if (!snapshot || !snapshot->drawableGeneration.IsValid())
     return VulkanRuntimeGenerationProgress::WAITING;
@@ -4814,6 +4847,27 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         m_state.Fail();
       return generation != 0 ? VulkanRuntimeGenerationProgress::WAITING
                              : VulkanRuntimeGenerationProgress::UNAVAILABLE;
+    }
+
+    // A host/snapshot callback above may itself publish a newer recipe and revoke a staged
+    // successor after the entry gate. Recheck immediately before the irreversible boundary.
+    // If that happened, release only this transaction's still-reversible host/PTA tickets, drain
+    // the exact stale owner, and retry preparation from the unchanged candidate transaction.
+    if (m_stagedSuccessor && m_stagedSuccessor->stale)
+    {
+      if (transaction.hostTicket)
+      {
+        m_host.CancelHostActivation(*transaction.hostTicket);
+        transaction.hostTicket.reset();
+      }
+      if (transaction.runtimeTicket)
+      {
+        m_state.CancelPublication(*transaction.runtimeTicket);
+        transaction.runtimeTicket.reset();
+      }
+      if (!ProgressStagedSuccessorRetirement())
+        return VulkanRuntimeGenerationProgress::WAITING;
+      return VulkanRuntimeGenerationProgress::WAITING;
     }
 
     // Shape B and conductor reservations are current. The output commit gate must be acquired
@@ -6054,12 +6108,23 @@ VulkanRuntimeGenerationController::ReapRetainedPredecessor() noexcept
         resourcesTerminal,
         result, reason, static_cast<int>(progress));
   };
+  // Keep polling the retained predecessor's exact present release even while
+  // PTA still owns it. This is polling, not an early-destruction permission.
+  if (runtime.IsLocallyQuiescent() && runtime.HasOutstandingPresentationOwnership())
+    static_cast<void>(runtime.ProgressQuiesce());
   // Runtime publication does not promote PresentationTargetAuthority. Keep the exact predecessor
   // bundle resolvable while its native target remains ACTIVE or RETIRING, before candidate-
   // description or output-resource retirement can release any of its physical backing.
   if (requiredByPta)
   {
     emitReap(Progress::PENDING, "RETAINED", "PRESENTATION_AUTHORITY");
+    return Progress::PENDING;
+  }
+  // The successor-handoff certificate does not clear native WSI ownership.
+  // Even without PTA ownership, retirement must await actual release.
+  if (runtime.HasOutstandingPresentationOwnership())
+  {
+    emitReap(Progress::PENDING, "RETAINED", "NATIVE_PRESENT_RELEASE_PENDING");
     return Progress::PENDING;
   }
   if (m_retainedExecutionRecord && m_retainedExecutionRecord->OutstandingLeases() != 0)

@@ -254,6 +254,11 @@ public:
                                         : std::weak_ptr<VulkanRuntimeBundle>{};
   }
 
+  static bool UnpresentedCandidateRetirementAuthorized(const VulkanRuntimeBundle& runtime)
+  {
+    return runtime.m_unpresentedCandidateRetirementAuthorized;
+  }
+
   static VulkanRuntimeBundle* RetainedPredecessorRuntime(
       const VulkanRuntimeGenerationController& controller)
   {
@@ -317,6 +322,71 @@ public:
     runtime.m_pendingPresentationGeneration = presentationTargetGeneration;
     runtime.m_presentationTargetIdentity = identity;
     runtime.m_realizationKey = realizationKey;
+    return true;
+  }
+
+  static bool InstallStaleStagedSuccessor(
+      VulkanRuntimeGenerationController& controller,
+      std::shared_ptr<VulkanRuntimeBundle> candidate)
+  {
+    if (!candidate || controller.m_stagedSuccessor ||
+        candidate->State() != VulkanRuntimeState::QUIESCENT ||
+        !candidate->IsLocallyQuiescent())
+      return false;
+
+    auto executionRecord = controller.m_executionAuthority->CreateRecord(candidate);
+    if (!executionRecord)
+      return false;
+
+    VulkanRuntimeGenerationController::StagedSuccessor staged;
+    staged.candidate = std::move(candidate);
+    staged.executionRecord = std::move(executionRecord);
+    staged.realizationKey = staged.candidate->RealizationKey();
+    staged.recipeRevision = controller.m_recipeRevision;
+    staged.stale = true;
+    controller.m_stagedSuccessor.emplace(std::move(staged));
+    return true;
+  }
+
+  static bool PrepareCurrentRuntimeReplacement(
+      VulkanRuntimeGenerationController& controller)
+  {
+    if (!controller.m_currentRuntime || !controller.m_state.RequestReplacement() ||
+        !controller.m_currentRuntime->BeginQuiesce())
+      return false;
+    if (controller.m_currentRuntime->State() == VulkanRuntimeState::QUIESCING)
+      static_cast<void>(controller.m_currentRuntime->ProgressQuiesce());
+    return controller.m_currentRuntime->IsLocallyQuiescent() &&
+           controller.m_state.MarkQuiescent();
+  }
+
+  static bool InstallActivationTransaction(
+      VulkanRuntimeGenerationController& controller,
+      std::unique_ptr<VulkanRuntimeBundle> candidate,
+      uint64_t drawableGeneration)
+  {
+    if (!candidate || controller.m_activationTransaction || !controller.m_currentRuntime ||
+        !controller.m_currentRuntime->IsLocallyQuiescent() ||
+        controller.m_state.CurrentState() != VulkanRuntimeGenerationState::State::REALIZING ||
+        !candidate->RealizationKey() || !candidate->RealizationKey()->IsValid())
+      return false;
+
+    auto sharedCandidate = std::shared_ptr<VulkanRuntimeBundle>{std::move(candidate)};
+    auto executionRecord = controller.m_executionAuthority->CreateRecord(sharedCandidate);
+    if (!executionRecord)
+      return false;
+
+    VulkanRuntimeGenerationController::ActivationTransaction transaction;
+    transaction.candidate = std::move(sharedCandidate);
+    transaction.executionRecord = executionRecord;
+    transaction.drawableGeneration = drawableGeneration;
+    transaction.realizationKey = transaction.candidate->RealizationKey();
+    transaction.correlation = transaction.candidate->OutputTransitionProvenance();
+    transaction.runtimeOutputRequest = controller.m_recipe.runtimeOutputRequest;
+    transaction.videoOutputPreparationIntent = controller.m_recipe.videoOutputPreparationIntent;
+    controller.m_executionAuthority->PublishCandidate(executionRecord,
+                                                       "TEST_STALE_SUCCESSOR_RETIREMENT_GATE");
+    controller.m_activationTransaction.emplace(std::move(transaction));
     return true;
   }
 

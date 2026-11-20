@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -397,6 +398,20 @@ enum class RendererQualifiedExecutionRejection
   FALLBACK_NOT_AUTHORIZED,
   EXECUTION_TARGET_UNAVAILABLE,
   OUTPUT_ENVIRONMENT_IDENTITY_MISMATCH,
+  // The exact runtime/graph is valid, but another synchronous CPU graph
+  // transaction currently owns its mutable operation state. This is retryable
+  // before RenderManager issues any work ticket.
+  GRAPH_OPERATION_BUSY,
+};
+
+//! Optional backend-owned lifetime context for one accepted renderer admission. It is move-only
+//! through RendererQualifiedExecutionAdmission and has no ticket, producer, or presentation side
+//! effects when destroyed.
+class RendererQualifiedExecutionAdmissionContext
+{
+public:
+  virtual ~RendererQualifiedExecutionAdmissionContext() = default;
+  [[nodiscard]] virtual const void* BackendTypeTag() const noexcept = 0;
 };
 
 // Exact backend route observed while admitting one immutable video request. This is execution
@@ -448,6 +463,37 @@ struct RendererQualifiedExecutionAdmission
   uint64_t rendererExecutionGeneration{0};
   std::optional<RendererOutputExecutionBinding> outputBinding;
   std::optional<RendererOutputEnvironmentMismatchObservation> outputEnvironmentMismatch;
+  std::unique_ptr<RendererQualifiedExecutionAdmissionContext> backendContext;
+
+  RendererQualifiedExecutionAdmission() = default;
+  RendererQualifiedExecutionAdmission(const RendererQualifiedExecutionAdmission&) = delete;
+  RendererQualifiedExecutionAdmission& operator=(
+      const RendererQualifiedExecutionAdmission&) = delete;
+  RendererQualifiedExecutionAdmission(RendererQualifiedExecutionAdmission&&) noexcept = default;
+  RendererQualifiedExecutionAdmission& operator=(
+      RendererQualifiedExecutionAdmission&&) noexcept = default;
+  RendererQualifiedExecutionAdmission(
+      RendererQualifiedExecutionDisposition acceptedDisposition,
+      RendererQualifiedExecutionRejection rejectedReason,
+      VideoPictureIdentity sourceIdentity,
+      RenderFrameHandle sourceHandle,
+      uint64_t policyGeneration,
+      uint64_t executionGeneration,
+      std::optional<RendererOutputExecutionBinding> outputExecutionBinding = std::nullopt,
+      std::optional<RendererOutputEnvironmentMismatchObservation> environmentMismatch =
+          std::nullopt,
+      std::unique_ptr<RendererQualifiedExecutionAdmissionContext> lifetimeContext = {})
+    : disposition(acceptedDisposition),
+      rejection(rejectedReason),
+      identity(sourceIdentity),
+      handle(sourceHandle),
+      rendererGeneration(policyGeneration),
+      rendererExecutionGeneration(executionGeneration),
+      outputBinding(std::move(outputExecutionBinding)),
+      outputEnvironmentMismatch(std::move(environmentMismatch)),
+      backendContext(std::move(lifetimeContext))
+  {
+  }
 
   [[nodiscard]] bool IsAccepted() const noexcept
   {

@@ -697,7 +697,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
           static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS)),
       KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT));
-  ASSERT_NE(bundle.VideoGraph()->Producer().Publication().FindExact(currentSource), nullptr);
+  ASSERT_NE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().FindExact(currentSource), nullptr);
   const auto exactCurrentFrame = MakeCanonicalVideoFrame(bundle, currentSource);
   ASSERT_TRUE(exactCurrentFrame.IsValid());
   ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, exactCurrentFrame));
@@ -837,7 +837,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(bundle.VideoGraph());
 
   ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
-  ASSERT_FALSE(bundle.VideoGraph()->Producer().Publication().Current());
+  ASSERT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().Current());
   ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
   const auto compositionSubmissions = bundle.CompositionGraph()->Executor().SubmissionCount();
   static_cast<void>(bundle.ProgressNativeFrameWork());
@@ -848,7 +848,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_TRUE(bundle.VideoGraph())
       << "temporary lack of a frame must not detach persistent VIDEO_GUI participation";
   EXPECT_TRUE(bundle.VideoGraph()->IsAcceptingNewWork());
-  EXPECT_TRUE(bundle.VideoGraph()->Producer().Publication().Current() == std::nullopt);
+  EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().Current() == std::nullopt);
   const VideoPictureIdentity nextSource{8, 92, 4};
   ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), nextSource, 92, 0));
   const auto nextFrame = MakeCanonicalVideoFrame(bundle, nextSource);
@@ -881,8 +881,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   const auto requestedFrame = MakeCanonicalVideoFrameFromPublishedResource(
       bundle, requestedSource, publishedSource);
   ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, requestedFrame));
-  ASSERT_TRUE(bundle.VideoGraph()->Producer().Publication().Current());
-  EXPECT_NE(bundle.VideoGraph()->Producer().Publication().Current()->source.sequence,
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().Current());
+  EXPECT_NE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().Current()->source.sequence,
             requestedSource.sequence);
   ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
 
@@ -896,8 +896,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.outputDrawCalls, 0U);
   EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), compositionSubmissions);
   EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
-  ASSERT_TRUE(bundle.VideoGraph()->Producer().Publication().Current());
-  EXPECT_NE(bundle.VideoGraph()->Producer().Publication().Current()->source.sequence,
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().Current());
+  EXPECT_NE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().Current()->source.sequence,
             requestedSource.sequence)
       << "stale publication remains rejected as video input";
   EXPECT_TRUE(bundle.VideoGraph()->IsAcceptingNewWork());
@@ -1012,7 +1012,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
 
   state.autoComplete = false;
-  const auto* const exactT = bundle.VideoGraph()->Producer().Publication().FindExact(source);
+  const auto* const exactT = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().FindExact(source);
   ASSERT_NE(exactT, nullptr);
   const auto producerHandle = exactT->targetGeneration;
   const auto compositionSubmissions = bundle.CompositionGraph()->Executor().SubmissionCount();
@@ -1027,7 +1027,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(),
             compositionSubmissions + 1);
   EXPECT_TRUE(bundle.CompositionGraph()->Executor().HasPendingCompletionToken());
-  EXPECT_EQ(bundle.VideoGraph()->Producer().Publication().FindExact(source)->targetGeneration,
+  EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().FindExact(source)->targetGeneration,
             producerHandle);
   EXPECT_EQ(state.presents, nativePresents)
       << "GPU progression does not obtain a native presentation permit or issue WSI";

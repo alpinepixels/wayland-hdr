@@ -20,6 +20,9 @@ enum class VulkanRuntimeFrameCoordinatorStatus
   COMPLETE,
   COMPOSITION_COMPLETE,
   PENDING,
+  // Temporary CPU-side graph operation contention. State remains at its
+  // preceding retryable value; this is not GPU PENDING or VIDEO_UNAVAILABLE.
+  CPU_BUSY,
   INVALID_INPUT,
   GUI_UNAVAILABLE,
   VIDEO_UNAVAILABLE,
@@ -41,6 +44,7 @@ enum class VulkanRuntimeVideoGraphAttachDisposition
 {
   IMMEDIATE_ACTIVE,
   DEFERRED_TRANSACTION,
+  OPERATION_BUSY,
   REJECTED,
 };
 
@@ -52,7 +56,12 @@ struct VulkanRuntimeVideoGraphAttachResult
 
   [[nodiscard]] bool IsAccepted() const noexcept
   {
-    return disposition != VulkanRuntimeVideoGraphAttachDisposition::REJECTED;
+    return disposition == VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE ||
+           disposition == VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION;
+  }
+  [[nodiscard]] bool IsBusy() const noexcept
+  {
+    return disposition == VulkanRuntimeVideoGraphAttachDisposition::OPERATION_BUSY;
   }
   explicit operator bool() const noexcept { return IsAccepted(); }
 };

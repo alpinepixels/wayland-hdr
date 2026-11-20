@@ -11,6 +11,7 @@
 #include "ServiceBroker.h"
 #include "VulkanNativeRuntimeTestUtilities.h"
 #include "VulkanNativeGraphTestFixture.h"
+#include "VulkanRuntimeExecutionAuthorityTestAccess.h"
 #include "messaging/ApplicationMessenger.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
 #include "cores/VideoPlayer/Process/wayland/ProcessInfoWayland.h"
@@ -47,7 +48,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -56,6 +59,80 @@
 #include <libplacebo/shaders.h>
 
 using namespace KODI::RENDERING::VULKAN;
+
+namespace KODI::RENDERING::VULKAN::TEST
+{
+class VulkanRuntimeVideoGraphTestAccess final
+{
+public:
+  static VulkanLibplaceboProducerBundle& Producer(VulkanRuntimeVideoGraph& graph)
+  {
+    return *graph.m_producer;
+  }
+
+  static const VulkanLibplaceboProducerBundle& Producer(const VulkanRuntimeVideoGraph& graph)
+  {
+    return *graph.m_producer;
+  }
+
+  static std::unique_lock<std::mutex> LockPreparedReadForTesting(VulkanRuntimeVideoGraph& graph)
+  {
+    return std::unique_lock<std::mutex>{graph.m_preparationReadMutex};
+  }
+
+  static void SetNextExactReadStatusForTesting(VulkanRuntimeVideoGraph& graph,
+                                               VulkanCompletedVideoTargetReadStatus status)
+  {
+    graph.m_testNextExactReadStatus = status;
+  }
+
+  static std::unique_lock<std::mutex> LockCanonicalSourceLifetimeAuthority(
+      VulkanRuntimeVideoGraph& graph)
+  {
+    return std::unique_lock<std::mutex>{graph.m_sourceLifetimeMutex};
+  }
+
+  static std::optional<VideoPictureIdentity> PublicationSourceAuthority(
+      const VulkanRuntimeVideoGraph& graph)
+  {
+    return graph.m_publicationSourceAuthority;
+  }
+
+  static std::optional<VideoSourceLifetimeIdentity> CanonicalSourceLifetimeAuthority(
+      VulkanRuntimeVideoGraph& graph)
+  {
+    std::lock_guard lock(graph.m_sourceLifetimeMutex);
+    return graph.m_canonicalSourceLifetimeAuthority;
+  }
+
+  static uint64_t CanonicalSourceLifetimeAuthorityGeneration(VulkanRuntimeVideoGraph& graph)
+  {
+    std::lock_guard lock(graph.m_sourceLifetimeMutex);
+    return graph.m_canonicalSourceLifetimeAuthorityGeneration;
+  }
+
+  static std::optional<VideoPictureIdentity> PendingSubmissionSource(
+      const VulkanRuntimeVideoGraph& graph)
+  {
+    return graph.m_pendingSubmission ? std::optional{graph.m_pendingSubmission->identity}
+                                     : std::nullopt;
+  }
+
+  static std::optional<RenderFrameHandle> PendingSubmissionHandle(
+      const VulkanRuntimeVideoGraph& graph)
+  {
+    return graph.m_pendingSubmission ? std::optional{graph.m_pendingSubmission->handle}
+                                     : std::nullopt;
+  }
+
+  static void SetSoftwareImporter(
+      VulkanRuntimeVideoGraph& graph,
+      std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> importer)
+  {
+    graph.m_softwareImporter = std::move(importer);
+  }
+};
+} // namespace KODI::RENDERING::VULKAN::TEST
 
 namespace
 {
@@ -89,6 +166,114 @@ private:
   CRuntimeProgressGuiComponent m_component;
 };
 
+//! Holds the prepared-read mutex on a different thread until the test releases it. This exercises
+//! the real nonblocking mutex contention path without recursively try-locking std::mutex from its
+//! owning thread.
+class CScopedVulkanPreparedReadContention final
+{
+public:
+  explicit CScopedVulkanPreparedReadContention(VulkanRuntimeVideoGraph& graph)
+    : m_thread([this, &graph]
+      {
+        auto preparedReadLock =
+            KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::
+                LockPreparedReadForTesting(graph);
+        {
+          std::lock_guard lock(m_mutex);
+          m_held = true;
+        }
+        m_condition.notify_one();
+        std::unique_lock lock(m_mutex);
+        m_condition.wait(lock, [this] { return m_release; });
+      })
+  {
+    std::unique_lock lock(m_mutex);
+    m_condition.wait(lock, [this] { return m_held; });
+  }
+
+  ~CScopedVulkanPreparedReadContention()
+  {
+    {
+      std::lock_guard lock(m_mutex);
+      m_release = true;
+    }
+    m_condition.notify_one();
+    if (m_thread.joinable())
+      m_thread.join();
+  }
+
+  CScopedVulkanPreparedReadContention(const CScopedVulkanPreparedReadContention&) = delete;
+  CScopedVulkanPreparedReadContention& operator=(
+      const CScopedVulkanPreparedReadContention&) = delete;
+
+  [[nodiscard]] bool IsHeld() const noexcept { return m_held; }
+
+private:
+  std::mutex m_mutex;
+  std::condition_variable m_condition;
+  bool m_held{};
+  bool m_release{};
+  std::thread m_thread;
+};
+
+//! Holds the graph's real operation claim on another thread until the test releases it. This
+//! verifies owner retry at the graph transaction boundary without recursively claiming on the
+//! caller thread.
+class CScopedVulkanGraphOperationContention final
+{
+public:
+  explicit CScopedVulkanGraphOperationContention(VulkanRuntimeVideoGraph& graph)
+    : m_thread([this, &graph]
+      {
+        VulkanRuntimeVideoGraph::OperationClaim claim;
+        const auto status = graph.TryAcquireOperationClaim(claim);
+        {
+          std::lock_guard lock(m_mutex);
+          m_status = status;
+          m_ready = true;
+        }
+        m_condition.notify_one();
+        if (status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED)
+          return;
+
+        std::unique_lock lock(m_mutex);
+        m_condition.wait(lock, [this] { return m_release; });
+      })
+  {
+    std::unique_lock lock(m_mutex);
+    m_condition.wait(lock, [this] { return m_ready; });
+  }
+
+  ~CScopedVulkanGraphOperationContention()
+  {
+    {
+      std::lock_guard lock(m_mutex);
+      m_release = true;
+    }
+    m_condition.notify_one();
+    if (m_thread.joinable())
+      m_thread.join();
+  }
+
+  CScopedVulkanGraphOperationContention(const CScopedVulkanGraphOperationContention&) = delete;
+  CScopedVulkanGraphOperationContention& operator=(
+      const CScopedVulkanGraphOperationContention&) = delete;
+
+  [[nodiscard]] bool IsHeld() const noexcept
+  {
+    return m_status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED;
+  }
+
+private:
+  std::mutex m_mutex;
+  std::condition_variable m_condition;
+  VulkanRuntimeVideoGraph::OperationClaimStatus m_status{
+      VulkanRuntimeVideoGraph::OperationClaimStatus::BUSY};
+  bool m_ready{};
+  bool m_release{};
+  std::thread m_thread;
+};
+
 VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrameFromPublishedResource(
     VulkanRuntimeBundle& bundle,
     const VideoPictureIdentity& frameSource,
@@ -111,7 +296,7 @@ VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrameFromPublishedResource
 {
   VulkanRuntimeFrameInput::VideoFrame frame;
   auto* videoGraph = exactVideoGraph ? exactVideoGraph : bundle.VideoGraph();
-  const auto* published = videoGraph ? videoGraph->Producer().Publication().FindExact(publishedSource)
+  const auto* published = videoGraph ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExact(publishedSource)
                                      : nullptr;
   const auto* composition = bundle.CompositionGraph();
   if (!published || !composition || !published->IsStructurallyValid())
@@ -504,6 +689,9 @@ public:
     uint64_t targetContextGeneration{};
     uint64_t targetGeneration{};
     uint64_t imageGeneration{};
+    uint64_t producerPublicationGeneration{};
+    uint64_t rendererExecutionGeneration{};
+    uint64_t workTicket{};
     int format{-1};
     int colorModel{-1};
     int colorPrimaries{-1};
@@ -517,29 +705,37 @@ public:
       const VulkanVideoRenderer& renderer, const RenderFrameHandle& handle)
   {
     VideoOutputPreparationTrace trace;
-    const auto key = std::pair{handle.index, handle.generation};
-    const auto record = renderer.m_frameOutputPreparation.find(key);
-    trace.frameRecord = record != renderer.m_frameOutputPreparation.end();
-    const auto lease = renderer.m_frameExecutionLeases.find(key);
-    trace.executionLease = lease != renderer.m_frameExecutionLeases.end();
-    if (!trace.frameRecord)
+    const auto record = renderer.FindFrameRecord(handle);
+    trace.frameRecord = record != nullptr;
+    trace.executionLease = record && static_cast<bool>(record->executionLease);
+    if (!record)
+      return trace;
+    trace.rendererExecutionGeneration = record->rendererExecutionGeneration;
+    trace.workTicket = record->workTicket ? record->workTicket->identity.value : 0;
+
+    const auto preparation = record->OutputPreparation();
+    if (!preparation)
       return trace;
 
-    auto* graph = record->second.graph;
-    trace.frameGraphMatches = graph && renderer.FrameGraphForOutputPreparation(handle) == graph;
+    auto* graph = preparation->graph;
+    trace.frameGraphMatches = graph && record->GraphForExecution() == graph;
     if (!graph)
       return trace;
 
     trace.contextGeneration = graph->ExecutionContext().contextGeneration;
-    const auto* target = graph->Producer().Publication().FindExact(record->second.source);
-    trace.exactTarget = target != nullptr;
+    const auto target = graph->ObserveForOutputPreparation(
+        preparation->source, preparation->rendererExecutionGeneration);
+    trace.exactTarget = target.has_value();
     if (!target)
       return trace;
 
     trace.targetStructurallyValid = target->IsStructurallyValid();
-    trace.targetContextGeneration = target->executionContext.contextGeneration;
-    trace.targetGeneration = target->targetGeneration;
-    trace.imageGeneration = target->imageGeneration;
+    trace.targetContextGeneration = target->key.executionContext.contextGeneration;
+    trace.targetGeneration = target->key.targetGeneration;
+    trace.imageGeneration = target->key.imageGeneration;
+    const auto outputIdentity = record->OutputPublicationIdentity();
+    if (outputIdentity)
+      trace.producerPublicationGeneration = outputIdentity->producerPublicationGeneration;
     trace.format = static_cast<int>(target->format);
     trace.colorModel = static_cast<int>(target->color.model);
     trace.colorPrimaries = static_cast<int>(target->color.primaries);
@@ -548,8 +744,8 @@ public:
     trace.referenceWhiteIsSdr = target->referenceWhiteIsSdr;
     trace.alphaOpaque = target->alphaOpaque;
     trace.targetFactsValid = KODI::RENDERING::VULKAN::ResolveVulkanVideoRenderTargetPreparationFacts(
-                                 target, record->second.source, graph->ExecutionContext(),
-                                 record->second.encoding, record->second.outputRange)
+                                 *target, preparation->source, graph->ExecutionContext(),
+                                 preparation->encoding, preparation->outputRange)
                                  .has_value();
     return trace;
   }
@@ -896,45 +1092,6 @@ private:
 
 namespace KODI::RENDERING::VULKAN::TEST
 {
-class VulkanRuntimeVideoGraphTestAccess final
-{
-public:
-  static std::optional<VideoPictureIdentity> PublicationSourceAuthority(
-      const VulkanRuntimeVideoGraph& graph)
-  {
-    return graph.m_publicationSourceAuthority;
-  }
-
-  static std::optional<VideoSourceLifetimeIdentity> CanonicalSourceLifetimeAuthority(
-      VulkanRuntimeVideoGraph& graph)
-  {
-    std::lock_guard lock(graph.m_sourceLifetimeMutex);
-    return graph.m_canonicalSourceLifetimeAuthority;
-  }
-
-  static std::optional<VideoPictureIdentity> PendingSubmissionSource(
-      const VulkanRuntimeVideoGraph& graph)
-  {
-    return graph.m_pendingSubmission
-               ? std::optional{graph.m_pendingSubmission->identity}
-               : std::nullopt;
-  }
-
-  static std::optional<RenderFrameHandle> PendingSubmissionHandle(
-      const VulkanRuntimeVideoGraph& graph)
-  {
-    return graph.m_pendingSubmission ? std::optional{graph.m_pendingSubmission->handle}
-                                     : std::nullopt;
-  }
-
-  static void SetSoftwareImporter(
-      VulkanRuntimeVideoGraph& graph,
-      std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> importer)
-  {
-    graph.m_softwareImporter = std::move(importer);
-  }
-};
-
 class VulkanRuntimeBundleTestAccess final
 {
 public:
@@ -1182,8 +1339,8 @@ struct VideoGraphAttachState
   pl_log_t log{};
   pl_vulkan_t vulkan{};
   pl_gpu_t gpu{};
-  pl_fmt_t targetFormats[2]{};
-  pl_tex_t targetTextures[2]{};
+  pl_fmt_t targetFormats[4]{};
+  pl_tex_t targetTextures[4]{};
   uintptr_t rendererToken{0x990};
   VkSemaphore renderSemaphore{reinterpret_cast<VkSemaphore>(0x991)};
   unsigned int wrappedTargets{};
@@ -1196,6 +1353,23 @@ struct VideoGraphAttachState
 };
 
 VideoGraphAttachState* g_videoGraphAttachState{};
+
+class ScopedVideoGraphAttachState final
+{
+public:
+  ScopedVideoGraphAttachState() : m_previous(g_videoGraphAttachState)
+  {
+    g_videoGraphAttachState = &m_state;
+  }
+  ~ScopedVideoGraphAttachState() { g_videoGraphAttachState = m_previous; }
+
+  ScopedVideoGraphAttachState(const ScopedVideoGraphAttachState&) = delete;
+  ScopedVideoGraphAttachState& operator=(const ScopedVideoGraphAttachState&) = delete;
+
+private:
+  VideoGraphAttachState* const m_previous;
+  VideoGraphAttachState m_state;
+};
 
 pl_log AttachCreateLog(int, const pl_log_params*)
 {
@@ -1215,7 +1389,7 @@ void AttachDestroyVulkan(pl_vulkan*) { ++g_videoGraphAttachState->destroys; }
 
 pl_tex AttachWrapTarget(pl_gpu, const pl_vulkan_wrap_params* params)
 {
-  if (!g_videoGraphAttachState || !params || g_videoGraphAttachState->wrappedTargets >= 2)
+  if (!g_videoGraphAttachState || !params || g_videoGraphAttachState->wrappedTargets >= 4)
     return nullptr;
   const auto index = g_videoGraphAttachState->wrappedTargets++;
   auto& format = g_videoGraphAttachState->targetFormats[index];
@@ -1406,7 +1580,7 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
                         std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket =
                             std::nullopt)
 {
-  auto& producer = graph.Producer();
+  auto& producer = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(graph);
   const auto context = graph.ExecutionContext();
   const KODI::VIDEO::LIBPLACEBO::RendererSlotHandle slot{slotIndex, workGeneration};
   const KODI::VIDEO::LIBPLACEBO::PresentationResourceLease resource =

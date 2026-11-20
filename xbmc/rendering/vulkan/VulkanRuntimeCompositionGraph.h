@@ -108,6 +108,10 @@ public:
   [[nodiscard]] std::unique_ptr<VulkanCompositionDescriptorSet> CreateDescriptorSet(
       const VulkanCompositionDescriptorImages& images) const noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
+  [[nodiscard]] VulkanCompletionAuthority& CompletionAuthority() const noexcept
+  {
+    return m_foundation->Completion();
+  }
   [[nodiscard]] const VulkanCompositionWorkingDomain& WorkingDomain() const noexcept
   {
     return m_workingDomain;
@@ -148,10 +152,10 @@ private:
       m_workingDomain(workingDomain)
   {
     m_executor = std::make_unique<VulkanCompositionFrameExecutor>(
-        m_publication, *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
+        *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
         *m_pipeline, m_guiOnlyPipeline.get(), identity, compositionApi);
     m_preparationExecutor = std::make_unique<VulkanCompositionFrameExecutor>(
-        m_publication, *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
+        *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
         *m_pipeline, m_guiOnlyPipeline.get(), identity, compositionApi);
     m_executor->SetVideoOnlyPipeline(m_videoOnlyPipeline.get());
     m_preparationExecutor->SetVideoOnlyPipeline(m_videoOnlyPipeline.get());

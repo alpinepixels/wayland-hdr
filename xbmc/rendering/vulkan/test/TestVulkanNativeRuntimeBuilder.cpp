@@ -76,6 +76,138 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+       NativeGraphCallbacksResolveExactResourceOwnerAcrossBindings)
+{
+  TEST::NativeGraphState first;
+  TEST::NativeGraphState second;
+  VkDevice firstDevice{};
+  VkDevice secondDevice{};
+  VkInstance firstInstance{};
+  VkInstance secondInstance{};
+  VkPipeline firstPipeline{};
+  VkPipeline secondPipeline{};
+  VkPipelineLayout firstLayout{};
+  VkPipelineLayout secondLayout{};
+  VkImage firstImage{};
+  VkImage secondImage{};
+  VkDeviceMemory firstMemory{};
+  VkDeviceMemory secondMemory{};
+  VkImageView firstView{};
+  VkImageView secondView{};
+  VkSurfaceKHR firstSurface{};
+  VkSurfaceKHR secondSurface{};
+  VkSwapchainKHR firstSwapchain{};
+  VkSwapchainKHR secondSwapchain{};
+  VkDeviceCreateInfo createInfo{};
+  createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+
+  {
+    TEST::ScopedNativeGraphStateBinding binding{first};
+    ASSERT_EQ(TEST::CreateInstance(nullptr, nullptr, &firstInstance), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateDevice(VK_NULL_HANDLE, &createInfo, nullptr, &firstDevice), VK_SUCCESS);
+    ASSERT_EQ(TEST::PipelineCreate(firstDevice, VK_NULL_HANDLE, 0, nullptr, nullptr,
+                                   &firstPipeline),
+              VK_SUCCESS);
+    ASSERT_EQ(TEST::LayoutCreate(firstDevice, nullptr, nullptr, &firstLayout), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateImage(firstDevice, nullptr, nullptr, &firstImage), VK_SUCCESS);
+    ASSERT_EQ(TEST::AllocateMemory(firstDevice, nullptr, nullptr, &firstMemory), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateView(firstDevice, nullptr, nullptr, &firstView), VK_SUCCESS);
+    VkWaylandSurfaceCreateInfoKHR surfaceInfo{};
+    ASSERT_EQ(TEST::CreateWaylandSurface(VK_NULL_HANDLE, &surfaceInfo, nullptr, &firstSurface),
+              VK_SUCCESS);
+    VkSwapchainCreateInfoKHR swapchainInfo{};
+    ASSERT_EQ(TEST::CreateSwapchain(firstDevice, &swapchainInfo, nullptr, &firstSwapchain),
+              VK_SUCCESS);
+  }
+  {
+    TEST::ScopedNativeGraphStateBinding binding{second};
+    ASSERT_EQ(TEST::CreateInstance(nullptr, nullptr, &secondInstance), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateDevice(VK_NULL_HANDLE, &createInfo, nullptr, &secondDevice), VK_SUCCESS);
+    ASSERT_EQ(TEST::PipelineCreate(secondDevice, VK_NULL_HANDLE, 0, nullptr, nullptr,
+                                   &secondPipeline),
+              VK_SUCCESS);
+    ASSERT_EQ(TEST::LayoutCreate(secondDevice, nullptr, nullptr, &secondLayout), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateImage(secondDevice, nullptr, nullptr, &secondImage), VK_SUCCESS);
+    ASSERT_EQ(TEST::AllocateMemory(secondDevice, nullptr, nullptr, &secondMemory), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateView(secondDevice, nullptr, nullptr, &secondView), VK_SUCCESS);
+    VkWaylandSurfaceCreateInfoKHR surfaceInfo{};
+    ASSERT_EQ(TEST::CreateWaylandSurface(VK_NULL_HANDLE, &surfaceInfo, nullptr, &secondSurface),
+              VK_SUCCESS);
+    VkSwapchainCreateInfoKHR swapchainInfo{};
+    ASSERT_EQ(TEST::CreateSwapchain(secondDevice, &swapchainInfo, nullptr, &secondSwapchain),
+              VK_SUCCESS);
+  }
+
+  ASSERT_NE(firstDevice, VK_NULL_HANDLE);
+  ASSERT_NE(secondDevice, VK_NULL_HANDLE);
+  EXPECT_NE(firstDevice, secondDevice);
+  EXPECT_NE(firstInstance, secondInstance);
+  EXPECT_NE(firstPipeline, secondPipeline);
+  EXPECT_NE(firstLayout, secondLayout);
+  EXPECT_NE(firstImage, secondImage);
+  EXPECT_NE(firstMemory, secondMemory);
+  EXPECT_NE(firstView, secondView);
+  EXPECT_NE(firstSurface, secondSurface);
+  EXPECT_NE(firstSwapchain, secondSwapchain);
+
+  // The active legacy binding intentionally names the second runtime. Destruction callbacks must
+  // route by each exact resource identity created for the first runtime.
+  {
+    TEST::ScopedNativeGraphStateBinding binding{second};
+    TEST::PipelineDestroy(firstDevice, firstPipeline, nullptr);
+    TEST::LayoutDestroy(firstDevice, firstLayout, nullptr);
+    TEST::DestroyView(firstDevice, firstView, nullptr);
+    TEST::DestroyImage(firstDevice, firstImage, nullptr);
+    TEST::FreeMemory(firstDevice, firstMemory, nullptr);
+    TEST::DestroySwapchain(firstDevice, firstSwapchain, nullptr);
+    TEST::DestroyWaylandSurface(VK_NULL_HANDLE, firstSurface, nullptr);
+    TEST::DestroyDevice(firstDevice, nullptr);
+    TEST::DestroyInstance(firstInstance, nullptr);
+  }
+
+  EXPECT_EQ(first.draw.pipelineCreate, 1);
+  EXPECT_EQ(first.draw.pipelineDestroy, 1);
+  EXPECT_EQ(first.draw.layoutDestroy, 1);
+  EXPECT_EQ(first.draw.imageCreate, 1);
+  EXPECT_EQ(first.draw.imageDestroy, 1);
+  EXPECT_EQ(first.draw.memoryAllocate, 1);
+  EXPECT_EQ(first.draw.memoryFree, 1);
+  EXPECT_EQ(first.draw.viewCreate, 1);
+  EXPECT_EQ(first.draw.viewDestroy, 1);
+  EXPECT_EQ(first.shutdownEvents[first.shutdownEvents.size() - 1], "instance");
+  EXPECT_EQ(first.shutdownEvents[first.shutdownEvents.size() - 2], "device");
+  EXPECT_EQ(first.surfaceDestroys, 1U);
+  EXPECT_EQ(first.shutdownEvents[first.shutdownEvents.size() - 3], "surface");
+  EXPECT_EQ(first.shutdownEvents[first.shutdownEvents.size() - 4], "swapchain");
+  EXPECT_EQ(second.draw.pipelineCreate, 1);
+  EXPECT_EQ(second.draw.pipelineDestroy, 0);
+  EXPECT_EQ(second.draw.layoutDestroy, 0);
+  EXPECT_EQ(second.draw.imageDestroy, 0);
+  EXPECT_EQ(second.draw.memoryFree, 0);
+  EXPECT_EQ(second.draw.viewDestroy, 0);
+  EXPECT_TRUE(TEST::NativeGraphStateForDevice(firstDevice) == nullptr);
+  EXPECT_NE(TEST::NativeGraphStateForDevice(secondDevice), nullptr);
+
+  TEST::PipelineDestroy(secondDevice, secondPipeline, nullptr);
+  TEST::LayoutDestroy(secondDevice, secondLayout, nullptr);
+  TEST::DestroyView(secondDevice, secondView, nullptr);
+  TEST::DestroyImage(secondDevice, secondImage, nullptr);
+  TEST::FreeMemory(secondDevice, secondMemory, nullptr);
+  TEST::DestroySwapchain(secondDevice, secondSwapchain, nullptr);
+  TEST::DestroyWaylandSurface(VK_NULL_HANDLE, secondSurface, nullptr);
+  TEST::DestroyDevice(secondDevice, nullptr);
+  TEST::DestroyInstance(secondInstance, nullptr);
+  EXPECT_EQ(second.draw.pipelineDestroy, 1);
+  EXPECT_EQ(second.draw.layoutDestroy, 1);
+  EXPECT_EQ(second.draw.imageDestroy, 1);
+  EXPECT_EQ(second.draw.memoryFree, 1);
+  EXPECT_EQ(second.draw.viewDestroy, 1);
+  EXPECT_EQ(second.shutdownEvents.back(), "instance");
+  EXPECT_EQ(second.surfaceDestroys, 1U);
+  EXPECT_TRUE(TEST::NativeGraphStateForDevice(secondDevice) == nullptr);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
        ScopedNativeGraphStateBindingOutlivesReturnedRuntimeBundle)
 {
   TEST::NativeGraphState state;
@@ -777,6 +909,61 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
   result.bundle.reset();
   g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       ScopedExecutionGraphPinDefersDetachAndOwnerRetryDestroysAfterRelease)
+{
+  ScopedVideoGraphAttachState attachState;
+  TEST::NativeGraphState state;
+  auto built = TEST::BuildGuiOnlyRuntime(state, 1, std::nullopt, {64, 36}, nullptr, 2);
+  ASSERT_TRUE(built.Succeeded());
+  auto runtime = std::shared_ptr<VulkanRuntimeBundle>{std::move(built.bundle)};
+  ASSERT_NE(runtime, nullptr);
+  ASSERT_TRUE(runtime->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(runtime->Activate());
+  ASSERT_TRUE(runtime->AttachVideoGraph(VideoGraphAttachRequest()).IsAccepted());
+  ASSERT_NE(runtime->VideoGraph(), nullptr);
+
+  auto authority = std::make_shared<VulkanRuntimeExecutionAuthority>();
+  runtime->SetExecutionAuthority(authority);
+  auto record = authority->CreateRecord(runtime);
+  ASSERT_NE(record, nullptr);
+  authority->PublishActive(record);
+
+  KODI::VIDEO::VideoOutputColorState output;
+  output.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  output.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  output.renderTarget.mode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(output));
+  auto lease = authority->AcquireForOutput(output);
+  ASSERT_TRUE(lease);
+  ASSERT_EQ(lease.Runtime(), runtime.get());
+  auto pin = TEST::VulkanRuntimeExecutionAuthorityTestAccess::PinGraph(
+      *authority, lease, runtime->VideoGraph());
+  ASSERT_TRUE(pin);
+  auto* const pinnedGraph = pin.Graph();
+  ASSERT_EQ(pinnedGraph, runtime->VideoGraph());
+
+  // Detach closes new storage-pin acquisition and returns to its existing owner retry path. The
+  // current graph remains alive until this synchronous admission scope releases its pin.
+  EXPECT_FALSE(runtime->DetachVideoGraph());
+  EXPECT_EQ(runtime->VideoGraph(), pinnedGraph);
+  EXPECT_FALSE(TEST::VulkanRuntimeExecutionAuthorityTestAccess::PinGraph(
+      *authority, lease, pinnedGraph));
+
+  pin = VulkanRuntimeExecutionAuthority::GraphLifetimePin{};
+  EXPECT_TRUE(runtime->DetachVideoGraph());
+  EXPECT_EQ(runtime->VideoGraph(), nullptr);
+  EXPECT_EQ(lease.Runtime(), runtime.get());
+  EXPECT_FALSE(authority->AcquireExecutableForOutput(output));
+
+  // A later player can attach a fresh graph to the still-live GUI runtime after the owner retry.
+  ASSERT_TRUE(runtime->AttachVideoGraph(VideoGraphAttachRequest()).IsAccepted());
+  ASSERT_NE(runtime->VideoGraph(), nullptr);
+  EXPECT_TRUE(runtime->DetachVideoGraph());
+  authority->ClearAll("TEST_COMPLETE");
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -2270,7 +2457,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(graph->HasPendingSubmission());
   EXPECT_EQ(TEST::VulkanRuntimeVideoGraphTestAccess::PendingSubmissionSource(*graph),
             std::optional{source});
-  EXPECT_FALSE(graph->Producer().Publication().FindExact(source, *field0Operation));
+  EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field0Operation));
 
   // The normal graph owner observes field 0's exact completion, publishes it and submits field 1
   // on that owner turn. No GUI redraw, RenderUpdate call or second renderer admission is needed.
@@ -2286,11 +2473,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(graph->HasPendingSubmission());
   EXPECT_EQ(TEST::VulkanRuntimeVideoGraphTestAccess::PendingSubmissionSource(*graph),
             std::optional{source});
-  EXPECT_EQ(graph->Producer().Target()->CurrentContent()->identity.renderedWork.fieldRealization
+  EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Target()->CurrentContent()->identity.renderedWork.fieldRealization
                 .outputOperation,
             field1Operation);
-  EXPECT_TRUE(graph->Producer().Publication().FindExact(source, *field0Operation));
-  EXPECT_FALSE(graph->Producer().Publication().FindExact(source, *field1Operation));
+  EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field0Operation));
+  EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field1Operation));
 
   EXPECT_EQ(graph->ReconcilePendingSubmission().status,
             KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING);
@@ -2300,8 +2487,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(graph->ReconcilePendingSubmission().status,
             KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
   EXPECT_EQ(attachState.renderCalls, 2U);
-  EXPECT_TRUE(graph->Producer().Publication().FindExact(source, *field0Operation));
-  EXPECT_TRUE(graph->Producer().Publication().FindExact(source, *field1Operation));
+  EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field0Operation));
+  EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field1Operation));
 
   graph.reset();
 }
@@ -2318,14 +2505,26 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   VideoGraphAttachState attachState;
   g_videoGraphAttachState = &attachState;
   auto& bundle = *result.bundle;
-  auto [videoGraphStatus, videoGraph] =
-      VulkanRuntimeVideoGraph::Create({*bundle.Foundation(), VideoGraphAttachRequest()});
-  ASSERT_EQ(videoGraphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
-  ASSERT_NE(videoGraph, nullptr);
-  ASSERT_EQ(attachState.imports, 1U);
   VulkanRuntimeFrameCoordinator coordinator(*bundle.GuiGraph(), *bundle.CompositionGraph(),
                                              *bundle.OutputGraph());
-  ASSERT_TRUE(coordinator.AttachVideoGraph(*videoGraph, bundle.Generation()));
+  auto [mismatchedGraphStatus, mismatchedGraph] = VulkanRuntimeVideoGraph::Create(
+      {*bundle.Foundation(), VideoGraphAttachRequest(), bundle.Generation() + 1});
+  ASSERT_EQ(mismatchedGraphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
+  ASSERT_NE(mismatchedGraph, nullptr);
+  const auto mismatchedAttach = coordinator.AttachVideoGraph(*mismatchedGraph,
+                                                              bundle.Generation());
+  EXPECT_EQ(mismatchedAttach.disposition, VulkanRuntimeVideoGraphAttachDisposition::REJECTED);
+  ASSERT_NE(mismatchedAttach.reason, nullptr);
+  EXPECT_STREQ(mismatchedAttach.reason, "RUNTIME_GENERATION_MISMATCH");
+  mismatchedGraph.reset();
+
+  auto [videoGraphStatus, videoGraph] = VulkanRuntimeVideoGraph::Create(
+      {*bundle.Foundation(), VideoGraphAttachRequest(), bundle.Generation()});
+  ASSERT_EQ(videoGraphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
+  ASSERT_NE(videoGraph, nullptr);
+  ASSERT_EQ(attachState.imports, 2U);
+  const auto attach = coordinator.AttachVideoGraph(*videoGraph, bundle.Generation());
+  ASSERT_TRUE(attach) << attach.reason;
 
   const VideoPictureIdentity sourceN{1, 101, 1};
   const VideoPictureIdentity sourceNext{1, 102, 1};
@@ -2465,7 +2664,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
                          refreshedCompletionValue, true);
   EXPECT_NE(refreshedOutputHandle.targetGeneration, firstOutputHandle.targetGeneration);
   EXPECT_NE(refreshedCompletionValue, firstCompositionCompletionValue);
-  EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, sourceN);
+  EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source, sourceN);
 
   ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceNext, 2, 1,
                                  {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
@@ -2517,8 +2716,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   geometryOnlyInput.videoFrame->placement = *MakeVulkanCompositionVideoPlacement(
       *geometryOnlyInput.videoFrame->geometry, bundle.CompositionGraph()->Targets().Extent());
   EXPECT_TRUE(coordinator.HasUnconsumedAcceptedVideoInput(geometryOnlyInput));
-  ASSERT_TRUE(videoGraph->Producer().Publication().Current());
-  const auto publishedVideoSource = videoGraph->Producer().Publication().Current()->source;
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current());
+  const auto publishedVideoSource = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source;
   EXPECT_EQ(publishedVideoSource.epoch, sourceNext.epoch);
   EXPECT_EQ(publishedVideoSource.sequence, sourceNext.sequence);
   EXPECT_EQ(publishedVideoSource.timelineGeneration, sourceNext.timelineGeneration);

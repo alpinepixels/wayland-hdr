@@ -104,6 +104,11 @@ enum class RendererReleaseStatus
   // The exact handle still owns physical renderer/backend resources.
   PENDING,
 
+  // A synchronous CPU-side graph transaction currently prevents a release
+  // attempt. No physical completion was observed; retain and retry this exact
+  // handle through the existing retirement owner.
+  PENDING_OPERATION,
+
   // All physical use belonging to the exact handle has completed.
   RELEASED,
 
@@ -134,6 +139,7 @@ enum class RendererRetirementNotificationStatus
 {
   ACCEPTED,
   ALREADY_RETIRING,
+  OPERATION_BUSY,
   STALE_HANDLE,
   MISSING_HANDLE,
   INVALID_HANDLE,
@@ -300,6 +306,7 @@ enum class RendererSubmissionStatus
 {
   ACCEPTED,
   RETRY_LATER,
+  OPERATION_BUSY,
   INVALID_HANDLE,
   UNSUPPORTED_RESOURCE,
   STALE_HANDLE,
@@ -652,6 +659,17 @@ public:
       return SubmitVideoPicture(picture, handle, *process);
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+  // Backend lifetime context is consumed only by the submission associated with the exact
+  // admission. Backends that do not need one retain their existing submission behaviour.
+  virtual RendererSubmissionResult SubmitVideoPicture(
+      const VideoPicture& picture,
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      KODI::VIDEO::RendererQualifiedExecutionAdmission admission)
+  {
+    static_cast<void>(admission);
+    return SubmitVideoPicture(picture, handle, execution);
   }
   // RenderManager supplies the current decoded-source lifetime independently
   // of presentation selection. Backends may use it to validate asynchronous

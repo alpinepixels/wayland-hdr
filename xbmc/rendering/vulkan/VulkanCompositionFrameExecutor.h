@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanCompletedVideoTargetPublication.h"
+#include "VulkanRuntimeVideoGraphProvider.h"
 #include "VulkanCompositionPrimitive.h"
 #include "VulkanCompositionTargetPool.h"
 #include "VulkanCommandPool.h"
@@ -48,6 +49,28 @@ struct VulkanCompositionFrameInput
   // The executor treats both as GPU consumers and attaches the same exact completion token.
   std::optional<VulkanCompletedVideoTargetPreparationReadLease> preparationVideoLease{};
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
+  std::optional<VulkanCompletedVideoTargetSnapshot> videoTargetSnapshot{};
+  std::optional<VulkanCompletedVideoTargetReadLease> videoLease{};
+};
+
+//! Outcome of an Execute() refused at its admission gates. Nothing was recorded, submitted or
+//! transferred into the executor: the input leases were still the caller's transaction. The
+//! executor returns them to their exact owners instead of letting their destructors abandon
+//! them (an abandoned GUI read contains the current GUI slot).
+struct VulkanCompositionAdmissionReject
+{
+  uint16_t failedGate{};
+  //! Gate 21 sub-predicate: which exact current-read identity disagreed with the request.
+  uint16_t videoReadPredicate{};
+  bool guiLeasePresent{};
+  bool guiLeaseReturned{};
+  bool videoLeasePresent{};
+  bool videoLeaseReturned{};
+
+  [[nodiscard]] bool ReturnedEveryInputLease() const noexcept
+  {
+    return (!guiLeasePresent || guiLeaseReturned) && (!videoLeasePresent || videoLeaseReturned);
+  }
 };
 
 struct VulkanCompletedCompositionTarget
@@ -65,6 +88,7 @@ struct VulkanCompletedCompositionTarget
   VulkanGpuCompletionDependency producerDependency;
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
+  std::optional<VulkanCompletedVideoTargetPublicationKey> videoPublicationKey{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -83,7 +107,12 @@ struct VulkanCompletedCompositionTarget
              fieldOutputOperation->source == *videoSourceIdentity &&
              fieldOutputOperation->rendererExecutionGeneration ==
                  workTicket->rendererExecutionGeneration &&
-             fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration));
+             fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration)) &&
+           (!videoPublicationKey ||
+            (videoSourceIdentity && videoPublicationKey->IsValid() &&
+             videoPublicationKey->source == *videoSourceIdentity &&
+             videoPublicationKey->workTicket == workTicket &&
+             videoPublicationKey->fieldOutputOperation == fieldOutputOperation));
   }
 };
 
@@ -105,6 +134,7 @@ struct VulkanPendingCompositionTarget
   VulkanGpuCompletionDependency producerDependency;
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
+  std::optional<VulkanCompletedVideoTargetPublicationKey> videoPublicationKey{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -124,7 +154,12 @@ struct VulkanPendingCompositionTarget
              fieldOutputOperation->source == *videoSourceIdentity &&
              fieldOutputOperation->rendererExecutionGeneration ==
                  workTicket->rendererExecutionGeneration &&
-             fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration));
+             fieldOutputOperation->runtimeGeneration == workTicket->runtimeGeneration)) &&
+           (!videoPublicationKey ||
+            (videoSourceIdentity && videoPublicationKey->IsValid() &&
+             videoPublicationKey->source == *videoSourceIdentity &&
+             videoPublicationKey->workTicket == workTicket &&
+             videoPublicationKey->fieldOutputOperation == fieldOutputOperation));
   }
 };
 
@@ -132,7 +167,19 @@ class VulkanCompositionFrameExecutor final
 {
 public:
   VulkanCompositionFrameExecutor(
-      VulkanCompletedVideoTargetPublication& videoPublication,
+      VulkanGuiTargetPool& guiPool,
+      VulkanCompositionTargetPool& outputPool,
+      VulkanCommandPool& commandPool,
+      VulkanCompletionAuthority& completion,
+      const VulkanGraphicsPipeline& pipeline,
+      const VulkanGraphicsPipeline* guiOnlyPipeline,
+      GraphicsExecutionContextIdentity executionContext,
+      VulkanCompositionNativeApi compositionApi = {}) noexcept;
+
+  //! Explicit construction-time binding for graphs that are active when the
+  //! executor is created. Dynamic attachment continues to use BindVideoProvider.
+  VulkanCompositionFrameExecutor(
+      VulkanRuntimeVideoGraphProvider& videoProvider,
       VulkanGuiTargetPool& guiPool,
       VulkanCompositionTargetPool& outputPool,
       VulkanCommandPool& commandPool,
@@ -143,7 +190,16 @@ public:
       VulkanCompositionNativeApi compositionApi = {}) noexcept;
 
   VulkanCompositionFrameExecutor(
-      VulkanCompletedVideoTargetPublication& videoPublication,
+      VulkanRuntimeVideoGraphProvider& videoProvider,
+      VulkanGuiTargetPool& guiPool,
+      VulkanCompositionTargetPool& outputPool,
+      VulkanCommandPool& commandPool,
+      VulkanCompletionAuthority& completion,
+      const VulkanGraphicsPipeline& pipeline,
+      GraphicsExecutionContextIdentity executionContext,
+      VulkanCompositionNativeApi compositionApi = {}) noexcept;
+
+  VulkanCompositionFrameExecutor(
       VulkanGuiTargetPool& guiPool,
       VulkanCompositionTargetPool& outputPool,
       VulkanCommandPool& commandPool,
@@ -166,10 +222,11 @@ public:
   {
     return HasPendingCompletionToken() ? m_token.timelineValue : 0;
   }
-  //! Rebinds the video publication when a video graph is admitted after a
+  //! Binds the active graph provider when a video graph is admitted after a
   //! GUI-only transaction has already been accepted.
-  [[nodiscard]] bool BindVideoPublication(
-      VulkanCompletedVideoTargetPublication& videoPublication) noexcept;
+  [[nodiscard]] bool BindVideoProvider(VulkanRuntimeVideoGraphProvider& videoProvider) noexcept;
+  [[nodiscard]] bool UnbindVideoProvider(
+      const VulkanRuntimeVideoGraphProvider& videoProvider) noexcept;
   void SetVideoOnlyPipeline(const VulkanGraphicsPipeline* pipeline) noexcept
   {
     m_videoOnlyPipeline = pipeline;
@@ -180,6 +237,12 @@ public:
   [[nodiscard]] bool RearmForNextFrame() noexcept;
 
   [[nodiscard]] VulkanCompositionFrameStatus State() const noexcept { return m_state; }
+  //! Set when the most recent Execute() was refused before admission; cleared by an admitted one.
+  [[nodiscard]] const std::optional<VulkanCompositionAdmissionReject>& LastAdmissionReject()
+      const noexcept
+  {
+    return m_lastAdmissionReject;
+  }
   [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
   [[nodiscard]] bool HasVideoLease() const noexcept { return m_videoLease.has_value(); }
   //! True while either the current-source or preparation-only video read is owned.
@@ -217,7 +280,7 @@ private:
   [[nodiscard]] bool SameAuthority() const noexcept;
   [[nodiscard]] VulkanCompositionRequest MakeRequest() const noexcept;
 
-  VulkanCompletedVideoTargetPublication* m_videoPublication{};
+  VulkanRuntimeVideoGraphProvider* m_videoProvider{};
   VulkanGuiTargetPool* m_guiPool{};
   VulkanCompositionTargetPool* m_outputPool{};
   VulkanCommandPool* m_commandPool{};
@@ -244,6 +307,7 @@ private:
   KODI::VIDEO::LinearSignalEnvelope m_compositionSignalEnvelope;
   VulkanGuiTargetSlotIdentity m_guiIdentity;
   std::optional<VulkanGuiCurrentContentIdentity> m_guiContentIdentity;
+  std::optional<VulkanCompositionAdmissionReject> m_lastAdmissionReject;
   uint32_t m_recordCount{};
   uint32_t m_submissionCount{};
   uint32_t m_markerAttachmentCount{};

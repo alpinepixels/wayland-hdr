@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace KODI::RENDERING::VULKAN::TEST
@@ -44,6 +45,39 @@ struct DrawFixtureState
 };
 
 inline DrawFixtureState* g_state{};
+inline std::unordered_map<VkDevice, DrawFixtureState*> g_drawStatesByDevice;
+inline std::unordered_map<VkImage, DrawFixtureState*> g_imageOwners;
+inline std::unordered_map<VkDeviceMemory, DrawFixtureState*> g_memoryOwners;
+inline std::unordered_map<VkImageView, DrawFixtureState*> g_imageViewOwners;
+inline std::unordered_map<VkPipeline, DrawFixtureState*> g_pipelineOwners;
+inline std::unordered_map<VkPipelineLayout, DrawFixtureState*> g_pipelineLayoutOwners;
+inline uint64_t g_nextScopedImageHandle{0x820000};
+inline uint64_t g_nextScopedMemoryHandle{0x830000};
+inline uint64_t g_nextScopedImageViewHandle{0x840000};
+inline uint64_t g_nextScopedPipelineHandle{0x800000};
+inline uint64_t g_nextScopedPipelineLayoutHandle{0x810000};
+
+inline void RegisterDrawFixtureStateForDevice(VkDevice device, DrawFixtureState& state)
+{
+  g_drawStatesByDevice[device] = &state;
+}
+
+inline void UnregisterDrawFixtureStateForDevice(VkDevice device)
+{
+  g_drawStatesByDevice.erase(device);
+}
+
+inline DrawFixtureState* DrawFixtureStateForDevice(VkDevice device)
+{
+  const auto it = g_drawStatesByDevice.find(device);
+  return it == g_drawStatesByDevice.end() ? g_state : it->second;
+}
+
+inline bool IsNativeGraphDevice(VkDevice device)
+{
+  return g_drawStatesByDevice.find(device) != g_drawStatesByDevice.end();
+}
+
 inline const VkDevice Device = reinterpret_cast<VkDevice>(0x21);
 inline const VkQueue Queue = reinterpret_cast<VkQueue>(0x31);
 inline const VkCommandPool Pool = reinterpret_cast<VkCommandPool>(0x41);
@@ -101,17 +135,87 @@ inline VkResult VKAPI_PTR Format(VkPhysicalDevice, VkFormat, VkImageType, VkImag
 { *p = {g_state->maxImageExtent, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0}; return VK_SUCCESS; }
 inline void VKAPI_PTR MemoryProps(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* p)
 { p->memoryTypeCount = 1; p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT; }
-inline VkResult VKAPI_PTR CreateImage(VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* p)
-{ ++g_state->imageCreate; *p = Image; return VK_SUCCESS; }
-inline void VKAPI_PTR DestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) { ++g_state->imageDestroy; }
+inline VkResult VKAPI_PTR CreateImage(VkDevice device, const VkImageCreateInfo*,
+                                      const VkAllocationCallbacks*, VkImage* p)
+{
+  if (g_state)
+    ++g_state->imageCreate;
+  if (IsNativeGraphDevice(device))
+  {
+    *p = reinterpret_cast<VkImage>(static_cast<uintptr_t>(++g_nextScopedImageHandle));
+    if (g_state)
+      g_imageOwners[*p] = g_state;
+  }
+  else
+    *p = Image;
+  return VK_SUCCESS;
+}
+inline void VKAPI_PTR DestroyImage(VkDevice, VkImage image, const VkAllocationCallbacks*)
+{
+  const auto it = g_imageOwners.find(image);
+  if (it != g_imageOwners.end())
+  {
+    ++it->second->imageDestroy;
+    g_imageOwners.erase(it);
+  }
+  else if (g_state)
+    ++g_state->imageDestroy;
+}
 inline void VKAPI_PTR Requirements(VkDevice, VkImage, VkMemoryRequirements* p) { *p = {4096, 256, 1}; }
-inline VkResult VKAPI_PTR AllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* p)
-{ ++g_state->memoryAllocate; *p = Memory; return VK_SUCCESS; }
-inline void VKAPI_PTR FreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) { ++g_state->memoryFree; }
+inline VkResult VKAPI_PTR AllocateMemory(VkDevice device, const VkMemoryAllocateInfo*,
+                                         const VkAllocationCallbacks*, VkDeviceMemory* p)
+{
+  if (g_state)
+    ++g_state->memoryAllocate;
+  if (IsNativeGraphDevice(device))
+  {
+    *p = reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(++g_nextScopedMemoryHandle));
+    if (g_state)
+      g_memoryOwners[*p] = g_state;
+  }
+  else
+    *p = Memory;
+  return VK_SUCCESS;
+}
+inline void VKAPI_PTR FreeMemory(VkDevice, VkDeviceMemory memory,
+                                 const VkAllocationCallbacks*)
+{
+  const auto it = g_memoryOwners.find(memory);
+  if (it != g_memoryOwners.end())
+  {
+    ++it->second->memoryFree;
+    g_memoryOwners.erase(it);
+  }
+  else if (g_state)
+    ++g_state->memoryFree;
+}
 inline VkResult VKAPI_PTR BindMemory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
-inline VkResult VKAPI_PTR CreateView(VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView* p)
-{ ++g_state->viewCreate; *p = View; return VK_SUCCESS; }
-inline void VKAPI_PTR DestroyView(VkDevice, VkImageView, const VkAllocationCallbacks*) { ++g_state->viewDestroy; }
+inline VkResult VKAPI_PTR CreateView(VkDevice device, const VkImageViewCreateInfo*,
+                                     const VkAllocationCallbacks*, VkImageView* p)
+{
+  if (g_state)
+    ++g_state->viewCreate;
+  if (IsNativeGraphDevice(device))
+  {
+    *p = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(++g_nextScopedImageViewHandle));
+    if (g_state)
+      g_imageViewOwners[*p] = g_state;
+  }
+  else
+    *p = View;
+  return VK_SUCCESS;
+}
+inline void VKAPI_PTR DestroyView(VkDevice, VkImageView view, const VkAllocationCallbacks*)
+{
+  const auto it = g_imageViewOwners.find(view);
+  if (it != g_imageViewOwners.end())
+  {
+    ++it->second->viewDestroy;
+    g_imageViewOwners.erase(it);
+  }
+  else if (g_state)
+    ++g_state->viewDestroy;
+}
 inline void VKAPI_PTR PipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
                                       VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
                                       const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {}
@@ -139,12 +243,60 @@ inline VkResult VKAPI_PTR Counter(VkDevice, VkSemaphore, uint64_t* p)
 inline VkResult VKAPI_PTR ShaderCreate(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* p)
 { *p = g_state->events.size() % 2 ? Fragment : Vertex; return VK_SUCCESS; }
 inline void VKAPI_PTR ShaderDestroy(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
-inline VkResult VKAPI_PTR LayoutCreate(VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout* p)
-{ *p = Layout; return VK_SUCCESS; }
-inline void VKAPI_PTR LayoutDestroy(VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) { ++g_state->layoutDestroy; }
-inline VkResult VKAPI_PTR PipelineCreate(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* p)
-{ ++g_state->pipelineCreate; *p = Pipeline; return VK_SUCCESS; }
-inline void VKAPI_PTR PipelineDestroy(VkDevice, VkPipeline, const VkAllocationCallbacks*) { ++g_state->pipelineDestroy; }
+inline VkResult VKAPI_PTR LayoutCreate(VkDevice device, const VkPipelineLayoutCreateInfo*,
+                                       const VkAllocationCallbacks*, VkPipelineLayout* p)
+{
+  if (IsNativeGraphDevice(device))
+  {
+    *p = reinterpret_cast<VkPipelineLayout>(
+        static_cast<uintptr_t>(++g_nextScopedPipelineLayoutHandle));
+    if (g_state)
+      g_pipelineLayoutOwners[*p] = g_state;
+  }
+  else
+    *p = Layout;
+  return VK_SUCCESS;
+}
+inline void VKAPI_PTR LayoutDestroy(VkDevice, VkPipelineLayout layout,
+                                    const VkAllocationCallbacks*)
+{
+  const auto it = g_pipelineLayoutOwners.find(layout);
+  if (it != g_pipelineLayoutOwners.end())
+  {
+    ++it->second->layoutDestroy;
+    g_pipelineLayoutOwners.erase(it);
+  }
+  else if (g_state)
+    ++g_state->layoutDestroy;
+}
+inline VkResult VKAPI_PTR PipelineCreate(VkDevice device, VkPipelineCache, uint32_t,
+                                         const VkGraphicsPipelineCreateInfo*,
+                                         const VkAllocationCallbacks*, VkPipeline* p)
+{
+  if (g_state)
+    ++g_state->pipelineCreate;
+  if (IsNativeGraphDevice(device))
+  {
+    *p = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(++g_nextScopedPipelineHandle));
+    if (g_state)
+      g_pipelineOwners[*p] = g_state;
+  }
+  else
+    *p = Pipeline;
+  return VK_SUCCESS;
+}
+inline void VKAPI_PTR PipelineDestroy(VkDevice, VkPipeline pipeline,
+                                      const VkAllocationCallbacks*)
+{
+  const auto it = g_pipelineOwners.find(pipeline);
+  if (it != g_pipelineOwners.end())
+  {
+    ++it->second->pipelineDestroy;
+    g_pipelineOwners.erase(it);
+  }
+  else if (g_state)
+    ++g_state->pipelineDestroy;
+}
 inline void VKAPI_PTR BeginRendering(VkCommandBuffer, const VkRenderingInfo* p)
 { g_state->events.emplace_back("BeginRendering"); g_state->rendering = *p; g_state->attachment = *p->pColorAttachments; g_state->attachmentLoadOps.emplace_back(p->pColorAttachments->loadOp); }
 inline void VKAPI_PTR EndRendering(VkCommandBuffer) { g_state->events.emplace_back("EndRendering"); }

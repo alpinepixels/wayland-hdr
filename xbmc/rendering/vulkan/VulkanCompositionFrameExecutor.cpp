@@ -79,7 +79,6 @@ void RecordCompositionTargetAdmission(const VulkanCompositionTargetPool& pool,
 } // namespace
 
 VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
-    VulkanCompletedVideoTargetPublication& videoPublication,
     VulkanGuiTargetPool& guiPool,
     VulkanCompositionTargetPool& outputPool,
     VulkanCommandPool& commandPool,
@@ -88,8 +87,7 @@ VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
     const VulkanGraphicsPipeline* guiOnlyPipeline,
     GraphicsExecutionContextIdentity executionContext,
     VulkanCompositionNativeApi compositionApi) noexcept
-  : m_videoPublication(&videoPublication),
-    m_guiPool(&guiPool),
+  : m_guiPool(&guiPool),
     m_outputPool(&outputPool),
     m_commandPool(&commandPool),
     m_completion(&completion),
@@ -101,7 +99,24 @@ VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
 }
 
 VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
-    VulkanCompletedVideoTargetPublication& videoPublication,
+    VulkanRuntimeVideoGraphProvider& videoProvider,
+    VulkanGuiTargetPool& guiPool,
+    VulkanCompositionTargetPool& outputPool,
+    VulkanCommandPool& commandPool,
+    VulkanCompletionAuthority& completion,
+    const VulkanGraphicsPipeline& pipeline,
+    const VulkanGraphicsPipeline* guiOnlyPipeline,
+    GraphicsExecutionContextIdentity executionContext,
+    VulkanCompositionNativeApi compositionApi) noexcept
+  : VulkanCompositionFrameExecutor(guiPool, outputPool, commandPool, completion, pipeline,
+                                   guiOnlyPipeline, executionContext, compositionApi)
+{
+  if (!BindVideoProvider(videoProvider))
+    m_state = VulkanCompositionFrameStatus::INVALID_INPUT;
+}
+
+VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
+    VulkanRuntimeVideoGraphProvider& videoProvider,
     VulkanGuiTargetPool& guiPool,
     VulkanCompositionTargetPool& outputPool,
     VulkanCommandPool& commandPool,
@@ -109,14 +124,27 @@ VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
     const VulkanGraphicsPipeline& pipeline,
     GraphicsExecutionContextIdentity executionContext,
     VulkanCompositionNativeApi compositionApi) noexcept
-  : VulkanCompositionFrameExecutor(videoPublication, guiPool, outputPool, commandPool, completion,
+  : VulkanCompositionFrameExecutor(videoProvider, guiPool, outputPool, commandPool, completion,
+                                   pipeline, nullptr, executionContext, compositionApi)
+{
+}
+
+VulkanCompositionFrameExecutor::VulkanCompositionFrameExecutor(
+    VulkanGuiTargetPool& guiPool,
+    VulkanCompositionTargetPool& outputPool,
+    VulkanCommandPool& commandPool,
+    VulkanCompletionAuthority& completion,
+    const VulkanGraphicsPipeline& pipeline,
+    GraphicsExecutionContextIdentity executionContext,
+    VulkanCompositionNativeApi compositionApi) noexcept
+  : VulkanCompositionFrameExecutor(guiPool, outputPool, commandPool, completion,
                                    pipeline, nullptr, executionContext, compositionApi)
 {
 }
 
 bool VulkanCompositionFrameExecutor::SameAuthority() const noexcept
 {
-  return m_videoPublication != nullptr && m_guiPool != nullptr && m_outputPool != nullptr &&
+  return m_guiPool != nullptr && m_outputPool != nullptr &&
          m_commandPool != nullptr && m_completion != nullptr &&
          m_guiPool->ExecutionContext() == m_executionContext &&
          m_outputPool->ExecutionContext() == m_executionContext &&
@@ -196,6 +224,7 @@ VulkanCompletedVideoTargetReadStatus VulkanCompositionFrameExecutor::ReleaseVide
 
 void VulkanCompositionFrameExecutor::ReleasePreIssue() noexcept
 {
+  bool videoReadReleased = !HasVideoReadLease();
   if (m_outputLease && m_outputLease->IsValid())
     static_cast<void>(m_outputLease->ReleaseUnconsumed());
   if (m_guiLease && m_guiLease->IsValid())
@@ -203,11 +232,16 @@ void VulkanCompositionFrameExecutor::ReleasePreIssue() noexcept
     static_cast<void>(m_guiPool->ReleaseUnconsumed(*m_guiLease));
   }
   if (HasVideoReadLease())
-    static_cast<void>(ReleaseVideoRead());
+    videoReadReleased = ReleaseVideoRead() == VulkanCompletedVideoTargetReadStatus::ACQUIRED;
   m_outputLease.reset();
   m_guiLease.reset();
-  m_videoLease.reset();
-  m_preparationVideoLease.reset();
+  // Keep the exact lease as a recovery handle if the provider did not confirm
+  // pre-issue cancellation. Its provider-owned record remains authoritative.
+  if (videoReadReleased)
+  {
+    m_videoLease.reset();
+    m_preparationVideoLease.reset();
+  }
 }
 
 bool AbortRecording(VulkanCommandPool& commandPool,
@@ -224,12 +258,19 @@ bool AbortRecording(VulkanCommandPool& commandPool,
 
 void VulkanCompositionFrameExecutor::ContainIssued() noexcept
 {
+  bool videoReadContained = !HasVideoReadLease();
   if (HasVideoReadLease())
-    static_cast<void>(ContainVideoRead());
+    videoReadContained =
+        ContainVideoRead() == VulkanCompletedVideoTargetReadStatus::CONTAINED;
   m_guiLease.reset();
   m_outputLease.reset();
-  m_videoLease.reset();
-  m_preparationVideoLease.reset();
+  // Do not destroy the caller's final recovery handle unless containment was
+  // recorded for its exact provider-owned read identity.
+  if (videoReadContained)
+  {
+    m_videoLease.reset();
+    m_preparationVideoLease.reset();
+  }
   m_state = VulkanCompositionFrameStatus::CONTAINED;
 }
 
@@ -237,15 +278,29 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
     VulkanCompositionFrameInput input) noexcept
 {
   uint16_t failedGate{};
+  // Ask the provider once. Its answer is a claim-ordered observation of the producer's
+  // publication; asking again later on this thread cannot make it more exact, only race the
+  // producer transaction a second time.
+  const auto videoReadOwnership =
+      IsVideoCompositionMode(input.compositionMode) && input.videoLease &&
+              input.videoTargetSnapshot && input.videoLease->IsValid() && m_videoProvider
+          ? m_videoProvider->ObserveReadLeaseOwnership(*input.videoTargetSnapshot,
+                                                       *input.videoLease)
+          : VulkanVideoReadLeaseOwnership::NOT_OWNED;
   if (m_state != VulkanCompositionFrameStatus::SUCCESS)
     failedGate = 1;
   else if (m_recording.IsValid())
     failedGate = 2;
   else if (m_completed)
     failedGate = 3;
-  else if (!m_videoPublication || !m_guiPool || !m_outputPool || !m_commandPool ||
+  else if (!m_guiPool || !m_outputPool || !m_commandPool ||
            !m_completion || !m_pipeline)
     failedGate = 4;
+  else if (IsVideoCompositionMode(input.compositionMode) &&
+           (!m_videoProvider ||
+            (!input.preparationVideoLease &&
+             (!input.videoTargetSnapshot || !input.videoLease))))
+    failedGate = 20;
   else if (input.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
            HasGuiCompositionInput(input.compositionMode) &&
            (!input.guiReferenceWhiteNits ||
@@ -304,6 +359,23 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
            input.preparationVideoLease && input.preparationVideoLease->View().executionContext !=
                                                m_executionContext)
     failedGate = 17;
+  else if (IsVideoCompositionMode(input.compositionMode) && input.videoLease &&
+           !input.preparationVideoLease &&
+           videoReadOwnership == VulkanVideoReadLeaseOwnership::BUSY)
+    failedGate = 22;
+  else if (IsVideoCompositionMode(input.compositionMode) && input.videoLease &&
+           (input.preparationVideoLease || !input.videoTargetSnapshot || !input.videoLease->IsValid() ||
+            !m_videoProvider ||
+            videoReadOwnership != VulkanVideoReadLeaseOwnership::OWNED ||
+            input.videoTargetSnapshot->key.source != input.source ||
+            input.videoTargetSnapshot->key.executionContext != m_executionContext ||
+            input.videoTargetSnapshot->key.workTicket != input.workTicket ||
+            input.videoTargetSnapshot->key.fieldOutputOperation != input.fieldOutputOperation ||
+            input.videoLease->View().workTicket != input.workTicket ||
+            input.videoLease->View().fieldOutputOperation != input.fieldOutputOperation ||
+            input.descriptors.videoImageView != input.videoLease->View().imageView ||
+            input.descriptors.videoLayout != input.videoLease->View().layout))
+    failedGate = 21;
   else if (HasGuiCompositionInput(input.compositionMode) && !input.guiLease.IsValid())
     failedGate = 10;
   else if (HasGuiCompositionInput(input.compositionMode) &&
@@ -341,8 +413,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
         "guiLeaseValid={} guiPoolGenerationMatch={} descriptorsValid={} beginApiPresent={} "
         "endApiPresent={} mode={}",
         failedGate, static_cast<int>(m_state), m_recording.IsValid(), m_completed.has_value(),
-        m_videoPublication && m_guiPool && m_outputPool && m_commandPool && m_completion &&
-            m_pipeline,
+        m_guiPool && m_outputPool && m_commandPool && m_completion && m_pipeline,
         m_executionContext.IsValid(), m_guiOnlyPipeline != nullptr,
         HasGuiCompositionInput(input.compositionMode) && input.guiLease.IsValid(),
         HasGuiCompositionInput(input.compositionMode) && m_guiPool &&
@@ -360,9 +431,67 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
          HasGuiCompositionInput(input.compositionMode) ? input.guiLease.Identity().targetGeneration : 0,
          m_executionContext.contextGeneration,
          static_cast<uint64_t>(m_state)});
+    VulkanCompositionAdmissionReject reject;
+    reject.failedGate = failedGate;
+    if (failedGate == 21)
+    {
+      // Telemetry only: name the exact current-read identity that disagreed. The admission
+      // decision above remains the single owner of the gate.
+      const auto& snapshot = input.videoTargetSnapshot;
+      const auto& lease = input.videoLease;
+      reject.videoReadPredicate =
+          input.preparationVideoLease ? 1
+          : !snapshot                 ? 2
+          : !lease->IsValid()         ? 3
+          : !m_videoProvider          ? 4
+          : videoReadOwnership != VulkanVideoReadLeaseOwnership::OWNED       ? 5
+          : snapshot->key.source != input.source                             ? 6
+          : snapshot->key.executionContext != m_executionContext             ? 7
+          : snapshot->key.workTicket != input.workTicket                     ? 8
+          : snapshot->key.fieldOutputOperation != input.fieldOutputOperation ? 9
+          : lease->View().workTicket != input.workTicket                     ? 10
+          : lease->View().fieldOutputOperation != input.fieldOutputOperation ? 11
+          : input.descriptors.videoImageView != lease->View().imageView      ? 12
+          : input.descriptors.videoLayout != lease->View().layout            ? 13
+                                                                             : 0;
+    }
+    // Nothing was admitted, so these leases are still this request's. Return each one to its
+    // exact owner. Destroying them would abandon them instead, and an abandoned GUI read
+    // contains the current GUI slot, forcing the runtime to rematerialize GUI content.
+    // A lease from another pool generation is not ours to return; its own destructor
+    // keeps the existing containment behaviour.
+    reject.guiLeasePresent = input.guiLease.IsValid();
+    if (reject.guiLeasePresent && m_guiPool &&
+        input.guiLease.Identity().poolGeneration == m_guiPool->PoolGeneration())
+      reject.guiLeaseReturned =
+          m_guiPool->ReleaseUnconsumed(input.guiLease) == VulkanGuiTargetPoolStatus::ACQUIRED;
+    if (input.videoLease && input.videoLease->IsValid())
+    {
+      reject.videoLeasePresent = true;
+      reject.videoLeaseReturned = input.videoLease->ReleaseUnconsumed() ==
+                                  VulkanCompletedVideoTargetReadStatus::ACQUIRED;
+    }
+    if (input.preparationVideoLease && input.preparationVideoLease->IsValid())
+    {
+      const bool returned = input.preparationVideoLease->ReleaseUnconsumed() ==
+                            VulkanCompletedVideoTargetReadStatus::ACQUIRED;
+      reject.videoLeaseReturned = (!reject.videoLeasePresent || reject.videoLeaseReturned) &&
+                                  returned;
+      reject.videoLeasePresent = true;
+    }
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "VULKAN-COMPOSITION admission-reject inputs failedGate={} videoReadPredicate={} "
+        "source={}:{}:{} ticket={} guiLease={} guiReturned={} videoLease={} videoReturned={}",
+        failedGate, reject.videoReadPredicate, input.source.epoch, input.source.sequence,
+        input.source.timelineGeneration,
+        input.workTicket ? input.workTicket->identity.value : 0, reject.guiLeasePresent,
+        reject.guiLeaseReturned, reject.videoLeasePresent, reject.videoLeaseReturned);
+    m_lastAdmissionReject = reject;
     return VulkanCompositionFrameStatus::INVALID_INPUT;
   }
 
+  m_lastAdmissionReject.reset();
   m_input = std::move(input);
   if (HasGuiCompositionInput(m_input.compositionMode))
   {
@@ -376,7 +505,6 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
         gui.WatermarkApplicationIteration()};
   }
 
-  VulkanCompletedVideoTargetReadLease video;
   VulkanCompletedVideoTargetReadStatus videoAcquire =
       VulkanCompletedVideoTargetReadStatus::ACQUIRED;
   if (IsVideoCompositionMode(m_input.compositionMode))
@@ -410,17 +538,14 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
         videoAcquire = VulkanCompletedVideoTargetReadStatus::STALE_SOURCE;
       }
     }
-    else
+    else if (m_input.videoLease && m_input.videoTargetSnapshot && m_videoProvider &&
+             videoReadOwnership == VulkanVideoReadLeaseOwnership::OWNED)
     {
-      videoAcquire = m_input.fieldOutputOperation
-                         ? m_videoPublication->AcquireStableReadForOutput(
-                               m_executionContext, *m_input.fieldOutputOperation, *m_completion,
-                               video)
-                         : m_videoPublication->AcquireStableRead(
-                               m_executionContext, m_input.source, *m_completion, video);
-      if (videoAcquire == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
-        m_videoLease.emplace(std::move(video));
+      m_videoLease.emplace(std::move(*m_input.videoLease));
+      m_input.videoLease.reset();
     }
+    else
+      videoAcquire = VulkanCompletedVideoTargetReadStatus::STALE_PUBLICATION;
   }
   if (videoAcquire != VulkanCompletedVideoTargetReadStatus::ACQUIRED)
   {
@@ -884,12 +1009,16 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   return VulkanCompositionFrameStatus::SUCCESS;
 }
 
-bool VulkanCompositionFrameExecutor::BindVideoPublication(
-    VulkanCompletedVideoTargetPublication& videoPublication) noexcept
+bool VulkanCompositionFrameExecutor::BindVideoProvider(
+    VulkanRuntimeVideoGraphProvider& videoProvider) noexcept
 {
   const bool pendingNonGui = m_state == VulkanCompositionFrameStatus::PENDING &&
                              m_input.compositionMode != VulkanCompositionMode::GUI_ONLY;
-  if (m_videoLease || m_preparationVideoLease || m_completed ||
+  if (!videoProvider.ExecutionContext().IsValid() ||
+      videoProvider.ExecutionContext() != m_executionContext ||
+      videoProvider.RuntimeGeneration() == 0 ||
+      (m_videoProvider && m_videoProvider != &videoProvider) ||
+      m_videoLease || m_preparationVideoLease || m_completed ||
       m_state == VulkanCompositionFrameStatus::COMPLETE ||
       m_state == VulkanCompositionFrameStatus::CONTAINED || pendingNonGui)
   {
@@ -900,18 +1029,29 @@ bool VulkanCompositionFrameExecutor::BindVideoPublication(
                          m_state == VulkanCompositionFrameStatus::CONTAINED ? "EXECUTOR_CONTAINED" :
                                                                             "PENDING_NON_GUI_TRANSACTION";
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PUBLICATION status=REJECTED "
+              "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PROVIDER status=REJECTED "
               "reason={} executorState={} compositionMode={} videoLease={} completed={}",
               reason, static_cast<int>(m_state), static_cast<int>(m_input.compositionMode),
               m_videoLease.has_value() || m_preparationVideoLease.has_value(),
               m_completed.has_value());
     return false;
   }
-  m_videoPublication = &videoPublication;
+  m_videoProvider = &videoProvider;
   KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PUBLICATION status=SUCCESS "
+            "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PROVIDER status=SUCCESS "
             "executorState={} compositionMode={}",
             static_cast<int>(m_state), static_cast<int>(m_input.compositionMode));
+  return true;
+}
+
+bool VulkanCompositionFrameExecutor::UnbindVideoProvider(
+    const VulkanRuntimeVideoGraphProvider& videoProvider) noexcept
+{
+  if (m_videoProvider != &videoProvider || m_videoLease || m_preparationVideoLease ||
+      m_completed || m_outputLease || m_recording.IsValid() || m_outputTransferred ||
+      m_state != VulkanCompositionFrameStatus::SUCCESS || m_token.IsValid())
+    return false;
+  m_videoProvider = nullptr;
   return true;
 }
 
@@ -955,7 +1095,8 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
 
   const auto outputPoll = m_outputPool->Poll();
   const bool videoReadContained = IsVideoCompositionMode(m_input.compositionMode) &&
-      m_videoPublication->PollReadCompletions() == VulkanCompletedVideoTargetReadStatus::CONTAINED;
+      m_videoProvider && m_videoProvider->PollReadCompletions() ==
+                             VulkanCompletedVideoTargetReadStatus::CONTAINED;
   if (videoReadContained || outputPoll == VulkanCompositionTargetPoolStatus::CONTAINED)
   {
     CLog::Log(LOGERROR,
@@ -1009,7 +1150,11 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
                                                          m_input.workTicket, m_token,
                                                          m_completionDependency,
                                                          m_guiContentIdentity,
-                                                         m_input.fieldOutputOperation});
+                                                         m_input.fieldOutputOperation,
+                                                         m_input.videoTargetSnapshot
+                                                             ? std::optional{
+                                                                   m_input.videoTargetSnapshot->key}
+                                                             : std::nullopt});
     m_outputLease.reset();
   }
   m_guiLease.reset();
@@ -1086,7 +1231,10 @@ VulkanCompositionFrameExecutor::TakePendingVideoGui() noexcept
                                          m_input.mode, true, true,
                                          m_compositionSignalEnvelope, m_input.source,
                                          m_input.workTicket, m_token, m_completionDependency,
-                                         m_guiContentIdentity, m_input.fieldOutputOperation};
+                                         m_guiContentIdentity, m_input.fieldOutputOperation,
+                                         m_input.videoTargetSnapshot
+                                             ? std::optional{m_input.videoTargetSnapshot->key}
+                                             : std::nullopt};
   m_outputLease.reset();
   if (!pending.IsValid())
   {
@@ -1141,6 +1289,10 @@ bool VulkanCompositionFrameExecutor::RearmForNextFrame() noexcept
     return false;
   m_recording = {};
   m_completionDependency = {};
+  // Reconcile has established completion and TakeCompleted transferred the
+  // output lease. The executor no longer owns an actionable use of this token;
+  // retaining it would make an otherwise quiescent provider impossible to unbind.
+  m_token = {};
   m_input = {};
   m_guiIdentity = {};
   m_guiContentIdentity.reset();

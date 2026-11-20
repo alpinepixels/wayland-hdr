@@ -12,6 +12,12 @@
 namespace KODI::RENDERING::VULKAN
 {
 class VulkanRuntimeBundle;
+class VulkanVideoRenderer;
+class VulkanRuntimeVideoGraph;
+namespace TEST
+{
+class VulkanRuntimeExecutionAuthorityTestAccess;
+}
 
 //! Candidate-scoped authority for video execution. It deliberately does not
 //! define presentation currentness: the active record remains the runtime that
@@ -151,6 +157,38 @@ public:
     Route m_route{Route::ACTIVE};
   };
 
+  //! Scoped protection for the exact graph storage owned by the retained runtime record.
+  //! It is independent of execution Lease accounting and never represents GPU completion.
+  class GraphLifetimePin final
+  {
+  public:
+    GraphLifetimePin() = default;
+    ~GraphLifetimePin();
+    GraphLifetimePin(const GraphLifetimePin&) = delete;
+    GraphLifetimePin& operator=(const GraphLifetimePin&) = delete;
+    GraphLifetimePin(GraphLifetimePin&& other) noexcept;
+    GraphLifetimePin& operator=(GraphLifetimePin&& other) noexcept;
+
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
+      return m_runtime != nullptr && m_graph != nullptr;
+    }
+    [[nodiscard]] VulkanRuntimeVideoGraph* Graph() const noexcept { return m_graph; }
+
+  private:
+    friend class VulkanRuntimeExecutionAuthority;
+    GraphLifetimePin(std::shared_ptr<VulkanRuntimeBundle> runtime,
+                     VulkanRuntimeVideoGraph* graph) noexcept
+      : m_runtime(std::move(runtime)), m_graph(graph)
+    {
+    }
+    void Release() noexcept;
+
+    // Keep the runtime alive until ReleaseVideoGraphStoragePin() has completed.
+    std::shared_ptr<VulkanRuntimeBundle> m_runtime;
+    VulkanRuntimeVideoGraph* m_graph{};
+  };
+
   VulkanRuntimeExecutionAuthority() = default;
   VulkanRuntimeExecutionAuthority(const VulkanRuntimeExecutionAuthority&) = delete;
   VulkanRuntimeExecutionAuthority& operator=(const VulkanRuntimeExecutionAuthority&) = delete;
@@ -178,6 +216,10 @@ public:
   void ClearCandidate(const RecordHandle& expected,
                       const char* reason = "UNSPECIFIED_CALLER") noexcept;
   void ClearAll(const char* reason = "UNSPECIFIED_CALLER") noexcept;
+  //! Applies one exact source lifetime to the currently selected active/candidate graphs while
+  //! execution selection is held stable. This changes no work-ticket or presentation authority.
+  void SetCanonicalSourceLifetimeAuthority(
+      ::VideoSourceLifetimeIdentity lifetime) noexcept;
 
   [[nodiscard]] Lease AcquireForOutput(
       const KODI::VIDEO::VideoOutputColorState& output) const noexcept;
@@ -200,17 +242,29 @@ public:
       const KODI::VIDEO::VideoOutputColorState& output) const noexcept;
 
 private:
+  friend class TEST::VulkanRuntimeExecutionAuthorityTestAccess;
+  friend class VulkanVideoRenderer;
+
   [[nodiscard]] static ExecutionBlockReason ExecutionBlockReasonFor(
-      const Record& record) noexcept;
+      const RecordHandle& record) noexcept;
   [[nodiscard]] static RouteExecutionObservation ObserveRecord(
       const RecordHandle& record,
       Route route,
       const KODI::VIDEO::VideoOutputColorState* requestedOutput = nullptr) noexcept;
-  [[nodiscard]] static bool IsExecutable(const Record& record) noexcept;
+  [[nodiscard]] static bool IsExecutable(const RecordHandle& record) noexcept;
   [[nodiscard]] static bool MatchesOutput(
       const Record& record,
       const KODI::VIDEO::VideoOutputColorState& output) noexcept;
   [[nodiscard]] static Lease Pin(RecordHandle record, Route route) noexcept;
+  [[nodiscard]] Lease DuplicateLease(const Lease& selected) const noexcept;
+  [[nodiscard]] GraphLifetimePin AcquireGraphLifetimePin(
+      const Lease& selected,
+      const VulkanRuntimeVideoGraph* expectedGraph = nullptr) const noexcept;
+  [[nodiscard]] static GraphLifetimePin PinGraphForRecord(
+      const RecordHandle& record,
+      const VulkanRuntimeVideoGraph* expectedGraph = nullptr) noexcept;
+  static void ReleaseGraphLifetimePin(
+      std::shared_ptr<VulkanRuntimeBundle> runtime) noexcept;
 
   mutable std::mutex m_mutex;
   RecordHandle m_active;

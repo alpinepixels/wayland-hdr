@@ -390,7 +390,7 @@ TEST(VulkanNativeOutputPolicyTest,
       runtime.OutputEnvironment()->Identity(),
       runtime.CompositionGraph()->ExecutionContext().contextGeneration,
       0,
-      intent.desiredOutputState};
+      intent.desiredOutputState, {}};
   ASSERT_TRUE(scope.IsValid());
 
   RendererOutputExecutionBinding executionBinding{
