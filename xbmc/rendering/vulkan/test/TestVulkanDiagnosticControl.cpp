@@ -38,7 +38,19 @@ TEST(VulkanDiagnosticControlTest, AllEnablesEveryOrdinaryCategoryOnly)
   EXPECT_TRUE(parsed.IsEnabled(VulkanDiagnosticCategory::GUI));
   EXPECT_TRUE(parsed.IsEnabled(VulkanDiagnosticCategory::COLOR));
   EXPECT_TRUE(parsed.IsEnabled(VulkanDiagnosticCategory::RUNTIME));
+  EXPECT_TRUE(parsed.IsEnabled(VulkanDiagnosticCategory::SUBTITLE));
   EXPECT_FALSE(parsed.IsEnabled(VulkanDiagnosticCategory::SPECIAL_PROBE));
+}
+
+TEST(VulkanDiagnosticControlTest, SubtitleCategoryIsOffUnlessSelected)
+{
+  EXPECT_FALSE(VulkanDiagnosticControl::Parse("").IsEnabled(VulkanDiagnosticCategory::SUBTITLE));
+  EXPECT_FALSE(
+      VulkanDiagnosticControl::Parse("video,color").IsEnabled(VulkanDiagnosticCategory::SUBTITLE));
+  const auto parsed = VulkanDiagnosticControl::Parse("Subtitle");
+  EXPECT_TRUE(parsed.IsEnabled(VulkanDiagnosticCategory::SUBTITLE));
+  EXPECT_FALSE(parsed.IsEnabled(VulkanDiagnosticCategory::VIDEO));
+  EXPECT_TRUE(parsed.unknownCategories.empty());
 }
 
 TEST(VulkanDiagnosticControlTest, OneCategoryEnablesOnlyThatCategory)

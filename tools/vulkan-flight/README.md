@@ -21,6 +21,9 @@ file; it is a capture label only and does not affect Kodi behavior.
 Text diagnostics are independent and disabled by default. For an engineering flight that needs
 per-frame text records, pass `--diagnostics=video,color` (or a comma-separated set of supported
 categories) to `collect-fedora-wayland.sh`; `--diagnostics=all` enables all ordinary categories.
+`--diagnostics=subtitle` traces the subtitle path (demuxer stream enable/discard, subtitle
+packets, the overlays the video thread hands to the renderer, and libass output) as
+`SUBTITLE-DIAG` lines.
 The selected value is recorded with the flight configuration and is not required for FlightRecorder
 capture. Do not set this option for ordinary playback.
 

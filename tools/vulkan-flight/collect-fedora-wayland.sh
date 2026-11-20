@@ -135,7 +135,7 @@ if [[ -n "$DIAGNOSTIC_CATEGORIES" ]]; then
     IFS=',' read -r -a diagnostic_category_list <<<"$normalized_categories"
     for category in "${diagnostic_category_list[@]}"; do
       case "$category" in
-        video|ownership|completion|composition|output|presentation|gui|color|runtime) ;;
+        video|ownership|completion|composition|output|presentation|gui|color|runtime|subtitle) ;;
         *) printf 'Unsupported Vulkan diagnostic category: %s\n' "$category" >&2; exit 2 ;;
       esac
     done

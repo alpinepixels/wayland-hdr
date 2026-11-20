@@ -32,6 +32,7 @@ enum class VulkanDiagnosticCategory : unsigned int
   GUI,
   COLOR,
   RUNTIME,
+  SUBTITLE,
   ALWAYS,
   SPECIAL_PROBE,
 };
@@ -68,6 +69,7 @@ public:
         std::pair{std::string_view{"gui"}, VulkanDiagnosticCategory::GUI},
         std::pair{std::string_view{"color"}, VulkanDiagnosticCategory::COLOR},
         std::pair{std::string_view{"runtime"}, VulkanDiagnosticCategory::RUNTIME},
+        std::pair{std::string_view{"subtitle"}, VulkanDiagnosticCategory::SUBTITLE},
     };
     constexpr unsigned int allMask =
         (1U << static_cast<unsigned int>(VulkanDiagnosticCategory::ALWAYS)) - 1U;

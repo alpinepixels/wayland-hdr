@@ -4734,6 +4734,8 @@ void CVideoPlayer::SetEnableStream(CCurrentStream& current, bool isEnabled)
 
 void CVideoPlayer::SetSubtitleVisibleInternal(bool bVisible)
 {
+  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG, "SUBTITLE-DIAG visible={} current={}/{} source={}", bVisible,
+            m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id, m_CurrentSubtitle.source);
   m_VideoPlayerVideo->EnableSubtitle(bVisible);
 
   if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))

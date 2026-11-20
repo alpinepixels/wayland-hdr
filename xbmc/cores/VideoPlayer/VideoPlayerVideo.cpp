@@ -31,6 +31,7 @@
 #include <iomanip>
 #include <iterator>
 #include <memory>
+#include <cstdint>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -1362,6 +1363,42 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource,
     {
       double pts2 = (*it)->bForced ? pts : pts - m_iSubtitleDelay;
       m_renderManager.AddOverlay(*it, pts2, reservation);
+    }
+
+    // Subtitle diagnostic category: log each change in what this frame hands to the renderer.
+    if (::KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
+            ::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE))
+    {
+      static bool s_lastRenderSubs{};
+      static size_t s_lastContainer{SIZE_MAX};
+      static size_t s_lastMatched{SIZE_MAX};
+      static int s_lastSync{-1};
+      const size_t containerSize = pVecOverlays->size();
+      if (s_lastRenderSubs != m_bRenderSubs || s_lastContainer != containerSize ||
+          s_lastMatched != overlays.size() || s_lastSync != static_cast<int>(m_syncState))
+      {
+        s_lastRenderSubs = m_bRenderSubs;
+        s_lastContainer = containerSize;
+        s_lastMatched = overlays.size();
+        s_lastSync = static_cast<int>(m_syncState);
+        const auto& first = pVecOverlays->empty() ? nullptr : pVecOverlays->front();
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG,
+                  "SUBTITLE-DIAG process pts={:.3f} renderSubs={} sync={} delay={:.3f} "
+                  "container={} matched={} firstType={} firstForced={} firstStart={:.3f} "
+                  "firstStop={:.3f} handle={}",
+                  pts / DVD_TIME_BASE, m_bRenderSubs, static_cast<int>(m_syncState),
+                  m_iSubtitleDelay / DVD_TIME_BASE, containerSize, overlays.size(),
+                  first ? (first->IsOverlayType(DVDOVERLAY_TYPE_GROUP)   ? 5
+                           : first->IsOverlayType(DVDOVERLAY_TYPE_SSA)   ? 4
+                           : first->IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ? 3
+                           : first->IsOverlayType(DVDOVERLAY_TYPE_TEXT)  ? 2
+                           : first->IsOverlayType(DVDOVERLAY_TYPE_SPU)   ? 1
+                                                                         : 0)
+                        : -1, first ? first->bForced : false,
+                  first ? first->iPTSStartTime / DVD_TIME_BASE : -1.0,
+                  first ? first->iPTSStopTime / DVD_TIME_BASE : -1.0,
+                  reservation.handle.index);
+      }
     }
   }
 }
