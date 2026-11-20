@@ -861,6 +861,21 @@ bool VulkanRuntimeVideoGraph::RevokePreparedCandidate(
   if (revoked && m_pendingBobOperation &&
       m_pendingBobOperation->execution.contributors.presentationWorkTicket == ticket)
     m_pendingBobOperation.reset();
+  // A prepared candidate exists only after the producer completed and cleared the
+  // submission's transaction. Revoking it retires the last owner of that work, so the
+  // graph's accepted submission for the same ticket is terminal here. Leaving it set
+  // would block every later submission behind a transaction the producer no longer has.
+  const auto producerTicket = m_producer->PendingWorkTicket();
+  if (revoked && m_pendingSubmission && m_pendingSubmission->identity == ticket.source &&
+      m_pendingSubmission->handle == ticket.handle &&
+      (!producerTicket || *producerTicket != ticket))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+               "VULKAN-VIDEO-COMPLETION TRANSACTION_RELEASED source={}:{}:{} "
+               "reason=PREPARED_CANDIDATE_REVOKED owner=runtime_graph",
+               ticket.source.epoch, ticket.source.sequence, ticket.source.timelineGeneration);
+    m_pendingSubmission.reset();
+  }
   return revoked;
 }
 
