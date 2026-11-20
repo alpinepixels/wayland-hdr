@@ -677,13 +677,7 @@ ColorPolicyTransportStatus ValidateColorPolicyTransport(
   if (sdrToPq)
   {
     const auto& intent = *policy.outputProcessingIntent;
-    const bool matrixValid =
-        (source.layout.pixelStructure.organization == VideoSourcePixelOrganization::YUV &&
-         source.encoding.matrix == AVCOL_SPC_BT709) ||
-        (source.layout.pixelStructure.organization == VideoSourcePixelOrganization::RGB &&
-         source.encoding.matrix == AVCOL_SPC_RGB);
-    if (!intent.IsValid() || source.encoding.primaries != AVCOL_PRI_BT709 ||
-        source.encoding.transfer != AVCOL_TRC_BT709 || !matrixValid ||
+    if (!intent.IsValid() || !HasLinearSdrRouteColorimetry(source) ||
         source.staticMetadata.masteringDisplay || source.staticMetadata.contentLight ||
         source.HasUsableDynamicMetadata() ||
         intent.sourceRequirement.rendererPolicyGeneration != policy.rendererGeneration ||

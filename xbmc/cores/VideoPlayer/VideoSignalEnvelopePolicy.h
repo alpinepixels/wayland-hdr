@@ -12,6 +12,7 @@
 #include "VideoSignalEnvelope.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -243,10 +244,10 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool targetEnvironmentSettingsGenerationValid{};
   bool targetEnvironmentCurrent{};
   bool sourceTransferPrimariesEvaluated{};
-  bool sourcePrimariesBt709Evaluated{};
-  bool sourcePrimariesBt709{};
-  bool sourceTransferBt709Evaluated{};
-  bool sourceTransferBt709{};
+  bool sourcePrimariesQualifiedEvaluated{};
+  bool sourcePrimariesQualified{};
+  bool sourceTransferQualifiedEvaluated{};
+  bool sourceTransferQualified{};
   bool sourcePrimariesBt2020Evaluated{};
   bool sourcePrimariesBt2020{};
   bool sourceTransferPqEvaluated{};
@@ -254,7 +255,7 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool reconstructionGainEvaluated{};
   bool reconstructionGainValid{};
   bool sourceOrganizationYuvEvaluated{};
-  bool sourceMatrixBt709Evaluated{};
+  bool sourceMatrixQualifiedEvaluated{};
   bool sourceAlphaAbsentEvaluated{};
   bool sourceSampleDepthSupportedEvaluated{};
   bool sourceStorageRepresentationSupportedEvaluated{};
@@ -269,7 +270,7 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   bool referenceWhiteScaleEvaluated{};
   double referenceWhiteScale{};
   bool sourceOrganizationYuv{};
-  bool sourceMatrixBt709{};
+  bool sourceMatrixQualified{};
   bool sourceAlphaAbsent{};
   bool sourceSampleDepthSupported{};
   bool sourceStorageRepresentationSupported{};
@@ -293,6 +294,11 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   VideoSignalInterval reconstructedLuma;
   VideoSignalInterval reconstructedChromaDifference;
   VideoSignalInterval encodedRgb;
+  bool sourceGamutConversionEvaluated{};
+  bool sourceGamutConversionValid{};
+  // Smallest negative and largest positive coefficient sums over the rows of the linear
+  // source-to-target primaries matrix. Identity primaries are exactly {0, 1}.
+  VideoSignalInterval sourceGamutConversionGain;
   VideoSignalInterval linearTarget;
 };
 
@@ -314,6 +320,135 @@ struct VideoSignalEnvelopeQualificationDiagnostics
   const double first = input.minimum * scale + offset;
   const double second = input.maximum * scale + offset;
   return {std::min(first, second), std::max(first, second)};
+}
+
+// CIE 1931 xy chromaticities of the primaries the linear SDR routes admit, as the libplacebo
+// producer defines them (pl_raw_primaries_get). All share the D65 white point, so converting
+// between them needs no chromatic adaptation.
+struct VideoPrimariesChromaticities
+{
+  std::array<double, 2> red;
+  std::array<double, 2> green;
+  std::array<double, 2> blue;
+  std::array<double, 2> white;
+};
+
+[[nodiscard]] inline std::optional<VideoPrimariesChromaticities> LinearRouteChromaticities(
+    AVColorPrimaries primaries)
+{
+  constexpr std::array<double, 2> d65{0.3127, 0.3290};
+  switch (primaries)
+  {
+    case AVCOL_PRI_BT709:
+      return VideoPrimariesChromaticities{{0.640, 0.330}, {0.300, 0.600}, {0.150, 0.060}, d65};
+    case AVCOL_PRI_SMPTE170M:
+      return VideoPrimariesChromaticities{{0.630, 0.340}, {0.310, 0.595}, {0.155, 0.070}, d65};
+    case AVCOL_PRI_BT470BG:
+      return VideoPrimariesChromaticities{{0.640, 0.330}, {0.290, 0.600}, {0.150, 0.060}, d65};
+    case AVCOL_PRI_BT2020:
+      return VideoPrimariesChromaticities{{0.708, 0.292}, {0.170, 0.797}, {0.131, 0.046}, d65};
+    default:
+      return std::nullopt;
+  }
+}
+
+using VideoLinearRgbMatrix = std::array<double, 9>; // Row-major.
+
+[[nodiscard]] inline std::optional<VideoLinearRgbMatrix> InvertLinearRgbMatrix(
+    const VideoLinearRgbMatrix& m)
+{
+  const double c00 = m[4] * m[8] - m[5] * m[7];
+  const double c01 = m[5] * m[6] - m[3] * m[8];
+  const double c02 = m[3] * m[7] - m[4] * m[6];
+  const double determinant = m[0] * c00 + m[1] * c01 + m[2] * c02;
+  if (!std::isfinite(determinant) || std::abs(determinant) < 1e-12)
+    return std::nullopt;
+  const double inverse = 1.0 / determinant;
+  return VideoLinearRgbMatrix{c00 * inverse,
+                              (m[2] * m[7] - m[1] * m[8]) * inverse,
+                              (m[1] * m[5] - m[2] * m[4]) * inverse,
+                              c01 * inverse,
+                              (m[0] * m[8] - m[2] * m[6]) * inverse,
+                              (m[2] * m[3] - m[0] * m[5]) * inverse,
+                              c02 * inverse,
+                              (m[1] * m[6] - m[0] * m[7]) * inverse,
+                              (m[0] * m[4] - m[1] * m[3]) * inverse};
+}
+
+[[nodiscard]] inline VideoLinearRgbMatrix MultiplyLinearRgbMatrices(
+    const VideoLinearRgbMatrix& left, const VideoLinearRgbMatrix& right)
+{
+  VideoLinearRgbMatrix result{};
+  for (size_t row = 0; row < 3; ++row)
+    for (size_t column = 0; column < 3; ++column)
+      for (size_t k = 0; k < 3; ++k)
+        result[row * 3 + column] += left[row * 3 + k] * right[k * 3 + column];
+  return result;
+}
+
+// Linear RGB to CIE XYZ with the white point normalised to Y = 1.
+[[nodiscard]] inline std::optional<VideoLinearRgbMatrix> LinearRgbToXyz(
+    const VideoPrimariesChromaticities& primaries)
+{
+  const auto column = [](const std::array<double, 2>& xy) {
+    return std::array<double, 3>{xy[0] / xy[1], 1.0, (1.0 - xy[0] - xy[1]) / xy[1]};
+  };
+  const auto r = column(primaries.red);
+  const auto g = column(primaries.green);
+  const auto b = column(primaries.blue);
+  const auto w = column(primaries.white);
+  const VideoLinearRgbMatrix unscaled{r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2]};
+  const auto inverse = InvertLinearRgbMatrix(unscaled);
+  if (!inverse)
+    return std::nullopt;
+  std::array<double, 3> scale{};
+  for (size_t row = 0; row < 3; ++row)
+    scale[row] = (*inverse)[row * 3] * w[0] + (*inverse)[row * 3 + 1] * w[1] +
+                 (*inverse)[row * 3 + 2] * w[2];
+  VideoLinearRgbMatrix result = unscaled;
+  for (size_t row = 0; row < 3; ++row)
+    for (size_t columnIndex = 0; columnIndex < 3; ++columnIndex)
+      result[row * 3 + columnIndex] *= scale[columnIndex];
+  return result;
+}
+
+// Bounds a linear gamut conversion applied to components in [0, M]: every output component lies
+// in [M * gain.minimum, M * gain.maximum]. The producer's perceptual gamut mapping only moves
+// an out-of-gamut color inside the target gamut, whose components lie in [0, SDR white], and
+// the admitted SDR routes always have M >= 1 (white decodes to 1), so the box still holds.
+[[nodiscard]] inline std::optional<VideoSignalInterval> ResolveLinearGamutConversionGain(
+    AVColorPrimaries sourcePrimaries, AVColorPrimaries targetPrimaries)
+{
+  if (sourcePrimaries == targetPrimaries)
+    return VideoSignalInterval{0.0, 1.0};
+  const auto source = LinearRouteChromaticities(sourcePrimaries);
+  const auto target = LinearRouteChromaticities(targetPrimaries);
+  if (!source || !target)
+    return std::nullopt;
+  const auto sourceToXyz = LinearRgbToXyz(*source);
+  const auto targetToXyz = LinearRgbToXyz(*target);
+  if (!sourceToXyz || !targetToXyz)
+    return std::nullopt;
+  const auto xyzToTarget = InvertLinearRgbMatrix(*targetToXyz);
+  if (!xyzToTarget)
+    return std::nullopt;
+  const auto conversion = MultiplyLinearRgbMatrices(*xyzToTarget, *sourceToXyz);
+  VideoSignalInterval gain{0.0, 0.0};
+  for (size_t row = 0; row < 3; ++row)
+  {
+    double negative = 0.0;
+    double positive = 0.0;
+    for (size_t column = 0; column < 3; ++column)
+    {
+      const double coefficient = conversion[row * 3 + column];
+      if (!std::isfinite(coefficient))
+        return std::nullopt;
+      (coefficient < 0.0 ? negative : positive) += coefficient;
+    }
+    gain.minimum = std::min(gain.minimum, negative);
+    gain.maximum = std::max(gain.maximum, positive);
+  }
+  return gain;
 }
 
 struct VideoSignalEnvelopePolicyDecision
@@ -1247,11 +1382,11 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   diagnostics.targetDomainQualified = true;
 
   diagnostics.sourceTransferPrimariesEvaluated = true;
-  diagnostics.sourcePrimariesBt709Evaluated = true;
-  diagnostics.sourcePrimariesBt709 = source.encoding.primaries == AVCOL_PRI_BT709;
-  diagnostics.sourceTransferBt709Evaluated = true;
-  diagnostics.sourceTransferBt709 = source.encoding.transfer == AVCOL_TRC_BT709;
-  if (!diagnostics.sourcePrimariesBt709 || !diagnostics.sourceTransferBt709)
+  diagnostics.sourcePrimariesQualifiedEvaluated = true;
+  diagnostics.sourcePrimariesQualified = IsLinearSdrRoutePrimaries(source.encoding.primaries);
+  diagnostics.sourceTransferQualifiedEvaluated = true;
+  diagnostics.sourceTransferQualified = IsLinearSdrRouteTransfer(source.encoding.transfer);
+  if (!diagnostics.sourcePrimariesQualified || !diagnostics.sourceTransferQualified)
     return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
   diagnostics.reconstructionGainEvaluated = true;
   diagnostics.reconstructionGainValid = reconstruction.IsValid();
@@ -1276,8 +1411,8 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   else if (organization == VideoSourcePixelOrganization::YUV)
   {
     const uint8_t canonicalStorageDepth = source.layout.sampleDepth == 8 ? 8 : 16;
-    diagnostics.sourceMatrixBt709Evaluated = true;
-    diagnostics.sourceMatrixBt709 = source.encoding.matrix == AVCOL_SPC_BT709;
+    diagnostics.sourceMatrixQualifiedEvaluated = true;
+    diagnostics.sourceMatrixQualified = IsLinearSdrRouteYuvMatrix(source.encoding.matrix);
     diagnostics.sourceAlphaAbsentEvaluated = true;
     diagnostics.sourceAlphaAbsent =
         source.layout.pixelStructure.alpha.presence == VideoSourceAlphaPresence::ABSENT;
@@ -1326,7 +1461,7 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
                                      diagnostics.sourceStorageMatchesPacking &&
                                      diagnostics.sourceBitShiftSupported &&
                                      diagnostics.sourceAlignmentSupported;
-    if (!diagnostics.sourceMatrixBt709 || !diagnostics.sourceAlphaAbsent ||
+    if (!diagnostics.sourceMatrixQualified || !diagnostics.sourceAlphaAbsent ||
         !supportedPacking || !diagnostics.sourceRangeSupported)
       return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
 
@@ -1375,10 +1510,13 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
     decision.diagnostics.reconstructedLuma = luma;
     decision.diagnostics.reconstructedChromaDifference = blueDifference;
 
-    // Canonical BT.709 Y'CbCr coefficients, propagated as affine intervals.
-    constexpr double kr = 0.2126;
-    constexpr double kb = 0.0722;
-    constexpr double kg = 1.0 - kr - kb;
+    // Canonical Y'CbCr coefficients of the admitted matrix, propagated as affine intervals.
+    // SMPTE 170M and BT.470BG share the BT.601 coefficients.
+    const bool bt601Matrix = source.encoding.matrix == AVCOL_SPC_SMPTE170M ||
+                             source.encoding.matrix == AVCOL_SPC_BT470BG;
+    const double kr = bt601Matrix ? 0.299 : 0.2126;
+    const double kb = bt601Matrix ? 0.114 : 0.0722;
+    const double kg = 1.0 - kr - kb;
     const auto combine = [](VideoSignalInterval a, double aScale,
                             VideoSignalInterval b, double bScale,
                             VideoSignalInterval c = {}, double cScale = 0.0) {
@@ -1433,11 +1571,23 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
     decision.diagnostics.encodedRgb = {0.0, encodedRgbMaximum};
   }
 
-  // Libplacebo maps AVCOL_TRC_BT709 to BT.1886. Its non-scRGB linearization
-  // clamps negative RGB before the monotone BT.1886 EOTF. This records that
+  // Libplacebo maps AVCOL_TRC_BT709 and AVCOL_TRC_SMPTE170M to BT.1886. Its non-scRGB
+  // linearization clamps negative RGB before the monotone BT.1886 EOTF. This records that
   // existing execution behavior; it adds no pixel containment operation.
   decision.diagnostics.transferIntervalEvaluated = true;
   double linearMaximum = std::pow(std::max(0.0, encodedRgbMaximum), 2.4);
+
+  // The producer's color map converts the source gamut into the route's linear target
+  // (BT.2020 for SDR-to-PQ, otherwise BT.709). Identity primaries leave [0, M] unchanged.
+  decision.diagnostics.sourceGamutConversionEvaluated = true;
+  const auto gamutGain = ResolveLinearGamutConversionGain(
+      source.encoding.primaries, sdrToPqReferenceWhite ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709);
+  if (!gamutGain)
+    return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+  decision.diagnostics.sourceGamutConversionValid = true;
+  decision.diagnostics.sourceGamutConversionGain = *gamutGain;
+  double linearMinimum = linearMaximum * gamutGain->minimum;
+  linearMaximum *= gamutGain->maximum;
   double referenceWhiteScale = 1.0;
   if (sdrToPqReferenceWhite)
   {
@@ -1445,13 +1595,15 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
         request.outputProcessingIntent->guiReferenceWhiteNits);
     decision.diagnostics.referenceWhiteScaleEvaluated = true;
     decision.diagnostics.referenceWhiteScale = referenceWhiteScale;
+    linearMinimum *= referenceWhiteScale;
     linearMaximum *= referenceWhiteScale;
   }
-  if (!std::isfinite(linearMaximum) ||
+  if (!std::isfinite(linearMinimum) || !std::isfinite(linearMaximum) ||
+      linearMinimum < -static_cast<double>(std::numeric_limits<float>::max()) ||
       linearMaximum > static_cast<double>(std::numeric_limits<float>::max()))
     return unknown(VideoSignalEnvelopeQualificationFailure::TRANSFER_INTERVAL_INVALID);
   decision.diagnostics.transferIntervalValid = true;
-  decision.diagnostics.linearTarget = {0.0, linearMaximum};
+  decision.diagnostics.linearTarget = {linearMinimum, linearMaximum};
   decision.diagnostics.finalIntervalEvaluated = true;
   decision.diagnostics.finalIntervalValid =
       std::isfinite(decision.diagnostics.linearTarget.minimum) &&
@@ -1479,7 +1631,7 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   // GUI reference white is a separate environment input and has already been applied
   // to linearMaximum above; it is not the working-unit scale carried by the envelope.
   decision.envelope = LinearSignalEnvelope::Proven(
-      domain, 0.0F, static_cast<float>(linearMaximum),
+      domain, static_cast<float>(linearMinimum), static_cast<float>(linearMaximum),
       HdrLinearWorkingScale::NITS_PER_UNIT,
       LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT, targetGeneration);
   decision.identity =

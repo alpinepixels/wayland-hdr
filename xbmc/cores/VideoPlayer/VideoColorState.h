@@ -567,6 +567,22 @@ struct VideoSourceColorState
   [[nodiscard]] bool HasUsableDynamicMetadata() const;
 };
 
+// Source colorimetry the linear SDR routes reproduce. The libplacebo producer is given
+// VideoSourceColorEncoding verbatim (pl_color_space / pl_color_repr), and its color map
+// converts any admitted gamut into the route's linear target, so every SDR route gate asks
+// these rather than naming BT.709 itself.
+// - Primaries: BT.709 and both BT.601 sets (SMPTE 170M 525-line, BT.470BG 625-line), all D65.
+// - Transfer: BT.709 and SMPTE 170M define the same camera curve; the producer linearises
+//   both as BT.1886.
+// - YUV matrix: BT.709, and the BT.601 matrix (SMPTE 170M and BT.470BG share coefficients).
+[[nodiscard]] bool IsLinearSdrRoutePrimaries(AVColorPrimaries primaries);
+[[nodiscard]] bool IsLinearSdrRouteTransfer(AVColorTransferCharacteristic transfer);
+[[nodiscard]] bool IsLinearSdrRouteYuvMatrix(AVColorSpace matrix);
+
+// Admitted primaries and transfer, and a matrix that fits the pixel organization: an admitted
+// YUV matrix for YUV, AVCOL_SPC_RGB for RGB. Range, packing and metadata stay with the caller.
+[[nodiscard]] bool HasLinearSdrRouteColorimetry(const VideoSourceColorState& source);
+
 struct QualifiedVideoSourceColorState
 {
   VideoSourceColorState source;

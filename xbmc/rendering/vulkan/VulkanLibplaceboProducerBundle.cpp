@@ -88,10 +88,10 @@ const char* SignalEnvelopeFirstFailedGate(
       diagnostics.failure == VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID)
   {
     const auto& layout = source.layout;
-    if (!diagnostics.sourcePrimariesBt709)
-      return "SOURCE_PRIMARIES_NOT_BT709";
-    if (!diagnostics.sourceTransferBt709)
-      return "SOURCE_TRANSFER_NOT_BT709";
+    if (!diagnostics.sourcePrimariesQualified)
+      return "SOURCE_PRIMARIES_UNSUPPORTED";
+    if (!diagnostics.sourceTransferQualified)
+      return "SOURCE_TRANSFER_UNSUPPORTED";
     const auto organization = layout.pixelStructure.organization;
     if (organization == KODI::VIDEO::VideoSourcePixelOrganization::RGB)
     {
@@ -108,8 +108,8 @@ const char* SignalEnvelopeFirstFailedGate(
     }
     if (organization != KODI::VIDEO::VideoSourcePixelOrganization::YUV)
       return "SOURCE_PIXEL_ORGANIZATION_UNSUPPORTED";
-    if (!diagnostics.sourceMatrixBt709)
-      return "YUV_MATRIX_NOT_BT709";
+    if (!diagnostics.sourceMatrixQualified)
+      return "YUV_MATRIX_UNSUPPORTED";
     if (!diagnostics.sourceAlphaAbsent)
       return "YUV_ALPHA_NOT_ABSENT";
     if (!diagnostics.sourceSampleDepthSupported)
@@ -1491,7 +1491,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
           "p2={}x{}:c{}:map{}/{}/{}/{} p3={}x{}:c{}:map{}/{}/{}/{} "
           "importedValid={} sourcePackingMatches={} output={}/{}/{} execution={}/{}/{} "
           "displayGeneration={}/{} settingsGeneration={}/{} targetGeneration={} renderExtent={}x{} "
-          "evaluated=primariesBt709:{},transferBt709:{},organizationYuv:{},matrixBt709:{},"
+          "evaluated=primariesQualified:{},transferQualified:{},organizationYuv:{},"
+          "matrixQualified:{},"
           "alphaAbsent:{},sampleDepthSupported:{},storageRepresentationSupported:{},"
           "packingValid:{},packingSampleMatches:{},storagePackingMatches:{},"
           "importedPackingSupported:{},alignmentSupported:{},rangeSupported:{} "
@@ -1544,9 +1545,9 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
           color.outputEnvironment ? color.outputEnvironment->displayGeneration : 0,
           color.settingsGeneration,
           color.outputEnvironment ? color.outputEnvironment->settingsGeneration : 0,
-          resolvedTargetGeneration, width, height, policy.diagnostics.sourcePrimariesBt709,
-          policy.diagnostics.sourceTransferBt709, policy.diagnostics.sourceOrganizationYuv,
-          policy.diagnostics.sourceMatrixBt709, policy.diagnostics.sourceAlphaAbsent,
+          resolvedTargetGeneration, width, height, policy.diagnostics.sourcePrimariesQualified,
+          policy.diagnostics.sourceTransferQualified, policy.diagnostics.sourceOrganizationYuv,
+          policy.diagnostics.sourceMatrixQualified, policy.diagnostics.sourceAlphaAbsent,
           policy.diagnostics.sourceSampleDepthSupported,
           policy.diagnostics.sourceStorageRepresentationSupported,
           policy.diagnostics.sourcePackingStructurallyValid,
@@ -1703,7 +1704,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         "sampleDepth={} storageDepth={} packingSampleDepth={} "
         "packingStorageDepth={} packingBitShift={} packingAlignment={} range={} matrix={} "
         "sourceComponentGateEvaluated={} organizationYuvEvaluated={} organizationYuv={} "
-        "matrixBt709Evaluated={} matrixBt709={} alphaAbsentEvaluated={} alphaAbsent={} "
+        "matrixQualifiedEvaluated={} matrixQualified={} alphaAbsentEvaluated={} alphaAbsent={} "
         "sampleDepthSupportedEvaluated={} sampleDepthSupported={} "
         "storageRepresentationSupportedEvaluated={} storageRepresentationSupported={} "
         "packingStructurallyValidEvaluated={} packingStructurallyValid={} "
@@ -1749,8 +1750,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         static_cast<int>(picture.sourceColorState.encoding.range),
         static_cast<int>(picture.sourceColorState.encoding.matrix),
         diagnostic.sourceComponentGateEvaluated, diagnostic.sourceOrganizationYuvEvaluated,
-        diagnostic.sourceOrganizationYuv, diagnostic.sourceMatrixBt709Evaluated,
-        diagnostic.sourceMatrixBt709, diagnostic.sourceAlphaAbsentEvaluated,
+        diagnostic.sourceOrganizationYuv, diagnostic.sourceMatrixQualifiedEvaluated,
+        diagnostic.sourceMatrixQualified, diagnostic.sourceAlphaAbsentEvaluated,
         diagnostic.sourceAlphaAbsent, diagnostic.sourceSampleDepthSupportedEvaluated,
         diagnostic.sourceSampleDepthSupported,
         diagnostic.sourceStorageRepresentationSupportedEvaluated,
@@ -1803,8 +1804,10 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         "mainExtentEligibilityEvaluated={} mainExtentEligible={} "
         "colorMapQualificationEvaluated={} colorMapQualified={} "
         "targetDomainGateEvaluated={} targetDomainQualified={} "
-        "sourceTransferPrimariesEvaluated={} sourcePrimariesBt709Evaluated={} "
-        "sourcePrimariesBt709={} sourceTransferBt709Evaluated={} sourceTransferBt709={} "
+        "sourceTransferPrimariesEvaluated={} sourcePrimariesQualifiedEvaluated={} "
+        "sourcePrimariesQualified={} sourceTransferQualifiedEvaluated={} "
+        "sourceTransferQualified={} sourceGamutConversionEvaluated={} "
+        "sourceGamutConversionValid={} sourceGamutConversionGain=[{},{}] "
         "reconstructionGainEvaluated={} reconstructionGainValid={} "
         "sourceComponentGateEvaluated={} matrixRangeIntervalEvaluated={} "
         "transferIntervalEvaluated={} finalIntervalEvaluated={} policyFailure={}",
@@ -1818,9 +1821,11 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         diagnostic.mainExtentEligibilityEvaluated, diagnostic.mainExtentEligible,
         diagnostic.colorMapQualificationEvaluated, diagnostic.colorMapQualified,
         diagnostic.targetDomainGateEvaluated, diagnostic.targetDomainQualified,
-        diagnostic.sourceTransferPrimariesEvaluated, diagnostic.sourcePrimariesBt709Evaluated,
-        diagnostic.sourcePrimariesBt709, diagnostic.sourceTransferBt709Evaluated,
-        diagnostic.sourceTransferBt709, diagnostic.reconstructionGainEvaluated,
+        diagnostic.sourceTransferPrimariesEvaluated, diagnostic.sourcePrimariesQualifiedEvaluated,
+        diagnostic.sourcePrimariesQualified, diagnostic.sourceTransferQualifiedEvaluated,
+        diagnostic.sourceTransferQualified, diagnostic.sourceGamutConversionEvaluated,
+        diagnostic.sourceGamutConversionValid, diagnostic.sourceGamutConversionGain.minimum,
+        diagnostic.sourceGamutConversionGain.maximum, diagnostic.reconstructionGainEvaluated,
         diagnostic.reconstructionGainValid, diagnostic.sourceComponentGateEvaluated,
         diagnostic.matrixRangeIntervalEvaluated, diagnostic.transferIntervalEvaluated,
         diagnostic.finalIntervalEvaluated,

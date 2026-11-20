@@ -838,6 +838,39 @@ bool VideoSourceColorState::HasUsableDynamicMetadata() const
   return false;
 }
 
+bool IsLinearSdrRoutePrimaries(AVColorPrimaries primaries)
+{
+  return primaries == AVCOL_PRI_BT709 || primaries == AVCOL_PRI_SMPTE170M ||
+         primaries == AVCOL_PRI_BT470BG;
+}
+
+bool IsLinearSdrRouteTransfer(AVColorTransferCharacteristic transfer)
+{
+  return transfer == AVCOL_TRC_BT709 || transfer == AVCOL_TRC_SMPTE170M;
+}
+
+bool IsLinearSdrRouteYuvMatrix(AVColorSpace matrix)
+{
+  return matrix == AVCOL_SPC_BT709 || matrix == AVCOL_SPC_SMPTE170M ||
+         matrix == AVCOL_SPC_BT470BG;
+}
+
+bool HasLinearSdrRouteColorimetry(const VideoSourceColorState& source)
+{
+  if (!IsLinearSdrRoutePrimaries(source.encoding.primaries) ||
+      !IsLinearSdrRouteTransfer(source.encoding.transfer))
+    return false;
+  switch (source.layout.pixelStructure.organization)
+  {
+    case VideoSourcePixelOrganization::YUV:
+      return IsLinearSdrRouteYuvMatrix(source.encoding.matrix);
+    case VideoSourcePixelOrganization::RGB:
+      return source.encoding.matrix == AVCOL_SPC_RGB;
+    default:
+      return false;
+  }
+}
+
 bool QualifiedVideoSourceColorState::IsIdentityQualified() const
 {
   return identity.IsValid() && identity.timelineGeneration != 0;

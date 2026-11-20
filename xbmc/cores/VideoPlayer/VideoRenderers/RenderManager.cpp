@@ -11161,7 +11161,7 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
   if (snapshots.hasOutputEnvironment)
     policy.outputEnvironment = snapshots.outputEnvironment;
 
-  // Keep the decoded source result truthful (SDR/BT.709), but select a separate output-processing
+  // Keep the decoded source result truthful (SDR), but select a separate output-processing
   // route only when the exact owner-thread-published application request, content publication,
   // environment, and preparation intent all still name this source lifetime.
   if (picture.sourceColorState.classification !=
@@ -11170,21 +11170,13 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
       policy.desiredOutput.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709 ||
       policy.desiredOutput.mode != KODI::VIDEO::VideoOutputMode::SDR ||
       !picture.sourceColorState.IsStructurallyValid() ||
-      picture.sourceColorState.encoding.primaries != AVCOL_PRI_BT709 ||
-      picture.sourceColorState.encoding.transfer != AVCOL_TRC_BT709 ||
+      !KODI::VIDEO::HasLinearSdrRouteColorimetry(picture.sourceColorState) ||
       picture.sourceColorState.encoding.range == KODI::VIDEO::VideoColorRange::UNKNOWN ||
       picture.sourceColorState.staticMetadata.masteringDisplay ||
       picture.sourceColorState.staticMetadata.contentLight ||
       picture.sourceColorState.HasUsableDynamicMetadata())
     return policy;
 
-  const bool sourceMatrixValid =
-      (picture.sourceColorState.layout.pixelStructure.organization ==
-           KODI::VIDEO::VideoSourcePixelOrganization::YUV &&
-       picture.sourceColorState.encoding.matrix == AVCOL_SPC_BT709) ||
-      (picture.sourceColorState.layout.pixelStructure.organization ==
-           KODI::VIDEO::VideoSourcePixelOrganization::RGB &&
-       picture.sourceColorState.encoding.matrix == AVCOL_SPC_RGB);
   const bool sourceImportable =
       *scanMode == KODI::VIDEO::SourceScanMode::INTERLACED
           ? snapshots.renderer.sourceImport ==
@@ -11193,7 +11185,7 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
                     KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
                 snapshots.renderer.sourceImport ==
                     KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE;
-  if (!sourceMatrixValid || !sourceImportable ||
+  if (!sourceImportable ||
       snapshots.settings.rendererPreference == KODI::VIDEO::RendererPreference::DIRECT ||
       snapshots.settings.rendererPreference == KODI::VIDEO::RendererPreference::NATIVE_PLATFORM)
     return policy;

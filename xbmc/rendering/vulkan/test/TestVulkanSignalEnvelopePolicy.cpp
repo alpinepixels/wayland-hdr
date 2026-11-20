@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <limits>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -1136,7 +1137,7 @@ TEST(TestVulkanSignalEnvelopePolicy, HostShapeTenBitLsbInSixteenBitSourceQualifi
   ASSERT_TRUE(decision.IsQualified());
   EXPECT_TRUE(decision.diagnostics.sourceComponentIntervalValid);
   EXPECT_TRUE(decision.diagnostics.sourceOrganizationYuv);
-  EXPECT_TRUE(decision.diagnostics.sourceMatrixBt709);
+  EXPECT_TRUE(decision.diagnostics.sourceMatrixQualified);
   EXPECT_TRUE(decision.diagnostics.sourceAlphaAbsent);
   EXPECT_TRUE(decision.diagnostics.sourceSampleDepthSupported);
   EXPECT_TRUE(decision.diagnostics.sourceStorageRepresentationSupported);
@@ -1157,14 +1158,14 @@ TEST(TestVulkanSignalEnvelopePolicy, HostShapeTenBitLsbInSixteenBitSourceQualifi
   EXPECT_TRUE(decision.diagnostics.targetEnvironmentHasAuthoritativeFacts);
   EXPECT_TRUE(decision.diagnostics.targetEnvironmentCurrentEvaluated);
   EXPECT_TRUE(decision.diagnostics.targetEnvironmentCurrent);
-  EXPECT_TRUE(decision.diagnostics.sourcePrimariesBt709Evaluated);
-  EXPECT_TRUE(decision.diagnostics.sourcePrimariesBt709);
-  EXPECT_TRUE(decision.diagnostics.sourceTransferBt709Evaluated);
-  EXPECT_TRUE(decision.diagnostics.sourceTransferBt709);
+  EXPECT_TRUE(decision.diagnostics.sourcePrimariesQualifiedEvaluated);
+  EXPECT_TRUE(decision.diagnostics.sourcePrimariesQualified);
+  EXPECT_TRUE(decision.diagnostics.sourceTransferQualifiedEvaluated);
+  EXPECT_TRUE(decision.diagnostics.sourceTransferQualified);
   EXPECT_TRUE(decision.diagnostics.reconstructionGainEvaluated);
   EXPECT_TRUE(decision.diagnostics.reconstructionGainValid);
   EXPECT_TRUE(decision.diagnostics.sourceComponentGateEvaluated);
-  EXPECT_TRUE(decision.diagnostics.sourceMatrixBt709Evaluated);
+  EXPECT_TRUE(decision.diagnostics.sourceMatrixQualifiedEvaluated);
   EXPECT_TRUE(decision.diagnostics.sourceAlphaAbsentEvaluated);
   EXPECT_TRUE(decision.diagnostics.sourcePackingStructurallyValidEvaluated);
   EXPECT_TRUE(decision.diagnostics.matrixRangeIntervalValid);
@@ -1227,12 +1228,12 @@ TEST(TestVulkanSignalEnvelopePolicy, TargetModeFailureLeavesSourceGateUnevaluate
   EXPECT_FALSE(decision.diagnostics.targetRenderTargetLinearComposition);
   EXPECT_FALSE(decision.diagnostics.targetOutputContractValid);
   EXPECT_FALSE(decision.diagnostics.targetEnvironmentPresenceEvaluated);
-  EXPECT_FALSE(decision.diagnostics.sourcePrimariesBt709Evaluated);
-  EXPECT_FALSE(decision.diagnostics.sourceTransferBt709Evaluated);
+  EXPECT_FALSE(decision.diagnostics.sourcePrimariesQualifiedEvaluated);
+  EXPECT_FALSE(decision.diagnostics.sourceTransferQualifiedEvaluated);
   EXPECT_FALSE(decision.diagnostics.reconstructionGainEvaluated);
   EXPECT_FALSE(decision.diagnostics.sourceComponentGateEvaluated);
   EXPECT_FALSE(decision.diagnostics.sourceOrganizationYuvEvaluated);
-  EXPECT_FALSE(decision.diagnostics.sourceMatrixBt709Evaluated);
+  EXPECT_FALSE(decision.diagnostics.sourceMatrixQualifiedEvaluated);
   EXPECT_FALSE(decision.diagnostics.sourceAlphaAbsentEvaluated);
   EXPECT_FALSE(decision.diagnostics.matrixRangeIntervalEvaluated);
   EXPECT_FALSE(decision.diagnostics.transferIntervalEvaluated);
@@ -1271,7 +1272,7 @@ TEST(TestVulkanSignalEnvelopePolicy, UnsupportedCanonicalPackingAndSourceFactsFa
          source.encoding.range = VideoColorRange::UNKNOWN;
        }},
       {"unsupported-matrix", [](VideoSourceColorState& source) {
-         source.encoding.matrix = AVCOL_SPC_SMPTE170M;
+         source.encoding.matrix = AVCOL_SPC_BT2020_NCL;
        }},
       {"alpha-present", [](VideoSourceColorState& source) {
          source.layout.pixelStructure.alpha.presence = VideoSourceAlphaPresence::PRESENT;
@@ -1307,7 +1308,7 @@ TEST(TestVulkanSignalEnvelopePolicy, ExactHardwareP010SdrPackingQualifies)
   ASSERT_TRUE(decision.IsQualified())
       << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure)
       << " yuv=" << decision.diagnostics.sourceOrganizationYuv
-      << " matrix=" << decision.diagnostics.sourceMatrixBt709
+      << " matrix=" << decision.diagnostics.sourceMatrixQualified
       << " alphaAbsent=" << decision.diagnostics.sourceAlphaAbsent
       << " sample=" << decision.diagnostics.sourceSampleDepthSupported
       << " storage=" << decision.diagnostics.sourceStorageRepresentationSupported
@@ -1435,7 +1436,7 @@ TEST(TestVulkanSignalEnvelopePolicy, HardwareNv12NearMissLayoutsAndSourceFactsFa
   assertRejected(wrongTransfer, "wrong-transfer", false);
 
   auto wrongMatrix = canonical;
-  wrongMatrix.encoding.matrix = AVCOL_SPC_SMPTE170M;
+  wrongMatrix.encoding.matrix = AVCOL_SPC_BT2020_NCL;
   assertRejected(wrongMatrix, "wrong-matrix", false);
 
   auto unexpectedAlpha = canonical;
@@ -1566,11 +1567,165 @@ TEST(TestVulkanSignalEnvelopePolicy, MissingOrInvalidExecutionEvidenceFailsClose
 TEST(TestVulkanSignalEnvelopePolicy, UnsupportedYuvMatrixFailsClosed)
 {
   auto source = YuvSdrSource();
-  source.encoding.matrix = AVCOL_SPC_SMPTE170M;
+  source.encoding.matrix = AVCOL_SPC_BT2020_NCL;
   auto request = QualifiedSdrRequest(source);
   const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
                                                          1080, true, 18);
   EXPECT_FALSE(decision.IsQualified());
   EXPECT_FALSE(decision.envelope.IsKnown());
+}
+
+namespace
+{
+VideoSourceColorState Bt601YuvSdrSource(AVColorPrimaries primaries, AVColorSpace matrix)
+{
+  auto source = YuvSdrSource();
+  source.encoding.primaries = primaries;
+  source.encoding.transfer = AVCOL_TRC_SMPTE170M;
+  source.encoding.matrix = matrix;
+  return source;
+}
+} // namespace
+
+TEST(TestVulkanSignalEnvelopePolicy, LinearSdrRouteColorimetryAdmitsBt709AndBt601Only)
+{
+  EXPECT_TRUE(HasLinearSdrRouteColorimetry(YuvSdrSource()));
+  EXPECT_TRUE(HasLinearSdrRouteColorimetry(RgbSdrSource()));
+  EXPECT_TRUE(HasLinearSdrRouteColorimetry(
+      Bt601YuvSdrSource(AVCOL_PRI_SMPTE170M, AVCOL_SPC_SMPTE170M)));
+  EXPECT_TRUE(HasLinearSdrRouteColorimetry(
+      Bt601YuvSdrSource(AVCOL_PRI_BT470BG, AVCOL_SPC_BT470BG)));
+
+  auto source = YuvSdrSource();
+  source.encoding.primaries = AVCOL_PRI_BT2020;
+  EXPECT_FALSE(HasLinearSdrRouteColorimetry(source));
+  source = YuvSdrSource();
+  source.encoding.transfer = AVCOL_TRC_GAMMA28;
+  EXPECT_FALSE(HasLinearSdrRouteColorimetry(source));
+  source = YuvSdrSource();
+  source.encoding.matrix = AVCOL_SPC_RGB;
+  EXPECT_FALSE(HasLinearSdrRouteColorimetry(source));
+  auto rgb = RgbSdrSource();
+  rgb.encoding.matrix = AVCOL_SPC_SMPTE170M;
+  EXPECT_FALSE(HasLinearSdrRouteColorimetry(rgb));
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, LinearGamutConversionGainBoundsEveryRouteTarget)
+{
+  const auto identity = ResolveLinearGamutConversionGain(AVCOL_PRI_BT709, AVCOL_PRI_BT709);
+  ASSERT_TRUE(identity);
+  EXPECT_EQ(identity->minimum, 0.0);
+  EXPECT_EQ(identity->maximum, 1.0);
+
+  // SMPTE 170M (SMPTE C) reaches slightly outside BT.709 blue-ward; BT.470BG green does
+  // further. Both sit inside BT.2020, so the PQ route needs no negative allowance.
+  const auto ntscTo709 = ResolveLinearGamutConversionGain(AVCOL_PRI_SMPTE170M, AVCOL_PRI_BT709);
+  ASSERT_TRUE(ntscTo709);
+  EXPECT_NEAR(ntscTo709->minimum, -0.005991, 1e-5);
+  EXPECT_NEAR(ntscTo709->maximum, 1.005991, 1e-5);
+  const auto palTo709 = ResolveLinearGamutConversionGain(AVCOL_PRI_BT470BG, AVCOL_PRI_BT709);
+  ASSERT_TRUE(palTo709);
+  EXPECT_NEAR(palTo709->minimum, -0.044043, 1e-5);
+  EXPECT_NEAR(palTo709->maximum, 1.044043, 1e-5);
+  for (const auto primaries : {AVCOL_PRI_SMPTE170M, AVCOL_PRI_BT470BG})
+  {
+    const auto to2020 = ResolveLinearGamutConversionGain(primaries, AVCOL_PRI_BT2020);
+    ASSERT_TRUE(to2020);
+    EXPECT_EQ(to2020->minimum, 0.0);
+    EXPECT_NEAR(to2020->maximum, 1.0, 1e-9);
+  }
+  EXPECT_FALSE(ResolveLinearGamutConversionGain(AVCOL_PRI_BT470M, AVCOL_PRI_BT709));
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, Bt601SdrDirectYuvUsesBt601MatrixAndGamutBound)
+{
+  const auto bt709 = YuvSdrSource();
+  const auto bt709Decision = ResolveVideoSignalEnvelopePolicy(
+      bt709, QualifiedSdrRequest(bt709), GainEvidence, 1920, 1080, true, 18);
+  ASSERT_TRUE(bt709Decision.IsQualified());
+
+  // BT.601 matrix with BT.709 primaries: only the Y'CbCr coefficients change. The BT.601
+  // chroma coefficients are smaller, so the encoded RGB excursion shrinks.
+  auto matrixOnly = bt709;
+  matrixOnly.encoding.matrix = AVCOL_SPC_SMPTE170M;
+  const auto matrixDecision = ResolveVideoSignalEnvelopePolicy(
+      matrixOnly, QualifiedSdrRequest(matrixOnly), GainEvidence, 1920, 1080, true, 18);
+  ASSERT_TRUE(matrixDecision.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(matrixDecision.diagnostics.failure);
+  EXPECT_TRUE(matrixDecision.diagnostics.sourceMatrixQualified);
+  EXPECT_LT(matrixDecision.diagnostics.encodedRgb.maximum,
+            bt709Decision.diagnostics.encodedRgb.maximum);
+  EXPECT_EQ(matrixDecision.diagnostics.sourceGamutConversionGain.minimum, 0.0);
+  EXPECT_EQ(matrixDecision.diagnostics.sourceGamutConversionGain.maximum, 1.0);
+  EXPECT_FLOAT_EQ(matrixDecision.envelope.minimumLinearComponent, 0.0F);
+
+  for (const auto [primaries, matrix] :
+       {std::pair{AVCOL_PRI_SMPTE170M, AVCOL_SPC_SMPTE170M},
+        std::pair{AVCOL_PRI_BT470BG, AVCOL_SPC_BT470BG}})
+  {
+    const auto source = Bt601YuvSdrSource(primaries, matrix);
+    const auto decision = ResolveVideoSignalEnvelopePolicy(
+        source, QualifiedSdrRequest(source), GainEvidence, 1920, 1080, true, 18);
+    ASSERT_TRUE(decision.IsQualified())
+        << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+    EXPECT_EQ(decision.identity.kind, LinearSignalEnvelopePolicyKind::SDR_DIRECT_YUV_ONE_TO_ONE);
+    EXPECT_TRUE(decision.diagnostics.sourcePrimariesQualified);
+    EXPECT_TRUE(decision.diagnostics.sourceTransferQualified);
+    EXPECT_TRUE(decision.diagnostics.sourceGamutConversionEvaluated);
+    EXPECT_TRUE(decision.diagnostics.sourceGamutConversionValid);
+    EXPECT_EQ(decision.envelope.domain.primaries, GuiColorPrimaries::BT709);
+
+    const double encodedLinear =
+        std::pow(matrixDecision.diagnostics.encodedRgb.maximum, 2.4);
+    const auto gain = *ResolveLinearGamutConversionGain(primaries, AVCOL_PRI_BT709);
+    EXPECT_DOUBLE_EQ(decision.diagnostics.encodedRgb.maximum,
+                     matrixDecision.diagnostics.encodedRgb.maximum);
+    EXPECT_LT(decision.envelope.minimumLinearComponent, 0.0F);
+    EXPECT_FLOAT_EQ(decision.envelope.minimumLinearComponent,
+                    static_cast<float>(encodedLinear * gain.minimum));
+    EXPECT_FLOAT_EQ(decision.envelope.maximumLinearComponent,
+                    static_cast<float>(encodedLinear * gain.maximum));
+    EXPECT_TRUE(decision.envelope.IsAssociatedWith(18));
+  }
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, Bt601SdrToPqQualifiesInsideBt2020)
+{
+  for (const auto [primaries, matrix] :
+       {std::pair{AVCOL_PRI_SMPTE170M, AVCOL_SPC_SMPTE170M},
+        std::pair{AVCOL_PRI_BT470BG, AVCOL_SPC_BT470BG}})
+  {
+    const auto source = Bt601YuvSdrSource(primaries, matrix);
+    auto request = QualifiedSdrToPqRequest(source);
+    ASSERT_TRUE(IsSdrToPqReferenceWhiteProcessingQualified(request));
+    const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
+                                                           1080, true, 23);
+    ASSERT_TRUE(decision.IsQualified())
+        << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+    EXPECT_EQ(decision.identity.kind, LinearSignalEnvelopePolicyKind::SDR_TO_PQ_REFERENCE_WHITE);
+    EXPECT_EQ(decision.envelope.domain.primaries, GuiColorPrimaries::BT2020);
+    EXPECT_EQ(decision.diagnostics.sourceGamutConversionGain.minimum, 0.0);
+    EXPECT_FLOAT_EQ(decision.envelope.minimumLinearComponent, 0.0F);
+    EXPECT_GT(decision.envelope.maximumLinearComponent, 250.0F / 203.0F);
+  }
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, UnadmittedSdrColorimetryStillFailsClosed)
+{
+  auto wideGamut = YuvSdrSource();
+  wideGamut.encoding.primaries = AVCOL_PRI_BT2020;
+  auto decision = ResolveVideoSignalEnvelopePolicy(wideGamut, QualifiedSdrRequest(wideGamut),
+                                                   GainEvidence, 1920, 1080, true, 18);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.diagnostics.sourcePrimariesQualified);
+  EXPECT_EQ(decision.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::SOURCE_INTERVAL_INVALID);
+
+  auto gamma28 = Bt601YuvSdrSource(AVCOL_PRI_BT470BG, AVCOL_SPC_BT470BG);
+  gamma28.encoding.transfer = AVCOL_TRC_GAMMA28;
+  decision = ResolveVideoSignalEnvelopePolicy(gamma28, QualifiedSdrRequest(gamma28),
+                                              GainEvidence, 1920, 1080, true, 18);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.diagnostics.sourceTransferQualified);
 }
 } // namespace KODI::VIDEO

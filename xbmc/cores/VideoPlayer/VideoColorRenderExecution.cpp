@@ -153,8 +153,7 @@ bool IsSdrToPqReferenceWhiteProcessingQualified(const VideoColorRenderRequest& r
   const auto& intent = request.outputProcessingIntent;
   if (!intent || !intent->IsValid() || !source.IsStructurallyValid() ||
       source.classification != VideoSourceClassification::SDR ||
-      source.encoding.primaries != AVCOL_PRI_BT709 ||
-      source.encoding.transfer != AVCOL_TRC_BT709 ||
+      !HasLinearSdrRouteColorimetry(source) ||
       source.staticMetadata.masteringDisplay || source.staticMetadata.contentLight ||
       source.HasUsableDynamicMetadata() ||
       source.encoding.range == VideoColorRange::UNKNOWN ||
@@ -201,13 +200,11 @@ bool IsSdrToPqReferenceWhiteProcessingQualified(const VideoColorRenderRequest& r
       source.layout.packing.bitShift == 0 &&
       source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED &&
       source.layout.pixelStructure.alpha.presence == VideoSourceAlphaPresence::ABSENT;
+  // HasLinearSdrRouteColorimetry above already admitted the matrix for this organization.
   const bool sourceMatrixValid =
-      commonPackingValid &&
-      ((organization == VideoSourcePixelOrganization::YUV &&
-        source.encoding.matrix == AVCOL_SPC_BT709) ||
-       (organization == VideoSourcePixelOrganization::RGB &&
-        source.encoding.matrix == AVCOL_SPC_RGB &&
-        source.encoding.range == VideoColorRange::FULL));
+      commonPackingValid && (organization == VideoSourcePixelOrganization::YUV ||
+                             (organization == VideoSourcePixelOrganization::RGB &&
+                              source.encoding.range == VideoColorRange::FULL));
   const bool scanModeSupported = request.scanMode == SourceScanMode::PROGRESSIVE ||
                                  request.scanMode == SourceScanMode::INTERLACED;
   return sourceMatrixValid && scanModeSupported &&
