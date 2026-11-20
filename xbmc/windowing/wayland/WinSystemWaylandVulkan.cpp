@@ -9931,32 +9931,67 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
     const auto& target = presentation.preparing;
     const OutputPolicyGenerationIdentity candidatePolicy{outputPolicy->authorityIdentity,
                                                           outputPolicy->generation};
-    const bool exactCandidate =
-        intent.IsValid() && intent.desiredEncoding == OutputEncoding::SDR_BT709 &&
-        intent.desiredMode == VideoOutputMode::SDR &&
-        !intent.outputProcessingIntent && intent.outputPolicyAuthorityIdentity ==
-                                                outputPolicy->authorityIdentity &&
-        intent.outputPolicyGeneration == outputPolicy->generation &&
-        intent.presentationTargetGeneration.IsValid() && target &&
-        target->generation.IsValid() && target->identity.IsValid() &&
-        intent.presentationTargetGeneration == target->generation &&
-        intent.presentationTargetIdentity == target->identity &&
-        target->identity.surface == snapshot.surfaceIdentity &&
-        target->identity.drawable.value == drawableGeneration &&
-        target->identity.output.surfaceEncoding == OutputSurfaceEncoding::SDR &&
-        target->identity.output.primaries == OutputColorPrimaries::BT709 &&
-        target->identity.output.transfer == OutputColorTransfer::SDR &&
-        target->identity.output.targetEncoding == OutputEncoding::SDR_BT709 &&
-        outputPolicy->encoding == OutputSurfaceEncoding::SDR &&
-        outputPolicy->outputPrimaries == OutputColorPrimaries::BT709 && environment &&
-        environment->HasAuthoritativeGuiFacts() && environment->range &&
-        environment->guiReferenceWhiteNits &&
-        environment->displayGeneration == intent.displayPolicyGeneration &&
-        environment->settingsGeneration == intent.settingsPolicyGeneration &&
-        surfaceOwner && surfaceOwner->SurfaceIdentity() == snapshot.surfaceIdentity &&
-        runtime.VideoGraph();
-    if (!exactCandidate)
-      return fail("native_sdr_video_candidate_facts_invalid");
+    // Keep the original exact-candidate predicate order and requirements, but name its first
+    // failing operand. This is only reached while resolving a staged candidate; it does not
+    // relax admission or change which candidate facts are accepted.
+    if (!intent.IsValid())
+      return fail("native_sdr_video_candidate_intent_invalid");
+    if (intent.desiredEncoding != OutputEncoding::SDR_BT709)
+      return fail("native_sdr_video_candidate_encoding_mismatch");
+    if (intent.desiredMode != VideoOutputMode::SDR)
+      return fail("native_sdr_video_candidate_mode_mismatch");
+    if (intent.outputProcessingIntent)
+      return fail("native_sdr_video_candidate_processing_intent_present");
+    if (intent.outputPolicyAuthorityIdentity != outputPolicy->authorityIdentity)
+      return fail("native_sdr_video_candidate_policy_authority_mismatch");
+    if (intent.outputPolicyGeneration != outputPolicy->generation)
+      return fail("native_sdr_video_candidate_policy_generation_mismatch");
+    if (!intent.presentationTargetGeneration.IsValid())
+      return fail("native_sdr_video_candidate_intent_target_generation_invalid");
+    if (!target)
+      return fail("native_sdr_video_candidate_preparing_target_absent");
+    if (!target->generation.IsValid())
+      return fail("native_sdr_video_candidate_preparing_generation_invalid");
+    if (!target->identity.IsValid())
+      return fail("native_sdr_video_candidate_preparing_identity_invalid");
+    if (intent.presentationTargetGeneration != target->generation)
+      return fail("native_sdr_video_candidate_target_generation_mismatch");
+    if (intent.presentationTargetIdentity != target->identity)
+      return fail("native_sdr_video_candidate_target_identity_mismatch");
+    if (target->identity.surface != snapshot.surfaceIdentity)
+      return fail("native_sdr_video_candidate_surface_mismatch");
+    if (target->identity.drawable.value != drawableGeneration)
+      return fail("native_sdr_video_candidate_drawable_mismatch");
+    if (target->identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR)
+      return fail("native_sdr_video_candidate_surface_encoding_mismatch");
+    if (target->identity.output.primaries != OutputColorPrimaries::BT709)
+      return fail("native_sdr_video_candidate_primaries_mismatch");
+    if (target->identity.output.transfer != OutputColorTransfer::SDR)
+      return fail("native_sdr_video_candidate_transfer_mismatch");
+    if (target->identity.output.targetEncoding != OutputEncoding::SDR_BT709)
+      return fail("native_sdr_video_candidate_target_encoding_mismatch");
+    if (outputPolicy->encoding != OutputSurfaceEncoding::SDR)
+      return fail("native_sdr_video_candidate_output_policy_encoding_mismatch");
+    if (outputPolicy->outputPrimaries != OutputColorPrimaries::BT709)
+      return fail("native_sdr_video_candidate_output_policy_primaries_mismatch");
+    if (!environment)
+      return fail("native_sdr_video_candidate_environment_absent");
+    if (!environment->HasAuthoritativeGuiFacts())
+      return fail("native_sdr_video_candidate_environment_gui_facts_unqualified");
+    if (!environment->range)
+      return fail("native_sdr_video_candidate_environment_range_absent");
+    if (!environment->guiReferenceWhiteNits)
+      return fail("native_sdr_video_candidate_environment_reference_white_absent");
+    if (environment->displayGeneration != intent.displayPolicyGeneration)
+      return fail("native_sdr_video_candidate_display_generation_mismatch");
+    if (environment->settingsGeneration != intent.settingsPolicyGeneration)
+      return fail("native_sdr_video_candidate_settings_generation_mismatch");
+    if (!surfaceOwner)
+      return fail("native_sdr_video_candidate_surface_owner_absent");
+    if (surfaceOwner->SurfaceIdentity() != snapshot.surfaceIdentity)
+      return fail("native_sdr_video_candidate_surface_owner_mismatch");
+    if (!runtime.VideoGraph())
+      return fail("native_sdr_video_candidate_video_graph_absent");
 
     const auto domainContract =
         ExpectedVideoGuiDomainContract(intent.desiredEncoding, intent.desiredMode);
@@ -11389,9 +11424,49 @@ CWinSystemWaylandVulkan::EvaluateCandidateBuildReadiness(
   // preparation intent is its candidate's own preparation authority: the candidate realizes the
   // intent's exact PREPARING target and is armed only by the correlation of its own request.
   // Waiting for collector facts there waits on pictures the active runtime stops accepting once
-  // the stream has changed under it, so a file switch never builds the candidate.
+  // the stream has changed under it, so a file switch never builds the candidate. For native SDR,
+  // first require that the source retry still names a live PREPARING target. An environment
+  // refresh can retire the old target while the retained picture's earlier preparation request is
+  // consumed; do not build from that stale recipe and latch a permanent output-resolution failure.
+  // The normal retained-picture retry publishes the next exact target.
   if (desired.videoOutputPreparationIntent && desired.videoOutputPreparationIntent->IsValid())
+  {
+    const auto& intent = *desired.videoOutputPreparationIntent;
+    const auto intentDomain =
+        ExpectedVideoGuiDomainContract(intent.desiredEncoding, intent.desiredMode);
+    if (intentDomain && !intentDomain->imageDescriptionResourceRequired &&
+        intent.desiredEncoding == OutputEncoding::SDR_BT709 &&
+        intent.desiredMode == VideoOutputMode::SDR)
+    {
+      const auto presentation = GetPresentationTargetAuthority().Snapshot();
+      const auto& target = presentation.preparing;
+      const bool exactPreparingTarget =
+          target && target->lifecycle == PresentationTargetLifecycle::PREPARING &&
+          target->useAdmission == PresentationTargetUseAdmission::CLOSED &&
+          target->generation == intent.presentationTargetGeneration &&
+          target->identity == intent.presentationTargetIdentity &&
+          snapshot.geometry.drawableGeneration &&
+          target->identity.surface == snapshot.surfaceIdentity &&
+          target->identity.drawable == *snapshot.geometry.drawableGeneration &&
+          target->identity.output.surfaceEncoding == intentDomain->surfaceEncoding &&
+          target->identity.output.primaries == intentDomain->primaries &&
+          target->identity.output.transfer == intentDomain->transfer &&
+          target->identity.output.targetEncoding == intentDomain->targetEncoding &&
+          desired.outputPolicy.IsValid() &&
+          intent.outputPolicyAuthorityIdentity == desired.outputPolicy.authorityIdentity &&
+          intent.outputPolicyGeneration == desired.outputPolicy.generation &&
+          desired.runtimeOutputRequest && desired.runtimeOutputRequest->IsValid() &&
+          desired.runtimeOutputRequest->domain == RuntimeOutputDomain::SDR &&
+          desired.runtimeOutputRequest->participants == RuntimeOutputParticipants::VIDEO_GUI &&
+          desired.outputEnvironment.Identity().IsValid() &&
+          desired.outputEnvironment.HasAuthoritativeGuiFacts() &&
+          desired.outputEnvironment.displayGeneration == intent.displayPolicyGeneration &&
+          desired.outputEnvironment.settingsGeneration == intent.settingsPolicyGeneration;
+      if (!exactPreparingTarget)
+        return CandidateBuildReadiness::WAITING;
+    }
     return CandidateBuildReadiness::READY;
+  }
 
   const auto& authority = GetVideoOutputPreparationAuthority();
   const auto componentMask =
