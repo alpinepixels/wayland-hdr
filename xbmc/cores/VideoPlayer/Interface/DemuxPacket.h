@@ -56,6 +56,11 @@ extern "C"
     //! @brief True when a decoder recreated before this packet may begin convergence here.
     bool m_recoveryBoundary{false};
 
+    //! @brief True when the demuxer that produced this packet classified m_recoveryBoundary.
+    //! Sources that cannot (inputstream add-ons deliver packets without keyframe information)
+    //! leave it false, so a wait for a boundary knows none will be marked.
+    bool m_recoveryBoundaryClassified{false};
+
     //! @brief True when this packet is being replayed into a recreated decoder.
     bool m_recoveryReplay{false};
 

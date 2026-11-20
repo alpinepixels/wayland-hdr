@@ -648,17 +648,33 @@ void CVideoPlayerVideo::Process()
 
       if (m_recovery.IsWaitingForBoundary())
       {
-        if (!pPacket->m_recoveryBoundary)
+        if (!pPacket->m_recoveryBoundaryClassified)
+        {
+          // This packet's source does not classify boundaries (inputstream add-ons deliver
+          // packets without keyframe information), so no packet from it will ever satisfy the
+          // wait: discarding until one does dropped every packet and froze the picture after a
+          // seek. Such a source resumes at its own sync point after a seek, so converge from
+          // this packet, as decoding did before boundary recovery existed.
+          CLog::Log(LOGWARNING,
+                    "VIDEORECOVERY boundary unavailable epoch={} discardedPackets={} pts={:.3f} "
+                    "reason=SOURCE_UNCLASSIFIED",
+                    m_pictureEpoch, m_recovery.DiscardedPacketCount(), pPacket->pts);
+
+          m_recovery.BeginConvergence();
+        }
+        else if (!pPacket->m_recoveryBoundary)
         {
           m_recovery.DiscardDependentPacket();
           continue;
         }
+        else
+        {
+          CLog::Log(LOGWARNING,
+                    "VIDEORECOVERY boundary acquired epoch={} discardedPackets={} pts={:.3f}",
+                    m_pictureEpoch, m_recovery.DiscardedPacketCount(), pPacket->pts);
 
-        CLog::Log(LOGWARNING,
-                  "VIDEORECOVERY boundary acquired epoch={} discardedPackets={} pts={:.3f}",
-                  m_pictureEpoch, m_recovery.DiscardedPacketCount(), pPacket->pts);
-
-        m_recovery.BeginConvergence();
+          m_recovery.BeginConvergence();
+        }
       }
 
       if (m_stalled)

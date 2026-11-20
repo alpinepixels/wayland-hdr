@@ -1264,6 +1264,7 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
               stream->codecpar->extradata, stream->codecpar->extradata_size);
 
           pPacket->m_recoveryBoundary = containerKey || bitstreamBoundary;
+          pPacket->m_recoveryBoundaryClassified = true;
 
           if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
           {
