@@ -702,6 +702,10 @@ TEST(LibplaceboSourceFrameBuilderTest, StaticMetadataMapsButDynamicAndDolbyVisio
 {
   ImportedSlot fixture;
   fixture.request.source.staticMetadata.contentLight = VideoContentLightMetadata{1000, 400};
+  VideoMasteringDisplayMetadata mastering;
+  mastering.luminance = VideoMasteringDisplayLuminance{
+      VideoColorRational{1, 10000}, VideoColorRational{1000, 1}};
+  fixture.request.source.staticMetadata.masteringDisplay = mastering;
   auto borrowed = fixture.Borrow();
   ASSERT_TRUE(borrowed.IsAccepted());
 
@@ -710,6 +714,8 @@ TEST(LibplaceboSourceFrameBuilderTest, StaticMetadataMapsButDynamicAndDolbyVisio
 
   ASSERT_TRUE(result.IsSuccess());
   const auto& frame = result.prepared->Frames().front().Frame();
+  EXPECT_FLOAT_EQ(frame.color.hdr.min_luma, 0.0001F);
+  EXPECT_FLOAT_EQ(frame.color.hdr.max_luma, 1000.0F);
   EXPECT_EQ(frame.color.hdr.max_cll, 1000.0F);
   EXPECT_EQ(frame.color.hdr.max_fall, 400.0F);
   EXPECT_EQ(frame.repr.dovi, nullptr);

@@ -54,6 +54,7 @@ const char* OperationStatusName(LibplaceboOperationStatus status) noexcept
   {
     case SUCCESS: return "SUCCESS";
     case RETRY_LATER: return "RETRY_LATER";
+    case CPU_BUSY: return "CPU_BUSY";
     case UNSUPPORTED: return "UNSUPPORTED";
     case INVALID_REQUEST: return "INVALID_REQUEST";
     case STALE_CONTEXT: return "STALE_CONTEXT";

@@ -3,6 +3,8 @@
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
+#include <new>
+#include <stdexcept>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -483,9 +485,28 @@ LibplaceboRenderTargetStatus LibplaceboRenderTargetResource::ReservePresentation
   if (std::any_of(m_presenterUses.begin(), m_presenterUses.end(),
                   [&](const auto& item) { return item.identity == use; }))
     return LibplaceboRenderTargetStatus::INVALID_STATE;
+  try
+  {
+    // Do not change the target content state until the exact use has been
+    // recorded. In particular, this method is called from noexcept provider
+    // acquisition and must leave the target untouched on allocation failure.
+    if (m_failNextPresenterUseRegistrationForTesting)
+    {
+      m_failNextPresenterUseRegistrationForTesting = false;
+      throw std::bad_alloc{};
+    }
+    m_presenterUses.push_back({use, RendererPresentationUseLifecycle::PROVISIONAL,
+                               RendererCompletionState::PENDING});
+  }
+  catch (const std::bad_alloc&)
+  {
+    return LibplaceboRenderTargetStatus::UNAVAILABLE;
+  }
+  catch (const std::length_error&)
+  {
+    return LibplaceboRenderTargetStatus::UNAVAILABLE;
+  }
   m_content->lifecycle = RenderTargetContentLifecycle::PRESENTATION_RESERVED;
-  m_presenterUses.push_back({use, RendererPresentationUseLifecycle::PROVISIONAL,
-                             RendererCompletionState::PENDING});
   return LibplaceboRenderTargetStatus::SUCCESS;
 }
 

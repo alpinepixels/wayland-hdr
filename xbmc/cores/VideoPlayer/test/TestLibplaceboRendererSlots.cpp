@@ -7,6 +7,10 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 
 #include <type_traits>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -81,6 +85,8 @@ public:
     imported.planes.clear();
     imported.images.clear();
     imported.retirement = LibplaceboImportedResourceRetirementObligation::NONE;
+    if (retireHook)
+      retireHook();
     return LibplaceboOperationStatus::SUCCESS;
   }
 
@@ -89,6 +95,7 @@ public:
   LibplaceboOperationStatus issueStatus{LibplaceboOperationStatus::SUCCESS};
   bool issueOccurred{true};
   std::vector<int>* events{};
+  std::function<void()> retireHook;
 };
 
 class CTrackingCompletionProvider final : public IRendererCompletionProvider
@@ -242,7 +249,7 @@ TEST(LibplaceboRendererSlotsTest, RetainedExecutionSurvivesDecoderStagingCleanup
       RendererSlotStageStatus::ACCEPTED);
 
   RendererSlotHandle stagedSlot;
-  const auto* staged =
+  const auto staged =
       slots.FindStagedSubmission(
           *resources.primary.primaryHandle,
           Context(),
@@ -262,13 +269,13 @@ TEST(LibplaceboRendererSlotsTest, RetainedExecutionSurvivesDecoderStagingCleanup
       resources.presentationIdentity.timelineGeneration);
 
   RendererSlotHandle retainedSlot;
-  const auto* retained =
+  auto retained =
       slots.FindRetainedExecution(
           *resources.primary.primaryHandle,
           Context(),
           &retainedSlot);
 
-  ASSERT_NE(retained, nullptr);
+  ASSERT_TRUE(retained);
   EXPECT_EQ(retainedSlot, reservation.handle);
   ASSERT_NE(retained->Identity(), nullptr);
   ASSERT_NE(retained->Handle(), nullptr);
@@ -300,7 +307,7 @@ TEST(LibplaceboRendererSlotsTest, RetainedExecutionSurvivesDecoderStagingCleanup
           Context(),
           &retainedSlot);
 
-  ASSERT_NE(retained, nullptr);
+  ASSERT_TRUE(retained);
   EXPECT_EQ(retainedSlot, reservation.handle);
   ASSERT_NE(retained->Handle(), nullptr);
   EXPECT_EQ(*retained->Handle(), *resources.primary.primaryHandle);
@@ -320,11 +327,7 @@ TEST(LibplaceboRendererSlotsTest, RetainedExecutionSurvivesDecoderStagingCleanup
           Context()),
       RendererSlotTransitionStatus::ACCEPTED);
 
-  EXPECT_EQ(
-      slots.FindRetainedExecution(
-          *resources.primary.primaryHandle,
-          Context()),
-      nullptr);
+  EXPECT_FALSE(slots.FindRetainedExecution(*resources.primary.primaryHandle, Context()));
 
   EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
 }
@@ -370,10 +373,123 @@ TEST(LibplaceboRendererSlotsTest, SlotReuseCannotRetainStaleEnhancementFacts)
   ASSERT_EQ(slots.StageSubmission(second.handle, secondResources.primary, Context(), secondPicture,
                                   KODI::VIDEO::QualifiedVideoExecution::Process(secondColor)),
             RendererSlotStageStatus::ACCEPTED);
-  const auto* staged =
+  const auto staged =
       slots.FindStagedSubmission(*secondResources.primary.primaryHandle, Context());
   ASSERT_NE(staged, nullptr);
   EXPECT_FALSE(staged->execution.contributors.enhancement);
+}
+
+TEST(LibplaceboRendererSlotsTest, StagedReaderLeaseSurvivesClearAndGenerationReuse)
+{
+  CLibplaceboRendererSlots slots(1);
+  const auto firstResources = SinglePrimary(17, 53);
+  const auto firstSlot = slots.ReserveCurrentExecution(firstResources, Context());
+  ASSERT_TRUE(firstSlot.IsAccepted());
+  VideoPicture firstPicture;
+  firstPicture.identity = firstResources.presentationIdentity;
+  KODI::VIDEO::VideoColorRenderRequest firstColor;
+  firstColor.identity = firstPicture.identity;
+  firstColor.handle = *firstResources.primary.primaryHandle;
+  firstColor.rendererGeneration = 1;
+  firstColor.rendererExecutionGeneration = 1;
+  firstColor.displayGeneration = 1;
+  firstColor.settingsGeneration = 1;
+  ASSERT_EQ(slots.StageSubmission(firstSlot.handle, firstResources.primary, Context(), firstPicture,
+                                  firstColor),
+            RendererSlotStageStatus::ACCEPTED);
+
+  const auto readerLease =
+      slots.FindStagedSubmission(*firstResources.primary.primaryHandle, Context());
+  ASSERT_TRUE(readerLease);
+  ASSERT_TRUE(readerLease->picture);
+  ASSERT_EQ(readerLease->picture->identity, firstResources.presentationIdentity);
+
+  std::mutex barrierMutex;
+  std::condition_variable barrier;
+  bool clearRequested{false};
+  bool clearCompleted{false};
+  bool reuseSucceeded{false};
+  std::thread retirer([&]
+  {
+    {
+      std::unique_lock lock(barrierMutex);
+      barrier.wait(lock, [&] { return clearRequested; });
+    }
+    slots.ClearStagedSubmission(firstSlot.handle, Context());
+    const bool retired =
+        slots.Retire(firstSlot.handle, Context()) == RendererSlotTransitionStatus::ACCEPTED &&
+        slots.TerminalizeResource(firstSlot.handle, firstResources.primary, Context()) ==
+            RendererSlotTransitionStatus::ACCEPTED;
+    const auto nextResources = SinglePrimary(18, 54);
+    const auto nextSlot = retired ? slots.ReserveCurrentExecution(nextResources, Context())
+                                  : RendererSlotAcquireResult{};
+    bool stagedNext{false};
+    if (nextSlot.IsAccepted())
+    {
+      VideoPicture nextPicture;
+      nextPicture.identity = nextResources.presentationIdentity;
+      auto nextColor = firstColor;
+      nextColor.identity = nextPicture.identity;
+      nextColor.handle = *nextResources.primary.primaryHandle;
+      stagedNext = slots.StageSubmission(nextSlot.handle, nextResources.primary, Context(),
+                                         nextPicture, nextColor) ==
+                   RendererSlotStageStatus::ACCEPTED;
+    }
+    {
+      std::lock_guard lock(barrierMutex);
+      reuseSucceeded = stagedNext;
+      clearCompleted = true;
+    }
+    barrier.notify_all();
+  });
+
+  {
+    std::lock_guard lock(barrierMutex);
+    clearRequested = true;
+  }
+  barrier.notify_all();
+  {
+    std::unique_lock lock(barrierMutex);
+    barrier.wait(lock, [&] { return clearCompleted; });
+  }
+  retirer.join();
+
+  // The exact old payload remains alive for its reader and cannot be rebound
+  // to the newer incarnation occupying the same table index.
+  EXPECT_EQ(readerLease->picture->identity, firstResources.presentationIdentity);
+  EXPECT_TRUE(reuseSucceeded);
+  const auto nextResources = SinglePrimary(18, 54);
+  const auto current =
+      slots.FindStagedSubmission(*nextResources.primary.primaryHandle, Context());
+  ASSERT_TRUE(current);
+  EXPECT_EQ(current->picture->identity, PresentationIdentity(18));
+}
+
+TEST(LibplaceboRendererSlotsTest, ImportRetirementCallbackRunsOutsideMetadataLock)
+{
+  CLibplaceboRendererSlots slots(1);
+  const auto resources = SinglePrimary();
+  const auto reservation = slots.ReserveCurrentExecution(resources, Context());
+  ASSERT_TRUE(reservation.IsAccepted());
+
+  auto imported = Imported(resources.primary);
+  CTrackingImporter importer;
+  const auto backend = Backend();
+  ASSERT_EQ(slots.AttachImportedResource(reservation.handle, resources.primary, Context(), imported,
+                                         importer, backend),
+            RendererSlotImportStatus::ACCEPTED);
+  ASSERT_EQ(slots.Retire(reservation.handle, Context()),
+            RendererSlotTransitionStatus::ACCEPTED);
+
+  std::optional<RendererSlotSnapshot> callbackSnapshot;
+  importer.retireHook = [&]
+  { callbackSnapshot = slots.Snapshot(reservation.handle); };
+  EXPECT_EQ(slots.RetireImportedResource(reservation.handle, resources.primary, backend, importer),
+            RendererSlotTransitionStatus::ACCEPTED);
+  ASSERT_TRUE(callbackSnapshot);
+  ASSERT_EQ(callbackSnapshot->resourceStates.size(), 1U);
+  EXPECT_TRUE(callbackSnapshot->resourceStates.front().importedImages.empty());
+  EXPECT_FALSE(slots.Snapshot(reservation.handle).has_value());
 }
 
 
@@ -431,7 +547,8 @@ TEST(LibplaceboRendererSlotsTest, StagedSubmissionRemainsBoundToExactSlotContext
   EXPECT_EQ(slots.StageSubmission(reservation.handle, resources.primary, Context(), picture, color),
             RendererSlotStageStatus::ACCEPTED);
   RendererSlotHandle stagedSlot;
-  const auto* staged = slots.FindStagedSubmission(*resources.primary.primaryHandle, Context(), &stagedSlot);
+  const auto staged =
+      slots.FindStagedSubmission(*resources.primary.primaryHandle, Context(), &stagedSlot);
   ASSERT_NE(staged, nullptr);
   ASSERT_NE(staged->picture, nullptr);
   EXPECT_EQ(stagedSlot, reservation.handle);
