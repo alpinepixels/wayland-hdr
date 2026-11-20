@@ -319,7 +319,7 @@ TEST(LibplaceboFelQ1DiagnosticTest,
   EXPECT_GT(result.a1b.differentSamples, 0U);
   EXPECT_EQ(result.a1b.sampleCount, 16U);
   EXPECT_EQ(result.a1.nonFiniteSamples, 0U);
-  EXPECT_EQ(result.conclusion, "RPU_RESIDUAL_PIXEL_EFFECT_CONFIRMED");
+  EXPECT_STREQ(result.conclusion, "RPU_RESIDUAL_PIXEL_EFFECT_CONFIRMED");
   ASSERT_FALSE(g_eventOrder.empty());
   EXPECT_EQ(g_eventOrder.front(), "begin");
   EXPECT_EQ(g_eventOrder.size(), 15U);

@@ -569,6 +569,7 @@ TEST(TestGUIWindowTransition, ShutdownCancelsDeferredActivationWithoutStaleRepla
 
   auto* source = new CTestAnimatedWindow(5300);
   auto* target = new CTestAnimatedWindow(5301);
+  const int targetId = target->GetID();
   ASSERT_TRUE(manager.Add(source));
   ASSERT_TRUE(manager.Add(target));
   manager.ActivateWindow(5300);
@@ -579,5 +580,6 @@ TEST(TestGUIWindowTransition, ShutdownCancelsDeferredActivationWithoutStaleRepla
   manager.Remove(5301);
   manager.DeInitialize();
   manager.FrameMove();
-  EXPECT_FALSE(target->Activated());
+  EXPECT_NE(manager.GetActiveWindow(), targetId);
+  EXPECT_EQ(manager.GetWindow(targetId), nullptr);
 }

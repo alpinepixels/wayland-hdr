@@ -1131,6 +1131,14 @@ AEAudioFormat PcmPoolFormat(unsigned int frames, unsigned int sampleRate = 48000
   return format;
 }
 
+TEST(TestActiveAESinkPassthrough, StateMachineSelfTriggerStartsDisabled)
+{
+  CEvent event;
+  CTestActiveAESink sink(&event);
+
+  EXPECT_FALSE(sink.HasSelfTriggerForTest());
+}
+
 TEST(TestActiveAESinkPassthrough, SourceDescriptorIsStampedAtFreshOrdinal)
 {
   CTestActiveAE activeAE;

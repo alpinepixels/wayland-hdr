@@ -15,8 +15,8 @@ namespace
 VkPhysicalDevice g_physical = reinterpret_cast<VkPhysicalDevice>(0x11);
 VkDevice g_device = reinterpret_cast<VkDevice>(0x22);
 VkQueue g_queue = reinterpret_cast<VkQueue>(0x33);
-VkDeviceCreateInfo g_createInfo{};
 uint32_t g_queueInfoCount{};
+uint32_t g_queueFamilyIndices[2]{};
 uint32_t g_destroyCount{};
 bool g_swapchain{true};
 bool g_externalMemoryFd{};
@@ -147,8 +147,9 @@ VKAPI_ATTR VkResult VKAPI_CALL Create(VkPhysicalDevice,
                                       const VkAllocationCallbacks*,
                                       VkDevice* device)
 {
-  g_createInfo = *info;
   g_queueInfoCount = info->queueCreateInfoCount;
+  for (uint32_t i = 0; i < std::min(g_queueInfoCount, 2U); ++i)
+    g_queueFamilyIndices[i] = info->pQueueCreateInfos[i].queueFamilyIndex;
   const auto* enabledFeatures = static_cast<const VkPhysicalDeviceFeatures2*>(info->pNext);
   const auto* enabled12 =
       static_cast<const VkPhysicalDeviceVulkan12Features*>(enabledFeatures->pNext);
@@ -234,6 +235,9 @@ protected:
     g_selectedApiVersion = VK_API_VERSION_1_3;
     g_enabledDynamic = {};
     g_enabledSwapchainMaintenance = {};
+    g_queueInfoCount = 0;
+    g_queueFamilyIndices[0] = 0;
+    g_queueFamilyIndices[1] = 0;
     g_queue = reinterpret_cast<VkQueue>(0x33);
     g_waitIdleResult = VK_SUCCESS;
     g_waitIdleCalls = 0;
@@ -400,8 +404,7 @@ TEST_F(VulkanDeviceTest, SplitCreatesTwoDistinctQueueInfos)
   ASSERT_TRUE(result.device);
   EXPECT_EQ(result.status, VulkanDeviceStatus::SUCCESS_SPLIT_GRAPHICS_PRESENT);
   EXPECT_EQ(g_queueInfoCount, 2U);
-  EXPECT_NE(g_createInfo.pQueueCreateInfos[0].queueFamilyIndex,
-            g_createInfo.pQueueCreateInfos[1].queueFamilyIndex);
+  EXPECT_NE(g_queueFamilyIndices[0], g_queueFamilyIndices[1]);
 }
 
 TEST_F(VulkanDeviceTest, MissingLibplaceboFeatureFailsBeforeDeviceCreation)

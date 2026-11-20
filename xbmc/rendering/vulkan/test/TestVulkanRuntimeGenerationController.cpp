@@ -1188,12 +1188,20 @@ public:
     const auto correlation = runtime.OutputTransitionProvenance();
     if (!correlation)
       return nullptr;
+    return FindOutputOwnerBinding(runtime.OwnerInstanceIdentity(), runtime.Generation(),
+                                  *correlation);
+  }
+
+  const TestOutputOwnerBinding* FindOutputOwnerBinding(
+      KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner,
+      uint64_t runtimeGeneration,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) const noexcept
+  {
     const auto found = std::find_if(outputOwnerBindings.begin(), outputOwnerBindings.end(),
-                                    [&runtime, &correlation](const auto& binding)
+                                    [runtimeOwner, runtimeGeneration, correlation](const auto& binding)
     {
-      return binding.runtime == &runtime && binding.correlation == *correlation &&
-             binding.runtimeOwner == runtime.OwnerInstanceIdentity() &&
-             binding.runtimeGeneration == runtime.Generation();
+      return binding.correlation == correlation && binding.runtimeOwner == runtimeOwner &&
+             binding.runtimeGeneration == runtimeGeneration;
     });
     return found == outputOwnerBindings.end() ? nullptr : &*found;
   }
@@ -3255,7 +3263,6 @@ class FractionalScaleNativeGraphRuntimeHost final : public NativeGraphRuntimeHos
 {
 public:
   Actor::Protocol protocol{"VulkanWaylandRuntimeGenerationTest"};
-  TEST::NativeGraphState nativeState;
   KODI::WINDOWING::PresentationGeneration presentationGeneration{2};
   KODI::WINDOWING::PresentationDrawableGeneration waylandDrawableGeneration{2};
   CSizeInt logicalExtent{2259, 1271};
@@ -3305,11 +3312,22 @@ public:
       VulkanRuntimeBundle* predecessor) noexcept override
   {
     builtDrawableGenerations.push_back(snapshot.drawableGeneration.value);
-    TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{nativeState};
-    nativeState.surfaceExtent = snapshot.guiExtent;
-    nativeState.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
-    return VulkanNativeRuntimeBuilder::CreateFromRecipe(
+    builtEnvironmentIdentities.push_back(candidateRecipe.outputEnvironment.Identity());
+    builtTransitionCorrelations.push_back(candidateRecipe.outputTransitionCorrelation);
+    states.emplace_back(std::make_unique<TEST::NativeGraphState>());
+    auto& candidateState = *states.back();
+    candidateState.surfaceExtent = snapshot.guiExtent;
+    candidateState.draw.maxImageExtent =
+        {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
+    TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{candidateState};
+    auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
         candidateRecipe, snapshot, TEST::GuiOnlyOutputResolver(), TEST::NativeApis(), predecessor);
+    lastBuilderStatus = result.status;
+    lastOutputRealization = result.outputRealization;
+    lastBuiltCandidate = result.bundle.get();
+    if (result.Succeeded() && result.bundle)
+      runtimeNativeGraphStates.push_back({result.bundle.get(), &candidateState});
+    return result;
   }
 };
 
@@ -3393,13 +3411,23 @@ TEST_F(VulkanWaylandFractionalScaleRuntimeIntegrationTest,
       replacement->WaylandTarget()->Target().Swapchain()->Swapchain();
   EXPECT_NE(successorSwapchain, VK_NULL_HANDLE);
   EXPECT_NE(successorSwapchain, initialSwapchain);
-  EXPECT_EQ(host.nativeState.instanceCreates, 1U);
-  EXPECT_EQ(host.nativeState.deviceCreates, 1U);
-  EXPECT_EQ(host.nativeState.surfaceCreates, 1U);
-  ASSERT_EQ(host.nativeState.createdSwapchains.size(), 2U);
-  ASSERT_EQ(host.nativeState.oldSwapchains.size(), 2U);
-  EXPECT_EQ(host.nativeState.oldSwapchains[0], VK_NULL_HANDLE);
-  EXPECT_EQ(host.nativeState.oldSwapchains[1], initialSwapchain);
+  const auto* const initialNativeState = host.NativeGraphStateFor(*initialRuntime);
+  const auto* const replacementNativeState = host.NativeGraphStateFor(*replacement);
+  ASSERT_NE(initialNativeState, nullptr);
+  ASSERT_NE(replacementNativeState, nullptr);
+  EXPECT_NE(initialNativeState, replacementNativeState);
+  EXPECT_EQ(initialNativeState->instanceCreates, 1U);
+  EXPECT_EQ(initialNativeState->deviceCreates, 1U);
+  EXPECT_EQ(initialNativeState->surfaceCreates, 1U);
+  ASSERT_EQ(initialNativeState->createdSwapchains.size(), 1U);
+  ASSERT_EQ(initialNativeState->oldSwapchains.size(), 1U);
+  EXPECT_EQ(initialNativeState->oldSwapchains[0], VK_NULL_HANDLE);
+  EXPECT_EQ(replacementNativeState->instanceCreates, 0U);
+  EXPECT_EQ(replacementNativeState->deviceCreates, 0U);
+  EXPECT_EQ(replacementNativeState->surfaceCreates, 0U);
+  ASSERT_EQ(replacementNativeState->createdSwapchains.size(), 1U);
+  ASSERT_EQ(replacementNativeState->oldSwapchains.size(), 1U);
+  EXPECT_EQ(replacementNativeState->oldSwapchains[0], initialSwapchain);
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest, InitialPublicationUsesRealBundleAndHidesCandidateUntilActive)
@@ -4901,6 +4929,10 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
             VulkanRuntimeGenerationController::ActivationTransactionPhase::COMMITTING);
   auto* const committedCandidate = host.preparedCandidate;
   ASSERT_NE(committedCandidate, nullptr);
+  const auto committedCandidateOwner = committedCandidate->OwnerInstanceIdentity();
+  const uint64_t committedCandidateGeneration = committedCandidate->Generation();
+  const auto committedCandidateCorrelation = committedCandidate->OutputTransitionProvenance();
+  ASSERT_TRUE(committedCandidateCorrelation);
   ASSERT_TRUE(committedCandidate->OutputEnvironment());
   EXPECT_EQ(committedCandidate->OutputEnvironment()->Identity(),
             (KODI::VIDEO::OutputEnvironmentIdentity{1, 2}));
@@ -4972,13 +5004,13 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
             (std::vector<std::optional<KODI::VIDEO::OutputTransitionCorrelation>>{
                 std::nullopt, e2.outputTransitionCorrelation,
                 host.recipe.outputTransitionCorrelation}));
-  const auto* committedOwnerBinding = host.FindOutputOwnerBinding(*committedCandidate);
+  const auto* committedOwnerBinding = host.FindOutputOwnerBinding(
+      committedCandidateOwner, committedCandidateGeneration, *committedCandidateCorrelation);
+  EXPECT_NE(committedOwnerBinding, nullptr);
   EXPECT_EQ(std::count(host.retired.begin(), host.retired.end(), committedCandidate), 1)
       << "active=" << controller.IsActive()
-      << " runtimeState=" << static_cast<int>(committedCandidate->State())
-      << " localQuiescent=" << committedCandidate->IsLocallyQuiescent()
-      << " candidateDescriptionTerminal="
-      << committedCandidate->IsCandidateImageDescriptionRetirementTerminal()
+      << " committedOwner=" << committedCandidateOwner.value
+      << " committedGeneration=" << committedCandidateGeneration
       << " ownerLifecycle="
       << (committedOwnerBinding ? static_cast<int>(committedOwnerBinding->lifecycle) : -1)
       << " ownerProgressCalls=" << host.retiredResourceProgressCalls;

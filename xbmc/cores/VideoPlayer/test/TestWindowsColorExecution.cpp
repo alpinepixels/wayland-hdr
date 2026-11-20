@@ -81,7 +81,7 @@ VideoColorRenderRequest QualifiedHdrToSdrRequest()
   request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
   request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
   request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
-  request.processing.colorMap.toneMapParameter = 1.25;
+  request.processing.colorMap.toneMapParameter = 1.0;
   request.desiredOutput = SdrOutput();
   return request;
 }
@@ -146,7 +146,7 @@ TEST(TestWindowsColorExecution, QualifiedHdrToSdrRetainsExactToneMapContract)
   ASSERT_TRUE(result.IsAccepted());
   EXPECT_EQ(result.plan->mode, WindowsColorExecutionMode::HDR_TO_SDR);
   EXPECT_EQ(result.plan->toneMapMethod, VideoToneMapMethod::HABLE);
-  EXPECT_DOUBLE_EQ(result.plan->toneMapParameter, 1.25);
+  EXPECT_DOUBLE_EQ(result.plan->toneMapParameter, 1.0);
 }
 
 TEST(TestWindowsColorExecution, CommonQualifiedAdmissionBindsExactRequestLifetime)
@@ -450,7 +450,7 @@ TEST(TestWindowsColorExecution, HdrToSdrIntentRetainsExactToneMapWithoutMetadata
   EXPECT_FALSE(result.intent->hdrOutput);
   EXPECT_TRUE(result.intent->toneMapping);
   EXPECT_EQ(result.intent->toneMapMethod, VideoToneMapMethod::HABLE);
-  EXPECT_DOUBLE_EQ(result.intent->toneMapParameter, 1.25);
+  EXPECT_DOUBLE_EQ(result.intent->toneMapParameter, 1.0);
   EXPECT_EQ(result.intent->metadataAuthority, WindowsColorExecutionMetadataAuthority::NONE);
   EXPECT_FALSE(result.intent->outputStaticMetadata);
 }

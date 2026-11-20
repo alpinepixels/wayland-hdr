@@ -77,8 +77,9 @@ uint64_t MeasureRecorderCalls(bool enabled, const std::string& path)
     for (uint64_t i = 0; i < count; ++i)
     {
       const auto kind = i % components.size();
+      const auto eventKind = i % events.size();
       KODI::UTILS::RecordFlightEvent(
-          components[kind], events[kind], static_cast<uint16_t>(i % 5),
+          components[kind], events[eventKind], static_cast<uint16_t>(i % 5),
           static_cast<uint16_t>(kind),
           {i, i % 163, 3, i % 7, i % 19, i * 2, i * 3, i * 5,
            i % 11, i % 13, i % 17, i % 23});

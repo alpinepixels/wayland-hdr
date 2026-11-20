@@ -7995,10 +7995,12 @@ TEST(TestRenderManagerColorTransport, QualifiedDispositionUsesQualifiedSubmissio
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
-  CRenderManager manager(clock, &renderMsg);
-  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE);
+  // Keep the renderer alive through CRenderManager teardown even if an ASSERT below returns
+  // before the explicit SetRenderer(manager, nullptr) cleanup at the end of the test.
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;

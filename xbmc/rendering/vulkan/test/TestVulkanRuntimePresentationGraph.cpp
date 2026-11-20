@@ -1,3 +1,4 @@
+#include "VulkanNativeRuntimeTestSupport.h"
 #include "../VulkanRuntimePresentationGraph.h"
 
 #include <gtest/gtest.h>
@@ -6,10 +7,16 @@ using namespace KODI::RENDERING::VULKAN;
 
 TEST(VulkanRuntimePresentationGraphTest, RejectsInvalidDeviceBeforeCoordinatorCreation)
 {
+  TEST::NativeGraphState state;
+  auto validRuntime = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(validRuntime.Succeeded());
+  ASSERT_NE(validRuntime.bundle, nullptr);
+  ASSERT_NE(validRuntime.bundle->WaylandTarget(), nullptr);
+  ASSERT_NE(validRuntime.bundle->OutputGraph(), nullptr);
+
   VulkanRuntimeFoundation foundation;
-  auto* wayland = static_cast<VulkanRuntimeWaylandTarget*>(nullptr);
-  auto* output = static_cast<VulkanRuntimeSdrOutputGraph*>(nullptr);
-  VulkanRuntimePresentationGraphInput input{foundation, *wayland, *output};
+  VulkanRuntimePresentationGraphInput input{foundation, *validRuntime.bundle->WaylandTarget(),
+                                            *validRuntime.bundle->OutputGraph()};
 
   const auto [status, graph] = VulkanRuntimePresentationGraph::Create(input);
 

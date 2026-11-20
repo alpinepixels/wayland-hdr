@@ -50,7 +50,9 @@ TEST(TestJSONRPCPermission, UnrecognisedNameFallsBackToReadData)
 TEST(TestJSONRPCPermission, UnknownValueHasNoName)
 {
   EXPECT_STREQ("Unknown", PermissionToString(static_cast<OperationPermission>(0)));
-  EXPECT_STREQ("Unknown", PermissionToString(static_cast<OperationPermission>(0x2000)));
+  // Keep the unknown test value within the enum's representable range so UBSan does not
+  // diagnose construction of an out-of-range enum before PermissionToString handles it.
+  EXPECT_STREQ("Unknown", PermissionToString(static_cast<OperationPermission>(0x1001)));
 }
 
 TEST(TestJSONRPCPermission, AllCoversEveryPermission)

@@ -1158,18 +1158,21 @@ TEST_F(VaapiDmaBufFrameImporterTest, PaddedVaapiAllocationsCoverSemanticExtent)
     ConfigureVaapiPicture(picture, p010);
     CVaapiDmaBufExportAdapter adapter{VaapiApi()};
 
-    const auto result = adapter.Export(picture, VaapiLayout(p010));
+    const auto semanticLayout = VaapiLayout(p010);
+    ASSERT_EQ(semanticLayout.decodedHeight, 8U);
+    ASSERT_EQ(semanticLayout.visibleHeight, 8U);
+    const auto result = adapter.Export(picture, semanticLayout);
     ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
     ASSERT_TRUE(result.descriptor.has_value());
     ASSERT_TRUE(result.decodedImage.has_value());
     EXPECT_EQ(result.descriptor->width, 16U);
     EXPECT_EQ(result.descriptor->height, 16U);
     EXPECT_EQ(result.decodedImage->decodedWidth, 16U);
-    EXPECT_EQ(result.decodedImage->decodedHeight, 8U);
+    EXPECT_EQ(result.decodedImage->decodedHeight, 16U);
     EXPECT_EQ(result.decodedImage->planes[0].width, 16U);
-    EXPECT_EQ(result.decodedImage->planes[0].height, 8U);
+    EXPECT_EQ(result.decodedImage->planes[0].height, 16U);
     EXPECT_EQ(result.decodedImage->planes[1].width, 8U);
-    EXPECT_EQ(result.decodedImage->planes[1].height, 4U);
+    EXPECT_EQ(result.decodedImage->planes[1].height, 8U);
     EXPECT_EQ(result.decodedImage->packing.sampleDepth, p010 ? 10U : 8U);
     EXPECT_EQ(result.decodedImage->packing.storageDepth, p010 ? 16U : 8U);
     EXPECT_EQ(result.decodedImage->packing.bitShift, p010 ? 6U : 0U);

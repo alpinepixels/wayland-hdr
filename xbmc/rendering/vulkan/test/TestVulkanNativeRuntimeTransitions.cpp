@@ -663,6 +663,17 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
   JoinedNativeRuntimeFixtureState fixtureState;
   auto& state = fixtureState.nativeGraph;
+  struct InitialCallbackObservation
+  {
+    bool permissionReady{true};
+    unsigned int feedbackRequests{};
+    unsigned int callbackArms{};
+    unsigned int callbackCancels{};
+    unsigned int callbackOnlyCommits{};
+  };
+  // These callbacks remain installed in the Wayland system until its teardown, which occurs
+  // after the scenario branch has returned. Keep their observed state alive through that owner.
+  auto initialCallbackObservation = std::make_shared<InitialCallbackObservation>();
   VTEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
   auto& admissionState = fixtureState.CreateVideoAttachment();
   struct AdmissionStateBinding
@@ -2096,17 +2107,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   startupFeedback.expectedFeedbackId = startupFeedbackId;
   startupFeedback.expectedAuthorityIdentity = startupFpa->feedbackProvenanceIdentity;
   InstallExactStartupFeedbackAssociation(system, startupFeedback);
-  bool callbackPermissionReady = true;
   // Startup completion and reconfiguration qualification. The environment/Bob path deliberately
   // keeps its own owner-thread refresh and retained-picture checks before normal admission.
   if (qualifyNonblockingCallbackGate)
   {
     WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
-        system, [&callbackPermissionReady](uint64_t& completedGeneration) {
-          completedGeneration = callbackPermissionReady ? 71 : 0;
-          return callbackPermissionReady;
+        system, [initialCallbackObservation](uint64_t& completedGeneration) {
+          completedGeneration = initialCallbackObservation->permissionReady ? 71 : 0;
+          return initialCallbackObservation->permissionReady;
         });
-    callbackPermissionReady = false;
+    initialCallbackObservation->permissionReady = false;
     const auto presentationsBeforePendingCallback = state.presents;
     ASSERT_TRUE(activeRuntime->GuiGraph());
     const auto guiFrameStateBeforePendingCallback =
@@ -2121,7 +2131,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(state.presents, presentationsBeforePendingCallback)
           << "callback-pending opportunities must not issue native presentation";
     }
-    callbackPermissionReady = true;
+    initialCallbackObservation->permissionReady = true;
     EXPECT_TRUE(system.PrepareRenderFrame())
         << "the exact callback readiness transition should reopen one render pass";
   }
@@ -2138,45 +2148,44 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     // leaving this out would test an impossible platform state rather than startup liveness.
     WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
         system, nativeSnapshot.surfaceIdentity, nativeSnapshot.geometry);
-    callbackPermissionReady = false;
-    unsigned int feedbackRequests{};
-    unsigned int callbackArms{};
-    unsigned int callbackCancels{};
-    unsigned int callbackOnlyCommits{};
+    initialCallbackObservation->permissionReady = false;
     WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
-        system, [&callbackPermissionReady](uint64_t& completedGeneration) {
-          completedGeneration = callbackPermissionReady ? 72 : 0;
-          return callbackPermissionReady;
+        system, [initialCallbackObservation](uint64_t& completedGeneration) {
+          completedGeneration = initialCallbackObservation->permissionReady ? 72 : 0;
+          return initialCallbackObservation->permissionReady;
         });
+    auto* const startupFeedbackObservation = &startupFeedback;
     WaylandVulkanOutputRealizationTestAccess::SetWsiAcquireRetryHooksForTesting(
         system,
-        [&feedbackRequests, &startupFeedback](bool requestFeedback, bool) {
+        [initialCallbackObservation, startupFeedbackObservation](bool requestFeedback, bool) {
           if (!requestFeedback)
             return uint64_t{0};
-          ++feedbackRequests;
-          return startupFeedback.Request(true);
+          ++initialCallbackObservation->feedbackRequests;
+          return startupFeedbackObservation->Request(true);
         },
-        [&startupFeedback](uint64_t id, uint64_t authority) {
-          return startupFeedback.Associate(id, authority);
+        [startupFeedbackObservation](uint64_t id, uint64_t authority) {
+          return startupFeedbackObservation->Associate(id, authority);
         },
-        [](uint64_t id) { return id != 0; }, [&callbackArms] { ++callbackArms; },
-        [&callbackCancels] { ++callbackCancels; });
+        [](uint64_t id) { return id != 0; },
+        [initialCallbackObservation] { ++initialCallbackObservation->callbackArms; },
+        [initialCallbackObservation] { ++initialCallbackObservation->callbackCancels; });
     WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(
-        system, [&callbackOnlyCommits] { ++callbackOnlyCommits; });
+        system, [initialCallbackObservation] { ++initialCallbackObservation->callbackOnlyCommits; });
 
     system.PresentRender(true, false);
     EXPECT_EQ(state.presents, 0U)
         << "a pass without callback permission must not submit";
-    EXPECT_EQ(feedbackRequests, 0U)
+    EXPECT_EQ(initialCallbackObservation->feedbackRequests, 0U)
         << "feedback belongs to an actual native presentation attempt";
-    EXPECT_EQ(callbackArms, 0U)
+    EXPECT_EQ(initialCallbackObservation->callbackArms, 0U)
         << "a callback for the never-shown surface may never arrive";
-    EXPECT_EQ(callbackCancels, 0U);
-    EXPECT_EQ(callbackOnlyCommits, 0U) << "nothing is committed before the first presentation";
+    EXPECT_EQ(initialCallbackObservation->callbackCancels, 0U);
+    EXPECT_EQ(initialCallbackObservation->callbackOnlyCommits, 0U)
+        << "nothing is committed before the first presentation";
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
               VulkanRuntimeGenerationController::FirstPresentationAttemptState::READY);
 
-    callbackPermissionReady = true;
+    initialCallbackObservation->permissionReady = true;
     EXPECT_TRUE(system.PrepareRenderFrame())
         << "the exact callback completion reopens the first native presentation";
   }
@@ -4939,33 +4948,35 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(system.BeginRender())
           << "the event-driven owner progression must permit one ordinary render iteration for "
              "the exact current HDR10 frame";
-      GuiCompositeParticipant hdrGuiParticipant;
+      auto hdrGuiParticipant = std::make_shared<GuiCompositeParticipant>();
       WaylandVulkanOutputRealizationTestAccess::SetGuiCompositePreparationForTesting(
           system,
-          [&hdrGuiParticipant, &exactHdrCandidateScope, &nextHdrPicture](
+          [hdrGuiParticipant, exactHdrCandidateScopeForGui = exactHdrCandidateScope,
+           nextHdrPictureIdentity = nextHdrPicture.identity](
               const GuiCompositePreparationRequest& request,
               GuiCompositeResourceIdentity resource) {
             if (!request.IsValid() ||
-                request.authorization.identity != nextHdrPicture.identity ||
-                !exactHdrCandidateScope ||
-                resource.generation != exactHdrCandidateScope->runtimeGeneration ||
+                request.authorization.identity != nextHdrPictureIdentity ||
+                !exactHdrCandidateScopeForGui ||
+                resource.generation != exactHdrCandidateScopeForGui->runtimeGeneration ||
                 resource.ownerInstanceIdentity !=
-                    exactHdrCandidateScope->runtimeCandidateOwner)
+                    exactHdrCandidateScopeForGui->runtimeCandidateOwner)
               return false;
-            const auto requested = hdrGuiParticipant.Request(request);
+            const auto requested = hdrGuiParticipant->Request(request);
             if (requested != GuiCompositeParticipantStatus::ACCEPTED &&
                 requested != GuiCompositeParticipantStatus::DUPLICATE &&
                 requested != GuiCompositeParticipantStatus::REQUALIFIED)
               return false;
-            const auto ready = hdrGuiParticipant.ReportPreparation(
+            const auto ready = hdrGuiParticipant->ReportPreparation(
                 request, GuiCompositeBackendPreparationResult::READY, resource);
-            const auto snapshot = hdrGuiParticipant.GetSnapshot();
+            const auto snapshot = hdrGuiParticipant->GetSnapshot();
             return (ready == GuiCompositeParticipantStatus::READY ||
                     ready == GuiCompositeParticipantStatus::DUPLICATE) &&
                    snapshot.ready && snapshot.ready->resource == resource &&
                    SameGuiCompositePreparationRequest(snapshot.ready->request, request);
           },
-          [&hdrGuiParticipant]() { return std::optional{hdrGuiParticipant.GetSnapshot()}; });
+          [hdrGuiParticipant]()
+          { return std::optional{hdrGuiParticipant->GetSnapshot()}; });
       // The exact candidate execution target is not the currently ACTIVE physical drawable.
       // Exercise the production off-screen preparation path directly; the physical presentation
       // gate below remains unchanged and must continue rejecting this candidate frame.
@@ -7118,6 +7129,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                  fence.imageIndex == *exactPredecessorImage;
         });
     ASSERT_NE(exactPredecessorFence, state.presentFences.rend());
+    // The next owner presentation may append to presentFences and reallocate its storage.
+    // Retain the exact handle value rather than borrowing an iterator across that operation.
+    const VkFence exactPredecessorFenceHandle = exactPredecessorFence->fence;
     EXPECT_EQ(VTEST::QueryPresentFence(VK_NULL_HANDLE, exactPredecessorFence->fence), VK_NOT_READY)
         << "the exact WSI fence remains pending even if the presentation-copy executor has no "
            "pending GPU work";
@@ -7157,7 +7171,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(predecessorSwapchain->PollPresentRelease(*exactPredecessorPresent),
               KODI::RENDERING::VULKAN::VulkanWaylandPresentReleaseStatus::PENDING)
         << "unrelated owner progress cannot release the exact held image";
-    state.presentFenceStatusByFence.emplace_back(exactPredecessorFence->fence, VK_SUCCESS);
+    state.presentFenceStatusByFence.emplace_back(exactPredecessorFenceHandle, VK_SUCCESS);
     EXPECT_EQ(predecessorSwapchain->PollPresentRelease(*exactPredecessorPresent),
               KODI::RENDERING::VULKAN::VulkanWaylandPresentReleaseStatus::RELEASED)
         << "completion of this same fence releases this image, not an unrelated swapchain image";
@@ -9290,6 +9304,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     auto* const retainedPqPredecessor =
         WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
     ASSERT_EQ(retainedPqPredecessor, candidate);
+    const auto retainedPqOutputOwnerIdentity =
+        retainedPqPredecessor->ActiveOutputOwnerIdentity();
     EXPECT_EQ(retainedPqPredecessor->OutputPresentationTargetIdentity(),
               sdrFirstPresentation->predecessorTarget->identity);
     EXPECT_EQ(retainedPqPredecessor->OutputPresentationTargetGeneration(),
@@ -9304,8 +9320,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_NE(pqComposition->poolGeneration, retainedPqPredecessor->Generation())
         << "the composition pool generation and candidate runtime generation are independent "
            "identity domains";
-    const auto pqOwnerBindings = transitionService.OwnerBindingsFor(
-        retainedPqPredecessor->ActiveOutputOwnerIdentity());
+    const auto pqOwnerBindings = transitionService.OwnerBindingsFor(retainedPqOutputOwnerIdentity);
     const auto pqGuiBinding =
         std::find_if(pqOwnerBindings.begin(), pqOwnerBindings.end(), [](const auto& binding)
                      { return binding.kind == OutputResourceKind::GUI_COMPOSITE; });
@@ -9329,6 +9344,33 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(afterSdrRetirement.terminal->identity, reverseRetiringIdentity);
     auto reverseReap =
         KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::PENDING;
+    struct RetainedPredecessorRetirementSnapshot
+    {
+      bool candidateDescriptionTerminal{};
+      bool locallyQuiescent{};
+      bool resourcesTerminal{};
+      bool hasCompositionGraph{};
+      bool compositionTargetsOutstanding{};
+      uint64_t runtimeOwner{};
+      uint64_t runtimeGeneration{};
+    };
+    const auto captureRetainedPredecessor = [&]()
+        -> std::optional<RetainedPredecessorRetirementSnapshot> {
+      const auto* const predecessor =
+          WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+      if (!predecessor)
+        return std::nullopt;
+      const auto* const composition = predecessor->CompositionGraph();
+      return RetainedPredecessorRetirementSnapshot{
+          predecessor->IsCandidateImageDescriptionRetirementTerminal(),
+          predecessor->IsLocallyQuiescent(),
+          system.RetiredRuntimeResourcesTerminal(*predecessor),
+          composition != nullptr,
+          composition && composition->Targets().HasOutstandingOwnership(),
+          predecessor->OwnerInstanceIdentity().value,
+          predecessor->Generation()};
+    };
+    auto reverseRetirementSnapshot = captureRetainedPredecessor();
     // Hold an exact acquired composition target with no GPU work submitted. This is the precise
     // outstanding ownership that must prevent GUI_COMPOSITE terminalization and predecessor reap.
     VulkanCompositionTargetLease heldCompositionTarget;
@@ -9338,8 +9380,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(reverseReap,
               KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::PENDING);
     EXPECT_TRUE(retainedPqPredecessor->CompositionGraph()->Targets().HasOutstandingOwnership());
-    const auto guiBindingWhileHeld = transitionService.OwnerBindingsFor(
-        retainedPqPredecessor->ActiveOutputOwnerIdentity());
+    const auto guiBindingWhileHeld = transitionService.OwnerBindingsFor(retainedPqOutputOwnerIdentity);
     const auto pendingGuiBinding =
         std::find_if(guiBindingWhileHeld.begin(), guiBindingWhileHeld.end(), [](const auto& binding)
                      { return binding.kind == OutputResourceKind::GUI_COMPOSITE; });
@@ -9350,6 +9391,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
            "registered GUI participant is not missing completion evidence";
     ASSERT_EQ(heldCompositionTarget.ReleaseUnconsumed(),
               VulkanCompositionTargetPoolStatus::ACQUIRED);
+    reverseRetirementSnapshot = captureRetainedPredecessor();
     reverseReap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
     // Runtime-owned PQ image-description retirement is an accepted owner-thread task. The fake
     // Wayland executor must run that exact task before the controller can reap its runtime.
@@ -9358,21 +9400,25 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
          attempt < 8 && reverseReap !=
                             KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE;
          ++attempt)
+    {
+      reverseRetirementSnapshot = captureRetainedPredecessor();
       reverseReap = WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
+    }
     const auto reverseRetirementBindings = transitionService.OwnerBindingsFor(
-        retainedPqPredecessor->ActiveOutputOwnerIdentity());
+        retainedPqOutputOwnerIdentity);
     const auto unresolvedReverseBinding =
         std::find_if(reverseRetirementBindings.begin(), reverseRetirementBindings.end(),
                      [](const auto& binding)
                      { return binding.lifecycle != OutputOwnerBindingLifecycle::TERMINAL; });
     const auto guiParticipant =
         WaylandVulkanOutputRealizationTestAccess::GuiCompositeParticipant(system);
+    ASSERT_TRUE(reverseRetirementSnapshot);
     EXPECT_EQ(reverseReap,
               KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE)
         << "candidateDescriptionTerminal="
-        << retainedPqPredecessor->IsCandidateImageDescriptionRetirementTerminal()
-        << " locallyQuiescent=" << retainedPqPredecessor->IsLocallyQuiescent()
-        << " resourcesTerminal=" << system.RetiredRuntimeResourcesTerminal(*retainedPqPredecessor)
+        << reverseRetirementSnapshot->candidateDescriptionTerminal
+        << " locallyQuiescent=" << reverseRetirementSnapshot->locallyQuiescent
+        << " resourcesTerminal=" << reverseRetirementSnapshot->resourcesTerminal
         << " unresolvedBinding=" << (unresolvedReverseBinding != reverseRetirementBindings.end())
         << " kind=" << (unresolvedReverseBinding != reverseRetirementBindings.end()
                               ? static_cast<int>(unresolvedReverseBinding->kind)
@@ -9390,13 +9436,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     unresolvedReverseBinding->ownerInstanceIdentity
                 ? unresolvedReverseBinding->ownerInstanceIdentity->value
                 : 0)
-        << " runtimeOwner=" << retainedPqPredecessor->OwnerInstanceIdentity().value
-        << " runtimeGeneration=" << retainedPqPredecessor->Generation()
-        << " compositionGraph=" << (retainedPqPredecessor->CompositionGraph() != nullptr)
+        << " runtimeOwner=" << reverseRetirementSnapshot->runtimeOwner
+        << " runtimeGeneration=" << reverseRetirementSnapshot->runtimeGeneration
+        << " compositionGraph=" << reverseRetirementSnapshot->hasCompositionGraph
         << " compositionTargetsOutstanding="
-        << (retainedPqPredecessor->CompositionGraph()
-                ? retainedPqPredecessor->CompositionGraph()->Targets().HasOutstandingOwnership()
-                : true)
+        << reverseRetirementSnapshot->compositionTargetsOutstanding
         << " guiState=" << (guiParticipant ? static_cast<int>(guiParticipant->state) : -1)
         << " guiActiveGeneration="
         << (guiParticipant && guiParticipant->active ? guiParticipant->active->resource.generation : 0)
@@ -14893,6 +14937,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     : std::nullopt;
             auto* const coordinator = mutablePqVideoCandidate->FrameCoordinator();
             ASSERT_NE(coordinator, nullptr);
+            std::optional<std::pair<PresentationTargetGeneration,
+                                    PresentationTargetIdentity>> cancelledRuntimeTarget;
             if (qualifyQueuedGuiWatermarkProvenance)
             {
               ASSERT_TRUE(KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled());
@@ -15419,6 +15465,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(postCompletionBaseline->contracts.participants,
                         OutputParticipantComposition::GUI_ONLY);
               EXPECT_FALSE(postCompletionBaseline->contracts.videoRenderTargetRequired);
+              cancelledRuntimeTarget = std::pair{
+                  PresentationTargetGeneration{
+                      mutablePqVideoCandidate->OutputPresentationTargetGeneration()},
+                  mutablePqVideoCandidate->OutputPresentationTargetIdentity()};
               EXPECT_FALSE(coordinator->HasQueuedVideoGuiTransaction());
               EXPECT_FALSE(coordinator->HasPreparedVideoGuiOutput());
               EXPECT_FALSE(preparationExecutor->HasCompletedResult());
@@ -16370,8 +16420,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto timelineSignalCountBeforeCancelledBService =
                   state.timelineSignals.size();
               system.ProgressRuntimeStateBeforeRender();
-              EXPECT_FALSE(coordinator->HasQueuedVideoGuiTransaction())
-                  << "later owner service cannot revive or duplicate cancelled B";
+              ASSERT_TRUE(cancelledRuntimeTarget);
+              EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
+                            system, cancelledRuntimeTarget->first,
+                            cancelledRuntimeTarget->second),
+                        nullptr)
+                  << "the cancelled runtime has retired, so later owner service cannot revive its "
+                     "queued B transaction";
               EXPECT_EQ(state.timelineSignals.size(), timelineSignalCountBeforeCancelledBService)
                   << "the surviving native submission ledger shows no new GPU work after B was "
                      "cancelled; do not inspect the retired runtime's executor";
