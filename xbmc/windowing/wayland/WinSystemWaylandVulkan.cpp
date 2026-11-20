@@ -9463,9 +9463,10 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
     return reject("REALIZATION", "OUTPUT_RANGE_MISMATCH");
   if (wayland->Realization().channelDepth != domain->surfaceChannelDepth)
     return reject("REALIZATION", "CHANNEL_DEPTH_MISMATCH");
-  const auto expectedCompositionMode = domain->imageDescriptionResourceRequired
-                                           ? KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
-                                           : KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  const auto expectedCompositionMode =
+      domain->surfaceEncoding == OutputSurfaceEncoding::PQ
+          ? KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
+          : KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
   if (compositionPreparation->mode != expectedCompositionMode)
     return reject("COMPOSITION", "PREPARATION_MODE_MISMATCH");
   if (!policy)
@@ -9618,12 +9619,12 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
       CLog::Log(LOGINFO,
                 "VULKAN-CANDIDATE-OUTPUT-METADATA stage=COLLECTOR result=PUBLISHED "
                 "owner={} runtime={} source={}:{}:{} intent={} target={} resourceGeneration={} "
-                "publicationStatus={}/{}/{} candidateComponentMask={} qualification={}",
+                "metadataKind={} publicationStatus={}/{}/{} candidateComponentMask={} qualification={}",
                 runtime.OwnerInstanceIdentity().value, runtime.Generation(),
                 intent.sourceIdentity.epoch, intent.sourceIdentity.sequence,
                 intent.sourceIdentity.timelineGeneration, intent.intentGeneration,
                 intent.presentationTargetGeneration.value,
-                description.preparedResourceGeneration,
+                description.preparedResourceGeneration, static_cast<int>(domain->metadataKind),
                 static_cast<int>(surfaceResult.status),
                 static_cast<int>(imageDescriptionResult.status),
                 static_cast<int>(guiResult.status),
@@ -11914,14 +11915,10 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
                                                                     candidatePolicy->generation} ||
              scope->outputEnvironment != candidateEnvironment->Identity() ||
              scope->executionContextGeneration != videoGraph->ExecutionContext().contextGeneration ||
-             (ExpectedVideoGuiDomainContract(scope->desiredOutputState.encoding,
-                                             scope->desiredOutputState.mode)
-                  ? (ExpectedVideoGuiDomainContract(scope->desiredOutputState.encoding,
-                                                    scope->desiredOutputState.mode)
-                         ->imageDescriptionResourceRequired
-                     ? scope->imageDescriptionResourceGeneration == 0
-                     : scope->imageDescriptionResourceGeneration != 0)
-                  : true))
+             !domain ||
+             (domain->imageDescriptionResourceRequired
+                  ? scope->imageDescriptionResourceGeneration == 0
+                  : scope->imageDescriptionResourceGeneration != 0))
       candidateFailure = "CANDIDATE_POLICY_ENVIRONMENT_OR_CONTEXT_MISMATCH";
     else if (GetVideoOutputPreparationAuthority().CandidateCorrelation(*scope) != *correlation ||
              candidate.OutputTransitionProvenance() != correlation)
@@ -11954,7 +11951,8 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
             ? &*candidate.OutputGraph()->Publication().Current()
             : nullptr;
     const auto imageDescription = candidate.CandidateImageDescription();
-    if (domain && domain->imageDescriptionResourceRequired && completedPqOutput &&
+    if (domain && domain->surfaceEncoding == OutputSurfaceEncoding::PQ &&
+        completedPqOutput &&
         completedPqOutput->IsValid() && !completedPqOutput->videoSourceIdentity)
     {
       const bool exactCandidateOutput =
