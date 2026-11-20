@@ -3090,7 +3090,27 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     if (!m_currentRuntime || !m_state.RequestReplacement())
       return false;
     if (!staged.presentationCorrelation)
+    {
+      // Geometry-only successor: qualify the native presentation handoff
+      // exclusively from the exact PTA ACTIVE predecessor and PREPARING successor.
+      // Ordinary unmatched quiescence retains the strict retirement certificate.
+      const auto targets = m_host.ObservePresentationTargets();
+      const bool exactPhysicalSuccessor =
+          targets.active && targets.preparing && staged.candidate &&
+          targets.active->identity.IsValid() && targets.preparing->identity.IsValid() &&
+          targets.active->identity.surface == targets.preparing->identity.surface &&
+          m_currentRuntime->OutputPresentationTargetGeneration() == targets.active->generation.value &&
+          m_currentRuntime->OutputPresentationTargetIdentity() == targets.active->identity &&
+          staged.candidate->OutputPresentationTargetGeneration() == targets.preparing->generation.value &&
+          staged.candidate->OutputPresentationTargetIdentity() == targets.preparing->identity;
+      if (exactPhysicalSuccessor)
+      {
+        return m_currentRuntime->BeginQuiesceForPhysicalReplacement(
+            {m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()},
+            {targets.active->generation, targets.active->identity});
+      }
       return m_currentRuntime->BeginQuiesce();
+    }
     const auto& plan = staged.outputPreparation.physicalActivationPlan;
     const KODI::VIDEO::PhysicalActivationRuntimeIdentity predecessorIdentity{
         m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()};
@@ -4046,9 +4066,40 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                                : m_state.Observe(snapshot.drawableGeneration.value);
   ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
                                      "ACTIVE_REALIZATION_MISMATCH");
-  const bool runtimeQuiesceStarted =
-      observation == VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED &&
-      m_currentRuntime->BeginQuiesce();
+  bool runtimeQuiesceStarted = false;
+  if (observation == VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED)
+  {
+    // A non-stageable drawable successor has no candidate runtime yet. Authorize
+    // only its exact same-surface PTA ACTIVE -> PREPARING geometry replacement;
+    // otherwise ordinary quiescence remains strict. This does not release WSI
+    // presentation ownership or grant destructive retirement.
+    const auto targets = m_host.ObservePresentationTargets();
+    bool exactGeometrySuccessor = false;
+    if (targets.active && targets.preparing && !targets.retiring &&
+        targets.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+        targets.preparing->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
+        targets.active->identity.IsValid() && targets.preparing->identity.IsValid() &&
+        targets.active->identity.surface == snapshot.surfaceIdentity &&
+        !(targets.active->identity.drawable == snapshot.drawableGeneration) &&
+        targets.preparing->identity.drawable == snapshot.drawableGeneration &&
+        m_currentRuntime->OutputPresentationTargetGeneration() ==
+            targets.active->generation.value &&
+        m_currentRuntime->OutputPresentationTargetIdentity() == targets.active->identity &&
+        !m_recipe.outputTransitionCorrelation && !m_recipe.videoOutputPreparationIntent)
+    {
+      // Equality of the complete identities also proves the color/format/alpha
+      // contract is unchanged. The drawable is the only permitted difference.
+      auto expectedSuccessor = targets.active->identity;
+      expectedSuccessor.drawable = snapshot.drawableGeneration;
+      exactGeometrySuccessor = expectedSuccessor == targets.preparing->identity;
+    }
+    runtimeQuiesceStarted =
+        exactGeometrySuccessor
+            ? m_currentRuntime->BeginQuiesceForPhysicalReplacement(
+                  {m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()},
+                  {targets.active->generation, targets.active->identity})
+            : m_currentRuntime->BeginQuiesce();
+  }
   if (observation != VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED ||
       !runtimeQuiesceStarted)
   {
