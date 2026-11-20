@@ -557,6 +557,19 @@ void CPythonInvoker::JoinScriptThreads()
       if (threadId == 0 || subThreads.count(threadId) == 0 || !alreadyJoined.insert(threadId).second)
         continue;
 
+      // Shutdown diagnostics: which thread the script's end waited on, and for how long.
+      std::string threadName = "?";
+      if (CServiceBroker::GetLogging().CanLogComponent(LOGSHUTDOWN))
+      {
+        PyObject* name = PyObject_GetAttrString(thread, "name");
+        const char* utf8 = name && PyUnicode_Check(name) ? PyUnicode_AsUTF8(name) : nullptr;
+        if (utf8)
+          threadName = utf8;
+        Py_XDECREF(name);
+        PyErr_Clear();
+      }
+      const auto joinStart = std::chrono::steady_clock::now();
+
       PyObject* result = PyObject_CallMethod(thread, "join", nullptr);
       if (result)
       {
@@ -565,6 +578,12 @@ void CPythonInvoker::JoinScriptThreads()
       }
       else
         PyErr_Clear();
+
+      CLog::Log(LOGINFO, LOGSHUTDOWN, "PYTHON-THREAD-JOIN({}, {}) thread='{}' ident={} ms={}",
+                GetId(), m_sourceFile, threadName, threadId,
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - joinStart)
+                    .count());
     }
     Py_DECREF(threads);
   }
