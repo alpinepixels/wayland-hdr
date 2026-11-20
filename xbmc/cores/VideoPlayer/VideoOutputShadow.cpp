@@ -771,9 +771,14 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
       const auto& candidateScope = m_currentCommand->candidatePreparationScope;
       if (kind == OutputResourceKind::METADATA)
       {
+        const bool exactGamescopeWsiScope =
+            !ownerResourceGeneration && candidateScope &&
+            IsGamescopeWsiHdr10MetadataWithoutDescription(*candidateScope,
+                                                           preparation.metadata);
         const bool noResource =
-            preparation.metadata.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
-            preparation.metadata.preparedResourceGeneration == 0 && !ownerResourceGeneration;
+            (preparation.metadata.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
+             preparation.metadata.preparedResourceGeneration == 0 && !ownerResourceGeneration) ||
+            exactGamescopeWsiScope;
         const bool exactNativeSdrScope =
             noResource && candidateScope && candidateScope->IsValid() &&
             candidateScope->imageDescriptionResourceGeneration == 0 &&
@@ -793,7 +798,7 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
         {
           const auto& scope = *m_currentCommand->candidatePreparationScope;
           if (!scope.IsValid() ||
-              (!exactNativeSdrScope &&
+              (!exactNativeSdrScope && !exactGamescopeWsiScope &&
                (!exactResource || preparation.metadata.preparedResourceGeneration !=
                                       scope.imageDescriptionResourceGeneration ||
                 ownerResourceGeneration != scope.imageDescriptionResourceGeneration)))
@@ -801,8 +806,9 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::ReportOwnerReady(
           // A candidate-scoped image-description publication names the exact physical
           // preparation resource used by this runtime candidate. Preserve that owner identity;
           // a matching generation number alone is not enough to transfer/retire it elsewhere.
-          // Native SDR is the explicit exception: its exact scope proves that no image-description
-          // resource exists, so retain the candidate owner as provenance on a NOT_REQUIRED fact.
+          // Native SDR and exact Gamescope WSI HDR10 witnesses prove that no Kodi-owned
+          // image-description resource exists. Retain the candidate owner as provenance
+          // on the NOT_REQUIRED binding; never invent a resource token for either route.
           ownerInstanceIdentity = scope.runtimeCandidateOwner;
         }
       }
@@ -1081,8 +1087,11 @@ bool VideoOutputShadowObserver::RequiresMetadataOwnerReplacement(
       preparation.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
       preparation.preparedResourceGeneration != 0;
   const bool desiredHasNoResource =
-      preparation.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
-      preparation.preparedResourceGeneration == 0;
+      (preparation.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
+       preparation.preparedResourceGeneration == 0) ||
+      (m_currentCommand->candidatePreparationScope &&
+       IsGamescopeWsiHdr10MetadataWithoutDescription(
+           *m_currentCommand->candidatePreparationScope, preparation));
   if (!desiredHasResource && !desiredHasNoResource)
     return true;
 
@@ -1204,8 +1213,11 @@ bool VideoOutputShadowObserver::MetadataPhysicalPreparationMatchesActive(
       requested.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
       requested.preparedResourceGeneration != 0;
   const bool requestedNoResource =
-      requested.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
-      requested.preparedResourceGeneration == 0;
+      (requested.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
+       requested.preparedResourceGeneration == 0) ||
+      (m_currentCommand && m_currentCommand->candidatePreparationScope &&
+       IsGamescopeWsiHdr10MetadataWithoutDescription(
+           *m_currentCommand->candidatePreparationScope, requested));
   if (!requestedResource && !requestedNoResource)
     return false;
 
