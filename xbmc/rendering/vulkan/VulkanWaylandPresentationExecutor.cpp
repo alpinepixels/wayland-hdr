@@ -141,7 +141,8 @@ void VulkanWaylandPresentationExecutor::Contain(bool submitted) noexcept
 
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     uint32_t semaphoreIndex, uint64_t timeout,
-    const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent) noexcept
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
   m_acquireAttempted = false;
   const ExecutorFlightResult flightResult(*this, 304);

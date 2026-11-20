@@ -494,7 +494,8 @@ VulkanWaylandPresentStatus VulkanWaylandSwapchain::Present(
     uint32_t imageIndex,
     VkSemaphore renderFinishedSemaphore,
     VulkanWaylandPresentOperation& operation,
-    const std::function<bool()>& beforeNativePresent) noexcept
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
   operation = {};
   operation.enqueue = VulkanWaylandPresentEnqueueDisposition::UNKNOWN;
@@ -537,7 +538,7 @@ VulkanWaylandPresentStatus VulkanWaylandSwapchain::Present(
          m_executionContext.contextGeneration, HandleValue(presentQueue),
          HandleValue(renderFinishedSemaphore), HandleValue(presentFence), m_presentFenceEnabled,
          static_cast<uint64_t>(m_colorSpace), static_cast<uint64_t>(m_format)});
-  if (beforeNativePresent && !beforeNativePresent())
+  if (beforeNativePresent && !beforeNativePresent(attemptedIdentity))
   {
     operation.status = VulkanWaylandPresentStatus::FAILED;
     operation.enqueue = VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED;

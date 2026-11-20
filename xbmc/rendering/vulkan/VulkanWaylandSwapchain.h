@@ -51,6 +51,8 @@ struct VulkanWaylandSwapchainNativeApi
   PFN_vkGetFenceStatus getFenceStatus{vkGetFenceStatus};
   PFN_vkReleaseSwapchainImagesKHR releaseSwapchainImages{};
   PFN_vkWaitForFences waitForFences{vkWaitForFences};
+  //! Optional: resolved only on a device that enabled VK_EXT_hdr_metadata.
+  PFN_vkSetHdrMetadataEXT setHdrMetadata{};
 };
 
 enum class VulkanWaylandSwapchainStatus
@@ -222,7 +224,8 @@ public:
       uint32_t imageIndex,
       VkSemaphore renderFinishedSemaphore,
       VulkanWaylandPresentOperation& operation,
-      const std::function<bool()>& beforeNativePresent = {}) noexcept;
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
   [[nodiscard]] VulkanWaylandPresentReleaseStatus PollPresentRelease(
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;
   //! Block only on the exact present fence identified by this operation.
