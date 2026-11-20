@@ -3,8 +3,8 @@
 
 #include "VulkanCompletedVideoTarget.h"
 #include "VulkanLibplaceboRenderTargetProvider.h"
-#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboIsolatedTargetPool.h"
 #include "cores/VideoPlayer/VideoPresentationInfo.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboIsolatedTargetPool.h"
 
 #include <optional>
 #include <vector>
@@ -14,6 +14,9 @@ namespace KODI::RENDERING::VULKAN
 enum class VulkanCompletedVideoTargetPublicationStatus
 {
   SUCCESS,
+  // The graph owner could not acquire its prepared-read transaction. No
+  // publication or preparation state was changed; retry the same snapshot.
+  CPU_BUSY,
   ALREADY_CURRENT,
   INVALID_CANDIDATE,
   PENDING_COMPLETION,
@@ -28,6 +31,9 @@ enum class VulkanCompletedVideoTargetPublicationStatus
 enum class VulkanCompletedVideoTargetReadStatus
 {
   ACQUIRED,
+  // A CPU graph transaction prevented the exact read attempt. No read lease
+  // was created, and the caller must retry the same exact snapshot.
+  CPU_BUSY,
   PENDING,
   COMPLETE,
   INVALID_CURRENT,
@@ -35,10 +41,33 @@ enum class VulkanCompletedVideoTargetReadStatus
   STALE_CONTEXT,
   STALE_TARGET,
   INVALID_LEASE,
+  STALE_PUBLICATION,
   CONTAINED,
+  PROVISIONAL,
+  ALLOCATION_FAILED,
 };
 
+namespace TEST
+{
+class VulkanCompletedVideoTargetPublicationTestAccess;
+}
+
 class VulkanCompletedVideoTargetPublication;
+class VulkanCompletedVideoTargetLeaseOperationScope;
+
+//! The publication's owner orders its own transactions with a CPU operation order. A read lease
+//! is held by a different consumer (composition), so every lease operation that reaches back
+//! into the publication, its records, or the pool targets those records name must hold that same
+//! order. Without a bound order (standalone tests) lease operations are not ordered.
+class IVulkanCompletedVideoTargetOperationOrder
+{
+public:
+  virtual ~IVulkanCompletedVideoTargetOperationOrder() = default;
+  //! Waits for the exact current holder, if any. Returns true when this call acquired the order
+  //! and must be paired with LeaveLeaseOperation(); false when the caller already held it.
+  [[nodiscard]] virtual bool EnterLeaseOperation() noexcept = 0;
+  virtual void LeaveLeaseOperation() noexcept = 0;
+};
 
 class VulkanCompletedVideoTargetPreparationReadLease final
 {
@@ -104,6 +133,11 @@ public:
   [[nodiscard]] const VulkanCompletedVideoTargetView View() const noexcept { return m_view; }
   [[nodiscard]] uint64_t TargetGeneration() const noexcept { return m_targetGeneration; }
   [[nodiscard]] uint64_t ImageGeneration() const noexcept { return m_imageGeneration; }
+  [[nodiscard]] uint64_t PublicationIdentity() const noexcept { return m_publicationIdentity; }
+  [[nodiscard]] const KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity& Work() const noexcept
+  {
+    return m_use.renderedWork;
+  }
 
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus ReleaseUnconsumed() noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus MarkReadPending(
@@ -117,12 +151,14 @@ private:
                                       VulkanCompletedVideoTargetView view,
                                       uint64_t targetGeneration,
                                       uint64_t imageGeneration,
+                                      uint64_t publicationIdentity,
                                       VulkanCompletionAuthority* completion) noexcept;
   VulkanCompletedVideoTargetPublication* m_publication{};
   KODI::VIDEO::LIBPLACEBO::RendererPresentationUseIdentity m_use;
   VulkanCompletedVideoTargetView m_view;
   uint64_t m_targetGeneration{};
   uint64_t m_imageGeneration{};
+  uint64_t m_publicationIdentity{};
   VulkanCompletionAuthority* m_completion{};
   bool m_active{};
 };
@@ -148,9 +184,17 @@ struct VulkanCompletedVideoTargetCandidate
 class VulkanCompletedVideoTargetPublication final
 {
 public:
+  friend class TEST::VulkanCompletedVideoTargetPublicationTestAccess;
   friend class VulkanCompletedVideoTargetReadLease;
   friend class VulkanCompletedVideoTargetPreparationReadLease;
+  friend class VulkanCompletedVideoTargetLeaseOperationScope;
   VulkanCompletedVideoTargetPublication() = default;
+
+  //! Bound by the owner before any lease is issued and cleared before the owner is destroyed.
+  void BindOperationOrder(IVulkanCompletedVideoTargetOperationOrder* order) noexcept
+  {
+    m_operationOrder = order;
+  }
 
   [[nodiscard]] VulkanCompletedVideoTargetPublicationStatus Publish(
       KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool& pool,
@@ -204,6 +248,28 @@ public:
   //! its most recent field output. Presentation selection still uses the exact FindExact().
   [[nodiscard]] const VulkanCompletedVideoTarget* FindForOutputPreparation(
       const VideoPictureIdentity& source) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExact(
+      const VideoPictureIdentity& source,
+      std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> operation,
+      uint64_t runtimeGeneration,
+      uint64_t rendererExecutionGeneration = 0) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveCurrent(
+      uint64_t runtimeGeneration,
+      uint64_t rendererExecutionGeneration = 0) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveForOutputPreparation(
+      const VideoPictureIdentity& source,
+      uint64_t runtimeGeneration,
+      uint64_t rendererExecutionGeneration = 0) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrent(
+      const KODI::VIDEO::VideoPresentationInfo& current,
+      uint64_t runtimeGeneration) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrent(
+      const KODI::VIDEO::VideoPresentationInfo& current,
+      const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation,
+      uint64_t runtimeGeneration) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrentSource(
+      const KODI::VIDEO::VideoPresentationInfo& current,
+      uint64_t runtimeGeneration) const noexcept;
   //! Exact completed publication eligible for the supplied semantic CURRENT identity.
   //! This is a read-only lookup: it neither reconciles producer work nor changes publication.
   [[nodiscard]] const VulkanCompletedVideoTarget* FindExactCurrent(
@@ -255,6 +321,14 @@ public:
       const VideoPictureIdentity& source,
       VulkanCompletionAuthority& completion,
       VulkanCompletedVideoTargetReadLease& lease) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireStableRead(
+      const VulkanCompletedVideoTargetSnapshot& snapshot,
+      const GraphicsExecutionContextIdentity& context,
+      VulkanCompletionAuthority& completion,
+      VulkanCompletedVideoTargetReadLease& lease) noexcept;
+  [[nodiscard]] bool IsExactReadLease(
+      const VulkanCompletedVideoTargetSnapshot& snapshot,
+      const VulkanCompletedVideoTargetReadLease& lease) const noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireStableReadForOutput(
       const GraphicsExecutionContextIdentity& context,
       const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation,
@@ -287,19 +361,35 @@ public:
   }
   [[nodiscard]] bool HasOutstandingReadOwnership() const noexcept
   {
-    return !m_pendingReads.empty() || !m_pendingPreparationReads.empty() ||
+    return !m_readOwnership.empty() || m_pendingPreparationRead.has_value() ||
            m_preparationReadActive;
   }
   [[nodiscard]] bool IsCurrentFor(const GraphicsExecutionContextIdentity& context,
                                   const VideoPictureIdentity& source) const noexcept;
 
 private:
-  struct PendingRead
+  enum class ReadOwnershipState
   {
+    PROVISIONAL,
+    ABANDONED_PROVISIONAL,
+    PENDING,
+    CONTAINED,
+  };
+
+  struct ReadOwnershipRecord
+  {
+    KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool* pool{};
+    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* target{};
     KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity work;
     KODI::VIDEO::LIBPLACEBO::RendererPresentationUseIdentity use;
+    uint64_t targetGeneration{};
+    uint64_t imageGeneration{};
+    VkImage image{};
+    VkImageView imageView{};
+    uint64_t publicationIdentity{};
     VulkanCompletionAuthority* completion{};
     VulkanCompletionToken token;
+    ReadOwnershipState state{ReadOwnershipState::PROVISIONAL};
   };
 
   struct RetainedPublication
@@ -323,10 +413,13 @@ private:
   };
 
   void AbandonRead(VulkanCompletedVideoTargetReadLease& lease) noexcept;
+  void ClearPoolIfUnowned() noexcept;
+  [[nodiscard]] bool IsExactReadTarget(const ReadOwnershipRecord& read) const noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireStableReadImpl(
       const GraphicsExecutionContextIdentity& context,
       const VideoPictureIdentity& source,
       const KODI::VIDEO::VideoFieldOutputOperationIdentity* operation,
+      uint64_t publicationIdentity,
       VulkanCompletionAuthority& completion,
       VulkanCompletedVideoTargetReadLease& lease) noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus ReleasePreparationRead(
@@ -341,8 +434,12 @@ private:
   std::optional<VulkanCompletedVideoTarget> m_current;
   std::optional<PreparedCandidate> m_prepared;
   uint64_t m_nextReadGeneration{};
-  std::vector<PendingRead> m_pendingReads;
-  std::vector<PendingPreparationRead> m_pendingPreparationReads;
+  std::vector<ReadOwnershipRecord> m_readOwnership;
+  std::optional<PendingPreparationRead> m_pendingPreparationRead;
   bool m_preparationReadActive{};
+  uint64_t m_nextPublicationIdentity{};
+  bool m_failNextReadOwnershipRegistrationForTesting{};
+  bool m_failNextReadReleaseForTesting{};
+  IVulkanCompletedVideoTargetOperationOrder* m_operationOrder{};
 };
 } // namespace KODI::RENDERING::VULKAN
