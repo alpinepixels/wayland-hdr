@@ -3,7 +3,8 @@ set_source_files_properties(${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extr
                             ${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extra-protocols.hpp
                             PROPERTIES GENERATED TRUE SKIP_LINTING ON)
 
-set(SOURCES ColorManagementCapabilities.cpp
+set(SOURCES GamescopeHdrControl.cpp
+            ColorManagementCapabilities.cpp
             EglSurfaceCapabilities.cpp
             PixelRatio.cpp
             ImageDescriptionPreparation.cpp
@@ -38,7 +39,9 @@ set(SOURCES ColorManagementCapabilities.cpp
             WinSystemWayland.cpp
             XkbcommonKeymap.cpp)
 
-set(HEADERS ColorManagementCapabilities.h
+set(HEADERS GamescopeHdrControl.h
+            GamescopeHdrControlState.h
+            ColorManagementCapabilities.h
             EglSurfaceCapabilities.h
             PixelRatio.h
             PresentationFeedbackTiming.h
@@ -110,6 +113,13 @@ endif()
 
 core_add_library(windowing_WAYLAND)
 add_dependencies(windowing_WAYLAND generate-wayland-extra-protocols)
+
+# Gamescope's native HDR control client calls the Wayland C API directly.
+# Propagate its link dependency to the final executable.
+find_library(GAMESCOPE_WAYLAND_CLIENT_LIBRARY
+             NAMES wayland-client REQUIRED)
+target_link_libraries(windowing_WAYLAND
+                      PUBLIC "${GAMESCOPE_WAYLAND_CLIENT_LIBRARY}")
 
 if(PC_WAYLAND_PROTOCOLS_VERSION VERSION_GREATER_EQUAL 1.41)
   # ColorManager.h changes CColorManager's class layout with this feature. Consumers that compile

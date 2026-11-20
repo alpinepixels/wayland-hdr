@@ -159,6 +159,34 @@ struct WaylandCurrentOutputCapabilityQuerySnapshot
       WaylandCurrentOutputCapabilityQueryStatus::ABSENT};
 };
 
+// Diagnostic facts copied from the completed Wayland information stream. No HDR inference.
+struct WaylandCurrentOutputImageDescriptionFacts
+{
+  bool icc{false};
+  bool namedTransfer{false};
+  uint32_t transfer{0};
+  bool namedPrimaries{false};
+  uint32_t primaries{0};
+  bool hasLuminances{false};
+  uint32_t minLuminanceTimes10000{0};
+  uint32_t maxLuminance{0};
+  uint32_t referenceLuminance{0};
+  // Separate Wayland target colour-volume luminance, not primary luminances.
+  bool hasTargetLuminance{false};
+  uint32_t targetMinimumLuminanceTimes10000{0};
+  uint32_t targetMaximumLuminance{0};
+  bool powerTransfer{false};
+  uint32_t powerTimes10000{0};
+};
+
+struct WaylandCurrentOutputImageDescriptionObservation
+{
+  uint32_t outputGlobalName{0};
+  uint64_t outputLifetimeGeneration{0};
+  uint64_t queryGeneration{0};
+  WaylandCurrentOutputImageDescriptionFacts facts;
+};
+
 struct WaylandCurrentOutputCapabilityLifetimeResult
 {
   uint64_t generation{0};
@@ -177,6 +205,11 @@ public:
   [[nodiscard]] std::optional<uint64_t> BeginQuery(uint64_t outputLifetimeGeneration);
   [[nodiscard]] bool MarkReady(uint64_t outputLifetimeGeneration, uint64_t queryGeneration);
   [[nodiscard]] bool MarkFailed(uint64_t outputLifetimeGeneration, uint64_t queryGeneration);
+  [[nodiscard]] std::optional<WaylandCurrentOutputImageDescriptionObservation>
+  PublishCompletedObservation(uint64_t outputLifetimeGeneration, uint64_t queryGeneration,
+                              const WaylandCurrentOutputImageDescriptionFacts& facts);
+  [[nodiscard]] std::optional<WaylandCurrentOutputImageDescriptionObservation>
+  GetCompletedObservation() const;
   [[nodiscard]] bool ClearOutput(uint32_t outputGlobalName = 0);
   [[nodiscard]] bool IsCurrentOutputLifetime(uint64_t outputLifetimeGeneration) const;
   [[nodiscard]] WaylandCurrentOutputCapabilityQuerySnapshot GetSnapshot() const;
@@ -186,7 +219,28 @@ private:
   uint64_t m_lastOutputLifetimeGeneration{0};
   uint64_t m_lastQueryGeneration{0};
   WaylandCurrentOutputCapabilityQuerySnapshot m_snapshot;
+  std::optional<WaylandCurrentOutputImageDescriptionObservation> m_completedObservation;
 };
+
+// Observation-only gate for a completed output image-description information reply.
+// Query state is weakly held so a late protocol callback cannot retain its owner.
+[[nodiscard]] inline std::optional<WaylandCurrentOutputCapabilityQuerySnapshot>
+CurrentOutputImageDescriptionInformationReply(
+    const std::weak_ptr<CWaylandCurrentOutputCapabilityQueryState>& queryState,
+    uint64_t outputLifetimeGeneration, uint64_t queryGeneration)
+{
+  const auto state = queryState.lock();
+  if (!state)
+    return std::nullopt;
+  const auto current = state->GetSnapshot();
+  if (outputLifetimeGeneration == 0 || queryGeneration == 0 ||
+      current.outputGlobalName == 0 ||
+      current.outputLifetimeGeneration != outputLifetimeGeneration ||
+      current.queryGeneration != queryGeneration ||
+      current.status != WaylandCurrentOutputCapabilityQueryStatus::READY)
+    return std::nullopt;
+  return current;
+}
 
 enum class WaylandColorOutputSignalAction
 {
@@ -354,6 +408,8 @@ public:
   bool UnsetOutput(uint32_t outputGlobalName = 0);
   [[nodiscard]] WaylandCurrentOutputCapabilityQuerySnapshot
   GetCurrentOutputCapabilityQuerySnapshot() const;
+  [[nodiscard]] std::optional<WaylandCurrentOutputImageDescriptionObservation>
+  GetCurrentOutputImageDescriptionObservation() const;
 
   bool SetHDR(const VideoPicture* videoPicture);
   bool SetColorOutputSignal(const KODI::VIDEO::VideoOutputColorState& output);
@@ -574,6 +630,10 @@ private:
   std::shared_ptr<CWaylandColorManagementSurfaceRestorationTarget> m_restorationSurfaceTarget;
   wayland::color_management_output_v1_t m_output;
   wayland::image_description_v1_t m_outputImageDescription;
+  // Expires before observer proxies are torn down; callbacks are owner-thread dispatched.
+  std::shared_ptr<int> m_outputObservationLifetime{std::make_shared<int>(0)};
+  // Observation-only info request; never feeds VideoColorPolicy or output authority.
+  wayland::image_description_info_v1_t m_outputImageDescriptionInfo;
 #endif
 };
 

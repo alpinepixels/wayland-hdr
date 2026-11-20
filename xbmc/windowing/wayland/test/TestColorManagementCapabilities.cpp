@@ -4,6 +4,7 @@
  */
 
 #include "windowing/wayland/ColorManagementCapabilities.h"
+#include "windowing/wayland/GamescopeHdrControlState.h"
 #include "windowing/wayland/ColorManager.h"
 #include "windowing/wayland/ImageDescriptionPreparationWayland.h"
 #include "windowing/Signals.h"
@@ -1167,6 +1168,276 @@ TEST(TestWaylandPresentationShutdown, SurfaceDestructionTerminalizesActiveTarget
   EXPECT_EQ(terminal.terminal->generation, *activeGeneration);
   EXPECT_EQ(terminal.terminal->identity, *activeIdentity);
   EXPECT_EQ(terminal.terminal->lifecycle, PresentationTargetLifecycle::TERMINAL);
+}
+
+
+// Gamescope control reports are *not* Vulkan output authorizations. These tests qualify
+// only source provenance, event invalidation and selected-output evidence.
+TEST(GamescopeHdrControlTest, MissingProtocolNeverReportsHdr)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  EXPECT_FALSE(state.Snapshot().IsCurrentReport());
+  EXPECT_FALSE(state.Snapshot().hdrSupported);
+}
+
+TEST(GamescopeHdrControlTest, VersionOneCannotBind)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  EXPECT_FALSE(state.Bind(11, 1));
+  EXPECT_FALSE(state.Snapshot().bound);
+}
+
+TEST(GamescopeHdrControlTest, HdrReportAndWithdrawalAreDistinctGenerations)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  ASSERT_TRUE(state.Bind(11, 2));
+  const auto binding = state.Snapshot().bindingGeneration;
+  ASSERT_TRUE(state.DisplayInfo(binding, 0x2, "HDMI-A-1"));
+  const auto hdr = state.Snapshot();
+  ASSERT_TRUE(hdr.IsCurrentReport());
+  ASSERT_TRUE(hdr.hdrSupported);
+  ASSERT_TRUE(state.DisplayInfo(binding, 0, "HDMI-A-1"));
+  const auto disabled = state.Snapshot();
+  EXPECT_TRUE(disabled.IsCurrentReport());
+  EXPECT_FALSE(disabled.hdrSupported);
+  EXPECT_GT(disabled.displayInfoGeneration, hdr.displayInfoGeneration);
+}
+
+TEST(GamescopeHdrControlTest, RegistryRemovalRevokesReport)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  ASSERT_TRUE(state.Bind(11, 2));
+  ASSERT_TRUE(state.DisplayInfo(state.Snapshot().bindingGeneration, 0x2, ""));
+  EXPECT_FALSE(state.Remove(12));
+  EXPECT_TRUE(state.Snapshot().hdrSupported);
+  EXPECT_TRUE(state.Remove(11));
+  EXPECT_FALSE(state.Snapshot().IsCurrentReport());
+  EXPECT_FALSE(state.Snapshot().hdrSupported);
+}
+
+TEST(GamescopeHdrControlTest, OldBindingCannotPublishAfterRebind)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  ASSERT_TRUE(state.Bind(11, 2));
+  const auto oldBinding = state.Snapshot().bindingGeneration;
+  ASSERT_TRUE(state.Remove(11));
+  ASSERT_TRUE(state.Bind(12, 2));
+  EXPECT_NE(oldBinding, state.Snapshot().bindingGeneration);
+  EXPECT_FALSE(state.DisplayInfo(oldBinding, 0x2, ""));
+  EXPECT_FALSE(state.Snapshot().IsCurrentReport());
+  ASSERT_TRUE(state.DisplayInfo(state.Snapshot().bindingGeneration, 0, ""));
+  EXPECT_FALSE(state.Snapshot().hdrSupported);
+}
+
+TEST(GamescopeHdrControlTest, ConnectionRecreationInvalidatesPreviousReport)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  const auto oldConnection = state.Snapshot().connectionGeneration;
+  ASSERT_TRUE(state.Bind(11, 2));
+  ASSERT_TRUE(state.DisplayInfo(state.Snapshot().bindingGeneration, 0x2, ""));
+  state.Disconnect();
+  EXPECT_FALSE(state.Snapshot().IsCurrentReport());
+  ASSERT_TRUE(state.Connect());
+  EXPECT_GT(state.Snapshot().connectionGeneration, oldConnection);
+  EXPECT_FALSE(state.Snapshot().hdrSupported);
+}
+
+TEST(GamescopeHdrControlTest, NoReportIsNotEquivalentToHdrDisabledReport)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  ASSERT_TRUE(state.Bind(11, 2));
+  EXPECT_FALSE(state.Snapshot().displayInfoReceived);
+  ASSERT_TRUE(state.DisplayInfo(state.Snapshot().bindingGeneration, 0, ""));
+  EXPECT_TRUE(state.Snapshot().IsCurrentReport());
+  EXPECT_FALSE(state.Snapshot().hdrSupported);
+}
+
+TEST(GamescopeHdrControlTest, SelectedOutputMustBeAuthoritative)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  ASSERT_TRUE(state.Bind(11, 2));
+  ASSERT_TRUE(state.DisplayInfo(state.Snapshot().bindingGeneration, 0x2, ""));
+  GamescopeHdrOutputObservation selected;
+  selected.control = state.Snapshot();
+  selected.waylandColorAuthorityKnown = true;
+  EXPECT_FALSE(selected.CanQualify());
+  selected.outputGeneration = 27;
+  EXPECT_FALSE(selected.CanQualify());
+  selected.outputAuthoritative = true;
+  EXPECT_TRUE(selected.CanQualify());
+}
+
+TEST(GamescopeHdrControlTest, UnknownOrCompetingWaylandAuthorityFailsClosed)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  ASSERT_TRUE(state.Bind(11, 2));
+  ASSERT_TRUE(state.DisplayInfo(state.Snapshot().bindingGeneration, 0x2, ""));
+  GamescopeHdrOutputObservation observed;
+  observed.control = state.Snapshot();
+  observed.outputGeneration = 7;
+  observed.outputAuthoritative = true;
+  EXPECT_FALSE(observed.CanQualify());
+  observed.waylandColorAuthorityKnown = true;
+  observed.waylandColorAuthorityAvailable = true;
+  EXPECT_FALSE(observed.CanQualify());
+  observed.waylandColorAuthorityAvailable = false;
+  EXPECT_TRUE(observed.CanQualify());
+}
+
+TEST(GamescopeHdrControlTest, OutputChangeRequiresFreshAuthorityAssociation)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  ASSERT_TRUE(state.Bind(11, 2));
+  ASSERT_TRUE(state.DisplayInfo(state.Snapshot().bindingGeneration, 0x2, ""));
+  GamescopeHdrOutputObservation old;
+  old.control = state.Snapshot();
+  old.outputAuthoritative = true;
+  old.outputGeneration = 3;
+  old.waylandColorAuthorityKnown = true;
+  ASSERT_TRUE(old.CanQualify());
+  auto changed = old;
+  changed.outputGeneration = 4;
+  EXPECT_FALSE(changed == old);
+  changed.outputAuthoritative = false;
+  EXPECT_FALSE(changed.CanQualify());
+}
+
+TEST(GamescopeHdrControlTest, ConnectorStringIsNotOutputIdentity)
+{
+  GamescopeHdrControlState state;
+  ASSERT_TRUE(state.Connect());
+  ASSERT_TRUE(state.Bind(11, 2));
+  ASSERT_TRUE(state.DisplayInfo(state.Snapshot().bindingGeneration, 0x2, "HDMI-A-1"));
+  GamescopeHdrOutputObservation observed;
+  observed.control = state.Snapshot();
+  observed.waylandColorAuthorityKnown = true;
+  EXPECT_FALSE(observed.CanQualify()); // A connector label alone has no wl_output identity.
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, NoPresentationCannotAssociate)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 1, 1, 22, true, true, true, true, true, false};
+  EXPECT_EQ(state.Observe(evidence), 0U);
+  evidence.exactSurfacePresented = true;
+  EXPECT_NE(state.Observe(evidence), 0U);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, StableExactEvidencePreservesIdentity)
+{
+  GamescopeVirtualOutputAssociation state;
+  const GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, true, true, true, true, true, true};
+  const auto generation = state.Observe(evidence);
+  EXPECT_NE(generation, 0U);
+  EXPECT_EQ(state.Observe(evidence), generation);
+  EXPECT_NE(generation & (uint64_t{1} << 63), 0U);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, RequiresUniqueLiveAndConfiguredOutput)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, true, false, true, true, true, true};
+  EXPECT_EQ(state.Observe(evidence), 0U);
+  evidence.oneLiveRegistryOutput = true;
+  evidence.oneConfiguredOutput = false;
+  EXPECT_EQ(state.Observe(evidence), 0U);
+  evidence.oneConfiguredOutput = true;
+  EXPECT_NE(state.Observe(evidence), 0U);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, ExplicitSurfaceLeaveRevokesFallback)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, true, true, true, true, true, true};
+  const auto first = state.Observe(evidence);
+  ASSERT_NE(first, 0U);
+  evidence.noExplicitSurfaceLeave = false;
+  EXPECT_EQ(state.Observe(evidence), 0U);
+  evidence.noExplicitSurfaceLeave = true;
+  EXPECT_NE(state.Observe(evidence), first);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, EnteredSurfaceAlwaysUsesCanonicalRoute)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, true, true, true, false, true, true};
+  EXPECT_EQ(state.Observe(evidence), 0U);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, MissingOrDisabledControlCannotAssociate)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, false, true, true, true, true, true};
+  EXPECT_EQ(state.Observe(evidence), 0U);
+  evidence.currentHdrReport = true;
+  evidence.connectionGeneration = 0;
+  EXPECT_EQ(state.Observe(evidence), 0U);
+  evidence.connectionGeneration = 1;
+  EXPECT_NE(state.Observe(evidence), 0U);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, RegistryReplacementChangesIdentity)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, true, true, true, true, true, true};
+  const auto first = state.Observe(evidence);
+  evidence.registryGeneration = 3;
+  EXPECT_NE(state.Observe(evidence), first);
+  evidence.outputGlobalName = 23;
+  EXPECT_NE(state.Observe(evidence), first);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, SurfaceRecreationChangesIdentity)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, true, true, true, true, true, true};
+  const auto first = state.Observe(evidence);
+  evidence.surfaceGeneration = 4;
+  EXPECT_NE(state.Observe(evidence), first);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, ControlRebindOrNewReportChangesIdentity)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, true, true, true, true, true, true};
+  const auto first = state.Observe(evidence);
+  ++evidence.bindingGeneration;
+  const auto rebound = state.Observe(evidence);
+  EXPECT_NE(rebound, first);
+  ++evidence.displayInfoGeneration;
+  EXPECT_NE(state.Observe(evidence), rebound);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, InvalidFactsRevokeWithoutReusingGeneration)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence{1, 1, 1, 2, 3, 22, true, true, true, true, true, true};
+  const auto first = state.Observe(evidence);
+  evidence.oneConfiguredOutput = false;
+  EXPECT_EQ(state.Observe(evidence), 0U);
+  evidence.oneConfiguredOutput = true;
+  const auto second = state.Observe(evidence);
+  EXPECT_NE(second, 0U);
+  EXPECT_NE(second, first);
+}
+
+TEST(GamescopeVirtualOutputAssociationTest, RegistryGlobalAloneIsInsufficient)
+{
+  GamescopeVirtualOutputAssociation state;
+  GamescopeVirtualOutputEvidence evidence;
+  evidence.outputGlobalName = 22;
+  evidence.oneLiveRegistryOutput = true;
+  EXPECT_EQ(state.Observe(evidence), 0U);
 }
 
 } // namespace KODI::WINDOWING::WAYLAND

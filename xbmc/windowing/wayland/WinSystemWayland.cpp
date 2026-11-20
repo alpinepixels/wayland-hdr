@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "CompileInfo.h"
 #include "Connection.h"
+#include "GamescopeHdrControl.h"
 #include "DisplayOutputSnapshot.h"
 #include "OSScreenSaverIdleInhibitUnstableV1.h"
 #include "OptionalsReg.h"
@@ -183,6 +184,20 @@ bool CWinSystemWayland::InitWindowSystem()
 
   m_registry->Bind();
 
+  // Optional native-Gamescope report only for Kodi's Vulkan window system.
+  // OpenGL/other windowing paths retain their original discovery and roundtrips.
+  if (GetName() == "wayland-vulkan")
+  {
+    m_gamescopeHdrControl = std::make_unique<CGamescopeHdrControl>();
+    if (!m_gamescopeHdrControl->Start(
+            reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr())))
+    {
+      // A failed probe must not break the ordinary KWin/SDR route.
+      m_gamescopeHdrControl.reset();
+      CLog::Log(LOGWARNING, "GAMESCOPE-CONTROL initial observation unavailable");
+    }
+  }
+
   if (m_presentation)
   {
     m_presentation.on_clock_id() = [this](std::uint32_t clockId)
@@ -248,6 +263,8 @@ bool CWinSystemWayland::DestroyWindowSystem()
   if (m_systemNeutralOutputCompletionLedger)
     m_systemNeutralOutputCompletionLedger->CancelPending();
   SetSystemNeutralOutputCompletionLedger({});
+  // Destroy our optional v2 proxy before its borrowed wl_display is disconnected.
+  m_gamescopeHdrControl.reset();
   m_colorManager.reset();
   // wl_display_disconnect frees all proxy objects, so we have to make sure
   // all stuff is gone on the C++ side before that
@@ -257,6 +274,16 @@ bool CWinSystemWayland::DestroyWindowSystem()
   m_cursorTheme = wayland::cursor_theme_t{};
   m_outputsInPreparation.clear();
   m_outputs.clear();
+  {
+    std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+    m_gamescopeLiveOutputGlobals.clear();
+    if (m_gamescopeRegistryGeneration == std::numeric_limits<uint64_t>::max())
+      m_gamescopeRegistryGenerationExhausted = true;
+    else
+      ++m_gamescopeRegistryGeneration;
+  }
+  m_gamescopeVirtualOutputAssociation.Revoke();
+  m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
   if (m_frameCallback && KODI::UTILS::FlightRecorderIsEnabled())
   {
     const auto surface = GetPresentationSurfaceIdentity();
@@ -343,6 +370,8 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
     return false;
   }
 
+  m_gamescopeVirtualOutputAssociation.Revoke();
+  m_gamescopeSurfaceExplicitLeave.store(false, std::memory_order_release);
   m_surface = m_compositor.create_surface();
   if (!m_surface)
   {
@@ -378,10 +407,14 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
     }
     else
     {
+      // An enter for an unconfigured output is not an absent enter event.
+      m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
       CLog::Log(LOGWARNING, "Entering output that was not configured yet, ignoring");
     }
   };
   m_surface.on_leave() = [this](const wayland::output_t& wloutput) {
+    // An explicit leave defeats the missing-enter fallback for this surface.
+    m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
     if (auto output = FindOutputByWaylandOutput(wloutput))
     {
       CLog::Log(LOGDEBUG, "Leaving output \"{}\" with scale {}", UserFriendlyOutputName(output),
@@ -622,6 +655,8 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   m_fractionalScale = wayland::fractional_scale_v1_t();
   m_surface = wayland::surface_t();
   m_presentationSurfaceIdentity.reset();
+  m_gamescopeVirtualOutputAssociation.Revoke();
+  m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
   m_windowDecorator.reset();
   m_seats.clear();
   m_lastSetOutput.proxy_release();
@@ -1047,6 +1082,157 @@ CWinSystemWayland::GetVulkanNativeSurfaceSnapshot() const
     snapshot.graphicsDeviceGeneration = m_graphicsDeviceFeedback->Generation();
   }
   return snapshot.IsValid() ? std::optional{snapshot} : std::nullopt;
+}
+
+std::optional<GamescopeHdrControlReport>
+CWinSystemWayland::GetCurrentGamescopeHdrControlReport() const
+{
+  if (!m_gamescopeHdrControl || !m_connection ||
+      m_gamescopeHdrControl->Display() !=
+          reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr()))
+    return std::nullopt;
+
+  auto report = m_gamescopeHdrControl->Snapshot();
+  return report.IsCurrentReport()
+             ? std::optional<GamescopeHdrControlReport>{std::move(report)}
+             : std::nullopt;
+}
+
+void CWinSystemWayland::InvalidateGamescopeHdrConnection() noexcept
+{
+  if (m_gamescopeHdrControl)
+    m_gamescopeHdrControl->InvalidateConnection();
+}
+
+GamescopeHdrOutputObservation CWinSystemWayland::ObserveGamescopeHdrOutput(
+    std::optional<PresentationSurfaceIdentity> acceptedPresentedSurface)
+{
+  GamescopeHdrOutputObservation observation;
+  if (!m_gamescopeHdrControl || !m_connection ||
+      m_gamescopeHdrControl->Display() !=
+          reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr()))
+  {
+    m_gamescopeVirtualOutputAssociation.Revoke();
+    return observation;
+  }
+  observation.control = m_gamescopeHdrControl->Snapshot();
+
+  // The normal wl_surface.enter path always takes precedence. Do not weaken
+  // canonical output selection for KWin or any other Wayland compositor.
+  std::shared_ptr<COutput> entered;
+  bool noEnteredOutputs{};
+  {
+    std::unique_lock lock(m_surfaceOutputsMutex);
+    if (m_surfaceOutputs.size() > 1)
+    {
+      m_gamescopeVirtualOutputAssociation.Revoke();
+      return observation;
+    }
+    noEnteredOutputs = m_surfaceOutputs.empty();
+    if (!noEnteredOutputs)
+      entered = *m_surfaceOutputs.begin();
+  }
+  if (entered)
+  {
+    m_gamescopeVirtualOutputAssociation.Revoke();
+    {
+      std::unique_lock lock(m_outputsMutex);
+      if (m_outputs.size() != 1)
+        return observation;
+      const auto found = m_outputs.find(entered->GetGlobalName());
+      if (found == m_outputs.end() || found->second != entered)
+        return observation;
+    }
+    {
+      std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
+      if (entered->GetGlobalName() != m_gamescopeSelectedGlobal)
+        return observation;
+      observation.outputGeneration = m_gamescopeSelectedOutputGeneration;
+    }
+  }
+  else
+  {
+    // Gamescope's native nested output may never send wl_surface.enter.
+    // This branch supplies *observation identity only*, not a canonical
+    // DisplayOutputSnapshot. It requires a previously accepted, exact-surface
+    // PRESENTED receipt; fullscreen intent and a connector string are insufficient.
+    const auto native = GetVulkanNativeSurfaceSnapshot();
+    GamescopeVirtualOutputEvidence evidence;
+    evidence.connectionGeneration = observation.control.connectionGeneration;
+    evidence.bindingGeneration = observation.control.bindingGeneration;
+    evidence.displayInfoGeneration = observation.control.displayInfoGeneration;
+    evidence.currentHdrReport = observation.control.IsCurrentReport() &&
+                                observation.control.hdrSupported;
+    evidence.noEnteredOutputs = noEnteredOutputs;
+    evidence.noExplicitSurfaceLeave =
+        !m_gamescopeSurfaceExplicitLeave.load(std::memory_order_acquire);
+    evidence.exactSurfacePresented = native && native->IsValid() &&
+                                     acceptedPresentedSurface &&
+                                     native->surfaceIdentity == *acceptedPresentedSurface;
+    evidence.surfaceGeneration = native ? native->surfaceIdentity.generation : 0;
+    {
+      std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+      evidence.registryGeneration = m_gamescopeRegistryGenerationExhausted
+                                        ? 0 : m_gamescopeRegistryGeneration;
+      if (m_gamescopeLiveOutputGlobals.size() == 1)
+      {
+        evidence.oneLiveRegistryOutput = true;
+        evidence.outputGlobalName = *m_gamescopeLiveOutputGlobals.begin();
+      }
+    }
+    {
+      std::unique_lock lock(m_outputsMutex);
+      evidence.oneConfiguredOutput = m_outputs.size() == 1 &&
+                                     m_outputs.contains(evidence.outputGlobalName);
+    }
+    // A registry callback may have raced the two independent snapshots.
+    {
+      std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+      if (m_gamescopeRegistryGenerationExhausted ||
+          evidence.registryGeneration != m_gamescopeRegistryGeneration ||
+          m_gamescopeLiveOutputGlobals.size() != 1 ||
+          !m_gamescopeLiveOutputGlobals.contains(evidence.outputGlobalName))
+        evidence.oneLiveRegistryOutput = false;
+    }
+    // Recheck the asynchronous leave edge after reading the registry mirror.
+    evidence.noExplicitSurfaceLeave = evidence.noExplicitSurfaceLeave &&
+        !m_gamescopeSurfaceExplicitLeave.load(std::memory_order_acquire);
+    observation.outputGeneration = m_gamescopeVirtualOutputAssociation.Observe(evidence);
+    if (observation.outputGeneration &&
+        observation.outputGeneration != m_gamescopeLastLoggedAssociationGeneration)
+    {
+      m_gamescopeLastLoggedAssociationGeneration = observation.outputGeneration;
+      CLog::Log(LOGDEBUG,
+                "GAMESCOPE-OUTPUT-ASSOCIATION source=single-registry-presented global={} "
+                "surface={} registry={} generation={}",
+                evidence.outputGlobalName, evidence.surfaceGeneration,
+                evidence.registryGeneration, observation.outputGeneration);
+    }
+  }
+  observation.outputAuthoritative = observation.outputGeneration != 0;
+  if (!observation.outputAuthoritative)
+    return observation;
+
+  // A competing Wayland colour manager always retains precedence. An incomplete,
+  // untrusted or contradictory publication is UNKNOWN rather than evidence of absence.
+  if (m_colorManager)
+  {
+    const auto publication = m_colorManager->GetColorCapabilityPublication();
+    if (publication.IsTrustworthy() &&
+        publication.snapshot.status == WaylandColorCapabilityStatus::UNAVAILABLE &&
+        publication.activeGlobalName == 0)
+    {
+      observation.waylandColorAuthorityKnown = true;
+    }
+    else if (publication.IsTrustworthy() &&
+             publication.snapshot.status == WaylandColorCapabilityStatus::AVAILABLE &&
+             publication.activeGlobalName != 0)
+    {
+      observation.waylandColorAuthorityKnown = true;
+      observation.waylandColorAuthorityAvailable = true;
+    }
+  }
+  return observation;
 }
 
 WaylandCandidateImageDescriptionAuthoritySnapshot
@@ -1916,6 +2102,14 @@ void CWinSystemWayland::OnSeatRemoved(std::uint32_t name)
 
 void CWinSystemWayland::OnOutputAdded(std::uint32_t name, wayland::proxy_t&& proxy)
 {
+  {
+    std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+    m_gamescopeLiveOutputGlobals.insert(name);
+    if (m_gamescopeRegistryGeneration == std::numeric_limits<uint64_t>::max())
+      m_gamescopeRegistryGenerationExhausted = true;
+    else
+      ++m_gamescopeRegistryGeneration;
+  }
   wayland::output_t output(proxy);
   // This is not accessed from multiple threads
   m_outputsInPreparation.emplace(
@@ -1925,6 +2119,15 @@ void CWinSystemWayland::OnOutputAdded(std::uint32_t name, wayland::proxy_t&& pro
 
 void CWinSystemWayland::OnOutputDone(std::uint32_t name, bool labelChanged)
 {
+  // A new mode/label publication must also revoke a fallback association,
+  // even if the wl_output registry global itself did not change.
+  {
+    std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+    if (m_gamescopeRegistryGeneration == std::numeric_limits<uint64_t>::max())
+      m_gamescopeRegistryGenerationExhausted = true;
+    else
+      ++m_gamescopeRegistryGeneration;
+  }
   auto it = m_outputsInPreparation.find(name);
   if (it != m_outputsInPreparation.end())
   {
@@ -1948,6 +2151,12 @@ void CWinSystemWayland::OnOutputDone(std::uint32_t name, bool labelChanged)
   OnOutputEnvironmentMayHaveChanged();
 }
 
+uint32_t CWinSystemWayland::GetSelectedSurfaceOutputGlobalName() const
+{
+  std::lock_guard lock(m_gamescopeOutputMirrorMutex);
+  return m_gamescopeSelectedGlobal;
+}
+
 void CWinSystemWayland::UpdateDisplayOutputAuthority()
 {
   DisplayOutputAuthoritySelection selection;
@@ -1969,6 +2178,11 @@ void CWinSystemWayland::UpdateDisplayOutputAuthority()
     }
     m_displayOutputAuthorityState = selection.state;
     m_displayOutputSnapshot.reset();
+    {
+      std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
+      m_gamescopeSelectedGlobal = 0;
+      m_gamescopeSelectedOutputGeneration = 0;
+    }
     return;
   }
 
@@ -1991,10 +2205,26 @@ void CWinSystemWayland::UpdateDisplayOutputAuthority()
     m_displayOutputSnapshot = std::move(nextSnapshot);
   }
   m_displayOutputAuthorityState = selection.state;
+  {
+    std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
+    m_gamescopeSelectedGlobal = selection.output->GetGlobalName();
+    m_gamescopeSelectedOutputGeneration =
+        m_displayOutputSnapshot && m_displayOutputSnapshot->generation
+            ? m_displayOutputSnapshot->generation->value
+            : 0;
+  }
 }
 
 void CWinSystemWayland::OnOutputRemoved(std::uint32_t name)
 {
+  {
+    std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+    m_gamescopeLiveOutputGlobals.erase(name);
+    if (m_gamescopeRegistryGeneration == std::numeric_limits<uint64_t>::max())
+      m_gamescopeRegistryGenerationExhausted = true;
+    else
+      ++m_gamescopeRegistryGeneration;
+  }
   m_outputsInPreparation.erase(name);
 
   bool removed{false};
@@ -2005,6 +2235,14 @@ void CWinSystemWayland::OnOutputRemoved(std::uint32_t name)
 
   if (removed)
   {
+    {
+      std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
+      if (m_gamescopeSelectedGlobal == name)
+      {
+        m_gamescopeSelectedGlobal = 0;
+        m_gamescopeSelectedOutputGeneration = 0;
+      }
+    }
     if (m_colorManager)
       static_cast<void>(m_colorManager->UnsetOutput(name));
     m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_HOTPLUG);
@@ -3139,5 +3377,113 @@ bool CWinSystemWayland::MessagePump()
   // This is the application-owner service boundary. Process queued Wayland invalidations first;
   // ProcessRuntimeWaylandState then services recovery only after that delivery has unwound.
   ProcessRuntimeWaylandState();
+
+  // W3-B1-P2: shared owner-thread observation consumption.
+  // No policy refresh, output invalidation or presentation mutation.
+  if (m_colorManager)
+  {
+    // W3-B2-C2: acquire one coherent owner-thread query/observation pair for B1 and C2.
+    const auto colourQuery = m_colorManager->GetCurrentOutputCapabilityQuerySnapshot();
+    const auto colourObservation = m_colorManager->GetCurrentOutputImageDescriptionObservation();
+    const auto consumed = m_outputObservationConsumer.Consume(colourQuery, colourObservation);
+
+    // W3-B2-C2: diagnostic publication only. Do not infer a qualified profile
+    // from KWin-like values or KDE build/runtime assumptions. A separately
+    // verified compositor-profile selector belongs to subsequent qualification.
+    const auto& beforeColour = m_outputColourPublication.GetSnapshot();
+    const auto beforeGeneration = beforeColour.semanticGeneration;
+    const auto beforeFreshness = beforeColour.freshness;
+    const auto beforeClassification = beforeColour.result.classification;
+    // W3-B2-D3: explicit diagnostic test opt-in only.
+    // Never infer compositor identity or grant output authority.
+    const char* requestedReferenceProfile =
+        getenv("KODI_W3_B2_KWIN_REFERENCE_20261118");
+    const bool useReferenceProfile =
+        requestedReferenceProfile &&
+        requestedReferenceProfile[0] == '1' &&
+        requestedReferenceProfile[1] == '\0';
+    const auto evidenceProfile =
+        useReferenceProfile
+            ? CurrentOutputColourEvidenceProfile::KWIN_REFERENCE_20261118
+            : CurrentOutputColourEvidenceProfile::UNQUALIFIED;
+    const auto publishedColour = m_outputColourPublication.Update(
+        colourQuery, colourObservation, consumed, evidenceProfile);
+
+    if (publishedColour.semanticGeneration != beforeGeneration ||
+        publishedColour.freshness != beforeFreshness ||
+        publishedColour.result.classification != beforeClassification)
+    {
+      using Classification = CurrentOutputColourClassification;
+      using Freshness = CurrentOutputColourFreshness;
+      const auto classificationName = [](Classification value) -> const char* {
+        switch (value)
+        {
+          case Classification::SDR_CLASSIFIED: return "SDR_CLASSIFIED";
+          case Classification::HDR_CLASSIFIED: return "HDR_CLASSIFIED";
+          case Classification::NOT_DETERMINED: return "NOT_DETERMINED";
+          case Classification::NO_OBSERVATION: return "NO_OBSERVATION";
+        }
+        return "UNKNOWN";
+      };
+      const auto freshnessName = [](Freshness value) -> const char* {
+        switch (value)
+        {
+          case Freshness::NO_OBSERVATION: return "NO_OBSERVATION";
+          case Freshness::CURRENT: return "CURRENT";
+          case Freshness::REFRESHING: return "REFRESHING";
+          case Freshness::PREVIOUS_OUTPUT: return "PREVIOUS_OUTPUT";
+        }
+        return "UNKNOWN";
+      };
+      CLog::Log(LOGDEBUG,
+                "WAYLAND-OUTPUT-COLOUR-PUBLISHED classification={} freshness={} "
+                "reason={} profile={} semanticGeneration={} "
+                "outputGlobal={} outputGeneration={} queryGeneration={} "
+                "observationPresent={} queryStatus={}",
+                classificationName(publishedColour.result.classification),
+                freshnessName(publishedColour.freshness),
+                static_cast<int>(publishedColour.result.reason),
+                useReferenceProfile ? "KWIN_REFERENCE_20261118" : "UNQUALIFIED",
+                publishedColour.semanticGeneration,
+                colourQuery.outputGlobalName,
+                colourQuery.outputLifetimeGeneration,
+                colourQuery.queryGeneration,
+                publishedColour.observation.has_value(),
+                static_cast<int>(colourQuery.status));
+    }
+    // No policy refresh, HDR activation, output switching or presentation mutation.
+
+    using Change = CurrentOutputObservationChange;
+
+    if (consumed.change == Change::REVOKED)
+    {
+      CLog::Log(LOGDEBUG,
+                "WAYLAND-OUTPUT-OBSERVATION-CONSUMED kind=REVOKED");
+    }
+    else if (consumed.observation &&
+             (consumed.change == Change::AVAILABLE ||
+              consumed.change == Change::CHANGED))
+    {
+      const auto& observation = *consumed.observation;
+      const auto& facts = observation.facts;
+
+      CLog::Log(LOGDEBUG,
+                "WAYLAND-OUTPUT-OBSERVATION-CONSUMED kind={} "
+                "outputGlobal={} outputGeneration={} queryGeneration={} "
+                "transferNamed={} transfer={} primariesNamed={} primaries={} "
+                "maxNits={} referenceNits={}",
+                consumed.change == Change::AVAILABLE ? "AVAILABLE" : "CHANGED",
+                observation.outputGlobalName,
+                observation.outputLifetimeGeneration,
+                observation.queryGeneration,
+                facts.namedTransfer,
+                facts.transfer,
+                facts.namedPrimaries,
+                facts.primaries,
+                facts.maxLuminance,
+                facts.referenceLuminance);
+    }
+  }
+
   return result;
 }
