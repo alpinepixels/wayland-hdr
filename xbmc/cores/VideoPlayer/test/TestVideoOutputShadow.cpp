@@ -181,6 +181,53 @@ CurrentOutputAuthorizationCommand NativeSdrCommand(uint64_t sequence = 1)
   return command;
 }
 
+PresentationTargetIdentity RuntimeTarget(uint64_t surface, uint64_t drawable, bool pq);
+
+CurrentOutputAuthorizationCommand GamescopeWsiPqCandidateCommand()
+{
+  auto command = Command();
+  command.policy.desiredOutput.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  command.policy.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::NOT_PROVEN;
+  command.policy.desiredOutput.outputSignal.staticMetadata = {};
+  command.preparation->metadata.kind = OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10;
+  command.preparation->metadata.preparedResourceGeneration = 0;
+  command.preparation->gui.preparedResourceGeneration = 7;
+
+  VideoOutputPreparationCandidateScope scope;
+  scope.sourceIdentity = command.authorization.identity;
+  scope.intentGeneration = 5;
+  scope.rendererGeneration = command.policy.rendererGeneration;
+  scope.displayGeneration = command.policy.displayGeneration;
+  scope.settingsGeneration = command.policy.settingsGeneration;
+  scope.presentationGeneration = {40};
+  scope.presentationIdentity = RuntimeTarget(20, 30, true);
+  scope.runtimeCandidateOwner = {8101};
+  scope.runtimeGeneration = 7;
+  scope.outputPolicy = {90, 1};
+  scope.outputEnvironment = {2, 3};
+  scope.executionContextGeneration = 4;
+  scope.imageDescriptionResourceGeneration = 0;
+  scope.desiredOutputState = command.policy.desiredOutput;
+  auto& witness = scope.gamescopeWsiHdr10.emplace();
+  witness.connectionGeneration = 1;
+  witness.outputGeneration = 2;
+  witness.controlBindingGeneration = 3;
+  witness.controlDisplayInfoGeneration = 4;
+  witness.transportSurfaceGeneration = 5;
+  witness.surfaceGeneration = scope.presentationIdentity.surface.generation;
+  witness.drawableGeneration = scope.presentationIdentity.drawable.value;
+  witness.runtimeOwner = scope.runtimeCandidateOwner;
+  witness.runtimeGeneration = scope.runtimeGeneration;
+  witness.executionContextGeneration = scope.executionContextGeneration;
+  witness.outputPolicy = scope.outputPolicy;
+  witness.outputEnvironment = scope.outputEnvironment;
+
+  command.authorization.targetUse =
+      PresentationTargetUseCorrelation{scope.presentationGeneration, scope.presentationIdentity};
+  command.candidatePreparationScope = scope;
+  return command;
+}
+
 PresentationTargetIdentity RuntimeTarget(uint64_t surface, uint64_t drawable, bool pq)
 {
   const auto projection = PresentationTargetOutputProjection{
@@ -1534,6 +1581,108 @@ TEST(TestVideoOutputShadow, CandidateScopedMetadataBindingRetainsExactRuntimeOwn
   EXPECT_EQ(staleObserver.ReportMetadataOwnerReady(*staleObserved.correlation, 48),
             OutputOwnerBindingStatus::INVALID)
       << "candidate scope generation 47 must not authorize metadata resource generation 48";
+}
+
+TEST(TestVideoOutputShadow, GamescopeB1eExactWsiMetadataAdvancesCoordinatorToReady)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  const auto command = GamescopeWsiPqCandidateCommand();
+  ASSERT_TRUE(command.candidatePreparationScope->IsValid());
+  EXPECT_FALSE(command.IsTransportValid()); // Not yet assigned mailbox generations.
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  ASSERT_TRUE(event->command);
+  ASSERT_TRUE(event->command->IsTransportValid());
+  const auto observed = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_EQ(observed.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  ASSERT_TRUE(observed.correlation);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
+
+  const auto owner = command.candidatePreparationScope->runtimeCandidateOwner;
+  const auto runtimeGeneration = command.candidatePreparationScope->runtimeGeneration;
+  EXPECT_EQ(observer.RegisterRuntimeOutputOwnersCandidate(*observed.correlation, owner),
+            OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE);
+  EXPECT_EQ(observer.ReportGuiOwnerReady(
+                *observed.correlation, GuiCompositeResourceIdentity{runtimeGeneration, owner}),
+            OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE);
+  EXPECT_EQ(observer.ReportMetadataOwnerReady(*observed.correlation, std::nullopt),
+            OutputOwnerBindingStatus::NOT_REQUIRED);
+  const auto& pending = observer.Coordinator().GetPending();
+  ASSERT_TRUE(pending);
+  EXPECT_EQ(pending->state, PendingOutputState::READY);
+  EXPECT_EQ(pending->preparedResources.metadata.state,
+            OutputResourceRequirementState::NOT_REQUIRED);
+  EXPECT_FALSE(pending->preparedResources.metadata.token);
+  EXPECT_EQ(pending->preparedResources.gui.state, OutputResourceRequirementState::READY);
+  ASSERT_TRUE(pending->preparedResources.runtimeOutputTarget);
+  EXPECT_EQ(pending->preparedResources.runtimeOutputTarget->state,
+            OutputResourceRequirementState::READY);
+
+  const auto bindings = observer.OwnerBindingsFor(*observed.correlation);
+  const auto metadata = std::find_if(bindings.begin(), bindings.end(), [](const auto& binding)
+  { return binding.kind == OutputResourceKind::METADATA; });
+  ASSERT_NE(metadata, bindings.end());
+  EXPECT_EQ(metadata->lifecycle, OutputOwnerBindingLifecycle::TERMINAL);
+  EXPECT_EQ(metadata->ownerInstanceIdentity, owner);
+  EXPECT_FALSE(metadata->ownerResourceGeneration);
+}
+
+TEST(TestVideoOutputShadow, GamescopeB1eRejectsInventedMetadataAndWrongCorrelation)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  const auto command = GamescopeWsiPqCandidateCommand();
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto observed = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_TRUE(observed.correlation);
+  const auto correlation = *observed.correlation;
+  auto wrongCorrelation = correlation;
+  ++wrongCorrelation.transitionGeneration;
+  EXPECT_EQ(observer.ReportMetadataOwnerReady(wrongCorrelation, std::nullopt),
+            OutputOwnerBindingStatus::STALE_TRANSITION);
+  EXPECT_EQ(observer.ReportMetadataOwnerReady(correlation, 47),
+            OutputOwnerBindingStatus::INVALID);
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
+  EXPECT_TRUE(observer.OwnerBindingsFor(correlation).empty());
+}
+
+TEST(TestVideoOutputShadow, GamescopeB1eRejectsUnwitnessedAndWrongDomainMetadata)
+{
+  const auto base = GamescopeWsiPqCandidateCommand();
+  ASSERT_TRUE(base.candidatePreparationScope);
+  ASSERT_TRUE(base.preparation);
+  EXPECT_TRUE(IsGamescopeWsiHdr10MetadataWithoutDescription(
+      *base.candidatePreparationScope, base.preparation->metadata));
+
+  auto noWitness = *base.candidatePreparationScope;
+  noWitness.gamescopeWsiHdr10.reset();
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(noWitness,
+                                                               base.preparation->metadata));
+  auto wrongOwner = *base.candidatePreparationScope;
+  wrongOwner.gamescopeWsiHdr10->runtimeOwner = {9999};
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(wrongOwner,
+                                                               base.preparation->metadata));
+  auto wrongDescriptionGeneration = *base.candidatePreparationScope;
+  wrongDescriptionGeneration.imageDescriptionResourceGeneration = 47;
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(
+      wrongDescriptionGeneration, base.preparation->metadata));
+  auto wrongDomain = base.preparation->metadata;
+  wrongDomain.encoding = OutputSurfaceEncoding::SDR;
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(*base.candidatePreparationScope,
+                                                               wrongDomain));
+  wrongDomain = base.preparation->metadata;
+  wrongDomain.kind = OutputMetadataPreparationKind::NATIVE_SDR;
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(*base.candidatePreparationScope,
+                                                               wrongDomain));
+  wrongDomain = base.preparation->metadata;
+  wrongDomain.preparedResourceGeneration = 47;
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(*base.candidatePreparationScope,
+                                                               wrongDomain));
 }
 
 TEST(TestVideoOutputShadow,

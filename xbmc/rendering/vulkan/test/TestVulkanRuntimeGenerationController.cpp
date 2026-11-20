@@ -1,7 +1,9 @@
 #include "../VulkanRuntimeGenerationController.h"
+#include "windowing/wayland/VulkanGamescopePresentedPredecessorPolicy.h"
 #include "VulkanNativeGraphTestFixture.h"
 #include "VulkanRuntimeGenerationControllerTestAccess.h"
 #include "VulkanNativeRuntimeTestUtilities.h"
+#include "VulkanRuntimeExecutionAuthorityTestAccess.h"
 #include "cores/VideoPlayer/DVDClock.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
@@ -2971,6 +2973,48 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(std::count(host.candidatePublicationCancelled.begin(),
                        host.candidatePublicationCancelled.end(), candidate),
             1);
+}
+
+
+// B1f: lifecycle transitions are not compositor capability transitions.
+TEST(VulkanGamescopePresentedPredecessorPolicyTest,
+     ExactPreparingSuccessorRetainsPresentedSurfaceThroughQuiescing)
+{
+  using KODI::WINDOWING::WAYLAND::GamescopePresentedPredecessorLifetime;
+  using KODI::WINDOWING::WAYLAND::CanPublishGamescopePresentedPqPolicy;
+  const GamescopePresentedPredecessorLifetime active{true, false, false, false, false};
+  const GamescopePresentedPredecessorLifetime draining{false, true, false, false, true};
+  const GamescopePresentedPredecessorLifetime quiescent{false, false, true, true, false};
+
+  EXPECT_TRUE(CanPublishGamescopePresentedPqPolicy(true, true, active));
+  EXPECT_TRUE(CanPublishGamescopePresentedPqPolicy(true, true, draining));
+  EXPECT_TRUE(CanPublishGamescopePresentedPqPolicy(true, true, quiescent));
+}
+
+TEST(VulkanGamescopePresentedPredecessorPolicyTest,
+     RejectsUnrelatedDrainOrUnprovedPresentedSurface)
+{
+  using KODI::WINDOWING::WAYLAND::GamescopePresentedPredecessorLifetime;
+  using KODI::WINDOWING::WAYLAND::CanPublishGamescopePresentedPqPolicy;
+  const GamescopePresentedPredecessorLifetime noSuccessor{false, true, false, false, false};
+  const GamescopePresentedPredecessorLifetime notYetQuiescent{false, false, true, false, true};
+  const GamescopePresentedPredecessorLifetime exactHandoff{false, true, false, false, true};
+
+  EXPECT_FALSE(CanPublishGamescopePresentedPqPolicy(true, true, noSuccessor));
+  EXPECT_FALSE(CanPublishGamescopePresentedPqPolicy(true, true, notYetQuiescent));
+  EXPECT_FALSE(CanPublishGamescopePresentedPqPolicy(true, false, exactHandoff));
+}
+
+TEST(VulkanGamescopePresentedPredecessorPolicyTest,
+     NativeCapabilityRevocationStillOverridesQuiescingLifetime)
+{
+  using KODI::WINDOWING::WAYLAND::GamescopePresentedPredecessorLifetime;
+  using KODI::WINDOWING::WAYLAND::CanPublishGamescopePresentedPqPolicy;
+  const GamescopePresentedPredecessorLifetime exactHandoff{false, true, false, false, true};
+
+  // An invalid HDR report, changed output association, or competing colour
+  // authority must cause ObserveGamescopeHdrOutput::CanQualify() to be false.
+  EXPECT_FALSE(CanPublishGamescopePresentedPqPolicy(false, true, exactHandoff));
 }
 
 TEST(VulkanRuntimeExecutionAuthorityTest,

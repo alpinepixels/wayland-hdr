@@ -1,5 +1,7 @@
 #include "windowing/wayland/PresentationFeedbackTiming.h"
+#include "windowing/wayland/VulkanGamescopePresentedPredecessorPolicy.h"
 #include "WinSystemWaylandVulkan.h"
+#include "GamescopeHdrPolicyBridge.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
@@ -12,6 +14,7 @@
 #include "application/ApplicationPresentationPolicy.h"
 #include "application/ApplicationPlayer.h"
 #include "rendering/vulkan/VulkanOutputTransformContract.h"
+#include "rendering/vulkan/VulkanGamescopePqActivation.h"
 #include "rendering/vulkan/VulkanVideoDiagnosticMode.h"
 #include "ServiceBroker.h"
 #include "messaging/ApplicationMessenger.h"
@@ -328,9 +331,482 @@ bool CWinSystemWaylandVulkan::MessagePump()
   // activation-deferred mailbox head. In particular, do not drain from an invalidation or
   // activation callback while its platform transaction is still on the stack.
   const bool result = CWinSystemWayland::MessagePump();
+  if (!result)
+  {
+    InvalidateGamescopeHdrConnection();
+    m_lastGamescopeObservedCandidate.reset();
+    m_lastGamescopeControlObservation.reset();
+    m_gamescopePresentedSurface.reset();
+    m_gamescopePresentedRuntimeOwner = 0;
+    m_gamescopePresentedRuntimeGeneration = 0;
+    PublishGamescopeHdrPolicyCandidate(std::nullopt);
+  }
   if (m_renderManager && CheckRuntimeOwnerThread())
     m_renderManager->ServiceOutputShadowMailbox();
+
+  // Observation only: do not change the selected output route or video eligibility.
+  // No Vulkan surface query unless an event or an owned runtime/surface identity changed.
+  if (result && CheckRuntimeOwnerThread())
+  {
+    // The controller may already select the staged HDR execution runtime while
+    // the SDR predecessor still owns PTA::active. Source policy from the
+    // physically presented surface owner, not that execution selection.
+    const auto* runtime = GamescopePresentedSurfaceOwner();
+    const bool presentedForRuntime = runtime && m_gamescopePresentedSurface;
+    const auto surface = GetNativeSurfaceSnapshotForRuntime();
+
+    // R3f-L: destructive activation can retire the SDR predecessor's native
+    // swapchain before the HDR successor's first PRESENTED receipt. The normal
+    // presented-owner lookup deliberately rejects a retired native target.
+    // Retain its *policy-only* Gamescope observation only when the controller's
+    // exact, still-current first-presentation transaction independently proves
+    // the destructive retirement of the same accepted presented surface.
+    const auto firstPresentation = m_runtimeController
+        ? m_runtimeController->PendingFirstPresentationAuthority()
+        : std::nullopt;
+    const auto& priorPolicy = m_lastGamescopeObservedCandidate;
+    const bool retiredPolicyHandoff =
+        !presentedForRuntime && m_runtimeController && m_gamescopePresentedSurface &&
+        priorPolicy && priorPolicy->IsValid() && surface && surface->IsValid() &&
+        firstPresentation && firstPresentation->IsValid() &&
+        firstPresentation->predecessorTarget &&
+        firstPresentation->predecessorRetiredTarget &&
+        m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*firstPresentation) &&
+        m_runtimeController->IsExactRetiredPredecessorProvenanceCurrent(*firstPresentation) &&
+        // The retired SDR surface and the live HDR successor are different
+        // native identities. Validate each against its own sealed authority.
+        firstPresentation->predecessorRetiredTarget->surface == *m_gamescopePresentedSurface &&
+        firstPresentation->predecessorRetiredTarget->surface ==
+            firstPresentation->predecessorTarget->identity.surface &&
+        firstPresentation->candidateTarget.identity.surface == surface->surfaceIdentity &&
+        surface->geometry.drawableGeneration &&
+        *surface->geometry.drawableGeneration ==
+            firstPresentation->candidateTarget.identity.drawable &&
+        firstPresentation->predecessorRetiredTarget->drawable ==
+            firstPresentation->predecessorTarget->identity.drawable &&
+        priorPolicy->target.surfaceIdentity ==
+            firstPresentation->predecessorRetiredTarget->surface.generation &&
+        priorPolicy->target.drawableGeneration ==
+            firstPresentation->predecessorTarget->identity.drawable.value &&
+        priorPolicy->target.runtimeCandidate == m_gamescopePresentedRuntimeOwner &&
+        priorPolicy->target.runtimeGeneration == m_gamescopePresentedRuntimeGeneration &&
+        priorPolicy->target.executionContext ==
+            firstPresentation->predecessorRetiredTarget->executionContext;
+
+    // This remains a fresh compositor observation. Neither the historical
+    // receipt nor this policy continuation can submit or promote a frame.
+    const auto report = ObserveGamescopeHdrOutput(
+        presentedForRuntime || retiredPolicyHandoff ? m_gamescopePresentedSurface : std::nullopt);
+    const bool retiredPolicyStillCurrent =
+        retiredPolicyHandoff && report.CanQualify() &&
+        report.control.connectionGeneration == priorPolicy->control.connectionGeneration &&
+        report.control.globalName == priorPolicy->control.globalName &&
+        report.control.bindingGeneration == priorPolicy->control.bindingGeneration &&
+        report.control.displayInfoGeneration == priorPolicy->control.displayInfoGeneration &&
+        report.control.hdrSupported == priorPolicy->control.hdrSupported &&
+        report.outputGeneration == priorPolicy->target.outputGeneration &&
+        report.waylandColorAuthorityKnown == priorPolicy->control.waylandColorAuthorityKnown &&
+        report.waylandColorAuthorityAvailable ==
+            priorPolicy->control.waylandColorAuthorityAvailable;
+
+    // R3f-M diagnostic only: no change to qualification or presentation authority.
+    // The previously qualified witness is about to be revoked. Capture one
+    // observation before the existing code resets it.
+    if (priorPolicy && priorPolicy->IsValid() && !presentedForRuntime &&
+        !retiredPolicyStillCurrent)
+    {
+      const bool fpa = firstPresentation && firstPresentation->IsValid();
+      const bool predecessor = fpa && firstPresentation->predecessorTarget &&
+                               firstPresentation->predecessorRetiredTarget;
+      const bool pendingCurrent =
+          fpa && m_runtimeController &&
+          m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*firstPresentation);
+      const bool retiredCurrent =
+          fpa && m_runtimeController &&
+          m_runtimeController->IsExactRetiredPredecessorProvenanceCurrent(*firstPresentation);
+      const bool nativeValid = surface && surface->IsValid();
+      const bool retiredMatchesReceipt =
+          predecessor && m_gamescopePresentedSurface &&
+          firstPresentation->predecessorRetiredTarget->surface ==
+              *m_gamescopePresentedSurface;
+      const bool candidateMatchesNative =
+          fpa && nativeValid &&
+          firstPresentation->candidateTarget.identity.surface ==
+              surface->surfaceIdentity;
+      const bool drawableMatches =
+          fpa && nativeValid && surface->geometry.drawableGeneration &&
+          *surface->geometry.drawableGeneration ==
+              firstPresentation->candidateTarget.identity.drawable;
+      const bool nativeMatchesReceipt =
+          nativeValid && m_gamescopePresentedSurface &&
+          surface->surfaceIdentity == *m_gamescopePresentedSurface;
+      const bool priorOutputMatches =
+          report.outputGeneration == priorPolicy->target.outputGeneration;
+      const bool controlMatches =
+          report.control.connectionGeneration == priorPolicy->control.connectionGeneration &&
+          report.control.globalName == priorPolicy->control.globalName &&
+          report.control.bindingGeneration == priorPolicy->control.bindingGeneration &&
+          report.control.displayInfoGeneration == priorPolicy->control.displayInfoGeneration &&
+          report.control.hdrSupported == priorPolicy->control.hdrSupported &&
+          report.waylandColorAuthorityKnown == priorPolicy->control.waylandColorAuthorityKnown &&
+          report.waylandColorAuthorityAvailable ==
+              priorPolicy->control.waylandColorAuthorityAvailable;
+
+      CLog::Log(LOGINFO,
+                "GAMESCOPE-R3FM-HANDOFF-DIAG fpa={} predecessor={} pendingCurrent={} "
+                "retiredCurrent={} nativeValid={} retiredMatchesReceipt={} "
+                "candidateMatchesNative={} drawableMatches={} nativeMatchesReceipt={} "
+                "handoff={} reportQualified={} outputMatches={} controlMatches={} "
+                "stillCurrent={} reportOutput={} priorOutput={} "
+                "nativeSurface={} receiptSurface={} candidateSurface={} retiredSurface={}",
+                fpa, predecessor, pendingCurrent, retiredCurrent, nativeValid,
+                retiredMatchesReceipt, candidateMatchesNative, drawableMatches,
+                nativeMatchesReceipt, retiredPolicyHandoff, report.CanQualify(),
+                priorOutputMatches, controlMatches, retiredPolicyStillCurrent,
+                report.outputGeneration, priorPolicy->target.outputGeneration,
+                nativeValid ? surface->surfaceIdentity.generation : 0,
+                m_gamescopePresentedSurface ? m_gamescopePresentedSurface->generation : 0,
+                fpa ? firstPresentation->candidateTarget.identity.surface.generation : 0,
+                predecessor
+                    ? firstPresentation->predecessorRetiredTarget->surface.generation : 0);
+    }
+
+    const uint64_t runtimeGeneration = runtime ? runtime->Generation() : 0;
+    const uint64_t runtimeOwner = runtime ? runtime->OwnerInstanceIdentity().value : 0;
+    const auto runtimeState = runtime ? runtime->State() : VulkanRuntimeState::UNINITIALIZED;
+    const std::optional<KODI::RENDERING::GraphicsExecutionContextIdentity> executionContext =
+        runtime && runtime->Foundation()
+            ? std::optional{runtime->Foundation()->Device().ExecutionContext()}
+            : std::nullopt;
+    const uint64_t surfaceIdentity = surface ? surface->surfaceIdentity.generation : 0;
+    const uint64_t drawableGeneration = surface && surface->geometry.drawableGeneration
+                                            ? surface->geometry.drawableGeneration->value : 0;
+    if (!m_lastGamescopeControlObservation ||
+        *m_lastGamescopeControlObservation != report ||
+        m_lastGamescopeProbeRuntimeGeneration != runtimeGeneration ||
+        m_lastGamescopeProbeRuntimeOwner != runtimeOwner ||
+        m_lastGamescopeProbeRuntimeState != runtimeState ||
+        m_lastGamescopeProbeExecutionContext != executionContext ||
+        m_lastGamescopeProbeSurfaceIdentity != surfaceIdentity ||
+        m_lastGamescopeProbeDrawableGeneration != drawableGeneration)
+    {
+      // A compositor luminance update changes display policy facts without
+      // necessarily changing the selected output or PQ authority candidate.
+      // Rebuild the canonical output environment, never presentation authority.
+      const bool controlReportChanged =
+          !m_lastGamescopeControlObservation ||
+          m_lastGamescopeControlObservation->control != report.control;
+      if (controlReportChanged)
+        m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
+
+      m_lastGamescopeControlObservation = report;
+      m_lastGamescopeProbeRuntimeGeneration = runtimeGeneration;
+      m_lastGamescopeProbeRuntimeOwner = runtimeOwner;
+      m_lastGamescopeProbeRuntimeState = runtimeState;
+      m_lastGamescopeProbeExecutionContext = executionContext;
+      m_lastGamescopeProbeSurfaceIdentity = surfaceIdentity;
+      m_lastGamescopeProbeDrawableGeneration = drawableGeneration;
+      // A retired native target is not an eligible live presentation owner;
+      // retain only the independently validated policy-only handoff witness.
+      if (!retiredPolicyStillCurrent)
+        m_lastGamescopeObservedCandidate.reset();
+      // The last native PRESENTED receipt, not the predecessor's execution
+      // admission state, remains the physical surface proof. During an exact
+      // preparing handoff its owner may briefly be QUIESCING. An unrelated
+      // runtime drain cannot make an unpresented successor authoritative.
+      const auto presentation = GetPresentationTargetAuthority().Snapshot();
+      const bool exactPreparingSuccessor =
+          runtime && presentation.active && presentation.preparing &&
+          presentation.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+          presentation.preparing->identity.surface == presentation.active->identity.surface &&
+          presentation.preparing->identity.drawable == presentation.active->identity.drawable &&
+          runtime->OutputPresentationTargetGeneration() == presentation.active->generation.value &&
+          runtime->OutputPresentationTargetIdentity() == presentation.active->identity;
+      const GamescopePresentedPredecessorLifetime lifetime{
+          runtime && runtime->IsActive(),
+          runtime && runtime->State() == VulkanRuntimeState::QUIESCING,
+          runtime && runtime->State() == VulkanRuntimeState::QUIESCENT,
+          runtime && runtime->IsLocallyQuiescent(), exactPreparingSuccessor};
+      if (CanPublishGamescopePresentedPqPolicy(report.CanQualify(), presentedForRuntime, lifetime))
+      {
+        // A locally-quiescent, previously presented predecessor may still
+        // prove the shared surface association for policy preparation. It
+        // grants no first PRESENTED receipt to the HDR successor.
+        const auto decision = ProbeLiveGamescopePqAuthority();
+        if (decision.Qualified())
+          m_lastGamescopeObservedCandidate = decision.candidate;
+        CLog::Log(LOGDEBUG, "GAMESCOPE-PQ-CANDIDATE status={} qualified={} control={} output={} runtime={}",
+                  static_cast<int>(decision.status), decision.Qualified(),
+                  report.control.displayInfoGeneration, report.outputGeneration, runtimeGeneration);
+      }
+      else if (report.control.bound)
+      {
+        CLog::Log(LOGDEBUG, "GAMESCOPE-PQ-CANDIDATE unavailable hdr={} report={} output={} colorKnown={} colorPresent={}",
+                  report.control.hdrSupported, report.control.displayInfoReceived,
+                  report.outputGeneration, report.waylandColorAuthorityKnown,
+                  report.waylandColorAuthorityAvailable);
+      }
+    }
+    // A stale policy-only witness must be revoked even when the diagnostic
+    // observation keys have not otherwise changed on this pump iteration.
+    if (!presentedForRuntime && !retiredPolicyStillCurrent)
+      m_lastGamescopeObservedCandidate.reset();
+    // After processing compositor events and exact runtime/presentation identities,
+    // publish only a copied, qualified policy observation. The canonical output
+    // environment owner then advances its generation on a real capability edge.
+    PublishGamescopeHdrPolicyCandidate(m_lastGamescopeObservedCandidate);
+  }
   return result;
+}
+
+VulkanRuntimeBundle* CWinSystemWaylandVulkan::GamescopePresentedSurfaceOwner() noexcept
+{
+  if (!m_gamescopePresentedSurface || !m_runtimeController)
+    return nullptr;
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  auto* owner = presentation.active
+                    ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                          presentation.active->generation, presentation.active->identity)
+                    : nullptr;
+  if (!owner)
+    owner = RuntimeBundle();
+  // The exact accepted native PRESENTED feedback is the association source.
+  // Never use a staged runtime merely because execution selected it.
+  if (!owner || owner->OwnerInstanceIdentity().value != m_gamescopePresentedRuntimeOwner ||
+      owner->Generation() != m_gamescopePresentedRuntimeGeneration ||
+      !owner->WaylandTarget() || !owner->WaylandTarget()->SurfaceOwner() ||
+      owner->WaylandTarget()->SurfaceOwner()->SurfaceIdentity() != *m_gamescopePresentedSurface)
+    return nullptr;
+  return owner;
+}
+
+VulkanGamescopePqAuthorityDecision CWinSystemWaylandVulkan::ProbeLiveGamescopePqAuthority() noexcept
+{
+  VulkanGamescopePqAuthorityDecision rejected;
+  const auto* runtime = GamescopePresentedSurfaceOwner();
+  return runtime ? ProbeLiveGamescopePqAuthority(*runtime) : rejected;
+}
+
+std::optional<VulkanGamescopePqAuthorityCandidate>
+CWinSystemWaylandVulkan::RefreshGamescopePqAuthorityForCommit(
+    const VulkanRuntimeBundle& candidate,
+    const VulkanRuntimeBundle* commitPredecessor,
+    bool predecessorSurfaceDestroyed) noexcept
+{
+  // Only the committing controller's exact owner thread is allowed to ask for
+  // fresh native compositor evidence. No new protocol connection is created.
+  if (!CheckRuntimeOwnerThread() || !candidate.IsPreparedForActivation() ||
+      !candidate.PreparedGamescopePqStaticMetadata() ||
+      !candidate.PreparedGamescopePqSignalCertificate() ||
+      !candidate.PreparedGamescopePqSignalCertificate()->IsValid())
+    return std::nullopt;
+  const auto decision = ProbeLiveGamescopePqAuthority(
+      candidate, commitPredecessor, predecessorSurfaceDestroyed);
+  return decision.Qualified() ? decision.candidate : std::nullopt;
+}
+
+VulkanGamescopePqAuthorityDecision CWinSystemWaylandVulkan::ProbeLiveGamescopePqAuthority(
+    const VulkanRuntimeBundle& candidate,
+    const VulkanRuntimeBundle* commitPredecessor,
+    bool predecessorSurfaceDestroyed) noexcept
+{
+  VulkanGamescopePqAuthorityDecision rejected;
+  // A successor cannot have its own PRESENTED receipt before construction.
+  // The current, physically PRESENTED predecessor may establish the *surface's*
+  // Gamescope output association during successor preparation, but only when
+  // both runtimes share its exact native surface and execution context. This
+  // does not authorize successor presentation or physical promotion.
+  const auto* const presentedOwner = GamescopePresentedSurfaceOwner();
+  const auto* const predecessorSurface =
+      presentedOwner && presentedOwner->WaylandTarget()
+          ? presentedOwner->WaylandTarget()->SurfaceOwner()
+          : nullptr;
+  const auto* const candidateSurface = candidate.WaylandTarget()
+                                            ? candidate.WaylandTarget()->SurfaceOwner()
+                                            : nullptr;
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  const bool exactPreparingSuccessor =
+      presentedOwner && presentation.active && presentation.preparing &&
+      presentation.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+      presentation.preparing->identity.surface == presentation.active->identity.surface &&
+      presentation.preparing->identity.drawable == presentation.active->identity.drawable &&
+      presentedOwner->OutputPresentationTargetGeneration() == presentation.active->generation.value &&
+      presentedOwner->OutputPresentationTargetIdentity() == presentation.active->identity;
+  const GamescopePresentedPredecessorLifetime lifetime{
+      presentedOwner && presentedOwner->IsActive(),
+      presentedOwner && presentedOwner->State() == VulkanRuntimeState::QUIESCING,
+      presentedOwner && presentedOwner->State() == VulkanRuntimeState::QUIESCENT,
+      presentedOwner && presentedOwner->IsLocallyQuiescent(), exactPreparingSuccessor};
+  const bool presentedForSharedSurface =
+      m_gamescopePresentedSurface && presentedOwner &&
+      CanReuseGamescopePresentedSurfaceForPqPreparation(lifetime) &&
+      m_gamescopePresentedRuntimeOwner == presentedOwner->OwnerInstanceIdentity().value &&
+      m_gamescopePresentedRuntimeGeneration == presentedOwner->Generation() &&
+      presentedOwner->Foundation() && candidate.Foundation() &&
+      predecessorSurface && candidateSurface &&
+      presentedOwner->WaylandTarget()->SurfaceDomain() ==
+          candidate.WaylandTarget()->SurfaceDomain() &&
+      predecessorSurface->SurfaceIdentity() == candidateSurface->SurfaceIdentity() &&
+      predecessorSurface->WaylandSurface() == candidateSurface->WaylandSurface() &&
+      predecessorSurface->Display() == candidateSurface->Display() &&
+      predecessorSurface->ExecutionContext() == candidateSurface->ExecutionContext() &&
+      presentedOwner->Foundation()->Device().ExecutionContext() ==
+          candidate.Foundation()->Device().ExecutionContext() &&
+      *m_gamescopePresentedSurface == candidateSurface->SurfaceIdentity();
+  // During destructive SDR-to-PQ activation the predecessor's VkSurfaceKHR
+  // owner is retired before the successor's irreversible WSI commit.
+  // Its exact retired target identity and accepted PRESENTED receipt may
+  // still establish association with the same live wl_surface. Neither
+  // grants the successor presentation authority.
+  const auto& correlation = candidate.OutputTransitionProvenance();
+  // The controller owns this exact predecessor until commit succeeds.
+  // It is not rediscovered through current-presentation eligibility.
+  const auto* const retiredOwner =
+      predecessorSurfaceDestroyed && candidate.PresentationCommitEntered()
+          ? commitPredecessor
+          : nullptr;
+  const auto* const retiredWayland =
+      retiredOwner ? retiredOwner->WaylandTarget() : nullptr;
+  const auto* const retiredIdentity =
+      retiredWayland && retiredWayland->DestructivelyRetiredTargetIdentity()
+          ? &*retiredWayland->DestructivelyRetiredTargetIdentity()
+          : nullptr;
+
+  // This probe executes inside the transition service's locked commit.
+  // Do not query PreviousSurfaceDestroyed here: its mutex is already held.
+  // The retired native identity, absent surface domain and exact
+  // activation correlation provide the local destruction evidence.
+  const bool exactRetiredPresentedAssociation =
+      !presentedForSharedSurface && !presentedOwner &&
+      candidate.PresentationCommitEntered() && correlation &&
+      predecessorSurfaceDestroyed &&
+      m_gamescopePresentedSurface && presentation.active && presentation.preparing &&
+      retiredOwner && retiredWayland && retiredIdentity && candidateSurface &&
+      retiredOwner->IsLocallyQuiescent() &&
+      retiredOwner->OwnerInstanceIdentity().value == m_gamescopePresentedRuntimeOwner &&
+      retiredOwner->Generation() == m_gamescopePresentedRuntimeGeneration &&
+      retiredOwner->OutputPresentationTargetGeneration() ==
+          presentation.active->generation.value &&
+      retiredOwner->OutputPresentationTargetIdentity() == presentation.active->identity &&
+      presentation.active->lifecycle ==
+          KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+      presentation.active->identity.surface == presentation.preparing->identity.surface &&
+      presentation.active->identity.drawable == presentation.preparing->identity.drawable &&
+      presentation.preparing->generation.value ==
+          candidate.OutputPresentationTargetGeneration() &&
+      presentation.preparing->identity == candidate.OutputPresentationTargetIdentity() &&
+      !retiredWayland->SurfaceDomain() &&
+      retiredIdentity->IsValid() &&
+      retiredIdentity->surface == candidateSurface->SurfaceIdentity() &&
+      retiredIdentity->executionContext == candidateSurface->ExecutionContext() &&
+      retiredOwner->FoundationDomain() == candidate.FoundationDomain() &&
+      *m_gamescopePresentedSurface == candidateSurface->SurfaceIdentity();
+
+  if (candidate.PresentationCommitEntered())
+    CLog::Log(LOGINFO,
+              "GAMESCOPE-PQ-COMMIT-ASSOCIATION sharedProof={} retiredProof={} "
+              "presentedOwner={} retiredOwner={} candidateOwner={} "
+              "destroyed={} record={} activePta={} preparingPta={} retiredTarget={} "
+              "locallyQuiescent={} absentOldDomain={}",
+              presentedForSharedSurface, exactRetiredPresentedAssociation,
+              presentedOwner != nullptr, retiredOwner != nullptr,
+              candidate.OwnerInstanceIdentity().value,
+              predecessorSurfaceDestroyed, m_gamescopePresentedSurface.has_value(),
+              presentation.active.has_value(), presentation.preparing.has_value(),
+              retiredIdentity != nullptr,
+              retiredOwner && retiredOwner->IsLocallyQuiescent(),
+              retiredWayland && !retiredWayland->SurfaceDomain());
+
+  // A first-presentation readiness probe runs *after* destructive retirement,
+  // outside the locked commit call. Its predecessor is no longer discoverable
+  // through GamescopePresentedSurfaceOwner(), but the controller retains exact
+  // retired-predecessor provenance until first PRESENTED feedback. Do not issue
+  // an unproven observation here: that would revoke the otherwise-current
+  // virtual output association and allocate a new output generation.
+  //
+  // The retained receipt is policy-only evidence of the same live wl_surface;
+  // it does not authorize WSI submission, feedback or physical promotion.
+  const auto pendingFirst = !commitPredecessor && !predecessorSurfaceDestroyed &&
+                                    m_runtimeController
+                                ? m_runtimeController->PendingFirstPresentationAuthority()
+                                : std::nullopt;
+  const auto& priorPolicy = m_lastGamescopeObservedCandidate;
+  const bool exactRetiredFirstPresentationAssociation =
+      !presentedForSharedSurface && !presentedOwner &&
+      pendingFirst && pendingFirst->IsValid() &&
+      pendingFirst->predecessorTarget && pendingFirst->predecessorRetiredTarget &&
+      m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*pendingFirst) &&
+      m_runtimeController->IsExactRetiredPredecessorProvenanceCurrent(*pendingFirst) &&
+      pendingFirst->candidateTarget.generation.value ==
+          candidate.OutputPresentationTargetGeneration() &&
+      pendingFirst->candidateTarget.identity == candidate.OutputPresentationTargetIdentity() &&
+      m_gamescopePresentedSurface && priorPolicy && priorPolicy->IsValid() &&
+      candidateSurface && candidate.Foundation() &&
+      pendingFirst->predecessorRetiredTarget->surface == *m_gamescopePresentedSurface &&
+      pendingFirst->predecessorRetiredTarget->surface ==
+          pendingFirst->predecessorTarget->identity.surface &&
+      pendingFirst->predecessorRetiredTarget->drawable ==
+          pendingFirst->predecessorTarget->identity.drawable &&
+      pendingFirst->candidateTarget.identity.surface == candidateSurface->SurfaceIdentity() &&
+      candidateSurface->SurfaceIdentity() == *m_gamescopePresentedSurface &&
+      pendingFirst->candidateTarget.identity.drawable ==
+          pendingFirst->predecessorTarget->identity.drawable &&
+      priorPolicy->target.surfaceIdentity ==
+          pendingFirst->predecessorRetiredTarget->surface.generation &&
+      priorPolicy->target.drawableGeneration ==
+          pendingFirst->predecessorTarget->identity.drawable.value &&
+      priorPolicy->target.runtimeCandidate == m_gamescopePresentedRuntimeOwner &&
+      priorPolicy->target.runtimeGeneration == m_gamescopePresentedRuntimeGeneration &&
+      priorPolicy->target.executionContext ==
+          pendingFirst->predecessorRetiredTarget->executionContext &&
+      candidateSurface->ExecutionContext() ==
+          pendingFirst->predecessorRetiredTarget->executionContext &&
+      candidate.Foundation()->Device().ExecutionContext() ==
+          pendingFirst->predecessorRetiredTarget->executionContext;
+
+  // The association is only an input to the current output observation.
+  // ObserveGamescopeHdrOutput rechecks live control, registry, surface
+  // leave and output identities. Certified WSI activation remains mandatory.
+  const auto report = ObserveGamescopeHdrOutput(
+      (presentedForSharedSurface || exactRetiredPresentedAssociation ||
+       exactRetiredFirstPresentationAssociation)
+          ? m_gamescopePresentedSurface
+          : std::nullopt);
+  const auto native = GetNativeSurfaceSnapshotForRuntime();
+  if (!report.CanQualify() || !native || !native->IsValid() ||
+      !candidate.Foundation() || !candidate.WaylandTarget() ||
+      candidate.WaylandTarget()->SurfaceOwner() == nullptr)
+    return rejected;
+
+  const auto* const surface = candidate.WaylandTarget()->SurfaceOwner();
+  if (surface->SurfaceIdentity() != native->surfaceIdentity ||
+      surface->Display() != native->display ||
+      surface->WaylandSurface() != native->surface)
+    return rejected;
+
+  // Both connection and selected output identities come from Kodi's current owners;
+  // neither is fabricated from an environment variable or Gamescope connector label.
+  VulkanGamescopeHdrControlSnapshot control;
+  control.connectionGeneration = report.control.connectionGeneration;
+  control.globalName = report.control.globalName;
+  control.bindingGeneration = report.control.bindingGeneration;
+  control.displayInfoGeneration = report.control.displayInfoGeneration;
+  control.outputGeneration = report.outputGeneration;
+  control.bound = report.control.bound;
+  control.displayInfoReceived = report.control.displayInfoReceived;
+  control.hdrSupported = report.control.hdrSupported;
+  control.waylandColorAuthorityKnown = report.waylandColorAuthorityKnown;
+  control.waylandColorAuthorityAvailable = report.waylandColorAuthorityAvailable;
+
+  VulkanGamescopePqTargetIdentity target;
+  target.connectionGeneration = control.connectionGeneration;
+  target.outputGeneration = report.outputGeneration;
+  target.surfaceIdentity = native->surfaceIdentity.generation;
+  target.drawableGeneration = native->geometry.drawableGeneration->value;
+  target.runtimeCandidate = candidate.OwnerInstanceIdentity().value;
+  target.runtimeGeneration = candidate.Generation();
+  target.executionContext = candidate.Foundation()->Device().ExecutionContext();
+  return candidate.WaylandTarget()->ProbeGamescopePqAuthority(target, control);
 }
 
 void CWinSystemWaylandVulkan::Register()
@@ -758,6 +1234,16 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
           pendingFirstPresentation->candidateTarget};
       static_cast<void>(currentExecutionRuntime->CancelFirstCandidateGuiOnlySdr(binding));
     }
+    // Accepted compositor evidence proves this exact native surface was
+    // presented. It does not authorize an HDR swapchain or physical promotion.
+    if (accepted && outcome == VulkanRuntimeGenerationController::FirstPresentationOutcome::PRESENTED &&
+        currentExecutionRuntime && feedback.surfaceIdentityAtSubmission.IsValid() &&
+        GetPresentationSurfaceIdentity() == feedback.surfaceIdentityAtSubmission)
+    {
+      m_gamescopePresentedSurface = feedback.surfaceIdentityAtSubmission;
+      m_gamescopePresentedRuntimeOwner = currentExecutionRuntime->OwnerInstanceIdentity().value;
+      m_gamescopePresentedRuntimeGeneration = currentExecutionRuntime->Generation();
+    }
     const bool permitFeedbackMatched =
         accepted && m_renderManager &&
         m_renderManager->ObserveVideoPresentationFeedback(feedback.feedbackId,
@@ -778,6 +1264,74 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
                                                                          : "DISCARDED",
         accepted, permitFeedbackMatched);
   }
+}
+
+void CWinSystemWaylandVulkan::PublishGamescopeHdrPolicyCandidate(
+    std::optional<VulkanGamescopePqAuthorityCandidate> candidate)
+{
+  if (candidate && !candidate->IsValid())
+    candidate.reset();
+
+  bool changed = false;
+  bool qualified = false;
+  uint64_t outputGeneration = 0;
+  {
+    std::lock_guard lock(m_gamescopeHdrPolicyMutex);
+    if (m_gamescopeHdrPolicyCandidate != candidate)
+    {
+      m_gamescopeHdrPolicyCandidate = std::move(candidate);
+      changed = true;
+      qualified = m_gamescopeHdrPolicyCandidate.has_value();
+      if (qualified)
+        outputGeneration = m_gamescopeHdrPolicyCandidate->target.outputGeneration;
+    }
+  }
+  if (!changed)
+    return;
+
+  m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
+  CLog::Log(LOGDEBUG,
+            "GAMESCOPE-PQ-POLICY state={} output={} refresh=REQUESTED authority=POLICY_ONLY",
+            qualified ? "QUALIFIED" : "REVOKED", outputGeneration);
+}
+
+bool CWinSystemWaylandVulkan::HasQualifiedGamescopeHdrPolicyRoute() const noexcept
+{
+  std::lock_guard lock(m_gamescopeHdrPolicyMutex);
+  return KODI::WINDOWING::WAYLAND::HasQualifiedGamescopeHdrPolicyRoute(
+      m_gamescopeHdrPolicyCandidate);
+}
+
+DisplayCapabilityQuery CWinSystemWaylandVulkan::QueryDisplayCapabilities() const
+{
+  auto wayland = CWinSystemWayland::QueryDisplayCapabilities();
+  const auto currentControl = GetCurrentGamescopeHdrControlReport();
+  std::lock_guard lock(m_gamescopeHdrPolicyMutex);
+  auto query =
+      MergeQualifiedGamescopeHdrPolicyQuery(wayland, m_gamescopeHdrPolicyCandidate);
+  return MergeQualifiedOutputTargetLuminance(
+      query, m_gamescopeHdrPolicyCandidate,
+      m_lastGamescopeControlObservation, currentControl);
+}
+
+KODI::VIDEO::VideoColorPolicySnapshots
+CWinSystemWaylandVulkan::ResolveVideoColorPolicyEnvironment()
+{
+  // Resolve the ordinary settings and Wayland policy through the canonical
+  // publisher. Gamescope supplies a *qualified pending HDR route*, although
+  // the active GUI swapchain and GetOSHDRStatus() are still SDR. Never change
+  // actual OS-HDR state or force the user's HDR-to-SDR preference.
+  auto environment = CWinSystemBase::ResolveVideoColorPolicyEnvironment();
+  if (HasQualifiedGamescopeHdrPolicyRoute() &&
+      environment.display.capabilityQueryStatus == DisplayCapabilityQueryStatus::AVAILABLE &&
+      environment.display.pqBt2020)
+  {
+    // Rebuild the complete HDR policy snapshot. Flipping hdrEnabled alone skips
+    // the canonical luminance provenance and conservative peak fallback.
+    environment.display = KODI::VIDEO::MakeConservativeDisplayColorCapabilities(
+        environment.outputEnvironment.displayQuery, true);
+  }
+  return environment;
 }
 
 void CWinSystemWaylandVulkan::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
@@ -812,6 +1366,12 @@ CWinSystemWaylandVulkan::GetHDRGuiOutputCapability()
     return KODI::WINDOWING::HDRGuiOutputCapability::UNKNOWN;
   if (!query.capabilities.SupportsHDR10())
     return KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED;
+
+  // Gamescope supplies its own qualified WSI HDR10 signal/metadata route.
+  // Do not require the unrelated wp_color_manager_v1 image-description path.
+  // A qualified Gamescope candidate is still NOT permission to present frames.
+  if (HasQualifiedGamescopeHdrPolicyRoute() && snapshots->display.hdrEnabled)
+    return KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED;
 
   return (static_cast<bool>(GetOutputImageDescriptionPreparationPlatform()) ||
           m_imageDescriptionPlatformAvailableForTesting.value_or(false))
@@ -2421,8 +2981,141 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
     }
     return PqFrameReadiness::WAITING;
   }
+  // Gamescope HDR10 WSI owns PQ transport without a Kodi Wayland image description.
+  // Route selection is based on the *prepared Gamescope authority*, never merely on a
+  // missing description owner. The first-presentation/physical target gates above and
+  // the exact native-issue, feedback and PRESENTED rules below remain authoritative.
+  const auto* const gamescopeTarget = runtime.WaylandTarget();
+  const auto* const gamescopePrepared =
+      gamescopeTarget && gamescopeTarget->PreparedGamescopePqAuthority()
+          ? &*gamescopeTarget->PreparedGamescopePqAuthority()
+          : nullptr;
+  const auto& gamescopeCertificate = runtime.PreparedGamescopePqSignalCertificate();
+  if (pqSelected && (gamescopePrepared || gamescopeCertificate))
+  {
+    auto* const presentation = runtime.PqPresentationGraph();
+    const auto* const readyOutput = presentation ? presentation->ReadyOutput() : nullptr;
+    const auto* const output = runtime.PqOutputGraph();
+    const auto currentRepresentation = gamescopeTarget
+                                           ? gamescopeTarget->PreparedPqPresentationRepresentation()
+                                           : std::nullopt;
+    const bool targetMatches =
+        currentTarget && currentTarget->IsValid() && currentSurface && currentSurface->IsValid() &&
+        currentTarget->surface == currentSurface->surfaceIdentity &&
+        currentTarget->drawable == currentSurface->geometry.drawableGeneration.value_or(
+                                       PresentationDrawableGeneration{});
+    const bool certificateMatches =
+        gamescopePrepared && gamescopeCertificate && policy &&
+        gamescopeCertificate->Matches(*gamescopePrepared, policy->authorityIdentity,
+                                     policy->generation);
+    const bool representationMatches =
+        certificateMatches && targetMatches &&
+        CheckGamescopePqVideoSignalPreparation(
+            *gamescopePrepared, gamescopeTarget->SurfaceFacts(),
+            gamescopePrepared->target, currentRepresentation) == VulkanGamescopePqVideoSignalCheck::READY;
+    const bool exactReadyOutput =
+        output && presentation && presentation->CanPresent() && readyOutput &&
+        readyOutput->IsValid() &&
+        readyOutput->candidate == runtime.OwnerInstanceIdentity() &&
+        readyOutput->runtimeGeneration == runtime.Generation() &&
+        readyOutput->executionContext == presentation->ExecutionContext() &&
+        readyOutput->view.handle.targetGeneration == readyOutput->signalEnvelope.targetGeneration &&
+        targetMatches;
+    const auto outputIdentity = readyOutput ? MakeVideoOutputIdentity(*readyOutput) : std::nullopt;
+    const auto disposition =
+        m_renderManager && readyOutput && outputIdentity && readyOutput->workTicket
+            ? std::optional{m_renderManager->GetVideoPresentationOutputDisposition(
+                  *readyOutput->workTicket, *outputIdentity)}
+            : std::nullopt;
+    const bool videoEligible =
+        firstPresentation || !runtime.IsVideoFrameExpected() ||
+        (disposition &&
+         disposition->state == KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE);
+    // Never re-use a Kodi-owned attachment transaction as Gamescope readiness.
+    const bool noDescriptionTransition =
+        !descriptionOwner && !m_pqSurfaceActivation.HasTransition();
+    const bool preparedReady =
+        noDescriptionTransition && representationMatches && exactReadyOutput && videoEligible;
+    // Re-observe current native compositor authority. This is a readiness witness only;
+    // it does not replace the certified activation/metadata gate at native commit.
+    const auto live = preparedReady ? ProbeLiveGamescopePqAuthority(runtime)
+                                    : VulkanGamescopePqAuthorityDecision{};
+    const bool liveReady =
+        preparedReady && live.Qualified() && live.candidate &&
+        *live.candidate == *gamescopePrepared;
+    const char* reason =
+        !noDescriptionTransition ? "DESCRIPTION_TRANSITION_CONFLICT" :
+        !targetMatches ? "NATIVE_TARGET_MISMATCH" :
+        !certificateMatches ? "CERTIFICATE_MISMATCH" :
+        !representationMatches ? "REPRESENTATION_STALE" :
+        !exactReadyOutput ? "OUTPUT_NOT_READY" :
+        !videoEligible ? "VIDEO_INELIGIBLE" :
+        !liveReady ? "LIVE_GAMESCOPE_AUTHORITY_UNAVAILABLE" : "READY";
+    // Diagnostic deduplication is per reason and runtime; readiness remains reevaluated.
+    static thread_local std::string lastGamescopeReadiness;
+    const std::string signature = StringUtils::Format("{}:{}:{}", runtime.OwnerInstanceIdentity().value,
+                                                       runtime.Generation(), reason);
+    if (signature != lastGamescopeReadiness)
+    {
+      lastGamescopeReadiness = signature;
+      CLog::Log(LOGINFO,
+                "R3FM-GAMESCOPE-PQ-READINESS reason={} owner={} runtime={} first={} "
+                "description={} certificate={} representation={} readyOutput={} live={} "
+                "pta={} source={}:{}:{}",
+                reason, runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+                firstPresentation != nullptr, descriptionOwner != nullptr,
+                certificateMatches, representationMatches, exactReadyOutput, liveReady,
+                currentTarget ? currentTarget->presentationGeneration : 0,
+                readyOutput && readyOutput->videoSourceIdentity
+                    ? readyOutput->videoSourceIdentity->epoch : 0,
+                readyOutput && readyOutput->videoSourceIdentity
+                    ? readyOutput->videoSourceIdentity->sequence : 0,
+                readyOutput && readyOutput->videoSourceIdentity
+                    ? readyOutput->videoSourceIdentity->timelineGeneration : 0);
+    }
+    if (!liveReady)
+      return PqFrameReadiness::WAITING;
+    return firstPresentation ? PqFrameReadiness::FIRST_PRESENT_READY
+                             : PqFrameReadiness::STEADY_STATE;
+  }
+
   if (!currentIdentity || !descriptionOwner)
+  {
+    // R3f-M: report native/description identity construction without changing admission.
+    static thread_local uint64_t lastNativeMissingOwner = 0;
+    if (lastNativeMissingOwner != runtime.OwnerInstanceIdentity().value)
+    {
+      lastNativeMissingOwner = runtime.OwnerInstanceIdentity().value;
+      const auto captured = descriptionOwner ? descriptionOwner->GetSnapshot() :
+                                               WaylandCandidateImageDescriptionSnapshot{};
+      const bool surfaceMatches = currentTarget && currentSurface &&
+                                  currentTarget->surface == currentSurface->surfaceIdentity;
+      const bool drawableMatches = currentTarget && currentSurface &&
+                                   currentTarget->drawable ==
+                                       currentSurface->geometry.drawableGeneration.value_or(
+                                           PresentationDrawableGeneration{});
+      CLog::Log(LOGINFO,
+                "R3FM-ATTACH-NATIVE reason=IDENTITY_MISSING owner={} runtime={} pq={} "
+                "description={} target={} surface={} surfaceMatch={} drawableMatch={} "
+                "capturedValid={} capturedOwnerMatch={} capturedRuntimeMatch={} "
+                "capturedPolicyMatch={} targetSurface={} targetDrawable={} "
+                "nativeSurface={} nativeDrawable={}",
+                runtime.OwnerInstanceIdentity().value, runtime.Generation(), pqSelected,
+                descriptionOwner != nullptr, currentTarget.has_value(), currentSurface.has_value(),
+                surfaceMatches, drawableMatches, captured.identity.IsValid(),
+                captured.identity.runtimeCandidate == runtime.OwnerInstanceIdentity(),
+                captured.identity.runtimeGeneration == runtime.Generation(),
+                policy && captured.identity.outputPolicy ==
+                              KODI::VIDEO::OutputPolicyGenerationIdentity{
+                                  policy->authorityIdentity, policy->generation},
+                currentTarget ? currentTarget->surface.generation : 0,
+                currentTarget ? currentTarget->drawable.value : 0,
+                currentSurface ? currentSurface->surfaceIdentity.generation : 0,
+                currentSurface ? currentSurface->geometry.drawableGeneration.value_or(
+                                     PresentationDrawableGeneration{}).value : 0);
+    }
     return PqFrameReadiness::WAITING;
+  }
 
   const auto authority = m_candidateImageDescriptionAuthorityForTesting.value_or(
       GetCandidateImageDescriptionAuthoritySnapshot());
@@ -5184,7 +5877,42 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         const auto transition = m_pqSurfaceActivation.Transition();
         if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
         {
-          if (transition && m_pqSurfaceActivation.MarkFirstPresentationSubmitted(*transition))
+          // Gamescope PQ is certified by the native WSI transport, not by a Kodi-owned
+          // Wayland image description. FIRST_PRESENT_READY already checked the live
+          // Gamescope certificate, target, video output and exact FPA before the native
+          // issue. Reconcile that route with its actual submitted feedback authority;
+          // do not manufacture an image-description transition or physical PRESENTED.
+          const auto* const waylandTarget = runtime->WaylandTarget();
+          const auto* const preparedGamescope =
+              waylandTarget && waylandTarget->PreparedGamescopePqAuthority()
+                  ? &*waylandTarget->PreparedGamescopePqAuthority()
+                  : nullptr;
+          const auto& gamescopeCertificate = runtime->PreparedGamescopePqSignalCertificate();
+          const bool gamescopeFirstPresentSubmitted =
+              !transition && !m_pqSurfaceActivation.HasTransition() &&
+              !m_pqSurfaceActivationOwner && firstCandidatePresentation &&
+              firstFeedbackAssociated && firstAttemptRecorded && presentationFeedbackId != 0 &&
+              m_claimedFirstPresentationAuthority && preparedGamescope && gamescopeCertificate &&
+              m_runtimeController &&
+              m_claimedFirstPresentationAuthority->candidateRuntime.runtimeGeneration ==
+                  runtime->Generation() &&
+              m_claimedFirstPresentationAuthority->candidateTarget.generation ==
+                  presentationTarget->generation &&
+              m_claimedFirstPresentationAuthority->candidateTarget.identity ==
+                  presentationTarget->identity;
+          if (gamescopeFirstPresentSubmitted)
+          {
+            // MarkFirstPresentationSubmitted above retains the FPA and its exact feedback
+            // provenance until genuine compositor feedback; there is no Kodi description
+            // owner or activation transition to settle for Gamescope.
+            CLog::Log(LOGINFO,
+                      "VULKAN-PQ-ACTIVATION phase=GAMESCOPE_FIRST_PRESENT_SUBMITTED "
+                      "candidate={} runtimeGeneration={} feedbackId={} "
+                      "presentationGeneration={} next=WAYLAND_PRESENTATION_FEEDBACK",
+                      runtime->OwnerInstanceIdentity().value, runtime->Generation(),
+                      presentationFeedbackId, presentationTarget->generation.value);
+          }
+          else if (transition && m_pqSurfaceActivation.MarkFirstPresentationSubmitted(*transition))
           {
             static_cast<void>(ClearRuntimeCandidatePqAttachmentAuthority(transition->description));
             m_pqSurfaceActivationOwner.reset();
@@ -8580,7 +9308,12 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
 {
   using namespace KODI::VIDEO;
   const auto& wayland = runtime.WaylandTarget();
-  const auto domain = ExpectedVideoGuiDomainContract(intent.desiredEncoding, intent.desiredMode);
+  // Preparation-only route selection: the immutable, owner-thread Gamescope
+  // signal certificate distinguishes WSI HDR10 from Kodi's image description.
+  // Neither branch grants physical presentation or swapchain activation.
+  const auto& gamescopeSignal = runtime.PreparedGamescopePqVideoSignal();
+  const auto domain = ExpectedVideoGuiDomainContract(intent.desiredEncoding, intent.desiredMode,
+                                                      gamescopeSignal.has_value());
   const auto& pq = runtime.PqOutputContract();
   const auto& descriptionOwner = runtime.CandidateImageDescription();
   const auto* composition = runtime.CompositionGraph();
@@ -8646,13 +9379,16 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
     return reject("INTENT", "UNSUPPORTED_VIDEO_GUI_DOMAIN");
   if (!wayland)
     return reject("CANDIDATE", "WAYLAND_TARGET_ABSENT");
-  if (domain->imageDescriptionResourceRequired && !pq)
+  if (domain->surfaceEncoding == OutputSurfaceEncoding::PQ && !pq)
     return reject("CANDIDATE", "PQ_CONTRACT_ABSENT");
-  if (domain->imageDescriptionResourceRequired && !pq->IsValid())
+  if (domain->surfaceEncoding == OutputSurfaceEncoding::PQ && !pq->IsValid())
     return reject("CANDIDATE", "PQ_CONTRACT_INVALID");
   if (domain->imageDescriptionResourceRequired && !descriptionOwner)
     return reject("CANDIDATE", "IMAGE_DESCRIPTION_OWNER_ABSENT");
-  if (!domain->imageDescriptionResourceRequired && (pq || descriptionOwner))
+  if (gamescopeSignal && descriptionOwner)
+    return reject("CANDIDATE", "MIXED_GAMESCOPE_AND_KODI_METADATA_OWNER");
+  if (domain->metadataKind == OutputMetadataPreparationKind::NATIVE_SDR &&
+      (pq || descriptionOwner))
     return reject("CANDIDATE", "NATIVE_SDR_HAS_IMAGE_DESCRIPTION_RESOURCE");
   if (!composition)
     return reject("CANDIDATE", "COMPOSITION_GRAPH_ABSENT");
@@ -8668,9 +9404,55 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
     return reject("ENVIRONMENT", "OUTPUT_RANGE_ABSENT");
   if (!environment->guiReferenceWhiteNits)
     return reject("ENVIRONMENT", "GUI_REFERENCE_WHITE_ABSENT");
-  if (domain->imageDescriptionResourceRequired &&
+  if (domain->surfaceEncoding == OutputSurfaceEncoding::PQ &&
       !wayland->PreparedPqPresentationRepresentation())
     return reject("REALIZATION", "PREPARED_PQ_REPRESENTATION_ABSENT");
+  if (gamescopeSignal)
+  {
+    const auto& authority = gamescopeSignal->authority;
+    const auto& target = authority.target;
+    const auto& preparedMetadata = runtime.PreparedGamescopePqStaticMetadata();
+    if (!wayland->PreparedGamescopePqAuthority() ||
+        *wayland->PreparedGamescopePqAuthority() != authority ||
+        CheckGamescopePqVideoSignalPreparation(
+            authority, wayland->SurfaceFacts(), target,
+            wayland->PreparedPqPresentationRepresentation()) !=
+            VulkanGamescopePqVideoSignalCheck::READY ||
+        gamescopeSignal->surface.generation != wayland->SurfaceFacts().generation)
+      return reject("GAMESCOPE", "PQ_WSI_PREPARATION_AUTHORITY_NOT_CURRENT");
+    if (target.runtimeCandidate != runtime.OwnerInstanceIdentity().value ||
+        target.runtimeGeneration != runtime.Generation() ||
+        target.surfaceIdentity != intent.presentationTargetIdentity.surface.generation ||
+        target.drawableGeneration != intent.presentationTargetIdentity.drawable.value ||
+        target.executionContext != compositionPreparation->executionContext)
+      return reject("GAMESCOPE", "PQ_WSI_PREPARATION_TARGET_NOT_CURRENT");
+    if (!preparedMetadata || !intent.outputImageDescription)
+      return reject("GAMESCOPE", "PQ_WSI_PREPARATION_METADATA_SNAPSHOT_ABSENT");
+    if (!HasSameStaticHdrMetadata(*preparedMetadata,
+                                  intent.outputImageDescription->staticMetadata) ||
+        !HasSameStaticHdrMetadata(intent.desiredOutputState.outputSignal.staticMetadata,
+                                  intent.outputImageDescription->staticMetadata))
+      return reject("GAMESCOPE", "PQ_WSI_PREPARATION_METADATA_MISMATCH");
+
+    // Capability to carry HDR metadata is not evidence of source metadata.
+    // OMIT is an explicit signal-policy decision; no synthetic mastering data
+    // or VkHdrMetadataEXT is generated at the semantic preparation stage.
+    const auto& signal = intent.desiredOutputState.outputSignal;
+    if (signal.decision == OutputStaticMetadataDecision::OMIT)
+    {
+      if (signal.equivalence != OutputMetadataEquivalence::NOT_PROVEN ||
+          preparedMetadata->masteringDisplay || preparedMetadata->contentLight)
+        return reject("GAMESCOPE", "PQ_WSI_PREPARATION_METADATA_UNEXPECTED_FOR_OMIT");
+    }
+    else if (signal.decision == OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE)
+    {
+      if (signal.equivalence == OutputMetadataEquivalence::NOT_PROVEN ||
+          !ConvertGamescopePqOutputMetadata(*preparedMetadata))
+        return reject("GAMESCOPE", "PQ_WSI_PREPARATION_METADATA_INVALID");
+    }
+    else
+      return reject("GAMESCOPE", "PQ_WSI_PREPARATION_METADATA_POLICY_UNSUPPORTED");
+  }
   if (wayland->Realization().surfaceEncoding != domain->surfaceEncoding)
     return reject("REALIZATION", "SURFACE_ENCODING_MISMATCH");
   if (wayland->Realization().primaries != domain->primaries)
@@ -8747,7 +9529,21 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
       environment->Identity(),
       compositionPreparation->executionContext.contextGeneration,
       domain->imageDescriptionResourceRequired ? description.preparedResourceGeneration : 0,
-      intent.desiredOutputState};
+      intent.desiredOutputState,
+      std::nullopt};
+  if (gamescopeSignal)
+  {
+    const auto& target = gamescopeSignal->authority.target;
+    scope.gamescopeWsiHdr10 = VideoOutputPreparationCandidateScope::GamescopeWsiHdr10Witness{
+        target.connectionGeneration, target.outputGeneration,
+        gamescopeSignal->authority.control.bindingGeneration,
+        gamescopeSignal->authority.control.displayInfoGeneration,
+        gamescopeSignal->authority.transport.surfaceGeneration,
+        target.surfaceIdentity, target.drawableGeneration,
+        runtime.OwnerInstanceIdentity(), runtime.Generation(),
+        target.executionContext.contextGeneration, scope.outputPolicy,
+        scope.outputEnvironment};
+  }
   auto& authority = GetVideoOutputPreparationAuthority();
   const auto previousScope = authority.CandidateScope();
   if (previousScope && *previousScope != scope)
@@ -8771,8 +9567,11 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
   const auto metadata = intent.outputImageDescription;
   if (!metadata)
     return reject("DESCRIPTION", "SEMANTIC_OUTPUT_DESCRIPTION_ABSENT");
+  // WSI HDR10 metadata support describes the exact native transport capability,
+  // not whether this source supplies mastering or content-light data.
   const OutputPreparationSupport staticMetadata =
-      metadata->staticMetadata.masteringDisplay || metadata->staticMetadata.contentLight
+      domain->metadataKind == OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10 ||
+              metadata->staticMetadata.masteringDisplay || metadata->staticMetadata.contentLight
           ? OutputPreparationSupport::SUPPORTED
           : OutputPreparationSupport::UNSUPPORTED;
   const OutputImageDescriptionPreparationPublication imageDescription{
@@ -8982,7 +9781,43 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
 
     output.presentationGeneration = preparing.generation.value;
     output.presentationTargetIdentity = preparing.identity;
-    if (drawableGeneration != 0)
+    // Live Gamescope association was established by the predecessor's exact
+    // PRESENTED surface; the candidate still requires its *own* runtime, Vulkan
+    // surface, output policy and presentation target identity. The handoff is
+    // preparation-only: downstream Stage 2D-B refuses ordinary commit.
+    const auto gamescopeDecision = ProbeLiveGamescopePqAuthority(runtime);
+    if (gamescopeDecision.Qualified())
+    {
+      // Video PQ must carry the exact already-qualified source decision.
+      // Source-less GUI PQ is permitted only by its explicit current GUI_ONLY HDR request.
+      if (!preparationIntent &&
+          (!runtimeOutputRequest || !runtimeOutputRequest->IsValid() ||
+           runtimeOutputRequest->domain != RuntimeOutputDomain::HDR ||
+           runtimeOutputRequest->participants != RuntimeOutputParticipants::GUI_ONLY ||
+           runtime.VideoGraph()))
+        return fail("gamescope_pq_output_signal_policy_absent");
+      const KODI::VIDEO::VideoOutputSignalMetadata signal =
+          preparationIntent ? preparationIntent->desiredOutputState.outputSignal
+                            : KODI::VIDEO::VideoOutputSignalMetadata{};
+      const VulkanGamescopePqSignalCertificate certificate{
+          *gamescopeDecision.candidate, outputPolicy->authorityIdentity, outputPolicy->generation,
+          signal};
+      if (!certificate.IsValid() ||
+          !KODI::VIDEO::HasSameStaticHdrMetadata(signal.staticMetadata,
+                                                 requestedDescription->staticMetadata))
+        return fail("gamescope_pq_output_signal_policy_mismatch");
+      output.gamescopePqAuthority = *gamescopeDecision.candidate;
+      output.gamescopePqStaticMetadata = requestedDescription->staticMetadata;
+      output.gamescopePqSignalCertificate = certificate;
+      CLog::Log(LOGINFO,
+                "GAMESCOPE-PQ-HANDOFF phase=PREPARE_ONLY owner={} runtimeGeneration={} "
+                "targetGeneration={} surface={} drawable={} output={} report={}",
+                runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+                output.presentationGeneration, snapshot.surfaceIdentity.generation,
+                drawableGeneration, gamescopeDecision.candidate->target.outputGeneration,
+                gamescopeDecision.candidate->control.displayInfoGeneration);
+    }
+    else if (drawableGeneration != 0)
     {
       output.candidateImageDescription =
           m_prepareCandidateImageDescriptionForTesting
@@ -11034,6 +11869,14 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
     const auto frameAuthorization =
         GetVideoOutputPreparationAuthority().PreparedCandidateFrameAuthorization();
     const auto scope = GetVideoOutputPreparationAuthority().CandidateScope();
+    // The Gamescope WSI HDR10 route carries native metadata authority, not a
+    // Wayland image-description resource. Resolve the prepared scope's exact
+    // domain once and retain its metadata ownership requirements.
+    const auto domain = scope ? ExpectedVideoGuiDomainContract(
+                                    scope->desiredOutputState.encoding,
+                                    scope->desiredOutputState.mode,
+                                    scope->gamescopeWsiHdr10.has_value())
+                              : std::nullopt;
     const auto& command = observer.CurrentCommand();
     const auto candidateEnvironment = candidate.OutputEnvironment();
     const auto* videoGraph = candidate.VideoGraph();
@@ -11131,7 +11974,10 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
           : !frameAuthorization ? "FRAME_AUTHORIZATION_MISSING"
                                 : "GUI_ONLY_OUTPUT_RETIRE_FAILED";
     }
-    const bool pqDomain = domain && domain->imageDescriptionResourceRequired;
+    // PQ output selection is independent of the metadata transport: Gamescope
+    // WSI HDR10 uses the PQ output graph without a Wayland image description.
+    const bool pqDomain = domain && domain->surfaceEncoding == OutputSurfaceEncoding::PQ;
+    const bool imageDescriptionRequired = domain && domain->imageDescriptionResourceRequired;
     const auto outputSource = pqDomain
                                   ? (completedPqOutput
                                          ? completedPqOutput->videoSourceIdentity
@@ -11790,12 +12636,16 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
     // does not identify its participants; an SDR/PQ GUI_ONLY successor is handled above with
     // its exact RuntimeOutputCandidateScope.
     const auto scope = GetVideoOutputPreparationAuthority().CandidateScope();
+    const bool gamescopeWsiHdr10 =
+        scope && scope->gamescopeWsiHdr10.has_value();
     const auto domain = scope ? ExpectedVideoGuiDomainContract(scope->desiredOutputState.encoding,
-                                                               scope->desiredOutputState.mode)
+                                                               scope->desiredOutputState.mode,
+                                                               gamescopeWsiHdr10)
                               : std::nullopt;
     const auto expectedRequestDomain =
-        domain && domain->imageDescriptionResourceRequired ? RuntimeOutputDomain::HDR
-                                                           : RuntimeOutputDomain::SDR;
+        domain && domain->surfaceEncoding != OutputSurfaceEncoding::SDR
+            ? RuntimeOutputDomain::HDR
+            : RuntimeOutputDomain::SDR;
     candidatePreparationValid = policy && scope && hostTicket.presentation &&
         request->domain == expectedRequestDomain &&
         domain && domain->surfaceEncoding == policy->encoding &&
@@ -11811,7 +12661,8 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
              : scope->imageDescriptionResourceGeneration == 0) &&
         (domain->imageDescriptionResourceRequired
              ? candidate.CandidateImageDescription() && candidate.PqOutputContract()
-             : !candidate.CandidateImageDescription() && !candidate.PqOutputContract()) &&
+             : !candidate.CandidateImageDescription() &&
+                   (static_cast<bool>(candidate.PqOutputContract()) == gamescopeWsiHdr10)) &&
         GetVideoOutputPreparationAuthority().CandidateCorrelation(*scope) ==
             reservation.correlation &&
         scope->presentationGeneration.value == candidate.OutputPresentationTargetGeneration() &&
@@ -11926,10 +12777,12 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
         return reject("VIDEO_CONTENT_REQUIREMENT_NOT_SDR");
       const auto domain = ExpectedVideoGuiDomainContract(
           videoOutputActivationAuthority->intent.desiredOutputState.encoding,
-          videoOutputActivationAuthority->intent.desiredOutputState.mode);
+          videoOutputActivationAuthority->intent.desiredOutputState.mode,
+          scope.gamescopeWsiHdr10.has_value());
       const auto expectedApplicationDomain =
-          domain && domain->imageDescriptionResourceRequired ? RuntimeOutputDomain::HDR
-                                                              : RuntimeOutputDomain::SDR;
+          domain && domain->surfaceEncoding == OutputSurfaceEncoding::PQ
+              ? RuntimeOutputDomain::HDR
+              : RuntimeOutputDomain::SDR;
       if (!domain || processing->applicationRequest.domain != expectedApplicationDomain ||
           processing->applicationRequest.participants != RuntimeOutputParticipants::VIDEO_GUI)
         return reject("VIDEO_APPLICATION_REQUEST_DOMAIN_MISMATCH");
@@ -11954,6 +12807,9 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
   const auto* wayland = candidate.WaylandTarget();
   const bool hdr = targetIdentity.output.surfaceEncoding == OutputSurfaceEncoding::PQ;
   const bool sdr = targetIdentity.output.surfaceEncoding == OutputSurfaceEncoding::SDR;
+  // Only an exact VIDEO_GUI candidate scope can authorize resource-free Gamescope HDR10.
+  const bool nativeGamescopeHdr10 =
+      videoGuiActivation && videoScope && videoScope->gamescopeWsiHdr10.has_value();
   const auto expectedEncoding = hdr ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR;
   const auto expectedPrimaries = hdr ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709;
   const auto expectedTransfer = hdr ? OutputColorTransfer::PQ : OutputColorTransfer::SDR;
@@ -11971,7 +12827,9 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
       candidate.OutputTransform().transfer == expectedTransfer &&
       candidate.OutputTransform().inputMode == expectedComposition && composition &&
       composition->mode == expectedComposition && composition->IsValid() &&
-      (hdr ? candidate.CandidateImageDescription() && candidate.PqOutputContract()
+      (hdr ? ((nativeGamescopeHdr10 ? !candidate.CandidateImageDescription()
+                                     : static_cast<bool>(candidate.CandidateImageDescription())) &&
+              candidate.PqOutputContract())
            : sdr && !candidate.CandidateImageDescription() && !candidate.PqOutputContract());
   const auto& nativeIdentity = wayland ? wayland->Target().Identity()
                                        : VulkanWaylandPresentationTargetIdentity{};
@@ -11986,9 +12844,12 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
       candidate.OutputTransform().range != targetIdentity.output.range)
     return reject("CANDIDATE_OUTPUT_DOMAIN_NOT_READY_OR_NOT_EXACT");
 
-  if (hdr)
+  if (hdr && !nativeGamescopeHdr10)
   {
-    const auto description = candidate.CandidateImageDescription()->GetSnapshot();
+    const auto descriptionOwner = candidate.CandidateImageDescription();
+    if (!descriptionOwner)
+      return reject("PQ_IMAGE_DESCRIPTION_NOT_EXACT");
+    const auto description = descriptionOwner->GetSnapshot();
     if (description.state != WaylandCandidateImageDescriptionState::READY ||
         !description.parameters || description.preparedResourceGeneration == 0 ||
         description.identity.runtimeCandidate != candidate.OwnerInstanceIdentity() ||
@@ -11998,6 +12859,12 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
         description.preparedResourceGeneration != imageDescriptionResourceGeneration)
       return reject("PQ_IMAGE_DESCRIPTION_NOT_EXACT");
   }
+  else if (hdr && nativeGamescopeHdr10)
+  {
+    if (candidate.CandidateImageDescription() || imageDescriptionResourceGeneration != 0 ||
+        !videoScope->IsValid() || !candidate.PqOutputContract())
+      return reject("GAMESCOPE_WSI_HDR10_DESCRIPTION_OR_WITNESS_INVALID");
+  }
   else if (imageDescriptionResourceGeneration != 0)
     return reject("SDR_IMAGE_DESCRIPTION_MUST_BE_NOT_REQUIRED");
 
@@ -12006,19 +12873,25 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
     const auto& exactPreparation = videoPreparation->preparation;
     const auto& intent = videoOutputActivationAuthority->intent;
     const auto domain = ExpectedVideoGuiDomainContract(intent.desiredOutputState.encoding,
-                                                       intent.desiredOutputState.mode);
+                                                       intent.desiredOutputState.mode,
+                                                       videoScope->gamescopeWsiHdr10.has_value());
     const auto outputEnvironment = candidate.OutputEnvironment();
+    const bool semanticMetadataMatches = intent.outputImageDescription &&
+        exactPreparation.metadata.encoding == intent.outputImageDescription->encoding &&
+        exactPreparation.metadata.primaries == intent.outputImageDescription->primaries &&
+        exactPreparation.metadata.transfer == intent.outputImageDescription->transfer &&
+        exactPreparation.metadata.range == intent.outputImageDescription->range;
+    const bool exactMetadataMatches = nativeGamescopeHdr10
+        ? (IsGamescopeWsiHdr10MetadataWithoutDescription(*videoScope, exactPreparation.metadata) &&
+           (!intent.outputImageDescription || semanticMetadataMatches))
+        : semanticMetadataMatches;
     if (!domain || videoPreparation->correlation != reservation.correlation ||
         !HasSameVideoPictureIdentity(videoPreparation->scope.sourceIdentity,
                                      intent.sourceIdentity) ||
         videoPreparation->scope.intentGeneration != intent.intentGeneration ||
-        !intent.outputImageDescription ||
         exactPreparation.metadata.preparedResourceGeneration !=
             imageDescriptionResourceGeneration ||
-        exactPreparation.metadata.encoding != intent.outputImageDescription->encoding ||
-        exactPreparation.metadata.primaries != intent.outputImageDescription->primaries ||
-        exactPreparation.metadata.transfer != intent.outputImageDescription->transfer ||
-        exactPreparation.metadata.range != intent.outputImageDescription->range ||
+        !exactMetadataMatches ||
         exactPreparation.gui.encoding != domain->guiEncoding ||
         !outputEnvironment || !outputEnvironment->guiReferenceWhiteNits ||
         exactPreparation.gui.sdrReferenceWhiteNits !=
@@ -13452,6 +14325,44 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateCurrent(
       composition->WorkingDomain().policy != scope.outputPolicy)
     return false;
 
+  // Gamescope owns the HDR10 WSI colour transport. Its exact candidate S/I/G facts
+  // intentionally have no Kodi Wayland image-description owner or resource generation.
+  // Never ask that WSI route to satisfy the KWin image-description predicate.
+  // The sealed certificate and exact native witness remain required here; physical
+  // commitment independently refreshes Gamescope control/output authority.
+  if (scope.gamescopeWsiHdr10)
+  {
+    const auto& gamescopeAuthority = wayland->PreparedGamescopePqAuthority();
+    const auto& certificate = runtime->PreparedGamescopePqSignalCertificate();
+    if (!gamescopeAuthority || !certificate || descriptionOwner ||
+        scope.imageDescriptionResourceGeneration != 0 || !intent->outputImageDescription ||
+        !certificate->Matches(*gamescopeAuthority, scope.outputPolicy.authorityIdentity,
+                              scope.outputPolicy.generation) ||
+        !HasSameStaticHdrMetadata(certificate->signal.staticMetadata,
+                                  intent->outputImageDescription->staticMetadata) ||
+        !HasSameStaticHdrMetadata(certificate->signal.staticMetadata,
+                                  intent->desiredOutputState.outputSignal.staticMetadata) ||
+        CheckGamescopePqVideoSignalPreparation(
+            *gamescopeAuthority, wayland->SurfaceFacts(), gamescopeAuthority->target,
+            wayland->PreparedPqPresentationRepresentation()) !=
+            VulkanGamescopePqVideoSignalCheck::READY)
+      return false;
+
+    const auto& target = gamescopeAuthority->target;
+    const auto& witness = *scope.gamescopeWsiHdr10;
+    const VideoOutputPreparationCandidateScope::GamescopeWsiHdr10Witness currentWitness{
+        target.connectionGeneration, target.outputGeneration,
+        gamescopeAuthority->control.bindingGeneration,
+        gamescopeAuthority->control.displayInfoGeneration,
+        gamescopeAuthority->transport.surfaceGeneration, target.surfaceIdentity,
+        target.drawableGeneration, runtime->OwnerInstanceIdentity(), runtime->Generation(),
+        target.executionContext.contextGeneration, scope.outputPolicy, scope.outputEnvironment};
+    return witness == currentWitness;
+  }
+
+  // Preserve the existing Kodi-owned/KWin PQ image-description qualification.
+  if (!descriptionOwner)
+    return false;
   const auto description = descriptionOwner->GetSnapshot();
   return description.state == WaylandCandidateImageDescriptionState::READY &&
          description.preparedResourceGeneration == scope.imageDescriptionResourceGeneration &&
@@ -13682,12 +14593,30 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
                                ? std::optional{baselineRuntime->CandidateImageDescription()
                                                    ->GetSnapshot()}
                                : std::nullopt;
-  const bool pqRoute =
+  // The ACTIVE physical predecessor can use either Kodi's Wayland image description
+  // or Gamescope's native HDR10 WSI transport. These are independent PQ authorities.
+  // In particular, Gamescope must never inherit an image-description requirement.
+  const bool pqCommon =
       realization.surfaceEncoding == OutputSurfaceEncoding::PQ &&
       realization.primaries == OutputColorPrimaries::BT2020 &&
       realization.transfer == OutputColorTransfer::PQ && policy &&
       policy->encoding == OutputSurfaceEncoding::PQ && baselineRuntime->PqOutputContract() &&
-      baselineRuntime->PqOutputContract()->IsValid() && description &&
+      baselineRuntime->PqOutputContract()->IsValid() && compositionPreparation &&
+      compositionPreparation->IsValid() &&
+      compositionPreparation->mode ==
+          KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+      baselineRuntime->PqOutputContract()->intent.outputPrimaries == realization.primaries &&
+      baselineRuntime->PqOutputContract()->intent.transfer == realization.transfer &&
+      baselineRuntime->PqOutputContract()->range == realization.range &&
+      baselineRuntime->PqOutputContract()->channelDepth == realization.channelDepth;
+  const auto& gamescopeAuthority = wayland->PreparedGamescopePqAuthority();
+  const auto& gamescopeCertificate = baselineRuntime->PreparedGamescopePqSignalCertificate();
+  const auto& gamescopeMetadata = baselineRuntime->PreparedGamescopePqStaticMetadata();
+  const bool gamescopeRouteSelected = gamescopeAuthority.has_value() ||
+                                      gamescopeCertificate.has_value() ||
+                                      gamescopeMetadata.has_value();
+  const bool imageDescriptionPqRoute =
+      pqCommon && !gamescopeRouteSelected && description &&
       description->state == WaylandCandidateImageDescriptionState::READY &&
       description->preparedResourceGeneration != 0 &&
       description->identity.runtimeCandidate == baselineRuntime->OwnerInstanceIdentity() &&
@@ -13695,19 +14624,38 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
       description->identity.outputPolicy ==
           OutputPolicyGenerationIdentity{policy->authorityIdentity, policy->generation} &&
       description->identity.surface == identity.surface &&
-      description->identity.drawable == identity.drawable && compositionPreparation &&
-      compositionPreparation->IsValid() &&
-      compositionPreparation->mode ==
-          KODI::RENDERING::VULKAN::VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
-      description->parameters &&
+      description->identity.drawable == identity.drawable && description->parameters &&
       description->parameters->encoding == realization.surfaceEncoding &&
       description->parameters->primaries == realization.primaries &&
       description->parameters->transfer == realization.transfer &&
-      description->parameters->range == realization.range &&
-      baselineRuntime->PqOutputContract()->intent.outputPrimaries == realization.primaries &&
-      baselineRuntime->PqOutputContract()->intent.transfer == realization.transfer &&
-      baselineRuntime->PqOutputContract()->range == realization.range &&
-      baselineRuntime->PqOutputContract()->channelDepth == realization.channelDepth;
+      description->parameters->range == realization.range;
+
+  // Revalidate the exact PRESENTED surface and freshly selected Gamescope output.
+  // A cached preparation certificate alone is NOT physical baseline authority.
+  bool gamescopePqRoute{false};
+  if (pqCommon && gamescopeRouteSelected && !description && gamescopeAuthority &&
+      gamescopeCertificate && gamescopeMetadata &&
+      GamescopePresentedSurfaceOwner() == baselineRuntime &&
+      gamescopeCertificate->Matches(*gamescopeAuthority, policy->authorityIdentity,
+                                    policy->generation) &&
+      HasSameStaticHdrMetadata(gamescopeCertificate->signal.staticMetadata,
+                               *gamescopeMetadata) &&
+      CheckGamescopePqVideoSignalPreparation(
+          *gamescopeAuthority, wayland->SurfaceFacts(), gamescopeAuthority->target,
+          wayland->PreparedPqPresentationRepresentation()) ==
+          VulkanGamescopePqVideoSignalCheck::READY)
+  {
+    const auto live = ProbeLiveGamescopePqAuthority(*baselineRuntime);
+    gamescopePqRoute = live.Qualified() && live.candidate &&
+                       *live.candidate == *gamescopeAuthority &&
+                       gamescopeAuthority->target.runtimeCandidate ==
+                           baselineRuntime->OwnerInstanceIdentity().value &&
+                       gamescopeAuthority->target.runtimeGeneration == baselineRuntime->Generation() &&
+                       gamescopeAuthority->target.surfaceIdentity == identity.surface.generation &&
+                       gamescopeAuthority->target.drawableGeneration == identity.drawable.value &&
+                       gamescopeAuthority->target.executionContext == identity.executionContext;
+  }
+  const bool pqRoute = imageDescriptionPqRoute || gamescopePqRoute;
   const bool supportedRoute = sdrRoute || pqRoute;
   const auto activeGuiEncoding =
       sdrRoute ? GuiCompositeEncoding::SDR_DIRECT : GuiCompositeEncoding::SDR_IN_PQ;
@@ -13817,13 +14765,15 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
     VideoOutputContracts contracts;
     contracts.surface = {realization.surfaceEncoding, realization.channelDepth,
                          realization.range};
-    contracts.metadata = pqRoute
+    // Gamescope supplies the semantic HDR metadata from its sealed signal
+    // certificate; it never owns a Wayland image-description resource.
+    contracts.metadata = imageDescriptionPqRoute
                              ? *description->parameters
-                             : OutputImageDescriptionContract{realization.surfaceEncoding,
-                                                              realization.primaries,
-                                                              realization.transfer,
-                                                              realization.range,
-                                                              {}};
+                             : OutputImageDescriptionContract{
+                                   realization.surfaceEncoding, realization.primaries,
+                                   realization.transfer, realization.range,
+                                   gamescopePqRoute ? gamescopeCertificate->signal.staticMetadata
+                                                    : VideoStaticHdrMetadata{}};
     contracts.gui = {activeGuiEncoding,
                      guiSnapshot.facts.sdrReferenceWhiteNits, *guiSnapshot.facts.range};
     const auto& activeCoordinator =
@@ -13912,11 +14862,54 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
               identity.surface.IsValid(), identity.swapchainGeneration,
               identity.drawable.value, identity.presentationGeneration,
               outputTargets->TargetCount() != 0, outputTargets->TargetCount(),
-              guiSnapshot.IsValid(), pqRoute ? "EXACT_ACTIVE_PQ_DESCRIPTION" : "NATIVE_SDR");
-    const auto adopted = GetVideoOutputTransitionService().AdoptExistingPhysicalBaseline(
-        baselineFacts, contracts);
+               guiSnapshot.IsValid(),
+               gamescopePqRoute ? "EXACT_ACTIVE_GAMESCOPE_WSI_PQ"
+                                : imageDescriptionPqRoute ? "EXACT_ACTIVE_PQ_DESCRIPTION"
+                                                          : "NATIVE_SDR");
+    OutputCoordinatorResult adopted;
+    if (presentedGuiSdrPredecessor)
+    {
+      // Only the exact successor-PRESENTED callback supplies this predecessor.
+      // The old physical target must now be PTA RETIRING and still backed by its
+      // original committed runtime/native swapchain for normal later retirement.
+      const auto* oldRuntime = presentation.retiring && m_runtimeController &&
+                                      presentation.retiring->generation ==
+                                          presentedGuiSdrPredecessor->targetGeneration &&
+                                      presentation.retiring->identity ==
+                                          presentedGuiSdrPredecessor->targetIdentity
+                                  ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                                        presentation.retiring->generation,
+                                        presentation.retiring->identity)
+                                  : nullptr;
+      const auto* oldWayland = oldRuntime ? oldRuntime->WaylandTarget() : nullptr;
+      const auto* oldNative = oldWayland && oldWayland->Target().IsReady()
+                                  ? &oldWayland->Target().Identity()
+                                  : nullptr;
+      if (!sdrRoute || !oldNative ||
+          oldNative->presentationGeneration != presentedGuiSdrPredecessor->targetGeneration.value ||
+          oldNative->surface != identity.surface ||
+          oldNative->drawable != identity.drawable ||
+          oldNative->swapchainGeneration == identity.swapchainGeneration ||
+          !oldRuntime->OutputPolicy() ||
+          oldRuntime->OutputPolicy()->encoding != OutputSurfaceEncoding::SDR)
+      {
+        return finish(OutputPreparationFactsStatus::REJECTED,
+                      "GUI_SDR_PRESENTED_PREDECESSOR_INVALID");
+      }
+      const OutputPresentedGuiSdrPredecessor predecessorFacts{
+          *presentedGuiSdrPredecessor, oldRuntime->OwnerInstanceIdentity(),
+          oldRuntime->Generation(), oldNative->swapchainGeneration};
+      adopted = GetVideoOutputTransitionService().AdoptPresentedGuiSdrReplacement(
+          predecessorFacts, baselineFacts, contracts);
+    }
+    else
+    {
+      adopted = GetVideoOutputTransitionService().AdoptExistingPhysicalBaseline(
+          baselineFacts, contracts);
+    }
     baselineTransitionStatus = static_cast<int>(adopted.code);
-    baselineAvailable = adopted.code == OutputCoordinatorResultCode::ADOPTED_BASELINE;
+    baselineAvailable = adopted.code == OutputCoordinatorResultCode::ADOPTED_BASELINE ||
+                        adopted.code == OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT;
     if (baselineAvailable)
     {
       const auto& active = GetVideoOutputTransitionService().Observer().Coordinator().GetActive();

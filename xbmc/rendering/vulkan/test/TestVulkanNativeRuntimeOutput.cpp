@@ -3830,3 +3830,317 @@ TEST_F(VulkanNativeRuntimeBuilderTest, InitialForcedHdrRequestFailsWhenCapabilit
   EXPECT_EQ(recipe.runtimeOutputRequest, std::nullopt);
   EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().active);
 }
+
+
+// Stage 2E-B1c: These tests invoke the actual VulkanRuntimeWaylandTarget
+// native-commit transaction with an injected Vulkan WSI, not just its pure
+// policy classifier. They never require a real GPU, compositor or present.
+namespace
+{
+struct GamescopeB1cCapture
+{
+  std::vector<std::pair<VkFormat, VkColorSpaceKHR>> createdFormats;
+  unsigned int metadataCalls{};
+  VkHdrMetadataEXT lastMetadata{};
+  VkSwapchainKHR metadataSwapchain{VK_NULL_HANDLE};
+};
+
+GamescopeB1cCapture* g_gamescopeB1cCapture{};
+
+struct GamescopeB1cCaptureScope
+{
+  explicit GamescopeB1cCaptureScope(GamescopeB1cCapture& capture)
+  {
+    g_gamescopeB1cCapture = &capture;
+  }
+  ~GamescopeB1cCaptureScope() { g_gamescopeB1cCapture = nullptr; }
+  GamescopeB1cCaptureScope(const GamescopeB1cCaptureScope&) = delete;
+  GamescopeB1cCaptureScope& operator=(const GamescopeB1cCaptureScope&) = delete;
+};
+
+VKAPI_ATTR VkResult VKAPI_CALL GamescopeB1cInstanceExtensions(
+    const char*, uint32_t* count, VkExtensionProperties* properties)
+{
+  constexpr const char* names[]{VK_KHR_SURFACE_EXTENSION_NAME,
+                                VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+                                VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME};
+  if (!properties)
+  {
+    *count = 3;
+    return VK_SUCCESS;
+  }
+  if (*count < 3)
+    return VK_INCOMPLETE;
+  for (uint32_t i = 0; i < 3; ++i)
+    std::snprintf(properties[i].extensionName, VK_MAX_EXTENSION_NAME_SIZE, "%s", names[i]);
+  *count = 3;
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GamescopeB1cDeviceExtensions(
+    VkPhysicalDevice, const char*, uint32_t* count, VkExtensionProperties* properties)
+{
+  constexpr const char* names[]{VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+                                VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+                                VK_EXT_HDR_METADATA_EXTENSION_NAME};
+  if (!properties)
+  {
+    *count = 3;
+    return VK_SUCCESS;
+  }
+  if (*count < 3)
+    return VK_INCOMPLETE;
+  for (uint32_t i = 0; i < 3; ++i)
+    std::snprintf(properties[i].extensionName, VK_MAX_EXTENSION_NAME_SIZE, "%s", names[i]);
+  *count = 3;
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GamescopeB1cSurfaceFormats(
+    VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
+{
+  constexpr VkSurfaceFormatKHR values[]{
+      {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT},
+      {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT}};
+  if (!formats)
+  {
+    *count = 2;
+    return VK_SUCCESS;
+  }
+  if (*count < 2)
+    return VK_INCOMPLETE;
+  formats[0] = values[0];
+  formats[1] = values[1];
+  *count = 2;
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GamescopeB1cCreateSwapchain(
+    VkDevice device, const VkSwapchainCreateInfoKHR* info,
+    const VkAllocationCallbacks* allocator, VkSwapchainKHR* swapchain)
+{
+  if (g_gamescopeB1cCapture && info)
+    g_gamescopeB1cCapture->createdFormats.emplace_back(info->imageFormat, info->imageColorSpace);
+  return KODI::RENDERING::VULKAN::TEST::CreateSwapchain(device, info, allocator, swapchain);
+}
+
+VKAPI_ATTR void VKAPI_CALL GamescopeB1cSetHdrMetadata(
+    VkDevice, uint32_t count, const VkSwapchainKHR* swapchains,
+    const VkHdrMetadataEXT* metadata)
+{
+  if (!g_gamescopeB1cCapture)
+    return;
+  g_gamescopeB1cCapture->metadataCalls += count;
+  if (count == 1 && swapchains && metadata)
+  {
+    g_gamescopeB1cCapture->metadataSwapchain = swapchains[0];
+    g_gamescopeB1cCapture->lastMetadata = metadata[0];
+  }
+}
+
+KODI::RENDERING::VULKAN::VulkanGamescopeHdrControlSnapshot GamescopeB1cControl()
+{
+  KODI::RENDERING::VULKAN::VulkanGamescopeHdrControlSnapshot control;
+  control.connectionGeneration = 17;
+  control.globalName = 18;
+  control.bindingGeneration = 19;
+  control.displayInfoGeneration = 20;
+  control.outputGeneration = 21;
+  control.bound = true;
+  control.displayInfoReceived = true;
+  control.hdrSupported = true;
+  control.waylandColorAuthorityKnown = true;
+  control.waylandColorAuthorityAvailable = false;
+  return control;
+}
+
+struct GamescopeB1cPreparedTarget
+{
+  KODI::RENDERING::VULKAN::VulkanRuntimeWaylandTargetStatus createStatus{
+      KODI::RENDERING::VULKAN::VulkanRuntimeWaylandTargetStatus::INVALID_INPUT};
+  KODI::RENDERING::VULKAN::VulkanRuntimeWaylandTargetStatus prepareStatus{
+      KODI::RENDERING::VULKAN::VulkanRuntimeWaylandTargetStatus::INVALID_INPUT};
+  std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeWaylandTarget> target;
+  std::optional<KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityCandidate> authority;
+};
+
+GamescopeB1cPreparedTarget GamescopeB1cPrepare(
+    KODI::RENDERING::VULKAN::VulkanRuntimeBundle& baseline)
+{
+  namespace V = KODI::RENDERING::VULKAN;
+  namespace T = KODI::RENDERING::VULKAN::TEST;
+  GamescopeB1cPreparedTarget result;
+  const auto recipe = T::GuiOnlyRecipe();
+  const auto snapshot = T::GuiOnlySnapshot(recipe, 1);
+  auto apis = T::NativeApis();
+  apis.surfaceFacts.getFormats = GamescopeB1cSurfaceFormats;
+  apis.swapchain.createSwapchain = GamescopeB1cCreateSwapchain;
+  apis.swapchain.setHdrMetadata = GamescopeB1cSetHdrMetadata;
+  V::VulkanRuntimeWaylandTargetInput input{
+      *baseline.Foundation(), snapshot.display, snapshot.surface,
+      snapshot.surfaceIdentity, snapshot.drawableGeneration, snapshot.geometry,
+      T::OutputContract(baseline.Foundation()->Device().ExecutionContext()),
+      1, apis.surface, apis.surfaceFacts, apis.swapchain};
+  auto [status, target] = V::VulkanRuntimeWaylandTarget::CreateCore(input);
+  result.createStatus = status;
+  if (!target || status != V::VulkanRuntimeWaylandTargetStatus::SUCCESS)
+    return result;
+  V::VulkanGamescopePqTargetIdentity identity;
+  identity.connectionGeneration = 17;
+  identity.outputGeneration = 21;
+  identity.surfaceIdentity = snapshot.surfaceIdentity.generation;
+  identity.drawableGeneration = snapshot.drawableGeneration.value;
+  identity.runtimeCandidate = 25;
+  identity.runtimeGeneration = 26;
+  identity.executionContext = baseline.Foundation()->Device().ExecutionContext();
+  const auto decision = target->ProbeGamescopePqAuthority(identity, GamescopeB1cControl());
+  if (decision.Qualified())
+  {
+    result.authority = *decision.candidate;
+    result.prepareStatus = target->PrepareGamescopePqPresentation(
+        KODI::VIDEO::OutputColorRange::FULL, 10, 1, *decision.candidate);
+  }
+  result.target = std::move(target);
+  return result;
+}
+
+KODI::VIDEO::VideoOutputSignalMetadata GamescopeB1cPreservedSignal()
+{
+  KODI::VIDEO::VideoOutputSignalMetadata signal;
+  signal.decision = KODI::VIDEO::OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+  signal.equivalence = KODI::VIDEO::OutputMetadataEquivalence::PROVEN_SOURCE;
+  auto& source = signal.staticMetadata;
+  source.masteringDisplay.emplace();
+  source.masteringDisplay->primaries.emplace();
+  auto& p = *source.masteringDisplay->primaries;
+  p.red.x = {68, 100}; p.red.y = {32, 100};
+  p.green.x = {265, 1000}; p.green.y = {690, 1000};
+  p.blue.x = {150, 1000}; p.blue.y = {60, 1000};
+  p.whitePoint.x = {3127, 10000}; p.whitePoint.y = {3290, 10000};
+  source.masteringDisplay->luminance.emplace();
+  source.masteringDisplay->luminance->minimum = {5, 1000};
+  source.masteringDisplay->luminance->maximum = {1000, 1};
+  source.contentLight.emplace();
+  source.contentLight->maxCll = 1000;
+  source.contentLight->maxFall = 400;
+  return signal;
+}
+} // namespace
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       GamescopeB1cNativeTransactionOmitCreatesHdr10WithoutMetadataDispatch)
+{
+  namespace V = KODI::RENDERING::VULKAN;
+  namespace T = KODI::RENDERING::VULKAN::TEST;
+  T::NativeGraphState state;
+  GamescopeB1cCapture capture;
+  GamescopeB1cCaptureScope capturing{capture};
+  auto recipe = T::GuiOnlyRecipe();
+  recipe.foundation.instanceApi.enumerateInstanceExtensionProperties =
+      GamescopeB1cInstanceExtensions;
+  // This device does not advertise VK_EXT_hdr_metadata.
+  auto baseline = T::BuildGuiOnlyRuntime(state, 1, recipe);
+  ASSERT_TRUE(baseline.Succeeded());
+  ASSERT_FALSE(baseline.bundle->Foundation()->Device().Capabilities().HdrMetadataEnabled());
+  auto prepared = GamescopeB1cPrepare(*baseline.bundle);
+  ASSERT_EQ(prepared.createStatus, V::VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_TRUE(prepared.target);
+  ASSERT_TRUE(prepared.authority);
+  ASSERT_EQ(prepared.prepareStatus, V::VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  const V::VulkanGamescopePqSignalCertificate certificate{
+      *prepared.authority, 201, 202, KODI::VIDEO::VideoOutputSignalMetadata{}};
+  ASSERT_TRUE(certificate.IsValid());
+  const V::VulkanRuntimeWaylandTarget::GamescopePqAuthorityRefresh refresh =
+      [&]() { return prepared.authority; };
+  EXPECT_EQ(prepared.target->CommitGamescopePqPresentation(1, refresh, certificate),
+            V::VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_EQ(capture.createdFormats.size(), 1U);
+  EXPECT_EQ(capture.createdFormats[0].first, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(capture.createdFormats[0].second, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+  EXPECT_EQ(capture.metadataCalls, 0U);
+  EXPECT_TRUE(prepared.target->Target().IsReady());
+  EXPECT_EQ(state.presents, 0U); // Creation/READY does not claim PRESENTED.
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       GamescopeB1cNativeTransactionPreserveSubmitsExactMetadataOnce)
+{
+  namespace V = KODI::RENDERING::VULKAN;
+  namespace T = KODI::RENDERING::VULKAN::TEST;
+  T::NativeGraphState state;
+  GamescopeB1cCapture capture;
+  GamescopeB1cCaptureScope capturing{capture};
+  auto recipe = T::GuiOnlyRecipe();
+  recipe.foundation.instanceApi.enumerateInstanceExtensionProperties =
+      GamescopeB1cInstanceExtensions;
+  recipe.foundation.deviceApi.enumerateExtensions = GamescopeB1cDeviceExtensions;
+  auto baseline = T::BuildGuiOnlyRuntime(state, 1, recipe);
+  ASSERT_TRUE(baseline.Succeeded());
+  ASSERT_TRUE(baseline.bundle->Foundation()->Device().Capabilities().HdrMetadataEnabled());
+  auto prepared = GamescopeB1cPrepare(*baseline.bundle);
+  ASSERT_EQ(prepared.createStatus, V::VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_TRUE(prepared.target);
+  ASSERT_TRUE(prepared.authority);
+  ASSERT_EQ(prepared.prepareStatus, V::VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  const V::VulkanGamescopePqSignalCertificate certificate{
+      *prepared.authority, 201, 202, GamescopeB1cPreservedSignal()};
+  ASSERT_TRUE(certificate.IsValid());
+  const V::VulkanRuntimeWaylandTarget::GamescopePqAuthorityRefresh refresh =
+      [&]() { return prepared.authority; };
+  EXPECT_EQ(prepared.target->CommitGamescopePqPresentation(1, refresh, certificate),
+            V::VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_EQ(capture.createdFormats.size(), 1U);
+  EXPECT_EQ(capture.createdFormats[0].first, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(capture.createdFormats[0].second, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+  ASSERT_TRUE(prepared.target->Target().IsReady());
+  EXPECT_EQ(capture.metadataCalls, 1U);
+  EXPECT_EQ(capture.metadataSwapchain,
+            prepared.target->Target().Swapchain()->Swapchain());
+  EXPECT_FLOAT_EQ(capture.lastMetadata.maxContentLightLevel, 1000.0F);
+  EXPECT_FLOAT_EQ(capture.lastMetadata.maxFrameAverageLightLevel, 400.0F);
+  EXPECT_EQ(state.presents, 0U);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       GamescopeB1cNativeTransactionRevocationDuringCreateCannotPublish)
+{
+  namespace V = KODI::RENDERING::VULKAN;
+  namespace T = KODI::RENDERING::VULKAN::TEST;
+  T::NativeGraphState state;
+  GamescopeB1cCapture capture;
+  GamescopeB1cCaptureScope capturing{capture};
+  auto recipe = T::GuiOnlyRecipe();
+  recipe.foundation.instanceApi.enumerateInstanceExtensionProperties =
+      GamescopeB1cInstanceExtensions;
+  auto baseline = T::BuildGuiOnlyRuntime(state, 1, recipe);
+  ASSERT_TRUE(baseline.Succeeded());
+  auto prepared = GamescopeB1cPrepare(*baseline.bundle);
+  ASSERT_EQ(prepared.createStatus, V::VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_TRUE(prepared.target);
+  ASSERT_TRUE(prepared.authority);
+  ASSERT_EQ(prepared.prepareStatus, V::VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  const V::VulkanGamescopePqSignalCertificate certificate{
+      *prepared.authority, 201, 202, KODI::VIDEO::VideoOutputSignalMetadata{}};
+  ASSERT_TRUE(certificate.IsValid());
+  auto live = prepared.authority;
+  state.beforeSwapchainCreateContext = &live;
+  state.beforeSwapchainCreate = [](void* context) noexcept {
+    static_cast<std::optional<V::VulkanGamescopePqAuthorityCandidate>*>(context)->reset();
+  };
+  unsigned int refreshCalls{};
+  const V::VulkanRuntimeWaylandTarget::GamescopePqAuthorityRefresh refresh =
+      [&]() {
+        ++refreshCalls;
+        return live;
+      };
+  EXPECT_EQ(prepared.target->CommitGamescopePqPresentation(1, refresh, certificate),
+            V::VulkanRuntimeWaylandTargetStatus::GAMESCOPE_AUTHORITY_REVOKED);
+  ASSERT_EQ(capture.createdFormats.size(), 1U);
+  EXPECT_EQ(capture.createdFormats[0].second, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+  EXPECT_GE(refreshCalls, 2U);
+  EXPECT_FALSE(prepared.target->Target().IsReady());
+  EXPECT_EQ(capture.metadataCalls, 0U);
+  EXPECT_EQ(state.presents, 0U);
+  EXPECT_NE(std::find(state.shutdownEvents.begin(), state.shutdownEvents.end(), "swapchain"),
+            state.shutdownEvents.end()) << "Unpublished swapchain must be destroyed";
+}
