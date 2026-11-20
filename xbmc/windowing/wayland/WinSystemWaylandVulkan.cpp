@@ -13301,6 +13301,8 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateCurrent(
 
   const auto staged = m_runtimeController->StagedPreparationObservation();
   const auto* runtime = m_runtimeController->StagedExecutionRuntime();
+  std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+      pendingPresentationIntent;
   const VulkanVideoOutputPreparationIntent* intent{};
   const bool stagedAuthority = staged.has_value() && runtime != nullptr;
   if (staged && runtime)
@@ -13327,7 +13329,10 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateCurrent(
         firstPresentation->candidateTarget.generation != scope.presentationGeneration ||
         firstPresentation->candidateTarget.identity != scope.presentationIdentity)
       return false;
-    intent = &firstPresentation->videoOutputActivationAuthority->intent;
+    // The authority snapshot is block-local. Copy only its immutable preparation intent so the
+    // common predicate below does not retain a pointer into that expired snapshot.
+    pendingPresentationIntent = firstPresentation->videoOutputActivationAuthority->intent;
+    intent = &*pendingPresentationIntent;
   }
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
   if (!runtime || !intent || !intent->IsValid() ||
@@ -13489,6 +13494,8 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateFrameCurrent(
     return false;
 
   const auto staged = m_runtimeController->StagedPreparationObservation();
+  std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+      pendingPresentationIntent;
   const VulkanVideoOutputPreparationIntent* intent{};
   if (staged)
     intent = &staged->intent;
@@ -13503,7 +13510,9 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateFrameCurrent(
             *currentScope ||
         !m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*firstPresentation))
       return false;
-    intent = &firstPresentation->videoOutputActivationAuthority->intent;
+    // Keep the intent alive after the pending-authority snapshot's block ends.
+    pendingPresentationIntent = firstPresentation->videoOutputActivationAuthority->intent;
+    intent = &*pendingPresentationIntent;
   }
   return intent && intent->sourceIdentity.epoch == authorization.frameIdentity.epoch &&
          intent->sourceIdentity.timelineGeneration ==

@@ -238,7 +238,7 @@ protected:
   CEvent m_outMsgEvent;
   CEvent *m_inMsgEvent;
   int m_state;
-  bool m_bStateMachineSelfTrigger;
+  bool m_bStateMachineSelfTrigger{false};
   std::chrono::milliseconds m_extTimeout;
   std::chrono::minutes m_silenceTimeOut{std::chrono::minutes::zero()};
   bool m_extError;

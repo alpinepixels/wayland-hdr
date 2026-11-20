@@ -155,6 +155,11 @@ const char* VulkanRuntimeOutputRealizationStatusToString(
 
 VulkanRuntimeBundle::~VulkanRuntimeBundle()
 {
+  // The presentation executors may retain read leases into the frame coordinator's
+  // candidate-output publication. Destroy them while that publication is still alive;
+  // member destruction would otherwise release the coordinator before NativeGraphSet.
+  m_native.pqPresentation.reset();
+  m_native.presentation.reset();
   if (m_native.video)
     m_native.video->Invalidate();
 }

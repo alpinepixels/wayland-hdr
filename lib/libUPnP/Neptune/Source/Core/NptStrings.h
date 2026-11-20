@@ -264,7 +264,7 @@ private:
     }
     void Reset() { 
         if (m_Chars != NULL) {
-            delete GetBuffer(); 
+            GetBuffer()->Destroy();
             m_Chars = NULL;
         }
     }

@@ -631,7 +631,8 @@ NPT_XmlAccumulator::Allocate(NPT_Size size)
 
     // reallocate
     unsigned char* new_buffer = new unsigned char[m_Allocated];
-    NPT_CopyMemory(new_buffer, m_Buffer, m_Valid);
+    if (m_Valid != 0)
+        NPT_CopyMemory(new_buffer, m_Buffer, m_Valid);
     delete[] m_Buffer;
     m_Buffer = new_buffer;
 }

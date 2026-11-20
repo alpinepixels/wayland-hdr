@@ -254,7 +254,7 @@ NPT_String::PrepareToWrite(NPT_Size length)
         if (m_Chars != NULL) {
             NPT_Size grow = GetBuffer()->GetAllocated()*2;
             if (grow > length) needed = grow;
-            delete GetBuffer();
+            GetBuffer()->Destroy();
         }
         m_Chars = Buffer::Create(needed);
     }    
@@ -279,7 +279,7 @@ NPT_String::Reserve(NPT_Size allocate)
         char* copy = Buffer::Create(needed, length);
         if (m_Chars != NULL) {
             CopyString(copy, m_Chars);
-            delete GetBuffer();
+            GetBuffer()->Destroy();
         } else {
             copy[0] = '\0';
         }
@@ -906,7 +906,7 @@ NPT_String::Insert(const char* str, NPT_Ordinal where)
     }
 
     // use the new string
-    if (m_Chars) delete GetBuffer();
+    if (m_Chars) GetBuffer()->Destroy();
     m_Chars = nst;
     return *this;
 }
