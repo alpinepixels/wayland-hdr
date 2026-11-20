@@ -105,6 +105,7 @@ const char* Vd5SubmissionResultName(CRenderManager::PictureSubmissionResult resu
     case Result::INVALID_COLOR_RENDER_REQUEST: return "INVALID_COLOR_RENDER_REQUEST";
     case Result::STALE_RESERVATION: return "STALE_RESERVATION";
     case Result::BACKEND_CAPACITY_BLOCKED: return "BACKEND_CAPACITY_BLOCKED";
+    case Result::GRAPH_OPERATION_BUSY: return "GRAPH_OPERATION_BUSY";
     case Result::RUNTIME_PREPARATION_PENDING: return "RUNTIME_PREPARATION_PENDING";
     case Result::RUNTIME_TRANSITION_PENDING: return "RUNTIME_TRANSITION_PENDING";
     case Result::BACKEND_REJECTED: return "BACKEND_REJECTED";
@@ -6085,6 +6086,7 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
       switch (attempt.status)
       {
         case RendererReleaseStatus::PENDING:
+        case RendererReleaseStatus::PENDING_OPERATION:
           if (!slot.retirePendingLogged)
           {
             logRelease(LOGDEBUG, "retain");
@@ -6505,6 +6507,7 @@ void CRenderManager::FrameMove()
       switch (attempt.status)
       {
         case RendererReleaseStatus::PENDING:
+        case RendererReleaseStatus::PENDING_OPERATION:
           if (!slot.retirePendingLogged)
           {
             logRelease(LOGDEBUG, "retain");
@@ -7313,6 +7316,7 @@ bool CRenderManager::ReconcileRendererShutdown(
         switch (releaseStatus)
         {
           case RendererReleaseStatus::PENDING:
+          case RendererReleaseStatus::PENDING_OPERATION:
             if (!slot.retirePendingLogged)
             {
               logRelease(LOGDEBUG, "retain");
@@ -11765,6 +11769,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   const uint64_t submissionLifecycleGeneration = m_schedulerLifecycleGeneration;
   bool presentationAuthorized{false};
   bool qualifiedExecutionRejected{false};
+  bool graphOperationBusy{false};
   bool runtimePreparationPending{false};
   bool runtimeTransitionPending{false};
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest> queuedPreparationRequest;
@@ -11794,6 +11799,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
     const int diagnosticLevel =
         result == PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED ||
+                result == PictureSubmissionResult::GRAPH_OPERATION_BUSY ||
                 result == PictureSubmissionResult::RUNTIME_PREPARATION_PENDING ||
                 result == PictureSubmissionResult::RUNTIME_TRANSITION_PENDING ||
                 result == PictureSubmissionResult::FIELD_EXECUTION_UNQUALIFIED
@@ -12508,8 +12514,19 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                                  direct->ToRenderRequest(), *mismatch,
                                  *currentApplicationRequest);
           }
+          graphOperationBusy =
+              admission.rejection ==
+              KODI::VIDEO::RendererQualifiedExecutionRejection::GRAPH_OPERATION_BUSY;
           qualifiedExecutionRejected = true;
-          if (runtimeTransitionPending)
+          if (graphOperationBusy)
+          {
+            logVd5Admission("defer", "GRAPH_OPERATION_BUSY", signalAccepted ||
+                                legacyDirectCompatibility,
+                            false);
+            submission = {RendererSubmissionStatus::OPERATION_BUSY,
+                          RendererSubmissionDisposition::CALLER_RETAINED};
+          }
+          else if (runtimeTransitionPending)
           {
             logVd5Admission("defer", "EXACT_OUTPUT_ENVIRONMENT_TRANSITION_PENDING",
                             signalAccepted || legacyDirectCompatibility, false);
@@ -12613,7 +12630,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                 6, submittingFrame.workTicket ?
                        submittingFrame.workTicket->identity.authorityGeneration : 0,
                 submittingFrame.workTicket ? submittingFrame.workTicket->identity.value : 0);
-            submission = renderer->SubmitVideoPicture(picture, handle, *qualifiedExecution);
+            submission = renderer->SubmitVideoPicture(
+                picture, handle, *qualifiedExecution, std::move(*qualifiedExecutionAdmission));
             recordSubmissionStage(
                 7, submittingFrame.workTicket ?
                        submittingFrame.workTicket->identity.authorityGeneration : 0,
@@ -12929,6 +12947,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                                 ? PictureSubmissionResult::RUNTIME_PREPARATION_PENDING
                             : runtimeTransitionPending
                                 ? PictureSubmissionResult::RUNTIME_TRANSITION_PENDING
+                            : graphOperationBusy
+                                ? PictureSubmissionResult::GRAPH_OPERATION_BUSY
                             : qualifiedExecutionRejected
                                 ? PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED
                                 : ClassifySubmissionResult(submission.status));
@@ -15952,9 +15972,21 @@ CRenderManager::ProducerBlockReason CRenderManager::ClassifyProducerBlock(
 CRenderManager::PictureSubmissionResult CRenderManager::ClassifySubmissionResult(
     RendererSubmissionStatus status)
 {
-  return status == RendererSubmissionStatus::RETRY_LATER
-             ? PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED
-             : PictureSubmissionResult::BACKEND_REJECTED;
+  switch (status)
+  {
+    case RendererSubmissionStatus::RETRY_LATER:
+      return PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED;
+    case RendererSubmissionStatus::OPERATION_BUSY:
+      return PictureSubmissionResult::GRAPH_OPERATION_BUSY;
+    case RendererSubmissionStatus::ACCEPTED:
+      return PictureSubmissionResult::ACCEPTED;
+    case RendererSubmissionStatus::INVALID_HANDLE:
+    case RendererSubmissionStatus::UNSUPPORTED_RESOURCE:
+    case RendererSubmissionStatus::STALE_HANDLE:
+    case RendererSubmissionStatus::BACKEND_ERROR:
+      return PictureSubmissionResult::BACKEND_REJECTED;
+  }
+  return PictureSubmissionResult::BACKEND_REJECTED;
 }
 
 std::optional<CRenderManager::PresentationFrame> CRenderManager::GetSlotPresentation(
@@ -16085,6 +16117,8 @@ const char* CRenderManager::RendererReleaseStatusName(
   {
     case RendererReleaseStatus::PENDING:
       return "PENDING";
+    case RendererReleaseStatus::PENDING_OPERATION:
+      return "PENDING_OPERATION";
     case RendererReleaseStatus::RELEASED:
       return "RELEASED";
     case RendererReleaseStatus::STALE_HANDLE:
@@ -17332,7 +17366,9 @@ void CRenderManager::DeliverRendererRetirementNotifications(
     if (!acknowledged)
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(
-          LOGWARNING,
+          acknowledgement.status == RendererRetirementNotificationStatus::OPERATION_BUSY
+              ? LOGDEBUG
+              : LOGWARNING,
           "FRAMEOWNER renderer retirement NOT acknowledged "
           "handle={} reason={} acknowledgement={} pending=yes",
           handle.ToString(), RetirementReasonName(notification.reason),

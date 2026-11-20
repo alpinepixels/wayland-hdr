@@ -3699,6 +3699,16 @@ OutputOwnerBindingStatus VideoOutputTransitionService::CancelRuntimeOutputOwners
   return m_observer.CancelRuntimeOutputOwnersCandidate(correlation, ownerIdentity);
 }
 
+OutputOwnerBindingStatus VideoOutputTransitionService::CancelAbandonedGuiCandidateBinding(
+    OutputTransitionCorrelation correlation,
+    OutputOwnerInstanceIdentity owner,
+    GuiCompositeResourceIdentity resource,
+    OutputResourceToken token) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  return m_observer.CancelAbandonedGuiCandidateBinding(correlation, owner, resource, token);
+}
+
 OutputActivationDeferralResult VideoOutputTransitionService::BeginActivationDeferral(
     OutputTransitionCorrelation correlation)
 {

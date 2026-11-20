@@ -12,8 +12,14 @@
 #include <gtest/gtest.h>
 
 #include <optional>
+#include <type_traits>
+#include <utility>
 namespace
 {
+static_assert(!std::is_copy_constructible_v<
+              KODI::VIDEO::RendererQualifiedExecutionAdmission>);
+static_assert(std::is_nothrow_move_constructible_v<
+              KODI::VIDEO::RendererQualifiedExecutionAdmission>);
 
 class CTestRenderMsg final : public IRenderMsg
 {
@@ -199,6 +205,28 @@ TEST(TestRendererQualifiedExecution, LegacyDirectSubmissionRemainsAvailable)
   VideoPicture picture;
   EXPECT_EQ(renderer.SubmitVideoPicture(picture, RenderFrameHandle{0, 5}).status,
             RendererSubmissionStatus::ACCEPTED);
+  EXPECT_EQ(renderer.directSubmissionCalls, 1);
+}
+
+TEST(TestRendererQualifiedExecution, AdmissionTokenOverloadPreservesLegacyDirectDispatch)
+{
+  CLegacyTwoArgumentRenderer renderer;
+  auto execution = DirectExecution();
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  const auto handle = *execution.Handle();
+  VideoPicture picture;
+  picture.identity = *execution.Identity();
+
+  KODI::VIDEO::RendererQualifiedExecutionAdmission admission;
+  admission.disposition = KODI::VIDEO::RendererQualifiedExecutionDisposition::EXACT_EXECUTION;
+  admission.rejection = KODI::VIDEO::RendererQualifiedExecutionRejection::NONE;
+  admission.identity = *execution.Identity();
+  admission.handle = handle;
+  admission.rendererGeneration = execution.DirectAuthorization()->rendererGeneration;
+  admission.rendererExecutionGeneration = execution.RendererExecutionGeneration();
+
+  const auto result = renderer.SubmitVideoPicture(picture, handle, execution, std::move(admission));
+  EXPECT_EQ(result.status, RendererSubmissionStatus::ACCEPTED);
   EXPECT_EQ(renderer.directSubmissionCalls, 1);
 }
 

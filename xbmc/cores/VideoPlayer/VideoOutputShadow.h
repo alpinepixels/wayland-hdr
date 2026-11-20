@@ -861,6 +861,15 @@ public:
       OutputActiveOwnerIdentity ownerIdentity) const;
   [[nodiscard]] OutputOwnerBindingStatus MarkOwnerBindingsActive(
       OutputTransitionCorrelation correlation);
+  // An abandoned, unactivated candidate may leave its runtime-scoped GUI token
+  // PENDING after the coordinator discarded its prepared target. This is exact
+  // *cancellation*, never a completion of an ACTIVE/RETIRING physical owner.
+  // The caller must independently prove runtime-local and GUI pool quiescence.
+  [[nodiscard]] OutputOwnerBindingStatus CancelAbandonedGuiCandidateBinding(
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity owner,
+      GuiCompositeResourceIdentity resource,
+      OutputResourceToken token) noexcept;
   [[nodiscard]] OutputOwnerBindingStatus PrepareOwnerBindingPromotion(
       OutputTransitionCorrelation correlation,
       OutputCoordinatorActivationTicket activation,
@@ -997,6 +1006,11 @@ public:
   [[nodiscard]] OutputOwnerBindingStatus CancelRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
       OutputOwnerInstanceIdentity ownerIdentity) noexcept;
+  [[nodiscard]] OutputOwnerBindingStatus CancelAbandonedGuiCandidateBinding(
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity owner,
+      GuiCompositeResourceIdentity resource,
+      OutputResourceToken token) noexcept;
   [[nodiscard]] OutputActivationDeferralResult BeginActivationDeferral(
       OutputTransitionCorrelation correlation);
   [[nodiscard]] bool EndActivationDeferral(OutputTransitionCorrelation correlation) noexcept;

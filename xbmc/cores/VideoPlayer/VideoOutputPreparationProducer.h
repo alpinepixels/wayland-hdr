@@ -23,6 +23,7 @@ enum class OutputPreparationProducerPublicationStatus
   UNCHANGED,
   INVALID,
   GENERATION_EXHAUSTED,
+  STALE_SNAPSHOT,
 };
 
 enum class OutputPreparationProducerPublicationMode
@@ -244,6 +245,46 @@ public:
   {
     std::scoped_lock lock(m_mutex);
 
+    return PublishLocked(facts, mode);
+  }
+
+  [[nodiscard]] OutputPreparationProducerPublicationResult PublishIfCurrent(
+      const Snapshot& expected,
+      const Facts& facts,
+      OutputPreparationProducerPublicationMode mode =
+          OutputPreparationProducerPublicationMode::SEMANTIC_UPDATE)
+  {
+    std::scoped_lock lock(m_mutex);
+    if (m_snapshot.publicationGeneration != expected.publicationGeneration ||
+        !(m_snapshot.facts == expected.facts))
+    {
+      return {OutputPreparationProducerPublicationStatus::STALE_SNAPSHOT,
+              m_snapshot.publicationGeneration};
+    }
+
+    return PublishLocked(facts, mode);
+  }
+
+  [[nodiscard]] Snapshot GetSnapshot() const
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_snapshot;
+  }
+
+  // Deterministic generation-exhaustion coverage only.
+  void SetPublicationGenerationForTest(uint64_t generation)
+  {
+    std::scoped_lock lock(m_mutex);
+    m_lastPublicationGeneration = generation;
+    if (m_snapshot.publicationGeneration != 0)
+      m_snapshot.publicationGeneration = generation;
+  }
+
+private:
+  [[nodiscard]] OutputPreparationProducerPublicationResult PublishLocked(
+      const Facts& facts, OutputPreparationProducerPublicationMode mode)
+  {
+
     if (!facts.IsValid())
     {
       return {OutputPreparationProducerPublicationStatus::INVALID, m_lastPublicationGeneration};
@@ -270,23 +311,6 @@ public:
     return {OutputPreparationProducerPublicationStatus::PUBLISHED,
             candidate.publicationGeneration};
   }
-
-  [[nodiscard]] Snapshot GetSnapshot() const
-  {
-    std::scoped_lock lock(m_mutex);
-    return m_snapshot;
-  }
-
-  // Deterministic generation-exhaustion coverage only.
-  void SetPublicationGenerationForTest(uint64_t generation)
-  {
-    std::scoped_lock lock(m_mutex);
-    m_lastPublicationGeneration = generation;
-    if (m_snapshot.publicationGeneration != 0)
-      m_snapshot.publicationGeneration = generation;
-  }
-
-private:
   mutable std::mutex m_mutex;
   Snapshot m_snapshot;
   uint64_t m_lastPublicationGeneration{0};
@@ -352,6 +376,27 @@ public:
     facts.allocationHeight = 0;
     return m_state.Publish(
         facts, OutputPreparationProducerPublicationMode::NEW_PHYSICAL_LIFETIME);
+  }
+
+  [[nodiscard]] OutputPreparationProducerPublicationResult RetirePhysicalLifetimeIfCurrent(
+      const VideoRenderTargetPreparationProducerSnapshot& expected)
+  {
+    if (expected.publicationGeneration == 0 ||
+        expected.facts.availability != OutputPreparationAvailability::AVAILABLE)
+    {
+      return {OutputPreparationProducerPublicationStatus::INVALID,
+              expected.publicationGeneration};
+    }
+
+    auto facts = expected.facts;
+    facts.availability = OutputPreparationAvailability::INCOMPLETE;
+    facts.executionContextGeneration = 0;
+    facts.encoding = OutputEncoding::INVALID;
+    facts.range.reset();
+    facts.allocationWidth = 0;
+    facts.allocationHeight = 0;
+    return m_state.PublishIfCurrent(
+        expected, facts, OutputPreparationProducerPublicationMode::NEW_PHYSICAL_LIFETIME);
   }
 
   [[nodiscard]] VideoRenderTargetPreparationProducerSnapshot GetSnapshot() const

@@ -1596,12 +1596,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   {
     const bool capacityRetry =
         submission.result == CRenderManager::PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED;
+    const bool graphOperationBusy =
+        submission.result == CRenderManager::PictureSubmissionResult::GRAPH_OPERATION_BUSY;
     const bool runtimePreparationRetry =
         submission.result == CRenderManager::PictureSubmissionResult::RUNTIME_PREPARATION_PENDING;
     const bool runtimeTransitionRetry =
         submission.result == CRenderManager::PictureSubmissionResult::RUNTIME_TRANSITION_PENDING;
-    const bool retryableSubmission =
-        capacityRetry || runtimePreparationRetry || runtimeTransitionRetry;
+    const bool retryableSubmission = capacityRetry || graphOperationBusy ||
+                                     runtimePreparationRetry || runtimeTransitionRetry;
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         retryableSubmission ? LOGDEBUG : LOGWARNING,
         "SUBMISSION-DIAG caller result={} resources=free:{}/reservations:{}/retiring:{} "
@@ -1610,9 +1612,9 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
         submission.resources.reservationSlots, submission.resources.retiringLifetimes,
         static_cast<int>(submission.resources.backendCapacity),
         static_cast<int>(submission.resources.producerBlock), submission.resources.admissionOpen);
-    // Existing capacity pressure and a matching staged output-runtime transition are
-    // retryable: preserve this decoded picture and re-enter the normal output/admission path.
-    // Other rejection classes retain their existing terminal behavior.
+    // Existing capacity pressure, CPU graph contention and a matching staged output-runtime
+    // transition are retryable: preserve this decoded picture and re-enter the normal
+    // output/admission path. Other rejection classes retain their existing terminal behavior.
     if (runtimePreparationRetry)
     {
       if (!CanRetryUnpublishedRuntimePreparation(m_unpublishedRuntimePreparationRetries))

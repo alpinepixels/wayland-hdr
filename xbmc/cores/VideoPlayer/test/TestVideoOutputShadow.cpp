@@ -30,6 +30,27 @@ public:
     observer.m_observationGeneration = generation;
   }
 
+  static void InjectAbandonedGuiOwner(VideoOutputShadowObserver& observer,
+                                     OutputTransitionCorrelation correlation,
+                                     OutputOwnerInstanceIdentity owner,
+                                     uint64_t resourceGeneration,
+                                     OutputResourceToken token,
+                                     OutputOwnerBindingLifecycle lifecycle =
+                                         OutputOwnerBindingLifecycle::PENDING,
+                                     OutputActiveOwnerIdentity current = {})
+  {
+    observer.m_ownerBindings.push_back(
+        {correlation, current, OutputResourceKind::GUI_COMPOSITE,
+         OutputResourceRequirement::Ready(token), resourceGeneration,
+         owner, owner, lifecycle});
+  }
+
+  static OutputOwnerBindingLifecycle BindingLifecycle(const VideoOutputShadowObserver& observer,
+                                                     size_t index = 0)
+  {
+    return observer.m_ownerBindings.at(index).lifecycle;
+  }
+
   static void AdvanceOwnerBindingRevision(VideoOutputShadowObserver& observer)
   {
     observer.BumpOwnerBindingRevision();
@@ -3610,4 +3631,72 @@ TEST(TestVideoOutputShadow, PresentationRetirementLedgerRequiresExactTargetIdent
   EXPECT_TRUE(observed.realizations.empty());
   EXPECT_TRUE(observed.terminalities.empty());
   EXPECT_FALSE(observed.frameReferences);
+}
+
+TEST(TestVideoOutputShadow, AbandonedUnactivatedGuiOwnerCancelsOnlyExactPendingBinding)
+{
+  VideoOutputShadowObserver observer;
+  const OutputTransitionCorrelation correlation{{71}, 12};
+  const OutputOwnerInstanceIdentity owner{14};
+  const GuiCompositeResourceIdentity resource{3, owner};
+  const OutputResourceToken token{901};
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      observer, correlation, owner, resource.generation, token);
+  EXPECT_EQ(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer),
+            OutputOwnerBindingLifecycle::TERMINAL);
+  EXPECT_NE(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, token),
+            OutputOwnerBindingStatus::BOUND);
+}
+
+TEST(TestVideoOutputShadow, AbandonedGuiOwnerRefusesWrongIdentityOrActiveBinding)
+{
+  VideoOutputShadowObserver observer;
+  const OutputTransitionCorrelation correlation{{71}, 12};
+  const OutputOwnerInstanceIdentity owner{14};
+  const GuiCompositeResourceIdentity resource{3, owner};
+  const OutputResourceToken token{901};
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      observer, correlation, owner, resource.generation, token);
+  EXPECT_NE(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, {4, owner}, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_NE(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, {902}),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer),
+            OutputOwnerBindingLifecycle::PENDING);
+
+  VideoOutputShadowObserver active;
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      active, correlation, owner, resource.generation, token,
+      OutputOwnerBindingLifecycle::ACTIVE, OutputActiveOwnerIdentity{22});
+  EXPECT_NE(active.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(active),
+            OutputOwnerBindingLifecycle::ACTIVE);
+}
+
+TEST(TestVideoOutputShadow, AbandonedGuiOwnerRejectsDuplicateCandidateToken)
+{
+  VideoOutputShadowObserver observer;
+  const OutputTransitionCorrelation correlation{{71}, 12};
+  const OutputOwnerInstanceIdentity owner{14};
+  const GuiCompositeResourceIdentity resource{3, owner};
+  const OutputResourceToken token{901};
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      observer, correlation, owner, resource.generation, token);
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      observer, correlation, owner, resource.generation, token);
+  EXPECT_EQ(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, token),
+            OutputOwnerBindingStatus::CONFLICT);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer),
+            OutputOwnerBindingLifecycle::PENDING);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer, 1),
+            OutputOwnerBindingLifecycle::PENDING);
 }

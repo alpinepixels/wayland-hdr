@@ -480,9 +480,11 @@ public:
   bool IsConfigured() override { return true; }
   void AddVideoPicture(const VideoPicture&, int) override {}
   RendererSubmissionResult SubmitVideoPicture(const VideoPicture&,
-                                              const RenderFrameHandle&) override
+                                              const RenderFrameHandle& handle) override
   {
     ++submissionCalls;
+    if (submissionObserver)
+      submissionObserver(handle);
     {
       std::unique_lock lock(operationMutex);
       submissionEntered = true;
@@ -504,6 +506,35 @@ public:
     ++qualifiedSubmissionCalls;
     submittedColorRequest = colorRequest;
     return SubmitVideoPicture(picture, handle);
+  }
+  KODI::VIDEO::RendererQualifiedExecutionAdmission AdmitQualifiedExecution(
+      const KODI::VIDEO::QualifiedVideoExecution& execution) const override
+  {
+    if (forcedAdmissionRejection)
+      return KODI::VIDEO::RejectQualifiedVideoExecution(execution,
+                                                       *forcedAdmissionRejection);
+    if (forcedOutputBinding)
+    {
+      const auto* const identity = execution.Identity();
+      const auto* const handle = execution.Handle();
+      const auto* const direct = execution.DirectAuthorization();
+      const auto* const process = execution.ProcessRequest();
+      const uint64_t rendererGeneration =
+          direct ? direct->rendererGeneration : process ? process->rendererGeneration : 0;
+      if (identity && handle && rendererGeneration != 0 &&
+          execution.RendererExecutionGeneration() != 0 && forcedOutputBinding->IsValid())
+      {
+        return {KODI::VIDEO::RendererQualifiedExecutionDisposition::EXACT_EXECUTION,
+                KODI::VIDEO::RendererQualifiedExecutionRejection::NONE,
+                *identity,
+                *handle,
+                rendererGeneration,
+                execution.RendererExecutionGeneration(),
+                forcedOutputBinding};
+      }
+    }
+    auto admission = CBaseRenderer::AdmitQualifiedExecution(execution);
+    return admission;
   }
   KODI::VIDEO::RendererQualifiedExecutionCapability GetQualifiedExecutionCapability() const override
   {
@@ -739,6 +770,9 @@ public:
   KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
       outputPreparationTargetSnapshot;
   std::optional<KODI::VIDEO::VideoColorRenderRequest> submittedColorRequest;
+  std::optional<KODI::VIDEO::RendererQualifiedExecutionRejection> forcedAdmissionRejection;
+  std::optional<KODI::VIDEO::RendererOutputExecutionBinding> forcedOutputBinding;
+  std::function<void(const RenderFrameHandle&)> submissionObserver;
   std::optional<KODI::VIDEO::VideoOutputColorState> submittedColorOutput;
   std::optional<KODI::VIDEO::OutputImageDescriptionContract> submittedOutputImageDescription;
   KODI::VIDEO::ColorOutputSignalSubmissionStatus colorOutputStatus{
@@ -856,6 +890,13 @@ public:
 class CTestRenderManagerFlushAccess
 {
 public:
+  struct SubmissionSnapshot
+  {
+    VideoPictureIdentity identity;
+    RenderFrameHandle handle;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+  };
+
   using Frame = CRenderManager::PresentationFrame;
 
   struct OutputRetirementObservation
@@ -1408,6 +1449,11 @@ public:
     return manager.m_outputShadowObserver.Authorization().has_value();
   }
 
+  static bool ShadowRequiresRequalification(const CRenderManager& manager)
+  {
+    return manager.m_outputShadowObserver.m_requiresRequalification;
+  }
+
   static std::string ShadowMailboxState(CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_outputShadowMutex);
@@ -1499,6 +1545,13 @@ public:
     // transaction settles. Unlike the RenderManager wrapper, it does not recursively drain
     // while the platform activation call is still on the stack.
     return manager.m_outputTransitionService.EndActivationDeferral(correlation);
+  }
+
+  static KODI::VIDEO::OutputCoordinatorResult BeginFinalShutdownRetirement(
+      CRenderManager& manager,
+      KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner)
+  {
+    return manager.m_outputTransitionService.BeginFinalShutdownRetirement(runtimeOwner);
   }
 
   static bool PublishOutputAuthorization(CRenderManager& manager,
@@ -2058,6 +2111,16 @@ public:
            slot.presentation->identity.sequence == reservation.identity.sequence &&
            slot.presentation->identity.timelineGeneration ==
                reservation.identity.timelineGeneration;
+  }
+
+  static std::optional<SubmissionSnapshot> SubmittingPresentation(
+      CRenderManager& manager, const RenderFrameHandle& handle)
+  {
+    const auto frame = manager.GetSlotPresentation(
+        handle, CRenderManager::RenderSlotState::SUBMITTING);
+    if (!frame)
+      return std::nullopt;
+    return SubmissionSnapshot{frame->identity, frame->handle, frame->workTicket};
   }
 
   static KODI::VIDEO::VideoColorPolicySnapshots PublishedColorSnapshots(
@@ -3030,6 +3093,11 @@ public:
     return CRenderManager::ClassifySubmissionResult(status);
   }
 
+  static uint64_t NextVideoWorkTicketIdentity(const CRenderManager& manager)
+  {
+    return manager.m_nextVideoWorkTicketIdentity;
+  }
+
   static bool CompleteRetirement(CRenderManager& manager,
                                  const CRenderManager::PresentationFrame& frame)
   {
@@ -3844,6 +3912,15 @@ struct IntegratedWaylandRuntimeHost final : KODI::RENDERING::VULKAN::VulkanRunti
 struct IntegratedOutputActivationHost final
   : KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost
 {
+  struct ShutdownOwnerBindingEvidence
+  {
+    KODI::VIDEO::OutputResourceKind kind;
+    KODI::VIDEO::OutputOwnerBindingLifecycle lifecycle;
+    uint64_t currentOwner;
+    uint64_t runtimeOwner;
+    uint64_t tokenGeneration;
+  };
+
   CRenderManager& manager;
   KODI::VIDEO::PresentationTargetAuthority& presentation;
   KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe recipe{
@@ -3854,9 +3931,19 @@ struct IntegratedOutputActivationHost final
   KODI::RENDERING::VULKAN::VulkanRuntimeBundle* stagedHost{};
   uint64_t hostTicketGeneration{};
   uint64_t nextHostTicket{1};
+  bool sawSurfaceRetirementBeforeRelease{};
   bool sawTargetRetirementBeforeRelease{};
+  std::vector<uint64_t> releasedSurfaceTokens;
   std::vector<uint64_t> releasedTargetTokens;
+  std::vector<KODI::VIDEO::OutputOwnerRetirementStatus> surfaceCompletionStatuses;
   std::vector<KODI::VIDEO::OutputOwnerRetirementStatus> targetCompletionStatuses;
+  bool observeShutdownGates{};
+  mutable unsigned int shutdownFoundationGateQueries{};
+  mutable bool shutdownLocalQuiescentAtGate{};
+  mutable bool shutdownFoundationQuiescentAtGate{};
+  unsigned int shutdownOwnerProgressCalls{};
+  bool shutdownOwnerProgressSawQuiescent{};
+  std::vector<ShutdownOwnerBindingEvidence> shutdownOwnerBindings;
   int lastBuildStatus{-1};
   KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController controller{*this};
 
@@ -3864,6 +3951,14 @@ struct IntegratedOutputActivationHost final
                                  KODI::VIDEO::PresentationTargetAuthority& targetAuthority)
     : manager{renderManager}, presentation{targetAuthority}
   {
+  }
+
+  // Match the real host's authoritative PTA observation. Without this override
+  // the inherited empty snapshot makes geometry handoff qualification unreachable.
+  [[nodiscard]] KODI::VIDEO::PresentationTargetCoordinatorSnapshot
+  ObservePresentationTargets() const override
+  {
+    return presentation.Snapshot();
   }
 
   static KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot Snapshot(
@@ -3896,6 +3991,46 @@ struct IntegratedOutputActivationHost final
   {
     AdvanceFakeCompletion();
     return current;
+  }
+
+  // Test-host capability. Enabled explicitly only for the final output-only
+  // successor; previous phases retain their existing admission behaviour.
+  bool enableExactOutputOnlyStage{false};
+
+  bool CanPrepareSuccessorWhileActive(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override
+  {
+    const auto targets = presentation.Snapshot();
+
+    const bool qualified =
+        enableExactOutputOnlyStage &&
+        active.IsActive() &&
+        targets.active.has_value() &&
+        !targets.preparing &&
+        !targets.retiring &&
+        desired.outputTransitionCorrelation.has_value() &&
+        active.OutputPresentationTargetGeneration() ==
+            targets.active->generation.value &&
+        active.OutputPresentationTargetIdentity() ==
+            targets.active->identity &&
+        snapshot.surfaceIdentity == targets.active->identity.surface &&
+        snapshot.drawableGeneration == targets.active->identity.drawable;
+
+    if (enableExactOutputOnlyStage)
+      GTEST_LOG_(INFO)
+          << "B1h_GEN4_HOST_STAGE qualified=" << qualified
+          << " activeRuntime=" << active.Generation()
+          << " activePta="
+          << (targets.active ? targets.active->generation.value : 0)
+          << " preparing=" << targets.preparing.has_value()
+          << " retiring=" << targets.retiring.has_value()
+          << " exactDrawable="
+          << (targets.active &&
+              snapshot.drawableGeneration == targets.active->identity.drawable);
+
+    return qualified;
   }
 
   KODI::RENDERING::VULKAN::VulkanNativeRuntimeBuilderResult BuildCandidate(
@@ -4219,24 +4354,57 @@ struct IntegratedOutputActivationHost final
                { return binding.lifecycle == KODI::VIDEO::OutputOwnerBindingLifecycle::TERMINAL; });
   }
 
+  bool HasFinalShutdownAuthority(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override
+  {
+    if (observeShutdownGates)
+    {
+      ++shutdownFoundationGateQueries;
+      shutdownLocalQuiescentAtGate = runtime.IsLocallyQuiescent();
+      shutdownFoundationQuiescentAtGate = runtime.IsSharedFoundationQuiescent();
+    }
+    return false;
+  }
+
   bool ProgressRetiredRuntimeResources(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
   {
     using namespace KODI::VIDEO;
+    if (observeShutdownGates)
+    {
+      ++shutdownOwnerProgressCalls;
+      shutdownOwnerProgressSawQuiescent = runtime.IsQuiescent();
+    }
     const auto ownerIdentity = runtime.ActiveOutputOwnerIdentity();
     const auto& correlation = runtime.OutputTransitionProvenance();
     if (!ownerIdentity.IsValid() && !correlation)
       return true;
     if (!runtime.IsQuiescent())
+    {
+      GTEST_LOG_(INFO) << "B1h_OWNER_RESOURCES_WAIT runtimeGeneration="
+                       << runtime.Generation()
+                       << " locallyQuiescent=" << runtime.IsLocallyQuiescent()
+                       << " sharedFoundationQuiescent="
+                       << runtime.IsSharedFoundationQuiescent();
       return false;
+    }
     const auto bindings = ownerIdentity.IsValid()
                               ? manager.GetVulkanOutputOwnerBindings(ownerIdentity)
                               : manager.GetVulkanOutputOwnerBindings(*correlation);
+    if (observeShutdownGates)
+    {
+      for (const auto& binding : bindings)
+        shutdownOwnerBindings.push_back(
+            {binding.kind, binding.lifecycle, binding.currentOwner.value,
+             binding.ownerInstanceIdentity ? binding.ownerInstanceIdentity->value : 0,
+             binding.requirement.token ? binding.requirement.token->generation : 0});
+    }
     for (const auto& binding : bindings)
     {
       if (binding.lifecycle == OutputOwnerBindingLifecycle::TERMINAL)
         continue;
-      if (binding.kind != OutputResourceKind::RUNTIME_OUTPUT_TARGET ||
+      if ((binding.kind != OutputResourceKind::SURFACE &&
+           binding.kind != OutputResourceKind::RUNTIME_OUTPUT_TARGET) ||
           binding.lifecycle != OutputOwnerBindingLifecycle::RETIRING ||
           (ownerIdentity.IsValid() && binding.currentOwner != ownerIdentity) ||
           binding.ownerInstanceIdentity != runtime.OwnerInstanceIdentity() ||
@@ -4247,15 +4415,31 @@ struct IntegratedOutputActivationHost final
           retiring.begin(), retiring.end(),
           [&binding, &ownerIdentity](const auto& record)
           {
-            return (!ownerIdentity.IsValid() || record.ownerIdentity == ownerIdentity) &&
-                   record.runtimeOutputTarget.token == binding.requirement.token;
+            if (ownerIdentity.IsValid() && record.ownerIdentity != ownerIdentity)
+              return false;
+            return binding.kind == KODI::VIDEO::OutputResourceKind::SURFACE
+                       ? record.surface.token == binding.requirement.token
+                       : record.runtimeOutputTarget.token == binding.requirement.token;
           });
       if (exactRecord == retiring.end())
         return false;
-      sawTargetRetirementBeforeRelease = true;
-      if (!runtime.ReleaseRetiredOutputTarget())
-        return false;
-      releasedTargetTokens.push_back(binding.requirement.token->generation);
+      if (binding.kind == OutputResourceKind::SURFACE)
+      {
+        sawSurfaceRetirementBeforeRelease = true;
+        auto* wayland = runtime.WaylandTarget();
+        if (!wayland || (wayland->Target().IsReady() &&
+                         !wayland->Target().CanDestroyForDestructiveActivation()) ||
+            !runtime.ReleaseRetiredWaylandTarget())
+          return false;
+        releasedSurfaceTokens.push_back(binding.requirement.token->generation);
+      }
+      else
+      {
+        sawTargetRetirementBeforeRelease = true;
+        if (!runtime.ReleaseRetiredOutputTarget())
+          return false;
+        releasedTargetTokens.push_back(binding.requirement.token->generation);
+      }
       const auto completion = ownerIdentity.IsValid()
                                   ? manager.CompleteVulkanOutputOwnerResourceRetirement(
                                         ownerIdentity, binding.kind, *binding.requirement.token,
@@ -4263,7 +4447,10 @@ struct IntegratedOutputActivationHost final
                                   : manager.CompleteVulkanOutputOwnerResourceRetirement(
                                         *correlation, binding.kind, *binding.requirement.token,
                                         OutputResourceCompletion::TERMINAL_SUCCESS);
-      targetCompletionStatuses.push_back(completion.status);
+      if (binding.kind == OutputResourceKind::SURFACE)
+        surfaceCompletionStatuses.push_back(completion.status);
+      else
+        targetCompletionStatuses.push_back(completion.status);
       if (completion.status != OutputOwnerRetirementStatus::COMPLETE &&
           completion.status != OutputOwnerRetirementStatus::UPDATED)
         return false;
@@ -4278,6 +4465,15 @@ struct IntegratedOutputActivationHost final
 
   bool Retire(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override
   {
+    const auto ownership = runtime.ObserveOutstandingOwnership();
+    GTEST_LOG_(INFO) << "B1h_RETIRE_ATTEMPT runtimeGeneration=" << runtime.Generation()
+                     << " locallyQuiescent=" << runtime.IsLocallyQuiescent()
+                     << " gui=" << ownership.gui
+                     << " composition=" << ownership.composition
+                     << " output=" << ownership.output
+                     << " presentation=" << ownership.presentation
+                     << " video=" << ownership.video
+                     << " nativePresentation=" << runtime.HasOutstandingPresentationOwnership();
     if (auto* wayland = runtime.WaylandTarget();
         wayland && wayland->Target().IsReady() &&
         !wayland->Target().CanDestroyForDestructiveActivation())
@@ -4302,6 +4498,52 @@ struct IntegratedOutputActivationHost final
     return KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::WAITING;
   }
 };
+
+TEST(TestRenderManagerIntegratedOutputActivation,
+     B1hKnownQueuedReleaseAllowsOnlySuccessorHandoffCertificate)
+{
+  using namespace KODI::RENDERING::VULKAN;
+  VulkanRuntimeLocalQuiescenceCertificate certificate;
+  certificate.graphOwnership.presentation = true;
+  certificate.deferredNativePresentRelease = true;
+  EXPECT_FALSE(certificate.IsComplete());
+  EXPECT_TRUE(certificate.IsCompleteForSuccessorHandoff());
+  certificate.graphOwnership.output = true;
+  EXPECT_FALSE(certificate.IsCompleteForSuccessorHandoff());
+  certificate.graphOwnership.output = false;
+  certificate.deferredNativePresentRelease = false;
+  EXPECT_FALSE(certificate.IsCompleteForSuccessorHandoff());
+}
+
+TEST(TestRenderManagerIntegratedOutputActivation,
+     B1hNativePresentQualificationRejectsUnprovenRecords)
+{
+  using namespace KODI::RENDERING::VULKAN;
+  constexpr uint64_t generation = 29;
+  VulkanWaylandFrameRecord record{};
+  record.swapchainGeneration = generation;
+  record.state = VulkanWaylandImageState::PRESENT_QUEUED;
+  record.presentEnqueue = VulkanWaylandPresentEnqueueDisposition::ENQUEUED;
+  record.presentOperation.emplace();
+  record.presentOperation->releaseFenceRequired = true;
+  EXPECT_TRUE(VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(record, generation));
+  EXPECT_FALSE(VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(record, generation + 1));
+
+  record.state = VulkanWaylandImageState::ACQUIRED;
+  EXPECT_FALSE(VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(record, generation));
+  record.state = VulkanWaylandImageState::SUBMITTED;
+  EXPECT_FALSE(VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(record, generation));
+  record.state = VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN;
+  EXPECT_FALSE(VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(record, generation));
+  record.state = VulkanWaylandImageState::PRESENT_QUEUED;
+  record.presentEnqueue = VulkanWaylandPresentEnqueueDisposition::UNKNOWN;
+  EXPECT_FALSE(VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(record, generation));
+  record.presentEnqueue = VulkanWaylandPresentEnqueueDisposition::ENQUEUED;
+  record.presentOperation->releaseFenceRequired = false;
+  EXPECT_FALSE(VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(record, generation));
+  record.presentOperation.reset();
+  EXPECT_FALSE(VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(record, generation));
+}
 
 TEST(TestRenderManagerIntegratedOutputActivation,
      GoldenLifecycleKeepsPhysicalOwnerIndependentFromCurrentExecutionRuntime)
@@ -4576,8 +4818,13 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   // target-2 present fence signals may its destructively retired target become tear-down ready.
   host.states[0]->presentFenceStatus = VK_SUCCESS;
   EXPECT_TRUE(runtime2->WaylandTarget()->Target().CanDestroyForDestructiveActivation());
-  EXPECT_FALSE(runtime2->WaylandTarget()->Target().CanDestroy())
-      << "present-release evidence must not fabricate the ordinary FREE image state";
+  const auto* releasedTarget2Record =
+      runtime2->WaylandTarget()->Target().Lifecycle()->Record(target2Acquired.index);
+  ASSERT_NE(releasedTarget2Record, nullptr);
+  EXPECT_EQ(releasedTarget2Record->state, VulkanWaylandImageState::PRESENT_RELEASED)
+      << "exact WSI release must retain PRESENT_RELEASED, not fabricate FREE";
+  EXPECT_TRUE(runtime2->WaylandTarget()->Target().CanDestroy())
+      << "PRESENT_RELEASED permits teardown but does not authorize image reuse";
 
   const auto retiringTarget2 = presentation.Snapshot().retiring;
   ASSERT_TRUE(retiringTarget2);
@@ -4652,6 +4899,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
 
   // This output-only successor changes resource ownership without inventing a second physical
   // presentation target. It is bound to the exact ACTIVE target 3.
+  host.enableExactOutputOnlyStage = true;
   auto correlation3 =
       publishOutputRequest(72003, 11, 10, 21, 1280, 720, *presentationState.active, 250.0F);
   ASSERT_TRUE(correlation3);
@@ -4663,6 +4911,22 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   ASSERT_EQ(generation3Progress, VulkanRuntimeGenerationProgress::CURRENT);
   ASSERT_TRUE(host.controller.IsActive());
   ASSERT_EQ(host.controller.AdmittedGeneration(), 3U);
+  // CURRENT can report a usable predecessor while the exact output-only successor
+  // is still staged. Continue bounded owner progress without bypassing any gate.
+  for (unsigned int attempt = 0;
+       attempt < 32 && host.controller.RuntimeInstanceGeneration() != 4U; ++attempt)
+  {
+    const auto progress = host.controller.Progress();
+    if (attempt < 4 || attempt % 8 == 7)
+      GTEST_LOG_(INFO) << "B1h_GEN4_PROGRESS attempt=" << attempt
+                       << " progress=" << static_cast<int>(progress)
+                       << " runtimeGeneration=" << host.controller.RuntimeInstanceGeneration()
+                       << " controllerState=" << static_cast<int>(host.controller.CurrentState());
+    if (progress == VulkanRuntimeGenerationProgress::UNAVAILABLE ||
+        progress == VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED ||
+        progress == VulkanRuntimeGenerationProgress::SHUTDOWN)
+      break;
+  }
   ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 4U);
   ASSERT_EQ(host.controller.CurrentExecutionRuntime()->State(), VulkanRuntimeState::ACTIVE);
   coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
@@ -4817,10 +5081,95 @@ TEST(TestRenderManagerIntegratedOutputActivation,
             (std::vector<OutputOwnerRetirementStatus>{OutputOwnerRetirementStatus::COMPLETE,
                                                        OutputOwnerRetirementStatus::COMPLETE}));
 
+  host.observeShutdownGates = true;
   host.controller.RequestShutdown();
+  const auto firstShutdownProgress = host.controller.Progress();
+  GTEST_LOG_(INFO) << "C5-R1G_FIRST_SHUTDOWN_GATE progress="
+                   << static_cast<int>(firstShutdownProgress)
+                   << " foundationGateQueries=" << host.shutdownFoundationGateQueries
+                   << " ownerProgressCalls=" << host.shutdownOwnerProgressCalls
+                   << " ownerProgressQuiescent=" << host.shutdownOwnerProgressSawQuiescent;
+  if (host.shutdownFoundationGateQueries != 0)
+    GTEST_LOG_(INFO) << "C5-R1G_FOUNDATION_GATE localQuiescent="
+                     << host.shutdownLocalQuiescentAtGate
+                     << " foundationQuiescent=" << host.shutdownFoundationQuiescentAtGate;
+  for (const auto& binding : host.shutdownOwnerBindings)
+    GTEST_LOG_(INFO) << "C5-R1G_SHUTDOWN_OWNER_BINDING kind="
+                     << static_cast<int>(binding.kind)
+                     << " lifecycle=" << static_cast<int>(binding.lifecycle)
+                     << " activeOwner=" << binding.currentOwner
+                     << " runtimeOwner=" << binding.runtimeOwner
+                     << " tokenGeneration=" << binding.tokenGeneration;
+  ASSERT_EQ(firstShutdownProgress, VulkanRuntimeGenerationProgress::WAITING);
+  ASSERT_TRUE(host.shutdownFoundationGateQueries != 0 ||
+              host.shutdownOwnerProgressCalls != 0)
+      << "shutdown waited before either quiescence authority or owner-resource progression";
+  ASSERT_EQ(host.shutdownFoundationGateQueries, 0U)
+      << "the first WAITING gate was not external-owner retirement";
+  ASSERT_EQ(host.shutdownOwnerProgressCalls, 1U);
+  ASSERT_TRUE(host.shutdownOwnerProgressSawQuiescent);
+  ASSERT_EQ(host.shutdownOwnerBindings.size(), 2U);
+  EXPECT_EQ(host.shutdownOwnerBindings[0].kind, OutputResourceKind::SURFACE);
+  EXPECT_EQ(host.shutdownOwnerBindings[1].kind, OutputResourceKind::RUNTIME_OUTPUT_TARGET);
+  EXPECT_TRUE(std::all_of(host.shutdownOwnerBindings.begin(), host.shutdownOwnerBindings.end(),
+                          [](const auto& binding)
+                          { return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE; }));
+
+  const auto shutdownPresentation = presentation.Snapshot();
+  ASSERT_TRUE(shutdownPresentation.active);
+  auto* physicalOwnerRuntime = host.controller.FindCommittedRuntimeForPresentationTarget(
+      shutdownPresentation.active->generation, shutdownPresentation.active->identity);
+  ASSERT_NE(physicalOwnerRuntime, nullptr);
+  EXPECT_EQ(physicalOwnerRuntime->OutputPresentationTargetIdentity(),
+            shutdownPresentation.active->identity);
+  ASSERT_TRUE(physicalOwnerRuntime->OutputTransitionProvenance());
+  EXPECT_EQ(*physicalOwnerRuntime->OutputTransitionProvenance(), *correlation4);
+
+  const auto finalOutputOwner = coordinatorActive->ownerIdentity;
+  ASSERT_TRUE(finalOutputOwner.IsValid());
+  const auto activeBindings = manager.GetVulkanOutputOwnerBindings(finalOutputOwner);
+  ASSERT_EQ(activeBindings.size(), 2U);
+  for (const auto& binding : activeBindings)
+  {
+    EXPECT_EQ(binding.correlation, correlation4);
+    EXPECT_EQ(binding.currentOwner, finalOutputOwner);
+    EXPECT_EQ(binding.ownerInstanceIdentity, physicalOwnerRuntime->OwnerInstanceIdentity());
+    EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::ACTIVE);
+  }
+
+  const auto retirement = CTestRenderManagerFlushAccess::BeginFinalShutdownRetirement(
+      manager, physicalOwnerRuntime->OwnerInstanceIdentity());
+  ASSERT_EQ(retirement.code, OutputCoordinatorResultCode::RETIREMENT_UPDATED);
+  const auto retiringBindings = manager.GetVulkanOutputOwnerBindings(finalOutputOwner);
+  ASSERT_EQ(retiringBindings.size(), activeBindings.size());
+  EXPECT_TRUE(std::all_of(retiringBindings.begin(), retiringBindings.end(),
+                          [&correlation4, &finalOutputOwner, physicalOwnerRuntime](const auto& b)
+                          {
+                            return b.correlation == correlation4 &&
+                                   b.currentOwner == finalOutputOwner &&
+                                   b.ownerInstanceIdentity ==
+                                       physicalOwnerRuntime->OwnerInstanceIdentity() &&
+                                   b.lifecycle == OutputOwnerBindingLifecycle::RETIRING;
+                          }));
+
   EXPECT_EQ(host.ProgressUntilSettled(), VulkanRuntimeGenerationProgress::SHUTDOWN);
   EXPECT_FALSE(host.controller.IsActive());
   EXPECT_EQ(host.controller.CurrentExecutionRuntime(), nullptr);
+  EXPECT_TRUE(host.sawSurfaceRetirementBeforeRelease);
+  EXPECT_TRUE(host.sawTargetRetirementBeforeRelease);
+  ASSERT_EQ(host.releasedSurfaceTokens.size(), 1U);
+  ASSERT_EQ(host.releasedTargetTokens.size(), 3U);
+  EXPECT_EQ(host.surfaceCompletionStatuses,
+            (std::vector<OutputOwnerRetirementStatus>{OutputOwnerRetirementStatus::UPDATED}));
+  EXPECT_EQ(host.targetCompletionStatuses,
+            (std::vector<OutputOwnerRetirementStatus>{OutputOwnerRetirementStatus::COMPLETE,
+                                                       OutputOwnerRetirementStatus::COMPLETE,
+                                                       OutputOwnerRetirementStatus::COMPLETE}));
+  const auto terminalBindings = manager.GetVulkanOutputOwnerBindings(finalOutputOwner);
+  ASSERT_EQ(terminalBindings.size(), activeBindings.size());
+  EXPECT_TRUE(std::all_of(terminalBindings.begin(), terminalBindings.end(),
+                          [](const auto& binding)
+                          { return binding.lifecycle == OutputOwnerBindingLifecycle::TERMINAL; }));
 }
 
 TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
@@ -7755,10 +8104,12 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
-  CRenderManager manager(clock, &renderMsg);
-  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE);
+  // Keep the renderer alive through CRenderManager teardown even if an ASSERT below returns
+  // before the explicit SetRenderer(manager, nullptr) cleanup at the end of the test.
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
@@ -7801,7 +8152,7 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
   policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
   policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
-  policy.processing.colorMap.toneMapParameter = 1.5;
+  policy.processing.colorMap.toneMapParameter = 1.0;
   policy.processing.fallback = {KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT,
                                 KODI::VIDEO::VideoColorFallbackTrigger::RENDER_FAILURE};
   policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
@@ -7827,7 +8178,7 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_EQ(renderer.submittedColorRequest->rendererGeneration, policy.rendererGeneration);
   EXPECT_EQ(renderer.submittedColorRequest->processing.colorMap.toneMapMethod,
             KODI::VIDEO::VideoToneMapMethod::HABLE);
-  EXPECT_DOUBLE_EQ(renderer.submittedColorRequest->processing.colorMap.toneMapParameter, 1.5);
+  EXPECT_DOUBLE_EQ(renderer.submittedColorRequest->processing.colorMap.toneMapParameter, 1.0);
   EXPECT_EQ(renderer.submittedColorRequest->processing.fallback.mode,
             KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT);
   EXPECT_EQ(renderer.submittedColorRequest->visibleCrop.left, 0U);
@@ -7995,12 +8346,10 @@ TEST(TestRenderManagerColorTransport, QualifiedDispositionUsesQualifiedSubmissio
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
-  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
-                                   RendererSubmissionCapacity::AVAILABLE);
-  // Keep the renderer alive through CRenderManager teardown even if an ASSERT below returns
-  // before the explicit SetRenderer(manager, nullptr) cleanup at the end of the test.
   CRenderManager manager(clock, &renderMsg);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
@@ -8167,6 +8516,146 @@ TEST(TestRenderManagerColorTransport, QualifiedAdmissionRejectsBeforeLegacyOrBac
             CRenderManager::PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED);
   EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
   EXPECT_EQ(renderer.submissionCalls, 0);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport, GraphOperationBusyAdmissionRetainsPictureBeforeTicket)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.forcedAdmissionRejection =
+      KODI::VIDEO::RendererQualifiedExecutionRejection::GRAPH_OPERATION_BUSY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  VideoPicture picture;
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.identity = {1, 407, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      KODI::VIDEO::VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                       AVCOL_SPC_BT2020_NCL,
+                                       KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+  policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
+  policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
+  policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.processing.colorMap.toneMapParameter = 1.0;
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation);
+  const auto nextTicketBefore =
+      CTestRenderManagerFlushAccess::NextVideoWorkTicketIdentity(manager);
+  const auto sourceAuthorityUpdatesBefore = renderer.sourceLifetimeAuthorities.size();
+  volatile std::atomic_bool stop{false};
+  const auto outcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::GRAPH_OPERATION_BUSY);
+  EXPECT_FALSE(outcome.Accepted());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextVideoWorkTicketIdentity(manager),
+            nextTicketBefore);
+  EXPECT_EQ(renderer.sourceLifetimeAuthorities.size(), sourceAuthorityUpdatesBefore);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+  EXPECT_EQ(renderer.submissionCalls, 0);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport, GraphOperationBusySubmissionRollsBackExactTicket)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::OPERATION_BUSY,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const PresentationTargetOutputProjection projection{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto target = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{1},
+      KODI::WINDOWING::PresentationDrawableGeneration{1}, projection,
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
+  ASSERT_TRUE(target);
+  RendererOutputExecutionBinding binding;
+  binding.owner = {1};
+  binding.runtimeGeneration = 1;
+  binding.outputPolicy = {1, 1};
+  binding.outputEnvironment = {1, 1};
+  binding.executionContextGeneration = 1;
+  binding.presentationGeneration = {1};
+  binding.presentationIdentity = *target;
+  ASSERT_TRUE(binding.IsValid());
+  renderer.forcedOutputBinding = binding;
+
+  VideoPicture picture;
+  picture.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState = MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.identity = {1, 408, 1};
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                       AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                       AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = PolicyDisposition::SUPPORTED;
+  policy.execution = ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  policy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  policy.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  policy.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
+  policy.processing.colorMap.toneMapParameter = 1.0;
+  policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = VideoOutputMode::SDR;
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation);
+  std::optional<CTestRenderManagerFlushAccess::SubmissionSnapshot> submittedFrame;
+  renderer.submissionObserver = [&](const RenderFrameHandle& handle) {
+    submittedFrame =
+        CTestRenderManagerFlushAccess::SubmittingPresentation(manager, handle);
+  };
+  const auto nextTicketBefore =
+      CTestRenderManagerFlushAccess::NextVideoWorkTicketIdentity(manager);
+  volatile std::atomic_bool stop{false};
+  const auto outcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+
+  ASSERT_TRUE(submittedFrame);
+  ASSERT_TRUE(submittedFrame->workTicket);
+  EXPECT_EQ(submittedFrame->identity, picture.identity);
+  EXPECT_EQ(submittedFrame->handle, reservation->handle);
+  EXPECT_EQ(submittedFrame->workTicket->source, picture.identity);
+  EXPECT_EQ(submittedFrame->workTicket->handle, reservation->handle);
+  EXPECT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::GRAPH_OPERATION_BUSY);
+  EXPECT_FALSE(outcome.Accepted());
+  EXPECT_EQ(renderer.submissionCalls, 1);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 1);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::NextVideoWorkTicketIdentity(manager),
+            nextTicketBefore + 1);
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(*submittedFrame->workTicket),
+            VideoPresentationWorkTicketState::TERMINAL);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
+  EXPECT_TRUE(renderer.releasedHandles.empty());
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
@@ -8735,9 +9224,9 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   picture.sourceColorState.encoding = {
       AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
       KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
-  // This subcase intentionally exercises the progressive-only generic
-  // qualified-execution transport boundary. Legacy DVP flags are no longer
-  // scan authority; make the interlaced execution state explicit.
+  // Keep this subcase focused on malformed qualified transport. The field-aware
+  // boundary accepts explicit interlaced state; the Hable parameter must still
+  // satisfy its exact processing contract before the backend can be called.
   picture.sourceScanState =
       KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, false);
   picture.executionScanState =
@@ -8751,6 +9240,7 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
   policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
   policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
+  policy.processing.colorMap.toneMapParameter = 1.25F;
   policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
   policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
   reservation = manager.ReservePresentation(picture.identity);
@@ -10285,6 +10775,70 @@ TEST(TestRenderManagerFlush, PendingRetirementCompletesOnlyAfterBackendAcknowled
   manager.FrameMove();
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
   EXPECT_EQ(renderer.releasedHandles.size(), 2U);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerFlush, PendingOperationReleaseRetainsExactHandleUntilOwnerRetry)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.releaseStatuses = {RendererReleaseStatus::PENDING_OPERATION,
+                              RendererReleaseStatus::RELEASED};
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  CTestRenderManagerFlushAccess::ConfigureFastPath(manager, &renderer, VideoPicture{}, 0, 3);
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 7701);
+  CTestRenderManagerFlushAccess::SetRetiring(manager, frame);
+
+  manager.FrameMove();
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  ASSERT_EQ(renderer.releasedHandles.size(), 1U);
+  EXPECT_EQ(renderer.releasedHandles.front(), frame.handle);
+
+  manager.FrameMove();
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
+  ASSERT_EQ(renderer.releasedHandles.size(), 2U);
+  EXPECT_EQ(renderer.releasedHandles.back(), frame.handle);
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerFlush, OperationBusyRetirementNotificationRemainsOwnedUntilRetry)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED,
+      RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.retirementNotificationStatus =
+      RendererRetirementNotificationStatus::OPERATION_BUSY;
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  const auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 7702);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetirePresentation(
+      manager, frame, RendererRetirementReason::PRESENTATION_RESET));
+
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, frame.handle));
+  ASSERT_EQ(renderer.retirementNotifications.size(), 1U);
+  EXPECT_EQ(renderer.retirementNotifications.front().handle, frame.handle);
+
+  renderer.retirementNotificationStatus = RendererRetirementNotificationStatus::ACCEPTED;
+  CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::RetirementNotificationPending(
+      manager, frame.handle));
+  ASSERT_EQ(renderer.retirementNotifications.size(), 2U);
+  EXPECT_EQ(renderer.retirementNotifications.back().handle, frame.handle);
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
@@ -12601,25 +13155,68 @@ TEST(TestRenderManagerLifecycle, PresentationResetImmediatelyDeliversExactRetire
 }
 
 TEST(TestRenderManagerLifecycle,
-     PlatformPresentationResetDiscardsCoordinatorWithoutActivePhysicalTarget)
+     PlatformPresentationResetRetainsCoordinatorWithoutGrantingPhysicalAuthority)
 {
-  CRecordingOutputCommandWinSystem winSystem;
-  winSystem.platformPresentationActivation = true;
-  CScopedWinSystemRegistration winSystemRegistration(&winSystem);
-  CDVDClock clock;
-  CRenderManager manager(clock, nullptr);
-  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
-  ASSERT_EQ(CTestRenderManagerFlushAccess::AdoptSdrGuiBaseline(manager).code,
-            KODI::VIDEO::OutputCoordinatorResultCode::ADOPTED_BASELINE);
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active)
-      << "coordinator-only adoption is not proof of a physically ACTIVE presentation target";
+  {
+    CRecordingOutputCommandWinSystem winSystem;
+    winSystem.platformPresentationActivation = true;
+    CScopedWinSystemRegistration winSystemRegistration(&winSystem);
+    CDVDClock clock;
+    CRenderManager manager(clock, nullptr);
+    CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+    ASSERT_EQ(CTestRenderManagerFlushAccess::AdoptSdrGuiBaseline(manager).code,
+              KODI::VIDEO::OutputCoordinatorResultCode::ADOPTED_BASELINE);
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active)
+        << "coordinator-only adoption is not proof of a physically ACTIVE presentation target";
 
-  manager.ResetPresentation();
+    manager.ResetPresentation();
 
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager))
-      << "without exact PTA ACTIVE evidence, committed-output requalification must fail closed";
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active);
+    EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowHasActive(manager))
+        << "the logical predecessor is retained only as requalification state";
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+    EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+    EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowRequiresRequalification(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  }
+
+  // Exercise reset with an actual accepted shadow command as well. The command
+  // must be revoked even though no physical presentation target is active.
+  {
+    CRecordingOutputCommandWinSystem winSystem;
+    winSystem.platformPresentationActivation = true;
+    CScopedWinSystemRegistration winSystemRegistration(&winSystem);
+    CDVDClock clock;
+    clock.SetTimelineGeneration(1);
+    CRenderManager manager(clock, nullptr);
+    const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 961);
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager));
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+    ASSERT_EQ(CTestRenderManagerFlushAccess::ShadowPending(manager)->state,
+              KODI::VIDEO::PendingOutputState::REQUESTED);
+    ASSERT_EQ(CTestRenderManagerFlushAccess::ShadowPending(manager)->authorization.handle,
+              frame.handle);
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+    ASSERT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active);
+
+    manager.ResetPresentation();
+
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active);
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+    EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+    EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowRequiresRequalification(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+    const auto retainedPending = CTestRenderManagerFlushAccess::ShadowPending(manager);
+    ASSERT_TRUE(retainedPending)
+        << "reset may retain the logical REQUESTED predecessor while requalification is pending";
+    EXPECT_EQ(retainedPending->state, KODI::VIDEO::PendingOutputState::REQUESTED);
+    EXPECT_EQ(retainedPending->authorization.handle, frame.handle)
+        << "the retained request is still tied to its original frame, not a new authorization";
+  }
 }
 
 TEST(TestRenderManagerLifecycle, TimelineResetRejectsByOwnershipWithoutChangingLifecycleAuthority)
@@ -17117,6 +17714,9 @@ TEST(TestRenderManagerResources, DistinguishesLogicalAndBackendCapacity)
   EXPECT_EQ(CTestRenderManagerFlushAccess::ClassifySubmissionResult(
                 RendererSubmissionStatus::RETRY_LATER),
             CRenderManager::PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::ClassifySubmissionResult(
+                RendererSubmissionStatus::OPERATION_BUSY),
+            CRenderManager::PictureSubmissionResult::GRAPH_OPERATION_BUSY);
   EXPECT_EQ(CTestRenderManagerFlushAccess::ClassifySubmissionResult(
                 RendererSubmissionStatus::BACKEND_ERROR),
             CRenderManager::PictureSubmissionResult::BACKEND_REJECTED);
