@@ -69,7 +69,8 @@ uint16_t CoordinatorOperationCode(std::string_view operation) noexcept
       "adopt-existing-baseline", "mark-ready", "bind-runtime-output-target",
       "replace-cancelled-runtime-candidate", "discard-prepared-runtime-candidate",
       "begin-destructive-activation", "abort-destructive-activation", "record-previous-surface",
-      "fail-pending", "fail-destructive-activation", "restore-active", "fail-restoration"};
+      "fail-pending", "fail-destructive-activation", "restore-active", "fail-restoration",
+      "presented-gui-sdr-baseline-replacement"};
   for (std::size_t i = 0; i < std::size(operations); ++i)
   {
     if (operations[i] == operation)
@@ -1112,6 +1113,150 @@ OutputCoordinatorResult VideoOutputCoordinator::AdoptExistingOutputBaseline(
   LogStateMutation("adopt-existing-baseline", std::nullopt, "ADOPTED_BASELINE",
                    before, SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::ADOPTED_BASELINE, 0, *outputGeneration};
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::ReplacePresentedGuiSdrBaseline(
+    PresentationTargetUseCorrelation predecessor,
+    PresentationTargetUseCorrelation successor,
+    const VideoOutputContracts& contracts,
+    const OutputResourceTokens& resources)
+{
+  // Only semantic ownership changes here. The host independently committed exact
+  // physical PTA promotion from the successor's own PRESENTED acknowledgement.
+  // A prepared correlated activation or destructive candidate must not be displaced.
+  if (!m_active || !m_active->IsDrawable() || !m_active->targetUse ||
+      *m_active->targetUse != predecessor || m_preparedActivation ||
+      (m_pending && (m_pending->destructiveActivation ||
+                     (m_pending->state != PendingOutputState::REQUESTED &&
+                      m_pending->state != PendingOutputState::READY))))
+    return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
+
+  const auto& old = *m_active;
+  // A revoked correlated candidate can leave behind a plan after its prepared
+  // resource was discarded. It is no longer usable (pending is REQUESTED), but
+  // may coexist with the already-PRESENTED uncorrelated GUI-only successor.
+  // Do not discard any still-activatable or differently-owned plan.
+  const bool staleDiscardedPlan =
+      m_physicalActivationPlan && m_pending &&
+      m_pending->state == PendingOutputState::REQUESTED &&
+      !m_pending->destructiveActivation &&
+      m_physicalActivationPlan->correlation ==
+          Correlate(m_pending->transitionGeneration) &&
+      m_physicalActivationPlan->predecessorTargetUse == predecessor &&
+      m_physicalActivationPlan->predecessorOwnerIdentity == old.ownerIdentity &&
+      !IsPhysicalActivationPlanCurrent(*m_physicalActivationPlan);
+  if (m_physicalActivationPlan && !staleDiscardedPlan)
+    return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
+  const auto& oldOutput = predecessor.targetIdentity.output;
+  if (!predecessor.IsValid() || !successor.IsValid() || predecessor == successor ||
+      predecessor.targetGeneration == successor.targetGeneration ||
+      predecessor.targetIdentity != successor.targetIdentity ||
+      oldOutput.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      oldOutput.targetEncoding != OutputEncoding::SDR_BT709 ||
+      old.contracts.participants != OutputParticipantComposition::GUI_ONLY ||
+      old.contracts.videoRenderTargetRequired ||
+      contracts.participants != OutputParticipantComposition::GUI_ONLY ||
+      contracts.videoRenderTargetRequired || !ValidContracts(contracts) ||
+      !HasSameVideoOutputContracts(old.contracts, contracts))
+    return {OutputCoordinatorResultCode::INVALID_CONTRACT};
+
+  if (!resources.surface || !resources.surface->IsValid() ||
+      !resources.runtimeOutputTarget || !resources.runtimeOutputTarget->HasToken() ||
+      resources.metadata.state != OutputResourceRequirementState::NOT_REQUIRED ||
+      resources.target.state != OutputResourceRequirementState::NOT_REQUIRED ||
+      resources.gui.state != OutputResourceRequirementState::NOT_REQUIRED ||
+      resources.surface == resources.runtimeOutputTarget->token ||
+      resources.surface == old.resources.surface ||
+      (old.resources.runtimeOutputTarget &&
+       resources.runtimeOutputTarget->token == old.resources.runtimeOutputTarget->token))
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+
+  for (const auto& retiring : m_retiring)
+  {
+    if ((retiring.surface.token && resources.surface == retiring.surface.token) ||
+        (retiring.runtimeOutputTarget.token &&
+         resources.runtimeOutputTarget->token == retiring.runtimeOutputTarget.token))
+      return {OutputCoordinatorResultCode::DUPLICATE_RESOURCE_OWNERSHIP};
+  }
+
+  // Reserve before any mutation. All following operations move existing records
+  // and mint fresh coordinator tokens; they cannot lose the old owner's identity.
+  try
+  {
+    m_retiring.reserve(m_retiring.size() + 1);
+  }
+  catch (...)
+  {
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+  }
+  const auto generation = AllocateOutputGeneration();
+  const auto ownerIdentity = AllocateActiveOwnerIdentity();
+  if (!generation || !ownerIdentity)
+    return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED};
+
+  ActiveOutputRecord replacement;
+  replacement.outputGeneration = *generation;
+  replacement.transitionGeneration = 0;
+  replacement.targetUse = successor;
+  replacement.contracts = contracts;
+  replacement.resources = resources;
+  replacement.physicalAvailability = ActiveOutputRecord::PhysicalAvailability::DRAWABLE;
+  replacement.ownerIdentity = *ownerIdentity;
+  replacement.transitionProvenance.reset();
+
+  const auto before = SnapshotState(m_active, m_pending);
+  RetireResources(0, old.resources, old.outputGeneration, old.targetUse, old.ownerIdentity);
+  m_active = std::move(replacement);
+  if (staleDiscardedPlan)
+    m_physicalActivationPlan.reset();
+  LogStateMutation("presented-gui-sdr-baseline-replacement", std::nullopt,
+                   "ADOPTED_GUI_SDR_REPLACEMENT", before,
+                   SnapshotState(m_active, m_pending));
+  return {OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT, 0, *generation};
+}
+
+bool VideoOutputCoordinator::CompleteSupersededGuiSdrPending(
+    OutputTransitionCorrelation correlation,
+    PresentationTargetUseCorrelation presentedTarget) noexcept
+{
+  // This is not a physical activation or a generic pending reset. The observer
+  // supplies separate evidence that the exact candidate was cancelled and all
+  // its owner bindings became terminal. Verify the coordinator half again.
+  if (!correlation.IsValid() || !presentedTarget.IsValid() || !m_active ||
+      !m_active->IsDrawable() || m_active->transitionGeneration != 0 ||
+      m_active->transitionProvenance || m_active->targetUse != presentedTarget ||
+      !m_active->resources.surface || !m_active->resources.surface->IsValid() ||
+      !m_active->resources.runtimeOutputTarget ||
+      !m_active->resources.runtimeOutputTarget->HasToken() || !m_pending ||
+      Correlate(m_pending->transitionGeneration) != correlation ||
+      m_pending->state != PendingOutputState::REQUESTED ||
+      m_pending->destructiveActivation || m_preparedActivation || m_physicalActivationPlan ||
+      m_pending->preparedResources != OutputResourceTokens{} ||
+      m_pending->authorization.owner != OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST ||
+      !m_pending->authorization.runtimeOutputRequest ||
+      m_pending->authorization.runtimeOutputRequest->domain !=
+          KODI::WINDOWING::RuntimeOutputDomain::SDR ||
+      m_pending->authorization.runtimeOutputRequest->participants !=
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY ||
+      m_pending->authorization.targetUse != presentedTarget ||
+      m_active->contracts.participants != OutputParticipantComposition::GUI_ONLY ||
+      m_active->contracts.videoRenderTargetRequired ||
+      m_active->contracts.surface.encoding != OutputSurfaceEncoding::SDR ||
+      !HasSameVideoOutputContracts(m_active->contracts, m_pending->contracts))
+    return false;
+
+  // An outstanding coordinator resource retirement is not proof of a
+  // cancelled lease. Retain the transition if any resource still belongs to it.
+  if (std::any_of(m_retiring.begin(), m_retiring.end(), [&](const auto& record)
+                  { return record.retirementGeneration == correlation.transitionGeneration; }))
+    return false;
+
+  const auto before = SnapshotState(m_active, m_pending);
+  m_pending.reset();
+  LogStateMutation("complete-presented-gui-sdr-pending", correlation,
+                   "FULFILLED_BY_PRESENTED_BASELINE", before,
+                   SnapshotState(m_active, m_pending));
+  return true;
 }
 
 bool VideoOutputCoordinator::RequalifyActive() noexcept

@@ -56,6 +56,12 @@ public:
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult CloseActiveUseAdmission(
       PresentationTargetGeneration generation, const PresentationTargetIdentity& identity);
+  //! GUI_ONLY SDR replacement may close the exact physically ACTIVE predecessor's new-use
+  //! admission while its PREPARING successor holds the activation ticket. This is not physical
+  //! promotion: CommitActivation remains separately gated by exact PRESENTED feedback.
+  [[nodiscard]] PresentationTargetCoordinatorResult CloseActiveUseAdmissionForGuiSdrSuccessor(
+      const PresentationTargetActivationTicket& ticket,
+      const PresentationTargetIdentity& predecessorIdentity);
   [[nodiscard]] PresentationTargetCoordinatorResult MarkTerminal(
       PresentationTargetGeneration generation);
   //! Cancels only the exact PREPARING target; ACTIVE/RETIRING and replacement targets are untouched.

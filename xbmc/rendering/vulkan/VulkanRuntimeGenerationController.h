@@ -594,6 +594,21 @@ public:
   {
     return false;
   }
+  //! Commit an uncorrelated GUI_ONLY SDR successor only after its own PRESENTED feedback.
+  //! The exact retained SDR predecessor and shared native surface are required; this method
+  //! cannot be used for HDR, VIDEO_GUI, cross-surface or initial activations.
+  [[nodiscard]] virtual bool CommitPresentedGuiOnlySdrReplacement(
+      VulkanRuntimeBundle&,
+      VulkanRuntimeBundle&,
+      const HostActivationTicket&,
+      const KODI::VIDEO::PresentationTargetInstance&,
+      const VulkanRuntimeRealizationKey&,
+      const VulkanWaylandPresentationTargetIdentity&,
+      const VulkanWaylandPresentationTargetIdentity&,
+      const VulkanCompositionTargetIdentity&) noexcept
+  {
+    return false;
+  }
   //! Abandon only the pending physical activation after execution publication. Execution-current
   //! history and the last proven predecessor remain truthful; implementations consume the exact
   //! sealed coordinator/PTA/owner authorities in one prepared transaction.
@@ -758,6 +773,9 @@ public:
   {
     TRANSITION,
     INITIAL_NO_PREDECESSOR,
+    // No video/coordinator transition exists after playback stops, but an exact
+    // ACTIVE SDR predecessor still owns the surface. This is never INITIAL.
+    GUI_ONLY_SDR_REPLACEMENT,
   };
 
   struct FirstPresentationAuthority
@@ -812,6 +830,66 @@ public:
                initialNativeTarget->presentationGeneration == candidateTarget.generation.value &&
                initialNativeTarget->surface == candidateTarget.identity.surface &&
                initialNativeTarget->drawable == candidateTarget.identity.drawable &&
+               initialCompositionTarget && initialCompositionTarget->IsValid() &&
+               initialCompositionTarget->executionContext ==
+                   initialNativeTarget->executionContext;
+      }
+
+      if (provenance == FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT)
+      {
+        // Both the exact PTA predecessor and the candidate's native backing are retained.
+        // No output coordinator correlation is invented for a GUI-only SDR replacement.
+        return feedbackProvenanceIdentity != 0 && hostTicket.IsValid() &&
+               hostTicket.presentation && hostTicket.presentation->IsValid() &&
+               !hostTicket.presentation->reaffirmsActive &&
+               hostTicket.presentation->expectedActive && candidateRuntime.IsValid() &&
+               candidateTarget.IsStructurallyValid() &&
+               candidateTarget.lifecycle ==
+                   KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
+               candidateTarget.useAdmission ==
+                   KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+               candidateTarget.generation == hostTicket.presentation->generation &&
+               candidateTarget.identity == hostTicket.presentation->identity &&
+               candidateTarget.identity.output.surfaceEncoding ==
+                   KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+               candidateTarget.identity.output.targetEncoding ==
+                   KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+               predecessorTarget && predecessorTarget->IsStructurallyValid() &&
+               predecessorTarget->lifecycle ==
+                   KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+               predecessorTarget->useAdmission ==
+                   KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+               predecessorTarget->generation == *hostTicket.presentation->expectedActive &&
+               predecessorTarget->identity.output.surfaceEncoding ==
+                   KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+               predecessorTarget->identity.output.targetEncoding ==
+                   KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+               predecessorTarget->identity.surface == candidateTarget.identity.surface &&
+               predecessorTarget->identity.drawable == candidateTarget.identity.drawable &&
+               predecessorTarget->generation != candidateTarget.generation &&
+               predecessorBacking == PredecessorBackingDisposition::PRESERVED &&
+               !predecessorRetiredTarget && preservedPredecessorBacking &&
+               preservedPredecessorBacking->IsValid() &&
+               preservedPredecessorBacking->successorRuntime == candidateRuntime &&
+               preservedPredecessorBacking->predecessorNativeTarget.surface ==
+                   predecessorTarget->identity.surface &&
+               preservedPredecessorBacking->predecessorNativeTarget.drawable ==
+                   predecessorTarget->identity.drawable &&
+               preservedPredecessorBacking->successorNativeTarget.surface ==
+                   candidateTarget.identity.surface &&
+               preservedPredecessorBacking->successorNativeTarget.drawable ==
+                   candidateTarget.identity.drawable &&
+               preservedPredecessorBacking->predecessorNativeTarget.presentationGeneration ==
+                   predecessorTarget->generation.value &&
+               preservedPredecessorBacking->successorNativeTarget.presentationGeneration ==
+                   candidateTarget.generation.value &&
+               !plan.IsValid() && !reservation.IsValid() &&
+               !runtimeOutputCandidateScope && !videoOutputActivationAuthority &&
+               initialRealization && initialRealization->IsValid() &&
+               initialRealization->surface == candidateTarget.identity.surface &&
+               initialRealization->drawable == candidateTarget.identity.drawable &&
+               initialNativeTarget && initialNativeTarget->IsValid() &&
+               *initialNativeTarget == preservedPredecessorBacking->successorNativeTarget &&
                initialRealization->physicalDevice ==
                    initialNativeTarget->executionContext.physicalDevice &&
                initialCompositionTarget && initialCompositionTarget->IsValid() &&

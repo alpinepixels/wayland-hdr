@@ -13102,6 +13102,123 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
   return true;
 }
 
+bool CWinSystemWaylandVulkan::CommitPresentedGuiOnlySdrReplacement(
+    VulkanRuntimeBundle& candidate,
+    VulkanRuntimeBundle& predecessor,
+    const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+    const KODI::VIDEO::PresentationTargetInstance& predecessorTarget,
+    const VulkanRuntimeRealizationKey& realization,
+    const VulkanWaylandPresentationTargetIdentity& predecessorNative,
+    const VulkanWaylandPresentationTargetIdentity& successorNative,
+    const VulkanCompositionTargetIdentity& compositionTarget) noexcept
+{
+  using namespace KODI::VIDEO;
+  const auto reject = [](const char* reason) {
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGERROR,
+        "PHYSICAL_PROMOTION phase=GUI_SDR_REPLACEMENT result=REJECTED reason={}", reason);
+    return false;
+  };
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController || !hostTicket.IsValid() ||
+      hostTicket.candidate != &candidate || !hostTicket.presentation ||
+      !hostTicket.presentation->IsValid() ||
+      hostTicket.presentation->reaffirmsActive ||
+      hostTicket.presentation->expectedActive != predecessorTarget.generation ||
+      !IsPresentationActivationCurrent(*hostTicket.presentation))
+    return reject("ACTIVATION_TICKET_STALE");
+
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  if (!targets.active || targets.active->identity != predecessorTarget.identity ||
+      targets.active->generation != predecessorTarget.generation ||
+      targets.active->lifecycle != predecessorTarget.lifecycle ||
+      targets.active->useAdmission != predecessorTarget.useAdmission ||
+      predecessorTarget.lifecycle != PresentationTargetLifecycle::ACTIVE ||
+      predecessorTarget.useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      !targets.preparing || targets.retiring ||
+      targets.preparing->generation != hostTicket.presentation->generation ||
+      targets.preparing->identity != hostTicket.presentation->identity ||
+      targets.preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
+      targets.preparing->useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      predecessorTarget.identity.surface != targets.preparing->identity.surface ||
+      predecessorTarget.identity.drawable != targets.preparing->identity.drawable ||
+      predecessorTarget.generation == targets.preparing->generation)
+    return reject("ACTIVE_PREPARING_PTA_ROLES_UNMATCHED");
+
+  const auto* const prior = predecessor.WaylandTarget();
+  const auto* const next = candidate.WaylandTarget();
+  const auto* const composition = candidate.CompositionGraph();
+  const auto preparedComposition = composition ? composition->ObserveTargetPreparation()
+                                               : std::nullopt;
+  const auto& candidatePolicy = candidate.OutputPolicy();
+  const auto& predecessorPolicy = predecessor.OutputPolicy();
+  // No video transport or HDR contract can enter this uncorrelated replacement route.
+  const auto request = candidate.RuntimeOutputRequestProvenance();
+  if (!candidate.IsActive() || m_runtimeController->CurrentExecutionRuntime() != &candidate ||
+      m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+          predecessorTarget.generation, predecessorTarget.identity) != &predecessor ||
+      !request || !request->IsValid() ||
+      request->domain != KODI::WINDOWING::RuntimeOutputDomain::SDR ||
+      request->participants != KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY ||
+      candidate.VideoGraph() || candidate.IsVideoFrameExpected() || candidate.PqOutputContract() ||
+      candidate.OutputTransitionProvenance() || !candidatePolicy || !predecessorPolicy ||
+      candidatePolicy->encoding != OutputSurfaceEncoding::SDR ||
+      predecessorPolicy->encoding != OutputSurfaceEncoding::SDR ||
+      targets.preparing->identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      predecessorTarget.identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      targets.preparing->identity.output.targetEncoding != OutputEncoding::SDR_BT709 ||
+      predecessorTarget.identity.output.targetEncoding != OutputEncoding::SDR_BT709 ||
+      !candidate.RealizationKey() || *candidate.RealizationKey() != realization ||
+      candidate.OutputPresentationTargetIdentity() != targets.preparing->identity ||
+      candidate.OutputPresentationTargetGeneration() != targets.preparing->generation.value ||
+      predecessor.OutputPresentationTargetIdentity() != predecessorTarget.identity ||
+      predecessor.OutputPresentationTargetGeneration() != predecessorTarget.generation.value ||
+      !prior || !next || !prior->Target().IsReady() || !next->Target().IsReady() ||
+      prior->Target().Identity() != predecessorNative ||
+      next->Target().Identity() != successorNative ||
+      !prior->SurfaceDomain() || prior->SurfaceDomain() != next->SurfaceDomain() ||
+      !prior->SurfaceDomain()->IsValid() ||
+      prior->SurfaceDomain()->SurfaceIdentity() != predecessorTarget.identity.surface ||
+      predecessorNative.surface != successorNative.surface ||
+      predecessorNative.drawable != successorNative.drawable ||
+      predecessorNative.presentationGeneration != predecessorTarget.generation.value ||
+      successorNative.presentationGeneration != targets.preparing->generation.value ||
+      predecessorNative.swapchainGeneration == successorNative.swapchainGeneration ||
+      !preparedComposition || !preparedComposition->IsValid() ||
+      preparedComposition->target != compositionTarget ||
+      preparedComposition->executionContext != successorNative.executionContext)
+    return reject("EXACT_SDR_RUNTIME_AND_NATIVE_PREDECESSOR_PROOF_MISSING");
+
+  // Only this exact candidate's compositor PRESENTED feedback reaches the callback. Until now
+  // the old SDR target has remained physical ACTIVE and its backing runtime is retained.
+  if (GetPresentationTargetAuthority().CommitActivation(*hostTicket.presentation) !=
+      PresentationTargetCoordinatorResult::ACCEPTED)
+    return reject("PTA_PRESENTED_COMMIT_REJECTED");
+
+  const PresentationTargetUseCorrelation predecessorUse{predecessorTarget.generation,
+                                                         predecessorTarget.identity};
+  const auto facts = PublishActiveOutputPreparationFacts(candidate, &predecessorUse);
+  m_claimedFirstPresentationAuthority.reset();
+  if (facts != OutputPreparationFactsStatus::READY)
+  {
+    CLog::Log(LOGFATAL,
+              "PHYSICAL_PROMOTION GUI SDR successor PRESENTED but active output facts "
+              "were not published status={}; requesting shutdown",
+              static_cast<int>(facts));
+    m_runtimeController->RequestShutdown();
+  }
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "PHYSICAL_PROMOTION phase=GUI_SDR_REPLACEMENT result=COMPLETE "
+      "predecessorOwner={} predecessorPta={} candidateOwner={} candidatePta={} "
+      "outputFacts={}",
+      predecessor.OwnerInstanceIdentity().value, predecessorTarget.generation.value,
+      candidate.OwnerInstanceIdentity().value, hostTicket.presentation->generation.value,
+      facts == OutputPreparationFactsStatus::READY ? "READY" : "UNAVAILABLE_FAIL_CLOSED");
+  if (facts == OutputPreparationFactsStatus::READY)
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_OUTPUT_PREPARATION_READY);
+  return true;
+}
+
 bool CWinSystemWaylandVulkan::CommitPresentedInitialOutputActivation(
     VulkanRuntimeBundle& candidate,
     const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
@@ -13193,6 +13310,50 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
     const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope) noexcept
 {
   using namespace KODI::VIDEO;
+  // A GUI-only SDR successor has no video-output coordinator reservation. The usual
+  // correlated abandonment path cannot consume it, including during Alt+F4 shutdown.
+  // Abandon only the exact never-presented PREPARING target after feedback has been
+  // cancelled or resolved; the already presented SDR predecessor remains ACTIVE.
+  if (CheckRuntimeOwnerThread() && m_runtimeController && !reservation.IsValid() &&
+      !runtimeOutputScope && hostTicket.IsValid() && hostTicket.presentation &&
+      hostTicket.candidate == &candidate)
+  {
+    const auto pending = m_runtimeController->PendingFirstPresentationAuthority();
+    const auto targets = GetPresentationTargetAuthority().Snapshot();
+    if (pending &&
+        pending->provenance == VulkanRuntimeGenerationController::FirstPresentationProvenance::
+                                   GUI_ONLY_SDR_REPLACEMENT &&
+        pending->hostTicket == hostTicket && pending->predecessorTarget &&
+        m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*pending) &&
+        targets.active && targets.preparing && !targets.retiring &&
+        targets.active->generation == pending->predecessorTarget->generation &&
+        targets.active->identity == pending->predecessorTarget->identity &&
+        targets.preparing->generation == pending->candidateTarget.generation &&
+        targets.preparing->identity == pending->candidateTarget.identity &&
+        GetPresentationTargetAuthority().AbandonActivation(*hostTicket.presentation) ==
+            PresentationTargetCoordinatorResult::ACCEPTED)
+    {
+      if (m_claimedFirstPresentationAuthority &&
+          m_claimedFirstPresentationAuthority->feedbackProvenanceIdentity ==
+              pending->feedbackProvenanceIdentity)
+      {
+        const VulkanFirstCandidateSdrBinding binding{
+            pending->hostTicket.value, pending->feedbackProvenanceIdentity,
+            pending->candidateRuntime, pending->candidateTarget};
+        static_cast<void>(candidate.CancelFirstCandidateGuiOnlySdr(binding));
+      }
+      m_claimedFirstPresentationAuthority.reset();
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "PHYSICAL_ACTIVATION_ABANDON phase=GUI_SDR_REPLACEMENT result=COMPLETE "
+          "predecessorPta={} abandonedPta={} predecessorPreserved=true",
+          pending->predecessorTarget->generation.value,
+          pending->candidateTarget.generation.value);
+      return OutputActivationCommitGateResult::COMMITTED;
+    }
+    return OutputActivationCommitGateResult::STALE;
+  }
+
   if (!CheckRuntimeOwnerThread() || !m_runtimeController || !reservation.IsValid() ||
       !hostTicket.IsValid() || !hostTicket.presentation || !runtimeOutputScope ||
       !runtimeOutputScope->IsValid() || hostTicket.candidate != &candidate ||
@@ -13319,6 +13480,85 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
   const bool ownerThread = CheckRuntimeOwnerThread();
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
   const auto request = candidate.RuntimeOutputRequestProvenance();
+
+  // A GUI_ONLY SDR successor does not have an output-coordinator transition reservation, so
+  // it never enters PrepareOutputActivation(), which closes the predecessor's PTA use lane for
+  // VIDEO_GUI transitions. The predecessor is still physically ACTIVE after this execution
+  // commit; close only its *new-use admission*, with exact current ticket, runtime, SDR output
+  // and shared surface-domain proof. Do not CommitActivation here: only exact PRESENTED
+  // feedback may promote PREPARING and retire the physically presented predecessor.
+  const auto* const predecessorWayland = predecessor ? predecessor->WaylandTarget() : nullptr;
+  const auto* const successorWayland = candidate.WaylandTarget();
+  const auto predecessorDomain = predecessorWayland ? predecessorWayland->SurfaceDomain() : nullptr;
+  const auto successorDomain = successorWayland ? successorWayland->SurfaceDomain() : nullptr;
+  const bool exactGuiSdrPredecessorUseClosure =
+      ownerThread && predecessor && predecessor != &candidate && predecessor->IsLocallyQuiescent() &&
+      m_runtimeController && m_runtimeController->CurrentExecutionRuntime() == &candidate &&
+      !reservation.IsValid() && request && request->IsValid() &&
+      request->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+      request->participants == KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      !candidate.OutputTransitionProvenance() && !candidate.VideoGraph() &&
+      !candidate.IsVideoFrameExpected() && !candidate.PqOutputContract() &&
+      candidate.OutputPolicy() &&
+      candidate.OutputPolicy()->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      predecessor->OutputPolicy() &&
+      predecessor->OutputPolicy()->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      hostTicket.candidate == &candidate && hostTicket.presentation &&
+      GetPresentationTargetAuthority().IsActivationTicketCurrent(*hostTicket.presentation) &&
+      !hostTicket.presentation->reaffirmsActive && presentation.active &&
+      presentation.preparing && !presentation.retiring &&
+      presentation.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+      presentation.preparing->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
+      presentation.preparing->useAdmission == KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+      hostTicket.presentation->expectedActive == presentation.active->generation &&
+      hostTicket.presentation->generation == presentation.preparing->generation &&
+      hostTicket.presentation->identity == presentation.preparing->identity &&
+      candidate.OutputPresentationTargetGeneration() == presentation.preparing->generation.value &&
+      candidate.OutputPresentationTargetIdentity() == presentation.preparing->identity &&
+      predecessor->OutputPresentationTargetGeneration() == presentation.active->generation.value &&
+      predecessor->OutputPresentationTargetIdentity() == presentation.active->identity &&
+      presentation.active->identity.output.surfaceEncoding ==
+          KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      presentation.preparing->identity.output.surfaceEncoding ==
+          KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      presentation.active->identity.output.targetEncoding ==
+          KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+      presentation.preparing->identity.output.targetEncoding ==
+          KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+      presentation.active->identity.surface == presentation.preparing->identity.surface &&
+      presentation.active->identity.drawable == presentation.preparing->identity.drawable &&
+      presentation.active->generation != presentation.preparing->generation &&
+      predecessorWayland && successorWayland && predecessorWayland->Target().IsReady() &&
+      successorWayland->Target().IsReady() &&
+      predecessorWayland->Target().Identity().presentationGeneration ==
+          presentation.active->generation.value &&
+      predecessorWayland->Target().Identity().surface == presentation.active->identity.surface &&
+      predecessorWayland->Target().Identity().drawable == presentation.active->identity.drawable &&
+      successorWayland->Target().Identity().presentationGeneration ==
+          presentation.preparing->generation.value &&
+      successorWayland->Target().Identity().surface == presentation.preparing->identity.surface &&
+      successorWayland->Target().Identity().drawable == presentation.preparing->identity.drawable &&
+      predecessorDomain && successorDomain &&
+      predecessorDomain == successorDomain && predecessorDomain->IsValid() &&
+      predecessorDomain->SurfaceIdentity() == presentation.active->identity.surface &&
+      predecessorDomain->ExecutionContext() == successorDomain->ExecutionContext();
+  if (exactGuiSdrPredecessorUseClosure)
+  {
+    // The exact successor PTA ticket is still held here. Generic CloseActiveUseAdmission()
+    // rejects all outstanding tickets with SLOT_OCCUPIED, so use the ticket-bound SDR-only
+    // operation rather than cancelling the ticket or bypassing physical PRESENTED proof.
+    const auto result = GetPresentationTargetAuthority().CloseActiveUseAdmissionForGuiSdrSuccessor(
+        *hostTicket.presentation, presentation.active->identity);
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        result == KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED ? LOGINFO
+                                                                             : LOGWARNING,
+        "VULKAN-GUI-SDR-REPLACEMENT-PREDECESSOR-USE result={} predecessorOwner={} "
+        "predecessorPta={} successorOwner={} successorPta={} physicalPromotion=DEFERRED",
+        static_cast<int>(result), predecessor->OwnerInstanceIdentity().value,
+        presentation.active->generation.value, candidate.OwnerInstanceIdentity().value,
+        presentation.preparing->generation.value);
+  }
+
   if (ownerThread && !reservation.IsValid() && hostTicket.presentation &&
       !hostTicket.presentation->reaffirmsActive &&
       !hostTicket.presentation->expectedActive && presentation.preparing &&
@@ -14449,7 +14689,8 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateFrameCurrent(
 
 CWinSystemWaylandVulkan::OutputPreparationFactsStatus
 CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
-    const VulkanRuntimeBundle& runtime) noexcept
+    const VulkanRuntimeBundle& runtime,
+    const KODI::VIDEO::PresentationTargetUseCorrelation* presentedGuiSdrPredecessor) noexcept
 {
   using namespace KODI::VIDEO;
 

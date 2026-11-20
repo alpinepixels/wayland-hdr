@@ -334,6 +334,16 @@ public:
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& nativeTarget,
       const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
       noexcept override;
+  [[nodiscard]] bool CommitPresentedGuiOnlySdrReplacement(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+      const KODI::VIDEO::PresentationTargetInstance& predecessorTarget,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& predecessorNative,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& successorNative,
+      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      noexcept override;
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult
   AbandonPostExecutionPhysicalActivation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
@@ -517,7 +527,8 @@ private:
     }
   };
   [[nodiscard]] OutputPreparationFactsStatus PublishActiveOutputPreparationFacts(
-      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::VIDEO::PresentationTargetUseCorrelation* presentedGuiSdrPredecessor = nullptr) noexcept;
   void RetireActiveOutputPreparationFacts(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   [[nodiscard]] std::optional<

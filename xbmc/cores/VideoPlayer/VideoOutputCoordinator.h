@@ -417,6 +417,7 @@ enum class OutputCoordinatorResultCode
   DUPLICATE_RESOURCE_OWNERSHIP,
   GENERATION_EXHAUSTED,
   TRANSITION_IN_PROGRESS,
+  ADOPTED_GUI_SDR_REPLACEMENT,
 };
 
 enum class PhysicalActivationPlanRejection
@@ -641,6 +642,18 @@ public:
       PresentationTargetUseCorrelation targetUse,
       const VideoOutputContracts& contracts,
       const OutputResourceTokens& resources);
+  // Semantic mirror of an already-PRESENTED GUI-only SDR PTA replacement. Unlike
+  // startup adoption this preserves the old active output in normal retirement.
+  [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiSdrBaseline(
+      PresentationTargetUseCorrelation predecessor,
+      PresentationTargetUseCorrelation successor,
+      const VideoOutputContracts& contracts,
+      const OutputResourceTokens& resources);
+  //! Consumes only the discarded GUI-only SDR request already fulfilled by an exact
+  //! physically presented C4 baseline. Never revokes an activatable or different request.
+  [[nodiscard]] bool CompleteSupersededGuiSdrPending(
+      OutputTransitionCorrelation correlation,
+      PresentationTargetUseCorrelation presentedTarget) noexcept;
   //! Cancel only unpublished transition state while retaining the exact drawable active tuple and
   //! existing retiring resources. Used for logical requalification, not physical invalidation.
   [[nodiscard]] bool RequalifyActive() noexcept;

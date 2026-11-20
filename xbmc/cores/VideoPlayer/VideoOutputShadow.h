@@ -379,6 +379,23 @@ struct OutputExistingPhysicalBaselineFacts
   }
 };
 
+// The exact old physical output whose PTA role has already moved to RETIRING after
+// the new GUI-only SDR swapchain received its own PRESENTED acknowledgement. This
+// is a narrow semantic-replacement input, not a video-output transition ticket.
+struct OutputPresentedGuiSdrPredecessor
+{
+  PresentationTargetUseCorrelation targetUse;
+  OutputOwnerInstanceIdentity runtimeOwner;
+  uint64_t runtimeGeneration{0};
+  uint64_t swapchainGeneration{0};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return targetUse.IsValid() && runtimeOwner.IsValid() && runtimeGeneration != 0 &&
+           swapchainGeneration != 0;
+  }
+};
+
 enum class CurrentOutputMailboxResult
 {
   PUBLISHED,
@@ -770,6 +787,12 @@ public:
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
       const OutputExistingPhysicalBaselineFacts& facts,
       const VideoOutputContracts& contracts) noexcept;
+  // Called only for the exact GUI-only SDR predecessor -> successor handoff after
+  // successor PRESENTED. Old physical tokens enter normal owner retirement.
+  [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiSdrReplacement(
+      const OutputPresentedGuiSdrPredecessor& predecessor,
+      const OutputExistingPhysicalBaselineFacts& successor,
+      const VideoOutputContracts& contracts) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginCoordinatorDestructiveActivation(
       OutputTransitionCorrelation correlation);
   [[nodiscard]] OutputCoordinatorResult BeginCoordinatorDestructiveActivation(
@@ -900,6 +923,7 @@ private:
   [[nodiscard]] bool MetadataPhysicalPreparationMatchesActive(
       const OutputImageDescriptionPreparation& requested) const noexcept;
   void MarkCorrelationBindingsRetiring(OutputTransitionCorrelation correlation) noexcept;
+  void TryCompletePresentedGuiSdrPending() noexcept;
   void BumpOwnerBindingRevision() noexcept;
   void CommitCoordinatorActivationAfterValidation() noexcept;
   void CommitOwnerBindingPromotionAfterValidation(
@@ -910,6 +934,20 @@ private:
   VideoOutputCoordinator m_coordinator;
   std::optional<OutputPresentationAuthorization> m_authorization;
   std::optional<CurrentOutputAuthorizationCommand> m_currentCommand;
+  // Exact evidence from CancelRuntimeOutputOwnersCandidate, not a guess from
+  // REQUESTED state. Never reused for a subsequent candidate or correlation.
+  struct CancelledRuntimeCandidate
+  {
+    OutputTransitionCorrelation correlation;
+    OutputOwnerInstanceIdentity owner;
+  };
+  std::optional<CancelledRuntimeCandidate> m_cancelledRuntimeCandidate;
+  struct PresentedGuiSdrCompletion
+  {
+    PresentationTargetUseCorrelation target;
+    OutputActiveOwnerIdentity activeOwner;
+  };
+  std::optional<PresentedGuiSdrCompletion> m_presentedGuiSdrCompletion;
   std::vector<OutputOwnerResourceBinding> m_ownerBindings;
   uint64_t m_ownerBindingRevision{1};
   uint64_t m_qualificationGeneration{1};
@@ -1023,6 +1061,10 @@ public:
       const OutputCoordinatorActivationReservation& reservation) noexcept;
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
       const OutputExistingPhysicalBaselineFacts& facts,
+      const VideoOutputContracts& contracts);
+  [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiSdrReplacement(
+      const OutputPresentedGuiSdrPredecessor& predecessor,
+      const OutputExistingPhysicalBaselineFacts& successor,
       const VideoOutputContracts& contracts);
   //! Called only after final window destruction closes owner admission. Binds the exact active
   //! runtime to the coordinator's retirement record before native owner completion begins.

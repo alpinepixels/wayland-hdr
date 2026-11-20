@@ -2676,3 +2676,81 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   result.bundle.reset();
   g_videoGraphAttachState = nullptr;
 }
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       GuiOnlySdrReplacementFirstPresentationRequiresExactPreservedPredecessor)
+{
+  using Controller = VulkanRuntimeGenerationController;
+  using namespace KODI::VIDEO;
+  const KODI::RENDERING::GraphicsExecutionContextIdentity context{
+      KODI::RENDERING::GraphicsBackendType::VULKAN,
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{1}, 4};
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface{7};
+  const KODI::WINDOWING::PresentationDrawableGeneration drawable{3};
+  const PresentationTargetOutputProjection sdr{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto alpha = BuildPresentationTargetFormatAlphaRequirements(sdr);
+  ASSERT_TRUE(alpha);
+  const auto identity = BuildPresentationTargetIdentity(surface, drawable, sdr, *alpha);
+  ASSERT_TRUE(identity);
+
+  const PresentationTargetInstance predecessor{
+      *identity, {11}, PresentationTargetLifecycle::ACTIVE,
+      PresentationTargetUseAdmission::CLOSED};
+  const PresentationTargetInstance successor{
+      *identity, {12}, PresentationTargetLifecycle::PREPARING,
+      PresentationTargetUseAdmission::CLOSED};
+  const VulkanWaylandPresentationTargetIdentity priorNative{surface, drawable, 11, 20, context};
+  const VulkanWaylandPresentationTargetIdentity nextNative{surface, drawable, 12, 21, context};
+
+  Controller::FirstPresentationAuthority authority;
+  authority.provenance = Controller::FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT;
+  authority.feedbackProvenanceIdentity = 8;
+  // This structural test never dereferences the ticket's runtime pointer.
+  authority.hostTicket = {1, reinterpret_cast<VulkanRuntimeBundle*>(0x1),
+                          PresentationTargetActivationTicket{PresentationTargetGeneration{12}, *identity,
+                                                             PresentationTargetGeneration{11},
+                                                             9, false}};
+  authority.candidateRuntime = {OutputOwnerInstanceIdentity{32}, 42};
+  authority.candidateTarget = successor;
+  authority.predecessorTarget = predecessor;
+  authority.predecessorBacking = Controller::PredecessorBackingDisposition::PRESERVED;
+  authority.preservedPredecessorBacking = Controller::PreservedPredecessorBackingEvidence{
+      {OutputOwnerInstanceIdentity{31}, 41}, authority.candidateRuntime, priorNative,
+      nextNative, surface, true};
+  authority.initialRealization =
+      VulkanRuntimeRealizationKey{surface, KODI::WINDOWING::PresentationGeneration{2}, drawable,
+                                  context.physicalDevice};
+  authority.initialNativeTarget = nextNative;
+  authority.initialCompositionTarget = VulkanCompositionTargetIdentity{1, 0, 1, 1, 1, context};
+  ASSERT_TRUE(authority.IsValid());
+
+  auto wrong = authority;
+  wrong.hostTicket.presentation->expectedActive.reset();
+  EXPECT_FALSE(wrong.IsValid()) << "replacement requires actual previous ACTIVE PTA";
+  wrong = authority;
+  wrong.predecessorTarget->lifecycle = PresentationTargetLifecycle::RETIRING;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = authority;
+  wrong.predecessorTarget->identity.output.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  EXPECT_FALSE(wrong.IsValid()) << "HDR predecessors cannot enter SDR GUI-only handoff";
+  wrong = authority;
+  wrong.candidateTarget.identity.output.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = authority;
+  wrong.candidateTarget.generation.value++;
+  EXPECT_FALSE(wrong.IsValid()) << "stale successor PTA must not inherit presentation proof";
+  wrong = authority;
+  wrong.preservedPredecessorBacking->predecessorNativeTarget.swapchainGeneration = 21;
+  EXPECT_FALSE(wrong.IsValid()) << "one swapchain cannot be both predecessor and successor";
+  wrong = authority;
+  wrong.preservedPredecessorBacking->sharedSurfaceDomain = false;
+  EXPECT_FALSE(wrong.IsValid()) << "replacement requires the exact same native surface";
+  wrong = authority;
+  wrong.runtimeOutputCandidateScope.emplace();
+  EXPECT_FALSE(wrong.IsValid()) << "a video transition must use the existing correlated path";
+  wrong = authority;
+  wrong.feedbackProvenanceIdentity = 0;
+  EXPECT_FALSE(wrong.IsValid()) << "no presentation without independent feedback authority";
+}

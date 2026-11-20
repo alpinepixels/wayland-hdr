@@ -593,7 +593,13 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersC
                                OutputOwnerBindingLifecycle::PREPARED});
   }
   if (surfaceToken || targetToken)
+  {
     BumpOwnerBindingRevision();
+    // A new candidate under the same request revokes the cancellation proof.
+    if (m_cancelledRuntimeCandidate &&
+        m_cancelledRuntimeCandidate->correlation == correlation)
+      m_cancelledRuntimeCandidate.reset();
+  }
   if (directGuiOwner && !guiAlreadyBound)
   {
     const auto status = ReportGuiOwnerReady(correlation, directGuiOwner);
@@ -663,7 +669,13 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::CancelRuntimeOutputOwnersCan
     changed = true;
   }
   if (changed)
+  {
     BumpOwnerBindingRevision();
+    const auto& after = m_coordinator.GetPending();
+    if (after && after->state == PendingOutputState::REQUESTED &&
+        m_coordinator.Correlate(after->transitionGeneration) == correlation)
+      m_cancelledRuntimeCandidate = CancelledRuntimeCandidate{correlation, ownerIdentity};
+  }
   return OutputOwnerBindingStatus::BOUND;
 }
 
@@ -1267,6 +1279,58 @@ std::vector<OutputOwnerResourceBinding> VideoOutputShadowObserver::OwnerBindings
       bindings.emplace_back(binding);
   }
   return bindings;
+}
+
+OutputOwnerBindingStatus VideoOutputShadowObserver::CancelAbandonedGuiCandidateBinding(
+    OutputTransitionCorrelation correlation,
+    OutputOwnerInstanceIdentity owner,
+    GuiCompositeResourceIdentity resource,
+    OutputResourceToken token) noexcept
+{
+  if (!correlation.IsValid() || !owner.IsValid() || !resource.IsValid() ||
+      resource.ownerInstanceIdentity != owner || !token.IsValid())
+    return OutputOwnerBindingStatus::INVALID;
+
+  auto match = m_ownerBindings.end();
+  for (auto it = m_ownerBindings.begin(); it != m_ownerBindings.end(); ++it)
+  {
+    if (it->correlation != correlation ||
+        it->kind != OutputResourceKind::GUI_COMPOSITE ||
+        it->requirement.token != token)
+      continue;
+    if (match != m_ownerBindings.end())
+      return OutputOwnerBindingStatus::CONFLICT;
+    match = it;
+  }
+  if (match == m_ownerBindings.end())
+    return OutputOwnerBindingStatus::STALE_TRANSITION;
+  if (match->lifecycle != OutputOwnerBindingLifecycle::PENDING ||
+      match->currentOwner.IsValid() ||
+      match->ownerInstanceIdentity != owner ||
+      match->creationOwnerInstanceIdentity != owner ||
+      match->ownerResourceGeneration != resource.generation ||
+      !match->requirement.HasToken())
+    return OutputOwnerBindingStatus::INVALID;
+
+  // Never cancel a GUI resource still referenced by a current output owner,
+  // pending preparation or physical retirement obligation. The coordinator's
+  // DiscardPreparedRuntimeCandidate clears the pending prepared resources; it
+  // does not by itself complete this separately published GUI token.
+  const auto& active = m_coordinator.GetActive();
+  const auto& pending = m_coordinator.GetPending();
+  if ((active && active->resources.gui.token == token) ||
+      (pending && pending->preparedResources.gui.token == token))
+    return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+  for (const auto& retiring : m_coordinator.GetRetiring())
+  {
+    if (retiring.gui.token == token)
+      return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+  }
+
+  match->lifecycle = OutputOwnerBindingLifecycle::TERMINAL;
+  BumpOwnerBindingRevision();
+  TryCompletePresentedGuiSdrPending();
+  return OutputOwnerBindingStatus::BOUND;
 }
 
 OutputOwnerBindingStatus VideoOutputShadowObserver::MarkOwnerBindingsActive(
@@ -2590,6 +2654,167 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptExistingPhysicalBaseline
   return adopted;
 }
 
+void VideoOutputShadowObserver::TryCompletePresentedGuiSdrPending() noexcept
+{
+  const auto& pending = m_coordinator.GetPending();
+  const auto& active = m_coordinator.GetActive();
+  const auto correlation = pending ? m_coordinator.Correlate(pending->transitionGeneration)
+                                   : std::nullopt;
+  if (!m_presentedGuiSdrCompletion || !m_cancelledRuntimeCandidate || !pending ||
+      !active || !correlation ||
+      active->ownerIdentity != m_presentedGuiSdrCompletion->activeOwner ||
+      active->targetUse != m_presentedGuiSdrCompletion->target ||
+      m_cancelledRuntimeCandidate->correlation != *correlation ||
+      !m_currentCommand || !m_currentCommand->runtimeOutputCandidateScope ||
+      m_currentCommand->authorization.owner != OutputAuthorizationOwner::RUNTIME_OUTPUT_REQUEST ||
+      m_currentCommand->authorization.targetUse != pending->authorization.targetUse ||
+      m_currentCommand->authorization.runtimeOutputRequest !=
+          pending->authorization.runtimeOutputRequest ||
+      m_currentCommand->runtimeOutputCandidateScope->runtimeCandidateOwner !=
+          m_cancelledRuntimeCandidate->owner)
+    return;
+
+  // All owner obligations under the cancelled correlation must be terminal.
+  // A later runtime candidate (or a GUI binding still waiting on retirement)
+  // keeps the request live; no broad reset or forced retirement is permitted.
+  if (std::any_of(m_ownerBindings.begin(), m_ownerBindings.end(), [&](const auto& binding)
+      {
+        return binding.correlation == *correlation &&
+               binding.lifecycle != OutputOwnerBindingLifecycle::TERMINAL;
+      }) ||
+      !m_coordinator.CompleteSupersededGuiSdrPending(
+          *correlation, m_presentedGuiSdrCompletion->target))
+    return;
+
+  CLog::Log(LOGINFO,
+            "OUTPUT-COORDINATOR-MUTATION operation=completed-gui-sdr-request "
+            "result=FULFILLED_BY_PRESENTED_BASELINE correlation={}:{} cancelledOwner={} "
+            "presentedTarget={}",
+            correlation->coordinatorLifetimeIdentity.value,
+            correlation->transitionGeneration, m_cancelledRuntimeCandidate->owner.value,
+            m_presentedGuiSdrCompletion->target.targetGeneration.value);
+  m_currentCommand.reset();
+  m_authorization.reset();
+  m_cancelledRuntimeCandidate.reset();
+  m_presentedGuiSdrCompletion.reset();
+}
+
+OutputCoordinatorResult VideoOutputShadowObserver::AdoptPresentedGuiSdrReplacement(
+    const OutputPresentedGuiSdrPredecessor& predecessor,
+    const OutputExistingPhysicalBaselineFacts& successor,
+    const VideoOutputContracts& contracts) noexcept
+{
+  if (!predecessor.IsValid() || !successor.IsValid() ||
+      predecessor.runtimeOwner == successor.runtimeOwner ||
+      predecessor.swapchainGeneration == successor.swapchainGeneration ||
+      predecessor.targetUse.targetIdentity != successor.targetUse.targetIdentity ||
+      predecessor.targetUse.targetGeneration == successor.targetUse.targetGeneration ||
+      contracts.surface.encoding != OutputSurfaceEncoding::SDR ||
+      contracts.surface.encoding != successor.surface.encoding ||
+      contracts.surface.channelDepth != successor.surface.channelDepth ||
+      contracts.surface.range != successor.surface.range)
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+
+  const auto& active = m_coordinator.GetActive();
+  if (!active || !active->IsDrawable() || active->targetUse != predecessor.targetUse ||
+      !active->resources.surface || !active->resources.runtimeOutputTarget ||
+      !active->resources.runtimeOutputTarget->HasToken())
+    return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
+  const auto oldOwner = active->ownerIdentity;
+  const auto oldSurface = *active->resources.surface;
+  const auto oldRuntimeTarget = *active->resources.runtimeOutputTarget->token;
+  const auto bindings = OwnerBindingsFor(oldOwner);
+  const auto matching = [&](OutputResourceKind kind, OutputResourceToken token,
+                            uint64_t resourceGeneration)
+  {
+    return std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
+    {
+      return binding.kind == kind && binding.currentOwner == oldOwner &&
+             binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
+             binding.requirement.HasToken() && binding.requirement.token == token &&
+             binding.ownerInstanceIdentity == predecessor.runtimeOwner &&
+             binding.ownerResourceGeneration == resourceGeneration &&
+             binding.creationOwnerInstanceIdentity &&
+             binding.creationOwnerInstanceIdentity->IsValid();
+    }) == 1;
+  };
+  if (!matching(OutputResourceKind::SURFACE, oldSurface,
+                predecessor.swapchainGeneration) ||
+      !matching(OutputResourceKind::RUNTIME_OUTPUT_TARGET, oldRuntimeTarget,
+                predecessor.runtimeGeneration) ||
+      std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
+      {
+        return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+      }) != 2)
+    return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
+
+  try
+  {
+    m_ownerBindings.reserve(m_ownerBindings.size() + 5);
+  }
+  catch (...)
+  {
+    return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
+  }
+  const auto surfaceToken = m_coordinator.AllocateResourceToken();
+  const auto runtimeToken = m_coordinator.AllocateResourceToken();
+  if (!surfaceToken || !runtimeToken)
+    return {OutputCoordinatorResultCode::GENERATION_EXHAUSTED};
+
+  OutputResourceTokens resources;
+  resources.surface = *surfaceToken;
+  resources.metadata = OutputResourceRequirement::NotRequired();
+  resources.target = OutputResourceRequirement::NotRequired();
+  resources.runtimeOutputTarget = OutputResourceRequirement::Ready(*runtimeToken);
+  resources.gui = OutputResourceRequirement::NotRequired();
+  const auto adopted = m_coordinator.ReplacePresentedGuiSdrBaseline(
+      predecessor.targetUse, successor.targetUse, contracts, resources);
+  if (adopted.code != OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT)
+    return adopted;
+
+  // The coordinator now owns the exact retiring predecessor. Its token completion
+  // still requires the real native owner's terminal evidence.
+  for (auto& binding : m_ownerBindings)
+  {
+    if (binding.currentOwner == oldOwner &&
+        binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE)
+      binding.lifecycle = OutputOwnerBindingLifecycle::RETIRING;
+  }
+  const auto newOwner = m_coordinator.GetActive()->ownerIdentity;
+  m_ownerBindings.push_back({std::nullopt, newOwner, OutputResourceKind::SURFACE,
+                             OutputResourceRequirement::Ready(*surfaceToken),
+                             successor.swapchainGeneration, successor.runtimeOwner,
+                             successor.runtimeOwner, OutputOwnerBindingLifecycle::ACTIVE});
+  m_ownerBindings.push_back({std::nullopt, newOwner, OutputResourceKind::METADATA,
+                             OutputResourceRequirement::NotRequired(), std::nullopt,
+                             std::nullopt, std::nullopt, OutputOwnerBindingLifecycle::TERMINAL});
+  m_ownerBindings.push_back({std::nullopt, newOwner, OutputResourceKind::RENDER_TARGET,
+                             OutputResourceRequirement::NotRequired(), std::nullopt,
+                             std::nullopt, std::nullopt, OutputOwnerBindingLifecycle::TERMINAL});
+  m_ownerBindings.push_back({std::nullopt, newOwner, OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                             OutputResourceRequirement::Ready(*runtimeToken),
+                             successor.runtimeGeneration, successor.runtimeOwner,
+                             successor.runtimeOwner, OutputOwnerBindingLifecycle::ACTIVE});
+  m_ownerBindings.push_back({std::nullopt, newOwner, OutputResourceKind::GUI_COMPOSITE,
+                             OutputResourceRequirement::NotRequired(), std::nullopt,
+                             std::nullopt, std::nullopt, OutputOwnerBindingLifecycle::TERMINAL});
+  BumpOwnerBindingRevision();
+
+  // Proof is recorded only after C4's exact successor-PRESENTED operation.
+  // A cancelled candidate's GUI composite can reach TERMINAL slightly later;
+  // the same conditional cleanup is retried at that terminal callback.
+  m_presentedGuiSdrCompletion = PresentedGuiSdrCompletion{successor.targetUse, newOwner};
+  TryCompletePresentedGuiSdrPending();
+
+  CLog::Log(LOGINFO, "OUTPUT-COORDINATOR-MUTATION operation=gui-sdr-presented-replacement "
+                    "oldOwner={} newOwner={} oldTarget={} newTarget={} "
+                    "predecessorRetirement=RETAINED",
+            oldOwner.value, newOwner.value,
+            predecessor.targetUse.targetGeneration.value,
+            successor.targetUse.targetGeneration.value);
+  return adopted;
+}
+
 VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
     const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration,
     std::optional<PresentationTargetUseCorrelation> exactActiveTarget)
@@ -3850,6 +4075,15 @@ OutputCoordinatorResult VideoOutputTransitionService::AdoptExistingPhysicalBasel
 {
   std::lock_guard lock(m_mutex);
   return m_observer.AdoptExistingPhysicalBaseline(facts, contracts);
+}
+
+OutputCoordinatorResult VideoOutputTransitionService::AdoptPresentedGuiSdrReplacement(
+    const OutputPresentedGuiSdrPredecessor& predecessor,
+    const OutputExistingPhysicalBaselineFacts& successor,
+    const VideoOutputContracts& contracts)
+{
+  std::lock_guard lock(m_mutex);
+  return m_observer.AdoptPresentedGuiSdrReplacement(predecessor, successor, contracts);
 }
 
 OutputCoordinatorResult VideoOutputTransitionService::BeginFinalShutdownRetirement(

@@ -5087,10 +5087,166 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
               compositionPreparation->poolGeneration);
         }
       }
-      if (!exactInitial || !m_pendingFirstPresentationAuthority ||
-          m_pendingFirstPresentationAuthority->provenance !=
-              FirstPresentationProvenance::INITIAL_NO_PREDECESSOR)
+      // GUI_ONLY SDR after a stopped video is not a new display startup. PTA::active still
+      // belongs to the retained SDR predecessor; requiring INITIAL_NO_PREDECESSOR here leaves
+      // the menu rendering into a successor that the presenter can never select.
+      // Build a separate, exact same-surface authority without a video transition reservation.
+      bool exactGuiSdrReplacement = false;
+      if (!exactInitial && !m_pendingFirstPresentationAuthority && targets.active &&
+          targets.preparing && !targets.retiring && m_retainedPredecessor &&
+          m_nextFeedbackProvenanceIdentity != std::numeric_limits<uint64_t>::max() &&
+          !m_activationTransaction && !m_stagedSuccessor &&
+          completed.hostTicket->presentation &&
+          completed.hostTicket->presentation->expectedActive == targets.active->generation &&
+          !completed.hostTicket->presentation->reaffirmsActive &&
+          completed.hostTicket->presentation->generation == targets.preparing->generation &&
+          completed.hostTicket->presentation->identity == targets.preparing->identity &&
+          targets.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+          targets.active->useAdmission ==
+              KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+          targets.preparing->lifecycle ==
+              KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
+          targets.preparing->useAdmission ==
+              KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+          targets.active->identity.output.surfaceEncoding ==
+              KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+          targets.preparing->identity.output.surfaceEncoding ==
+              KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+          targets.active->identity.output.targetEncoding ==
+              KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+          targets.preparing->identity.output.targetEncoding ==
+              KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+          targets.active->identity.surface == targets.preparing->identity.surface &&
+          targets.active->identity.drawable == targets.preparing->identity.drawable &&
+          targets.active->generation != targets.preparing->generation &&
+          completed.runtimeOutputRequest && completed.runtimeOutputRequest->IsValid() &&
+          completed.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+          completed.runtimeOutputRequest->participants ==
+              KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+          !completed.videoOutputPreparationIntent && !candidate->VideoGraph() &&
+          !candidate->IsVideoFrameExpected() && !candidate->PqOutputContract() &&
+          !candidate->OutputTransitionProvenance() &&
+          candidate->OutputPolicy() &&
+          candidate->OutputPolicy()->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+          m_retainedPredecessor->OutputPolicy() &&
+          m_retainedPredecessor->OutputPolicy()->encoding ==
+              KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+          m_retainedPredecessor->OutputPresentationTargetGeneration() ==
+              targets.active->generation.value &&
+          m_retainedPredecessor->OutputPresentationTargetIdentity() == targets.active->identity &&
+          m_retainedPredecessor->WaylandTarget() && wayland &&
+          m_retainedPredecessor->WaylandTarget()->Target().IsReady() &&
+          wayland->Target().IsReady() &&
+          m_retainedPredecessor->WaylandTarget()->SurfaceDomain() &&
+          m_retainedPredecessor->WaylandTarget()->SurfaceDomain() ==
+              wayland->SurfaceDomain() &&
+          m_retainedPredecessor->WaylandTarget()->SurfaceDomain()->IsValid() &&
+          m_retainedPredecessor->WaylandTarget()->SurfaceDomain()->SurfaceIdentity() ==
+              targets.active->identity.surface && exactRuntimeIdentity && exactRealization &&
+          exactNativeOwner && exactExecutionAndComposition && executionReady &&
+          feedbackAuthorityAvailable)
       {
+        const auto predecessorNative =
+            m_retainedPredecessor->WaylandTarget()->Target().Identity();
+        const auto successorNative = wayland->Target().Identity();
+        FirstPresentationAuthority authority;
+        authority.provenance = FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT;
+        authority.feedbackProvenanceIdentity = m_nextFeedbackProvenanceIdentity;
+        authority.hostTicket = *completed.hostTicket;
+        authority.candidateRuntime = {candidate->OwnerInstanceIdentity(), candidate->Generation()};
+        authority.candidateTarget = *targets.preparing;
+        authority.predecessorTarget = *targets.active;
+        authority.predecessorBacking = PredecessorBackingDisposition::PRESERVED;
+        authority.preservedPredecessorBacking = PreservedPredecessorBackingEvidence{
+            {m_retainedPredecessor->OwnerInstanceIdentity(), m_retainedPredecessor->Generation()},
+            authority.candidateRuntime, predecessorNative, successorNative,
+            targets.active->identity.surface, true};
+        authority.initialRealization = *realization;
+        authority.initialNativeTarget = successorNative;
+        authority.initialCompositionTarget = compositionPreparation->target;
+        if (authority.IsValid())
+        {
+          ++m_nextFeedbackProvenanceIdentity;
+          m_firstPresentationAuthorityClaimed = false;
+          m_firstPresentationAttemptState = FirstPresentationAttemptState::READY;
+          m_firstPresentationPromotionConsumed = false;
+          m_firstPresentationFeedbackId = 0;
+          m_pendingFirstPresentationOutcome.reset();
+          m_pendingFirstPresentationAuthority = std::move(authority);
+          exactGuiSdrReplacement = true;
+          KODI_VULKAN_DIAGNOSTIC_LOG(
+              LOGINFO,
+              "VULKAN-RUNTIME-ACTIVATION phase=EXECUTION_CURRENT "
+              "promotion=GUI_ONLY_SDR_REPLACEMENT_HELD feedbackProvenance={} "
+              "predecessorOwner={} predecessorPta={} candidateOwner={} candidatePta={} ",
+              m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity,
+              m_retainedPredecessor->OwnerInstanceIdentity().value,
+              targets.active->generation.value, candidate->OwnerInstanceIdentity().value,
+              targets.preparing->generation.value);
+        }
+      }
+      if (!exactInitial && !exactGuiSdrReplacement)
+      {
+        // On the GUI_ONLY route there is intentionally no video-output coordinator
+        // correlation. Expose the actual replacement proof boundaries; the generic
+        // INITIAL_NO_PREDECESSOR message cannot distinguish a missing predecessor-use
+        // closure from a stale PTA ticket, pending retirement or native-domain mismatch.
+        const auto* const priorWayland =
+            m_retainedPredecessor ? m_retainedPredecessor->WaylandTarget() : nullptr;
+        const auto priorDomain = priorWayland ? priorWayland->SurfaceDomain() : nullptr;
+        const auto successorDomain = wayland ? wayland->SurfaceDomain() : nullptr;
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGWARNING,
+            "VULKAN-GUI-SDR-REPLACEMENT-CHECK candidateOwner={} predecessorPresent={} "
+            "stagedPresent={} pendingAuthority={} activePresent={} preparingPresent={} "
+            "retiringPresent={} activeUse={} preparingUse={} ticketPresent={} "
+            "ticketExpectedActive={} ticketMatchesPreparing={} requestPresent={} "
+            "requestSdrGui={} candidateGuiOnly={} predecessorSdr={} candidateSdr={} "
+            "predecessorPtaMatch={} sameSurfaceDrawable={} priorNativeReady={} "
+            "successorNativeReady={} sharedDomain={} domainSurfaceMatch={} "
+            "runtimeExact={} realizationExact={} nativeExact={} compositionExact={} "
+            "executionReady={} feedbackAvailable={}",
+            candidate->OwnerInstanceIdentity().value, m_retainedPredecessor != nullptr,
+            m_stagedSuccessor.has_value(), m_pendingFirstPresentationAuthority.has_value(),
+            targets.active.has_value(), targets.preparing.has_value(), targets.retiring.has_value(),
+            targets.active ? static_cast<int>(targets.active->useAdmission) : -1,
+            targets.preparing ? static_cast<int>(targets.preparing->useAdmission) : -1,
+            completed.hostTicket->presentation.has_value(),
+            completed.hostTicket->presentation && targets.active &&
+                completed.hostTicket->presentation->expectedActive == targets.active->generation,
+            completed.hostTicket->presentation && targets.preparing &&
+                completed.hostTicket->presentation->generation == targets.preparing->generation &&
+                completed.hostTicket->presentation->identity == targets.preparing->identity,
+            completed.runtimeOutputRequest.has_value(),
+            completed.runtimeOutputRequest && completed.runtimeOutputRequest->IsValid() &&
+                completed.runtimeOutputRequest->domain ==
+                    KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+                completed.runtimeOutputRequest->participants ==
+                    KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY,
+            !completed.videoOutputPreparationIntent && !candidate->VideoGraph() &&
+                !candidate->IsVideoFrameExpected() && !candidate->PqOutputContract() &&
+                !candidate->OutputTransitionProvenance(),
+            m_retainedPredecessor && m_retainedPredecessor->OutputPolicy() &&
+                m_retainedPredecessor->OutputPolicy()->encoding ==
+                    KODI::VIDEO::OutputSurfaceEncoding::SDR,
+            candidate->OutputPolicy() && candidate->OutputPolicy()->encoding ==
+                KODI::VIDEO::OutputSurfaceEncoding::SDR,
+            targets.active && m_retainedPredecessor &&
+                m_retainedPredecessor->OutputPresentationTargetGeneration() ==
+                    targets.active->generation.value &&
+                m_retainedPredecessor->OutputPresentationTargetIdentity() ==
+                    targets.active->identity,
+            targets.active && targets.preparing &&
+                targets.active->identity.surface == targets.preparing->identity.surface &&
+                targets.active->identity.drawable == targets.preparing->identity.drawable,
+            priorWayland && priorWayland->Target().IsReady(),
+            wayland && wayland->Target().IsReady(),
+            priorDomain && successorDomain && priorDomain == successorDomain &&
+                priorDomain->IsValid(),
+            targets.active && priorDomain &&
+                priorDomain->SurfaceIdentity() == targets.active->identity.surface,
+            exactRuntimeIdentity, exactRealization, exactNativeOwner,
+            exactExecutionAndComposition, executionReady, feedbackAuthorityAvailable);
         KODI_VULKAN_DIAGNOSTIC_LOG(
             LOGWARNING,
             "VULKAN-RUNTIME-ACTIVATION phase=INITIAL_HELD result=UNAVAILABLE "
@@ -5167,6 +5323,69 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
       return false;
     const auto controllerState = m_state.CurrentState();
     return (controllerState == VulkanRuntimeGenerationState::State::ACTIVE ||
+            (controllerState == VulkanRuntimeGenerationState::State::QUIESCING &&
+             m_state.ShutdownRequested())) &&
+           m_executionAuthority->AcquireActive().Runtime() == m_currentRuntime.get();
+  }
+  if (authority.provenance == FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT)
+  {
+    const auto sameTarget = [](const KODI::VIDEO::PresentationTargetInstance& a,
+                               const KODI::VIDEO::PresentationTargetInstance& b) {
+      return a.identity == b.identity && a.generation == b.generation &&
+             a.lifecycle == b.lifecycle && a.useAdmission == b.useAdmission;
+    };
+    if (pendingAuthority.provenance != FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT ||
+        pendingAuthority.feedbackProvenanceIdentity != authority.feedbackProvenanceIdentity ||
+        pendingAuthority.hostTicket != authority.hostTicket ||
+        pendingAuthority.candidateRuntime != authority.candidateRuntime ||
+        !sameTarget(pendingAuthority.candidateTarget, authority.candidateTarget) ||
+        pendingAuthority.predecessorTarget.has_value() != authority.predecessorTarget.has_value() ||
+        (pendingAuthority.predecessorTarget &&
+         !sameTarget(*pendingAuthority.predecessorTarget, *authority.predecessorTarget)) ||
+        pendingAuthority.predecessorBacking != authority.predecessorBacking ||
+        pendingAuthority.preservedPredecessorBacking != authority.preservedPredecessorBacking ||
+        pendingAuthority.initialRealization != authority.initialRealization ||
+        pendingAuthority.initialNativeTarget != authority.initialNativeTarget ||
+        pendingAuthority.initialCompositionTarget != authority.initialCompositionTarget ||
+        !m_currentRuntime || !m_activeExecutionRecord || !m_retainedPredecessor ||
+        m_activationTransaction || m_stagedSuccessor ||
+        m_currentRuntime->OwnerInstanceIdentity() != authority.candidateRuntime.owner ||
+        m_currentRuntime->Generation() != authority.candidateRuntime.runtimeGeneration ||
+        m_currentRuntime->OutputPresentationTargetGeneration() !=
+            authority.candidateTarget.generation.value ||
+        m_currentRuntime->OutputPresentationTargetIdentity() != authority.candidateTarget.identity ||
+        authority.preservedPredecessorBacking->predecessorRuntime !=
+            KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+                m_retainedPredecessor->OwnerInstanceIdentity(),
+                m_retainedPredecessor->Generation()} ||
+        m_retainedPredecessor->OutputPresentationTargetGeneration() !=
+            authority.predecessorTarget->generation.value ||
+        m_retainedPredecessor->OutputPresentationTargetIdentity() !=
+            authority.predecessorTarget->identity ||
+        !m_host.IsPresentationActivationCurrent(*authority.hostTicket.presentation) ||
+        !m_currentRuntime->RealizationKey() ||
+        *m_currentRuntime->RealizationKey() != *authority.initialRealization ||
+        !m_currentRuntime->WaylandTarget() ||
+        !m_currentRuntime->WaylandTarget()->Target().IsReady() ||
+        m_currentRuntime->WaylandTarget()->Target().Identity() != *authority.initialNativeTarget ||
+        !m_retainedPredecessor->WaylandTarget() ||
+        !m_retainedPredecessor->WaylandTarget()->Target().IsReady() ||
+        m_retainedPredecessor->WaylandTarget()->Target().Identity() !=
+            authority.preservedPredecessorBacking->predecessorNativeTarget ||
+        !m_retainedPredecessor->WaylandTarget()->SurfaceDomain() ||
+        m_retainedPredecessor->WaylandTarget()->SurfaceDomain() !=
+            m_currentRuntime->WaylandTarget()->SurfaceDomain() ||
+        !m_currentRuntime->CompositionGraph())
+      return false;
+    const auto composition = m_currentRuntime->CompositionGraph()->ObserveTargetPreparation();
+    const auto targets = m_host.ObservePresentationTargets();
+    const auto controllerState = m_state.CurrentState();
+    return composition && composition->IsValid() &&
+           composition->target == *authority.initialCompositionTarget &&
+           targets.active && sameTarget(*targets.active, *authority.predecessorTarget) &&
+           targets.preparing && sameTarget(*targets.preparing, authority.candidateTarget) &&
+           !targets.retiring &&
+           (controllerState == VulkanRuntimeGenerationState::State::ACTIVE ||
             (controllerState == VulkanRuntimeGenerationState::State::QUIESCING &&
              m_state.ShutdownRequested())) &&
            m_executionAuthority->AcquireActive().Runtime() == m_currentRuntime.get();
@@ -5383,17 +5602,33 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
       authority.candidateRuntime.runtimeGeneration, authority.candidateTarget.generation.value,
       authority.predecessorTarget ? authority.predecessorTarget->generation.value : 0);
 
-  const bool committed =
-      authority.provenance == FirstPresentationProvenance::INITIAL_NO_PREDECESSOR
-          ? (authority.initialRealization && authority.initialNativeTarget &&
-             authority.initialCompositionTarget &&
-             m_host.CommitPresentedInitialOutputActivation(
-                 *m_currentRuntime, authority.hostTicket, *authority.initialRealization,
-                 *authority.initialNativeTarget, *authority.initialCompositionTarget))
-          : m_host.CommitPresentedOutputActivation(
-                *m_currentRuntime, m_retainedPredecessor.get(), authority.reservation,
-                authority.hostTicket, authority.runtimeOutputCandidateScope,
-                authority.videoOutputActivationAuthority);
+  bool committed = false;
+  if (authority.provenance == FirstPresentationProvenance::INITIAL_NO_PREDECESSOR)
+  {
+    committed = authority.initialRealization && authority.initialNativeTarget &&
+                authority.initialCompositionTarget &&
+                m_host.CommitPresentedInitialOutputActivation(
+                    *m_currentRuntime, authority.hostTicket, *authority.initialRealization,
+                    *authority.initialNativeTarget, *authority.initialCompositionTarget);
+  }
+  else if (authority.provenance == FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT)
+  {
+    committed = m_retainedPredecessor && authority.predecessorTarget &&
+                authority.initialRealization && authority.initialNativeTarget &&
+                authority.initialCompositionTarget && authority.preservedPredecessorBacking &&
+                m_host.CommitPresentedGuiOnlySdrReplacement(
+                    *m_currentRuntime, *m_retainedPredecessor, authority.hostTicket,
+                    *authority.predecessorTarget, *authority.initialRealization,
+                    authority.preservedPredecessorBacking->predecessorNativeTarget,
+                    *authority.initialNativeTarget, *authority.initialCompositionTarget);
+  }
+  else
+  {
+    committed = m_host.CommitPresentedOutputActivation(
+        *m_currentRuntime, m_retainedPredecessor.get(), authority.reservation,
+        authority.hostTicket, authority.runtimeOutputCandidateScope,
+        authority.videoOutputActivationAuthority);
+  }
   if (!committed)
   {
     // PRESENTED is already physical evidence. A failed exact commit is not recoverable by
