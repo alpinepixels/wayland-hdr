@@ -34,6 +34,8 @@ enum class VulkanWaylandOutputRealizationStatus
   //! The WSI owns colour signalling (no pass-through, named HDR colour spaces offered). Kodi's
   //! activation requires its own image description, so this route fails closed for now.
   WSI_COLOR_MANAGED_UNQUALIFIED,
+  GAMESCOPE_AUTHORITY_UNQUALIFIED,
+  GAMESCOPE_PQ_TRANSPORT_STALE,
 };
 
 enum class VulkanWaylandStoragePrecision
@@ -65,6 +67,7 @@ enum class VulkanWaylandDitherPolicy
 enum class VulkanWaylandSemanticAuthority
 {
   KODI_WAYLAND_IMAGE_DESCRIPTION,
+  GAMESCOPE_WSI_HDR10,
 };
 
 //! Whether VK_EXT_swapchain_colorspace was enabled on the instance that queried the surface.
@@ -89,6 +92,167 @@ struct VulkanWaylandSurfaceSnapshot
     return generation != 0 && !formats.empty();
   }
 };
+
+// A surface-local observation of an explicit Vulkan HDR10/PQ transport, not an output
+// authorization. This is deliberately independent of the ordinary Wayland colour-description
+// route: Gamescope's WSI may advertise PASS_THROUGH alongside its HDR10 pair. The caller must
+// still qualify the compositor's output authority, HDR metadata and activation lifecycle.
+enum class VulkanWaylandNamedPqTransportStatus
+{
+  VALID,
+  INVALID_SURFACE_FACTS,
+  COLORSPACE_EXTENSION_UNAVAILABLE,
+  HDR10_PAIR_UNAVAILABLE,
+  TRANSFER_DESTINATION_UNSUPPORTED,
+  OPAQUE_COMPOSITE_UNSUPPORTED,
+};
+
+struct VulkanWaylandNamedPqTransportObservation
+{
+  VulkanWaylandNamedPqTransportStatus status{
+      VulkanWaylandNamedPqTransportStatus::INVALID_SURFACE_FACTS};
+  uint64_t surfaceGeneration{};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  VkColorSpaceKHR colorSpace{VK_COLOR_SPACE_MAX_ENUM_KHR};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return status == VulkanWaylandNamedPqTransportStatus::VALID && surfaceGeneration != 0 &&
+           format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+           colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+  }
+
+  friend bool operator==(const VulkanWaylandNamedPqTransportObservation&,
+                         const VulkanWaylandNamedPqTransportObservation&) = default;
+};
+
+//! Observe only the exact surface's named PQ pair and prerequisites. Unlike the default
+//! PASS_THROUGH colour-authority resolver, this probe does not choose an output owner or
+//! authorize a presentation; it can support a later WSI-owned HDR route.
+[[nodiscard]] VulkanWaylandNamedPqTransportObservation ObserveVulkanWaylandNamedPqTransport(
+    const VulkanWaylandSurfaceSnapshot& surface) noexcept;
+
+//! Re-querying, format withdrawal, HDR revocation or a changed surface generation invalidates
+//! the original observation. The calling runtime still owns the complete activation contract.
+[[nodiscard]] bool IsVulkanWaylandNamedPqTransportCurrent(
+    const VulkanWaylandNamedPqTransportObservation& observed,
+    const VulkanWaylandSurfaceSnapshot& current) noexcept;
+
+
+// A source-verified Gamescope HDR control report. The platform adapter must derive
+// these facts from gamescope_control.active_display_info (version >= 2), not environment
+// variables, the presence of a registry global alone, or a Vulkan extension name. Every
+// delivered report advances displayInfoGeneration, including HDR disable/re-enable.
+struct VulkanGamescopeHdrControlSnapshot
+{
+  uint64_t connectionGeneration{};
+  uint32_t globalName{};
+  uint64_t bindingGeneration{};
+  uint64_t displayInfoGeneration{};
+  uint64_t outputGeneration{};
+  bool bound{};
+  bool displayInfoReceived{};
+  bool hdrSupported{};
+  bool waylandColorAuthorityKnown{};
+  bool waylandColorAuthorityAvailable{};
+
+  [[nodiscard]] bool IsLive() const noexcept
+  {
+    return connectionGeneration != 0 && globalName != 0 && bindingGeneration != 0 &&
+           displayInfoGeneration != 0 && outputGeneration != 0 && bound &&
+           displayInfoReceived;
+  }
+
+  friend bool operator==(const VulkanGamescopeHdrControlSnapshot&,
+                         const VulkanGamescopeHdrControlSnapshot&) = default;
+};
+
+//! Identifies the *same* Wayland connection, output, drawable, runtime candidate and Vulkan
+//! execution context that would own the swapchain. Values must be supplied by their live
+//! owners; a guessed or uninitialised identity is never authoritative.
+struct VulkanGamescopePqTargetIdentity
+{
+  uint64_t connectionGeneration{};
+  uint64_t outputGeneration{};
+  uint64_t surfaceIdentity{};
+  uint64_t drawableGeneration{};
+  uint64_t runtimeCandidate{};
+  uint64_t runtimeGeneration{};
+  GraphicsExecutionContextIdentity executionContext;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return connectionGeneration != 0 && outputGeneration != 0 && surfaceIdentity != 0 &&
+           drawableGeneration != 0 && runtimeCandidate != 0 && runtimeGeneration != 0 &&
+           executionContext.IsValid();
+  }
+
+  friend bool operator==(const VulkanGamescopePqTargetIdentity&,
+                         const VulkanGamescopePqTargetIdentity&) = default;
+};
+
+enum class VulkanGamescopePqAuthorityStatus
+{
+  QUALIFIED_CANDIDATE,
+  INVALID_TARGET_IDENTITY,
+  CONTROL_NOT_BOUND,
+  CONTROL_REPORT_UNAVAILABLE,
+  CONTROL_CONNECTION_MISMATCH,
+  CONTROL_OUTPUT_MISMATCH,
+  HDR_NOT_SUPPORTED,
+  WAYLAND_COLOR_AUTHORITY_UNDETERMINED,
+  WAYLAND_COLOR_AUTHORITY_PREFERRED,
+  NAMED_PQ_TRANSPORT_UNAVAILABLE,
+};
+
+//! A provenance-gated candidate for the WSI-owned output route: both the live
+//! compositor report and the exact surface's Vulkan HDR10 PQ transport must agree. This
+//! snapshot DOES NOT activate a swapchain, submit metadata, or authorize a video frame.
+struct VulkanGamescopePqAuthorityCandidate
+{
+  VulkanGamescopePqTargetIdentity target;
+  VulkanGamescopeHdrControlSnapshot control;
+  VulkanWaylandNamedPqTransportObservation transport;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return target.IsValid() && control.IsLive() && control.hdrSupported &&
+           control.waylandColorAuthorityKnown && !control.waylandColorAuthorityAvailable &&
+           target.connectionGeneration == control.connectionGeneration &&
+           target.outputGeneration == control.outputGeneration && transport.IsValid();
+  }
+
+  friend bool operator==(const VulkanGamescopePqAuthorityCandidate&,
+                         const VulkanGamescopePqAuthorityCandidate&) = default;
+};
+
+struct VulkanGamescopePqAuthorityDecision
+{
+  VulkanGamescopePqAuthorityStatus status{
+      VulkanGamescopePqAuthorityStatus::INVALID_TARGET_IDENTITY};
+  std::optional<VulkanGamescopePqAuthorityCandidate> candidate;
+
+  [[nodiscard]] bool Qualified() const noexcept
+  {
+    return status == VulkanGamescopePqAuthorityStatus::QUALIFIED_CANDIDATE &&
+           candidate && candidate->IsValid();
+  }
+};
+
+//! The standard KWin / Wayland image-description authority remains the preferred path.
+//! Gamescope's private protocol alone and Vulkan's HDR10 surface pair alone both fail closed.
+[[nodiscard]] VulkanGamescopePqAuthorityDecision ResolveVulkanGamescopePqAuthorityCandidate(
+    const VulkanWaylandSurfaceSnapshot& surface,
+    const VulkanGamescopePqTargetIdentity& target,
+    const VulkanGamescopeHdrControlSnapshot& control) noexcept;
+
+//! Requires an exactly current compositor event, connection/output/drawable/runtime owner,
+//! execution context and surface generation; any revocation requires a new candidate.
+[[nodiscard]] bool IsVulkanGamescopePqAuthorityCandidateCurrent(
+    const VulkanGamescopePqAuthorityCandidate& candidate,
+    const VulkanWaylandSurfaceSnapshot& currentSurface,
+    const VulkanGamescopePqTargetIdentity& currentTarget,
+    const VulkanGamescopeHdrControlSnapshot& currentControl) noexcept;
 
 struct VulkanWaylandOutputRealization
 {
@@ -183,6 +347,17 @@ enum class VulkanWaylandPqRepresentationCurrentness
     uint8_t channelDepth,
     const GraphicsExecutionContextIdentity& executionContext,
     const VulkanWaylandSurfaceSnapshot& surface) noexcept;
+
+//! Choose the *named* Gamescope HDR10 PQ format only after the Stage 2C.1
+//! candidate is proven against the current exact surface and execution context.
+//! This does not activate a WSI swapchain or confer physical presentation rights.
+//! It deliberately never falls back to an ordinary PASS_THROUGH PQ pair.
+[[nodiscard]] VulkanWaylandOutputRealizationResult ResolveVulkanWaylandGamescopePqOutputRealization(
+    KODI::VIDEO::OutputColorRange range,
+    uint8_t channelDepth,
+    const GraphicsExecutionContextIdentity& executionContext,
+    const VulkanWaylandSurfaceSnapshot& surface,
+    const VulkanGamescopePqAuthorityCandidate& authority) noexcept;
 
 [[nodiscard]] VulkanWaylandPresentationFormatContract MakeVulkanWaylandPresentationFormatContract(
     const VulkanWaylandOutputRealization& realization) noexcept;

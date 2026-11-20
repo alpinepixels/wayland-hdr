@@ -120,6 +120,79 @@ OutputPresentationAuthorization Authorization()
 }
 } // namespace
 
+TEST(TestVideoOutputContractBuilder,
+     GamescopeWsiHdr10ExplicitOmitPreparesWithoutSynthesizingMetadata)
+{
+  auto policy = PqPolicy();
+  policy.desiredOutput.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  policy.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::NOT_PROVEN;
+  policy.desiredOutput.outputSignal.staticMetadata = {};
+
+  auto preparation = PqPreparation();
+  preparation.metadata.kind = OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10;
+  preparation.metadata.preparedResourceGeneration = 0;
+
+  const auto result = BuildVideoOutputContracts(policy, preparation);
+  ASSERT_EQ(result.status, VideoOutputContractBuildStatus::VALID);
+  EXPECT_FALSE(result.contracts.metadata.staticMetadata.masteringDisplay);
+  EXPECT_FALSE(result.contracts.metadata.staticMetadata.contentLight);
+  EXPECT_EQ(result.generations.metadataPreparedResourceGeneration, 0U);
+
+  // OMIT cannot quietly hide source metadata or claim proven equivalence.
+  policy.desiredOutput.outputSignal.staticMetadata.contentLight =
+      VideoContentLightMetadata{1000, 400};
+  EXPECT_FALSE(BuildVideoOutputContracts(policy, preparation).IsValid());
+  policy.desiredOutput.outputSignal.staticMetadata = {};
+  policy.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::PROVEN_SOURCE;
+  EXPECT_FALSE(BuildVideoOutputContracts(policy, preparation).IsValid());
+  policy.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::NOT_PROVEN;
+
+  // WSI ownership must never acquire a Kodi image-description resource.
+  preparation.metadata.preparedResourceGeneration = 77;
+  EXPECT_FALSE(BuildVideoOutputContracts(policy, preparation).IsValid());
+
+  // Existing Kodi-owned PQ and native SDR domains remain independent.
+  EXPECT_TRUE(BuildVideoOutputContracts(PqPolicy(), PqPreparation()).IsValid());
+  preparation.metadata.preparedResourceGeneration = 0;
+  EXPECT_FALSE(BuildVideoOutputContracts(SdrPolicy(), preparation).IsValid());
+}
+
+TEST(TestVideoOutputContractBuilder, GamescopeWsiHdr10NeedsFullPqMetadataWithoutKodiResource)
+{
+  auto policy = PqPolicy();
+  policy.desiredOutput.outputSignal.decision =
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+  policy.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::PROVEN_SOURCE;
+  VideoMasteringDisplayPrimaries primaries;
+  primaries.red = {{640, 1000}, {330, 1000}};
+  primaries.green = {{300, 1000}, {600, 1000}};
+  primaries.blue = {{150, 1000}, {60, 1000}};
+  primaries.whitePoint = {{3127, 10000}, {3290, 10000}};
+  VideoMasteringDisplayMetadata mastering;
+  mastering.primaries = primaries;
+  mastering.luminance = VideoMasteringDisplayLuminance{{1, 10000}, {1000, 1}};
+  policy.desiredOutput.outputSignal.staticMetadata.masteringDisplay = mastering;
+  policy.desiredOutput.outputSignal.staticMetadata.contentLight =
+      VideoContentLightMetadata{1000, 400};
+
+  auto prepared = PqPreparation();
+  prepared.metadata.kind = OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10;
+  prepared.metadata.preparedResourceGeneration = 0;
+  ASSERT_TRUE(BuildVideoOutputContracts(policy, prepared).IsValid());
+
+  prepared.metadata.preparedResourceGeneration = 77;
+  EXPECT_FALSE(BuildVideoOutputContracts(policy, prepared).IsValid());
+  prepared.metadata.preparedResourceGeneration = 0;
+  policy.desiredOutput.outputSignal.staticMetadata.contentLight.reset();
+  EXPECT_FALSE(BuildVideoOutputContracts(policy, prepared).IsValid());
+  policy.desiredOutput.outputSignal.staticMetadata.contentLight =
+      VideoContentLightMetadata{1000, 400};
+  policy.desiredOutput.outputSignal.staticMetadata.masteringDisplay->primaries.reset();
+  EXPECT_FALSE(BuildVideoOutputContracts(policy, prepared).IsValid());
+  policy = SdrPolicy();
+  EXPECT_FALSE(BuildVideoOutputContracts(policy, prepared).IsValid());
+}
+
 TEST(TestVideoOutputContractBuilder, BuildsPqContractsFromIndependentAuthorities)
 {
   const auto result = BuildVideoOutputContracts(PqPolicy(), PqPreparation());

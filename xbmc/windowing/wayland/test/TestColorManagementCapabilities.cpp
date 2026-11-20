@@ -1441,3 +1441,94 @@ TEST(GamescopeVirtualOutputAssociationTest, RegistryGlobalAloneIsInsufficient)
 }
 
 } // namespace KODI::WINDOWING::WAYLAND
+
+namespace KODI::WINDOWING::WAYLAND
+{
+namespace
+{
+KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityCandidate GamescopeHdrPolicyFixture()
+{
+  using namespace KODI::RENDERING;
+  using namespace KODI::RENDERING::VULKAN;
+  VulkanGamescopePqAuthorityCandidate value;
+  value.target = {1, 22, 3, 4, 5, 6,
+                  {GraphicsBackendType::VULKAN, GraphicsPhysicalDeviceIdentity{11}, 23}};
+  value.control.connectionGeneration = 1;
+  value.control.globalName = 11;
+  value.control.bindingGeneration = 2;
+  value.control.displayInfoGeneration = 3;
+  value.control.outputGeneration = 22;
+  value.control.bound = true;
+  value.control.displayInfoReceived = true;
+  value.control.hdrSupported = true;
+  value.control.waylandColorAuthorityKnown = true;
+  value.control.waylandColorAuthorityAvailable = false;
+  value.transport.status = VulkanWaylandNamedPqTransportStatus::VALID;
+  value.transport.surfaceGeneration = 7;
+  value.transport.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  value.transport.colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+  return value;
+}
+} // namespace
+
+TEST(TestWaylandVulkanGamescopeHdrPolicyBridge,
+     QualifiedHdrCapabilityPublishesWithoutClaimingActiveOsHdr)
+{
+  using namespace KODI::WINDOWING::WAYLAND::TEST;
+  CWinSystemWaylandVulkan system;
+  WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(
+      system, DisplayCapabilityQuery{DisplayCapabilityQueryStatus::UNSUPPORTED});
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+  const auto original = system.PublishInitialVideoColorPolicySnapshot();
+  EXPECT_FALSE(original.display.pqBt2020);
+  EXPECT_FALSE(original.display.hdrEnabled);
+
+  const auto authority = GamescopeHdrPolicyFixture();
+  ASSERT_TRUE(authority.IsValid());
+  WaylandVulkanOutputRealizationTestAccess::PublishGamescopeHdrPolicyForTesting(system, authority);
+  const auto published = system.RefreshVideoColorPolicyEnvironment();
+  ASSERT_TRUE(published.has_value());
+  EXPECT_TRUE(published->display.pqBt2020);
+  EXPECT_TRUE(published->display.hdrEnabled);
+  ASSERT_TRUE(published->display.peakLuminanceNits.has_value());
+  EXPECT_GT(*published->display.peakLuminanceNits, 0.0F);
+  EXPECT_EQ(published->display.luminanceSource,
+            KODI::VIDEO::HdrOutputLuminanceSource::PLATFORM_FALLBACK);
+  EXPECT_EQ(published->outputEnvironment.displayQuery.status,
+            DisplayCapabilityQueryStatus::AVAILABLE);
+  EXPECT_TRUE(published->outputEnvironment.displayQuery.capabilities.SupportsHDR10());
+  EXPECT_EQ(system.GetHDRGuiOutputCapability(), HDRGuiOutputCapability::SUPPORTED);
+  EXPECT_EQ(system.GetOSHDRStatus(), HDR_STATUS::HDR_OFF);
+  EXPECT_NE(published->display.generation, original.display.generation);
+
+  // Withdrawal revokes only the policy advertisement; active OS-HDR state
+  // remains truthful and future WSI commits must be requalified separately.
+  WaylandVulkanOutputRealizationTestAccess::PublishGamescopeHdrPolicyForTesting(system,
+                                                                               std::nullopt);
+  const auto revoked = system.RefreshVideoColorPolicyEnvironment();
+  ASSERT_TRUE(revoked.has_value());
+  EXPECT_FALSE(revoked->display.pqBt2020);
+  EXPECT_FALSE(revoked->display.hdrEnabled);
+  EXPECT_EQ(revoked->outputEnvironment.displayQuery.status,
+            DisplayCapabilityQueryStatus::UNSUPPORTED);
+  EXPECT_EQ(system.GetOSHDRStatus(), HDR_STATUS::HDR_OFF);
+  EXPECT_NE(revoked->display.generation, published->display.generation);
+}
+
+TEST(TestWaylandVulkanGamescopeHdrPolicyBridge, InvalidNativeCandidateCannotPublishPqPolicy)
+{
+  using namespace KODI::WINDOWING::WAYLAND::TEST;
+  CWinSystemWaylandVulkan system;
+  WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(
+      system, DisplayCapabilityQuery{DisplayCapabilityQueryStatus::UNSUPPORTED});
+  auto authority = GamescopeHdrPolicyFixture();
+  ASSERT_TRUE(authority.IsValid());
+  authority.control.hdrSupported = false;
+  WaylandVulkanOutputRealizationTestAccess::PublishGamescopeHdrPolicyForTesting(system, authority);
+  const auto environment = system.ResolveVideoColorPolicyEnvironment();
+  EXPECT_FALSE(environment.display.pqBt2020);
+  EXPECT_FALSE(environment.display.hdrEnabled);
+  EXPECT_EQ(system.GetHDRGuiOutputCapability(), HDRGuiOutputCapability::UNKNOWN);
+}
+
+} // namespace KODI::WINDOWING::WAYLAND

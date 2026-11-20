@@ -28,6 +28,13 @@ bool IsVulkanPqPresentationCompatible(const VulkanCompletedPqOutput& output,
                                      const VulkanWaylandSwapchain& swapchain) noexcept
 {
   const auto contract = MakeVulkanWaylandPresentationFormatContract(realization);
+  const auto kodiOwnedColorSpace = KodiOwnedVulkanWaylandColorSpace(realization.wsiColorAuthority);
+  // Gamescope's explicitly qualified PQ route signals HDR10 through WSI, not Kodi's image
+  // description. Generic WSI-managed colour remains unqualified.
+  const bool colorSpaceCompatible =
+      realization.wsiColorAuthority == VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ
+          ? swapchain.ColorSpace() == VK_COLOR_SPACE_HDR10_ST2084_EXT
+          : kodiOwnedColorSpace && *kodiOwnedColorSpace == swapchain.ColorSpace();
   return output.IsValid() && output.view.format == PQ_FORMAT &&
          output.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
          output.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
@@ -39,8 +46,7 @@ bool IsVulkanPqPresentationCompatible(const VulkanCompletedPqOutput& output,
          realization.channelDepth == 10 && realization.opaqueAlpha &&
          realization.executionContext == output.executionContext && swapchain.IsValid() &&
          swapchain.Format() == PQ_FORMAT &&
-         KodiOwnedVulkanWaylandColorSpace(realization.wsiColorAuthority) ==
-             swapchain.ColorSpace() &&
+         colorSpaceCompatible &&
          realization.colorSpace == swapchain.ColorSpace() &&
          swapchain.PresentationContract() == contract &&
          contract.IsValidFor(swapchain.Format(), swapchain.ColorSpace()) &&

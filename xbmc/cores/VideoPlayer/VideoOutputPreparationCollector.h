@@ -177,6 +177,41 @@ struct VideoOutputPreparationCandidateScope
   uint64_t executionContextGeneration{0};
   uint64_t imageDescriptionResourceGeneration{0};
   VideoOutputColorState desiredOutputState;
+  // VideoPlayer stores only the exact, immutable native transport witness.
+  // The Vulkan/Wayland owner must validate the real Gamescope control report,
+  // named HDR10 WSI format, surface and output metadata before issuing it.
+  struct GamescopeWsiHdr10Witness
+  {
+    uint64_t connectionGeneration{};
+    uint64_t outputGeneration{};
+    uint64_t controlBindingGeneration{};
+    uint64_t controlDisplayInfoGeneration{};
+    uint64_t transportSurfaceGeneration{};
+    uint64_t surfaceGeneration{};
+    uint64_t drawableGeneration{};
+    OutputOwnerInstanceIdentity runtimeOwner;
+    uint64_t runtimeGeneration{};
+    uint64_t executionContextGeneration{};
+    OutputPolicyGenerationIdentity outputPolicy;
+    OutputEnvironmentIdentity outputEnvironment;
+
+    [[nodiscard]] bool Matches(const VideoOutputPreparationCandidateScope& scope) const noexcept
+    {
+      return connectionGeneration != 0 && outputGeneration != 0 &&
+             controlBindingGeneration != 0 && controlDisplayInfoGeneration != 0 &&
+             transportSurfaceGeneration != 0 &&
+             surfaceGeneration == scope.presentationIdentity.surface.generation &&
+             drawableGeneration == scope.presentationIdentity.drawable.value &&
+             runtimeOwner == scope.runtimeCandidateOwner &&
+             runtimeGeneration == scope.runtimeGeneration &&
+             executionContextGeneration == scope.executionContextGeneration &&
+             outputPolicy == scope.outputPolicy &&
+             outputEnvironment == scope.outputEnvironment;
+    }
+    friend bool operator==(const GamescopeWsiHdr10Witness&,
+                           const GamescopeWsiHdr10Witness&) = default;
+  };
+  std::optional<GamescopeWsiHdr10Witness> gamescopeWsiHdr10{};
 
   [[nodiscard]] bool IsValid() const noexcept;
   friend bool operator==(const VideoOutputPreparationCandidateScope& left,
@@ -198,6 +233,7 @@ struct VideoOutputPreparationCandidateScope
            left.outputEnvironment == right.outputEnvironment &&
            left.executionContextGeneration == right.executionContextGeneration &&
            left.imageDescriptionResourceGeneration == right.imageDescriptionResourceGeneration &&
+           left.gamescopeWsiHdr10 == right.gamescopeWsiHdr10 &&
            left.desiredOutputState.encoding == right.desiredOutputState.encoding &&
            left.desiredOutputState.mode == right.desiredOutputState.mode &&
            left.desiredOutputState.renderTarget.mode == right.desiredOutputState.renderTarget.mode &&
@@ -231,22 +267,28 @@ struct VideoGuiOutputDomainContract
   bool imageDescriptionResourceRequired{false};
 };
 
-//! Returns the only VIDEO_GUI preparation domains currently supported. HLG and Dolby Vision
-//! remain outside this contract until they have their own qualified preparation paths.
+//! Only the exact Gamescope witness can select the WSI-owned PQ preparation
+//! contract. Default calls retain the existing Kodi-owned PQ and native SDR paths.
+//! This semantic distinction grants no swapchain, frame or presentation authority.
 [[nodiscard]] constexpr std::optional<VideoGuiOutputDomainContract>
-ExpectedVideoGuiDomainContract(OutputEncoding encoding, VideoOutputMode mode) noexcept
+ExpectedVideoGuiDomainContract(OutputEncoding encoding,
+                               VideoOutputMode mode,
+                               bool gamescopeWsiHdr10 = false) noexcept
 {
   if (encoding == OutputEncoding::PQ_BT2020 && mode == VideoOutputMode::HDR_PQ)
     return VideoGuiOutputDomainContract{OutputEncoding::PQ_BT2020,
                                         VideoOutputMode::HDR_PQ,
                                         OutputSurfaceEncoding::PQ,
                                         10,
-                                        OutputMetadataPreparationKind::PREPARED_RESOURCE,
+                                        gamescopeWsiHdr10
+                                            ? OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10
+                                            : OutputMetadataPreparationKind::PREPARED_RESOURCE,
                                         OutputColorPrimaries::BT2020,
                                         OutputColorTransfer::PQ,
                                         GuiCompositeEncoding::SDR_IN_PQ,
-                                        true};
-  if (encoding == OutputEncoding::SDR_BT709 && mode == VideoOutputMode::SDR)
+                                        !gamescopeWsiHdr10};
+  if (!gamescopeWsiHdr10 && encoding == OutputEncoding::SDR_BT709 &&
+      mode == VideoOutputMode::SDR)
     return VideoGuiOutputDomainContract{OutputEncoding::SDR_BT709,
                                         VideoOutputMode::SDR,
                                         OutputSurfaceEncoding::SDR,
@@ -311,9 +353,11 @@ enum class VideoGuiTargetNomination
 
 inline bool VideoOutputPreparationCandidateScope::IsValid() const noexcept
 {
+  const bool gamescope = gamescopeWsiHdr10.has_value();
   const auto contract = ExpectedVideoGuiDomainContract(desiredOutputState.encoding,
-                                                       desiredOutputState.mode);
-  return contract && sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
+                                                       desiredOutputState.mode, gamescope);
+  return contract && (!gamescope || gamescopeWsiHdr10->Matches(*this)) &&
+         sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
          rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
          presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
          runtimeCandidateOwner.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
@@ -329,9 +373,38 @@ inline bool VideoOutputPreparationCandidateScope::IsValid() const noexcept
          IsVideoColorOutputStateValid(desiredOutputState) &&
          desiredOutputState.encoding == contract->targetEncoding &&
          desiredOutputState.mode == contract->outputMode &&
-         (contract->imageDescriptionResourceRequired ||
+         (contract->imageDescriptionResourceRequired || gamescope ||
           (!desiredOutputState.outputSignal.staticMetadata.masteringDisplay &&
-           !desiredOutputState.outputSignal.staticMetadata.contentLight));
+           !desiredOutputState.outputSignal.staticMetadata.contentLight)) &&
+         (!gamescope ||
+          ((desiredOutputState.outputSignal.decision == OutputStaticMetadataDecision::OMIT &&
+            desiredOutputState.outputSignal.equivalence == OutputMetadataEquivalence::NOT_PROVEN &&
+            !desiredOutputState.outputSignal.staticMetadata.masteringDisplay &&
+            !desiredOutputState.outputSignal.staticMetadata.contentLight) ||
+           (desiredOutputState.outputSignal.decision ==
+                OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE &&
+            desiredOutputState.outputSignal.equivalence != OutputMetadataEquivalence::NOT_PROVEN &&
+            desiredOutputState.outputSignal.staticMetadata.masteringDisplay &&
+            desiredOutputState.outputSignal.staticMetadata.contentLight &&
+            desiredOutputState.outputSignal.staticMetadata.IsStructurallyValid())));
+}
+
+// The Gamescope WSI HDR10 tuple has no Kodi-owned image-description resource. This
+// predicate validates the exact candidate-owned transport witness and PQ preparation; it
+// does not grant native WSI activation or permit metadata fabrication.
+[[nodiscard]] inline bool IsGamescopeWsiHdr10MetadataWithoutDescription(
+    const VideoOutputPreparationCandidateScope& scope,
+    const OutputImageDescriptionPreparation& metadata) noexcept
+{
+  return scope.IsValid() && scope.gamescopeWsiHdr10.has_value() &&
+         scope.imageDescriptionResourceGeneration == 0 &&
+         metadata.kind == OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10 &&
+         metadata.generation != 0 && metadata.preparedResourceGeneration == 0 &&
+         metadata.encoding == OutputSurfaceEncoding::PQ &&
+         metadata.primaries == OutputColorPrimaries::BT2020 &&
+         metadata.transfer == OutputColorTransfer::PQ &&
+         metadata.staticMetadata == OutputPreparationSupport::SUPPORTED &&
+         metadata.nativeHlg == OutputPreparationSupport::UNSUPPORTED;
 }
 
 // Immutable proof that one exact frame was admitted on this candidate route. The frame handle

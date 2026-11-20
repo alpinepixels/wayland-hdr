@@ -868,6 +868,13 @@ public:
     system.m_imageDescriptionPlatformAvailableForTesting = available;
   }
 
+  static void PublishGamescopeHdrPolicyForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::optional<KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityCandidate> candidate)
+  {
+    system.PublishGamescopeHdrPolicyCandidate(std::move(candidate));
+  }
+
   static bool EstablishOwnerThread(CWinSystemWaylandVulkan& system)
   {
     return system.CheckRuntimeOwnerThread();

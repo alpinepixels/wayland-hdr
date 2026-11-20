@@ -25,6 +25,10 @@ enum class VulkanWaylandWsiColorAuthority
   //! signalled by the WSI itself (a Gamescope-style layer). Kodi must not attach its own image
   //! description; this route is recognised but not yet qualified for activation.
   WSI_MANAGED,
+  //! Not inferred from the surface alone. The exact Stage 2C.1 Gamescope authority
+  //! candidate must be revalidated by the owner before a native PQ presentation
+  //! representation can be prepared. Never selected by the ordinary resolver.
+  GAMESCOPE_HDR10_PQ,
 };
 
 //! The swapchain colour space a Kodi-owned authority pairs with, or none when the WSI owns colour.
@@ -38,6 +42,7 @@ enum class VulkanWaylandWsiColorAuthority
     case VulkanWaylandWsiColorAuthority::SRGB_UNMANAGED_NONE:
       return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     case VulkanWaylandWsiColorAuthority::WSI_MANAGED:
+    case VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ:
       return std::nullopt;
   }
   return std::nullopt;
@@ -68,9 +73,16 @@ struct VulkanWaylandPresentationFormatContract
 
   [[nodiscard]] bool IsValidFor(VkFormat format, VkColorSpaceKHR colorSpace) const noexcept
   {
+    // A named PQ pairing is legal only for the explicitly qualified Gamescope
+    // WSI route. In particular, WSI_MANAGED remains unqualified, even if it
+    // happens to enumerate HDR10. The caller must additionally hold and
+    // revalidate its exact output/connection/runtime candidate at commit time.
+    const bool gamescopePq = wsiColorAuthority == VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ;
     const auto pairedColorSpace = KodiOwnedVulkanWaylandColorSpace(wsiColorAuthority);
-    if (!pairedColorSpace || colorSpace != *pairedColorSpace || !alphaOpaque ||
-        requiredImageUsage != VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+    if ((!gamescopePq && (!pairedColorSpace || colorSpace != *pairedColorSpace)) ||
+        (gamescopePq && colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) ||
+        !alphaOpaque || requiredImageUsage != VK_IMAGE_USAGE_TRANSFER_DST_BIT ||
+        (gamescopePq && signal != VulkanWaylandPresentationSignal::PQ))
       return false;
 
     if (signal == VulkanWaylandPresentationSignal::SDR)

@@ -24,6 +24,9 @@ enum class OutputMetadataPreparationKind
 {
   PREPARED_RESOURCE,
   NATIVE_SDR,
+  // Native Vulkan HDR10/PQ signalling owned by Gamescope WSI. Not a Kodi
+  // image-description resource and never permission to create a swapchain.
+  GAMESCOPE_WSI_HDR10,
 };
 
 struct PhysicalOutputSurfacePreparation

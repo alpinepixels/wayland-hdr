@@ -15,6 +15,7 @@ namespace
 {
 constexpr char Swapchain[] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 constexpr char SwapchainMaintenance1[] = VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+constexpr char HdrMetadata[] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
 constexpr char ExternalMemoryFd[] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
 constexpr char ExternalMemoryDmaBuf[] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
 constexpr char ImageDrmFormatModifier[] = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME;
@@ -219,6 +220,9 @@ VulkanDevice::VulkanDevice(VkInstance instance,
   // vkReleaseSwapchainImagesKHR has its own entry point and is not a prerequisite for
   // present-fence tracking; target creation separately checks that procedure.
   m_capabilities.swapchainImageRelease = m_capabilities.swapchainMaintenance1;
+  m_capabilities.hdrMetadata =
+      std::find(m_enabledExtensions.begin(), m_enabledExtensions.end(), HdrMetadata) !=
+      m_enabledExtensions.end();
 }
 
 VulkanDevice::~VulkanDevice()
@@ -394,6 +398,11 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
       surfaceMaintenance1Enabled &&
       HasExtension(api.enumerateExtensions, selected.handle, SwapchainMaintenance1);
   std::vector<std::string> enabledExtensions{Swapchain};
+  // Optional device capability. The ordinary KWin/Wayland image-description
+  // route never calls vkSetHdrMetadataEXT. Only the explicit, provenance-gated
+  // Gamescope WSI activation path may submit HDR metadata.
+  if (HasExtension(api.enumerateExtensions, selected.handle, HdrMetadata))
+    enabledExtensions.emplace_back(HdrMetadata);
   if (hasExternalMemoryFd && hasExternalMemoryDmaBuf && hasImageDrmFormatModifier)
   {
     enabledExtensions.emplace_back(ExternalMemoryFd);
