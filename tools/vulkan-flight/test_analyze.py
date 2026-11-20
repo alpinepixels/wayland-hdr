@@ -42,9 +42,156 @@ from analyze import (build_first_present_causal_chain, build_source_presentation
                      build_resource_admission_reports,
                      build_application_process_operations)
 from analyze import build_gui_snapshot_presentation_correlations
+from analyze import build_wayland_output_routes
+from analyze import build_video_color_policy_decisions
+from analyze import build_wayland_image_description_presentations
 
 
 class FlightAnalyzerTest(unittest.TestCase):
+    def test_policy_decisions_decode_exact_inputs_without_inference(self):
+        def event(seq, identity, preference, hdr_enabled, tone_method, sdr_requested,
+                  can_tone_map, output, processing):
+            inputs = (preference | (hdr_enabled << 8) | (tone_method << 16) |
+                      (sdr_requested << 24) | (1 << 25) | (1 << 26) |
+                      (can_tone_map << 27))
+            facts = [*identity, 4, 12, 13, 3, inputs, 0, 0, output, processing]
+            return {"seq": seq, "mono_ns": seq * 500, "component": 2, "event": 12,
+                    "reason": 503, "result": 0, "facts": facts}
+
+        rows = build_video_color_policy_decisions([
+            event(1, [2, 2, 3], 0, 1, 1, 0, 1, 1, 0),
+            event(2, [2, 3, 3], 2, 1, 3, 1, 1, 0, 1),
+        ])
+        self.assertEqual(2, len(rows))
+        self.assertEqual("AUTO", rows[0]["hdr_output_preference"])
+        self.assertEqual(1, rows[0]["display_hdr_enabled"])
+        self.assertEqual("REINHARD", rows[0]["tone_map_method"])
+        self.assertEqual(1, rows[0]["can_tone_map_evaluated"])
+        self.assertEqual(1, rows[0]["can_tone_map"])
+        self.assertEqual("2:2:3", rows[0]["source_identity"])
+        self.assertEqual("FORCE_SDR", rows[1]["hdr_output_preference"])
+        self.assertEqual("HABLE", rows[1]["tone_map_method"])
+        self.assertEqual(1, rows[1]["sdr_output_requested"])
+
+    def test_image_description_joins_exact_wsi_serial_and_feedback(self):
+        def event(seq, component, kind, reason, result, facts, mono=None):
+            return {"seq": seq, "mono_ns": mono if mono is not None else seq * 1000,
+                    "component": component, "event": kind, "reason": reason,
+                    "result": result, "facts": facts + [0] * (12 - len(facts))}
+
+        attach = [3, 7, 88, 2, 55, 9, 4, 10, 5, 11, 12, 13]
+        binding = [900, 77, 5, 13, 3, 7, 88, 2, 10, 5, 11, 12]
+        details = [900, 77, 5, 13, 55, 9, 4, 10, 5, 11, 12, 13]
+        events = [
+            event(1, 6, 12, 352, 1, attach, mono=99000),
+            event(2, 6, 12, 353, 1, binding, mono=10),
+            event(3, 6, 12, 354, 1, details, mono=80000),
+            # Same generations but a different present serial must not join.
+            event(4, 6, 3, 100, 0, [5, 13, 31, 1, 901, 2, 1000104013, 64]),
+            event(5, 6, 3, 100, 0, [5, 13, 31, 1, 900, 2, 1000104013, 64]),
+            event(6, 6, 4, 318, 0, [0, 77, 1, 2, 3, 4, 0, 1, 1, 88, 1, 1]),
+            # Result 2 is the WSI-owned local commit trace and matches the exact target tuple.
+            event(7, 6, 3, 118, 2, [501, 5, 12, 13, 77, 3, 7, 64, 1000, 1, 3, 9]),
+            # A separate Kodi commit has application iteration 77 in facts[4], coincidentally
+            # equal to the feedback ID. It must not be treated as the WSI commit correlation.
+            event(8, 6, 3, 118, 1, [502, 5, 44, 13, 77, 3, 7, 64, 1000, 1, 3, 9]),
+            # A WSI-owned trace with the same feedback but a different target generation is stale.
+            event(9, 6, 3, 118, 2, [503, 5, 99, 13, 77, 3, 7, 64, 1000, 1, 3, 9]),
+        ]
+        rows = build_wayland_image_description_presentations(events)
+        self.assertEqual(1, len(rows))
+        row = rows[0]
+        self.assertEqual(900, row["present_serial"])
+        self.assertEqual("MATCHED", row["description_marshal_record"])
+        self.assertEqual(1, row["description_identity_exact"])
+        self.assertEqual("MATCHED", row["wsi_present_record"])
+        self.assertEqual("QUEUE_PRESENT_ACCEPTED", row["wsi_status"])
+        self.assertEqual("NOT_EXPOSED_BY_VULKAN_WSI",
+                         row["wl_surface_commit_protocol_identity"])
+        self.assertEqual("MATCHED", row["wsi_surface_commit_trace_record"])
+        self.assertEqual("501", row["wsi_surface_commit_trace_ids"])
+        self.assertEqual("7", row["wsi_surface_commit_trace_seqs"])
+        self.assertEqual("EXACT_DESCRIPTION_WSI_AND_LOCAL_COMMIT_TRACE;PROTOCOL_SERIAL_UNAVAILABLE",
+                         row["commit_relation"])
+        self.assertEqual(0, row["separate_kodi_surface_commits_joined"])
+        self.assertEqual("MATCHED", row["feedback_record"])
+        self.assertEqual("PRESENTED", row["feedback_outcomes"])
+        self.assertFalse(row["timestamp_join_used"])
+
+        mismatched = list(events)
+        mismatched[2] = event(3, 6, 12, 354, 0, details)
+        row = build_wayland_image_description_presentations(mismatched)[0]
+        self.assertEqual(0, row["description_identity_exact"])
+
+        mismatched = list(events)
+        mismatched[0] = event(1, 6, 12, 352, 0, attach)
+        row = build_wayland_image_description_presentations(mismatched)[0]
+        self.assertEqual(0, row["description_identity_exact"])
+
+    def test_wayland_output_contract_joins_exact_runtime_surface_and_swapchain(self):
+        def event(seq, reason, facts):
+            return {"seq": seq, "mono_ns": seq * 1000, "component": 6,
+                    "event": 12, "reason": reason, "result": 1,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        capability_flags = 1 | (1 << 8) | (1 << 10) | (1 << 11) | (2 << 16)
+        selected = [3, 7, 4, 19, 64, 0x1234, 5, 8, 9, capability_flags, 88, 2]
+        contract_flags = 10 | (1 << 24) | (1 << 32) | (1 << 40) | (1 << 41) | (1 << 42)
+        realized = [3, 7, 4, 19, 64, 1000104008, 1, 1, 1, 1, 0, contract_flags]
+        # Same owner/runtime but a different swapchain generation must not inherit selection.
+        orphan_contract = list(realized)
+        orphan_contract[3] = 20
+        def wsi(seq, surface_generation, swapchain_generation, color_space, fmt, kind=3):
+            return {"seq": seq, "mono_ns": seq * 1000, "component": 6,
+                    "event": kind, "reason": 100, "result": 0 if kind == 3 else -1,
+                    "facts": [surface_generation, swapchain_generation, 101, 2, seq,
+                              1, color_space, fmt, 0, 0, 0, 0]}
+
+        rows = build_wayland_output_routes([
+            event(10, 350, selected), event(11, 351, realized),
+            event(12, 351, orphan_contract),
+            wsi(13, 4, 19, 1000104013, 64),
+            wsi(14, 4, 19, 1000104013, 64, 5),
+            wsi(15, 4, 20, 1000104008, 44),
+        ])
+        self.assertEqual(2, len(rows))
+        row = next(item for item in rows if item["swapchain_generation"] == 19)
+        self.assertEqual("PRESENT", row["selection_record"])
+        self.assertEqual("PRESENT", row["realized_contract_record"])
+        self.assertEqual(64, row["selected_output_global"])
+        self.assertEqual(1, row["display_capability_query_status"])
+        self.assertEqual(1, row["supports_hdr10"])
+        self.assertEqual(1, row["effective_kodi_hdr_enabled"])
+        self.assertEqual(1, row["policy_snapshot_matches_runtime_environment"])
+        self.assertEqual(2, row["hdr_output_preference"])
+        self.assertEqual(1000104008, row["vk_color_space"])
+        self.assertEqual(10, row["channel_depth"])
+        self.assertEqual(1, row["policy_encoding"])
+        self.assertEqual("EXACT_SURFACE_SWAPCHAIN_GENERATIONS", row["wsi_join"])
+        self.assertEqual(2, row["wsi_present_call_count"])
+        self.assertEqual(1, row["wsi_present_success_count"])
+        self.assertEqual(1, row["wsi_present_reject_count"])
+        self.assertEqual("64", row["wsi_vk_formats"])
+        self.assertEqual("1000104013", row["wsi_vk_color_spaces"])
+        orphan = next(item for item in rows if item["swapchain_generation"] == 20)
+        self.assertEqual("MISSING", orphan["selection_record"])
+        self.assertEqual("PRESENT", orphan["realized_contract_record"])
+        self.assertEqual("44", orphan["wsi_vk_formats"])
+        self.assertEqual("1000104008", orphan["wsi_vk_color_spaces"])
+
+    def test_legacy_wsi_contract_is_kept_without_fabricating_runtime_owner(self):
+        event = {"seq": 1, "mono_ns": 1000, "component": 6, "event": 3, "reason": 100,
+                 "result": 0, "facts": [1, 3, 5, 2, 9, 1, 1000104013, 64, 0, 0, 0, 0]}
+        rows = build_wayland_output_routes([event])
+        self.assertEqual(1, len(rows))
+        self.assertEqual("", rows[0]["runtime_owner"])
+        self.assertEqual("", rows[0]["runtime_generation"])
+        self.assertEqual("MISSING", rows[0]["selection_record"])
+        self.assertEqual("MISSING", rows[0]["realized_contract_record"])
+        self.assertEqual("EXACT_SURFACE_SWAPCHAIN_GENERATIONS", rows[0]["wsi_join"])
+        self.assertEqual("64", rows[0]["wsi_vk_formats"])
+        self.assertEqual("1000104013", rows[0]["wsi_vk_color_spaces"])
+
     def test_gui_snapshot_exact_resource_feedback_chain_and_rejections(self):
         def event(seq, component, kind, reason, facts, result=1):
             return {"seq": seq, "mono_ns": seq * 1000, "component": component,
@@ -1324,6 +1471,10 @@ class FlightAnalyzerTest(unittest.TestCase):
             ev(10, 3, 112, 0, [0, 18, 3, 7, 41, 91, 555, 6, 10, 1, 0, 0]),
             ev(11, 13, 274, 0, [555, 6, 10, 3, 1, 9, 8, 7, 5, 1, 0, 0]),
             ev(12, 14, 275, 0, [555, 6, 10, 3, 1, 9, 0, 8, 7, 5, 1, 0]),
+            # Only result=2 is the WSI-owned commit schema; result=1 has application iteration
+            # 91, coincidentally equal to this candidate's feedback ID.
+            ev(13, 3, 118, 2, [777, 3, 12, 9, 91, 8, 21, 3, 9, 0, 0, 0]),
+            ev(14, 3, 118, 1, [778, 3, 12, 9, 91, 8, 21, 3, 9, 0, 0, 0]),
         ]
         rows = build_wsi_present_eligibility(events)
         self.assertEqual(len(rows), 1)
@@ -1346,6 +1497,7 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(row["image_index"], 1)
         self.assertEqual(row["native_present_serials"], "555")
         self.assertEqual(row["native_call_enter_count"], 1)
+        self.assertEqual(row["kodi_surface_commit_trace_ids"], "777")
         self.assertEqual(row["native_call_return_count"], 1)
 
     def test_first_present_recovery_reports_sealed_no_retarget_edge(self):
@@ -1535,6 +1687,8 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(first["completion_outcome"], "COMPLETED")
         self.assertEqual(first["candidate_defer_count"], 1)
         self.assertEqual(first["native_wsi_attempt_count"], 1)
+        self.assertEqual(first["wsi_surface_commit_correlations"], "88")
+        self.assertEqual(first["direct_commit_ids_temporal"], "")
         self.assertEqual(first["recipe_wait_codes_temporal_only"], "6")
         self.assertTrue(first["owner_returned_after_timeout_then_candidate_progress"])
         self.assertEqual(first["cycle_classification"], "TIMEOUT_ONLY_PROGRESS")
@@ -1547,6 +1701,7 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(len(candidate_rows), 3)
         self.assertEqual(candidate_rows[0]["candidate_target_generation"], 3)
         self.assertEqual(candidate_rows[0]["terminal_outcome"], "PRESENTED")
+        self.assertEqual(candidate_rows[0]["surface_commit_correlation_ids"], "88")
         self.assertEqual(candidate_rows[0]["exact_target_gate_results"], "3")
         self.assertEqual(candidate_rows[1]["candidate_target_generation"], 4)
         self.assertEqual(candidate_rows[1]["terminal_outcome"], "NO_MATCHED_NATIVE_WSI_ISSUE")
@@ -2130,11 +2285,14 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual([event["seq"] for event in events], [0, 1])
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 93)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 96)
             self.assertEqual(report["queue_gap_analysis"]["csv"], "queue_gap_analysis.csv")
             self.assertEqual(report["shutdown_presentation_ownership"]["csv"],
                              "shutdown_presentation_ownership.csv")
             for name in ("queue_gap_analysis.csv", "shutdown_presentation_ownership.csv",
+                         "wayland_output_routing.csv",
+                         "video_color_policy_decisions.csv",
+                         "wayland_image_description_presentations.csv",
                          "pq_pending_composition_reconcile.csv",
                          "pq_pending_composition_chain.csv",
                          "sdro_output_to_present_chain.csv",

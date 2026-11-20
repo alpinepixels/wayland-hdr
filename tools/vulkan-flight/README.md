@@ -504,6 +504,36 @@ ordering, and the fraction of measured sequence steps that are two or three refr
 interval using RenderManager CURRENT monotonic time when available. Legacy callback-only records
 remain joinable by ID but do not provide compositor phase.
 
+`VIDEO_QUALIFICATION` also retains two activation-time `WAYLAND_PRESENT` state records,
+`FlightWaylandOutputDiagnosticReason::OUTPUT_SELECTION` (350) and `REALIZED_CONTRACT` (351).
+The analyzer emits `wayland_output_routing.csv`, joined by runtime owner/generation and exact
+surface/swapchain generation. The selection record carries the surface's unique entered
+`wl_output` global name, the FNV-1a-64 hash of its backend connector ID, display-output and
+output-environment generations, the captured capability query and its policy-snapshot match,
+plus output-policy identity. The realized-contract record carries the successful swapchain's
+signal, encoding, primaries, transfer, range, depth and authority facts. The analyzer joins
+`VulkanWaylandSwapchain` reason-100 `vkQueuePresentKHR` records by exact surface and swapchain
+generations to expose the actual per-generation `VkFormat`, `VkColorSpaceKHR`, image generation
+and image-index values. Reason 100 has no runtime-owner field, so this is a resource-identity
+join, not a timestamp join. Vulkan WSI accepts the selected format/color-space tuple at swapchain
+creation; these records do not claim the television's final electrical signalling. The query's
+HDR bits are client-observed colour-manager capabilities; `effective_kodi_hdr_enabled` is the
+Kodi policy snapshot, not a direct KWin or display-panel HDR-mode observation.
+
+The same profile writes `video_color_policy_decisions.csv` with the exact per-source
+`hdrOutputPreference`, `display.hdrEnabled`, tone-map method and `CanToneMap()` evaluation/result,
+alongside source and policy generations and the selected route. It also writes
+`wayland_image_description_presentations.csv`: the full candidate image-description identity
+when attachment reaches `MARSHALLED`, then its exact identity binding to feedback ID and WSI
+surface/swapchain/present serial, joined to reason-100 `vkQueuePresentKHR` and reason-318
+presentation feedback. The feedback ID is carried by the same synchronous pre-present binding
+callback and the later feedback event. The analyzer additionally joins the result-2 reason-118
+WSI-owned local commit trace by feedback, surface, swapchain, runtime and target identities.
+Other reason-118 results describe separate Kodi-issued commits and are never joined through their
+application-iteration field. Vulkan WSI does not expose its internal protocol-level
+`wl_surface.commit` request serial, so the raw protocol identity remains unavailable. No
+timestamp-based association is made.
+
 ## Other recorded boundaries
 
 - Decoder output/admission, accepted video frame and RenderManager slot/current transitions.

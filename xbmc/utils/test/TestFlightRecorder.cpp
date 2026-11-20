@@ -496,6 +496,24 @@ TEST(TestFlightRecorder, VideoQualificationProfilePreservesLineageAndFiltersKnow
   EXPECT_TRUE(allows(FlightComponent::LIBPLACEBO_SUBMISSION, FlightEvent::STATE, 1));
   EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::SUBMIT, 0));
   EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 0));
+  EXPECT_TRUE(allows(
+      FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightWaylandOutputDiagnosticReason::OUTPUT_SELECTION)));
+  EXPECT_TRUE(allows(
+      FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightWaylandOutputDiagnosticReason::REALIZED_CONTRACT)));
+  EXPECT_TRUE(allows(
+      FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightWaylandOutputDiagnosticReason::IMAGE_DESCRIPTION_MARSHALLED)));
+  EXPECT_TRUE(allows(
+      FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightWaylandOutputDiagnosticReason::IMAGE_DESCRIPTION_PRESENT_BINDING)));
+  EXPECT_TRUE(allows(
+      FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE,
+      static_cast<uint16_t>(
+          FlightWaylandOutputDiagnosticReason::IMAGE_DESCRIPTION_PRESENT_BINDING_DETAILS)));
+  EXPECT_TRUE(allows(FlightComponent::VIDEO_RENDERER, FlightEvent::STATE, 503));
+  EXPECT_FALSE(allows(FlightComponent::VIDEO_RENDERER, FlightEvent::STATE, 504));
   EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::REJECT, 999));
   EXPECT_TRUE(allows(FlightComponent::RUNTIME, FlightEvent::REVOKE, 260));
   EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 283));

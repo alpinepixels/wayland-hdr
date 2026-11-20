@@ -562,6 +562,20 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
         return true; // Sparse source-aware handoff observations; unchanged opportunities dedup.
       return false; // Per-refresh polling snapshots remain excluded.
     }
+    if (component == FlightComponent::WAYLAND_PRESENT && event == FlightEvent::STATE &&
+        (reason == static_cast<uint16_t>(FlightWaylandOutputDiagnosticReason::OUTPUT_SELECTION) ||
+         reason == static_cast<uint16_t>(FlightWaylandOutputDiagnosticReason::REALIZED_CONTRACT) ||
+         (reason >= static_cast<uint16_t>(
+                        FlightWaylandOutputDiagnosticReason::IMAGE_DESCRIPTION_MARSHALLED) &&
+          reason <= static_cast<uint16_t>(
+                        FlightWaylandOutputDiagnosticReason::IMAGE_DESCRIPTION_PRESENT_BINDING_DETAILS))))
+      return true; // Activation routing, realized output and one-shot description-to-WSI join.
+    // Keep only the bounded per-source operation/contributor/envelope/policy witnesses;
+    // do not inherit VULKAN_PRESENTATION's blanket VIDEO_RENDERER state admission here.
+    if (component == FlightComponent::VIDEO_RENDERER && event == FlightEvent::STATE)
+      return reason >=
+                 static_cast<uint16_t>(FlightVideoQualificationReason::AUTHORIZED_OPERATION) &&
+             reason <= static_cast<uint16_t>(FlightVideoQualificationReason::POLICY_DECISION);
     return FlightRecorderProfileAllows(FlightRecorderProfile::SLOT_ADMISSION, component, event,
                                        reason);
   }
