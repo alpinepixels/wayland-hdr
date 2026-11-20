@@ -1258,6 +1258,14 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
       m_seekCompletion.reset();
       m_seekEnded.Reset();
 
+      // Generation invalidation prevents stale commit, while cancellation makes the old
+      // blocking transport operation actually return. Cancel inside the same critical section
+      // that publishes the plan: the worker resets the cancellation authority under this lock
+      // when it takes the plan, so the reset can only follow this cancel. Cancelling after
+      // the lock was released let an idle worker take the plan and reset first, and the late
+      // cancel then aborted the new seek's own connect.
+      RequestCancel();
+
       CLog::Log(LOGDEBUG,
                 "NETN8 SEEK plan generation={} operation={} requestedPosition={} "
                 "physicalSourcePosition={} cachePosition={} cacheEndPosition={} mode={} "
@@ -1272,11 +1280,6 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
               "NETN8 SEEK request generation={} operation={} requestedPosition={} "
               "mode={} source=<{}>",
               generation.Value(), seekOperationId, iTarget, SourceSeekModeName(seekMode), m_sourcePath);
-
-    // Generation invalidation prevents stale commit, while cancellation makes
-    // the old blocking transport operation actually return. The worker resets
-    // the authority only after that operation has unwound.
-    RequestCancel();
 
     m_seekEvent.Set();
     while (true)
