@@ -7,6 +7,7 @@
  */
 
 #include "RenderManager.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboScalerPresets.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/VulkanBackgroundVideoTrace.h"
 #include "cores/VideoPlayer/VideoScanPresentationPolicy.h"
@@ -11372,6 +11373,12 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
           KODI::VIDEO::VideoPeakDetectionPreference::AUTO;
       break;
   }
+
+  // The per-file Kodi scaling method is the scaler preference. Only methods
+  // that name a qualified libplacebo preset map; every other value keeps the
+  // qualified default.
+  candidate.settings.scalerPreset =
+      KODI::VIDEO::LIBPLACEBO::ScalerPresetForScalingMethod(videoSettings.m_ScalingMethod);
 
   if (!winSystem)
   {

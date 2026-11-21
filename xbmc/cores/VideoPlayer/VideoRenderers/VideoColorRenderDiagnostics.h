@@ -131,6 +131,8 @@ enum class ColorCompositeStage
       return "INVALID_COLOR_MAP_MODE";
     case VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE:
       return "INVALID_PEAK_DETECTION_MODE";
+    case VideoColorProcessingInvalidReason::INVALID_SCALER_PRESET:
+      return "INVALID_SCALER_PRESET";
     case VideoColorProcessingInvalidReason::INVALID_TONE_MAP_METHOD:
       return "INVALID_TONE_MAP_METHOD";
     case VideoColorProcessingInvalidReason::COLOR_MAP_MODE_TONE_MAP_MISMATCH:

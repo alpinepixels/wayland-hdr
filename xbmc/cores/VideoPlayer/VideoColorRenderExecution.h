@@ -51,6 +51,7 @@ enum class VideoColorProcessingInvalidReason
   INVALID_TONE_MAP_METHOD,
   COLOR_MAP_MODE_TONE_MAP_MISMATCH,
   FALLBACK_TRIGGERS_WITHOUT_MODE,
+  INVALID_SCALER_PRESET,
 };
 
 struct VideoColorTargetCacheKey

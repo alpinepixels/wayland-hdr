@@ -567,6 +567,34 @@ TEST(TestVideoSettingsCapabilities, MissingGeometryFeaturesAndInvalidPathFailClo
             VideoSettingAvailability::UNAVAILABLE);
 }
 
+TEST(TestVideoSettingsCapabilities, ScalerPresetRendererShowsScalingWhereTheFilterExecutes)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.activeRenderMethod = RENDER_METHOD_STANDALONE_LIBPLACEBO;
+  info.rendererCapabilities.colorCapabilities->scalerPresets = true;
+  info.rendererCapabilities.scalingMethods->set(VS_SCALINGMETHOD_AUTO);
+  info.rendererCapabilities.scalingMethods->set(VS_SCALINGMETHOD_SPLINE36);
+  auto& chroma = info.source.color.layout.pixelStructure.chromaSubsampling;
+
+  // Upscaling always executes the chosen filter.
+  chroma = {true, 1, 1};
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::AVAILABLE);
+
+  // 4K 4:2:0 on a 4K output still reconstructs chroma with the chosen filter.
+  info.scale.relationship = VideoScaleRelationship::ONE_TO_ONE;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::AVAILABLE);
+
+  // 4:4:4 at 1:1 and when downscaling: no filter of the preset executes.
+  chroma = {false, 0, 0};
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::HIDDEN);
+  info.scale.relationship = VideoScaleRelationship::DOWNSCALE;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::HIDDEN);
+}
+
 TEST(TestVideoSettingsCapabilities, ScalingUsesScaleWithoutSourceValidity)
 {
   auto info = Current(VideoSourceClassification::SDR);

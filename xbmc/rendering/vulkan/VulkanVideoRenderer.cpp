@@ -2,6 +2,7 @@
 
 #include "VulkanVideoRenderTargetPreparation.h"
 #include "VulkanGamescopePqActivation.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboScalerPresets.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/VulkanBackgroundVideoTrace.h"
 
@@ -1138,7 +1139,20 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
   capabilities.dolbyVision = graph->DolbyVisionCapability();
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
+  // Every Vulkan video execution goes through the libplacebo params builder,
+  // which maps and qualifies the scaler presets on DIRECT and processing routes.
+  capabilities.scalerPresets = true;
   return capabilities;
+}
+
+bool VulkanVideoRenderer::Supports(ESCALINGMETHOD method) const
+{
+  // A pure, lease-free query: RenderManager calls this for every method while
+  // it configures the renderer, so it must not take the runtime configuration
+  // lease. Whether the presets execute for the current frame is published
+  // separately through GetColorCapabilities().scalerPresets, which the menu's
+  // applicability also requires.
+  return KODI::VIDEO::LIBPLACEBO::IsLibplaceboScalerPresetMethod(method);
 }
 
 

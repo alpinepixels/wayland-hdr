@@ -108,7 +108,7 @@ public:
 
   bool ConfigChanged(const VideoPicture& picture) override;
   bool SupportsMultiPassRendering() override { return false; }
-  bool Supports(ESCALINGMETHOD) const override { return false; }
+  bool Supports(ESCALINGMETHOD method) const override;
 
   [[nodiscard]] static unsigned int RenderManagerBufferCountForProducerCapacity(
       uint32_t producerCapacity) noexcept;

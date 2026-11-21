@@ -509,6 +509,40 @@ TEST(TestVideoColorPolicy, SdrIsDirectAndNeverPromotedToHdr)
             VideoRenderTargetColorState::TargetMode::LEGACY_ENCODED_OUTPUT);
 }
 
+TEST(TestVideoColorPolicy, ScalerPresetIsGrantedOnlyToAPresetRendererOnAnyExecutedRoute)
+{
+  auto settings = Settings();
+  settings.scalerPreset = VideoScalerPreset::SPLINE36;
+
+  // A renderer without the capability never receives the preference.
+  auto plain = Resolve(Source(VideoSourceClassification::SDR), Renderer(), SdrDisplay(), settings);
+  ASSERT_EQ(plain.execution, ColorExecutionDisposition::DIRECT);
+  EXPECT_EQ(plain.processing.reconstruction.scaler, VideoScalerPreset::DEFAULT);
+
+  auto renderer = Renderer();
+  renderer.scalerPresets = true;
+  // Sample reconstruction is not a colour transform: DIRECT carries it.
+  auto direct = Resolve(Source(VideoSourceClassification::SDR), renderer, SdrDisplay(), settings);
+  ASSERT_EQ(direct.execution, ColorExecutionDisposition::DIRECT);
+  EXPECT_EQ(direct.processing.path, ProcessingPath::DIRECT);
+  EXPECT_EQ(direct.processing.reconstruction.scaler, VideoScalerPreset::SPLINE36);
+
+  // A qualified processing route carries it too.
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  settings.toneMapMethod = VideoToneMapMethod::HABLE;
+  settings.toneMapParameter = 1.0F;
+  auto processed =
+      Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  ASSERT_EQ(processed.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(processed.processing.reconstruction.scaler, VideoScalerPreset::SPLINE36);
+
+  // An out-of-range preference is never forwarded.
+  settings = Settings();
+  settings.scalerPreset = static_cast<VideoScalerPreset>(99);
+  auto invalid = Resolve(Source(VideoSourceClassification::SDR), renderer, SdrDisplay(), settings);
+  EXPECT_EQ(invalid.processing.reconstruction.scaler, VideoScalerPreset::DEFAULT);
+}
+
 TEST(TestVideoColorPolicy, RendererTargetContractFlowsIntoDesiredOutput)
 {
   auto renderer = Renderer();

@@ -9,6 +9,7 @@
 #include "system_gl.h"
 
 #include "LibplaceboRenderExecutor.h"
+#include "LibplaceboScalerPresets.h"
 #include "LibplaceboGpuStageFences.h"
 #include "LibplaceboIsolatedTargetPool.h"
 #include "StandaloneVideoRenderExtent.h"
@@ -2750,6 +2751,7 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
   capabilities.peakDetection =
       KODI::VIDEO::LIBPLACEBO::CanExecuteLibplaceboPeakDetection(
           m_graph->backend->Snapshot().gpu);
+  capabilities.scalerPresets = true;
   return capabilities;
 }
 
@@ -4190,7 +4192,9 @@ bool CRendererLibplacebo::Supports(ERENDERFEATURE feature) const
   }
 }
 
-bool CRendererLibplacebo::Supports(ESCALINGMETHOD) const
+bool CRendererLibplacebo::Supports(ESCALINGMETHOD method) const
 {
-  return false;
+  // Advertised only while this execution actually executes the presets.
+  return KODI::VIDEO::LIBPLACEBO::IsLibplaceboScalerPresetMethod(method) &&
+         GetColorCapabilities().scalerPresets;
 }

@@ -15,6 +15,7 @@
 #include "application/ApplicationPlayer.h"
 #include "dialogs/GUIDialogYesNo.h"
 #include "input/actions/Action.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboScalerPresets.h"
 #include "input/actions/ActionIDs.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -858,8 +859,20 @@ void CGUIDialogVideoSettings::InitializeSettings()
 
   AddSpinner(groupVideo, SETTING_VIDEO_INTERLACEMETHOD, 16038, SettingLevel::Basic,
              static_cast<int>(videoSettings.m_InterlaceMethod), deinterlaceOptions);
-  AddSpinner(groupVideo, SETTING_VIDEO_SCALINGMETHOD, 16300, SettingLevel::Basic,
-             static_cast<int>(videoSettings.m_ScalingMethod), scalingOptions);
+  // On a scaler-preset renderer a stored method without a preset (Kodi's
+  // per-file default is LINEAR) executes the qualified default, so show Auto.
+  int scalingValue = static_cast<int>(videoSettings.m_ScalingMethod);
+  if (const auto appPlayer =
+          CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>())
+  {
+    const auto presentation = appPlayer->GetVideoPresentationInfo();
+    if (presentation.IsCurrent() && presentation.rendererCapabilities.colorCapabilities &&
+        presentation.rendererCapabilities.colorCapabilities->scalerPresets &&
+        !KODI::VIDEO::LIBPLACEBO::IsLibplaceboScalerPresetMethod(videoSettings.m_ScalingMethod))
+      scalingValue = static_cast<int>(VS_SCALINGMETHOD_AUTO);
+  }
+  AddSpinner(groupVideo, SETTING_VIDEO_SCALINGMETHOD, 16300, SettingLevel::Basic, scalingValue,
+             scalingOptions);
 
   AddVideoStreams(groupVideoStream, SETTING_VIDEO_STREAM);
 

@@ -70,6 +70,8 @@ VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
   if (state.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED &&
       state.colorMap.peakDetection != VideoPeakDetectionMode::ENABLED)
     return VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE;
+  if (!IsVideoScalerPresetValid(state.reconstruction.scaler))
+    return VideoColorProcessingInvalidReason::INVALID_SCALER_PRESET;
   if (state.colorMap.toneMapMethod != VideoToneMapMethod::OFF &&
       state.colorMap.toneMapMethod != VideoToneMapMethod::REINHARD &&
       state.colorMap.toneMapMethod != VideoToneMapMethod::ACES &&

@@ -178,6 +178,12 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   {
     result.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
   }
+  // Scaler presets are sample reconstruction, granted on any route the
+  // renderer executes itself (not on opaque native-platform presentation).
+  if (renderer.scalerPresets && result.processing.path != ProcessingPath::NATIVE_PLATFORM &&
+      result.processing.path != ProcessingPath::NONE &&
+      IsVideoScalerPresetValid(settings.scalerPreset))
+    result.processing.reconstruction.scaler = settings.scalerPreset;
   result.desiredOutput.encoding = output;
   result.desiredOutput.mode = OutputMode(output);
   result.desiredOutput.renderTarget.mode = renderer.renderTargetMode;

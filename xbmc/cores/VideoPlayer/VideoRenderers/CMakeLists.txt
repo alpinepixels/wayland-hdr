@@ -80,6 +80,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboRenderCore.h
                       LibPlacebo/LibplaceboRenderExecutor.h
                       LibPlacebo/LibplaceboRenderParamsBuilder.h
+                      LibPlacebo/LibplaceboScalerPresets.h
                       LibPlacebo/LibplaceboRenderOperation.h
                       LibPlacebo/LibplaceboRenderTarget.h
                       LibPlacebo/LibplaceboIsolatedTargetPool.h

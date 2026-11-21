@@ -466,6 +466,9 @@ struct RendererColorCapabilities
   // source-peak detection prerequisites. This is intentionally distinct from
   // general PQ tone mapping.
   bool peakDetection{false};
+  // The renderer executes Kodi's qualified scaler presets (VideoScalerPreset)
+  // through libplacebo and can prove their reconstruction gain.
+  bool scalerPresets{false};
   bool nativePlatformPresentation{false};
   std::optional<VideoToneMapMethodCapability> toneMapMethods;
 };
@@ -506,6 +509,27 @@ enum class VideoPeakDetectionPreference
   ON,
 };
 
+// Upscaling filter used for the main image and for chroma reconstruction.
+// DEFAULT is the qualified libplacebo default (lanczos); downscaling stays
+// hermite for every preset. Only separable (orthogonal) filters are listed:
+// their reconstruction gain is derived from generated filter weights.
+enum class VideoScalerPreset
+{
+  DEFAULT,
+  BILINEAR,
+  MITCHELL,
+  CATMULL_ROM,
+  SPLINE36,
+  LANCZOS,
+};
+
+[[nodiscard]] constexpr bool IsVideoScalerPresetValid(VideoScalerPreset preset) noexcept
+{
+  return preset == VideoScalerPreset::DEFAULT || preset == VideoScalerPreset::BILINEAR ||
+         preset == VideoScalerPreset::MITCHELL || preset == VideoScalerPreset::CATMULL_ROM ||
+         preset == VideoScalerPreset::SPLINE36 || preset == VideoScalerPreset::LANCZOS;
+}
+
 struct VideoColorPolicySettings
 {
   uint64_t generation{0};
@@ -517,6 +541,9 @@ struct VideoColorPolicySettings
   // Raw user preference. Policy decides whether the qualified source/output
   // relationship can authorize temporal source peak detection.
   VideoPeakDetectionPreference peakDetectionPreference{VideoPeakDetectionPreference::AUTO};
+  // Raw user preference. Policy grants it only to a renderer that executes
+  // and qualifies scaler presets.
+  VideoScalerPreset scalerPreset{VideoScalerPreset::DEFAULT};
 };
 
 enum class VideoColorMapMode
@@ -541,6 +568,11 @@ struct VideoColorMapState
   VideoPeakDetectionMode peakDetection{VideoPeakDetectionMode::DISABLED};
 };
 
+struct VideoReconstructionState
+{
+  VideoScalerPreset scaler{VideoScalerPreset::DEFAULT};
+};
+
 struct VideoProcessingColorState
 {
   constexpr VideoProcessingColorState() = default;
@@ -562,6 +594,9 @@ struct VideoProcessingColorState
   DynamicMetadataMode dynamicMetadata{DynamicMetadataMode::NONE};
   VideoColorMapState colorMap;
   VideoColorFallbackPolicy fallback;
+  // Sample reconstruction, not a colour transform: valid on DIRECT and
+  // processing routes alike.
+  VideoReconstructionState reconstruction;
 };
 
 enum class OutputStaticMetadataDecision

@@ -683,6 +683,73 @@ TEST_F(LibplaceboStaticColorExecutionTest, DefaultSamplerFamilyGainComesFromGene
   EXPECT_FALSE(builder.QualifyOneToOneSamplerFamily(unsupported).IsValid());
 }
 
+TEST_F(LibplaceboStaticColorExecutionTest, ScalerPresetsExecuteAndQualifyFromGeneratedWeights)
+{
+  CLibplaceboRenderParamsBuilder builder;
+  const auto defaults = builder.Build(Request());
+  ASSERT_TRUE(defaults.IsSuccess());
+  const auto defaultGain = builder.QualifyOneToOneSamplerFamily(defaults.prepared->Params());
+  ASSERT_TRUE(defaultGain.IsValid());
+
+  struct Expected
+  {
+    VideoScalerPreset preset;
+    const pl_filter_config* filter;
+  };
+  for (const auto& expected :
+       {Expected{VideoScalerPreset::LANCZOS, &pl_filter_lanczos},
+        Expected{VideoScalerPreset::BILINEAR, &pl_filter_bilinear},
+        Expected{VideoScalerPreset::MITCHELL, &pl_filter_mitchell},
+        Expected{VideoScalerPreset::CATMULL_ROM, &pl_filter_catmull_rom},
+        Expected{VideoScalerPreset::SPLINE36, &pl_filter_spline36}})
+  {
+    SCOPED_TRACE(expected.filter->name);
+    auto request = Request();
+    request.processing.reconstruction.scaler = expected.preset;
+    const auto built = builder.Build(request);
+    ASSERT_TRUE(built.IsSuccess());
+    const auto& params = built.prepared->Params();
+    ASSERT_NE(params.upscaler, nullptr);
+    EXPECT_TRUE(pl_filter_config_eq(params.upscaler, expected.filter));
+    ASSERT_NE(params.downscaler, nullptr);
+    EXPECT_STREQ(params.downscaler->name, pl_filter_hermite.name)
+        << "downscaling stays the qualified hermite filter for every preset";
+    EXPECT_EQ(params.plane_upscaler, nullptr) << "chroma follows the main upscaler";
+
+    const auto gain = builder.QualifyOneToOneSamplerFamily(params);
+    ASSERT_TRUE(gain.IsValid());
+    EXPECT_GE(gain.maximumGain, 1.0);
+    if (expected.preset == VideoScalerPreset::LANCZOS)
+    {
+      EXPECT_DOUBLE_EQ(gain.maximumGain, defaultGain.maximumGain);
+      EXPECT_EQ(gain.qualificationIdentity, defaultGain.qualificationIdentity);
+    }
+    else
+      EXPECT_NE(gain.qualificationIdentity, defaultGain.qualificationIdentity);
+    if (expected.preset == VideoScalerPreset::BILINEAR)
+      EXPECT_NEAR(gain.maximumGain, 1.0, 1e-5) << "a convex kernel cannot widen the signal";
+  }
+
+  // A chroma filter different from the main upscaler is not a qualified family.
+  auto mixed = defaults.prepared->Params();
+  mixed.plane_upscaler = &pl_filter_mitchell;
+  const auto mixedDiagnosis = builder.DiagnoseOneToOneSamplerFamily(mixed);
+  EXPECT_FALSE(mixedDiagnosis.IsValid());
+  EXPECT_EQ(mixedDiagnosis.failure, LibplaceboSamplerFamilyFailure::PLANE_UPSCALER_CONFIGURATION);
+
+  // A filter outside the preset table stays unqualified.
+  auto polar = defaults.prepared->Params();
+  polar.upscaler = &pl_filter_ewa_lanczossharp;
+  EXPECT_EQ(builder.DiagnoseOneToOneSamplerFamily(polar).failure,
+            LibplaceboSamplerFamilyFailure::UPSCALER_CONFIGURATION);
+
+  // An out-of-range preset is an invalid request, never a silent default.
+  auto invalid = Request();
+  invalid.processing.reconstruction.scaler = static_cast<VideoScalerPreset>(99);
+  EXPECT_EQ(builder.Build(invalid).status,
+            LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST);
+}
+
 TEST_F(LibplaceboStaticColorExecutionTest, BobFieldPassAttestsLineAverageReconstruction)
 {
   CLibplaceboRenderParamsBuilder builder;

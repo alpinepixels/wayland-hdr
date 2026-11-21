@@ -335,14 +335,57 @@ void HashU32(uint64_t& hash, uint32_t value)
     HashByte(hash, static_cast<uint8_t>(value >> shift));
 }
 
-KODI::VIDEO::VideoReconstructionGainQualification GenerateDefaultSamplerFamilyEvidence()
+// Kodi's qualified scaler presets. Every entry is a separable (non-polar)
+// libplacebo built-in filter, so its reconstruction gain is the generated
+// one-axis weight sum squared, exactly as for the original lanczos default.
+constexpr std::array<KODI::VIDEO::VideoScalerPreset, 6> QUALIFIED_SCALER_PRESETS{
+    KODI::VIDEO::VideoScalerPreset::DEFAULT,   KODI::VIDEO::VideoScalerPreset::BILINEAR,
+    KODI::VIDEO::VideoScalerPreset::MITCHELL,  KODI::VIDEO::VideoScalerPreset::CATMULL_ROM,
+    KODI::VIDEO::VideoScalerPreset::SPLINE36,  KODI::VIDEO::VideoScalerPreset::LANCZOS};
+
+const pl_filter_config* ScalerPresetFilter(KODI::VIDEO::VideoScalerPreset preset) noexcept
+{
+  switch (preset)
+  {
+    case KODI::VIDEO::VideoScalerPreset::DEFAULT:
+    case KODI::VIDEO::VideoScalerPreset::LANCZOS:
+      return &pl_filter_lanczos;
+    case KODI::VIDEO::VideoScalerPreset::BILINEAR:
+      return &pl_filter_bilinear;
+    case KODI::VIDEO::VideoScalerPreset::MITCHELL:
+      return &pl_filter_mitchell;
+    case KODI::VIDEO::VideoScalerPreset::CATMULL_ROM:
+      return &pl_filter_catmull_rom;
+    case KODI::VIDEO::VideoScalerPreset::SPLINE36:
+      return &pl_filter_spline36;
+  }
+  return nullptr;
+}
+
+// Exact identity of the upscaler against the qualified preset table. DEFAULT
+// and LANCZOS share a filter, so the first match (DEFAULT) names it.
+std::optional<std::size_t> QualifiedScalerPresetIndex(const pl_filter_config* upscaler) noexcept
+{
+  if (upscaler == nullptr)
+    return std::nullopt;
+  for (std::size_t index = 0; index < QUALIFIED_SCALER_PRESETS.size(); ++index)
+  {
+    const auto* const filter = ScalerPresetFilter(QUALIFIED_SCALER_PRESETS[index]);
+    if (filter != nullptr && pl_filter_config_eq(upscaler, filter))
+      return index;
+  }
+  return std::nullopt;
+}
+
+KODI::VIDEO::VideoReconstructionGainQualification GenerateSamplerFamilyEvidence(
+    const pl_filter_config& config)
 {
   // This is libplacebo execution evidence, generated from the same public
-  // filter API and built-in configuration used by pl_render_default_params.
+  // filter API and the exact built-in configuration handed to pl_render_image.
   constexpr int lutEntries = 256;
   constexpr int rowAlignment = 4;
   pl_filter_params filterParams{};
-  filterParams.config = pl_filter_lanczos;
+  filterParams.config = config;
   filterParams.lut_entries = lutEntries;
   filterParams.max_row_size = 4096;
   filterParams.row_stride_align = rowAlignment;
@@ -375,8 +418,12 @@ KODI::VIDEO::VideoReconstructionGainQualification GenerateDefaultSamplerFamilyEv
   }
   pl_filter_free(&filter);
 
-  if (!std::isfinite(maximumOneAxisGain) || maximumOneAxisGain < 1.0)
+  // Every built-in filter is normalised to unit DC gain, so the absolute
+  // weight sum is at least 1. A convex kernel (bilinear) sums to 1 up to float
+  // rounding; floor it at the exact bound rather than rejecting it.
+  if (!std::isfinite(maximumOneAxisGain) || maximumOneAxisGain < 1.0 - 1e-6)
     return {};
+  maximumOneAxisGain = std::max(maximumOneAxisGain, 1.0);
 
   // Include the route class and the permitted direct/linear fallback family.
   // The small relative margin covers accumulation roundoff; it is not a
@@ -396,12 +443,14 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboSamplerFamilyFailure
 SamplerFamilyConfigurationFailure(const pl_render_params& params)
 {
   using Failure = KODI::VIDEO::LIBPLACEBO::LibplaceboSamplerFamilyFailure;
-  if (params.upscaler == nullptr || !pl_filter_config_eq(params.upscaler, &pl_filter_lanczos))
+  if (!QualifiedScalerPresetIndex(params.upscaler))
     return Failure::UPSCALER_CONFIGURATION;
   if (params.downscaler == nullptr || !pl_filter_config_eq(params.downscaler, &pl_filter_hermite))
     return Failure::DOWNSCALER_CONFIGURATION;
+  // Chroma follows the main upscaler (NULL means "same as upscaler"). The
+  // one-to-one family gain is derived from that single filter on both axes.
   if (params.plane_upscaler != nullptr &&
-      !pl_filter_config_eq(params.plane_upscaler, &pl_filter_lanczos))
+      !pl_filter_config_eq(params.plane_upscaler, params.upscaler))
     return Failure::PLANE_UPSCALER_CONFIGURATION;
   if (params.plane_downscaler != nullptr &&
       !pl_filter_config_eq(params.plane_downscaler, &pl_filter_hermite))
@@ -593,6 +642,9 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
   params.color_map_params = colorMap.get();
   params.peak_detect_params = peakDetect.get();
   params.deinterlace_params = deinterlace.get();
+  params.upscaler = ScalerPresetFilter(request.processing.reconstruction.scaler);
+  if (params.upscaler == nullptr)
+    return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
 
   std::unique_ptr<LibplaceboPreparedRenderParams::ContainmentState> containmentState;
   std::unique_ptr<LibplaceboPreparedRenderParams::ReferenceWhiteState> referenceWhiteState;
@@ -738,6 +790,11 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
   params.color_map_params = nullptr;
   params.peak_detect_params = nullptr;
   params.deinterlace_params = deinterlace.get();
+  // A scaler preset is sample reconstruction, not a colour transform, so it
+  // is part of DIRECT's authorization like the default scaler it replaces.
+  params.upscaler = ScalerPresetFilter(authorization.processing.reconstruction.scaler);
+  if (params.upscaler == nullptr)
+    return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
 
   return {LibplaceboRenderParamsBuildStatus::SUCCESS,
           LibplaceboPreparedRenderParams{
@@ -758,7 +815,24 @@ LibplaceboSamplerFamilyQualification CLibplaceboRenderParamsBuilder::
   const auto configurationFailure = SamplerFamilyConfigurationFailure(params);
   if (configurationFailure != LibplaceboSamplerFamilyFailure::NONE)
     return {{}, configurationFailure};
-  static const auto evidence = GenerateDefaultSamplerFamilyEvidence();
+  const auto presetIndex = QualifiedScalerPresetIndex(params.upscaler);
+  if (!presetIndex)
+    return {{}, LibplaceboSamplerFamilyFailure::UPSCALER_CONFIGURATION};
+  // Generated once per preset; the table is immutable after first use.
+  static const auto presetEvidence = []
+  {
+    std::array<KODI::VIDEO::VideoReconstructionGainQualification,
+               QUALIFIED_SCALER_PRESETS.size()>
+        table{};
+    for (std::size_t index = 0; index < QUALIFIED_SCALER_PRESETS.size(); ++index)
+    {
+      const auto* const filter = ScalerPresetFilter(QUALIFIED_SCALER_PRESETS[index]);
+      if (filter != nullptr)
+        table[index] = GenerateSamplerFamilyEvidence(*filter);
+    }
+    return table;
+  }();
+  const auto& evidence = presetEvidence[*presetIndex];
   if (!evidence.valid)
     return {{}, LibplaceboSamplerFamilyFailure::FILTER_GENERATION_FAILED};
   if (!evidence.IsValid())

@@ -310,7 +310,31 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   else
     result.deinterlace = sourceUnknown;
 
-  if (presentation.scale.relationship == VideoScaleRelationship::ONE_TO_ONE)
+  // A renderer that executes Kodi's qualified scaler presets applies the
+  // chosen filter to upscaling and to chroma reconstruction; downscaling is
+  // always the qualified hermite filter.
+  const bool scalerPresetRenderer =
+      HasCurrentRenderer(presentation) && presentation.rendererCapabilities.colorCapabilities &&
+      presentation.rendererCapabilities.colorCapabilities->scalerPresets;
+  const auto& chroma = presentation.source.color.layout.pixelStructure.chromaSubsampling;
+  const bool chromaReconstructed =
+      chroma.applicable && (chroma.widthShift != 0 || chroma.heightShift != 0);
+  if (scalerPresetRenderer &&
+      (presentation.scale.relationship == VideoScaleRelationship::UPSCALE ||
+       presentation.scale.relationship == VideoScaleRelationship::MIXED ||
+       (presentation.scale.relationship == VideoScaleRelationship::ONE_TO_ONE &&
+        chromaReconstructed) ||
+       (presentation.scale.relationship == VideoScaleRelationship::DOWNSCALE &&
+        chromaReconstructed)))
+    result.scalingMethod = presentation.rendererCapabilities.scalingMethods
+                               ? Available()
+                               : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+  else if (scalerPresetRenderer &&
+           (presentation.scale.relationship == VideoScaleRelationship::ONE_TO_ONE ||
+            presentation.scale.relationship == VideoScaleRelationship::DOWNSCALE))
+    result.scalingMethod =
+        Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_SCALE);
+  else if (presentation.scale.relationship == VideoScaleRelationship::ONE_TO_ONE)
     result.scalingMethod =
         Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_SCALE);
   else if (presentation.scale.relationship == VideoScaleRelationship::UPSCALE ||
