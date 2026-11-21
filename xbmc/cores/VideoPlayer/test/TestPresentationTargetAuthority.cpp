@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
+
 using namespace KODI::VIDEO;
 
 namespace
@@ -250,6 +252,89 @@ TEST(TestPresentationTargetAuthority,
   EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticketD2));
 }
 
+TEST(TestPresentationTargetAuthority,
+     UnpresentedGeometryReplacementSupersessionPreservesExactActivePredecessor)
+{
+  PresentationTargetAuthority authority;
+  const auto identityFor = [](uint64_t surface, uint64_t drawable,
+                              const PresentationTargetOutputProjection& output) {
+    return *BuildPresentationTargetIdentity(
+        KODI::WINDOWING::PresentationSurfaceIdentity{surface},
+        KODI::WINDOWING::PresentationDrawableGeneration{drawable}, output, Requirements());
+  };
+  const auto target3 = identityFor(7, 3, SdrProjection());
+  const auto target4 = identityFor(7, 4, SdrProjection());
+  const auto target5 = identityFor(7, 5, SdrProjection());
+
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, target3}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto initial = authority.Snapshot();
+  ASSERT_TRUE(initial.preparing);
+  const PresentationTargetActivationEvidence ready3{
+      initial.preparing->generation, initial.preparing->identity,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY};
+  const auto initialTicket = authority.PrepareActivation(ready3, std::nullopt);
+  ASSERT_TRUE(initialTicket);
+  ASSERT_EQ(authority.CommitActivation(*initialTicket),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  initial = authority.Snapshot();
+  ASSERT_TRUE(initial.active);
+  const auto active3 = *initial.active;
+
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, target4, true}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto preparing4 = authority.Snapshot();
+  ASSERT_TRUE(preparing4.preparing);
+  ASSERT_EQ(preparing4.preparing->identity, target4);
+  const PresentationTargetActivationEvidence ready4{
+      preparing4.preparing->generation, target4, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+  const auto ticket4 = authority.PrepareActivation(ready4, active3.generation);
+  ASSERT_TRUE(ticket4);
+  // The execution-current successor has closed only the predecessor's new-use lane. It remains
+  // the exact ACTIVE physical target while the drawable-4 presentation is still unsubmitted.
+  ASSERT_EQ(authority.CloseActiveUseAdmissionForGuiSdrGeometrySuccessor(
+                *ticket4, active3.identity),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  auto wrongTicket = *ticket4;
+  wrongTicket.expectedActive = PresentationTargetGeneration{active3.generation.value + 1};
+  EXPECT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(wrongTicket, target5),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  const auto pqTarget5 = identityFor(7, 5, PqProjection());
+  EXPECT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(*ticket4, pqTarget5),
+            PresentationTargetCoordinatorResult::IDENTITY_MISMATCH)
+      << "a geometry replacement cannot change output colour or alpha requirements";
+  const auto crossSurface5 = identityFor(8, 5, SdrProjection());
+  EXPECT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(*ticket4, crossSurface5),
+            PresentationTargetCoordinatorResult::IDENTITY_MISMATCH);
+  auto changedAlpha5 = target5;
+  changedAlpha5.formatAlpha.alpha = PresentationTargetAlphaRequirement::REQUIRED;
+  EXPECT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(*ticket4, changedAlpha5),
+            PresentationTargetCoordinatorResult::IDENTITY_MISMATCH);
+  EXPECT_TRUE(authority.IsActivationTicketCurrent(*ticket4));
+
+  ASSERT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(*ticket4, target5),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto superseded = authority.Snapshot();
+  ASSERT_TRUE(superseded.active);
+  ASSERT_TRUE(superseded.preparing);
+  ASSERT_TRUE(superseded.terminal);
+  EXPECT_EQ(superseded.active->generation, active3.generation);
+  EXPECT_EQ(superseded.active->identity, target3);
+  EXPECT_EQ(superseded.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(superseded.preparing->identity, target5);
+  EXPECT_GT(superseded.preparing->generation.value, preparing4.preparing->generation.value);
+  EXPECT_EQ(superseded.terminal->generation, preparing4.preparing->generation);
+  EXPECT_EQ(superseded.terminal->identity, target4);
+  EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticket4));
+  EXPECT_EQ(authority.CommitActivation(*ticket4),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+}
+
 TEST(TestPresentationTargetAuthority, AbandonsExactPreparingActivationAndPreservesActivePredecessor)
 {
   PresentationTargetAuthority authority;
@@ -379,4 +464,202 @@ TEST(TestPresentationTargetAuthority, CancelledOrMismatchedTicketCannotPromoteCa
             PresentationTargetCoordinatorResult::STALE_GENERATION);
   EXPECT_TRUE(authority.Snapshot().preparing);
   EXPECT_FALSE(authority.Snapshot().active);
+}
+
+TEST(TestPresentationTargetAuthority,
+     GuiOnlySdrReplacementClosesPredecessorUseWithoutPrematurePhysicalPromotion)
+{
+  PresentationTargetAuthority authority;
+  const auto identity = Identity(901);
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, identity}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto initial = authority.Snapshot();
+  ASSERT_TRUE(initial.preparing);
+  ASSERT_EQ(ActivateReadyTarget(authority, initial.preparing->generation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto predecessor = authority.Snapshot();
+  ASSERT_TRUE(predecessor.active);
+  ASSERT_EQ(predecessor.active->useAdmission, PresentationTargetUseAdmission::OPEN);
+
+  // Output-transition-less GUI_ONLY SDR still needs a distinct physical successor target.
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, identity, true}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto staged = authority.Snapshot();
+  ASSERT_TRUE(staged.active);
+  ASSERT_TRUE(staged.preparing);
+  EXPECT_FALSE(staged.retiring);
+  ASSERT_EQ(staged.active->generation, predecessor.active->generation);
+  ASSERT_EQ(staged.active->useAdmission, PresentationTargetUseAdmission::OPEN);
+  const PresentationTargetActivationEvidence ready{
+      staged.preparing->generation, staged.preparing->identity,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY};
+  const auto successorTicket = authority.PrepareActivation(ready, staged.active->generation);
+  ASSERT_TRUE(successorTicket);
+  ASSERT_TRUE(authority.IsActivationTicketCurrent(*successorTicket));
+
+  // The native runtime execution handoff closes new predecessor uses, but cannot itself
+  // turn the PREPARING successor into the compositor's physically ACTIVE target.
+  EXPECT_EQ(authority.CloseActiveUseAdmission(staged.active->generation, staged.active->identity),
+            PresentationTargetCoordinatorResult::SLOT_OCCUPIED);
+  // A forged or mismatched ticket must not close the predecessor while it is still ACTIVE.
+  auto forgedTicket = *successorTicket;
+  ++forgedTicket.serial;
+  EXPECT_EQ(authority.CloseActiveUseAdmissionForGuiSdrSuccessor(
+                forgedTicket, staged.active->identity),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  EXPECT_EQ(authority.CloseActiveUseAdmissionForGuiSdrSuccessor(
+                *successorTicket, Identity(902)),
+            PresentationTargetCoordinatorResult::IDENTITY_MISMATCH);
+  EXPECT_EQ(authority.Snapshot().active->useAdmission, PresentationTargetUseAdmission::OPEN);
+  ASSERT_EQ(authority.CloseActiveUseAdmissionForGuiSdrSuccessor(
+                *successorTicket, staged.active->identity),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto held = authority.Snapshot();
+  ASSERT_TRUE(held.active);
+  ASSERT_TRUE(held.preparing);
+  EXPECT_EQ(held.active->generation, predecessor.active->generation);
+  EXPECT_EQ(held.active->useAdmission, PresentationTargetUseAdmission::CLOSED);
+  EXPECT_EQ(held.preparing->lifecycle, PresentationTargetLifecycle::PREPARING);
+  EXPECT_TRUE(authority.IsActivationTicketCurrent(*successorTicket));
+  // The ordinary API remains blocked by the outstanding ticket, even for a wrong generation.
+  EXPECT_EQ(authority.CloseActiveUseAdmission(staged.preparing->generation, staged.preparing->identity),
+            PresentationTargetCoordinatorResult::SLOT_OCCUPIED);
+  EXPECT_EQ(authority.Snapshot().active->generation, predecessor.active->generation);
+
+  // Only an independently authorized physical PRESENTED event may consume the exact PTA ticket.
+  ASSERT_EQ(authority.CommitActivation(*successorTicket),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto promoted = authority.Snapshot();
+  ASSERT_TRUE(promoted.active);
+  ASSERT_TRUE(promoted.retiring);
+  EXPECT_EQ(promoted.active->generation, staged.preparing->generation);
+  EXPECT_EQ(promoted.retiring->generation, predecessor.active->generation);
+  EXPECT_EQ(promoted.retiring->useAdmission, PresentationTargetUseAdmission::CLOSED);
+  EXPECT_FALSE(authority.IsActivationTicketCurrent(*successorTicket));
+}
+
+TEST(TestPresentationTargetAuthority, GuiOnlySdrClosureRejectsPqAndDifferentDrawable)
+{
+  for (const auto& successor : {PqIdentity(903), Identity(904)})
+  {
+    PresentationTargetAuthority authority;
+    ASSERT_EQ(authority.ReconcileCandidate(
+                  {PresentationTargetCandidateAvailability::AVAILABLE, Identity(903)}),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+    const auto initial = authority.Snapshot().preparing;
+    ASSERT_TRUE(initial);
+    ASSERT_EQ(ActivateReadyTarget(authority, initial->generation),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+    const auto predecessor = authority.Snapshot().active;
+    ASSERT_TRUE(predecessor);
+
+    ASSERT_EQ(authority.ReconcileCandidate(
+                  {PresentationTargetCandidateAvailability::AVAILABLE, successor, true}),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+    const auto preparing = authority.Snapshot().preparing;
+    ASSERT_TRUE(preparing);
+    const PresentationTargetActivationEvidence ready{
+        preparing->generation, preparing->identity, PresentationTargetReadiness::READY,
+        PresentationTargetReadiness::READY, PresentationTargetReadiness::READY};
+    const auto ticket = authority.PrepareActivation(ready, predecessor->generation);
+    ASSERT_TRUE(ticket);
+
+    EXPECT_EQ(authority.CloseActiveUseAdmissionForGuiSdrSuccessor(
+                  *ticket, predecessor->identity),
+              PresentationTargetCoordinatorResult::INVALID_STATE);
+    EXPECT_EQ(authority.Snapshot().active->useAdmission, PresentationTargetUseAdmission::OPEN);
+    EXPECT_TRUE(authority.IsActivationTicketCurrent(*ticket));
+  }
+}
+
+TEST(TestPresentationTargetAuthority, GuiOnlySdrGeometryClosureRequiresExactDrawableOnlySuccessor)
+{
+  PresentationTargetAuthority authority;
+  const auto predecessorIdentity = Identity(1001);
+  auto successorIdentity = predecessorIdentity;
+  successorIdentity.drawable = KODI::WINDOWING::PresentationDrawableGeneration{1002};
+
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, predecessorIdentity}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto initial = authority.Snapshot();
+  ASSERT_TRUE(initial.preparing);
+  ASSERT_EQ(ActivateReadyTarget(authority, initial.preparing->generation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto predecessor = authority.Snapshot().active;
+  ASSERT_TRUE(predecessor);
+  ASSERT_EQ(predecessor->useAdmission, PresentationTargetUseAdmission::OPEN);
+
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, successorIdentity, true}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto staged = authority.Snapshot();
+  ASSERT_TRUE(staged.preparing);
+  const PresentationTargetActivationEvidence ready{
+      staged.preparing->generation, staged.preparing->identity,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY};
+  const auto ticket = authority.PrepareActivation(ready, predecessor->generation);
+  ASSERT_TRUE(ticket);
+
+  auto forged = *ticket;
+  ++forged.serial;
+  EXPECT_EQ(authority.CloseActiveUseAdmissionForGuiSdrGeometrySuccessor(
+                forged, predecessor->identity),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  EXPECT_EQ(authority.CloseActiveUseAdmissionForGuiSdrGeometrySuccessor(
+                *ticket, Identity(1003)),
+            PresentationTargetCoordinatorResult::IDENTITY_MISMATCH);
+
+  EXPECT_EQ(authority.CloseActiveUseAdmissionForGuiSdrGeometrySuccessor(
+                *ticket, predecessor->identity),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  EXPECT_EQ(authority.Snapshot().active->useAdmission, PresentationTargetUseAdmission::CLOSED);
+  EXPECT_EQ(authority.Snapshot().preparing->identity, successorIdentity);
+  EXPECT_TRUE(authority.IsActivationTicketCurrent(*ticket));
+  EXPECT_EQ(authority.CommitActivation(*ticket), PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto promoted = authority.Snapshot();
+  ASSERT_TRUE(promoted.active);
+  ASSERT_TRUE(promoted.retiring);
+  EXPECT_EQ(promoted.active->identity, successorIdentity);
+  EXPECT_EQ(promoted.retiring->identity, predecessorIdentity);
+}
+
+TEST(TestPresentationTargetAuthority, GuiOnlySdrGeometryClosureRejectsOutputContractChange)
+{
+  PresentationTargetAuthority authority;
+  const auto predecessorIdentity = Identity(1011);
+  auto successorIdentity = predecessorIdentity;
+  successorIdentity.drawable = KODI::WINDOWING::PresentationDrawableGeneration{1012};
+  successorIdentity.output.range = OutputColorRange::LIMITED;
+
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, predecessorIdentity}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto initial = authority.Snapshot();
+  ASSERT_TRUE(initial.preparing);
+  ASSERT_EQ(ActivateReadyTarget(authority, initial.preparing->generation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto predecessor = authority.Snapshot().active;
+  ASSERT_TRUE(predecessor);
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, successorIdentity, true}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto staged = authority.Snapshot();
+  ASSERT_TRUE(staged.preparing);
+  const PresentationTargetActivationEvidence ready{
+      staged.preparing->generation, staged.preparing->identity,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY};
+  const auto ticket = authority.PrepareActivation(ready, predecessor->generation);
+  ASSERT_TRUE(ticket);
+
+  EXPECT_EQ(authority.CloseActiveUseAdmissionForGuiSdrGeometrySuccessor(
+                *ticket, predecessor->identity),
+            PresentationTargetCoordinatorResult::INVALID_STATE);
+  EXPECT_EQ(authority.Snapshot().active->useAdmission, PresentationTargetUseAdmission::OPEN);
+  EXPECT_TRUE(authority.IsActivationTicketCurrent(*ticket));
 }

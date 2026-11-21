@@ -1,5 +1,6 @@
 #include "rendering/vulkan/VulkanDevice.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -23,6 +24,7 @@ bool g_externalMemoryFd{};
 bool g_externalMemoryDmaBuf{};
 bool g_imageDrmModifier{};
 bool g_swapchainMaintenance1{};
+bool g_hdrMetadata{};
 bool g_swapchainMaintenanceFeature{};
 bool g_videoDecode{};
 bool g_videoShared{};
@@ -87,7 +89,8 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice,
   {
     *count = (g_swapchain ? 1U : 0U) + (g_externalMemoryFd ? 1U : 0U) +
              (g_externalMemoryDmaBuf ? 1U : 0U) + (g_imageDrmModifier ? 1U : 0U) +
-             (g_swapchainMaintenance1 ? 1U : 0U) + (g_videoDecode ? 3U : 0U);
+             (g_swapchainMaintenance1 ? 1U : 0U) + (g_hdrMetadata ? 1U : 0U) +
+             (g_videoDecode ? 3U : 0U);
     return VK_SUCCESS;
   }
   uint32_t index = 0;
@@ -103,6 +106,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice,
     add(g_externalMemoryDmaBuf, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     add(g_imageDrmModifier, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
     add(g_swapchainMaintenance1, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+    add(g_hdrMetadata, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     add(g_videoDecode, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME);
     add(g_videoDecode, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME);
     add(g_videoDecode, VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME);
@@ -114,6 +118,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice,
     add(g_externalMemoryFd, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     add(g_swapchain, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     add(g_swapchainMaintenance1, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+    add(g_hdrMetadata, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     add(g_videoDecode, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME);
     add(g_videoDecode, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME);
     add(g_videoDecode, VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME);
@@ -223,6 +228,7 @@ protected:
     g_externalMemoryDmaBuf = false;
     g_imageDrmModifier = false;
     g_swapchainMaintenance1 = false;
+    g_hdrMetadata = false;
     g_swapchainMaintenanceFeature = false;
     g_videoDecode = false;
     g_videoShared = false;
@@ -269,6 +275,24 @@ TEST_F(VulkanDeviceTest, SharedGraphicsVideoFamilyCreatesOnlyOneQueueRequest)
   ASSERT_EQ(result.device->QueueFamilies().size(), 2U);
   EXPECT_EQ(result.device->QueueFamilies()[0].createdQueueCount, 1U);
   EXPECT_EQ(result.device->QueueFamilies()[1].createdQueueCount, 0U);
+}
+
+TEST_F(VulkanDeviceTest, OptionalHdrMetadataIsEnabledOnlyWhenAdvertised)
+{
+  auto noExtension = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44),
+                                        Identity(), reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(noExtension.device);
+  EXPECT_FALSE(noExtension.device->Capabilities().HdrMetadataEnabled());
+
+  g_hdrMetadata = true;
+  auto available = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44),
+                                      Identity(), reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(available.device);
+  EXPECT_TRUE(available.device->Capabilities().HdrMetadataEnabled());
+  EXPECT_NE(std::find(available.device->EnabledDeviceExtensions().begin(),
+                      available.device->EnabledDeviceExtensions().end(),
+                      VK_EXT_HDR_METADATA_EXTENSION_NAME),
+            available.device->EnabledDeviceExtensions().end());
 }
 
 TEST_F(VulkanDeviceTest, CombinedCreatesOneQueueInfoAndPublishesIdentity)

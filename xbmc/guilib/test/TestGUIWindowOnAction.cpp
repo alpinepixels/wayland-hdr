@@ -7,6 +7,8 @@
  */
 
 #include "ServiceBroker.h"
+#include "FileItem.h"
+#include "FileItemList.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIAudioManager.h"
 #include "guilib/GUIControl.h"
@@ -21,6 +23,7 @@
 #include "guilib/GUIWindowManager.h"
 #include "threads/Thread.h"
 #include "windowing/WinSystem.h"
+#include "windows/GUIMediaWindow.h"
 
 #include <functional>
 #include <memory>
@@ -345,6 +348,45 @@ private:
   int m_focusRequests{0};
 };
 
+class CEmptyParentMediaWindow : public CGUIMediaWindow
+{
+public:
+  explicit CEmptyParentMediaWindow(int emptyParentCount) : CGUIMediaWindow(5102, "")
+  {
+    m_history.AddPath(GetRootPath());
+    for (int i = 0; i < emptyParentCount; ++i)
+      m_history.AddPath(DirectoryPath(i));
+    m_vecItems->SetPath(DirectoryPath(emptyParentCount - 1));
+  }
+
+  bool NavigateToParent() { return GoParentFolder(); }
+  int UpdateCount() const { return m_updateCount; }
+  const std::string& CurrentPath() const { return m_vecItems->GetPath(); }
+
+  std::string GetRootPath() override { return "plugin://plugin.video.redlight/"; }
+
+protected:
+  bool Update(const std::string& directory, bool) override
+  {
+    ++m_updateCount;
+    m_vecItems->Clear();
+    const std::string path = directory.empty() ? GetRootPath() : directory;
+    m_vecItems->SetPath(path);
+    if (path == GetRootPath())
+      m_vecItems->Add(CFileItemPtr(new CFileItem("root item")));
+    m_history.AddPath(path, m_strFilterPath);
+    return true;
+  }
+
+private:
+  static std::string DirectoryPath(int index)
+  {
+    return "plugin://plugin.video.redlight/test/" + std::to_string(index);
+  }
+
+  int m_updateCount{0};
+};
+
 } // namespace
 
 TEST(TestGUIWindowOnAction, PropagatesToTheParentWhenTheControlsSurvive)
@@ -377,6 +419,43 @@ TEST(TestGUIWindowOnAction, StopsPropagatingWhenTheControlsAreDestroyed)
 
   // the parent was freed by the teardown, so it must not have been offered the action
   EXPECT_FALSE(*parentOffered);
+}
+
+TEST(TestGUIWindowOnAction, DoesNotDispatchFocusToTheWindowWhenNoDefaultControlExists)
+{
+  auto parentOffered = std::make_shared<bool>(false);
+  int childActions = 0;
+  CTestWindow window(parentOffered, [&childActions]() { ++childActions; });
+  window.GetControl(CHILD_ID)->SetFocus(false);
+
+  EXPECT_FALSE(window.OnAction(CAction(ACTION_MOVE_LEFT)));
+  EXPECT_EQ(0, window.GetFocusedControlID());
+  EXPECT_EQ(0, childActions);
+  EXPECT_FALSE(*parentOffered);
+}
+
+TEST(TestGUIWindowOnAction, RecoversFocusToTheConfiguredDefaultControl)
+{
+  auto parentOffered = std::make_shared<bool>(false);
+  int childActions = 0;
+  CTestWindow window(parentOffered, [&childActions]() { ++childActions; });
+  window.SetDefaultControl(CHILD_ID, true);
+  window.GetControl(CHILD_ID)->SetFocus(false);
+
+  EXPECT_FALSE(window.OnAction(CAction(ACTION_MOVE_LEFT)));
+  EXPECT_EQ(CHILD_ID, window.GetFocusedControlID());
+  EXPECT_EQ(1, childActions);
+  EXPECT_TRUE(*parentOffered);
+}
+
+TEST(TestGUIMediaWindow, EmptyParentListingsDoNotConsumeTheCallStack)
+{
+  constexpr int EMPTY_PARENT_COUNT = 12000;
+  CEmptyParentMediaWindow window(EMPTY_PARENT_COUNT);
+
+  EXPECT_TRUE(window.NavigateToParent());
+  EXPECT_EQ("plugin://plugin.video.redlight/", window.CurrentPath());
+  EXPECT_EQ(EMPTY_PARENT_COUNT, window.UpdateCount());
 }
 
 TEST(TestGUIWindowOnAction, DoesNotRecoverFocusBeforeInitialization)

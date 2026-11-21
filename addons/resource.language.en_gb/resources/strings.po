@@ -22562,7 +22562,13 @@ msgctxt "#36558"
 msgid "Hable"
 msgstr ""
 
-#empty string with id 36559
+#. Suffix shown for a previously saved tone-mapping selection that cannot be executed by the
+#. current renderer or with the saved parameter. The value remains available so it can be
+# changed explicitly instead of being silently rewritten.
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#36559"
+msgid "unsupported by current processing settings"
+msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#36560"

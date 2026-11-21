@@ -105,6 +105,7 @@ const char* Vd5SubmissionResultName(CRenderManager::PictureSubmissionResult resu
     case Result::INVALID_COLOR_RENDER_REQUEST: return "INVALID_COLOR_RENDER_REQUEST";
     case Result::STALE_RESERVATION: return "STALE_RESERVATION";
     case Result::BACKEND_CAPACITY_BLOCKED: return "BACKEND_CAPACITY_BLOCKED";
+    case Result::GRAPH_OPERATION_BUSY: return "GRAPH_OPERATION_BUSY";
     case Result::RUNTIME_PREPARATION_PENDING: return "RUNTIME_PREPARATION_PENDING";
     case Result::RUNTIME_TRANSITION_PENDING: return "RUNTIME_TRANSITION_PENDING";
     case Result::BACKEND_REJECTED: return "BACKEND_REJECTED";
@@ -4148,9 +4149,14 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
                                      candidateDomain->primaries &&
                                  candidateScope->presentationIdentity.output.transfer ==
                                      candidateDomain->transfer;
-      const bool targetMatchesDomain = candidateDomain &&
-                                      targetSnapshot.facts.encoding ==
-                                          candidateDomain->targetEncoding;
+      const auto targetFactsDomain =
+          candidateDomain
+              ? ClassifyVideoGuiTargetFactsDomain(
+                    targetSnapshot.facts.availability, targetSnapshot.facts.encoding,
+                    candidateDomain->targetEncoding)
+              : VideoGuiTargetFactsDomainResult::TARGET_FACTS_UNAVAILABLE;
+      const bool targetMatchesDomain =
+          targetFactsDomain == VideoGuiTargetFactsDomainResult::MATCH;
       const bool candidateTargetJoinReady = candidateCurrent && frameCurrent && intentCurrent &&
                                             rendererCurrent && environmentCurrent && desiredDomain &&
                                             targetMatchesDomain;
@@ -4166,13 +4172,19 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
                              : !rendererCurrent          ? "RENDERER_POLICY_MISMATCH"
                              : !environmentCurrent       ? "OUTPUT_ENVIRONMENT_MISMATCH"
                              : !desiredDomain            ? "CANDIDATE_DOMAIN_MISMATCH"
+                             : targetFactsDomain ==
+                                       VideoGuiTargetFactsDomainResult::TARGET_FACTS_UNAVAILABLE
+                                 ? "TARGET_FACTS_UNAVAILABLE"
                              : !targetMatchesDomain      ? "TARGET_DOMAIN_MISMATCH"
                                                         : "CANDIDATE_T_JOIN_READY";
         const std::string diagnosticKey =
             std::to_string(candidateScope->runtimeCandidateOwner.value) + ":" +
             std::to_string(candidateScope->runtimeGeneration) + ":" +
             std::to_string(candidateScope->presentationGeneration.value) + ":" +
-            std::to_string(candidateScope->intentGeneration) + ":" + reason;
+            std::to_string(candidateScope->intentGeneration) + ":" + reason + ":availability=" +
+            std::to_string(static_cast<int>(targetSnapshot.facts.availability)) + ":encoding=" +
+            std::to_string(static_cast<int>(targetSnapshot.facts.encoding)) + ":producer=" +
+            std::to_string(targetSnapshot.publicationGeneration);
         if (diagnosticKey != m_lastCandidateOutputJoinDiagnostic)
         {
           m_lastCandidateOutputJoinDiagnostic = diagnosticKey;
@@ -4181,9 +4193,13 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               candidateTargetJoinReady ? LOGDEBUG : LOGWARNING,
               "R1-CANDIDATE-T-JOIN result={} reason={} owner={} runtime={} target={} "
               "scopeSource={}:{}:{} frame={}:{}:{} handle={} frameAuthPresent={} "
-              "frameAuthValid={} exactFrame={} candidateCurrent={} frameCurrent={} "
+              "frameAuthValid={} authOwner={} authRuntime={} authPresentation={} "
+              "authLifecycle={} authRenderer={} authExecution={} authFrame={}:{}:{} "
+              "authHandle={} exactFrame={} candidateCurrent={} frameCurrent={} "
               "intentCurrent={} rendererCurrent={} environmentCurrent={} desiredDomain={} "
-              "targetEncoding={} targetMatchesDomain={} expectedEncoding={} expectedSurface={}",
+              "targetAvailability={} targetProducerGeneration={} targetExecutionGeneration={} "
+              "targetExtent={}x{} targetEncoding={} targetMatchesDomain={} "
+              "expectedEncoding={} expectedSurface={}",
               candidateTargetJoinReady ? "READY" : "BLOCKED", reason,
               candidateScope->runtimeCandidateOwner.value, candidateScope->runtimeGeneration,
               candidateScope->presentationGeneration.value, candidateScope->sourceIdentity.epoch,
@@ -4191,8 +4207,25 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               candidateScope->sourceIdentity.timelineGeneration, renderedFrame.identity.epoch,
               renderedFrame.identity.sequence, renderedFrame.identity.timelineGeneration,
               renderedFrame.handle.ToString(), frameAuthorization.has_value(),
-              frameAuthorizationValid, exactFrame, candidateCurrent, frameCurrent, intentCurrent,
+              frameAuthorizationValid,
+              frameAuthorization ? frameAuthorization->executionBinding.owner.value : 0,
+              frameAuthorization ? frameAuthorization->executionBinding.runtimeGeneration : 0,
+              frameAuthorization
+                  ? frameAuthorization->executionBinding.presentationGeneration.value
+                  : 0,
+              frameAuthorization ? frameAuthorization->rendererLifecycleGeneration : 0,
+              frameAuthorization ? frameAuthorization->rendererGeneration : 0,
+              frameAuthorization ? frameAuthorization->rendererExecutionGeneration : 0,
+              frameAuthorization ? frameAuthorization->frameIdentity.epoch : 0,
+              frameAuthorization ? frameAuthorization->frameIdentity.sequence : 0,
+              frameAuthorization ? frameAuthorization->frameIdentity.timelineGeneration : 0,
+              frameAuthorization ? frameAuthorization->frameHandle.ToString() : "none",
+              exactFrame, candidateCurrent, frameCurrent, intentCurrent,
               rendererCurrent, environmentCurrent, desiredDomain,
+              static_cast<int>(targetSnapshot.facts.availability),
+              targetSnapshot.publicationGeneration,
+              targetSnapshot.facts.executionContextGeneration,
+              targetSnapshot.facts.allocationWidth, targetSnapshot.facts.allocationHeight,
               static_cast<int>(targetSnapshot.facts.encoding), targetMatchesDomain,
               candidateDomain ? static_cast<int>(candidateDomain->targetEncoding) : -1,
               candidateDomain ? static_cast<int>(candidateDomain->surfaceEncoding) : -1);
@@ -4224,11 +4257,14 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
               candidateTargetPublicationAccepted ? LOGDEBUG : LOGWARNING,
               "R1-CANDIDATE-T-PUBLISH status={} owner={} runtime={} target={} "
-              "frame={}:{}:{} handle={} generation={}",
+              "frame={}:{}:{} handle={} factsAvailability={} factsEncoding={} "
+              "producerGeneration={} generation={}",
               static_cast<int>(targetPublished.status), candidateScope->runtimeCandidateOwner.value,
               candidateScope->runtimeGeneration, candidateScope->presentationGeneration.value,
               renderedFrame.identity.epoch, renderedFrame.identity.sequence,
               renderedFrame.identity.timelineGeneration, renderedFrame.handle.ToString(),
+              static_cast<int>(facts.availability), static_cast<int>(facts.encoding),
+              targetSnapshot.publicationGeneration,
               targetPublished.publicationGeneration);
         }
         if (targetPublished.status == OutputPreparationPublicationStatus::PUBLISHED ||
@@ -4254,13 +4290,16 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
             m_lastCandidateOutputJoinDiagnostic = preparationStatusKey;
             CLog::Log(prepared.IsValid() ? LOGINFO : LOGWARNING,
                       "R1-CANDIDATE-PREPARATION status={} valid={} owner={} runtime={} "
-                      "target={} frame={}:{}:{} componentMask={}",
+                      "target={} frame={}:{}:{} factsAvailability={} factsEncoding={} "
+                      "producerGeneration={} componentMask={}",
                       static_cast<int>(prepared.status), prepared.IsValid(),
                       candidateScope->runtimeCandidateOwner.value,
                       candidateScope->runtimeGeneration,
                       candidateScope->presentationGeneration.value,
                       renderedFrame.identity.epoch, renderedFrame.identity.sequence,
                       renderedFrame.identity.timelineGeneration,
+                      static_cast<int>(facts.availability), static_cast<int>(facts.encoding),
+                      targetSnapshot.publicationGeneration,
                       static_cast<unsigned int>(m_outputPreparationAuthority
                                                    .CandidateStoredComponentMask(*candidateScope)
                                                    .value_or(OutputPreparationComponentMask::NONE)));
@@ -6085,6 +6124,7 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
       switch (attempt.status)
       {
         case RendererReleaseStatus::PENDING:
+        case RendererReleaseStatus::PENDING_OPERATION:
           if (!slot.retirePendingLogged)
           {
             logRelease(LOGDEBUG, "retain");
@@ -6505,6 +6545,7 @@ void CRenderManager::FrameMove()
       switch (attempt.status)
       {
         case RendererReleaseStatus::PENDING:
+        case RendererReleaseStatus::PENDING_OPERATION:
           if (!slot.retirePendingLogged)
           {
             logRelease(LOGDEBUG, "retain");
@@ -7313,6 +7354,7 @@ bool CRenderManager::ReconcileRendererShutdown(
         switch (releaseStatus)
         {
           case RendererReleaseStatus::PENDING:
+          case RendererReleaseStatus::PENDING_OPERATION:
             if (!slot.retirePendingLogged)
             {
               logRelease(LOGDEBUG, "retain");
@@ -9636,6 +9678,22 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
             presentation.active->generation, presentation.active->identity};
     }
 
+    std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> exactCurrentCandidateTarget;
+    if (event->type == KODI::VIDEO::CurrentOutputMailboxEventType::COMMAND && event->command &&
+        event->command->candidatePreparationScope && event->command->authorization.targetUse)
+    {
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      bool candidateTargetCurrent{false};
+      if (winSystem && event->command->candidateFrameAuthorization)
+        candidateTargetCurrent = winSystem->IsOutputPreparationCandidateFrameCurrent(
+            *event->command->candidateFrameAuthorization);
+      else if (winSystem)
+        candidateTargetCurrent = winSystem->IsOutputPreparationCandidateCurrent(
+            *event->command->candidatePreparationScope);
+      if (candidateTargetCurrent)
+        exactCurrentCandidateTarget = event->command->authorization.targetUse;
+    }
+
     KODI::VIDEO::VideoOutputShadowObservation observation;
     bool committed{false};
     {
@@ -9651,7 +9709,8 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       else
       {
         observation = m_outputShadowObserver.CommitPrepared(
-            prepared, event->qualificationGeneration, exactActiveTarget);
+            prepared, event->qualificationGeneration, exactActiveTarget,
+            exactCurrentCandidateTarget);
         if (observation.reason != KODI::VIDEO::VideoOutputShadowReason::GENERATION_EXHAUSTED)
         committed = m_outputAuthorizationMailbox.Consume(*event);
       }
@@ -9721,6 +9780,14 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
               KODI::VIDEO::OutputMetadataPreparationKind::NATIVE_SDR &&
           preparation.metadata.preparedResourceGeneration == 0)
       {
+        metadataReadyEvidence = true;
+      }
+      else if (command.candidatePreparationScope &&
+               KODI::VIDEO::IsGamescopeWsiHdr10MetadataWithoutDescription(
+                   *command.candidatePreparationScope, preparation.metadata))
+      {
+        // WSI-owned PQ has a validated candidate witness, not a Kodi image-description
+        // object. Report NOT_REQUIRED for precisely this candidate correlation.
         metadataReadyEvidence = true;
       }
       else if (preparation.metadata.kind ==
@@ -11131,6 +11198,35 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
   }
   const auto scanMode =
       KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
+  const auto recordPolicyDecision = [&picture](
+                                        const KODI::VIDEO::VideoColorPolicyResult& policy)
+  {
+    if (!KODI::UTILS::FlightRecorderIsEnabled())
+      return;
+
+    const uint64_t policyInputs =
+        static_cast<uint64_t>(policy.hdrOutputPreference) |
+        (static_cast<uint64_t>(policy.displayHdrEnabled) << 8U) |
+        (static_cast<uint64_t>(policy.toneMapPreference) << 16U) |
+        (static_cast<uint64_t>(policy.sdrOutputRequested) << 24U) |
+        (static_cast<uint64_t>(policy.colorProcessorAllowed) << 25U) |
+        (static_cast<uint64_t>(policy.canToneMapEvaluated) << 26U) |
+        (static_cast<uint64_t>(policy.canToneMap) << 27U);
+    const uint64_t policyOutcome =
+        static_cast<uint64_t>(policy.disposition) |
+        (static_cast<uint64_t>(policy.execution) << 8U) |
+        (static_cast<uint64_t>(policy.safeFallbackExecution) << 16U);
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_RENDERER, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(policy.disposition),
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoQualificationReason::POLICY_DECISION),
+        {picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+         policy.rendererGeneration, policy.displayGeneration, policy.settingsGeneration,
+         static_cast<uint64_t>(picture.sourceColorState.classification), policyInputs,
+         policyOutcome, static_cast<uint64_t>(policy.reason),
+         static_cast<uint64_t>(policy.desiredOutput.encoding),
+         static_cast<uint64_t>(policy.processing.toneMap)});
+  };
 
   if (!scanMode)
   {
@@ -11148,16 +11244,24 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
     policy.rendererGeneration = snapshots.renderer.generation;
     policy.displayGeneration = snapshots.display.generation;
     policy.settingsGeneration = snapshots.settings.generation;
+    policy.hdrOutputPreference = snapshots.settings.hdrOutputPreference;
+    policy.displayHdrEnabled = snapshots.display.hdrEnabled;
+    policy.sdrOutputRequested =
+        snapshots.settings.hdrOutputPreference == KODI::VIDEO::HdrOutputPreference::FORCE_SDR ||
+        !snapshots.display.hdrEnabled;
+    policy.toneMapPreference = snapshots.settings.toneMapMethod;
 
     if (snapshots.hasOutputEnvironment)
       policy.outputEnvironment = snapshots.outputEnvironment;
 
+    recordPolicyDecision(policy);
     return policy;
   }
 
   auto policy = KODI::VIDEO::ResolveVideoColorPolicy({picture.sourceColorState, *scanMode},
                                                        snapshots.renderer, snapshots.display,
                                                        snapshots.settings);
+  recordPolicyDecision(policy);
   if (snapshots.hasOutputEnvironment)
     policy.outputEnvironment = snapshots.outputEnvironment;
 
@@ -11728,6 +11832,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   const uint64_t submissionLifecycleGeneration = m_schedulerLifecycleGeneration;
   bool presentationAuthorized{false};
   bool qualifiedExecutionRejected{false};
+  bool graphOperationBusy{false};
   bool runtimePreparationPending{false};
   bool runtimeTransitionPending{false};
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest> queuedPreparationRequest;
@@ -11757,6 +11862,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
     const int diagnosticLevel =
         result == PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED ||
+                result == PictureSubmissionResult::GRAPH_OPERATION_BUSY ||
                 result == PictureSubmissionResult::RUNTIME_PREPARATION_PENDING ||
                 result == PictureSubmissionResult::RUNTIME_TRANSITION_PENDING ||
                 result == PictureSubmissionResult::FIELD_EXECUTION_UNQUALIFIED
@@ -12471,8 +12577,19 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                                  direct->ToRenderRequest(), *mismatch,
                                  *currentApplicationRequest);
           }
+          graphOperationBusy =
+              admission.rejection ==
+              KODI::VIDEO::RendererQualifiedExecutionRejection::GRAPH_OPERATION_BUSY;
           qualifiedExecutionRejected = true;
-          if (runtimeTransitionPending)
+          if (graphOperationBusy)
+          {
+            logVd5Admission("defer", "GRAPH_OPERATION_BUSY", signalAccepted ||
+                                legacyDirectCompatibility,
+                            false);
+            submission = {RendererSubmissionStatus::OPERATION_BUSY,
+                          RendererSubmissionDisposition::CALLER_RETAINED};
+          }
+          else if (runtimeTransitionPending)
           {
             logVd5Admission("defer", "EXACT_OUTPUT_ENVIRONMENT_TRANSITION_PENDING",
                             signalAccepted || legacyDirectCompatibility, false);
@@ -12576,7 +12693,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                 6, submittingFrame.workTicket ?
                        submittingFrame.workTicket->identity.authorityGeneration : 0,
                 submittingFrame.workTicket ? submittingFrame.workTicket->identity.value : 0);
-            submission = renderer->SubmitVideoPicture(picture, handle, *qualifiedExecution);
+            submission = renderer->SubmitVideoPicture(
+                picture, handle, *qualifiedExecution, std::move(*qualifiedExecutionAdmission));
             recordSubmissionStage(
                 7, submittingFrame.workTicket ?
                        submittingFrame.workTicket->identity.authorityGeneration : 0,
@@ -12892,6 +13010,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                                 ? PictureSubmissionResult::RUNTIME_PREPARATION_PENDING
                             : runtimeTransitionPending
                                 ? PictureSubmissionResult::RUNTIME_TRANSITION_PENDING
+                            : graphOperationBusy
+                                ? PictureSubmissionResult::GRAPH_OPERATION_BUSY
                             : qualifiedExecutionRejected
                                 ? PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED
                                 : ClassifySubmissionResult(submission.status));
@@ -15915,9 +16035,21 @@ CRenderManager::ProducerBlockReason CRenderManager::ClassifyProducerBlock(
 CRenderManager::PictureSubmissionResult CRenderManager::ClassifySubmissionResult(
     RendererSubmissionStatus status)
 {
-  return status == RendererSubmissionStatus::RETRY_LATER
-             ? PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED
-             : PictureSubmissionResult::BACKEND_REJECTED;
+  switch (status)
+  {
+    case RendererSubmissionStatus::RETRY_LATER:
+      return PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED;
+    case RendererSubmissionStatus::OPERATION_BUSY:
+      return PictureSubmissionResult::GRAPH_OPERATION_BUSY;
+    case RendererSubmissionStatus::ACCEPTED:
+      return PictureSubmissionResult::ACCEPTED;
+    case RendererSubmissionStatus::INVALID_HANDLE:
+    case RendererSubmissionStatus::UNSUPPORTED_RESOURCE:
+    case RendererSubmissionStatus::STALE_HANDLE:
+    case RendererSubmissionStatus::BACKEND_ERROR:
+      return PictureSubmissionResult::BACKEND_REJECTED;
+  }
+  return PictureSubmissionResult::BACKEND_REJECTED;
 }
 
 std::optional<CRenderManager::PresentationFrame> CRenderManager::GetSlotPresentation(
@@ -16048,6 +16180,8 @@ const char* CRenderManager::RendererReleaseStatusName(
   {
     case RendererReleaseStatus::PENDING:
       return "PENDING";
+    case RendererReleaseStatus::PENDING_OPERATION:
+      return "PENDING_OPERATION";
     case RendererReleaseStatus::RELEASED:
       return "RELEASED";
     case RendererReleaseStatus::STALE_HANDLE:
@@ -17295,7 +17429,9 @@ void CRenderManager::DeliverRendererRetirementNotifications(
     if (!acknowledged)
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(
-          LOGWARNING,
+          acknowledgement.status == RendererRetirementNotificationStatus::OPERATION_BUSY
+              ? LOGDEBUG
+              : LOGWARNING,
           "FRAMEOWNER renderer retirement NOT acknowledged "
           "handle={} reason={} acknowledgement={} pending=yes",
           handle.ToString(), RetirementReasonName(notification.reason),

@@ -1047,6 +1047,15 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   }
 
   const auto& targetIdentity = targetFrame.prepared->Identity();
+
+  // W3-B3-E: diagnostic-only observation of the actual target.
+  // Do not modify the prepared frame or execution authorization.
+  const auto& qualifiedOutput = color ? color->desiredOutput : direct->desiredOutput;
+  const auto& qualifiedTarget = qualifiedOutput.renderTarget;
+  const char* executionRoute = color ? "PROCESS" : "DIRECT";
+  const float actualTargetMinNits = effectiveTargetFrame.color.hdr.min_luma;
+  const float actualTargetMaxNits = effectiveTargetFrame.color.hdr.max_luma;
+
   const auto* targetPlane = &effectiveTargetFrame.planes[0];
   const pl_fmt_t* targetPlFormat = nullptr;
   std::ostringstream targetKey;
@@ -1054,6 +1063,16 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
             << targetIdentity.targetGeneration << ':' << reservation.content.contentGeneration
             << ':' << target.Descriptor().width << 'x' << target.Descriptor().height << ':'
             << (targetPlFormat ? targetPlFormat->signature : 0);
+  // Include changes to effective luminance, route and provenance in
+  // the existing diagnostic deduplication key.
+  targetKey << ':' << executionRoute
+            << ':' << static_cast<int>(qualifiedOutput.encoding)
+            << ':' << static_cast<int>(qualifiedTarget.luminanceSource)
+            << ':' << qualifiedTarget.peakLuminanceNits.has_value()
+            << ':' << std::hexfloat
+            << qualifiedTarget.peakLuminanceNits.value_or(0.0F)
+            << ':' << actualTargetMinNits
+            << ':' << actualTargetMaxNits;
   if (ShouldEmitImageQualityDiagnostic(g_lastTargetDiagnosticKey, targetKey.str()))
   {
     VkFormat vkTargetFormat = VK_FORMAT_UNDEFINED;
@@ -1067,7 +1086,9 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
               "LIBPLACEBO-TARGET-DIAG targetGeneration={} contentGeneration={} extent={}x{} "
               "planeCount={} plFormat={} plFormatSignature={} vkImage={} vkFormat={} "
               "componentDepth={} primaries={}({}) transfer={}({}) levels={}({}) system={}({}) "
-              "alpha={}({}) linear={} referenceWhiteNits={} crop={},{},{},{}",
+              "alpha={}({}) linear={} referenceWhiteNits={} crop={},{},{},{} "
+              "executionRoute={} targetMinLumaNits={} targetMaxLumaNits={} "
+              "qualifiedPeakPresent={} qualifiedPeakNits={} luminanceSource={}",
               targetIdentity.targetGeneration, reservation.content.contentGeneration,
               target.Descriptor().width, target.Descriptor().height,
               effectiveTargetFrame.num_planes,
@@ -1092,7 +1113,11 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                   ? *(*outputEnvironment)->guiReferenceWhiteNits
                   : 0.0F,
               effectiveTargetFrame.crop.x0, effectiveTargetFrame.crop.y0,
-              effectiveTargetFrame.crop.x1, effectiveTargetFrame.crop.y1);
+              effectiveTargetFrame.crop.x1, effectiveTargetFrame.crop.y1,
+              executionRoute, actualTargetMinNits, actualTargetMaxNits,
+              qualifiedTarget.peakLuminanceNits.has_value(),
+              qualifiedTarget.peakLuminanceNits.value_or(0.0F),
+              static_cast<int>(qualifiedTarget.luminanceSource));
   }
   if (felQ1ExecutionApi && residualFel && color && execution.contributors.enhancement)
   {

@@ -533,6 +533,30 @@ enum class FlightRendererComparisonReason : uint16_t
   WAYLAND_FEEDBACK_DISCARDED = 365,
 };
 
+// One pair of bounded activation-time witnesses for a realized Wayland output. Both events are
+// keyed by runtime owner/generation plus surface/swapchain generation; they grant no authority.
+// OUTPUT_SELECTION facts: owner, runtime generation, surface generation, swapchain generation,
+// selected wl_output global name (0 unknown), backend-id FNV-1a hash (0 absent), display-output
+// snapshot generation, output-environment display/settings generations, packed capability/query
+// flags, output-policy authority identity and generation. Packed capability/query flags: bits
+// 0..7 DisplayCapabilityQueryStatus, bits 8..10 SupportsHDR10/SupportsHLG/effective Kodi
+// hdrEnabled, bit 11 says the published policy snapshot had the exact runtime environment identity,
+// bits 16..23 carry HdrOutputPreference only when that identity matched.
+// REALIZED_CONTRACT facts: owner, runtime generation, surface generation, swapchain generation,
+// selected VkFormat, selected VkColorSpaceKHR, signal, realized surface encoding/primaries/
+// transfer/range, and packed channel depth/semantic authority/WSI authority/output-policy
+// encoding/output-policy primaries/explicit transfer/explicit range/opaque alpha.
+enum class FlightWaylandOutputDiagnosticReason : uint16_t
+{
+  OUTPUT_SELECTION = 350,
+  REALIZED_CONTRACT = 351,
+  // Exact prepared Wayland image-description identity and its association with the first WSI
+  // present attempt. Reasons 353/354 share serial, feedback, surface and swapchain identities.
+  IMAGE_DESCRIPTION_MARSHALLED = 352,
+  IMAGE_DESCRIPTION_PRESENT_BINDING = 353,
+  IMAGE_DESCRIPTION_PRESENT_BINDING_DETAILS = 354,
+};
+
 [[nodiscard]] FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value,
                                                                bool& valid) noexcept;
 [[nodiscard]] const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept;
@@ -740,13 +764,19 @@ enum class FlightPqActivationGate : uint16_t
 // reset, elapsed ns, timeout ns. Reason 114 is the on_done wake event and reason 115 is callback
 // request admission, both carrying the same diagnostic generation. Reason 116 records the local
 // callback proxy's owner-side destroy/clear. Reason 117 is the per-PresentRender candidate/commit
-// decision snapshot, reason 118 the explicit Kodi wl_surface.commit(), and reason 119 the exact
+// decision snapshot, reason 118 a result-tagged commit trace, and reason 119 the exact
 // PQ runtime present progression result. Reason 120 is the corresponding target/readiness result
 // at PresentCompletedOutputForPresentationTarget(). Reason 121 brackets the caller's pacing
 // operation with exact source/ticket/runtime/PTA/callback context; reason 122 snapshots PQ
 // readiness, candidate description and activation phase at that owner opportunity. All IDs are local correlations;
 // no event claims a compositor commit serial or grants authority. Callback generation is not a
 // Wayland object ID or scheduling authority.
+// Reason 118 result=2 (SUBMIT) is the WSI-owned commit correlation: facts are local trace ID,
+// surface generation, presentation-target generation, swapchain generation, feedback ID, runtime
+// owner/generation, selected-output identity, callback generation and application iteration.
+// Other reason-118 SUBMIT results describe separate Kodi-issued commits: facts[4] is application
+// iteration and facts[5] is presentation-opportunity identity. Vulkan WSI exposes no raw
+// protocol wl_surface.commit request serial.
 
 // Compact owner-opportunity diagnostics for the steady-state VIDEO_ONLY continuation and
 // runtime-owner progression. While flight recording is enabled, each source-correlated owner
@@ -847,6 +877,7 @@ enum class FlightCurrentTReconcileReason : uint16_t
   CURRENT_CHANGED_DURING_RECONCILE = 12,
   SUCCESS_EXACT_T_AVAILABLE = 13,
   SUCCESS_EXACT_T_UNAVAILABLE = 14,
+  RECONCILE_GRAPH_OPERATION_BUSY = 15,
 };
 
 // PQ_PRESENT_READINESS is emitted for every steady-state presenter readiness evaluation while
@@ -1042,6 +1073,12 @@ enum class FlightVideoQualificationReason : uint16_t
   // the ticket/renderer/runtime identities available at the producer boundary.
   CONTRIBUTOR = 501,
   SIGNAL_ENVELOPE = 502,
+  // One policy decision per exact source picture. facts[0..2] source identity; [3..5] renderer,
+  // display and settings generations; [6] source class; [7] packed raw/effective inputs
+  // (hdr-output preference, display HDR enabled, tone-map method, SDR request, processor allowed,
+  // CanToneMap evaluated/value); [8] packed disposition/execution/fallback; [9] policy reason;
+  // [10] selected output encoding; [11] selected processing tone-map operation.
+  POLICY_DECISION = 503,
 };
 
 // Sparse first-failure attribution for Vulkan/libplacebo INVALID_REQUEST results. These
@@ -1080,6 +1117,7 @@ enum class FlightQueuedPreparationReason : uint16_t
   COMPOSITION_FAILED = 224,
   PRODUCER_COMPLETION_CONTAINED = 225,
   GUI_CONTENT_UNAVAILABLE = 226,
+  GRAPH_OPERATION_BUSY = 227,
 };
 
 // Producer isolated-target ownership observations. These records describe the existing pool

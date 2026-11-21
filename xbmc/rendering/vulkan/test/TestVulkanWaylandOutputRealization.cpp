@@ -1,6 +1,11 @@
 #include "rendering/vulkan/VulkanWaylandOutputRealization.h"
+#include "rendering/vulkan/VulkanGamescopePqActivation.h"
+#include "rendering/vulkan/VulkanWaylandSwapchain.h"
+#include "windowing/wayland/GamescopeHdrPolicyBridge.h"
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
 
 #include <limits>
 
@@ -701,4 +706,987 @@ TEST(VulkanWaylandWsiColorAuthorityTest, AuthorityChangeInvalidatesPreparedPqRep
   EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(PqRepresentationFor(*passThrough.realization),
                                                               MissingExtensionSurface()),
             VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED);
+}
+
+// The Gamescope 3.17.0 physical probe advertises the PQ pair *alongside* PASS_THROUGH.
+// This observation must not silently replace the existing Kodi/Wayland colour authority.
+TEST(VulkanWaylandNamedPqTransportTest, CoexistingPassThroughAndPqAreObservedSeparately)
+{
+  const auto surface = MesaNativeSurface();
+  const auto observed = ObserveVulkanWaylandNamedPqTransport(surface);
+  ASSERT_TRUE(observed.IsValid());
+  EXPECT_EQ(observed.surfaceGeneration, surface.generation);
+  EXPECT_EQ(observed.format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(observed.colorSpace, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+  EXPECT_TRUE(IsVulkanWaylandNamedPqTransportCurrent(observed, surface));
+
+  const auto standardAuthority = ResolveVulkanWaylandWsiColorAuthority(surface);
+  ASSERT_EQ(standardAuthority.status, VulkanWaylandWsiColorAuthorityStatus::RESOLVED);
+  EXPECT_EQ(standardAuthority.authority, VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE);
+  const auto standardPq = ResolveVulkanWaylandPqOutputRealization(
+      OutputColorRange::FULL, 10, Context(), surface);
+  ASSERT_TRUE(standardPq.IsValid());
+  EXPECT_EQ(standardPq.realization->colorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+}
+
+TEST(VulkanWaylandNamedPqTransportTest, AlsoObservesWsiOnlyNamedPq)
+{
+  const auto surface = WsiManagedSurface();
+  EXPECT_TRUE(ObserveVulkanWaylandNamedPqTransport(surface).IsValid());
+  EXPECT_EQ(ResolveVulkanWaylandPqOutputRealization(
+                OutputColorRange::FULL, 10, Context(), surface).status,
+            VulkanWaylandOutputRealizationStatus::WSI_COLOR_MANAGED_UNQUALIFIED);
+}
+
+TEST(VulkanWaylandNamedPqTransportTest, DisabledHdrDoesNotPassWithSdrFormats)
+{
+  auto surface = MesaNativeSurface();
+  surface.formats.erase(surface.formats.begin() + 3);
+  const auto observed = ObserveVulkanWaylandNamedPqTransport(surface);
+  EXPECT_EQ(observed.status, VulkanWaylandNamedPqTransportStatus::HDR10_PAIR_UNAVAILABLE);
+  EXPECT_FALSE(observed.IsValid());
+}
+
+TEST(VulkanWaylandNamedPqTransportTest, ExtensionMustActuallyBeEnabled)
+{
+  auto surface = MesaNativeSurface();
+  for (auto extension : {VulkanSwapchainColorSpaceExtension::ABSENT,
+                         VulkanSwapchainColorSpaceExtension::UNKNOWN})
+  {
+    surface.colorSpaceExtension = extension;
+    EXPECT_EQ(ObserveVulkanWaylandNamedPqTransport(surface).status,
+              VulkanWaylandNamedPqTransportStatus::COLORSPACE_EXTENSION_UNAVAILABLE);
+  }
+}
+
+TEST(VulkanWaylandNamedPqTransportTest, RequiresExactPacked10PqPair)
+{
+  auto surface = WsiManagedSurface();
+  surface.formats.back().format = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+  EXPECT_EQ(ObserveVulkanWaylandNamedPqTransport(surface).status,
+            VulkanWaylandNamedPqTransportStatus::HDR10_PAIR_UNAVAILABLE);
+  surface.formats.back().format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  surface.formats.back().colorSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+  EXPECT_EQ(ObserveVulkanWaylandNamedPqTransport(surface).status,
+            VulkanWaylandNamedPqTransportStatus::HDR10_PAIR_UNAVAILABLE);
+}
+
+TEST(VulkanWaylandNamedPqTransportTest, RequiresTransferDestinationAndOpaqueComposite)
+{
+  auto surface = MesaNativeSurface();
+  surface.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  EXPECT_EQ(ObserveVulkanWaylandNamedPqTransport(surface).status,
+            VulkanWaylandNamedPqTransportStatus::TRANSFER_DESTINATION_UNSUPPORTED);
+  surface = MesaNativeSurface();
+  surface.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+  EXPECT_EQ(ObserveVulkanWaylandNamedPqTransport(surface).status,
+            VulkanWaylandNamedPqTransportStatus::OPAQUE_COMPOSITE_UNSUPPORTED);
+}
+
+TEST(VulkanWaylandNamedPqTransportTest, RequiresLiveSurfaceGeneration)
+{
+  auto surface = MesaNativeSurface();
+  surface.generation = 0;
+  EXPECT_EQ(ObserveVulkanWaylandNamedPqTransport(surface).status,
+            VulkanWaylandNamedPqTransportStatus::INVALID_SURFACE_FACTS);
+}
+
+TEST(VulkanWaylandNamedPqTransportTest, WithdrawalOrGenerationChangeRevokesObservation)
+{
+  const auto surface = MesaNativeSurface();
+  const auto observed = ObserveVulkanWaylandNamedPqTransport(surface);
+  ASSERT_TRUE(observed.IsValid());
+  auto changed = surface;
+  changed.generation++;
+  EXPECT_FALSE(IsVulkanWaylandNamedPqTransportCurrent(observed, changed));
+  changed = surface;
+  changed.formats.pop_back();
+  EXPECT_FALSE(IsVulkanWaylandNamedPqTransportCurrent(observed, changed));
+  changed = surface;
+  changed.colorSpaceExtension = VulkanSwapchainColorSpaceExtension::ABSENT;
+  EXPECT_FALSE(IsVulkanWaylandNamedPqTransportCurrent(observed, changed));
+  changed = surface;
+  changed.capabilities.supportedUsageFlags = 0;
+  EXPECT_FALSE(IsVulkanWaylandNamedPqTransportCurrent(observed, changed));
+  changed = surface;
+  changed.capabilities.supportedCompositeAlpha = 0;
+  EXPECT_FALSE(IsVulkanWaylandNamedPqTransportCurrent(observed, changed));
+}
+
+TEST(VulkanWaylandNamedPqTransportTest, UnqualifiedObservationCannotBeRevalidated)
+{
+  const auto surface = MesaNativeSurface();
+  const VulkanWaylandNamedPqTransportObservation unqualified{};
+  EXPECT_FALSE(IsVulkanWaylandNamedPqTransportCurrent(unqualified, surface));
+}
+
+
+// Stage 2B: a Gamescope WSI authority candidate needs two independent, current observations:
+// gamescope_control display_info and the exact Vulkan surface's HDR10 PQ transport.
+namespace
+{
+VulkanGamescopePqTargetIdentity GamescopePqTarget()
+{
+  VulkanGamescopePqTargetIdentity result;
+  result.connectionGeneration = 7;
+  result.outputGeneration = 8;
+  result.surfaceIdentity = 9;
+  result.drawableGeneration = 10;
+  result.runtimeCandidate = 11;
+  result.runtimeGeneration = 12;
+  result.executionContext = Context();
+  return result;
+}
+
+VulkanGamescopeHdrControlSnapshot GamescopePqControl()
+{
+  VulkanGamescopeHdrControlSnapshot result;
+  result.connectionGeneration = 7;
+  result.globalName = 21;
+  result.bindingGeneration = 22;
+  result.displayInfoGeneration = 23;
+  result.outputGeneration = 8;
+  result.bound = true;
+  result.displayInfoReceived = true;
+  result.hdrSupported = true;
+  result.waylandColorAuthorityKnown = true;
+  result.waylandColorAuthorityAvailable = false;
+  return result;
+}
+} // namespace
+
+TEST(VulkanGamescopePqAuthorityTest, RequiresBothLiveControlAndExactSurfaceTransport)
+{
+  const auto surface = MesaNativeSurface();
+  const auto target = GamescopePqTarget();
+  const auto control = GamescopePqControl();
+  const auto resolved = ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control);
+  ASSERT_TRUE(resolved.Qualified());
+  EXPECT_EQ(resolved.candidate->transport.colorSpace, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+  EXPECT_TRUE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *resolved.candidate, surface, target, control));
+  // Gamescope's PASS_THROUGH support must not silently change the ordinary KWin route.
+  const auto ordinary = ResolveVulkanWaylandWsiColorAuthority(surface);
+  ASSERT_EQ(ordinary.status, VulkanWaylandWsiColorAuthorityStatus::RESOLVED);
+  EXPECT_EQ(ordinary.authority, VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE);
+}
+
+TEST(VulkanGamescopePqAuthorityTest, AbsenceOfCompositorControlFailsClosed)
+{
+  auto control = GamescopePqControl();
+  control.bound = false;
+  const auto resolved = ResolveVulkanGamescopePqAuthorityCandidate(
+      MesaNativeSurface(), GamescopePqTarget(), control);
+  EXPECT_EQ(resolved.status, VulkanGamescopePqAuthorityStatus::CONTROL_NOT_BOUND);
+  EXPECT_FALSE(resolved.Qualified());
+  control = GamescopePqControl();
+  control.globalName = 0;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), GamescopePqTarget(), control).status,
+            VulkanGamescopePqAuthorityStatus::CONTROL_NOT_BOUND);
+  control = GamescopePqControl();
+  control.displayInfoReceived = false;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), GamescopePqTarget(), control).status,
+            VulkanGamescopePqAuthorityStatus::CONTROL_REPORT_UNAVAILABLE);
+}
+
+TEST(VulkanGamescopePqAuthorityTest, DisabledHdrCannotSelectWsiOutput)
+{
+  auto control = GamescopePqControl();
+  control.hdrSupported = false;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), GamescopePqTarget(), control).status,
+            VulkanGamescopePqAuthorityStatus::HDR_NOT_SUPPORTED);
+}
+
+TEST(VulkanGamescopePqAuthorityTest, KWinWaylandColorAuthorityRemainsPreferred)
+{
+  auto control = GamescopePqControl();
+  control.waylandColorAuthorityAvailable = true;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), GamescopePqTarget(), control).status,
+            VulkanGamescopePqAuthorityStatus::WAYLAND_COLOR_AUTHORITY_PREFERRED);
+}
+
+TEST(VulkanGamescopePqAuthorityTest, UnknownWaylandColorAuthorityFailsClosed)
+{
+  auto control = GamescopePqControl();
+  control.waylandColorAuthorityKnown = false;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), GamescopePqTarget(), control).status,
+            VulkanGamescopePqAuthorityStatus::WAYLAND_COLOR_AUTHORITY_UNDETERMINED);
+}
+
+TEST(VulkanGamescopePqAuthorityTest, SameConnectionAndOutputAreMandatory)
+{
+  auto control = GamescopePqControl();
+  control.connectionGeneration++;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), GamescopePqTarget(), control).status,
+            VulkanGamescopePqAuthorityStatus::CONTROL_CONNECTION_MISMATCH);
+  control = GamescopePqControl();
+  control.outputGeneration++;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), GamescopePqTarget(), control).status,
+            VulkanGamescopePqAuthorityStatus::CONTROL_OUTPUT_MISMATCH);
+}
+
+TEST(VulkanGamescopePqAuthorityTest, MissingPqPairOrTransferRequirementsFailClosed)
+{
+  auto surface = MesaNativeSurface();
+  surface.formats.pop_back();
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                surface, GamescopePqTarget(), GamescopePqControl()).status,
+            VulkanGamescopePqAuthorityStatus::NAMED_PQ_TRANSPORT_UNAVAILABLE);
+  surface = MesaNativeSurface();
+  surface.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                surface, GamescopePqTarget(), GamescopePqControl()).status,
+            VulkanGamescopePqAuthorityStatus::NAMED_PQ_TRANSPORT_UNAVAILABLE);
+  surface = MesaNativeSurface();
+  surface.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                surface, GamescopePqTarget(), GamescopePqControl()).status,
+            VulkanGamescopePqAuthorityStatus::NAMED_PQ_TRANSPORT_UNAVAILABLE);
+  surface = MesaNativeSurface();
+  surface.colorSpaceExtension = VulkanSwapchainColorSpaceExtension::ABSENT;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                surface, GamescopePqTarget(), GamescopePqControl()).status,
+            VulkanGamescopePqAuthorityStatus::NAMED_PQ_TRANSPORT_UNAVAILABLE);
+}
+
+TEST(VulkanGamescopePqAuthorityTest, StaleControlEventRevokesOldCandidate)
+{
+  const auto surface = MesaNativeSurface();
+  const auto target = GamescopePqTarget();
+  auto control = GamescopePqControl();
+  const auto result = ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control);
+  ASSERT_TRUE(result.Qualified());
+  control.displayInfoGeneration++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+  // Even if HDR is still enabled, the new report requires a new qualification.
+  EXPECT_TRUE(ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control).Qualified());
+  control.hdrSupported = false;
+  EXPECT_FALSE(ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control).Qualified());
+}
+
+TEST(VulkanGamescopePqAuthorityTest, ControlRebindRevokesOldCandidate)
+{
+  const auto surface = MesaNativeSurface();
+  const auto target = GamescopePqTarget();
+  auto control = GamescopePqControl();
+  const auto result = ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control);
+  ASSERT_TRUE(result.Qualified());
+  control.bindingGeneration++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+  control.globalName++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+}
+
+TEST(VulkanGamescopePqAuthorityTest, OutputAndDrawableChangeRevokeOldCandidate)
+{
+  const auto surface = MesaNativeSurface();
+  auto target = GamescopePqTarget();
+  const auto control = GamescopePqControl();
+  const auto result = ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control);
+  ASSERT_TRUE(result.Qualified());
+  target.drawableGeneration++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+  target = GamescopePqTarget();
+  target.surfaceIdentity++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+  target = GamescopePqTarget();
+  target.outputGeneration++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+}
+
+TEST(VulkanGamescopePqAuthorityTest, RuntimeAndExecutionContextChangeRevokeOldCandidate)
+{
+  const auto surface = MesaNativeSurface();
+  auto target = GamescopePqTarget();
+  const auto control = GamescopePqControl();
+  const auto result = ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control);
+  ASSERT_TRUE(result.Qualified());
+  target.runtimeGeneration++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+  target = GamescopePqTarget();
+  target.executionContext.contextGeneration++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+}
+
+TEST(VulkanGamescopePqAuthorityTest, SurfaceRecreationOrHdrWithdrawalRevokesCandidate)
+{
+  auto surface = MesaNativeSurface();
+  const auto target = GamescopePqTarget();
+  const auto control = GamescopePqControl();
+  const auto result = ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control);
+  ASSERT_TRUE(result.Qualified());
+  surface.generation++;
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+  surface = MesaNativeSurface();
+  surface.formats.pop_back();
+  EXPECT_FALSE(IsVulkanGamescopePqAuthorityCandidateCurrent(
+      *result.candidate, surface, target, control));
+}
+
+TEST(VulkanGamescopePqAuthorityTest, UninitialisedIdentitiesCanNeverQualify)
+{
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), {}, GamescopePqControl()).status,
+            VulkanGamescopePqAuthorityStatus::INVALID_TARGET_IDENTITY);
+  auto control = GamescopePqControl();
+  control.displayInfoGeneration = 0;
+  EXPECT_EQ(ResolveVulkanGamescopePqAuthorityCandidate(
+                MesaNativeSurface(), GamescopePqTarget(), control).status,
+            VulkanGamescopePqAuthorityStatus::CONTROL_REPORT_UNAVAILABLE);
+}
+
+namespace
+{
+VkHdrMetadataEXT ValidGamescopeMetadata()
+{
+  VkHdrMetadataEXT metadata{};
+  metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+  metadata.displayPrimaryRed = {0.68F, 0.32F};
+  metadata.displayPrimaryGreen = {0.265F, 0.690F};
+  metadata.displayPrimaryBlue = {0.150F, 0.060F};
+  metadata.whitePoint = {0.3127F, 0.3290F};
+  metadata.maxLuminance = 1000.0F;
+  metadata.minLuminance = 0.005F;
+  metadata.maxContentLightLevel = 1000.0F;
+  metadata.maxFrameAverageLightLevel = 400.0F;
+  return metadata;
+}
+
+struct GamescopeActivationFixture
+{
+  VulkanWaylandSurfaceSnapshot surface{MesaNativeSurface()};
+  VulkanGamescopePqAuthorityCandidate authority;
+  VulkanWaylandPresentationRepresentation representation;
+
+  GamescopeActivationFixture()
+  {
+    const auto result = ResolveVulkanGamescopePqAuthorityCandidate(
+        surface, GamescopePqTarget(), GamescopePqControl());
+    if (!result.Qualified())
+      return;
+    authority = *result.candidate;
+    const auto realized = ResolveVulkanWaylandGamescopePqOutputRealization(
+        OutputColorRange::FULL, 10, Context(), surface, authority);
+    if (!realized.IsValid())
+      return;
+    representation.signal = MakeVulkanWaylandPresentationFormatContract(*realized.realization);
+    representation.format = realized.realization->format;
+    representation.colorSpace = realized.realization->colorSpace;
+    representation.extent = surface.capabilities.currentExtent;
+    representation.imageUsage = representation.signal.requiredImageUsage;
+    representation.imageCount = ResolveVulkanWaylandSwapchainImageCount(surface.capabilities);
+    representation.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+  }
+};
+} // namespace
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dBValidMetadataAndAuthority)
+{
+  GamescopeActivationFixture f;
+  ASSERT_TRUE(f.representation.IsValid());
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, f.authority, f.representation,
+                                       f.surface, true, true, ValidGamescopeMetadata()),
+            VulkanGamescopePqActivationCheck::READY);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dBNoMetadataExtensionFailsClosed)
+{
+  GamescopeActivationFixture f;
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, f.authority, f.representation,
+                                       f.surface, false, true, ValidGamescopeMetadata()),
+            VulkanGamescopePqActivationCheck::HDR_METADATA_EXTENSION_UNAVAILABLE);
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, f.authority, f.representation,
+                                       f.surface, true, false, ValidGamescopeMetadata()),
+            VulkanGamescopePqActivationCheck::HDR_METADATA_DISPATCH_UNAVAILABLE);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dBRevokedReportFailsClosed)
+{
+  GamescopeActivationFixture f;
+  auto withdrawn = f.authority;
+  withdrawn.control.hdrSupported = false;
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, withdrawn, f.representation,
+                                       f.surface, true, true, ValidGamescopeMetadata()),
+            VulkanGamescopePqActivationCheck::STALE_AUTHORITY);
+  auto renewed = f.authority;
+  ++renewed.control.displayInfoGeneration;
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, renewed, f.representation,
+                                       f.surface, true, true, ValidGamescopeMetadata()),
+            VulkanGamescopePqActivationCheck::STALE_AUTHORITY);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dBOutputChangeFailsClosed)
+{
+  GamescopeActivationFixture f;
+  auto moved = f.authority;
+  ++moved.target.outputGeneration;
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, moved, f.representation,
+                                       f.surface, true, true, ValidGamescopeMetadata()),
+            VulkanGamescopePqActivationCheck::STALE_AUTHORITY);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dBNamedPairWithdrawalFailsClosed)
+{
+  GamescopeActivationFixture f;
+  f.surface.formats.erase(std::remove_if(
+      f.surface.formats.begin(), f.surface.formats.end(),
+      [](const auto& entry) { return entry.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT; }),
+      f.surface.formats.end());
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, f.authority, f.representation,
+                                       f.surface, true, true, ValidGamescopeMetadata()),
+            VulkanGamescopePqActivationCheck::STALE_AUTHORITY);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dBInvalidMetadataFailsClosed)
+{
+  GamescopeActivationFixture f;
+  auto invalid = ValidGamescopeMetadata();
+  invalid.maxLuminance = 0.0F;
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, f.authority, f.representation,
+                                       f.surface, true, true, invalid),
+            VulkanGamescopePqActivationCheck::INVALID_HDR_METADATA);
+  invalid = ValidGamescopeMetadata();
+  invalid.displayPrimaryRed.x = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_FALSE(IsValidGamescopeHdrMetadata(invalid));
+  invalid = ValidGamescopeMetadata();
+  invalid.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  EXPECT_FALSE(IsValidGamescopeHdrMetadata(invalid));
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dBOrdinarySdrCannotUsePqActivation)
+{
+  GamescopeActivationFixture f;
+  auto ordinary = f.representation;
+  ordinary.signal.wsiColorAuthority = VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE;
+  EXPECT_EQ(CheckGamescopePqActivation(f.authority, f.authority, ordinary,
+                                       f.surface, true, true, ValidGamescopeMetadata()),
+            VulkanGamescopePqActivationCheck::STALE_REPRESENTATION);
+}
+
+// Stage 2D: a WSI PQ representation must not be constructed from a named
+// Vulkan colour space alone. Every successful conversion carries the exact
+// Stage 2C.1 candidate and its independent currentness proof.
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dSelectsExactNamedPqRepresentation)
+{
+  const auto surface = MesaNativeSurface();
+  auto control = GamescopePqControl();
+  auto target = GamescopePqTarget();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(surface, target, control);
+  ASSERT_TRUE(decision.Qualified());
+  const auto result = ResolveVulkanWaylandGamescopePqOutputRealization(
+      OutputColorRange::FULL, 10, Context(), surface, *decision.candidate);
+  ASSERT_TRUE(result.IsValid());
+  EXPECT_EQ(result.realization->format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(result.realization->colorSpace, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+  EXPECT_EQ(result.realization->semanticAuthority,
+            VulkanWaylandSemanticAuthority::GAMESCOPE_WSI_HDR10);
+  const auto contract = MakeVulkanWaylandPresentationFormatContract(*result.realization);
+  EXPECT_EQ(contract.wsiColorAuthority, VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ);
+  EXPECT_TRUE(contract.IsValidFor(result.realization->format, result.realization->colorSpace));
+  EXPECT_FALSE(contract.IsValidFor(result.realization->format, VK_COLOR_SPACE_PASS_THROUGH_EXT));
+  EXPECT_FALSE(contract.IsValidFor(VK_FORMAT_B8G8R8A8_UNORM,
+                                   VK_COLOR_SPACE_HDR10_ST2084_EXT));
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dRejectsUnqualifiedCandidate)
+{
+  const auto surface = MesaNativeSurface();
+  const auto result = ResolveVulkanWaylandGamescopePqOutputRealization(
+      OutputColorRange::FULL, 10, Context(), surface, {});
+  EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::GAMESCOPE_AUTHORITY_UNQUALIFIED);
+  EXPECT_FALSE(result.IsValid());
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dRejectsWrongExecutionContext)
+{
+  const auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  auto mismatched = Context();
+  ++mismatched.contextGeneration;
+  const auto result = ResolveVulkanWaylandGamescopePqOutputRealization(
+      OutputColorRange::FULL, 10, mismatched, surface, *decision.candidate);
+  EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::GAMESCOPE_AUTHORITY_UNQUALIFIED);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dRejectsWithdrawnNamedPair)
+{
+  auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  surface.formats.erase(std::remove_if(surface.formats.begin(), surface.formats.end(),
+                          [](const auto& f) { return f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT; }),
+                        surface.formats.end());
+  const auto result = ResolveVulkanWaylandGamescopePqOutputRealization(
+      OutputColorRange::FULL, 10, Context(), surface, *decision.candidate);
+  EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::GAMESCOPE_PQ_TRANSPORT_STALE);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dRejectsSurfaceGenerationChange)
+{
+  auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  ++surface.generation;
+  const auto result = ResolveVulkanWaylandGamescopePqOutputRealization(
+      OutputColorRange::FULL, 10, Context(), surface, *decision.candidate);
+  EXPECT_EQ(result.status, VulkanWaylandOutputRealizationStatus::GAMESCOPE_AUTHORITY_UNQUALIFIED);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dCannotUseNamedPqAsSdr)
+{
+  VulkanWaylandPresentationFormatContract invalid;
+  invalid.wsiColorAuthority = VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ;
+  EXPECT_FALSE(invalid.IsValidFor(VK_FORMAT_B8G8R8A8_UNORM,
+                                  VK_COLOR_SPACE_HDR10_ST2084_EXT));
+  invalid.wsiColorAuthority = VulkanWaylandWsiColorAuthority::WSI_MANAGED;
+  invalid.signal = VulkanWaylandPresentationSignal::PQ;
+  invalid.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  invalid.primaries = OutputColorPrimaries::BT2020;
+  invalid.transfer = OutputColorTransfer::PQ;
+  invalid.channelDepth = 10;
+  invalid.requireOpaqueComposite = true;
+  EXPECT_FALSE(invalid.IsValidFor(VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                  VK_COLOR_SPACE_HDR10_ST2084_EXT));
+}
+
+// Stage 2D-C1: no HDR successor can inherit the predecessor's presentation
+// authority; a fresh, exact successor-bound candidate only grants preparation.
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC1ExactSuccessorHandoff)
+{
+  const auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  EXPECT_EQ(CheckGamescopePqPreparationHandoff(*decision.candidate, surface,
+                                               GamescopePqTarget(), true, true),
+            VulkanGamescopePqHandoffCheck::READY_FOR_PREPARATION);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC1RejectsOtherRuntime)
+{
+  const auto surface = MesaNativeSurface();
+  auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  auto other = GamescopePqTarget();
+  ++other.runtimeCandidate;
+  EXPECT_EQ(CheckGamescopePqPreparationHandoff(*decision.candidate, surface,
+                                               other, true, true),
+            VulkanGamescopePqHandoffCheck::STALE_CANDIDATE);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC1RejectsChangedDrawable)
+{
+  const auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  auto other = GamescopePqTarget();
+  ++other.drawableGeneration;
+  EXPECT_EQ(CheckGamescopePqPreparationHandoff(*decision.candidate, surface,
+                                               other, true, true),
+            VulkanGamescopePqHandoffCheck::STALE_CANDIDATE);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC1RejectsRevokedControl)
+{
+  const auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  auto revoked = *decision.candidate;
+  revoked.control.hdrSupported = false;
+  EXPECT_EQ(CheckGamescopePqPreparationHandoff(revoked, surface,
+                                               GamescopePqTarget(), true, true),
+            VulkanGamescopePqHandoffCheck::STALE_CANDIDATE);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC1RequiresPqOutputPolicy)
+{
+  const auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  EXPECT_EQ(CheckGamescopePqPreparationHandoff(*decision.candidate, surface,
+                                               GamescopePqTarget(), false, true),
+            VulkanGamescopePqHandoffCheck::NOT_PQ_POLICY);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC1RejectsMissingSignalMetadata)
+{
+  const auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  EXPECT_EQ(CheckGamescopePqPreparationHandoff(*decision.candidate, surface,
+                                               GamescopePqTarget(), true, false),
+            VulkanGamescopePqHandoffCheck::METADATA_UNAVAILABLE);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC1RejectsWithdrawnNamedPair)
+{
+  auto surface = MesaNativeSurface();
+  const auto decision = ResolveVulkanGamescopePqAuthorityCandidate(
+      surface, GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(decision.Qualified());
+  surface.formats.erase(std::remove_if(
+      surface.formats.begin(), surface.formats.end(),
+      [](const auto& entry) { return entry.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT; }),
+      surface.formats.end());
+  EXPECT_EQ(CheckGamescopePqPreparationHandoff(*decision.candidate, surface,
+                                               GamescopePqTarget(), true, true),
+            VulkanGamescopePqHandoffCheck::STALE_CANDIDATE);
+}
+
+
+// Stage 2D-C2: no fallback metadata is synthesized for the new WSI signal
+// owner. The policy must supply an exact, complete HDR10 signal description.
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC2MissingMetadataFailsClosed)
+{
+  KODI::VIDEO::VideoStaticHdrMetadata metadata;
+  EXPECT_FALSE(ConvertGamescopePqOutputMetadata(metadata));
+  metadata.masteringDisplay.emplace();
+  EXPECT_FALSE(ConvertGamescopePqOutputMetadata(metadata));
+  metadata.masteringDisplay->primaries.emplace();
+  EXPECT_FALSE(ConvertGamescopePqOutputMetadata(metadata));
+  metadata.masteringDisplay->luminance.emplace();
+  EXPECT_FALSE(ConvertGamescopePqOutputMetadata(metadata));
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC2ExactPolicyMetadataConversion)
+{
+  KODI::VIDEO::VideoStaticHdrMetadata source;
+  source.masteringDisplay.emplace();
+  source.masteringDisplay->primaries.emplace();
+  auto& p = *source.masteringDisplay->primaries;
+  p.red.x = {68, 100}; p.red.y = {32, 100};
+  p.green.x = {265, 1000}; p.green.y = {690, 1000};
+  p.blue.x = {150, 1000}; p.blue.y = {60, 1000};
+  p.whitePoint.x = {3127, 10000}; p.whitePoint.y = {3290, 10000};
+  source.masteringDisplay->luminance.emplace();
+  auto& l = *source.masteringDisplay->luminance;
+  l.minimum = {5, 1000}; l.maximum = {1000, 1};
+  source.contentLight.emplace();
+  source.contentLight->maxCll = 1000;
+  source.contentLight->maxFall = 400;
+  const auto converted = ConvertGamescopePqOutputMetadata(source);
+  ASSERT_TRUE(converted);
+  EXPECT_TRUE(IsValidGamescopeHdrMetadata(*converted));
+  EXPECT_EQ(converted->sType, VK_STRUCTURE_TYPE_HDR_METADATA_EXT);
+  EXPECT_FLOAT_EQ(converted->maxLuminance, 1000.0F);
+  EXPECT_FLOAT_EQ(converted->maxContentLightLevel, 1000.0F);
+  EXPECT_FLOAT_EQ(converted->maxFrameAverageLightLevel, 400.0F);
+  EXPECT_NEAR(converted->displayPrimaryRed.x, 0.68F, 0.0001F);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC2RejectsInvalidMetadataNumerics)
+{
+  KODI::VIDEO::VideoStaticHdrMetadata source;
+  source.masteringDisplay.emplace();
+  source.masteringDisplay->primaries.emplace();
+  auto& p = *source.masteringDisplay->primaries;
+  p.red.x = {68, 100}; p.red.y = {32, 100};
+  p.green.x = {265, 1000}; p.green.y = {690, 1000};
+  p.blue.x = {150, 1000}; p.blue.y = {60, 1000};
+  p.whitePoint.x = {3127, 10000}; p.whitePoint.y = {3290, 10000};
+  source.masteringDisplay->luminance.emplace();
+  source.masteringDisplay->luminance->minimum = {5, 1000};
+  source.masteringDisplay->luminance->maximum = {1000, 1};
+  source.contentLight.emplace();
+  source.contentLight->maxCll = 1000;
+  source.contentLight->maxFall = 400;
+  ASSERT_TRUE(ConvertGamescopePqOutputMetadata(source));
+  source.masteringDisplay->primaries->red.x.denominator = 0;
+  EXPECT_FALSE(ConvertGamescopePqOutputMetadata(source));
+  source.masteringDisplay->primaries->red.x.denominator = 100;
+  source.masteringDisplay->luminance->maximum.numerator = 0;
+  EXPECT_FALSE(ConvertGamescopePqOutputMetadata(source));
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2eB1aExactMetadataOmissionCertificate)
+{
+  GamescopeActivationFixture fixture;
+  KODI::VIDEO::VideoOutputSignalMetadata signal;
+  ASSERT_EQ(signal.decision, KODI::VIDEO::OutputStaticMetadataDecision::OMIT);
+  const VulkanGamescopePqSignalCertificate certificate{fixture.authority, 201, 202, signal};
+  ASSERT_TRUE(certificate.IsValid());
+  EXPECT_TRUE(certificate.Matches(fixture.authority, 201, 202));
+  EXPECT_FALSE(certificate.Matches(fixture.authority, 201, 203));
+  auto different = fixture.authority;
+  ++different.control.displayInfoGeneration;
+  EXPECT_FALSE(certificate.Matches(different, 201, 202));
+
+  auto malformed = certificate;
+  malformed.signal.staticMetadata.contentLight.emplace();
+  EXPECT_FALSE(malformed.IsValid()) << "OMIT must never suppress real metadata";
+  malformed = certificate;
+  malformed.signal.equivalence = KODI::VIDEO::OutputMetadataEquivalence::PROVEN_SOURCE;
+  EXPECT_FALSE(malformed.IsValid()) << "OMIT must remain NOT_PROVEN";
+  malformed = certificate;
+  malformed.signal.decision = KODI::VIDEO::OutputStaticMetadataDecision::DERIVE;
+  EXPECT_FALSE(malformed.IsValid()) << "No fabricated Gamescope mastering metadata";
+  malformed = certificate;
+  malformed.outputPolicyGeneration = 0;
+  EXPECT_FALSE(malformed.IsValid());
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2eB1aCompleteMetadataCertificate)
+{
+  GamescopeActivationFixture fixture;
+  KODI::VIDEO::VideoOutputSignalMetadata signal;
+  signal.decision = KODI::VIDEO::OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+  signal.equivalence = KODI::VIDEO::OutputMetadataEquivalence::PROVEN_SOURCE;
+  auto& source = signal.staticMetadata;
+  source.masteringDisplay.emplace();
+  source.masteringDisplay->primaries.emplace();
+  auto& p = *source.masteringDisplay->primaries;
+  p.red.x = {68, 100}; p.red.y = {32, 100};
+  p.green.x = {265, 1000}; p.green.y = {690, 1000};
+  p.blue.x = {150, 1000}; p.blue.y = {60, 1000};
+  p.whitePoint.x = {3127, 10000}; p.whitePoint.y = {3290, 10000};
+  source.masteringDisplay->luminance.emplace();
+  source.masteringDisplay->luminance->minimum = {5, 1000};
+  source.masteringDisplay->luminance->maximum = {1000, 1};
+  source.contentLight.emplace();
+  source.contentLight->maxCll = 1000;
+  source.contentLight->maxFall = 400;
+
+  VulkanGamescopePqSignalCertificate certificate{fixture.authority, 201, 202, signal};
+  ASSERT_TRUE(certificate.IsValid());
+  EXPECT_TRUE(certificate.Matches(fixture.authority, 201, 202));
+  certificate.signal.staticMetadata.contentLight.reset();
+  EXPECT_FALSE(certificate.IsValid()) << "Incomplete HDR10 metadata is not valid submission";
+  certificate.signal = signal;
+  certificate.signal.staticMetadata.masteringDisplay->primaries->red.x.denominator = 0;
+  EXPECT_FALSE(certificate.IsValid()) << "Invalid metadata numerics remain fail-closed";
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2eB1bOmittedMetadataRequiresNoExtension)
+{
+  GamescopeActivationFixture fixture;
+  ASSERT_TRUE(fixture.representation.IsValid());
+  KODI::VIDEO::VideoOutputSignalMetadata signal;
+  const VulkanGamescopePqSignalCertificate certificate{fixture.authority, 201, 202, signal};
+  ASSERT_TRUE(certificate.IsValid());
+  EXPECT_EQ(CheckGamescopePqCertifiedActivation(
+                fixture.authority, fixture.authority, fixture.representation, fixture.surface,
+                false, false, certificate),
+            VulkanGamescopePqActivationCheck::READY)
+      << "Explicit OMIT does not need VK_EXT_hdr_metadata or vkSetHdrMetadataEXT";
+  auto stale = fixture.authority;
+  ++stale.control.displayInfoGeneration;
+  EXPECT_EQ(CheckGamescopePqCertifiedActivation(
+                fixture.authority, stale, fixture.representation, fixture.surface,
+                false, false, certificate),
+            VulkanGamescopePqActivationCheck::STALE_AUTHORITY);
+  auto wrongCertificate = certificate;
+  ++wrongCertificate.authority.target.runtimeGeneration;
+  EXPECT_NE(CheckGamescopePqCertifiedActivation(
+                fixture.authority, fixture.authority, fixture.representation, fixture.surface,
+                false, false, wrongCertificate),
+            VulkanGamescopePqActivationCheck::READY);
+  auto incomplete = certificate;
+  incomplete.signal.staticMetadata.masteringDisplay.emplace();
+  EXPECT_EQ(CheckGamescopePqCertifiedActivation(
+                fixture.authority, fixture.authority, fixture.representation, fixture.surface,
+                false, false, incomplete),
+            VulkanGamescopePqActivationCheck::INVALID_HDR_METADATA);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2eB1bPreservedMetadataNeedsExtension)
+{
+  GamescopeActivationFixture fixture;
+  ASSERT_TRUE(fixture.representation.IsValid());
+  KODI::VIDEO::VideoOutputSignalMetadata signal;
+  signal.decision = KODI::VIDEO::OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+  signal.equivalence = KODI::VIDEO::OutputMetadataEquivalence::PROVEN_SOURCE;
+  auto& source = signal.staticMetadata;
+  source.masteringDisplay.emplace();
+  source.masteringDisplay->primaries.emplace();
+  auto& p = *source.masteringDisplay->primaries;
+  p.red.x = {68, 100}; p.red.y = {32, 100};
+  p.green.x = {265, 1000}; p.green.y = {690, 1000};
+  p.blue.x = {150, 1000}; p.blue.y = {60, 1000};
+  p.whitePoint.x = {3127, 10000}; p.whitePoint.y = {3290, 10000};
+  source.masteringDisplay->luminance.emplace();
+  source.masteringDisplay->luminance->minimum = {5, 1000};
+  source.masteringDisplay->luminance->maximum = {1000, 1};
+  source.contentLight.emplace();
+  source.contentLight->maxCll = 1000;
+  source.contentLight->maxFall = 400;
+  const VulkanGamescopePqSignalCertificate certificate{fixture.authority, 201, 202, signal};
+  ASSERT_TRUE(certificate.IsValid());
+  EXPECT_EQ(CheckGamescopePqCertifiedActivation(
+                fixture.authority, fixture.authority, fixture.representation, fixture.surface,
+                true, true, certificate),
+            VulkanGamescopePqActivationCheck::READY);
+  EXPECT_EQ(CheckGamescopePqCertifiedActivation(
+                fixture.authority, fixture.authority, fixture.representation, fixture.surface,
+                false, true, certificate),
+            VulkanGamescopePqActivationCheck::HDR_METADATA_EXTENSION_UNAVAILABLE);
+  EXPECT_EQ(CheckGamescopePqCertifiedActivation(
+                fixture.authority, fixture.authority, fixture.representation, fixture.surface,
+                true, false, certificate),
+            VulkanGamescopePqActivationCheck::HDR_METADATA_DISPATCH_UNAVAILABLE);
+  auto malformed = certificate;
+  malformed.signal.staticMetadata.masteringDisplay->primaries->red.x.denominator = 0;
+  EXPECT_EQ(CheckGamescopePqCertifiedActivation(
+                fixture.authority, fixture.authority, fixture.representation, fixture.surface,
+                true, true, malformed),
+            VulkanGamescopePqActivationCheck::INVALID_HDR_METADATA);
+}
+
+TEST(VulkanWaylandOutputRealizationTest, GamescopeStage2dC2OldAuthorityCannotCommit)
+{
+  GamescopeActivationFixture fixture;
+  ASSERT_TRUE(fixture.representation.IsValid());
+  const auto metadata = ValidGamescopeMetadata();
+  auto renewed = fixture.authority;
+  ++renewed.control.displayInfoGeneration;
+  EXPECT_EQ(CheckGamescopePqActivation(fixture.authority, renewed,
+                                      fixture.representation, fixture.surface,
+                                      true, true, metadata),
+            VulkanGamescopePqActivationCheck::STALE_AUTHORITY);
+}
+
+// Stage 2D-C2.1: the Gamescope WSI route can publish only an HDR10-capability
+// observation. Video admission, swapchain activation and promotion remain gated
+// by their distinct exact owners.
+TEST(VulkanGamescopeHdrPolicyBridgeTest, QualifiedNativeWsiProducesHdr10PolicyCapability)
+{
+  const auto authority = ResolveVulkanGamescopePqAuthorityCandidate(
+      MesaNativeSurface(), GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(authority.Qualified());
+  const DisplayCapabilityQuery wayland{DisplayCapabilityQueryStatus::UNSUPPORTED};
+  const auto merged = KODI::WINDOWING::WAYLAND::MergeQualifiedGamescopeHdrPolicyQuery(
+      wayland, authority.candidate);
+  EXPECT_EQ(merged.status, DisplayCapabilityQueryStatus::AVAILABLE);
+  EXPECT_TRUE(merged.capabilities.SupportsHDR10());
+  EXPECT_FALSE(merged.capabilities.SupportsDolbyVision());
+  EXPECT_FALSE(merged.capabilities.SupportsHLG());
+}
+
+TEST(VulkanGamescopeHdrPolicyBridgeTest, NoLiveAuthorityPreservesCanonicalWaylandResult)
+{
+  const DisplayCapabilityQuery wayland{DisplayCapabilityQueryStatus::DISCOVERY_INCOMPLETE};
+  const auto merged = KODI::WINDOWING::WAYLAND::MergeQualifiedGamescopeHdrPolicyQuery(
+      wayland, std::nullopt);
+  EXPECT_EQ(merged.status, DisplayCapabilityQueryStatus::DISCOVERY_INCOMPLETE);
+  EXPECT_FALSE(merged.capabilities.SupportsHDR10());
+}
+
+TEST(VulkanGamescopeHdrPolicyBridgeTest, HdrAdvertisementWithoutPqTransportFailsClosed)
+{
+  auto authority = ResolveVulkanGamescopePqAuthorityCandidate(
+      MesaNativeSurface(), GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(authority.Qualified());
+  authority.candidate->transport.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  const DisplayCapabilityQuery wayland{DisplayCapabilityQueryStatus::UNSUPPORTED};
+  const auto merged = KODI::WINDOWING::WAYLAND::MergeQualifiedGamescopeHdrPolicyQuery(
+      wayland, authority.candidate);
+  EXPECT_EQ(merged.status, DisplayCapabilityQueryStatus::UNSUPPORTED);
+  EXPECT_FALSE(merged.capabilities.SupportsHDR10());
+}
+
+TEST(VulkanGamescopeHdrPolicyBridgeTest, WithdrawalOrOutputIdentityLossRevokesPolicy)
+{
+  auto authority = ResolveVulkanGamescopePqAuthorityCandidate(
+      MesaNativeSurface(), GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(authority.Qualified());
+  const DisplayCapabilityQuery wayland{DisplayCapabilityQueryStatus::UNSUPPORTED};
+  authority.candidate->control.hdrSupported = false;
+  EXPECT_EQ(KODI::WINDOWING::WAYLAND::MergeQualifiedGamescopeHdrPolicyQuery(
+                wayland, authority.candidate).status,
+            DisplayCapabilityQueryStatus::UNSUPPORTED);
+  authority = ResolveVulkanGamescopePqAuthorityCandidate(
+      MesaNativeSurface(), GamescopePqTarget(), GamescopePqControl());
+  ASSERT_TRUE(authority.Qualified());
+  authority.candidate->target.outputGeneration++;
+  EXPECT_EQ(KODI::WINDOWING::WAYLAND::MergeQualifiedGamescopeHdrPolicyQuery(
+                wayland, authority.candidate).status,
+            DisplayCapabilityQueryStatus::UNSUPPORTED);
+}
+
+TEST(VulkanGamescopeHdrPolicyBridgeTest, KwinAdvertisedCapabilitiesAreUnchanged)
+{
+  DisplayCapabilityQuery wayland{DisplayCapabilityQueryStatus::AVAILABLE};
+  wayland.capabilities.SetHDR10();
+  wayland.capabilities.SetHLG();
+  const auto merged = KODI::WINDOWING::WAYLAND::MergeQualifiedGamescopeHdrPolicyQuery(
+      wayland, std::nullopt);
+  EXPECT_EQ(merged.status, DisplayCapabilityQueryStatus::AVAILABLE);
+  EXPECT_TRUE(merged.capabilities.SupportsHDR10());
+  EXPECT_TRUE(merged.capabilities.SupportsHLG());
+}
+
+// Stage 2D-C2 recovery: PQ video-output signalling uses the exact *prepared*
+// Gamescope route, never a fabricated Wayland image-description owner.
+TEST(VulkanGamescopePqVideoSignalTest, PreparedNamedTransportPassesPrecommitGate)
+{
+  GamescopeActivationFixture fixture;
+  EXPECT_EQ(CheckGamescopePqVideoSignalPreparation(
+                fixture.authority, fixture.surface, fixture.authority.target,
+                fixture.representation),
+            VulkanGamescopePqVideoSignalCheck::READY);
+}
+
+TEST(VulkanGamescopePqVideoSignalTest, WrongSuccessorOwnerFailsClosed)
+{
+  GamescopeActivationFixture fixture;
+  auto wrong = fixture.authority.target;
+  ++wrong.runtimeCandidate;
+  EXPECT_EQ(CheckGamescopePqVideoSignalPreparation(
+                fixture.authority, fixture.surface, wrong, fixture.representation),
+            VulkanGamescopePqVideoSignalCheck::STALE_AUTHORITY);
+}
+
+TEST(VulkanGamescopePqVideoSignalTest, WithdrawnFormatOrRevokedReportFailsClosed)
+{
+  GamescopeActivationFixture fixture;
+  auto missingPair = fixture.surface;
+  missingPair.formats.erase(
+      std::remove_if(missingPair.formats.begin(), missingPair.formats.end(),
+                     [](const auto& f) {
+                       return f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                              f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+                     }),
+      missingPair.formats.end());
+  EXPECT_NE(CheckGamescopePqVideoSignalPreparation(
+                fixture.authority, missingPair, fixture.authority.target,
+                fixture.representation),
+            VulkanGamescopePqVideoSignalCheck::READY);
+  auto withdrawn = fixture.authority;
+  withdrawn.control.hdrSupported = false;
+  EXPECT_EQ(CheckGamescopePqVideoSignalPreparation(
+                withdrawn, fixture.surface, fixture.authority.target,
+                fixture.representation),
+            VulkanGamescopePqVideoSignalCheck::STALE_AUTHORITY);
+}
+
+TEST(VulkanGamescopePqVideoSignalTest, NoNamedRepresentationFailsClosed)
+{
+  GamescopeActivationFixture fixture;
+  EXPECT_EQ(CheckGamescopePqVideoSignalPreparation(
+                fixture.authority, fixture.surface, fixture.authority.target, std::nullopt),
+            VulkanGamescopePqVideoSignalCheck::STALE_REPRESENTATION);
 }

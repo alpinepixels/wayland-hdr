@@ -89,12 +89,27 @@ public:
   ~CWinSystemWaylandVulkan() noexcept override;
 
   bool MessagePump() override;
+  //! Source-verified Gamescope report + exact owned Vulkan surface; read-only.
+  //! Stage 2D must still independently revalidate before swapchain/presentation actions.
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityDecision
+  ProbeLiveGamescopePqAuthority() noexcept;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityDecision
+  ProbeLiveGamescopePqAuthority(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate) noexcept;
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityCandidate>
+  RefreshGamescopePqAuthorityForCommit(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate) noexcept override;
 
   const std::string GetName() override { return "wayland-vulkan"; }
   CRenderSystemBase* GetRenderSystem() override { return this; }
 
   bool InitWindowSystem() override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+  // The WSI-owned Gamescope HDR route is an output capability, not a signal that
+  // the current SDR GUI swapchain has already entered HDR mode.
+  [[nodiscard]] DisplayCapabilityQuery QueryDisplayCapabilities() const override;
+  [[nodiscard]] KODI::VIDEO::VideoColorPolicySnapshots
+  ResolveVideoColorPolicyEnvironment() override;
   [[nodiscard]] bool SupportsHDRGuiOutput() override;
   [[nodiscard]] bool IsHdrComposite() const override
   {
@@ -315,6 +330,26 @@ public:
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& nativeTarget,
       const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
       noexcept override;
+  [[nodiscard]] bool CommitPresentedGuiOnlySdrReplacement(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+      const KODI::VIDEO::PresentationTargetInstance& predecessorTarget,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& predecessorNative,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& successorNative,
+      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      noexcept override;
+  [[nodiscard]] bool CommitPresentedGuiOnlyGeometryReplacement(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+      const KODI::VIDEO::PresentationTargetInstance& predecessorTarget,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& predecessorNative,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& successorNative,
+      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      noexcept override;
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult
   AbandonPostExecutionPhysicalActivation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
@@ -380,6 +415,15 @@ private:
           settlement) noexcept;
 
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
+  [[nodiscard]] static std::optional<
+      KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+  RequalifyNativeSdrVideoPreparationForDrawableSuccessor(
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent,
+      const KODI::VIDEO::PresentationTargetInstance& active,
+      const KODI::VIDEO::PresentationTargetInstance& preparing) noexcept;
+  //! Returns nullptr when the exact retained intent was rebound, "NOT_APPLICABLE" when there
+  //! is no active native-SDR drawable successor, or the first failed owner-side gate otherwise.
+  const char* RequalifyNativeSdrVideoPreparationForDrawableSuccessor() noexcept;
   void RequalifyPersistentPreparationForPendingEnvironmentSuccessor() noexcept;
   [[nodiscard]] bool IsExactTransferredSurfaceBindingForActiveSuccessor(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
@@ -498,7 +542,10 @@ private:
     }
   };
   [[nodiscard]] OutputPreparationFactsStatus PublishActiveOutputPreparationFacts(
-      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::VIDEO::PresentationTargetUseCorrelation* presentedGuiSdrPredecessor = nullptr,
+      const KODI::VIDEO::OutputPresentedGuiGeometryPredecessor*
+          presentedGuiGeometryPredecessor = nullptr) noexcept;
   void RetireActiveOutputPreparationFacts(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   [[nodiscard]] std::optional<
@@ -608,6 +655,32 @@ private:
   const char* m_lastPhysicalPromotionRejection{};
   KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
   std::string m_lastPqSteadyStateReadinessDiagnostic;
+  // Diagnostics only; no permission to present and no WSI swapchain authority.
+  std::optional<GamescopeHdrOutputObservation> m_lastGamescopeControlObservation;
+  uint64_t m_lastGamescopeProbeRuntimeGeneration{};
+  uint64_t m_lastGamescopeProbeRuntimeOwner{};
+  KODI::RENDERING::VULKAN::VulkanRuntimeState m_lastGamescopeProbeRuntimeState{
+      KODI::RENDERING::VULKAN::VulkanRuntimeState::UNINITIALIZED};
+  std::optional<KODI::RENDERING::GraphicsExecutionContextIdentity>
+      m_lastGamescopeProbeExecutionContext;
+  uint64_t m_lastGamescopeProbeSurfaceIdentity{};
+  uint64_t m_lastGamescopeProbeDrawableGeneration{};
+  std::optional<KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityCandidate>
+      m_lastGamescopeObservedCandidate;
+  // Only owner-thread-validated Gamescope observations reach VideoPlayer's
+  // capability policy. Keep the copied candidate coherent for concurrent readers;
+  // it cannot serve as WSI commit, frame or presentation authority.
+  mutable std::mutex m_gamescopeHdrPolicyMutex;
+  std::optional<KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityCandidate>
+      m_gamescopeHdrPolicyCandidate;
+  void PublishGamescopeHdrPolicyCandidate(
+      std::optional<KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityCandidate> candidate);
+  [[nodiscard]] bool HasQualifiedGamescopeHdrPolicyRoute() const noexcept;
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle*
+  GamescopePresentedSurfaceOwner() noexcept;
+  std::optional<PresentationSurfaceIdentity> m_gamescopePresentedSurface;
+  uint64_t m_gamescopePresentedRuntimeOwner{};
+  uint64_t m_gamescopePresentedRuntimeGeneration{};
   std::string m_lastPresentRenderDiagnostic;
   // Recorder correlation only for one existing pacing-wrapper invocation.
   uint64_t m_framePacingTraceIdentity{};
@@ -721,6 +794,8 @@ private:
       m_setCandidatePqAttachmentAuthorityForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
       m_clearCandidatePqAttachmentAuthorityForTesting;
+  std::function<KODI::RENDERING::VULKAN::VulkanRuntimeShutdownWaitStatus()>
+      m_waitForFinalShutdownOwnerTasksForTesting;
   bool m_beginBaseRenderForTesting{};
   CSizeInt m_contextSize;
   bool m_guiCompositeAdmitted{};

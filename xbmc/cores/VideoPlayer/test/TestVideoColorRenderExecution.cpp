@@ -48,7 +48,7 @@ VideoColorRenderRequest MakeRequest()
   request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
   request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
   request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
-  request.processing.colorMap.toneMapParameter = 1.25;
+  request.processing.colorMap.toneMapParameter = 1.0;
   request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
   request.desiredOutput.mode = VideoOutputMode::SDR;
   return request;
@@ -259,6 +259,36 @@ TEST(TestVideoColorRenderExecution, RejectsContradictoryColorMapStates)
   request.processing.colorMap.toneMapMethod = static_cast<VideoToneMapMethod>(99);
   EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
             VideoColorProcessingInvalidReason::INVALID_TONE_MAP_METHOD);
+}
+
+TEST(TestVideoColorRenderExecution, RejectsUnsupportedExplicitToneMapParameters)
+{
+  auto request = MakeRequest();
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  for (const double parameter : {VIDEO_REINHARD_CONTRAST_MIN,
+                                 VIDEO_REINHARD_CONTRAST_DEFAULT,
+                                 VIDEO_REINHARD_CONTRAST_MAX})
+  {
+    request.processing.colorMap.toneMapParameter = parameter;
+    EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
+              VideoColorProcessingInvalidReason::NONE);
+  }
+
+  for (const double parameter : {0.0009, 0.991, 1.0})
+  {
+    request.processing.colorMap.toneMapParameter = parameter;
+    EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
+              VideoColorProcessingInvalidReason::UNSUPPORTED_TONE_MAP_PARAMETER);
+    EXPECT_FALSE(ValidateVideoColorRenderRequest(request, request.handle, request.identity));
+  }
+
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
+  request.processing.colorMap.toneMapParameter = 0.5;
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
+            VideoColorProcessingInvalidReason::UNSUPPORTED_TONE_MAP_PARAMETER);
+  request.processing.colorMap.toneMapParameter = 1.0;
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(request.processing),
+            VideoColorProcessingInvalidReason::NONE);
 }
 
 TEST(TestVideoColorRenderExecution, DefaultProcessingReportsUnspecifiedPath)

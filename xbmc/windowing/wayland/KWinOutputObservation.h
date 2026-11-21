@@ -1,0 +1,175 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+#include <utility>
+#include <limits>
+
+namespace KODI::WINDOWING::WAYLAND
+{
+// Read-only KDE output-device evidence. A caller may construct this only after
+// kde_output_device_v2.done. The protocol layer must revoke it on removal or
+// registry rebinding; a connector name alone is never an identity.
+struct KWinOutputModeEvidence
+{
+  std::int32_t width{};
+  std::int32_t height{};
+  std::int32_t refreshMilliHz{};
+};
+
+// Value-only snapshot. No Wayland proxies escape the observer.
+struct KWinOutputDeviceEvidence
+{
+  std::string connectorName;
+  std::string uuid;
+  std::string edidDigest;
+  std::int32_t width{};
+  std::int32_t height{};
+  std::int32_t refreshMilliHz{};
+  bool hdrEnabled{};
+  std::uint64_t deviceLifetime{};
+  std::uint64_t completedGeneration{};
+  bool complete{};
+  std::vector<KWinOutputModeEvidence> availableModes{};
+  bool modeCatalogueComplete{false};
+};
+
+// Independent canonical selection projection. Do not use KDE device order to
+// choose Kodi's output: this comes from Kodi's existing DisplayOutputSnapshot.
+struct KWinSelectedOutputEvidence
+{
+  std::string connectorName;
+  std::int32_t width{};
+  std::int32_t height{};
+  std::int32_t refreshMilliHz{};
+  std::uint64_t selectedOutputGeneration{};
+  bool authoritative{};
+};
+
+enum class KWinOutputObservationStatus
+{
+  UNAVAILABLE,
+  AMBIGUOUS,
+  INCOMPLETE,
+  MODE_MISMATCH,
+  CURRENT
+};
+
+struct KWinSelectedOutputObservation
+{
+  KWinOutputObservationStatus status{KWinOutputObservationStatus::UNAVAILABLE};
+  std::optional<KWinOutputDeviceEvidence> device;
+  std::uint64_t publicationGeneration{};
+  std::uint64_t selectedOutputGeneration{};
+};
+
+// A pure, fail-closed resolver, not an HDR qualification or output controller.
+// Input is a stable value copy taken at one owner-thread consumption boundary.
+class CKWinOutputObservationResolver
+{
+public:
+  [[nodiscard]] const KWinSelectedOutputObservation& Resolve(
+      const KWinSelectedOutputEvidence& selected,
+      const std::vector<KWinOutputDeviceEvidence>& devices)
+  {
+    KWinSelectedOutputObservation next;
+    next.selectedOutputGeneration = selected.selectedOutputGeneration;
+
+    if (selected.authoritative && !selected.connectorName.empty() &&
+        selected.selectedOutputGeneration != 0)
+    {
+      const KWinOutputDeviceEvidence* candidate = nullptr;
+      bool multiple = false;
+      for (const auto& device : devices)
+      {
+        if (device.connectorName != selected.connectorName)
+          continue;
+        if (candidate != nullptr)
+        {
+          multiple = true;
+          break;
+        }
+        candidate = &device;
+      }
+
+      if (multiple)
+        next.status = KWinOutputObservationStatus::AMBIGUOUS;
+      else if (candidate == nullptr)
+        next.status = KWinOutputObservationStatus::UNAVAILABLE;
+      else if (!candidate->complete || candidate->completedGeneration == 0 ||
+               candidate->deviceLifetime == 0 || candidate->uuid.empty() ||
+               candidate->edidDigest.empty() || candidate->width <= 0 ||
+               candidate->height <= 0 || candidate->refreshMilliHz <= 0)
+        next.status = KWinOutputObservationStatus::INCOMPLETE;
+      else if (candidate->width != selected.width ||
+               candidate->height != selected.height ||
+               candidate->refreshMilliHz != selected.refreshMilliHz)
+        next.status = KWinOutputObservationStatus::MODE_MISMATCH;
+      else
+      {
+        next.status = KWinOutputObservationStatus::CURRENT;
+        next.device = *candidate;
+      }
+    }
+
+    if (!SamePayload(next, m_current))
+    {
+      // Do not wrap a publication generation and accidentally revalidate an old
+      // observation. A zero generation is reserved for uninitialized state.
+      if (m_current.publicationGeneration == std::numeric_limits<std::uint64_t>::max())
+      {
+        m_current.status = KWinOutputObservationStatus::UNAVAILABLE;
+        m_current.device.reset();
+        return m_current;
+      }
+      next.publicationGeneration = m_current.publicationGeneration + 1;
+    }
+    else
+      next.publicationGeneration = m_current.publicationGeneration;
+
+    m_current = std::move(next);
+    return m_current;
+  }
+
+  [[nodiscard]] const KWinSelectedOutputObservation& Get() const { return m_current; }
+
+private:
+  static bool SameDevice(const std::optional<KWinOutputDeviceEvidence>& a,
+                         const std::optional<KWinOutputDeviceEvidence>& b)
+  {
+    if (a.has_value() != b.has_value())
+      return false;
+    if (!a)
+      return true;
+    if (a->modeCatalogueComplete != b->modeCatalogueComplete ||
+        a->availableModes.size() != b->availableModes.size())
+      return false;
+
+    for (std::size_t i = 0; i < a->availableModes.size(); ++i)
+    {
+      const auto& left = a->availableModes[i];
+      const auto& right = b->availableModes[i];
+
+      if (left.width != right.width || left.height != right.height ||
+          left.refreshMilliHz != right.refreshMilliHz)
+        return false;
+    }
+
+    return a->connectorName == b->connectorName && a->uuid == b->uuid &&
+           a->edidDigest == b->edidDigest && a->width == b->width &&
+           a->height == b->height && a->refreshMilliHz == b->refreshMilliHz &&
+           a->hdrEnabled == b->hdrEnabled && a->deviceLifetime == b->deviceLifetime &&
+           a->completedGeneration == b->completedGeneration;
+  }
+  static bool SamePayload(const KWinSelectedOutputObservation& a,
+                          const KWinSelectedOutputObservation& b)
+  {
+    return a.status == b.status &&
+           a.selectedOutputGeneration == b.selectedOutputGeneration &&
+           SameDevice(a.device, b.device);
+  }
+  KWinSelectedOutputObservation m_current;
+};
+} // namespace KODI::WINDOWING::WAYLAND

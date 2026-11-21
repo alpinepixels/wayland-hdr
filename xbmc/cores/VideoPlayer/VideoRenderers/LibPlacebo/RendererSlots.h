@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -69,6 +70,9 @@ struct RendererSlotResourceState
   // deliberately not renderer-work authorization.
   uint32_t activeBorrows{};
   bool retirementRequested{};
+  // The importer is retiring this exact bundle outside the slot metadata lock.
+  // Readers must not inspect its mutable backend fields while this is set.
+  bool externalRetirementInProgress{};
   // The top-level importer that owns the attached bundle's retirement path.
   // This can differ from imported->importer when a source importer (for
   // example VAAPI) delegates image realization to EXTERNAL_IMAGE.
@@ -98,7 +102,7 @@ struct RendererSlotResourceSnapshot
  */
 struct RendererSlotStagedSubmission
 {
-  std::unique_ptr<VideoPicture> picture;
+  std::unique_ptr<const VideoPicture> picture;
   KODI::VIDEO::QualifiedVideoExecution execution;
   PresentationResourceLease primary;
   // The value carries opaque source-lifetime owners only. It never stores an
@@ -336,7 +340,7 @@ public:
       const VideoPicture& picture,
       const KODI::VIDEO::QualifiedVideoExecution& execution,
       QualifiedLayeredPresentationResources layeredResources);
-  [[nodiscard]] const RendererSlotStagedSubmission* FindStagedSubmission(
+  [[nodiscard]] std::shared_ptr<const RendererSlotStagedSubmission> FindStagedSubmission(
       const RenderFrameHandle& presentationHandle,
       const GraphicsExecutionContextIdentity& context,
       RendererSlotHandle* slot = nullptr) const;
@@ -348,7 +352,7 @@ public:
    * deliberately does not retain VideoPicture or decoder-buffer ownership.
    * Imported-resource lifetime remains owned independently by resourceStates.
    */
-  [[nodiscard]] const KODI::VIDEO::QualifiedVideoExecution* FindRetainedExecution(
+  [[nodiscard]] std::optional<KODI::VIDEO::QualifiedVideoExecution> FindRetainedExecution(
       const RenderFrameHandle& presentationHandle,
       const GraphicsExecutionContextIdentity& context,
       RendererSlotHandle* slot = nullptr) const;
@@ -431,7 +435,9 @@ private:
       // Short-lived decoder submission. ClearStagedSubmission() releases the
       // VideoPicture CopyRef after the importer assumes physical source
       // lifetime.
-      std::optional<RendererSlotStagedSubmission> stagedSubmission;
+      // Readers retain an immutable payload after releasing m_mutex. Replacing
+      // or clearing the slot therefore cannot destroy a payload in use.
+      std::shared_ptr<const RendererSlotStagedSubmission> stagedSubmission;
 
       // Qualified renderer-work authority belongs to the exact slot lifetime,
       // not to the temporary decoder-picture staging object. Field-aware
@@ -459,10 +465,14 @@ private:
                                      const PresentationResourceLease& resource,
                                      const GraphicsExecutionContextIdentity& context,
                                      const LibplaceboImportedResourceBundle* bundle);
-  void ReturnSlotToFree(RendererSlotRecord& slot);
+  [[nodiscard]] std::optional<RendererSlotRecord::RendererSlotOccupancy> ReturnSlotToFree(
+      RendererSlotRecord& slot);
 
   friend class LibplaceboImportedResourceBorrow;
 
+  // Protects all mutable slot records and occupancy metadata. Never held while
+  // calling an importer/backend or waiting for GPU completion.
+  mutable std::mutex m_mutex;
   std::vector<RendererSlotRecord> m_slots;
 };
 

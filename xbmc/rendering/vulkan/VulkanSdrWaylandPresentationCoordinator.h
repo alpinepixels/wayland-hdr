@@ -12,6 +12,10 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace TEST
+{
+class VulkanSdrWaylandPresentationCoordinatorTestAccess;
+}
 
 enum class VulkanSdrWaylandPresentationResult
 {
@@ -120,7 +124,7 @@ struct VulkanSdrWaylandPresentationRequest
   // Diagnostic join to the exact native presentation-feedback request created by the
   // platform owner. This never grants presentation authority.
   uint64_t presentationFeedbackId{};
-  std::function<bool(const VulkanWaylandAcquiredImage&)> beforeNativePresent;
+  std::function<bool(const VulkanWaylandPresentOperationIdentity&)> beforeNativePresent;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -191,6 +195,7 @@ public:
   }
 
 private:
+  friend class TEST::VulkanSdrWaylandPresentationCoordinatorTestAccess;
   [[nodiscard]] bool ValidateRequest(const VulkanSdrWaylandPresentationRequest& request,
                                      VulkanSdrPresentationBlocker& blocker) const noexcept;
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt MakeReceipt(

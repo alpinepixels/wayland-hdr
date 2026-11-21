@@ -50,10 +50,12 @@ struct JoinedNativeRuntimeFixtureState
     KODI::VIDEO::GuiCompositeParticipant participant;
     bool exposed{true};
     bool systemTeardownStarted{false};
+    bool controllerProgressActive{false};
     bool testTeardownProbe{false};
     unsigned int snapshotQueries{};
     unsigned int teardownSnapshotQueries{};
     unsigned int controllerProgressSnapshotQueries{};
+    unsigned int otherTeardownSnapshotQueries{};
     unsigned int testTeardownProbeQueries{};
     std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot> teardownSnapshot;
   } guiSnapshot;
@@ -203,6 +205,7 @@ struct StartupScenario
   bool initialTargetGenerationAhead{false};
   bool qualifyNativeVideoAdmissionAtStartup{false};
   bool qualifyHdr10IntentAfterStartupAdmission{false};
+  bool continueAfterInitialPqStartupForGeometry{false};
   bool qualifyOwnPendingVideoTransitionAdmission{false};
   bool qualifyEarlyVideoGraphAttachmentExit{false};
 };
@@ -270,6 +273,7 @@ struct CompositionProgressScenario
   bool qualifyAsyncCompositionPqChain{false};
   bool qualifyQueuedVideoGuiCancellation{false};
   bool qualifyProductionQueuedPreparationBridge{false};
+  bool qualifyPreparedReadTransferBusy{false};
   bool qualifyCurrentPqProgressDuringQueuedPreparation{false};
   bool qualifyPresentRenderLateTProgression{false};
   bool qualifyLateTDuringVideoReplacement{false};
@@ -279,6 +283,12 @@ struct CompositionProgressScenario
 struct FirstPresentationScenario
 {
   unsigned int firstPresentationSourceAdvances{0};
+  bool qualifyGuiOnlyGeometryReplacementPresentation{false};
+  bool qualifyGeometryDiscardThenDrawableSupersession{false};
+  bool qualifyDiscardedGeometryShutdown{false};
+  bool qualifySdrVideoGuiGeometryReplacementPresentation{false};
+  bool qualifySdrVideoGuiGeometryDiscardedPresentation{false};
+  bool qualifySdrVideoGuiRetainedIntentDrawableSuccessor{false};
 };
 struct MailboxHandoffScenario
 {
@@ -314,6 +324,7 @@ struct JoinedScenarioObservations
   bool ownPendingVideoTransitionAdmissionConsumed{false};
   unsigned int guiSnapshotQueriesDuringSystemTeardown{};
   unsigned int guiSnapshotQueriesDuringControllerProgress{};
+  unsigned int guiSnapshotQueriesDuringOtherTeardown{};
   unsigned int guiSnapshotQueriesFromTeardownProbe{};
   std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
       guiParticipantSnapshotDuringSystemTeardown;
@@ -321,6 +332,12 @@ struct JoinedScenarioObservations
   bool videoGraphAttachBindingRestoredAfterSystemTeardown{false};
   bool nativeGraphBindingAvailableDuringSystemTeardown{false};
   std::size_t nativeGraphShutdownEventsAfterSystemTeardown{};
+  bool nativeSdrPreparationBranchEntered{false};
+  bool nativeSdrPromotionBranchEntered{false};
+  bool drawableGeometryBranchEntered{false};
+  bool initialPqStartupSectionCompleted{false};
+  bool callbackPacingSectionCompleted{false};
+  bool sdrVideoGuiDrawableSuccessorStaged{false};
 };
 
 // The old integer selector used >= 4 for this retry loop. Keep its exact scenario set explicit;
@@ -609,6 +626,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       scenario.compositionProgress.qualifyQueuedVideoGuiCancellation;
   const auto qualifyProductionQueuedPreparationBridge =
       scenario.compositionProgress.qualifyProductionQueuedPreparationBridge;
+  const auto qualifyPreparedReadTransferBusy =
+      scenario.compositionProgress.qualifyPreparedReadTransferBusy;
   const auto qualifyCurrentPqProgressDuringQueuedPreparation =
       scenario.compositionProgress.qualifyCurrentPqProgressDuringQueuedPreparation;
   const auto qualifyPresentRenderLateTProgression =
@@ -692,6 +711,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   } admissionStateBinding{admissionState, g_videoGraphAttachState, observations};
   state.enableSwapchainMaintenance1 = true;
   state.presentFenceStatus = VK_NOT_READY;
+  if (scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation ||
+      scenario.firstPresentation.qualifySdrVideoGuiGeometryReplacementPresentation ||
+      scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation ||
+      scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+  {
+    state.surfaceExtent = {3840, 2160};
+    state.draw.maxImageExtent = {3840, 2160, 1};
+  }
   CScopedWinSystemRestore restoreProgressWinSystem;
   struct GuiSnapshotTeardownObservation final
   {
@@ -705,6 +732,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             fixture.guiSnapshot.teardownSnapshotQueries;
         observations->guiSnapshotQueriesDuringControllerProgress =
             fixture.guiSnapshot.controllerProgressSnapshotQueries;
+        observations->guiSnapshotQueriesDuringOtherTeardown =
+            fixture.guiSnapshot.otherTeardownSnapshotQueries;
         observations->guiSnapshotQueriesFromTeardownProbe =
             fixture.guiSnapshot.testTeardownProbeQueries;
         observations->guiParticipantSnapshotDuringSystemTeardown =
@@ -732,8 +761,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       WaylandVulkanOutputRealizationTestAccess::RequestRuntimeShutdown(system);
       for (unsigned int attempt = 0; attempt < 64; ++attempt)
       {
+        observation.controllerProgressActive = true;
         const auto progress =
             WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+        observation.controllerProgressActive = false;
         if (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system) ==
             VulkanRuntimeGenerationState::State::NO_RUNTIME)
           break;
@@ -742,11 +773,27 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             progress == VulkanRuntimeGenerationProgress::SHUTDOWN)
           break;
       }
-      // The joined runtime does not currently reach the GUI-retirement snapshot branch during
-      // shutdown. Exercise the exact installed callback after shutdown progression has begun;
-      // this is a test-only query and does not alter runtime or retirement policy.
+      // The joined shutdown now consults the GUI participant during exact resource retirement.
+      // Also exercise the installed callback once outside controller progress to verify that it
+      // remains callable after shutdown progression has begun.
+      const auto shutdownState =
+          WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system);
+      const auto* shutdownReason =
+          WaylandVulkanOutputRealizationTestAccess::
+              RuntimeControllerLastProgressFailureReason(system);
       observation.testTeardownProbe = true;
       static_cast<void>(WaylandVulkanOutputRealizationTestAccess::GuiCompositeParticipant(system));
+      observation.testTeardownProbe = false;
+      std::fprintf(
+          stderr,
+          "STAGE2EA_SHUTDOWN_TRACE state=%d reason=%s controllerProgress=%u "
+          "teardownTotal=%u explicitProbe=%u otherTeardown=%u\\n",
+          shutdownState ? static_cast<int>(*shutdownState) : -1,
+          shutdownReason ? shutdownReason : "(null)",
+          observation.controllerProgressSnapshotQueries,
+          observation.teardownSnapshotQueries,
+          observation.testTeardownProbeQueries,
+          observation.otherTeardownSnapshotQueries);
     }
   } progressGuiSnapshotShutdown{
       system, fixtureState.guiSnapshot,
@@ -766,6 +813,54 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         std::make_shared<KODI::WINDOWING::WAYLAND::CWaylandActiveOutputTransactionCoordinator>();
     WaylandVulkanOutputRealizationTestAccess::SetGuiCompositeRetirementCoordinatorForTesting(
         system, guiRetirementCoordinator);
+  }
+  if (scenario.firstPresentation.qualifyGeometryDiscardThenDrawableSupersession)
+  {
+    // This fixture has no ColorManager-owned GUI participant. Supply the same terminal evidence
+    // the production owner requires: exact runtime/resource identity, local graph drain, no
+    // composition-target ownership, and no participant state retaining that resource.
+    std::vector<GuiCompositeResourceIdentity> terminalGuiResourceCertificates;
+    WaylandVulkanOutputRealizationTestAccess::SetGuiCompositeResourceTerminalForTesting(
+        system, [&system, &terminalGuiResourceCertificates](
+                    const GuiCompositeResourceIdentity& resource) {
+          if (std::find(terminalGuiResourceCertificates.begin(),
+                        terminalGuiResourceCertificates.end(), resource) !=
+              terminalGuiResourceCertificates.end())
+            return true;
+          auto* const current =
+              WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
+          auto* const retained =
+              WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+          const auto matches = [&resource](const VulkanRuntimeBundle* runtime) {
+            return runtime && resource.ownerInstanceIdentity == runtime->OwnerInstanceIdentity() &&
+                   resource.generation == runtime->Generation();
+          };
+          auto* const runtime = matches(current) ? current : matches(retained) ? retained : nullptr;
+          if (!runtime || !runtime->IsLocallyQuiescent() ||
+              !runtime->ObserveOutstandingOwnership().Empty() ||
+              runtime->HasOutstandingPresentationOwnership())
+            return false;
+          const auto* const composition = runtime->CompositionGraph();
+          if (!composition || composition->Targets().HasOutstandingOwnership())
+            return false;
+          const auto participant =
+              WaylandVulkanOutputRealizationTestAccess::GuiCompositeParticipant(system);
+          if (participant)
+          {
+            const auto matches = [&resource](const auto& candidate)
+            { return candidate && candidate->resource == resource; };
+            if (matches(participant->active) || matches(participant->ready) ||
+                (participant->consumerUse && participant->consumerUse->resource == resource) ||
+                std::any_of(participant->retiring.begin(), participant->retiring.end(),
+                            [&resource](const auto& record)
+                            { return record.candidate.resource == resource; }))
+              return false;
+          }
+          // Terminality is monotonic. Retain only the exact certificate established above so
+          // later shutdown progression can recognize a resource after its bundle is retired.
+          terminalGuiResourceCertificates.push_back(resource);
+          return true;
+        });
   }
 
   CScopedApplicationPresentationPolicy applicationPolicyScope(system.SupportsHDRGuiOutput());
@@ -845,8 +940,30 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   }
 
   auto nativeSnapshot = VTEST::GuiOnlySnapshot(recipe, 1);
+  if (scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation ||
+      scenario.firstPresentation.qualifySdrVideoGuiGeometryReplacementPresentation ||
+      scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation ||
+      scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+  {
+    // Start the geometry-replacement scenarios at the qualified physical D3 extent.
+    nativeSnapshot.geometry.configuredExtent = {3840, 2160};
+    nativeSnapshot.geometry.logicalSurfaceExtent = {3840, 2160};
+    nativeSnapshot.geometry.drawableExtent = {3840, 2160};
+    nativeSnapshot.guiExtent = {3840, 2160};
+  }
   if (initialTargetGenerationAhead)
     nativeSnapshot.geometry.generation = PresentationGeneration{2};
+  if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+  {
+    // Model the physical predecessor before the resize: geometry generation 3 and drawable 3.
+    // The initial PQ target is PTA generation 3; its SDR VIDEO_GUI successor is PTA 4 on this
+    // drawable, and the live resize must nominate PTA 5 on drawable 4.
+    nativeSnapshot.geometry.generation = PresentationGeneration{3};
+    nativeSnapshot.geometry.drawableGeneration = PresentationDrawableGeneration{3};
+    nativeSnapshot.drawableGeneration = PresentationDrawableGeneration{3};
+    WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+        system, nativeSnapshot.surfaceIdentity, nativeSnapshot.geometry);
+  }
   auto nativeApis = VTEST::NativeApis();
   nativeApis.surfaceFacts.getFormats = PqAndSdrPassThroughSurfaceFormats;
   WaylandColorCapabilityPublication descriptionCapability;
@@ -924,10 +1041,17 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_EQ(pqTarget.preparing->generation.value, 3U);
     EXPECT_EQ(pqTarget.preparing->identity.output.surfaceEncoding, OutputSurfaceEncoding::PQ);
     ASSERT_TRUE(nativeSnapshot.geometry.generation);
-    EXPECT_EQ(nativeSnapshot.geometry.generation->value, 2U);
-    EXPECT_NE(pqTarget.preparing->generation.value,
-              nativeSnapshot.geometry.generation->value)
-        << "PTA target and native geometry use independent generation authorities";
+    EXPECT_EQ(nativeSnapshot.geometry.generation->value,
+              scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor ? 3U
+                                                                                           : 2U);
+    if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+      EXPECT_EQ(pqTarget.preparing->generation.value,
+                nativeSnapshot.geometry.generation->value)
+          << "independent PTA and geometry counters may carry the same numeric value";
+    else
+      EXPECT_NE(pqTarget.preparing->generation.value,
+                nativeSnapshot.geometry.generation->value)
+          << "this legacy fixture scenario keeps the independent generation counters distinct";
   }
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::PrepareInitialRuntimeOutputRequest(
       system, initialSurface, recipe));
@@ -993,9 +1117,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               startupFpa->candidateTarget.identity.surface);
     EXPECT_EQ(activeRuntime->RealizationKey()->drawable,
               startupFpa->candidateTarget.identity.drawable);
-    EXPECT_NE(activeRuntime->RealizationKey()->presentation.value,
-              startupFpa->candidateTarget.generation.value)
-        << "geometry presentation generation must not be equated with PTA target generation";
+    if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+      EXPECT_EQ(activeRuntime->RealizationKey()->presentation.value,
+                startupFpa->candidateTarget.generation.value)
+          << "independent geometry and PTA counters may coincide numerically";
+    else
+      EXPECT_NE(activeRuntime->RealizationKey()->presentation.value,
+                startupFpa->candidateTarget.generation.value)
+          << "the legacy fixture keeps geometry and PTA counter values distinct";
     ASSERT_TRUE(activeRuntime->WaylandTarget());
     EXPECT_EQ(activeRuntime->WaylandTarget()->Target().Identity().presentationGeneration,
               startupFpa->candidateTarget.generation.value);
@@ -1602,9 +1731,82 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(state.presents, 0U);
       return;
     }
-    return;
+    if (scenario.startup.continueAfterInitialPqStartupForGeometry)
+    {
+      // This joined continuation needs a live, attachable PQ predecessor before it can stage
+      // the VIDEO_GUI successor. The initial held runtime's preparation description is already
+      // PROMOTED in this fixture, which is terminal for the first-attachment lane. Re-prepare
+      // the same exact owner/policy/surface/drawable description as the physical owner does
+      // during requalification; do not change target or presentation authority.
+      auto* const mutableRuntime = const_cast<VulkanRuntimeBundle*>(activeRuntime);
+      const auto priorDescription = activeRuntime->CandidateImageDescription();
+      ASSERT_TRUE(priorDescription);
+      const auto priorSnapshot = priorDescription->GetSnapshot();
+      ASSERT_TRUE(priorSnapshot.parameters);
+      ASSERT_TRUE(activeRuntime->OutputPolicy());
+      const auto refreshedDescription = descriptionHarness->Prepare(
+          activeRuntime->OwnerInstanceIdentity(), activeRuntime->Generation(),
+          {activeRuntime->OutputPolicy()->authorityIdentity,
+           activeRuntime->OutputPolicy()->generation},
+          *priorSnapshot.parameters, priorSnapshot.identity.surface,
+          priorSnapshot.identity.drawable, descriptionAuthority);
+      ASSERT_TRUE(refreshedDescription);
+      ASSERT_EQ(refreshedDescription->GetSnapshot().state,
+                WaylandCandidateImageDescriptionState::READY);
+      KODI::RENDERING::VULKAN::TEST::VulkanRuntimeBundleTestAccess::SetCandidateImageDescription(
+          *mutableRuntime, refreshedDescription);
+    }
+    else
+      return;
   }
 
+  constexpr uint64_t startupFeedbackId = 6999;
+  auto& startupFeedback = fixtureState.presentationFeedback;
+  startupFeedback.expectedFeedbackId = startupFeedbackId;
+  startupFeedback.expectedAuthorityIdentity = startupFpa->feedbackProvenanceIdentity;
+  InstallExactStartupFeedbackAssociation(system, startupFeedback);
+  if (initialPqStartup && scenario.startup.continueAfterInitialPqStartupForGeometry)
+  {
+    // The joined fixture has no ColorManager protocol proxy. Model its exact authority handoff
+    // for this candidate; accepting any other description would hide stale-target mistakes.
+    ASSERT_TRUE(activeRuntime->CandidateImageDescription());
+    const auto expectedDescription =
+        activeRuntime->CandidateImageDescription()->GetSnapshot().identity;
+    WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
+        system,
+        [&startupFeedback](bool requestFeedback, bool) {
+          return startupFeedback.Request(requestFeedback);
+        },
+        [&startupFeedback](uint64_t id, uint64_t authority) {
+          return startupFeedback.Associate(id, authority);
+        },
+        [](uint64_t id, uint64_t authority) { return id != 0 && authority != 0; },
+        [expectedDescription](const auto& identity) { return identity == expectedDescription; },
+        [expectedDescription](const auto& identity) { return identity == expectedDescription; });
+  }
+  std::optional<VulkanOutputTargetHandle> initialGuiOnlyOutputHandle;
+  uint64_t initialGuiOnlyPublicationGeneration{};
+  const bool skipSdrOnlyStartupMaterialization =
+      initialPqStartup && scenario.startup.continueAfterInitialPqStartupForGeometry;
+  if (skipSdrOnlyStartupMaterialization)
+  {
+    ASSERT_TRUE(activeRuntime->PqPresentationGraph());
+    const auto* const ready = activeRuntime->PqPresentationGraph()->ReadyOutput();
+    ASSERT_NE(ready, nullptr);
+    initialGuiOnlyOutputHandle = ready->view.handle;
+    initialGuiOnlyPublicationGeneration = ready->publicationGeneration;
+  }
+  WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(system, [] {});
+  if (skipSdrOnlyStartupMaterialization)
+  {
+    WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+        system, [](uint64_t& completedGeneration) {
+          completedGeneration = 71;
+          return true;
+        });
+  }
+  if (!skipSdrOnlyStartupMaterialization)
+  {
   ASSERT_TRUE(SubmitEmptyGuiFrame(*activeRuntime));
   CompleteTimeline(state);
   ASSERT_EQ(activeRuntime->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
@@ -2091,11 +2293,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     return;
   }
 
-  constexpr uint64_t startupFeedbackId = 6999;
-  auto& startupFeedback = fixtureState.presentationFeedback;
-  startupFeedback.expectedFeedbackId = startupFeedbackId;
-  startupFeedback.expectedAuthorityIdentity = startupFpa->feedbackProvenanceIdentity;
-  InstallExactStartupFeedbackAssociation(system, startupFeedback);
   bool callbackPermissionReady = true;
   // Startup completion and reconfiguration qualification. The environment/Bob path deliberately
   // keeps its own owner-thread refresh and retained-picture checks before normal admission.
@@ -2125,7 +2322,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_TRUE(system.PrepareRenderFrame())
         << "the exact callback readiness transition should reopen one render pass";
   }
-  WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(system, [] {});
   if (scenarioMode == JoinedScenarioMode::INITIAL_GUI_ONLY_CALLBACK_BOOTSTRAP)
   {
     // Startup can reach its exact first-presentation candidate before the application has
@@ -2180,8 +2376,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_TRUE(system.PrepareRenderFrame())
         << "the exact callback completion reopens the first native presentation";
   }
-  std::optional<VulkanOutputTargetHandle> initialGuiOnlyOutputHandle;
-  uint64_t initialGuiOnlyPublicationGeneration{};
   if (initialPqStartup)
   {
     ASSERT_TRUE(activeRuntime->PqPresentationGraph());
@@ -2322,10 +2516,30 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_TRUE(activeRuntime->FrameCoordinator()->HasPendingGuiOnlySdr());
     return;
   }
-  system.PresentRender(true, false);
-  const auto* const initialSdrOutput = activeRuntime->OutputGraph()->Publication().Current()
-                                           ? &*activeRuntime->OutputGraph()->Publication().Current()
-                                           : nullptr;
+  }
+  if (scenario.startup.continueAfterInitialPqStartupForGeometry && initialPqStartup)
+  {
+    // PQ first-present preparation can require owner passes to marshal its candidate image
+    // description before the already-completed output is eligible for WSI submission.
+    // Continue through that production sequence rather than entering the SDR-only graph path.
+    for (unsigned int attempt = 0; attempt < 8 && state.presents == 0; ++attempt)
+    {
+      ASSERT_TRUE(system.PrepareRenderFrame());
+      system.PresentRender(true, false);
+      descriptionHarness->executor->Drain();
+    }
+  }
+  else
+  {
+    if (scenario.startup.continueAfterInitialPqStartupForGeometry)
+      ASSERT_TRUE(system.PrepareRenderFrame())
+          << "the initial candidate must consume callback permission before PresentRender";
+    system.PresentRender(true, false);
+  }
+  const auto* const initialSdrOutput =
+      activeRuntime->OutputGraph() && activeRuntime->OutputGraph()->Publication().Current()
+          ? &*activeRuntime->OutputGraph()->Publication().Current()
+          : nullptr;
   EXPECT_EQ(state.presents, 1U)
       << "initialPqStartup=" << initialPqStartup
       << " firstAttempt="
@@ -2338,9 +2552,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       << " held=" << activeRuntime->FrameCoordinator()->HasHeldFirstCandidateGuiOnlySdr()
       << " pendingGuiSdr=" << activeRuntime->FrameCoordinator()->HasPendingGuiOnlySdr()
       << " ordinarySdrPublication="
-      << static_cast<bool>(activeRuntime->OutputGraph()->Publication().Current())
+      << (activeRuntime->OutputGraph() &&
+          activeRuntime->OutputGraph()->Publication().Current().has_value())
       << " outputExecutor="
-      << static_cast<int>(activeRuntime->OutputGraph()->Executor().State())
+      << (activeRuntime->OutputGraph()
+              ? static_cast<int>(activeRuntime->OutputGraph()->Executor().State())
+              : -1)
       << " compositionMode="
       << static_cast<int>(activeRuntime->FrameCoordinator()->LastAcceptedCompositionMode())
       << " fpaActivation=" << startupFpa->videoOutputActivationAuthority.has_value()
@@ -2454,6 +2671,1082 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       << "successful initial promotion must retire its cached one-shot FPA claim";
   const uint32_t startupPresentCount = state.presents;
   ASSERT_EQ(startupPresentCount, 1U);
+  if (scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation ||
+      scenario.firstPresentation.qualifyGeometryDiscardThenDrawableSupersession)
+  {
+    ASSERT_FALSE(initialPqStartup);
+    auto& transitionService = system.GetVideoOutputTransitionService();
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+              activeRuntime)
+        << "D3 remains the executable GUI runtime while its exact PTA target is active";
+    EXPECT_FALSE(activeRuntime->PresentedVideoSourceIdentity())
+        << "the D3 GUI_ONLY baseline has no selected video frame to restore or inherit";
+    const auto initialCoordinator = transitionService.Observer().Coordinator().GetActive();
+    ASSERT_TRUE(initialCoordinator);
+    ASSERT_TRUE(initialCoordinator->targetUse);
+    EXPECT_EQ(initialCoordinator->targetUse->targetIdentity, startupPta.active->identity);
+    const uint32_t initialDrawableWidth =
+        scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation ? 3840U : 64U;
+    const uint32_t initialDrawableHeight =
+        scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation ? 2160U : 36U;
+    EXPECT_EQ(initialCoordinator->contracts.outputWidth, initialDrawableWidth);
+    EXPECT_EQ(initialCoordinator->contracts.outputHeight, initialDrawableHeight);
+    EXPECT_EQ(initialCoordinator->contracts.participants,
+              OutputParticipantComposition::GUI_ONLY);
+    EXPECT_EQ(initialCoordinator->contracts.surface.encoding, OutputSurfaceEncoding::SDR);
+
+    PresentationGeometry latestGeometry = nativeSnapshot.geometry;
+    auto latestSnapshot = nativeSnapshot;
+    const auto nominateLatestGeometry = [&]()
+    {
+      return system.PublishGuiPresentationTarget(nativeSnapshot.surfaceIdentity,
+                                                  latestSnapshot.drawableGeneration, true);
+    };
+    const auto publishGeometryCandidate = [&](PresentationDrawableGeneration drawable)
+        -> PresentationTargetCoordinatorResult
+    {
+      if (!latestGeometry.generation)
+      {
+        ADD_FAILURE() << "geometry successor requires a valid current presentation generation";
+        return PresentationTargetCoordinatorResult::INVALID_IDENTITY;
+      }
+      const PresentationGeometry successorGeometry{
+          scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation
+              ? CSizeInt{4096, 2160}
+              : latestGeometry.configuredExtent,
+          scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation
+              ? CSizeInt{4096, 2160}
+              : latestGeometry.logicalSurfaceExtent,
+          scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation
+              ? CSizeInt{4096, 2160}
+              : latestGeometry.drawableExtent,
+          latestGeometry.scale,
+          PresentationGeneration{latestGeometry.generation->value + 1}, drawable};
+      if (scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation)
+      {
+        state.surfaceExtent = {4096, 2160};
+        state.draw.maxImageExtent = {4096, 2160, 1};
+      }
+      WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+          system, nativeSnapshot.surfaceIdentity, successorGeometry);
+      latestSnapshot.geometry = successorGeometry;
+      latestSnapshot.drawableGeneration = drawable;
+      latestSnapshot.guiExtent = {static_cast<uint32_t>(successorGeometry.drawableExtent.Width()),
+                                  static_cast<uint32_t>(successorGeometry.drawableExtent.Height())};
+      WaylandVulkanOutputRealizationTestAccess::UpdateNativeRuntimeSnapshotForTesting(
+          system, latestSnapshot);
+      latestGeometry = successorGeometry;
+      return nominateLatestGeometry();
+    };
+
+    const auto progressGeometryCandidate =
+        [&](std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority>& authority,
+            VulkanRuntimeBundle*& candidate)
+    {
+      for (unsigned int attempt = 0; attempt < 96 && !authority; ++attempt)
+      {
+        CompleteTimeline(state);
+        const bool callbackReady = system.PrepareRenderFrame();
+        if (callbackReady && system.BeginRender())
+          static_cast<void>(system.EndRender());
+        authority = WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+            system);
+        ASSERT_NE(WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system),
+                  VulkanRuntimeGenerationState::State::UNAVAILABLE);
+      }
+      if (!authority)
+      {
+        auto* const current =
+            WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+        const auto pta = system.GetPresentationTargetAuthority().Snapshot();
+        ADD_FAILURE() << "geometry successor did not acquire exact first-presentation authority"
+                      << " lastFailure="
+                      << WaylandVulkanOutputRealizationTestAccess::
+                             RuntimeControllerLastProgressFailureReason(system)
+                      << " controllerState="
+                      << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                              ? static_cast<int>(
+                                    *WaylandVulkanOutputRealizationTestAccess::
+                                         RuntimeControllerState(system))
+                              : -1)
+                      << " controllerGeneration="
+                      << WaylandVulkanOutputRealizationTestAccess::
+                             RuntimeControllerAdmittedGeneration(system)
+                      << "/"
+                      << WaylandVulkanOutputRealizationTestAccess::
+                             RuntimeControllerLatestRequestedGeneration(system)
+                      << " snapshotGeneration="
+                      << (latestSnapshot.geometry.generation
+                              ? latestSnapshot.geometry.generation->value
+                              : 0)
+                      << " snapshotDrawable=" << latestSnapshot.drawableGeneration.value
+                      << " runtimeGeneration=" << (current ? current->Generation() : 0)
+                      << " runtimeRealization="
+                      << (current && current->RealizationKey()
+                              ? current->RealizationKey()->presentation.value
+                              : 0)
+                      << "/"
+                      << (current && current->RealizationKey()
+                              ? current->RealizationKey()->drawable.value
+                              : 0)
+                      << " runtimeTarget="
+                      << (current ? current->OutputPresentationTargetGeneration() : 0)
+                      << "/"
+                      << (current
+                              ? current->OutputPresentationTargetIdentity().drawable.value
+                              : 0)
+                      << " ptaActive=" << (pta.active ? pta.active->generation.value : 0)
+                      << "/"
+                      << (pta.active ? pta.active->identity.drawable.value : 0)
+                      << " ptaPreparing=" << (pta.preparing ? pta.preparing->generation.value : 0)
+                      << "/"
+                      << (pta.preparing ? pta.preparing->identity.drawable.value : 0);
+        return;
+      }
+      ASSERT_EQ(authority->provenance,
+                VulkanRuntimeGenerationController::FirstPresentationProvenance::
+                    GUI_ONLY_GEOMETRY_REPLACEMENT);
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                      IsPendingFirstPresentationAuthorityCurrent(system, *authority));
+      ASSERT_TRUE(authority->predecessorTarget);
+      EXPECT_EQ(authority->predecessorTarget->generation, startupPta.active->generation);
+      EXPECT_EQ(authority->predecessorTarget->identity, startupPta.active->identity);
+      EXPECT_EQ(authority->predecessorTarget->lifecycle, startupPta.active->lifecycle);
+      EXPECT_EQ(authority->predecessorTarget->useAdmission,
+                PresentationTargetUseAdmission::CLOSED)
+          << "execution-current drawable-only successor closes predecessor new-use admission";
+      EXPECT_EQ(authority->candidateTarget.identity.drawable, latestGeometry.drawableGeneration);
+      EXPECT_NE(authority->candidateTarget.identity.drawable, startupPta.active->identity.drawable);
+      auto expectedIdentity = startupPta.active->identity;
+      expectedIdentity.drawable = authority->candidateTarget.identity.drawable;
+      EXPECT_EQ(authority->candidateTarget.identity, expectedIdentity);
+
+      candidate = WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+      ASSERT_NE(candidate, nullptr);
+      ASSERT_TRUE(candidate->RuntimeOutputRequestProvenance());
+      EXPECT_EQ(candidate->RuntimeOutputRequestProvenance()->domain, RuntimeOutputDomain::SDR);
+      EXPECT_EQ(candidate->RuntimeOutputRequestProvenance()->participants,
+                RuntimeOutputParticipants::GUI_ONLY);
+      EXPECT_FALSE(candidate->VideoGraph());
+      EXPECT_FALSE(candidate->IsVideoFrameExpected());
+      EXPECT_FALSE(candidate->OutputTransitionProvenance());
+      EXPECT_EQ(candidate->OwnerInstanceIdentity(), authority->candidateRuntime.owner);
+      EXPECT_EQ(candidate->Generation(), authority->candidateRuntime.runtimeGeneration);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
+                activeRuntime)
+          << "the physical predecessor remains retained until exact PRESENTED feedback";
+      const auto targetState = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(targetState.active);
+      ASSERT_TRUE(targetState.preparing);
+      EXPECT_EQ(targetState.active->identity, startupPta.active->identity);
+      EXPECT_EQ(targetState.active->generation, startupPta.active->generation);
+      EXPECT_EQ(targetState.preparing->identity, authority->candidateTarget.identity);
+      EXPECT_EQ(targetState.preparing->generation, authority->candidateTarget.generation);
+      EXPECT_FALSE(targetState.retiring);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                candidate)
+          << "D4 may be execution-current before physical promotion, while D3 PTA stays active";
+      EXPECT_FALSE(candidate->PresentedVideoSourceIdentity())
+          << "a GUI_ONLY geometry successor must not inherit D3 frame selection";
+
+      ASSERT_TRUE(SubmitEmptyGuiFrame(*candidate));
+      CompleteTimeline(state);
+      ASSERT_EQ(candidate->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+      auto candidateGuiInput = GuiOnlyFrameInput(*candidate);
+      candidateGuiInput.outputTransform = candidate->OutputTransform();
+      candidateGuiInput.outputTransformGeneration = candidate->OutputTransformGeneration();
+      ASSERT_EQ(candidate->FrameCoordinator()->Advance(candidateGuiInput),
+                VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      for (unsigned int attempt = 0;
+           attempt < 32 && !candidate->OutputGraph()->Publication().Current(); ++attempt)
+      {
+        CompleteTimeline(state);
+        candidate->ProgressNativeFrameWork();
+        static_cast<void>(candidate->FrameCoordinator()->Reconcile());
+      }
+      const auto& completedSdrOutput = candidate->OutputGraph()->Publication().Current();
+      if (!completedSdrOutput)
+      {
+        ADD_FAILURE() << "candidate GUI output must complete before its exact presentation attempt; "
+                      << "frameCoordinator="
+                      << static_cast<int>(candidate->FrameCoordinator()->State())
+                      << " outputExecutor="
+                      << static_cast<int>(candidate->OutputGraph()->Executor().State())
+                      << " outputLease=" << candidate->OutputGraph()->Executor().HasOutputLease()
+                      << " completedResult="
+                      << candidate->OutputGraph()->Executor().HasCompletedResult()
+                      << " publication="
+                      << static_cast<bool>(candidate->OutputGraph()->Publication().Current())
+                      << " transformGeneration=" << candidate->OutputTransformGeneration()
+                      << " realizationGeneration="
+                      << candidate->OutputRealizationGenerationForExecution()
+                      << " runtimeTransformValid=" << candidate->OutputTransform().IsValid();
+        return;
+      }
+      EXPECT_TRUE(candidate->HasCompletedSdrOutputForPresentation())
+          << "frameCoordinator=" << static_cast<int>(candidate->FrameCoordinator()->State())
+          << " outputExecutor="
+          << static_cast<int>(candidate->OutputGraph()->Executor().State())
+          << " outputLease=" << candidate->OutputGraph()->Executor().HasOutputLease()
+          << " completedResult=" << candidate->OutputGraph()->Executor().HasCompletedResult()
+          << " publication=" << static_cast<bool>(candidate->OutputGraph()->Publication().Current())
+          << " transformGeneration=" << candidate->OutputTransformGeneration()
+          << " realizationGeneration="
+          << candidate->OutputRealizationGenerationForExecution()
+          << " runtimeTransformValid=" << candidate->OutputTransform().IsValid()
+          << " outputRealizationSdr="
+          << (candidate->OutputGraph()->Realization().surfaceEncoding == OutputSurfaceEncoding::SDR)
+          << " outputRealizationPrimaries="
+          << static_cast<int>(candidate->OutputGraph()->Realization().primaries)
+          << " outputRealizationTransfer="
+          << static_cast<int>(candidate->OutputGraph()->Realization().transfer)
+          << " publishedOutputValid=" << completedSdrOutput->IsValid()
+          << " publishedTransformGeneration=" << completedSdrOutput->outputTransformGeneration
+          << " publishedRealizationGeneration=" << completedSdrOutput->realizationGeneration
+          << " publishedExecutionContextMatches="
+          << (completedSdrOutput->executionContext == candidate->OutputGraph()->ExecutionContext())
+          << " publishedRealizationMatches="
+          << (completedSdrOutput->realizationGeneration ==
+              candidate->OutputRealizationGenerationForExecution())
+          << " publishedTransformMatches="
+          << (completedSdrOutput->outputTransformGeneration ==
+              candidate->OutputTransformGeneration())
+          << " outputPolicySdr="
+          << (candidate->OutputPolicy() &&
+              candidate->OutputPolicy()->encoding == OutputSurfaceEncoding::SDR)
+          << " outputPolicy709="
+          << (candidate->OutputPolicy() &&
+              candidate->OutputPolicy()->outputPrimaries == OutputColorPrimaries::BT709);
+    };
+
+    const auto presentGeometryCandidate =
+        [&](const VulkanRuntimeGenerationController::FirstPresentationAuthority& authority,
+            uint64_t feedbackId,
+            CWinSystemWayland::NativePresentationFeedback::Result outcome,
+            bool injectWrongFeedback,
+            std::optional<std::pair<uint64_t, uint64_t>> staleFeedback)
+    {
+      startupFeedback.expectedFeedbackId = feedbackId;
+      startupFeedback.expectedAuthorityIdentity = authority.feedbackProvenanceIdentity;
+      WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+          system, [](uint64_t& completedGeneration) {
+            completedGeneration = 1;
+            return true;
+          });
+      uint64_t associatedFeedbackId{};
+      uint64_t associatedAuthority{};
+      unsigned int feedbackRequests{};
+      WaylandVulkanOutputRealizationTestAccess::SetWsiAcquireRetryHooksForTesting(
+          system,
+          [feedbackId, &feedbackRequests](bool requestFeedback, bool) {
+            if (!requestFeedback)
+              return uint64_t{0};
+            ++feedbackRequests;
+            return feedbackId;
+          },
+          [&associatedFeedbackId, &associatedAuthority, feedbackId](uint64_t id,
+                                                                    uint64_t identity) {
+            associatedFeedbackId = id;
+            associatedAuthority = identity;
+            return id == feedbackId && identity != 0;
+          },
+          [](uint64_t id) { return id != 0; }, [] {}, [] {});
+      WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(system, [] {});
+      const auto pendingBeforePresent =
+          WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+      const auto claimedBeforePresent =
+          WaylandVulkanOutputRealizationTestAccess::ClaimedFirstPresentationAuthority(system);
+      const auto ptaBeforePresent = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(system.PrepareRenderFrame());
+      const auto beforePresents = state.presents;
+      system.PresentRender(true, false);
+      auto* const presentCandidate =
+          WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
+      ASSERT_EQ(state.presents, beforePresents + 1)
+          << "feedbackRequests=" << feedbackRequests
+          << " attempt=" << static_cast<int>(
+                 WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system))
+          << " candidateMatches="
+          << (presentCandidate &&
+              presentCandidate->OwnerInstanceIdentity() == authority.candidateRuntime.owner &&
+              presentCandidate->Generation() == authority.candidateRuntime.runtimeGeneration)
+          << " candidateState="
+          << (presentCandidate ? static_cast<int>(presentCandidate->State()) : -1)
+          << " coordinator="
+          << (presentCandidate && presentCandidate->FrameCoordinator()
+                  ? static_cast<int>(presentCandidate->FrameCoordinator()->State())
+                  : -1)
+          << " outputPublication="
+          << (presentCandidate && presentCandidate->OutputGraph() &&
+              presentCandidate->OutputGraph()->Publication().Current().has_value())
+          << " completedSdr="
+          << (presentCandidate && presentCandidate->HasCompletedSdrOutputForPresentation())
+          << " pendingFirstSdr="
+          << (presentCandidate && presentCandidate->FrameCoordinator() &&
+              presentCandidate->FrameCoordinator()->HasPendingGuiOnlySdr())
+          << " heldFirstSdr="
+          << (presentCandidate && presentCandidate->FrameCoordinator() &&
+              presentCandidate->FrameCoordinator()->HasHeldFirstCandidateGuiOnlySdr())
+          << " acquisitions=" << state.acquisitions << " presents=" << state.presents
+          << " submittedSwapchains=" << state.presentedSwapchains.size()
+          << " feedbackAssociated=" << associatedFeedbackId << "/" << associatedAuthority
+          << " pendingBefore="
+          << (pendingBeforePresent
+                  ? std::to_string(pendingBeforePresent->candidateTarget.generation.value) + "/" +
+                        std::to_string(pendingBeforePresent->candidateTarget.identity.drawable.value) +
+                        "/" + std::to_string(pendingBeforePresent->feedbackProvenanceIdentity)
+                  : std::string("none"))
+          << " claimedBefore="
+          << (claimedBeforePresent
+                  ? std::to_string(claimedBeforePresent->candidateTarget.generation.value) + "/" +
+                        std::to_string(claimedBeforePresent->candidateTarget.identity.drawable.value) +
+                        "/" + std::to_string(claimedBeforePresent->feedbackProvenanceIdentity)
+                  : std::string("none"))
+          << " claimedAfter="
+          << (WaylandVulkanOutputRealizationTestAccess::ClaimedFirstPresentationAuthority(system)
+                  ? std::to_string(WaylandVulkanOutputRealizationTestAccess::
+                                       ClaimedFirstPresentationAuthority(system)
+                                           ->candidateTarget.identity.drawable.value)
+                  : std::string("none"))
+          << " priorFirstSubmitted="
+          << WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system)
+          << " ptaBefore="
+          << (ptaBeforePresent.active ? std::to_string(ptaBeforePresent.active->identity.drawable.value)
+                                      : std::string("none"))
+          << "/"
+          << (ptaBeforePresent.preparing
+                  ? std::to_string(ptaBeforePresent.preparing->identity.drawable.value)
+                  : std::string("none"))
+          << " candidateTargetReady="
+          << (presentCandidate && presentCandidate->WaylandTarget() &&
+              presentCandidate->WaylandTarget()->Target().IsReady())
+          << " candidateTargetGeneration="
+          << (presentCandidate ? presentCandidate->OutputPresentationTargetGeneration() : 0)
+          << " candidateTargetDrawable="
+          << (presentCandidate
+                  ? presentCandidate->OutputPresentationTargetIdentity().drawable.value
+                  : 0);
+      ASSERT_EQ(feedbackRequests, 1U);
+      EXPECT_EQ(associatedFeedbackId, feedbackId);
+      EXPECT_EQ(associatedAuthority, authority.feedbackProvenanceIdentity);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                VulkanRuntimeGenerationController::FirstPresentationAttemptState::SUBMITTED);
+      const auto submittedTargets = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(submittedTargets.active);
+      ASSERT_TRUE(submittedTargets.preparing);
+      EXPECT_EQ(submittedTargets.active->generation, startupPta.active->generation);
+      EXPECT_EQ(submittedTargets.active->identity, startupPta.active->identity);
+      EXPECT_EQ(submittedTargets.preparing->generation, authority.candidateTarget.generation);
+      EXPECT_EQ(submittedTargets.preparing->identity, authority.candidateTarget.identity);
+      EXPECT_FALSE(submittedTargets.retiring)
+          << "submission does not transfer physical presentation authority";
+
+      if (injectWrongFeedback)
+      {
+        QueueNativePresentationFeedback(
+            system, {feedbackId + 1, authority.feedbackProvenanceIdentity,
+                     CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+                     16666667, 2});
+        ASSERT_TRUE(system.BeginRender());
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                  VulkanRuntimeGenerationController::FirstPresentationAttemptState::SUBMITTED);
+        const auto stillPending = system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(stillPending.active);
+        ASSERT_TRUE(stillPending.preparing);
+        EXPECT_EQ(stillPending.active->identity, startupPta.active->identity);
+        EXPECT_EQ(stillPending.preparing->identity, authority.candidateTarget.identity);
+      }
+
+      if (staleFeedback)
+      {
+        QueueNativePresentationFeedback(
+            system, {staleFeedback->first, staleFeedback->second,
+                     CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+                     16666667, 3});
+        ASSERT_TRUE(system.BeginRender());
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                  VulkanRuntimeGenerationController::FirstPresentationAttemptState::SUBMITTED)
+            << "the retired D4 feedback identity cannot satisfy D5";
+        const auto stillPending = system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(stillPending.active);
+        ASSERT_TRUE(stillPending.preparing);
+        EXPECT_EQ(stillPending.active->generation, startupPta.active->generation);
+        EXPECT_EQ(stillPending.active->identity, startupPta.active->identity);
+        EXPECT_EQ(stillPending.preparing->generation, authority.candidateTarget.generation);
+        EXPECT_EQ(stillPending.preparing->identity, authority.candidateTarget.identity);
+      }
+
+      QueueNativePresentationFeedback(system, {feedbackId, authority.feedbackProvenanceIdentity,
+                                              outcome, {}, 16666667, 2});
+      const bool beganAfterFeedback = system.BeginRender();
+      ASSERT_TRUE(beganAfterFeedback)
+          << "physicalPromotionRejection="
+          << WaylandVulkanOutputRealizationTestAccess::PhysicalPromotionRejection(system)
+          << " progressFailure="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
+                 system)
+          << " progressCode="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureCode(
+                 system)
+          << " controllerState="
+          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                  ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(
+                        system))
+                  : -1)
+          << " firstAttempt="
+          << static_cast<int>(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(
+                 system))
+          << " promotionConsumed="
+          << WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system);
+    };
+
+    const auto startingPta = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(startingPta.active);
+    const uint64_t firstNextDrawable = startingPta.active->identity.drawable.value + 1;
+    EXPECT_EQ(publishGeometryCandidate(PresentationDrawableGeneration{firstNextDrawable}),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+    std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> geometry4;
+    VulkanRuntimeBundle* runtime4{};
+    progressGeometryCandidate(geometry4, runtime4);
+    if (!geometry4)
+      return;
+    ASSERT_NE(runtime4, nullptr);
+    ASSERT_NE(runtime4->WaylandTarget(), nullptr);
+    ASSERT_NE(runtime4->WaylandTarget()->Target().Swapchain(), nullptr);
+    const auto d4Swapchain =
+        runtime4->WaylandTarget()->Target().Swapchain()->Swapchain();
+    ASSERT_NE(d4Swapchain, VK_NULL_HANDLE);
+    const auto d4RuntimeIdentity = KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+        runtime4->OwnerInstanceIdentity(), runtime4->Generation()};
+    const uint32_t presentsBeforeGeometry4 = state.presents;
+    const uint64_t feedback4 = 7101;
+    const bool discardAndSupersede =
+        scenario.firstPresentation.qualifyGeometryDiscardThenDrawableSupersession;
+    presentGeometryCandidate(
+        *geometry4, feedback4,
+        discardAndSupersede ? CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED
+                            : CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED,
+        discardAndSupersede, std::nullopt);
+    EXPECT_EQ(state.presents, presentsBeforeGeometry4 + 1);
+
+    if (discardAndSupersede)
+    {
+      ASSERT_NE(activeRuntime, nullptr);
+      const auto d3SelectedSourceBeforeDiscard =
+          activeRuntime->PresentedVideoSourceIdentity();
+      EXPECT_FALSE(d3SelectedSourceBeforeDiscard)
+          << "the physical D3 predecessor is a GUI_ONLY runtime with no selected video frame";
+      EXPECT_EQ(activeRuntime->OutputPresentationTargetIdentity(), startupPta.active->identity);
+      EXPECT_EQ(activeRuntime->OutputPresentationTargetGeneration(),
+                startupPta.active->generation.value);
+      EXPECT_FALSE(runtime4->PresentedVideoSourceIdentity())
+          << "the D4 GUI_ONLY execution successor must not inherit a source selection";
+      ASSERT_NE(activeRuntime->WaylandTarget(), nullptr);
+      ASSERT_NE(activeRuntime->WaylandTarget()->Target().Swapchain(), nullptr);
+      const auto d3Swapchain = activeRuntime->WaylandTarget()->Target().Swapchain()->Swapchain();
+      ASSERT_NE(d3Swapchain, VK_NULL_HANDLE);
+      const auto d3RuntimeIdentity = KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+          activeRuntime->OwnerInstanceIdentity(), activeRuntime->Generation()};
+      EXPECT_EQ(std::find(state.destroyedSwapchains.begin(), state.destroyedSwapchains.end(),
+                          d3Swapchain),
+                state.destroyedSwapchains.end())
+          << "physical D3 backing is live before D4/D5 handoff";
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                VulkanRuntimeGenerationController::FirstPresentationAttemptState::DISCARDED);
+      const auto geometry4PresentedOutput = runtime4->LastPresentedOutputForDiagnostics();
+      ASSERT_TRUE(geometry4PresentedOutput)
+          << "the exact D4 output remains retained after compositor discard";
+      ASSERT_NE(runtime4->OutputGraph(), nullptr);
+      EXPECT_EQ(runtime4->OutputGraph()->Targets().State(geometry4PresentedOutput->slot),
+                VulkanOutputTargetState::COMPLETE);
+      const VulkanFirstCandidateSdrBinding geometry4SdrBinding{
+          geometry4->hostTicket.value, geometry4->feedbackProvenanceIdentity,
+          geometry4->candidateRuntime, geometry4->candidateTarget};
+      auto* const geometry4CandidatePublication =
+          runtime4->FrameCoordinator()->FirstCandidateSdrPublication(geometry4SdrBinding);
+      ASSERT_NE(geometry4CandidatePublication, nullptr)
+          << "the exact D4 first-candidate output is held in candidate-scoped publication";
+      ASSERT_EQ(geometry4CandidatePublication->ReaderCount(), 1U)
+          << "the D4 presentation still owns its exact output-publication reader";
+      VulkanCompletedSdrOutputReadLease d4PublicationRead;
+      ASSERT_TRUE(geometry4CandidatePublication->AcquireRead(d4PublicationRead));
+      EXPECT_EQ(geometry4CandidatePublication->ReaderCount(), 2U);
+      EXPECT_EQ(geometry4CandidatePublication->Current()->view.handle,
+                *geometry4PresentedOutput);
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system));
+      auto afterDiscard = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(afterDiscard.active);
+      ASSERT_TRUE(afterDiscard.preparing);
+      EXPECT_EQ(afterDiscard.active->identity, startupPta.active->identity);
+       EXPECT_EQ(activeRuntime->PresentedVideoSourceIdentity(), d3SelectedSourceBeforeDiscard)
+           << "discarded D4 selection state must not overwrite the retained D3 runtime";
+      EXPECT_EQ(afterDiscard.preparing->identity, geometry4->candidateTarget.identity);
+
+      const auto oldGeometryAuthority = *geometry4;
+      ASSERT_TRUE(latestGeometry.drawableGeneration);
+      const uint64_t fifthDrawable = latestGeometry.drawableGeneration->value + 1;
+      EXPECT_EQ(publishGeometryCandidate(PresentationDrawableGeneration{fifthDrawable}),
+                PresentationTargetCoordinatorResult::SLOT_OCCUPIED)
+          << "a compositor DISCARDED result does not release the exact Vulkan WSI operation or "
+             "its native output transaction";
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                      IsPendingFirstPresentationAuthorityCurrent(system, oldGeometryAuthority));
+      const auto beforeWsiRelease = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(beforeWsiRelease.active);
+      ASSERT_TRUE(beforeWsiRelease.preparing);
+      EXPECT_EQ(beforeWsiRelease.preparing->identity, geometry4->candidateTarget.identity);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                VulkanRuntimeGenerationController::FirstPresentationAttemptState::DISCARDED);
+
+      auto* const geometry4Wayland = runtime4->WaylandTarget();
+      ASSERT_NE(geometry4Wayland, nullptr);
+      auto* const geometry4Target = &geometry4Wayland->Target();
+      auto* const geometry4Swapchain = geometry4Target->Swapchain();
+      auto* const geometry4Lifecycle = geometry4Target->Lifecycle();
+      ASSERT_NE(geometry4Swapchain, nullptr);
+      ASSERT_NE(geometry4Lifecycle, nullptr);
+      std::optional<VulkanWaylandPresentOperationIdentity> geometry4WsiOperation;
+      for (uint32_t image = 0; image < geometry4Swapchain->ImageCount(); ++image)
+      {
+        const auto* const record = geometry4Lifecycle->Record(image);
+        if (record && record->presentOperation && record->presentOperation->identity.IsValid() &&
+            (!geometry4WsiOperation ||
+             record->presentOperation->identity.serial > geometry4WsiOperation->serial))
+          geometry4WsiOperation = record->presentOperation->identity;
+      }
+      ASSERT_TRUE(geometry4WsiOperation)
+          << "the D4 WSI submission must retain its exact operation identity";
+      EXPECT_EQ(geometry4WsiOperation->surfaceGeneration,
+                geometry4Target->Identity().surface.generation);
+      EXPECT_EQ(geometry4WsiOperation->swapchainGeneration,
+                geometry4Target->Identity().swapchainGeneration);
+      EXPECT_EQ(geometry4Swapchain->PollPresentRelease(*geometry4WsiOperation),
+                VulkanWaylandPresentReleaseStatus::PENDING)
+          << "the fixture's unsignalled present fence is independent of compositor feedback";
+      EXPECT_TRUE(runtime4->PresentationGraph()->Coordinator().IsPending() ||
+                  runtime4->LastPresentedOutputForDiagnostics().has_value())
+          << "the submitted output/coordinator remains owned until owner progression reconciles "
+             "the exact native operation";
+
+      CompleteTimeline(state);
+      const auto presentsAfterDiscard = state.presents;
+      for (unsigned int pass = 0;
+           pass < 4 && (runtime4->PresentationGraph()->Coordinator().IsPending() ||
+                        runtime4->LastPresentedOutputForDiagnostics().has_value());
+           ++pass)
+      {
+        CompleteTimeline(state);
+        static_cast<void>(runtime4->ProgressNativeFrameWork(
+            VulkanNativeProgressOrigin::UNSPECIFIED, 7103 + pass));
+      }
+      EXPECT_FALSE(runtime4->PresentationGraph()->Coordinator().IsPending())
+          << "owner progression must reconcile the submitted native copy before retiring its "
+             "output publication";
+      const auto* const retainedOutputGraph = runtime4->OutputGraph();
+      const auto* const retainedPublication = retainedOutputGraph
+                                                  ? &retainedOutputGraph->Publication().Current()
+                                                  : nullptr;
+      ASSERT_EQ(runtime4->LastPresentedOutputForDiagnostics(), geometry4PresentedOutput)
+          << "the compositor discard cannot clear the output while Vulkan still owns the WSI "
+             "present operation"
+          << " runtimeState=" << static_cast<int>(runtime4->State())
+          << " active=" << runtime4->IsActive()
+          << " coordinatorPending="
+          << runtime4->PresentationGraph()->Coordinator().IsPending()
+          << " outputPublication="
+          << (retainedPublication && retainedPublication->has_value())
+          << " outputReaders="
+          << (retainedOutputGraph ? retainedOutputGraph->Publication().ReaderCount() : 0)
+          << " outputSlotState="
+          << (retainedOutputGraph && retainedPublication && retainedPublication->has_value()
+                  ? static_cast<int>(retainedOutputGraph->Targets().State(
+                        (*retainedPublication)->view.handle.slot))
+                  : -1)
+          << " outputCompletion="
+          << (retainedPublication && retainedPublication->has_value()
+                  ? (*retainedPublication)->completion.timelineValue
+                  : 0)
+          << " outputLeaseValid="
+          << (retainedPublication && retainedPublication->has_value()
+                  ? (*retainedPublication)->lease.IsValid()
+                  : false)
+          << " outputStructurallyValid="
+          << (retainedPublication && retainedPublication->has_value()
+                  ? (*retainedPublication)->IsValid()
+                  : false)
+          << " lastMatchesCurrent="
+          << (retainedPublication && retainedPublication->has_value() &&
+              runtime4->LastPresentedOutputForDiagnostics() &&
+              *runtime4->LastPresentedOutputForDiagnostics() ==
+                  (*retainedPublication)->view.handle)
+          << " currentHandle="
+          << (retainedPublication && retainedPublication->has_value()
+                  ? std::to_string((*retainedPublication)->view.handle.poolGeneration) + ":" +
+                        std::to_string((*retainedPublication)->view.handle.slot) + ":" +
+                        std::to_string((*retainedPublication)->view.handle.slotGeneration)
+                  : std::string("none"))
+          << " lastHandle="
+          << (runtime4->LastPresentedOutputForDiagnostics()
+                  ? std::to_string(
+                        runtime4->LastPresentedOutputForDiagnostics()->poolGeneration) + ":" +
+                        std::to_string(runtime4->LastPresentedOutputForDiagnostics()->slot) + ":" +
+                        std::to_string(
+                            runtime4->LastPresentedOutputForDiagnostics()->slotGeneration)
+                  : std::string("none"))
+          << " fixtureCompleted=" << state.completedValue
+          << " frameCoordinator="
+          << (runtime4->FrameCoordinator()
+                  ? static_cast<int>(runtime4->FrameCoordinator()->State())
+                  : -1)
+          << " waylandOutstanding=" << runtime4->HasOutstandingPresentationOwnership();
+      EXPECT_TRUE(runtime4->HasOutstandingPresentationOwnership())
+          << "GPU copy completion releases the SDR source read but does not release Vulkan WSI "
+             "ownership";
+      EXPECT_EQ(nominateLatestGeometry(), PresentationTargetCoordinatorResult::SLOT_OCCUPIED)
+          << "the drawable successor remains blocked while the exact D4 WSI release is pending";
+
+      state.presentFenceStatus = VK_SUCCESS;
+      EXPECT_EQ(geometry4Wayland->ProgressPresentedReleasesForQuiesce(),
+                VulkanWaylandFrameStatus::SUCCESS)
+          << "record exact Vulkan present-fence release before attempting target supersession";
+      EXPECT_EQ(geometry4Swapchain->PollPresentRelease(*geometry4WsiOperation),
+                VulkanWaylandPresentReleaseStatus::RELEASED);
+      EXPECT_FALSE(runtime4->HasOutstandingPresentationOwnership());
+      EXPECT_GT(geometry4CandidatePublication->ReaderCount(), 0U)
+          << "GPU and WSI completion do not silently release the candidate publication reader";
+      EXPECT_FALSE(runtime4->FrameCoordinator()->CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+          geometry4->candidateRuntime, geometry4->candidateTarget.generation.value,
+          geometry4->candidateTarget.identity, *geometry4PresentedOutput))
+          << "publication ownership still blocks exact D4 target cancellation after WSI release";
+      EXPECT_EQ(geometry4CandidatePublication->ReaderCount(), 1U)
+          << "the test holds an actual D4 publication read lease after GPU and WSI release";
+      d4PublicationRead.Release();
+      EXPECT_EQ(geometry4CandidatePublication->ReaderCount(), 0U);
+      EXPECT_EQ(state.presents, presentsAfterDiscard)
+          << "native completion and WSI release observation must not issue another present";
+      EXPECT_EQ(runtime4->LastPresentedOutputForDiagnostics(), geometry4PresentedOutput)
+          << "retain the candidate publication until the controller accepts drawable "
+             "supersession";
+      ASSERT_NE(runtime4->FrameCoordinator(), nullptr);
+      for (unsigned int pass = 0; pass < 4; ++pass)
+      {
+        if (runtime4->FrameCoordinator()->CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+                geometry4->candidateRuntime, geometry4->candidateTarget.generation.value,
+                geometry4->candidateTarget.identity, *geometry4PresentedOutput))
+          break;
+        CompleteTimeline(state);
+        static_cast<void>(runtime4->ProgressNativeFrameWork(
+            VulkanNativeProgressOrigin::UNSPECIFIED, 7110 + pass));
+      }
+      EXPECT_TRUE(runtime4->FrameCoordinator()->CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+          geometry4->candidateRuntime, geometry4->candidateTarget.generation.value,
+          geometry4->candidateTarget.identity, *geometry4PresentedOutput))
+          << "after exact WSI release, owner progression must drain the candidate publication's "
+             "last read before supersession; readers="
+          << geometry4CandidatePublication->ReaderCount() << " state="
+          << static_cast<int>(runtime4->FrameCoordinator()->State()) << " publication="
+          << geometry4CandidatePublication->Current().has_value();
+      EXPECT_EQ(state.presents, presentsAfterDiscard)
+          << "post-release owner progression must not submit another WSI present";
+
+      auto d4ExecutionAuthority =
+          WaylandVulkanOutputRealizationTestAccess::RuntimeExecutionAuthority(system);
+      ASSERT_NE(d4ExecutionAuthority, nullptr);
+      std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeExecutionAuthority::Lease>
+          d4ExecutionLease;
+      d4ExecutionLease.emplace(d4ExecutionAuthority->AcquireActive());
+      ASSERT_TRUE(*d4ExecutionLease);
+      EXPECT_EQ(d4ExecutionLease->Runtime(), runtime4);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ActiveExecutionOutstandingLeases(system),
+                1U);
+
+      EXPECT_EQ(nominateLatestGeometry(), PresentationTargetCoordinatorResult::ACCEPTED)
+          << "retry the same latest drawable only after its exact WSI and output owners quiesce";
+      const bool callbackReadyDuringD4Lease = system.PrepareRenderFrame();
+      if (callbackReadyDuringD4Lease && system.BeginRender())
+        static_cast<void>(system.EndRender());
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system), runtime4)
+          << "D4 remains controller-owned while its execution lease is outstanding";
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), nullptr)
+          << "quiescing D4 has lost execution authority without losing its leased lifetime";
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ActiveExecutionOutstandingLeases(system),
+                1U);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
+                activeRuntime)
+          << "D3 remains separately retained as the physical predecessor";
+      const auto duringD4Lease = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(duringD4Lease.active);
+      ASSERT_TRUE(duringD4Lease.preparing);
+      EXPECT_EQ(duringD4Lease.active->identity, startupPta.active->identity);
+       EXPECT_EQ(activeRuntime->PresentedVideoSourceIdentity(), d3SelectedSourceBeforeDiscard);
+      EXPECT_EQ(duringD4Lease.preparing->identity.drawable,
+                PresentationDrawableGeneration{fifthDrawable});
+      if (scenario.firstPresentation.qualifyDiscardedGeometryShutdown)
+      {
+        CDVDClock shutdownClock;
+        CTestVulkanNativeRenderMsg shutdownRenderMessage;
+        CRenderManager shutdownRenderManager(
+            shutdownClock, &shutdownRenderMessage, system.GetPresentationTargetAuthority(),
+            system.GetVideoColorPolicyAuthority(), system.GetVideoOutputPreparationAuthority(),
+            system.GetVideoOutputTransitionService());
+        WaylandVulkanOutputRealizationTestAccess::SetFinalShutdownOwnerTaskWaitForTesting(
+            system, [] { return VulkanRuntimeShutdownWaitStatus::NO_PENDING_TASKS; });
+        const auto coordinatorOwner =
+            system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+        ASSERT_TRUE(coordinatorOwner);
+        const auto d3OutputOwner = coordinatorOwner->ownerIdentity;
+        ASSERT_TRUE(system.DestroyRenderSystem())
+            << "enter the production Wayland/Vulkan final-shutdown owner path";
+        // This joined fixture has no native wl_surface proxy, so the production window teardown
+        // cannot emit its SURFACE_REPLACEMENT notification. Deliver the same notification to the
+        // same RenderManager operation used by CVideoPlayer's registered production callback.
+        shutdownRenderManager.NotifySurfaceReplacement(1);
+        EXPECT_FALSE(system.DestroyWindowSystem())
+            << "final window shutdown must wait while D4's exact execution lease remains held";
+        ASSERT_TRUE(system.LastRuntimeShutdownProgress());
+        EXPECT_EQ(*system.LastRuntimeShutdownProgress(), VulkanRuntimeGenerationProgress::WAITING)
+            << "shutdown must wait for D4's exact execution lease";
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ActiveExecutionOutstandingLeases(system),
+                  1U);
+        const auto whileShutdownBlocked = system.GetPresentationTargetAuthority().Snapshot();
+        EXPECT_FALSE(whileShutdownBlocked.active);
+        ASSERT_TRUE(whileShutdownBlocked.retiring);
+        EXPECT_EQ(whileShutdownBlocked.retiring->identity, startupPta.active->identity);
+        EXPECT_EQ(whileShutdownBlocked.retiring->useAdmission,
+                  PresentationTargetUseAdmission::CLOSED);
+        ASSERT_TRUE(whileShutdownBlocked.preparing);
+        EXPECT_EQ(whileShutdownBlocked.preparing->identity.drawable,
+                  PresentationDrawableGeneration{fifthDrawable});
+        const auto shutdownTerminalIdentity = whileShutdownBlocked.preparing->identity;
+        EXPECT_EQ(std::find(state.destroyedSwapchains.begin(), state.destroyedSwapchains.end(),
+                            d4Swapchain),
+                  state.destroyedSwapchains.end());
+        const auto d3DuringShutdown =
+            std::find(state.destroyedSwapchains.begin(), state.destroyedSwapchains.end(),
+                      d3Swapchain);
+        if (d3DuringShutdown != state.destroyedSwapchains.end())
+        {
+          const auto d3Bindings = system.GetVideoOutputTransitionService().OwnerBindingsFor(
+              d3OutputOwner);
+          EXPECT_FALSE(d3Bindings.empty());
+          EXPECT_TRUE(std::all_of(d3Bindings.begin(), d3Bindings.end(), [](const auto& binding) {
+            return binding.lifecycle == OutputOwnerBindingLifecycle::TERMINAL;
+          })) << "final shutdown may retire D3 before D4 only after exact D3 owner resources are "
+                 "terminal and target-use admission is closed";
+        }
+
+        d4ExecutionLease.reset();
+        const auto presentsAtShutdown = state.presents;
+        bool shutdownComplete = false;
+        for (unsigned int pass = 0; pass < 32 && !shutdownComplete; ++pass)
+        {
+          CompleteTimeline(state);
+          shutdownComplete = system.DestroyWindowSystem();
+        }
+        EXPECT_TRUE(shutdownComplete)
+            << "after D4's lease is released, the exact final-shutdown owner must finish the "
+               "same retirement transaction";
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system),
+                  VulkanRuntimeGenerationState::State::NO_RUNTIME)
+            << "lastFailure="
+            << WaylandVulkanOutputRealizationTestAccess::LastRuntimeProgressFailureReason(system)
+            << " current="
+            << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
+                    ? WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
+                          ->OwnerInstanceIdentity()
+                          .value
+                    : 0)
+            << ':'
+            << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
+                    ? WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
+                          ->Generation()
+                    : 0);
+        if (!shutdownComplete)
+        {
+          auto* const current =
+              WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
+          auto* const retained =
+              WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+          auto* const staged =
+              WaylandVulkanOutputRealizationTestAccess::StagedSuccessorCandidateIncludingStale(
+                  system);
+          const auto stagedProgress = WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(
+              system);
+          const auto finalShutdownProgress = system.LastRuntimeShutdownProgress();
+          ADD_FAILURE() << "shutdown owner state currentIdentity="
+                        << (current ? current->OwnerInstanceIdentity().value : 0) << ':'
+                        << (current ? current->Generation() : 0) << " currentState="
+                        << (current ? static_cast<int>(current->State()) : -1)
+                        << " currentQuiescent="
+                        << (current && current->IsLocallyQuiescent())
+                        << " currentOwnershipEmpty="
+                        << (current && current->ObserveOutstandingOwnership().Empty())
+                        << " currentWsi="
+                        << (current && current->HasOutstandingPresentationOwnership())
+                        << " currentIsD3="
+                        << (current && KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+                                                 current->OwnerInstanceIdentity(),
+                                                 current->Generation()} == d3RuntimeIdentity)
+                        << " currentIsD4="
+                        << (current && KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+                                                 current->OwnerInstanceIdentity(),
+                                                 current->Generation()} == d4RuntimeIdentity)
+                        << " retained="
+                        << (retained ? retained->OwnerInstanceIdentity().value : 0) << ':'
+                        << (retained ? retained->Generation() : 0) << " activeLeases="
+                        << WaylandVulkanOutputRealizationTestAccess::ActiveExecutionOutstandingLeases(
+                               system)
+                        << " retainedLeases="
+                        << WaylandVulkanOutputRealizationTestAccess::RetainedExecutionOutstandingLeases(
+                               system)
+                        << " staged=" << staged << " stagedIdentity="
+                        << (staged ? staged->OwnerInstanceIdentity().value : 0) << ':'
+                        << (staged ? staged->Generation() : 0) << " stagedState="
+                        << (staged ? static_cast<int>(staged->State()) : -1)
+                        << " stagedQuiescent=" << (staged && staged->IsLocallyQuiescent())
+                        << " stagedOwnershipEmpty="
+                        << (staged && staged->ObserveOutstandingOwnership().Empty())
+                        << " stagedGuiOnly=" << stagedProgress.guiOnly
+                        << " stagedStale=" << stagedProgress.stale
+                        << " shutdownProgress="
+                        << (finalShutdownProgress ? static_cast<int>(*finalShutdownProgress) : -1);
+        }
+        EXPECT_EQ(state.presents, presentsAtShutdown)
+            << "shutdown of an unpresented successor must not submit an extra WSI present";
+        const auto afterShutdown = system.GetPresentationTargetAuthority().Snapshot();
+        EXPECT_FALSE(afterShutdown.active);
+        EXPECT_FALSE(afterShutdown.preparing);
+        EXPECT_FALSE(afterShutdown.retiring);
+        ASSERT_TRUE(afterShutdown.terminal);
+        EXPECT_EQ(afterShutdown.terminal->identity, shutdownTerminalIdentity);
+        const auto d4Destroyed = std::find(state.destroyedSwapchains.begin(),
+                                           state.destroyedSwapchains.end(), d4Swapchain);
+        const auto d3Destroyed = std::find(state.destroyedSwapchains.begin(),
+                                           state.destroyedSwapchains.end(), d3Swapchain);
+        ASSERT_NE(d4Destroyed, state.destroyedSwapchains.end());
+        ASSERT_NE(d3Destroyed, state.destroyedSwapchains.end());
+        const auto finalD3Bindings =
+            system.GetVideoOutputTransitionService().OwnerBindingsFor(d3OutputOwner);
+        EXPECT_FALSE(finalD3Bindings.empty());
+        EXPECT_TRUE(std::all_of(finalD3Bindings.begin(), finalD3Bindings.end(), [](const auto& binding) {
+          return binding.lifecycle == OutputOwnerBindingLifecycle::TERMINAL;
+        }));
+        return;
+      }
+      d4ExecutionLease.reset();
+
+      EXPECT_FALSE(runtime4->LastPresentedOutputForDiagnostics())
+          << "the superseded first-candidate output must retire before accepting the newer "
+             "drawable";
+      EXPECT_EQ(runtime4->OutputGraph()->Targets().State(geometry4PresentedOutput->slot),
+                VulkanOutputTargetState::FREE)
+          << "the exact discarded output is recyclable only after WSI release and candidate "
+             "publication retirement";
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                       IsPendingFirstPresentationAuthorityCurrent(system, oldGeometryAuthority));
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                VulkanRuntimeGenerationController::FirstPresentationAttemptState::ABANDONED);
+      const auto afterSupersession = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(afterSupersession.active);
+      ASSERT_TRUE(afterSupersession.preparing);
+      EXPECT_EQ(afterSupersession.active->identity, startupPta.active->identity);
+      EXPECT_EQ(afterSupersession.preparing->identity.drawable,
+                PresentationDrawableGeneration{fifthDrawable});
+      EXPECT_FALSE(afterSupersession.retiring);
+
+      std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> geometry5;
+      VulkanRuntimeBundle* runtime5{};
+      progressGeometryCandidate(geometry5, runtime5);
+      if (!geometry5)
+        return;
+      ASSERT_NE(runtime5, nullptr);
+      const auto d5RuntimeIdentity = KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+          runtime5->OwnerInstanceIdentity(), runtime5->Generation()};
+       EXPECT_FALSE(runtime5->PresentedVideoSourceIdentity())
+           << "the exact D5 GUI_ONLY successor also has no inherited source-frame selection";
+      EXPECT_NE(d5RuntimeIdentity, d4RuntimeIdentity)
+          << "D5 has an exact fresh owner/generation identity, not D4's discarded authority; "
+          << "the allocator may reuse D4's former address after its retirement";
+      EXPECT_NE(geometry5->feedbackProvenanceIdentity, oldGeometryAuthority.feedbackProvenanceIdentity);
+      ASSERT_TRUE(geometry5->predecessorTarget);
+      EXPECT_EQ(geometry5->predecessorTarget->generation, startupPta.active->generation)
+          << "D5 proof must retain D1 as predecessor, never inherit discarded D4 authority";
+      EXPECT_EQ(geometry5->predecessorTarget->identity, startupPta.active->identity);
+      EXPECT_EQ(geometry5->candidateTarget.identity.drawable,
+                PresentationDrawableGeneration{fifthDrawable});
+      ASSERT_NE(runtime5->WaylandTarget(), nullptr);
+      ASSERT_NE(runtime5->WaylandTarget()->Target().Swapchain(), nullptr);
+      const auto d5Swapchain =
+          runtime5->WaylandTarget()->Target().Swapchain()->Swapchain();
+      ASSERT_NE(d5Swapchain, VK_NULL_HANDLE);
+      EXPECT_NE(d5Swapchain, d4Swapchain)
+          << "D5 owns a fresh native swapchain identity";
+      EXPECT_NE(std::find(state.destroyedSwapchains.begin(), state.destroyedSwapchains.end(),
+                          d4Swapchain),
+                state.destroyedSwapchains.end())
+          << "D4's exact native target retires before D5 receives presentation authority";
+      EXPECT_EQ(std::find(state.destroyedSwapchains.begin(), state.destroyedSwapchains.end(),
+                          d5Swapchain),
+                state.destroyedSwapchains.end());
+      EXPECT_EQ(std::find(state.destroyedSwapchains.begin(), state.destroyedSwapchains.end(),
+                          d3Swapchain),
+                state.destroyedSwapchains.end())
+          << "D3 physical swapchain remains alive while D5 has not presented";
+      const auto staleD4Claim =
+          WaylandVulkanOutputRealizationTestAccess::ClaimedFirstPresentationAuthority(system);
+      ASSERT_TRUE(staleD4Claim)
+          << "the test must reproduce the cached D4 claim before D5 selection";
+      EXPECT_EQ(staleD4Claim->candidateTarget.generation,
+                oldGeometryAuthority.candidateTarget.generation);
+      EXPECT_EQ(staleD4Claim->candidateTarget.identity,
+                oldGeometryAuthority.candidateTarget.identity);
+      EXPECT_EQ(staleD4Claim->feedbackProvenanceIdentity,
+                oldGeometryAuthority.feedbackProvenanceIdentity);
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                       IsPendingFirstPresentationAuthorityCurrent(system, *staleD4Claim));
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                      IsPendingFirstPresentationAuthorityCurrent(system, *geometry5));
+      const uint64_t feedback5 = 7102;
+      presentGeometryCandidate(*geometry5, feedback5,
+                               CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED,
+                               false,
+                               std::pair{feedback4, oldGeometryAuthority.feedbackProvenanceIdentity});
+      EXPECT_EQ(state.presents, presentsBeforeGeometry4 + 2);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED);
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system));
+      const auto promoted = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(promoted.active);
+      EXPECT_FALSE(promoted.preparing);
+      EXPECT_EQ(promoted.active->identity, geometry5->candidateTarget.identity);
+      EXPECT_EQ(promoted.active->generation, geometry5->candidateTarget.generation);
+      EXPECT_NE(promoted.active->identity, geometry4->candidateTarget.identity);
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), runtime5);
+      const auto coordinatorActive = transitionService.Observer().Coordinator().GetActive();
+      ASSERT_TRUE(coordinatorActive);
+      EXPECT_EQ(coordinatorActive->targetUse->targetIdentity, promoted.active->identity);
+      EXPECT_EQ(coordinatorActive->targetUse->targetGeneration, promoted.active->generation);
+      for (unsigned int pass = 0;
+           pass < 16 &&
+           WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system) ==
+               activeRuntime;
+           ++pass)
+      {
+        CompleteTimeline(state);
+        const bool callbackReady = system.PrepareRenderFrame();
+        if (callbackReady && system.BeginRender())
+          static_cast<void>(system.EndRender());
+      }
+      EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
+                nullptr)
+          << "D3 retires only after D5's exact PRESENTED handoff and owner resources become terminal";
+      EXPECT_NE(std::find(state.destroyedSwapchains.begin(), state.destroyedSwapchains.end(),
+                          d4Swapchain),
+                state.destroyedSwapchains.end())
+          << "D4's captured native target is destroyed after exact retirement";
+      EXPECT_NE(std::find(state.destroyedSwapchains.begin(), state.destroyedSwapchains.end(),
+                          d3Swapchain),
+                state.destroyedSwapchains.end())
+          << "the physical predecessor D3 is destroyed only after exact D5 promotion";
+      return;
+    }
+
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+              VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED);
+    EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system));
+    const auto promoted = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(promoted.active);
+    ASSERT_TRUE(promoted.retiring);
+    EXPECT_FALSE(promoted.preparing);
+    EXPECT_EQ(promoted.active->identity, geometry4->candidateTarget.identity);
+    EXPECT_EQ(promoted.active->generation, geometry4->candidateTarget.generation);
+    EXPECT_EQ(promoted.retiring->identity, startupPta.active->identity);
+    EXPECT_EQ(promoted.retiring->generation, startupPta.active->generation);
+    EXPECT_EQ(promoted.retiring->lifecycle, PresentationTargetLifecycle::RETIRING);
+    EXPECT_EQ(promoted.retiring->useAdmission, PresentationTargetUseAdmission::CLOSED);
+    EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), runtime4);
+    EXPECT_FALSE(runtime4->PresentedVideoSourceIdentity())
+        << "physical D4 promotion does not manufacture or copy a video-frame selection";
+    const auto coordinatorActive = transitionService.Observer().Coordinator().GetActive();
+    ASSERT_TRUE(coordinatorActive);
+    ASSERT_TRUE(coordinatorActive->targetUse);
+    EXPECT_EQ(coordinatorActive->targetUse->targetIdentity, promoted.active->identity);
+    EXPECT_EQ(coordinatorActive->targetUse->targetGeneration, promoted.active->generation);
+    EXPECT_EQ(coordinatorActive->contracts.outputWidth, 4096U);
+    EXPECT_EQ(coordinatorActive->contracts.outputHeight, 2160U);
+    const auto retiring = transitionService.Observer().Coordinator().GetRetiring();
+    ASSERT_FALSE(retiring.empty());
+    ASSERT_TRUE(geometry4->predecessorTarget);
+    ASSERT_TRUE(retiring.front().targetUse);
+    EXPECT_EQ(retiring.front().targetUse->targetGeneration,
+              geometry4->predecessorTarget->generation);
+    EXPECT_EQ(retiring.front().targetUse->targetIdentity,
+              geometry4->predecessorTarget->identity);
+
+    // PTA promotion alone did not restore the output coordinator in the physical failure. Drive
+    // a new D4 GUI generation through output publication and the ordinary steady-state presenter.
+    ASSERT_NE(runtime4->GuiGraph(), nullptr);
+    ASSERT_NE(runtime4->FrameCoordinator(), nullptr);
+    ASSERT_NE(runtime4->OutputGraph(), nullptr);
+    std::optional<VulkanCompositionTargetIdentity> previousOutputSource;
+    if (runtime4->OutputGraph()->Publication().Current())
+      previousOutputSource =
+          runtime4->OutputGraph()->Publication().Current()->source;
+    ASSERT_TRUE(SubmitEmptyGuiFrame(*runtime4));
+    CompleteTimeline(state);
+    ASSERT_EQ(runtime4->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+    auto continuedGuiInput = GuiOnlyFrameInput(*runtime4);
+    continuedGuiInput.outputTransform = runtime4->OutputTransform();
+    continuedGuiInput.outputTransformGeneration = runtime4->OutputTransformGeneration();
+    continuedGuiInput.realizationGeneration =
+        runtime4->OutputRealizationGenerationForExecution();
+    ASSERT_EQ(runtime4->FrameCoordinator()->Advance(continuedGuiInput),
+              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    for (unsigned int attempt = 0; attempt < 32; ++attempt)
+    {
+      const auto& current = runtime4->OutputGraph()->Publication().Current();
+      if (current && (!previousOutputSource || current->source != *previousOutputSource))
+        break;
+      CompleteTimeline(state);
+      runtime4->ProgressNativeFrameWork();
+      static_cast<void>(runtime4->FrameCoordinator()->Reconcile());
+    }
+    const auto& continuedOutput = runtime4->OutputGraph()->Publication().Current();
+    ASSERT_TRUE(continuedOutput)
+        << "the adopted D4 coordinator baseline must permit a successor GUI output";
+    ASSERT_TRUE(continuedOutput->IsValid());
+    EXPECT_FALSE(previousOutputSource && continuedOutput->source == *previousOutputSource)
+        << "the successor GUI submission must publish a new composition-target identity";
+    EXPECT_EQ(continuedOutput->executionContext,
+              runtime4->OutputGraph()->ExecutionContext());
+    EXPECT_EQ(continuedOutput->realizationGeneration,
+              runtime4->OutputRealizationGenerationForExecution());
+    EXPECT_EQ(continuedOutput->outputTransformGeneration,
+              runtime4->OutputTransformGeneration());
+    EXPECT_FALSE(continuedOutput->videoSourceIdentity);
+    EXPECT_EQ(runtime4->OutputPresentationTargetIdentity(), promoted.active->identity);
+    EXPECT_EQ(runtime4->OutputPresentationTargetGeneration(), promoted.active->generation.value);
+
+    WaylandVulkanOutputRealizationTestAccess::UseProductionBaseRenderForTesting(system);
+    ASSERT_NE(runtime4->PresentationGraph(), nullptr);
+    auto& steadyPresentation = runtime4->PresentationGraph()->Coordinator();
+    if (steadyPresentation.IsPending())
+    {
+      ASSERT_EQ(steadyPresentation.Reconcile().result,
+                VulkanSdrWaylandPresentationResult::PRESENTED);
+    }
+    const uint32_t beforeContinuedPresent = state.presents;
+    system.PresentRender(true, false);
+    ASSERT_EQ(state.presents, beforeContinuedPresent + 1)
+        << "continued GUI must reach the normal presenter after D4 baseline adoption";
+    const auto afterContinuedPresent = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(afterContinuedPresent.active);
+    EXPECT_EQ(afterContinuedPresent.active->identity, geometry4->candidateTarget.identity);
+    EXPECT_EQ(afterContinuedPresent.active->generation, geometry4->candidateTarget.generation);
+    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->targetUse,
+              coordinatorActive->targetUse);
+    return;
+  }
   if (qualifyRendererReconfigureBaseline)
   {
     auto& transitionService = system.GetVideoOutputTransitionService();
@@ -2674,6 +3967,61 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 activeRuntime)
           << "recipe publication does not grant successor execution or physical authority";
 
+      // The old exclusion still applies when an ordinary same-request environment refresh
+      // carries a live preparation intent. Exercise it in the real controller while no candidate
+      // has been staged, then restore the exact accepted recipe before owner progression.
+      ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system), nullptr);
+      const auto recipeBeforePreparationControl =
+          WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+      ASSERT_FALSE(recipeBeforePreparationControl.videoOutputPreparationIntent);
+      ASSERT_TRUE(recipeBeforePreparationControl.runtimeOutputRequest);
+      const auto activeGuiRequest = activeRuntime->OutputTransform().runtimeOutputRequest;
+      ASSERT_TRUE(activeGuiRequest);
+      EXPECT_EQ(recipeBeforePreparationControl.runtimeOutputRequest, activeGuiRequest);
+      const auto controlPolicy = renderManager.ResolveColorPolicy(reconfigurePicture);
+      ASSERT_TRUE(controlPolicy.outputEnvironment);
+      ASSERT_TRUE(recipeBeforePreparationControl.videoRequest);
+      KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent sameRequestPreparation;
+      sameRequestPreparation.sourceIdentity = reconfigurePicture.identity;
+      sameRequestPreparation.intentGeneration = 1;
+      sameRequestPreparation.rendererLifecycleGeneration = 1;
+      sameRequestPreparation.rendererExecutionGeneration =
+          CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager);
+      sameRequestPreparation.rendererPolicyGeneration = controlPolicy.rendererGeneration;
+      sameRequestPreparation.displayPolicyGeneration = controlPolicy.displayGeneration;
+      sameRequestPreparation.settingsPolicyGeneration = controlPolicy.settingsGeneration;
+      sameRequestPreparation.outputPolicyAuthorityIdentity =
+          recipeBeforePreparationControl.outputPolicy.authorityIdentity;
+      sameRequestPreparation.outputPolicyGeneration =
+          recipeBeforePreparationControl.outputPolicy.generation;
+      sameRequestPreparation.presentationTargetGeneration =
+          {activeRuntime->OutputPresentationTargetGeneration()};
+      sameRequestPreparation.presentationTargetIdentity =
+          activeRuntime->OutputPresentationTargetIdentity();
+      sameRequestPreparation.desiredEncoding = controlPolicy.desiredOutput.encoding;
+      sameRequestPreparation.desiredMode = controlPolicy.desiredOutput.mode;
+      sameRequestPreparation.desiredOutputState = controlPolicy.desiredOutput;
+      sameRequestPreparation.outputImageDescription = OutputImageDescriptionContract{
+          sameRequestPreparation.presentationTargetIdentity.output.surfaceEncoding,
+          sameRequestPreparation.presentationTargetIdentity.output.primaries,
+          sameRequestPreparation.presentationTargetIdentity.output.transfer,
+          sameRequestPreparation.presentationTargetIdentity.output.range, {}};
+      sameRequestPreparation.outputProcessingIntent = controlPolicy.outputProcessingIntent;
+      ASSERT_TRUE(sameRequestPreparation.IsValid());
+      auto sameRequestWithPreparation = recipeBeforePreparationControl;
+      sameRequestWithPreparation.videoOutputPreparationIntent = sameRequestPreparation;
+      ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(
+          system, sameRequestWithPreparation));
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingEnvironmentTransition(system))
+          << "the exact unchanged GUI_ONLY request must remain excluded while preparation is "
+             "outstanding";
+      ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(
+          system, recipeBeforePreparationControl));
+      ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::PendingEnvironmentTransition(system))
+          << "restoring the accepted no-intent recipe restores its environment observation";
+      ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system), nullptr)
+          << "the test-only exclusion control must not stage or revoke a runtime";
+
       auto& bobPicture = reconfigurePicture;
       // Keep a reference-counted decoded source resource alive for both the initial deferred
       // admission and the later retry. This fixture uses a fake source importer because it has
@@ -2883,6 +4231,275 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 stagedEnvironmentCandidate)
           << "construction is distinct from exact execution publication";
 
+      EXPECT_FALSE(stagedEnvironmentCandidate->HasQualifiedPrePresentationSdrVideoOutput())
+          << "the collector-only SDR candidate is intentionally not video-executable; the real "
+             "VideoPlayer retry must publish its exact native-SDR preparation first";
+      EXPECT_EQ(stagedEnvironmentCandidate->PrePresentationSdrVideoOutputBlocker(),
+                "sdr_video_output_contract_unqualified");
+      const_cast<VulkanRuntimeBundle*>(stagedEnvironmentCandidate)
+          ->ProgressCandidateVideoExecution();
+      EXPECT_FALSE(stagedEnvironmentCandidate->IsCandidateVideoExecutionReady())
+          << "candidate work cannot start before the exact source/target preparation exists";
+
+      // Production CVideoPlayerVideo retains m_picture when AddVideoPicture returns
+      // RUNTIME_TRANSITION_PENDING, then re-enters OutputPicture() on its bounded retry. That
+      // retry resolves policy and reserves the same source again after the owner has advanced the
+      // application request to SDR VIDEO_GUI. Model that exact producer event here; the first
+      // attempt above ran while the application was still GUI_ONLY and therefore could not emit
+      // the native-SDR preparation request.
+      const auto retryPolicy = renderManager.ResolveColorPolicy(bobPicture);
+      ASSERT_EQ(retryPolicy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+      ASSERT_EQ(retryPolicy.execution, ColorExecutionDisposition::DIRECT);
+      ASSERT_TRUE(retryPolicy.outputEnvironment);
+      EXPECT_EQ(retryPolicy.outputEnvironment->Identity(), refreshed->outputEnvironment.Identity());
+      const auto retryApplicationRequest = applicationPolicy.CurrentRequest();
+      ASSERT_TRUE(retryApplicationRequest);
+      EXPECT_EQ(retryApplicationRequest->domain, RuntimeOutputDomain::SDR);
+      EXPECT_EQ(retryApplicationRequest->participants, RuntimeOutputParticipants::VIDEO_GUI);
+      EXPECT_TRUE(
+          renderManager.IsRuntimeContentRequirementPublicationCurrent(*retainedContentRequirement))
+          << "the retry reuses the exact content publication that caused the owner request; the "
+             "production publisher deduplicates this unchanged source/generation identity";
+      const auto retryReservation = renderManager.ReservePresentation(bobPicture.identity);
+      ASSERT_TRUE(retryReservation)
+          << "the caller-retained exact picture must be reservable for its normal retry";
+      const auto retrySubmission = renderManager.AddVideoPicture(
+          bobPicture, stopSubmission, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
+          CRenderManager::PresentationRequestType::NORMAL, *retryReservation, retryPolicy);
+      EXPECT_EQ(retrySubmission.result,
+                CRenderManager::PictureSubmissionResult::RUNTIME_TRANSITION_PENDING)
+          << "the stale active SDR runtime still cannot execute this current-environment picture";
+      EXPECT_EQ(admissionState.renderCalls, renderCallsBefore)
+          << "retry publishes preparation intent but cannot execute on the stale predecessor";
+      EXPECT_FALSE(CTestVulkanNativeTransportAccess::InspectQueuedPresentation(
+          renderManager, retryReservation->handle))
+          << "the retry and preparation request grant no work ticket or presentation permit";
+      const auto nativePreparationRequest =
+          WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+      ASSERT_TRUE(nativePreparationRequest)
+          << "the VIDEO_GUI retry is the existing producer for exact native-SDR preparation";
+      EXPECT_EQ(nativePreparationRequest->sourceIdentity, bobPicture.identity);
+      EXPECT_EQ(nativePreparationRequest->rendererLifecycleGeneration,
+                retainedContentRequirement->rendererLifecycleGeneration);
+      EXPECT_EQ(nativePreparationRequest->rendererExecutionGeneration,
+                CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager));
+      EXPECT_EQ(nativePreparationRequest->rendererPolicyGeneration, retryPolicy.rendererGeneration);
+      EXPECT_EQ(nativePreparationRequest->displayPolicyGeneration, retryPolicy.displayGeneration);
+      EXPECT_EQ(nativePreparationRequest->settingsPolicyGeneration, retryPolicy.settingsGeneration);
+      EXPECT_EQ(nativePreparationRequest->applicationOutputRequest, retryApplicationRequest);
+      ASSERT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(*nativePreparationRequest));
+
+      auto staleSourcePreparation = *nativePreparationRequest;
+      ++staleSourcePreparation.sourceIdentity.sequence;
+      EXPECT_FALSE(renderManager.IsVideoOutputPreparationRequestCurrent(staleSourcePreparation));
+      auto staleRendererPreparation = *nativePreparationRequest;
+      ++staleRendererPreparation.rendererExecutionGeneration;
+      EXPECT_FALSE(renderManager.IsVideoOutputPreparationRequestCurrent(staleRendererPreparation));
+      ASSERT_TRUE(nativePreparationRequest->applicationOutputRequest);
+      auto wrongApplicationPreparation = *nativePreparationRequest;
+      ++wrongApplicationPreparation.applicationOutputRequest->generation;
+      EXPECT_FALSE(
+          renderManager.IsVideoOutputPreparationRequestCurrent(wrongApplicationPreparation));
+
+      // This fixture has no production ColorManager GUI participant. Supply the same exact
+      // drained-target/participant-absence evidence used below for the later superseded
+      // candidate, so replacing this collector-only candidate exercises the normal retirement
+      // contract instead of leaving its GUI resource terminality permanently unknown.
+      const auto supersededCollectorOwner = stagedEnvironmentCandidate->OwnerInstanceIdentity();
+      const auto supersededCollectorGeneration = stagedEnvironmentCandidate->Generation();
+      WaylandVulkanOutputRealizationTestAccess::SetGuiCompositeResourceTerminalForTesting(
+          system, [&system, supersededCollectorOwner, supersededCollectorGeneration](
+                     const GuiCompositeResourceIdentity& resource) {
+            if (resource.ownerInstanceIdentity != supersededCollectorOwner ||
+                resource.generation != supersededCollectorGeneration)
+              return false;
+            const auto participant = system.GetGuiCompositeParticipantSnapshot();
+            if (!participant)
+              return true;
+            const auto matches = [&resource](const auto& candidate)
+            { return candidate && candidate->resource == resource; };
+            const bool retiring = std::any_of(
+                participant->retiring.begin(), participant->retiring.end(),
+                [&resource](const auto& record) { return record.candidate.resource == resource; });
+            if (matches(participant->ready) || matches(participant->active) || retiring ||
+                (participant->consumerUse && participant->consumerUse->resource == resource))
+              return false;
+            const auto* candidate =
+                WaylandVulkanOutputRealizationTestAccess::StagedSuccessorCandidateIncludingStale(
+                    system);
+            return candidate && candidate->OwnerInstanceIdentity() == resource.ownerInstanceIdentity &&
+                   candidate->Generation() == resource.generation &&
+                   candidate->CompositionGraph() &&
+                   !candidate->CompositionGraph()->Targets().HasOutstandingOwnership();
+          });
+      system.OnOutputPreparationReady();
+      const auto preparedRecipe = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+      ASSERT_TRUE(preparedRecipe.videoOutputPreparationIntent);
+      EXPECT_EQ(preparedRecipe.runtimeOutputRequest, retryApplicationRequest);
+      EXPECT_EQ(preparedRecipe.videoOutputPreparationIntent->sourceIdentity, bobPicture.identity);
+      EXPECT_EQ(preparedRecipe.videoOutputPreparationIntent->intentGeneration,
+                nativePreparationRequest->intentGeneration);
+      EXPECT_EQ(preparedRecipe.videoOutputPreparationIntent->outputPolicyGeneration,
+                preparedRecipe.outputPolicy.generation);
+      const auto preparedPresentation = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(preparedPresentation.preparing);
+      EXPECT_EQ(preparedRecipe.videoOutputPreparationIntent->presentationTargetIdentity,
+                preparedPresentation.preparing->identity);
+
+      const auto acceptedRecipe =
+          WaylandVulkanOutputRealizationTestAccess::RuntimeControllerRecipeIdentity(system);
+      ASSERT_TRUE(acceptedRecipe.preparationPresent)
+          << "the window-system recipe must not diverge from the controller-accepted recipe";
+      EXPECT_EQ(acceptedRecipe.outputEnvironmentDisplayGeneration,
+                refreshed->outputEnvironment.Identity().displayGeneration);
+      EXPECT_EQ(acceptedRecipe.outputEnvironmentSettingsGeneration,
+                refreshed->outputEnvironment.Identity().settingsGeneration);
+      EXPECT_EQ(preparedRecipe.outputEnvironment.Identity(),
+                refreshed->outputEnvironment.Identity());
+      EXPECT_EQ(acceptedRecipe.sourceEpoch, bobPicture.identity.epoch);
+      EXPECT_EQ(acceptedRecipe.sourceSequence, bobPicture.identity.sequence);
+      EXPECT_EQ(acceptedRecipe.sourceTimeline, bobPicture.identity.timelineGeneration);
+      EXPECT_TRUE(
+          WaylandVulkanOutputRealizationTestAccess::RuntimeCandidateCanStageBesideActive(system))
+          << "the active owner and exact current recipe must permit coexistence before build";
+      if (const auto* const candidateAfterPreparationWake =
+              WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system))
+      {
+        EXPECT_EQ(candidateAfterPreparationWake->OutputEnvironment()->Identity(),
+                  refreshed->outputEnvironment.Identity());
+        ASSERT_TRUE(candidateAfterPreparationWake->OutputTransform().nativeSdrVideoPreparation);
+        EXPECT_EQ(candidateAfterPreparationWake->OutputTransform().nativeSdrVideoPreparation->source,
+                  bobPicture.identity);
+      }
+      system.ProgressRuntimeStateBeforeRender();
+      const auto nextOwnerProgress =
+          WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+      EXPECT_EQ(nextOwnerProgress, VulkanRuntimeGenerationProgress::CURRENT);
+      auto* const currentRuntimeAfterOwnerProgress =
+          WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+      const auto currentEnvironmentAfterOwnerProgress =
+          currentRuntimeAfterOwnerProgress ? currentRuntimeAfterOwnerProgress->OutputEnvironment()
+                                           : std::nullopt;
+      const auto ownerProgressionState =
+          WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system);
+      auto* const rawStagedCandidate =
+          WaylandVulkanOutputRealizationTestAccess::StagedSuccessorCandidateIncludingStale(system);
+      const auto rawStagedOwnership = rawStagedCandidate
+                                          ? rawStagedCandidate->ObserveOutstandingOwnership()
+                                          : VulkanRuntimeOutstandingOwnership{};
+      const auto rawStagedCommands = rawStagedCandidate
+                                         ? rawStagedCandidate->ObserveRuntimeCommands()
+                                         : VulkanRuntimeCommandObservation{};
+      std::string rawStagedBindings;
+      if (rawStagedCandidate)
+      {
+        const auto& correlation = rawStagedCandidate->OutputTransitionProvenance();
+        const auto bindings = correlation
+                                  ? system.GetVideoOutputTransitionService().OwnerBindingsFor(
+                                        *correlation)
+                                  : system.GetVideoOutputTransitionService()
+                                        .OwnerBindingsForRuntimeOwner(
+                                            rawStagedCandidate->OwnerInstanceIdentity());
+        for (const auto& binding : bindings)
+        {
+          rawStagedBindings += "[" + std::to_string(static_cast<int>(binding.kind)) + "/" +
+                               std::to_string(static_cast<int>(binding.lifecycle)) + "/" +
+                               std::to_string(binding.currentOwner.value) + "/" +
+                               std::to_string(binding.requirement.HasToken()) + "/" +
+                               std::to_string(static_cast<int>(binding.requirement.state)) + "/" +
+                               std::to_string(binding.ownerResourceGeneration.value_or(0)) + "]";
+        }
+      }
+      stagedEnvironmentCandidate =
+          WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+      ASSERT_NE(stagedEnvironmentCandidate, nullptr)
+          << "owner progression must build the candidate from the retained source's exact "
+             "preparation request; lastFailure="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
+                 system)
+          << " failureCode="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureCode(
+                 system)
+          << " recipeRequest="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerRecipeIdentity(system)
+                 .requestGeneration
+          << ':'
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerRecipeIdentity(system)
+                 .requestParticipants
+          << " recipePreparation=" << acceptedRecipe.preparationPresent << ':'
+          << acceptedRecipe.sourceEpoch << ':' << acceptedRecipe.sourceSequence << ':'
+          << acceptedRecipe.sourceTimeline << " controllerState="
+          << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                  ? static_cast<int>(
+                        *WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system))
+                  : -1)
+          << " retainedPredecessor="
+          << WaylandVulkanOutputRealizationTestAccess::HasRetainedPredecessor(system)
+          << " stagedSlot=" << ownerProgressionState.staged
+          << " stagedStale=" << ownerProgressionState.stale
+          << " stagedArm=" << ownerProgressionState.armed
+          << " stagedPreparationIntent=" << ownerProgressionState.preparationIntent
+          << " rawStagedCandidate="
+          << (rawStagedCandidate ? rawStagedCandidate->OwnerInstanceIdentity().value : 0)
+          << ':' << (rawStagedCandidate ? rawStagedCandidate->Generation() : 0)
+          << ':' << (rawStagedCandidate ? static_cast<int>(rawStagedCandidate->State()) : -1)
+          << " rawStagedLeases="
+          << WaylandVulkanOutputRealizationTestAccess::StagedExecutionOutstandingLeases(system)
+          << " rawStagedRefs=" << rawStagedOwnership.gui << '/' << rawStagedOwnership.video << '/'
+          << rawStagedOwnership.composition << '/' << rawStagedOwnership.output << '/'
+          << rawStagedOwnership.presentation
+          << " stagedLocalQuiescent="
+          << (rawStagedCandidate && rawStagedCandidate->IsLocallyQuiescent())
+          << " stagedDescriptionTerminal="
+          << (rawStagedCandidate &&
+              rawStagedCandidate->IsCandidateImageDescriptionRetirementTerminal())
+          << " stagedHostResourcesTerminal="
+          << (rawStagedCandidate &&
+              system.RetiredRuntimeResourcesTerminal(*rawStagedCandidate))
+          << " stagedCommands=" << rawStagedCommands.runtimeOutstanding << '/'
+          << rawStagedCommands.sameOwnerOtherGenerationOutstanding << '/'
+          << rawStagedCommands.unknownOutstanding << '/'
+          << rawStagedCommands.otherRuntimeOutstanding
+          << " stagedBindings=" << rawStagedBindings
+          << " stagedPublishedBindings="
+          << (rawStagedCandidate && rawStagedCandidate->HasOutputOwnerBindingsPublished())
+          << " stagedPresentationCommit="
+          << (rawStagedCandidate && rawStagedCandidate->PresentationCommitEntered())
+          << " stagedPreparation="
+          << WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system)
+                 .has_value()
+          << " activationPhase="
+          << (WaylandVulkanOutputRealizationTestAccess::ActivationPhase(system)
+                  ? static_cast<int>(
+                        *WaylandVulkanOutputRealizationTestAccess::ActivationPhase(system))
+                  : -1)
+          << " firstPresentationPending="
+          << WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system)
+          << " recipeUpdatePending="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeUpdatePending(system)
+          << " hostCanStage="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeCandidateCanStageBesideActive(system)
+          << " currentRuntime="
+          << (currentRuntimeAfterOwnerProgress
+                  ? currentRuntimeAfterOwnerProgress->OwnerInstanceIdentity().value
+                  : 0)
+          << ':'
+          << (currentRuntimeAfterOwnerProgress ? currentRuntimeAfterOwnerProgress->Generation() : 0)
+          << " currentEnvironment="
+          << (currentEnvironmentAfterOwnerProgress
+                  ? currentEnvironmentAfterOwnerProgress->Identity().displayGeneration
+                  : 0)
+          << ':'
+          << (currentEnvironmentAfterOwnerProgress
+                  ? currentEnvironmentAfterOwnerProgress->Identity().settingsGeneration
+                  : 0);
+      EXPECT_TRUE(stagedEnvironmentCandidate->OutputTransform().nativeSdrVideoPreparation);
+      ASSERT_TRUE(stagedEnvironmentCandidate->OutputTransform().nativeSdrVideoPreparation);
+      EXPECT_EQ(stagedEnvironmentCandidate->OutputTransform().nativeSdrVideoPreparation->source,
+                bobPicture.identity);
+      EXPECT_EQ(stagedEnvironmentCandidate->OutputTransform().runtimeOutputRequest,
+                retryApplicationRequest);
+
       const auto candidateProgressSignalStart = state.lastTimelineSignalValue;
       const auto& candidateTransform = stagedEnvironmentCandidate->OutputTransform();
       const auto& transformRequest = candidateTransform.runtimeOutputRequest;
@@ -2893,10 +4510,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    << " nativePreparationPresent="
                    << candidateTransform.nativeSdrVideoPreparation.has_value()
                    << " transformRequestPresent=" << transformRequest.has_value()
-                   << " transformRequestValid="
-                   << (transformRequest && transformRequest->IsValid())
-                   << " ownerRequestPresent=" << ownerRequest.has_value()
-                   << " exactRequestMatch="
+                   << " transformRequestValid=" << (transformRequest && transformRequest->IsValid())
+                   << " ownerRequestPresent=" << ownerRequest.has_value() << " exactRequestMatch="
                    << (transformRequest && ownerRequest && *transformRequest == *ownerRequest));
       const auto candidateExecutionProgress =
           WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
@@ -2983,8 +4598,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto latestPendingEnvironment =
           WaylandVulkanOutputRealizationTestAccess::PendingEnvironmentTransition(system);
       ASSERT_TRUE(latestPendingEnvironment)
-          << "the accepted VIDEO_GUI request must remain eligible for exact environment-only "
-             "preparation while the old GUI_ONLY runtime is still the physical predecessor";
+          << "a stale source-preparation intent must not hide the accepted environment transition "
+             "from the exact retained-source retry classifier";
       EXPECT_EQ(latestPendingEnvironment->desiredEnvironment.Identity(),
                 latestPublished->outputEnvironment.Identity());
 
@@ -3024,10 +4639,40 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       latestBobRequest.outputProcessingIntent = latestBobPolicy.outputProcessingIntent;
       EXPECT_TRUE(system.IsPendingVideoOutputEnvironmentTransition(
           latestBobRequest, activeRuntimeEvidence, *latestApplicationRequest))
-          << "the same source may defer only against the newly accepted exact environment";
+          << "the exact same source retried with the latest policy and environment may defer";
 
       const auto latestRetryReservation = renderManager.ReservePresentation(bobPicture.identity);
       ASSERT_TRUE(latestRetryReservation);
+      const auto latestRetrySubmission = renderManager.AddVideoPicture(
+          bobPicture, stopSubmission, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
+          CRenderManager::PresentationRequestType::NORMAL, *latestRetryReservation,
+          latestBobPolicy);
+      EXPECT_EQ(latestRetrySubmission.result,
+                CRenderManager::PictureSubmissionResult::RUNTIME_TRANSITION_PENDING)
+          << "the real retained-source retry must be deferred while its exact latest-environment "
+             "preparation is published; it must not be terminally rejected or executed on the "
+             "stale predecessor";
+      EXPECT_EQ(admissionState.renderCalls, renderCallsBefore);
+      EXPECT_FALSE(CTestVulkanNativeTransportAccess::InspectQueuedPresentation(
+          renderManager, latestRetryReservation->handle));
+      auto latestNativePreparationRequest =
+          WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+      ASSERT_TRUE(latestNativePreparationRequest);
+      EXPECT_EQ(latestNativePreparationRequest->sourceIdentity, bobPicture.identity);
+      EXPECT_EQ(latestNativePreparationRequest->desiredEncoding,
+                latestBobPolicy.desiredOutput.encoding);
+      EXPECT_EQ(latestNativePreparationRequest->desiredMode,
+                latestBobPolicy.desiredOutput.mode);
+      EXPECT_EQ(latestNativePreparationRequest->rendererPolicyGeneration,
+                latestBobPolicy.rendererGeneration);
+      EXPECT_EQ(latestNativePreparationRequest->displayPolicyGeneration,
+                latestBobPolicy.displayGeneration);
+      EXPECT_EQ(latestNativePreparationRequest->settingsPolicyGeneration,
+                latestBobPolicy.settingsGeneration);
+      EXPECT_EQ(latestNativePreparationRequest->applicationOutputRequest,
+                latestApplicationRequest);
+      EXPECT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(
+          *latestNativePreparationRequest));
       const auto latestProgress =
           WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
       EXPECT_EQ(latestProgress, VulkanRuntimeGenerationProgress::CURRENT);
@@ -3050,15 +4695,59 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         // each exact timeline completion and re-enter the existing owner wake; do not force a
         // candidate-ready flag or publish execution authority from the fixture.
         CompleteTimeline(state);
-        system.OnOutputPreparationReady();
+        // Observe the production owner-input pass before its controller Progress() call. The
+        // public owner hook below uses this exact ordering; splitting it here lets the regression
+        // distinguish a missing PREPARING target from a candidate-builder refusal without
+        // synthesizing presentation authority.
+        system.ProgressRuntimeStateBeforeRender();
+        const auto latestOwnerPta = system.GetPresentationTargetAuthority().Snapshot();
+        const auto latestOwnerSnapshot = system.AcquireSnapshot();
+        if (latestOwnerPta.preparing)
+        {
+          EXPECT_EQ(latestOwnerPta.preparing->identity.output.targetEncoding,
+                    OutputEncoding::SDR_BT709);
+          ASSERT_TRUE(latestOwnerSnapshot);
+          EXPECT_EQ(latestOwnerPta.preparing->identity.surface,
+                    latestOwnerSnapshot->surfaceIdentity);
+        }
+        const auto latestProgress =
+            WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
         latestStagedCandidate =
             WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
         if (!latestStagedCandidate)
         {
-          const auto progression =
-              WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
-          EXPECT_NE(progression, VulkanRuntimeGenerationProgress::UNAVAILABLE)
+          EXPECT_NE(latestProgress, VulkanRuntimeGenerationProgress::UNAVAILABLE)
               << "latest environment owner progression must remain recoverable";
+
+          // The owner pass may consume a now-stale preparation request after its earlier
+          // content-requirement publication advances renderer/policy authority. In production,
+          // CVideoPlayerVideo still owns this exact PTS-zero picture and retries it after this
+          // owner callback. Re-run that same producer edge instead of assuming an accepted old
+          // recipe can manufacture a fresh target on its own.
+          const auto pendingPreparation =
+              WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+          if (!pendingPreparation ||
+              !renderManager.IsVideoOutputPreparationRequestCurrent(*pendingPreparation))
+          {
+            const auto retryPolicy = renderManager.ResolveColorPolicy(bobPicture);
+            ASSERT_EQ(retryPolicy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+            const auto retryReservation = renderManager.ReservePresentation(bobPicture.identity);
+            ASSERT_TRUE(retryReservation);
+            const auto retry = renderManager.AddVideoPicture(
+                bobPicture, stopSubmission, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
+                CRenderManager::PresentationRequestType::NORMAL, *retryReservation, retryPolicy);
+            EXPECT_EQ(retry.result,
+                      CRenderManager::PictureSubmissionResult::RUNTIME_TRANSITION_PENDING)
+                << "the caller-retained exact picture must publish fresh preparation after its "
+                   "previous request became stale";
+            EXPECT_EQ(admissionState.renderCalls, renderCallsBefore);
+            latestNativePreparationRequest =
+                WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+            ASSERT_TRUE(latestNativePreparationRequest);
+            EXPECT_EQ(latestNativePreparationRequest->sourceIdentity, bobPicture.identity);
+            EXPECT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(
+                *latestNativePreparationRequest));
+          }
         }
       }
       auto* const staleCandidate =
@@ -3122,6 +4811,18 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << ':'
           << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerRecipeIdentity(system)
                  .outputEnvironmentSettingsGeneration
+          << " failureCode="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureCode(
+                 system)
+          << " outputResolveFailure="
+          << WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+          << " outputResolveDetail="
+          << WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureDetail(system)
+          << " latestRetryResult=" << static_cast<int>(latestRetrySubmission.result)
+          << " latestPreparationCurrent="
+          << (latestNativePreparationRequest &&
+              renderManager.IsVideoOutputPreparationRequestCurrent(
+                  *latestNativePreparationRequest))
           << " staleOwner="
           << (staleCandidate ? staleCandidate->OwnerInstanceIdentity().value : 0)
           << " staleGeneration=" << (staleCandidate ? staleCandidate->Generation() : 0)
@@ -3267,7 +4968,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       finalContributors.primary = bobPicture.sourceContributorIdentity;
       const auto finalDirectExecution = QualifiedVideoExecution::Direct(
           finalDirectAuthorization, finalContributors);
-      const auto finalAdmissionPreflight = renderer.AdmitQualifiedExecution(finalDirectExecution);
+      auto finalAdmissionPreflight = renderer.AdmitQualifiedExecution(finalDirectExecution);
       ASSERT_TRUE(finalAdmissionPreflight.IsAccepted());
       EXPECT_EQ(finalAdmissionPreflight.identity, bobPicture.identity);
       EXPECT_EQ(finalAdmissionPreflight.handle, finalRetryReservation->handle);
@@ -3304,6 +5005,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 candidateDescription
                     ? candidateDescription->GetSnapshot().preparedResourceGeneration
                     : 0U);
+      // This probe deliberately exercises admission only to verify the exact successor binding.
+      // Its accepted backend context owns the graph operation claim, so release that probe before
+      // invoking AddVideoPicture, which performs the real admission and submission itself.
+      finalAdmissionPreflight.backendContext.reset();
       EXPECT_TRUE(CTestVulkanNativeTransportAccess::IsBoundRenderer(renderManager, &renderer))
           << "the real RenderManager submission path must still be bound to the exact Vulkan "
              "renderer used for candidate admission";
@@ -3431,7 +5136,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       auto* const latestVideoGraph = latestCandidateBundle->VideoGraph();
       ASSERT_NE(latestVideoGraph, nullptr);
       ASSERT_TRUE(latestVideoGraph->HasPendingSubmission());
-      ASSERT_EQ(latestVideoGraph->Producer().PendingWorkTicket(), finalQueuedBob->workTicket);
+      ASSERT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*latestVideoGraph).PendingWorkTicket(), finalQueuedBob->workTicket);
       const auto field0Timeline = state.lastTimelineSignalValue;
       EXPECT_EQ(admissionState.renderCalls, renderCallsBefore + 1)
           << "the accepted retained picture submits the first Bob operation once";
@@ -3450,13 +5155,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_GT(field1Timeline, field0Timeline);
       EXPECT_EQ(admissionState.renderCalls, renderCallsBefore + 2)
           << "FIELD1 requires no second decoded-picture admission or GUI redraw";
-      const auto* const completedField0 = latestVideoGraph->Producer().Publication().FindExact(
+      const auto* const completedField0 = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*latestVideoGraph).Publication().FindExact(
           bobPicture.identity, *finalFieldSequence->first.outputOperation);
       ASSERT_NE(completedField0, nullptr);
       EXPECT_EQ(completedField0->workTicket, finalQueuedBob->workTicket);
       EXPECT_EQ(completedField0->fieldOutputOperation,
                 finalFieldSequence->first.outputOperation);
-      EXPECT_FALSE(latestVideoGraph->Producer().Publication().FindExact(
+      EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*latestVideoGraph).Publication().FindExact(
           bobPicture.identity, *finalFieldSequence->successor->outputOperation));
 
       EXPECT_GT(field1Timeline, state.completedValue)
@@ -3465,7 +5170,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto field1Completed = latestVideoGraph->ReconcilePendingSubmission();
       EXPECT_EQ(field1Completed.status,
                 KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
-      const auto* const completedField1 = latestVideoGraph->Producer().Publication().FindExact(
+      const auto* const completedField1 = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*latestVideoGraph).Publication().FindExact(
           bobPicture.identity, *finalFieldSequence->successor->outputOperation);
       ASSERT_NE(completedField1, nullptr);
       EXPECT_EQ(completedField1->workTicket, finalQueuedBob->workTicket);
@@ -3506,6 +5211,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     if (!qualifyHdr10IntentAfterStartupAdmission)
       return;
   }
+  if (observations && initialPqStartup)
+    observations->initialPqStartupSectionCompleted = true;
   struct InvalidatedCandidateEvidence
   {
     KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationProgressIdentity
@@ -3642,6 +5349,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << "callback bypass must not authorize a second presentation of consumed output";
     return;
   }
+  if (observations)
+    observations->callbackPacingSectionCompleted = true;
   auto& transitionService = system.GetVideoOutputTransitionService();
   ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
   EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->targetUse->targetIdentity,
@@ -3663,6 +5372,23 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                  system.GetVideoOutputPreparationAuthority(), transitionService);
     CScopedWinSystemRestore restoreWinSystem;
     CServiceBroker::RegisterWinSystem(&system);
+    auto& renderGraphicsContext = system.GetGfxContext();
+    struct RestoreRenderViewWindow
+    {
+      CGraphicContext& context;
+      CRect previous;
+      ~RestoreRenderViewWindow()
+      {
+        context.SetViewWindow(previous.x1, previous.y1, previous.x2, previous.y2);
+      }
+    } restoreRenderViewWindow{renderGraphicsContext, renderGraphicsContext.GetViewWindow()};
+    if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+    {
+      // VulkanVideoRenderer derives immutable semantic geometry from Kodi's current view window.
+      // The live drawable-successor case must start with the physical predecessor geometry so
+      // its selected video picture can publish the same geometry facts as production.
+      renderGraphicsContext.SetViewWindow(0.0F, 0.0F, 3840.0F, 2160.0F);
+    }
     WaylandVulkanOutputRealizationTestAccess::SetVideoProducerRequestForTesting(
         system, VideoGraphAttachRequest());
     admissionStateBinding.Bind();
@@ -3673,9 +5399,21 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         : nullptr;
     ASSERT_NE(ownerBefore, nullptr);
     ASSERT_FALSE(ownerBefore->VideoGraph());
-    ASSERT_TRUE(system.BeginRender())
-        << "the physically ACTIVE source-less GUI runtime must admit its normal GUI render pass";
-    system.EndRender();
+    const bool startedSourceLessGuiPass = system.BeginRender();
+    if (scenario.startup.continueAfterInitialPqStartupForGeometry)
+    {
+      // The geometry regression is about the already-presented owner and the retained video
+      // preparation. An idle GUI pass is not part of that transition and the joined runtime may
+      // decline it after the initial PQ presentation has consumed its one-shot render work.
+      if (startedSourceLessGuiPass)
+        ASSERT_TRUE(system.EndRender());
+    }
+    else
+    {
+      ASSERT_TRUE(startedSourceLessGuiPass)
+          << "the physically ACTIVE source-less GUI runtime must admit its normal GUI render pass";
+      ASSERT_TRUE(system.EndRender());
+    }
     const auto ptaAfterGuiBegin = system.GetPresentationTargetAuthority().Snapshot();
     ASSERT_TRUE(ptaAfterGuiBegin.active);
     EXPECT_EQ(ptaAfterGuiBegin.active->generation, ptaBefore.active->generation);
@@ -3770,6 +5508,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
     if (qualifyNativeSdrVideoPreparationBesidePq)
     {
+      if (observations)
+        observations->nativeSdrPreparationBranchEntered = true;
       ASSERT_TRUE(initialPqStartup);
       ASSERT_TRUE(ptaAfter.active->identity.output.surfaceEncoding == OutputSurfaceEncoding::PQ);
       ASSERT_TRUE(admittedOwner->VideoGraph());
@@ -3790,7 +5530,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       auto* const admittedRuntime = const_cast<VulkanRuntimeBundle*>(admittedOwner);
       auto renderer = std::make_unique<VulkanVideoRenderer>(
           *admittedRuntime->VideoGraph(), admittedRuntime->VideoGraph()->RuntimeValidityToken(),
-          std::move(executionAuthority));
+          executionAuthority);
       struct DetachNativeSdrPreparationManager
       {
         CWinSystemWaylandVulkan& system;
@@ -3843,8 +5583,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto sourceSubmission = renderManager.AddVideoPicture(
           sdrPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
           CRenderManager::PresentationRequestType::NORMAL, *sourceReservation, sourcePolicy);
-      ASSERT_EQ(sourceSubmission.result, CRenderManager::PictureSubmissionResult::BACKEND_REJECTED)
-          << "the active PQ runtime must not acquire native-SDR execution authority";
+      ASSERT_EQ(
+          sourceSubmission.result,
+          scenario.startup.continueAfterInitialPqStartupForGeometry
+              ? CRenderManager::PictureSubmissionResult::RUNTIME_PREPARATION_PENDING
+              : CRenderManager::PictureSubmissionResult::BACKEND_REJECTED)
+          << "the active PQ runtime must not acquire native-SDR execution authority; the exact "
+             "output preparation may report its pending transition when the joined fixture has "
+             "already delivered initial physical feedback";
 
       const auto nativeSdrRequest =
           WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
@@ -3968,17 +5714,27 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         const auto* const pqPredecessor =
             WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
         ASSERT_NE(pqPredecessor, nullptr);
-        EXPECT_EQ(pqPredecessor->OwnerInstanceIdentity().value, 3U);
-        EXPECT_EQ(pqPredecessor->OutputPresentationTargetGeneration(), 4U);
-        EXPECT_EQ(candidate->OwnerInstanceIdentity().value, 4U);
-        EXPECT_EQ(candidate->OutputPresentationTargetGeneration(), 6U);
-        EXPECT_EQ(candidate->OutputPresentationTargetIdentity().surface.generation, 1U);
-        EXPECT_EQ(candidate->OutputPresentationTargetIdentity().drawable.value, 3U);
+        ASSERT_TRUE(nominated.active);
+        ASSERT_TRUE(nominated.preparing);
+        EXPECT_EQ(pqPredecessor->OutputPresentationTargetGeneration(),
+                  nominated.active->generation.value);
+        EXPECT_EQ(pqPredecessor->OutputPresentationTargetIdentity(), nominated.active->identity);
+        EXPECT_NE(pqPredecessor->OwnerInstanceIdentity(), candidate->OwnerInstanceIdentity());
+        EXPECT_EQ(candidate->OutputPresentationTargetGeneration(),
+                  nominated.preparing->generation.value);
+        EXPECT_EQ(candidate->OutputPresentationTargetIdentity(), nominated.preparing->identity);
+        EXPECT_EQ(candidate->OutputPresentationTargetIdentity().surface.generation,
+                  nativeSnapshot.surfaceIdentity.generation);
+        EXPECT_EQ(candidate->OutputPresentationTargetIdentity().drawable.value,
+                  nativeSnapshot.drawableGeneration.value);
         ASSERT_TRUE(candidate->RealizationKey());
-        EXPECT_EQ(candidate->RealizationKey()->surface.generation, 1U);
-        EXPECT_EQ(candidate->RealizationKey()->presentation.value, 3U)
+        EXPECT_EQ(candidate->RealizationKey()->surface.generation,
+                  nativeSnapshot.surfaceIdentity.generation);
+        EXPECT_EQ(candidate->RealizationKey()->presentation.value,
+                  nativeSnapshot.geometry.generation->value)
             << "native Wayland geometry generation is independent from the VIDEO target generation";
-        EXPECT_EQ(candidate->RealizationKey()->drawable.value, 3U);
+        EXPECT_EQ(candidate->RealizationKey()->drawable.value,
+                  nativeSnapshot.drawableGeneration.value);
         EXPECT_NE(candidate->RealizationKey()->presentation.value,
                   candidate->OutputPresentationTargetGeneration());
       }
@@ -4178,8 +5934,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   nominated.preparing->generation);
         return;
       }
-      if (qualifyNativeSdrVideoPromotion)
+      if (qualifyNativeSdrVideoPromotion &&
+          !scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
       {
+        // Repeated source advancement is a separate promotion regression. The retained-intent
+        // geometry case keeps one exact source request while the successor is prepared, which
+        // matches the live drawable-change sequence and avoids adding unrelated submissions.
         for (unsigned int advance = 0; advance < 2; ++advance)
         {
           ++nextPicture.identity.sequence;
@@ -4321,6 +6081,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           CompleteTimeline(state);
           if (system.BeginRender())
           {
+            CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
+                renderManager);
+            RenderFrame(renderManager, false);
+            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
             ASSERT_TRUE(system.EndRender());
           }
         }
@@ -4336,6 +6100,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
       if (qualifyNativeSdrVideoPromotion)
       {
+        if (observations)
+          observations->nativeSdrPromotionBranchEntered = true;
         ASSERT_NE(candidate->VideoGraph(), nullptr);
         KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::SetSoftwareImporter(
             *const_cast<VulkanRuntimeBundle*>(candidate)->VideoGraph(),
@@ -4354,10 +6120,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         const auto switchPolicy = renderManager.ResolveColorPolicy(switchPicture);
         ASSERT_EQ(switchPolicy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
         renderManager.PublishQualifiedRuntimeContentRequirement(switchPicture, switchPolicy);
-        const auto switchReservation = renderManager.ReservePresentation(switchPicture.identity);
-        ASSERT_TRUE(switchReservation);
         CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
             renderManager, switchPicture, 59.94F);
+        const auto switchReservation = renderManager.ReservePresentation(switchPicture.identity);
+        ASSERT_TRUE(switchReservation);
         const auto switchSubmission = renderManager.AddVideoPicture(
             switchPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
             CRenderManager::PresentationRequestType::NORMAL, *switchReservation, switchPolicy);
@@ -4382,7 +6148,31 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(candidateFrameAuthorization->executionBinding.outputPolicy.authorityIdentity,
                   candidate->OutputPolicy()->authorityIdentity);
 
-        ASSERT_TRUE(system.BeginRender());
+        WaylandVulkanOutputRealizationTestAccess::UseFakeBaseRenderForTesting(system);
+        ASSERT_TRUE(system.PrepareRenderFrame())
+            << "the Wayland owner frame gate must grant the already-armed candidate work pass";
+        const bool beganGeometryVideoPass = system.BeginRender();
+        ASSERT_TRUE(beganGeometryVideoPass)
+            << "geometry frame pass did not begin: controllerState="
+            << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                    ? static_cast<int>(
+                          *WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system))
+                    : -1)
+            << " admitted="
+            << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerAdmittedGeneration(system)
+            << " latest="
+            << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLatestRequestedGeneration(
+                   system)
+            << " currentRuntime="
+            << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                    ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                          ->Generation()
+                    : 0)
+            << " progressFailure="
+            << (WaylandVulkanOutputRealizationTestAccess::LastRuntimeProgressFailureReason(system)
+                    ? WaylandVulkanOutputRealizationTestAccess::LastRuntimeProgressFailureReason(
+                          system)
+                    : "none");
         CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
             renderManager);
         RenderFrame(renderManager, false);
@@ -4471,21 +6261,188 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
              pass < 32 && !candidate->HasCompletedVideoSdrOutputForPresentation(); ++pass)
         {
           CompleteTimeline(state);
+          if (!system.PrepareRenderFrame())
+            continue;
           if (system.BeginRender())
           {
-            ASSERT_TRUE(system.EndRender());
+            CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
+                renderManager);
+            RenderFrame(renderManager, false);
+            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+              static_cast<void>(system.EndRender());
+            else
+              ASSERT_TRUE(system.EndRender());
           }
         }
+        auto* const mutableCandidate = const_cast<VulkanRuntimeBundle*>(candidate);
+        const auto geometryCandidateVideoInfo = renderManager.GetVideoPresentationInfo();
+        const auto geometryCandidateExactTarget =
+            mutableCandidate->VideoGraph() && geometryCandidateVideoInfo.workTicket
+                ? mutableCandidate->VideoGraph()->ObserveExactPublication(
+                      geometryCandidateVideoInfo.identity, std::nullopt,
+                      geometryCandidateVideoInfo.workTicket->rendererExecutionGeneration)
+                : std::nullopt;
+        const auto geometryCandidatePresentedSource =
+            mutableCandidate->PresentedVideoSourceIdentity();
+        std::optional<VulkanRuntimeFrameInput::VideoFrame> geometryCandidateResolvedFrame;
+        VkExtent2D geometryCandidateCompositionExtent{};
+        KODI::VIDEO::CompositionResourceGeometry geometryCandidateResource{};
+        if (geometryCandidateVideoInfo.geometryPublication && geometryCandidateExactTarget &&
+            geometryCandidateVideoInfo.workTicket && mutableCandidate->CompositionGraph())
+        {
+          geometryCandidateCompositionExtent =
+              mutableCandidate->CompositionGraph()->Targets().Extent();
+          geometryCandidateResource = {
+              {geometryCandidateExactTarget->key.targetGeneration,
+               geometryCandidateExactTarget->key.imageGeneration},
+              {geometryCandidateExactTarget->extent.width,
+               geometryCandidateExactTarget->extent.height}};
+          geometryCandidateResolvedFrame = ResolveVulkanRuntimeVideoFrame(
+              *geometryCandidateVideoInfo.geometryPublication,
+              geometryCandidateVideoInfo.workTicket->rendererExecutionGeneration,
+              candidate->Generation(), candidate->OutputPresentationTargetIdentity(),
+              {candidate->OutputPresentationTargetGeneration()},
+              {geometryCandidateCompositionExtent.width, geometryCandidateCompositionExtent.height},
+              geometryCandidateResource, geometryCandidateVideoInfo.workTicket);
+        }
         ASSERT_TRUE(candidate->HasCompletedVideoSdrOutputForPresentation())
-            << "the armed exact SDR source must complete candidate SDR output before first present";
+            << "the armed exact SDR source must complete candidate SDR output before first present; "
+            << "candidateState=" << static_cast<int>(candidate->State())
+            << " coordinator="
+            << (mutableCandidate->FrameCoordinator()
+                    ? static_cast<int>(mutableCandidate->FrameCoordinator()->State())
+                    : -1)
+            << " composition="
+            << (candidate->CompositionGraph()
+                    ? static_cast<int>(candidate->CompositionGraph()->Executor().State())
+                    : -1)
+            << " compositionLease="
+            << (candidate->CompositionGraph()
+                    ? candidate->CompositionGraph()->Executor().HasOutputLease()
+                    : false)
+            << " sdrOutput="
+            << (candidate->OutputGraph()
+                    ? static_cast<int>(candidate->OutputGraph()->Executor().State())
+                    : -1)
+            << " sdrOutputLease="
+            << (candidate->OutputGraph()
+                    ? candidate->OutputGraph()->Executor().HasOutputLease()
+                    : false)
+            << " sdrOutputCompleted="
+            << (candidate->OutputGraph()
+                    ? candidate->OutputGraph()->Executor().HasCompletedResult()
+                    : false)
+            << " sdrPublication="
+            << (candidate->OutputGraph() &&
+                candidate->OutputGraph()->Publication().Current().has_value())
+            << " heldFirstCandidate="
+            << (mutableCandidate->FrameCoordinator()
+                    ? mutableCandidate->FrameCoordinator()->HasHeldFirstCandidateGuiOnlySdr()
+                    : false)
+            << " pendingFirstCandidate="
+            << (mutableCandidate->FrameCoordinator()
+                    ? mutableCandidate->FrameCoordinator()->HasPendingGuiOnlySdr()
+                    : false)
+            << " lastCompositionMode="
+            << (mutableCandidate->FrameCoordinator()
+                    ? static_cast<int>(mutableCandidate->FrameCoordinator()
+                                           ->LastAcceptedCompositionMode())
+                    : -1)
+            << " coordinatorInputVideo="
+            << (mutableCandidate->FrameCoordinator() &&
+                mutableCandidate->FrameCoordinator()->InputVideoSourceForDiagnostics().has_value())
+            << " renderManagerVideo=" << geometryCandidateVideoInfo.valid << '/'
+            << geometryCandidateVideoInfo.current << ':' << geometryCandidateVideoInfo.identity.epoch
+            << ':' << geometryCandidateVideoInfo.identity.sequence << ':'
+            << geometryCandidateVideoInfo.identity.timelineGeneration << " ticket="
+            << (geometryCandidateVideoInfo.workTicket
+                    ? geometryCandidateVideoInfo.workTicket->identity.value
+                    : 0)
+            << " eligibility="
+            << static_cast<int>(geometryCandidateVideoInfo.presentationEligibility) << '/'
+            << static_cast<int>(geometryCandidateVideoInfo.presentationEligibilityReason)
+            << " candidateAuth="
+            << geometryCandidateVideoInfo.candidateFrameExecutionAuthorization.has_value()
+            << " permit=" << geometryCandidateVideoInfo.presentationPermit.has_value()
+            << " candidateExpected=" << mutableCandidate->IsVideoFrameExpected()
+            << " candidatePresented=" << geometryCandidatePresentedSource.has_value() << ':'
+            << (geometryCandidatePresentedSource ? geometryCandidatePresentedSource->sequence : 0)
+            << " exactCandidateTarget=" << geometryCandidateExactTarget.has_value()
+            << " resolvedCandidateFrame=" << geometryCandidateResolvedFrame.has_value()
+            << " ticketRuntime="
+            << (geometryCandidateVideoInfo.workTicket
+                    ? geometryCandidateVideoInfo.workTicket->runtimeGeneration
+                    : 0)
+            << " candidateRuntime=" << candidate->Generation()
+            << " ticketSourceMatch="
+            << (geometryCandidateVideoInfo.workTicket &&
+                geometryCandidateVideoInfo.workTicket->source == geometryCandidateVideoInfo.identity)
+            << " ticketRendererMatch="
+            << (geometryCandidateVideoInfo.workTicket &&
+                geometryCandidateVideoInfo.workTicket->rendererExecutionGeneration ==
+                    geometryCandidateVideoInfo.rendererCapabilities.rendererExecutionGeneration)
+            << " ticketTarget="
+            << (geometryCandidateVideoInfo.workTicket
+                    ? geometryCandidateVideoInfo.workTicket->presentationTargetGeneration
+                    : 0)
+            << ':'
+            << (geometryCandidateVideoInfo.workTicket
+                    ? geometryCandidateVideoInfo.workTicket->presentationTargetIdentity.drawable.value
+                    : 0)
+            << " ticketTargetExact="
+            << (geometryCandidateVideoInfo.workTicket &&
+                geometryCandidateVideoInfo.workTicket->presentationTargetIdentity ==
+                    candidate->OutputPresentationTargetIdentity())
+            << " ticketGenerationExact="
+            << (geometryCandidateVideoInfo.workTicket &&
+                geometryCandidateVideoInfo.workTicket->presentationTargetGeneration ==
+                    candidate->OutputPresentationTargetGeneration())
+            << " resourceExtentExpected="
+            << (geometryCandidateVideoInfo.geometryPublication && geometryCandidateExactTarget &&
+                geometryCandidateResource.extent ==
+                    KODI::VIDEO::ExpectedCompositionResourceExtent(
+                        geometryCandidateVideoInfo.geometryPublication->source))
+            << " outputExtent=" << geometryCandidateCompositionExtent.width << ':'
+            << geometryCandidateCompositionExtent.height
+            << " candidateTarget=" << candidate->OutputPresentationTargetIdentity().drawable.value
+            << ':' << candidate->OutputPresentationTargetGeneration()
+            << " videoProducerPending="
+            << (mutableCandidate->VideoGraph() &&
+                mutableCandidate->VideoGraph()->HasPendingSubmission())
+            << " videoProducerTransaction="
+            << (mutableCandidate->VideoGraph() &&
+                mutableCandidate->VideoGraph()->ProducerTransactionMayBeActive());
         ASSERT_EQ(candidate->RealizationGeneration(), 0U)
             << "this candidate must qualify its first SDR output before swapchain realization";
         ASSERT_EQ(candidate->OutputRealizationGenerationForExecution(),
                   VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
         EXPECT_TRUE(candidate->IsPreparedForActivation());
-        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
-                  activeRuntime)
-            << "pre-presentation SDR work cannot replace the active PQ execution owner";
+        const auto executionAuthority =
+            WaylandVulkanOutputRealizationTestAccess::RuntimeExecutionAuthority(system);
+        const auto executionObservation = executionAuthority
+                                              ? executionAuthority->ObserveExecution()
+                                              : KODI::RENDERING::VULKAN::
+                                                    VulkanRuntimeExecutionAuthority::
+                                                        ExecutionObservation{};
+        const auto presentationBeforeFirstFeedback =
+            system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(presentationBeforeFirstFeedback.active);
+        EXPECT_EQ(presentationBeforeFirstFeedback.active->identity, startupPta.active->identity)
+            << "the old PQ target remains physically ACTIVE until successor feedback";
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
+                      system, presentationBeforeFirstFeedback.active->generation,
+                      presentationBeforeFirstFeedback.active->identity),
+                  activeRuntime);
+        ASSERT_TRUE(presentationBeforeFirstFeedback.preparing);
+        EXPECT_EQ(presentationBeforeFirstFeedback.preparing->identity,
+                  candidate->OutputPresentationTargetIdentity());
+        EXPECT_TRUE(executionObservation.candidate.published);
+        EXPECT_TRUE(executionObservation.candidate.executable);
+        EXPECT_EQ(executionObservation.candidate.owner, candidate->OwnerInstanceIdentity());
+        EXPECT_FALSE(executionObservation.active.published)
+            << "the staged successor owns execution while predecessor physical authority remains";
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system), candidate);
         const auto* const completedSdr =
             candidate->OutputGraph()->Publication().Current()
                 ? &*candidate->OutputGraph()->Publication().Current()
@@ -4493,12 +6450,97 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         ASSERT_NE(completedSdr, nullptr);
         ASSERT_EQ(completedSdr->videoSourceIdentity,
                   std::optional<VideoPictureIdentity>{switchPicture.identity});
+        ASSERT_TRUE(completedSdr->workTicket);
+        EXPECT_EQ(completedSdr->workTicket->source, switchPicture.identity);
+        EXPECT_EQ(completedSdr->workTicket->runtimeGeneration, candidate->Generation());
+        EXPECT_EQ(completedSdr->workTicket->presentationTargetGeneration,
+                  candidate->OutputPresentationTargetGeneration());
+        EXPECT_EQ(completedSdr->workTicket->presentationTargetIdentity,
+                  candidate->OutputPresentationTargetIdentity());
         EXPECT_EQ(completedSdr->realizationGeneration,
                   VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
 
-        const auto firstPresentation =
+        auto firstPresentation =
             WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
-        ASSERT_TRUE(firstPresentation);
+        // The initial PQ predecessor has an exact WSI image-use obligation. Resolve that
+        // already-submitted operation through the fixture's present-fence observation before
+        // waiting for controller quiescence; do not treat compositor feedback as Vulkan image
+        // release or waive the predecessor retirement gate.
+        state.presentFenceStatus = VK_SUCCESS;
+        const auto outputCurrentBeforeAuthorityProgress = [&] {
+          return candidate->OutputGraph() &&
+                 candidate->OutputGraph()->Publication().Current().has_value();
+        };
+        const bool outputWasCurrentBeforeAuthorityProgress =
+            outputCurrentBeforeAuthorityProgress();
+        const char* outputLostDuringAuthorityProgress = "NOT_LOST";
+        for (unsigned int pass = 0; pass < 64 && !firstPresentation; ++pass)
+        {
+          CompleteTimeline(state);
+          WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeStateBeforeRenderForTesting(
+              system);
+          if (outputWasCurrentBeforeAuthorityProgress &&
+              !outputCurrentBeforeAuthorityProgress())
+            outputLostDuringAuthorityProgress = "PROGRESS_RUNTIME_STATE_BEFORE_RENDER";
+          static_cast<void>(
+              WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system));
+          if (outputWasCurrentBeforeAuthorityProgress &&
+              !outputCurrentBeforeAuthorityProgress())
+            outputLostDuringAuthorityProgress = "PROGRESS_RUNTIME_CONTROLLER";
+          firstPresentation =
+              WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+        }
+        ASSERT_TRUE(firstPresentation)
+            << "no exact first-presentation authority after bounded owner progress; state="
+            << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                    ? static_cast<int>(
+                          *WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system))
+                    : -1)
+            << " admitted="
+            << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerAdmittedGeneration(system)
+            << " latest="
+            << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLatestRequestedGeneration(
+                   system)
+            << " current="
+            << (WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
+                    ? WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system)
+                          ->Generation()
+                    : 0)
+            << " staged="
+            << WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system)
+            << " stagedProgress="
+            << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).staged << '/'
+            << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).stale << '/'
+            << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).request << '/'
+            << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).scope << '/'
+            << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).correlation
+            << '/' << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).armed
+            << '/' << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system)
+                              .preparationIntent
+            << '/' << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system)
+                              .executionHandedOff
+            << '/' << WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system)
+                              .blockedOutputPlan
+            << " lastProgress="
+            << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
+                   system)
+            << " outputResolve="
+            << WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+            << " predecessorState=" << static_cast<int>(activeRuntime->State())
+            << " predecessorQuiescent=" << activeRuntime->IsLocallyQuiescent()
+            << " predecessorOwnership="
+            << activeRuntime->ObserveOutstandingOwnership().gui << '/'
+            << activeRuntime->ObserveOutstandingOwnership().video << '/'
+            << activeRuntime->ObserveOutstandingOwnership().composition << '/'
+            << activeRuntime->ObserveOutstandingOwnership().output << '/'
+            << activeRuntime->ObserveOutstandingOwnership().presentation
+            << " predecessorWsi=" << activeRuntime->HasOutstandingPresentationOwnership()
+            << " commandStatus="
+            << static_cast<int>(activeRuntime->Foundation()->Commands().ObserveShutdown().status)
+            << " commandAvailable="
+            << activeRuntime->Foundation()->Commands().ObserveShutdown().commandPoolAvailable
+            << " commandObligations="
+            << activeRuntime->Foundation()->Commands().ObserveShutdown().obligations.size();
         ASSERT_TRUE(firstPresentation->videoOutputActivationAuthority);
         EXPECT_EQ(firstPresentation->videoOutputActivationAuthority->intent.desiredMode,
                   VideoOutputMode::SDR);
@@ -4514,11 +6556,17 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         // settlement is covered by the dedicated Wayland tests; this fixture has no live native
         // ColorManager protocol object, so it does not claim to issue or settle that reservation.
         constexpr uint64_t sdrVideoFeedbackId = 9917;
+        unsigned int sdrVideoFeedbackRequests{};
         uint64_t associatedFeedback{};
         uint64_t associatedAuthority{};
         WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
             system,
-            [](bool requestFeedback, bool) { return requestFeedback ? sdrVideoFeedbackId : 0; },
+            [&sdrVideoFeedbackRequests](bool requestFeedback, bool) {
+              if (!requestFeedback)
+                return uint64_t{0};
+              ++sdrVideoFeedbackRequests;
+              return sdrVideoFeedbackId;
+            },
             [&associatedFeedback, &associatedAuthority, &firstPresentation](uint64_t id,
                                                                             uint64_t authority) {
               associatedFeedback = id;
@@ -4529,9 +6577,145 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             [](uint64_t id, uint64_t authority) { return id != 0 && authority != 0; },
             [](const auto&) { return false; }, [](const auto&) { return true; });
         WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(system, [] {});
+        ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                        IsPendingFirstPresentationAuthorityCurrent(system, *firstPresentation))
+            << "captured first-presentation authority was no longer current before PresentRender";
+        ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                         HasFirstPresentationBeenSubmitted(system));
+        ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                  candidate)
+            << "first-presentation candidate must already own execution authority";
+        auto* const presentationGraph = mutableCandidate->PresentationGraph();
+        auto* const waylandTarget = mutableCandidate->WaylandTarget();
+        auto* const foundation = mutableCandidate->Foundation();
+        const bool publicationCurrent =
+            mutableCandidate->OutputGraph() &&
+            mutableCandidate->OutputGraph()->Publication().Current().has_value();
+        VulkanSdrPresentationBlocker sdrBlocker = VulkanSdrPresentationBlocker::OTHER_RETURN;
+        VulkanSdrWaylandPresentationRequest sdrRequest;
+        if (presentationGraph && waylandTarget && foundation &&
+            waylandTarget->Target().IsReady() && mutableCandidate->OutputGraph() &&
+            publicationCurrent)
+        {
+          const auto& nativeTarget = waylandTarget->Target().Identity();
+          sdrRequest.publication = &mutableCandidate->OutputGraph()->Publication();
+          sdrRequest.targetIdentity = mutableCandidate->OutputPresentationTargetIdentity();
+          sdrRequest.targetGeneration =
+              KODI::VIDEO::PresentationTargetGeneration{nativeTarget.presentationGeneration};
+          sdrRequest.geometry = waylandTarget->Geometry();
+          sdrRequest.surfaceIdentity = nativeTarget.surface;
+          sdrRequest.drawableGeneration = nativeTarget.drawable;
+          sdrRequest.realization = waylandTarget->Realization();
+          sdrRequest.executionContext = foundation->Device().ExecutionContext();
+          sdrRequest.realizationGeneration = mutableCandidate->RealizationGeneration();
+          sdrRequest.presentationFeedbackId = sdrVideoFeedbackId;
+          sdrBlocker =
+              KODI::RENDERING::VULKAN::TEST::
+                  VulkanSdrWaylandPresentationCoordinatorTestAccess::ValidateRequest(
+                      presentationGraph->Coordinator(), sdrRequest);
+        }
         const auto presentsBefore = state.presents;
-        system.PresentRender(true, false);
-        ASSERT_EQ(state.presents, presentsBefore + 1);
+        const auto acquisitionsBefore = state.acquisitions;
+        const auto submissionsBefore = state.submissions.size();
+        // Realization deliberately retires the candidate's pre-presentation output because it
+        // was produced against the unrealized target contract. Exercise the normal owner frame
+        // between callback admission and PresentRender so the candidate composes a fresh output
+        // for its realized WSI target before the exact first-presentation attempt.
+        WaylandVulkanOutputRealizationTestAccess::UseProductionBaseRenderForTesting(system);
+        for (unsigned int pass = 0; pass < 32 && state.presents == presentsBefore; ++pass)
+        {
+          if (!system.PrepareRenderFrame())
+            continue;
+          if (system.BeginRender())
+          {
+            CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
+                renderManager);
+            RenderFrame(renderManager, false);
+            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            ASSERT_TRUE(system.EndRender());
+          }
+          CompleteTimeline(state);
+          system.PresentRender(true, false);
+        }
+        if (state.presents != presentsBefore + 1)
+        {
+          const auto firstPtaAfterAttempt = system.GetPresentationTargetAuthority().Snapshot();
+          ADD_FAILURE()
+              << "the exact staged candidate output must reach native WSI submission; FPA="
+              << static_cast<int>(WaylandVulkanOutputRealizationTestAccess::
+                                      FirstPresentationAttemptStatus(system))
+              << " currentRuntime="
+              << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                      ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                            ->OwnerInstanceIdentity().value
+                      : 0)
+              << '/' << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                             ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(
+                                   system)->Generation()
+                             : 0)
+              << " feedbackRequests=" << sdrVideoFeedbackRequests
+              << " associated=" << associatedFeedback << '/' << associatedAuthority
+              << " authorityCurrent="
+              << WaylandVulkanOutputRealizationTestAccess::
+                     IsPendingFirstPresentationAuthorityCurrent(system, *firstPresentation)
+              << " active="
+              << (firstPtaAfterAttempt.active
+                      ? firstPtaAfterAttempt.active->generation.value
+                      : 0)
+              << '/' << (firstPtaAfterAttempt.active
+                             ? firstPtaAfterAttempt.active->identity.drawable.value
+                             : 0)
+              << " preparing="
+              << (firstPtaAfterAttempt.preparing
+                      ? firstPtaAfterAttempt.preparing->generation.value
+                      : 0)
+              << '/' << (firstPtaAfterAttempt.preparing
+                             ? firstPtaAfterAttempt.preparing->identity.drawable.value
+                             : 0)
+              << " outputResolve="
+              << WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system)
+              << ':' << WaylandVulkanOutputRealizationTestAccess::
+                             LastOutputResolveFailureDetail(system)
+              << " targetReady="
+              << (candidate->WaylandTarget() && candidate->WaylandTarget()->Target().IsReady())
+              << " sdrBlocker=" << static_cast<unsigned int>(sdrBlocker)
+              << " outputCurrentBeforeAuthorityProgress="
+              << outputWasCurrentBeforeAuthorityProgress
+              << " outputLostDuringAuthorityProgress="
+              << outputLostDuringAuthorityProgress
+              << " preflightObjects=" << (presentationGraph != nullptr) << '/'
+              << (waylandTarget != nullptr) << '/' << (foundation != nullptr) << '/'
+              << (waylandTarget && waylandTarget->Target().IsReady()) << '/'
+              << publicationCurrent
+              << " requestRealization=" << sdrRequest.realizationGeneration
+              << " outputRealization="
+              << (sdrRequest.publication && sdrRequest.publication->Current()
+                      ? sdrRequest.publication->Current()->realizationGeneration
+                      : 0)
+              << " fakeStateBound=" << (VTEST::g_nativeGraphState == &state)
+              << " acquireDelta=" << (state.acquisitions - acquisitionsBefore)
+              << " submitDelta=" << (state.submissions.size() - submissionsBefore)
+              << " candidatePresentPending="
+              << (mutableCandidate->PresentationGraph() &&
+                  mutableCandidate->PresentationGraph()->Coordinator().IsPending())
+              << " candidatePresentationGraph="
+              << (mutableCandidate->PresentationGraph() != nullptr)
+              << " pqReadinessGraph=" << (mutableCandidate->PqPresentationGraph() != nullptr)
+              << " candidateTarget=" << candidate->OutputPresentationTargetGeneration()
+              << '/' << candidate->OutputPresentationTargetIdentity().surface.generation
+              << ':' << candidate->OutputPresentationTargetIdentity().drawable.value
+              << " nativeTarget="
+              << (candidate->WaylandTarget() && candidate->WaylandTarget()->Target().IsReady()
+                      ? candidate->WaylandTarget()->Target().Identity().presentationGeneration
+                      : 0)
+              << '/' << (candidate->WaylandTarget() && candidate->WaylandTarget()->Target().IsReady()
+                             ? candidate->WaylandTarget()->Target().Identity().surface.generation
+                             : 0)
+              << ':' << (candidate->WaylandTarget() && candidate->WaylandTarget()->Target().IsReady()
+                             ? candidate->WaylandTarget()->Target().Identity().drawable.value
+                             : 0);
+          return;
+        }
         EXPECT_EQ(associatedFeedback, sdrVideoFeedbackId);
         EXPECT_EQ(associatedAuthority, firstPresentation->feedbackProvenanceIdentity);
         EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->identity.output
@@ -4545,6 +6729,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                      16666667, 1});
         WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
         ASSERT_TRUE(system.BeginRender());
+        CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
+            renderManager);
+        RenderFrame(renderManager, false);
+        CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
         ASSERT_TRUE(system.EndRender());
         const auto promotedPta = system.GetPresentationTargetAuthority().Snapshot();
         ASSERT_TRUE(promotedPta.active);
@@ -4557,52 +6745,825 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system),
                   VulkanRuntimeGenerationController::FirstPresentationOutcome::PRESENTED);
 
-        for (unsigned int pass = 0; pass < 32; ++pass)
-        {
-          const auto* output = candidate->OutputGraph()->Publication().Current()
-                                   ? &*candidate->OutputGraph()->Publication().Current()
-                                   : nullptr;
-          if (output && output->realizationGeneration !=
-                            VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION)
-            break;
-          CompleteTimeline(state);
-          if (system.BeginRender())
-          {
-            ASSERT_TRUE(system.EndRender());
-          }
-        }
         ASSERT_NE(candidate->RealizationGeneration(), 0U)
             << "physical promotion must have installed the real candidate swapchain generation";
         const auto* const realizedSdr = candidate->OutputGraph()->Publication().Current()
                                            ? &*candidate->OutputGraph()->Publication().Current()
                                            : nullptr;
-        ASSERT_NE(realizedSdr, nullptr)
-            << "candidate output publication must resume after the pre-presentation publication "
-               "is retired";
-        EXPECT_EQ(realizedSdr->realizationGeneration, candidate->RealizationGeneration());
-        EXPECT_NE(realizedSdr->realizationGeneration,
-                  VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
+        if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+        {
+          const auto activeVideo = renderManager.GetVideoPresentationInfo();
+          ASSERT_TRUE(activeVideo.IsCurrent());
+          ASSERT_EQ(activeVideo.identity, switchPicture.identity);
+          ASSERT_TRUE(activeVideo.workTicket);
+          ASSERT_TRUE(renderManager.ValidateVideoPresentationWorkTicket(*activeVideo.workTicket));
+          if (realizedSdr)
+          {
+            EXPECT_EQ(realizedSdr->videoSourceIdentity,
+                      std::optional{switchPicture.identity});
+            EXPECT_EQ(realizedSdr->view.handle.targetGeneration,
+                      candidate->OutputPresentationTargetGeneration());
+          }
+        }
+        else
+        {
+          ASSERT_NE(realizedSdr, nullptr)
+              << "candidate output publication must resume after pre-presentation retirement";
+          EXPECT_EQ(realizedSdr->realizationGeneration, candidate->RealizationGeneration());
+          EXPECT_NE(realizedSdr->realizationGeneration,
+                    VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
+        }
 
-        // Owner progression retires the PQ predecessor only after its exact outstanding owner
-        // work is terminal. Keep the currently promoted SDR runtime live through this check.
+        auto* const initialPqRetiringRuntime =
+            WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+        ASSERT_NE(initialPqRetiringRuntime, nullptr);
+        const auto completeExactPqWsiReleases = [&]() {
+          auto* const wayland = initialPqRetiringRuntime->WaylandTarget();
+          if (!wayland)
+            return true;
+          auto* const target = &wayland->Target();
+          auto* const swapchain = target->Swapchain();
+          auto* const lifecycle = target->Lifecycle();
+          if (!target->IsReady() || !swapchain->IsValid())
+          {
+            // A target that never acquired a swapchain image has no presentation-engine use to
+            // release. Preserve fail-closed behaviour if its lifecycle nevertheless retains an
+            // exact outstanding presentation obligation.
+            return !lifecycle->HasOutstandingPresentationOwnership();
+          }
+          for (uint32_t imageIndex = 0; imageIndex < swapchain->ImageCount(); ++imageIndex)
+          {
+            const auto* const record = lifecycle->Record(imageIndex);
+            if (!record || !record->presentOperation ||
+                !record->presentOperation->releaseFenceRequired)
+              continue;
+            const auto identity = record->presentOperation->identity;
+            auto release = swapchain->PollPresentRelease(identity);
+            if (release == VulkanWaylandPresentReleaseStatus::PENDING)
+            {
+              const auto fence = std::find_if(
+                  state.presentFences.rbegin(), state.presentFences.rend(),
+                  [swapchain, imageIndex](const auto& present) {
+                    return present.swapchain == swapchain->Swapchain() &&
+                           present.imageIndex == imageIndex;
+                  });
+              if (fence == state.presentFences.rend())
+                return false;
+              state.presentFenceStatusByFence.emplace_back(fence->fence, VK_SUCCESS);
+              release = swapchain->PollPresentRelease(identity);
+            }
+            if (release != VulkanWaylandPresentReleaseStatus::RELEASED)
+              return false;
+          }
+          // No release fence is required when this exact swapchain has no submitted present
+          // image. ReleaseRetiredWaylandTarget still validates every acquired/submitted image.
+          return true;
+        };
+        EXPECT_TRUE(completeExactPqWsiReleases())
+            << "retiring the PQ owner requires release of its exact submitted Wayland image; "
+               "timeline completion alone is not WSI image-release evidence";
+        auto initialPqRetirement =
+            KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::PENDING;
         for (unsigned int pass = 0;
-             pass < 32 &&
-             WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+             pass < 16 && initialPqRetirement !=
+                              KODI::RENDERING::VULKAN::VulkanRuntimeRetiredResourcesProgress::COMPLETE;
              ++pass)
         {
           CompleteTimeline(state);
-          if (system.BeginRender())
-          {
-            ASSERT_TRUE(system.EndRender());
-          }
+          descriptionHarness->executor->Drain();
+          WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+          initialPqRetirement =
+              WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system);
         }
+        const auto retainedPqOwnership =
+            WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorOwnership(system);
+        auto* const retainedPqWayland = initialPqRetiringRuntime->WaylandTarget();
+        auto* const retainedPqTarget = retainedPqWayland ? &retainedPqWayland->Target() : nullptr;
+        auto* const retainedPqSwapchain =
+            retainedPqTarget && retainedPqTarget->IsReady() ? retainedPqTarget->Swapchain() : nullptr;
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
-                  nullptr);
-        EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->generation,
-                  firstPresentation->candidateTarget.generation);
+                  nullptr)
+            << "the previous PQ runtime must pass its normal exact-resource retirement path "
+               "before the geometry successor is staged; retirement="
+            << static_cast<int>(initialPqRetirement) << " owner="
+            << retainedPqOwnership[0] << '/' << retainedPqOwnership[1]
+            << " state=" << retainedPqOwnership[2] << " target=" << retainedPqOwnership[3]
+            << " requiredByPta=" << retainedPqOwnership[4]
+            << " resourcesTerminal=" << retainedPqOwnership[5]
+            << " refs=" << retainedPqOwnership[6] << '/' << retainedPqOwnership[7] << '/'
+            << retainedPqOwnership[8] << '/' << retainedPqOwnership[9] << '/'
+            << retainedPqOwnership[10] << " quiescent=" << retainedPqOwnership[11] << '/'
+            << retainedPqOwnership[12] << " targetReady="
+            << (retainedPqTarget && retainedPqTarget->IsReady()) << " swapchainValid="
+            << (retainedPqSwapchain && retainedPqSwapchain->IsValid()) << " destroyable="
+            << (retainedPqTarget && retainedPqTarget->CanDestroyForDestructiveActivation())
+            << " outputOutstanding="
+            << (initialPqRetiringRuntime->OutputGraph() &&
+                initialPqRetiringRuntime->OutputGraph()->HasOutstandingOwnership())
+            << " pqOutputOutstanding="
+            << (initialPqRetiringRuntime->PqOutputGraph() &&
+                initialPqRetiringRuntime->PqOutputGraph()->HasOutstandingOwnership())
+            << " pqPresentOutstanding="
+            << (initialPqRetiringRuntime->PqPresentationGraph() &&
+                initialPqRetiringRuntime->PqPresentationGraph()->HasOutstandingOwnership());
+        EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->generation.value,
+                  firstPresentation->candidateTarget.generation.value);
 
-        // Do not inspect the retired predecessor again: the production owner has completed its
-        // lifetime, and the assertions below are for the unpromoted-candidate negative controls.
+        if (scenario.firstPresentation.qualifySdrVideoGuiGeometryReplacementPresentation ||
+            scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation ||
+            scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+        {
+          const auto geometrySourceIdentity = switchPicture.identity;
+          if (observations)
+            observations->drawableGeometryBranchEntered = true;
+          WaylandVulkanOutputRealizationTestAccess::DrainRuntimeWaylandStateForTesting(system);
+          // The first VIDEO_GUI promotion can leave its exact predecessor PTA target in
+          // RETIRING until the normal retirement owner observes all four resource classes.
+          // The live A5 state had no retiring target, so settle that lifecycle before starting
+          // the drawable-only successor sequence.
+          WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+          const auto beforeGeometryChange = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(beforeGeometryChange.active);
+          ASSERT_FALSE(beforeGeometryChange.preparing)
+              << "the geometry replacement starts from a settled active VIDEO_GUI target";
+          const auto activeOutputPolicy = candidate->OutputPolicy();
+          ASSERT_TRUE(activeOutputPolicy);
+          EXPECT_EQ(activeOutputPolicy->encoding, OutputSurfaceEncoding::SDR);
+          EXPECT_EQ(activeOutputPolicy->outputPrimaries, OutputColorPrimaries::BT709);
+          ASSERT_EQ(beforeGeometryChange.active->generation.value,
+                    candidate->OutputPresentationTargetGeneration());
+          ASSERT_EQ(beforeGeometryChange.active->identity,
+                    candidate->OutputPresentationTargetIdentity());
+          ASSERT_EQ(beforeGeometryChange.active->identity.drawable.value,
+                    scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor
+                        ? 3U
+                        : 1U);
+          EXPECT_EQ(beforeGeometryChange.active->identity.output.surfaceEncoding,
+                    OutputSurfaceEncoding::SDR);
+          const auto activeEnvironment = candidate->OutputEnvironment();
+          const auto publishedBeforeGeometry =
+              system.GetVideoColorPolicyAuthority().GetPublished();
+          ASSERT_TRUE(activeEnvironment);
+          ASSERT_TRUE(publishedBeforeGeometry);
+          ASSERT_TRUE(publishedBeforeGeometry->hasOutputEnvironment);
+          ASSERT_EQ(activeEnvironment->Identity(),
+                    publishedBeforeGeometry->outputEnvironment.Identity())
+              << "this is a drawable-only replacement, not an output-environment transition";
+          ASSERT_TRUE(candidate->OutputGraph());
+          ASSERT_NE(completedSdr, nullptr);
+          if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+          {
+            EXPECT_FALSE(candidate->OutputGraph()->Publication().Current())
+                << "physical promotion realized a new swapchain and retired the exact "
+                   "pre-presentation output; the VIDEO_GUI owner and retained source intent "
+                   "remain active independently";
+          }
+          else
+          {
+            ASSERT_TRUE(candidate->OutputGraph()->Publication().Current());
+          }
+          const auto predecessorGeometry = nativeSnapshot.geometry;
+          auto geometry = predecessorGeometry;
+          geometry.configuredExtent = {4096, 2160};
+          geometry.logicalSurfaceExtent = {4096, 2160};
+          geometry.drawableExtent = {4096, 2160};
+          ASSERT_TRUE(predecessorGeometry.generation);
+          ASSERT_TRUE(predecessorGeometry.drawableGeneration);
+          geometry.generation = KODI::WINDOWING::PresentationGeneration{
+              predecessorGeometry.generation->value + 1};
+          geometry.drawableGeneration = KODI::WINDOWING::PresentationDrawableGeneration{
+              predecessorGeometry.drawableGeneration->value + 1};
+          ASSERT_TRUE(geometry.IsValid());
+          nativeSnapshot.geometry = geometry;
+          nativeSnapshot.drawableGeneration = *geometry.drawableGeneration;
+          nativeSnapshot.guiExtent = {4096, 2160};
+          state.surfaceExtent = {4096, 2160};
+          state.draw.maxImageExtent = {4096, 2160, 1};
+          if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+            renderGraphicsContext.SetViewWindow(0.0F, 0.0F, 4096.0F, 2160.0F);
+          WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+              system, nativeSnapshot.surfaceIdentity, predecessorGeometry);
+          WaylandVulkanOutputRealizationTestAccess::UpdateNativeRuntimeSnapshotForTesting(
+              system, nativeSnapshot);
+          const auto publishedAfterGeometry =
+              system.GetVideoColorPolicyAuthority().GetPublished();
+          ASSERT_TRUE(publishedAfterGeometry);
+          ASSERT_TRUE(publishedAfterGeometry->hasOutputEnvironment);
+          ASSERT_EQ(activeEnvironment->Identity(),
+                    publishedAfterGeometry->outputEnvironment.Identity())
+              << "a drawable generation change must not be mistaken for changed colour facts";
+
+          const auto currentPreparation =
+              CTestVulkanNativeTransportAccess::LastVideoOutputPreparationRequest(renderManager);
+          ASSERT_TRUE(currentPreparation);
+          ASSERT_EQ(currentPreparation->sourceIdentity, geometrySourceIdentity)
+              << "the drawable transition retains the exact currently selected decoded picture";
+          ASSERT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(*currentPreparation));
+          if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+          {
+            ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system), nullptr)
+                << "the physical geometry path starts before a successor runtime exists";
+            const auto retainedRecipe =
+                WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+            ASSERT_TRUE(retainedRecipe.videoOutputPreparationIntent);
+            EXPECT_EQ(retainedRecipe.outputTransitionCorrelation,
+                      candidate->OutputTransitionProvenance())
+                << "the retained owner recipe must preserve the promoted runtime's historical "
+                   "transition identity until a later owner recipe replaces it";
+            EXPECT_TRUE(retainedRecipe.outputTransitionCorrelation)
+                << "the geometry fixture must exercise a committed VIDEO_GUI historical "
+                   "correlation if that is the live retained-owner state";
+            EXPECT_EQ(retainedRecipe.videoOutputPreparationIntent
+                          ->presentationTargetGeneration,
+                      beforeGeometryChange.active->generation)
+                << "the active VIDEO_GUI preparation still names its exact predecessor";
+            EXPECT_EQ(retainedRecipe.videoOutputPreparationIntent
+                          ->presentationTargetIdentity,
+                      beforeGeometryChange.active->identity);
+
+            // The live Wayland resize calculates the fullscreen extents, advances geometry and
+            // drawable generations, then calls the virtual PTA publisher. This headless fixture
+            // has no compositor-backed CWindowDecorator, so provide the exact fullscreen
+            // geometry that CalculateSizes produces and exercise the same production publisher
+            // which nominates the new PTA target and requalifies the retained preparation.
+            WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+                system, nativeSnapshot.surfaceIdentity, geometry);
+            ASSERT_EQ(
+                WaylandVulkanOutputRealizationTestAccess::PublishGuiPresentationTargetForTesting(
+                    system, nativeSnapshot.surfaceIdentity, geometry.drawableGeneration, false),
+                KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED);
+            const auto staleRecipe = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+            ASSERT_TRUE(staleRecipe.videoOutputPreparationIntent);
+            const auto geometryPta = system.GetPresentationTargetAuthority().Snapshot();
+            ASSERT_TRUE(geometryPta.preparing);
+            if (staleRecipe.videoOutputPreparationIntent->presentationTargetGeneration !=
+                geometryPta.preparing->generation)
+            {
+              const WaylandNativeSurfaceSnapshot geometrySurface{
+                  nativeSnapshot.display, nativeSnapshot.surface, nativeSnapshot.surfaceIdentity,
+                  geometry, std::nullopt, 0};
+              const auto staleResolution =
+                  WaylandVulkanOutputRealizationTestAccess::BuildOutputRealizationInput(
+                      system, *const_cast<VulkanRuntimeBundle*>(candidate), geometrySurface,
+                      staleRecipe.videoOutputPreparationIntent,
+                      staleRecipe.runtimeOutputRequest);
+              EXPECT_FALSE(staleResolution);
+              EXPECT_STREQ(
+                  WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system),
+                  "native_sdr_video_candidate_target_generation_mismatch");
+            }
+          }
+          else
+          {
+            ASSERT_TRUE(system.OnVideoOutputPreparationRequested(*currentPreparation));
+            WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(
+                system);
+          }
+
+          const auto afterGeometryRequest = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(afterGeometryRequest.preparing)
+              << "a same-domain VIDEO_GUI request for a new physical drawable must nominate an "
+                 "exact successor target while retaining the current ACTIVE target";
+          EXPECT_EQ(afterGeometryRequest.preparing->identity.surface,
+                    nativeSnapshot.surfaceIdentity);
+          ASSERT_TRUE(predecessorGeometry.drawableGeneration);
+          EXPECT_EQ(afterGeometryRequest.preparing->identity.drawable.value,
+                    predecessorGeometry.drawableGeneration->value + 1);
+          EXPECT_EQ(afterGeometryRequest.preparing->identity.output.surfaceEncoding,
+                    OutputSurfaceEncoding::SDR);
+          auto desiredGeometryRecipe =
+              WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+          ASSERT_TRUE(desiredGeometryRecipe.videoRequest)
+              << "the retained successor must remain a video runtime request";
+          ASSERT_TRUE(desiredGeometryRecipe.runtimeOutputRequest);
+          EXPECT_EQ(desiredGeometryRecipe.runtimeOutputRequest->participants,
+                    RuntimeOutputParticipants::VIDEO_GUI);
+          EXPECT_EQ(desiredGeometryRecipe.outputEnvironment.Identity(),
+                    activeEnvironment->Identity())
+              << "the case changes drawable geometry only, not output environment";
+          ASSERT_TRUE(desiredGeometryRecipe.videoOutputPreparationIntent)
+              << "the retained picture's preparation must publish an exact successor recipe";
+          if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+          {
+            EXPECT_FALSE(desiredGeometryRecipe.outputTransitionCorrelation)
+                << "the completed predecessor correlation is history; the new candidate must "
+                   "receive its own correlation through exact output authorization";
+          }
+          else
+          {
+            ASSERT_TRUE(desiredGeometryRecipe.outputTransitionCorrelation)
+                << "SDR VIDEO_GUI geometry replacement must use a correlated output transition";
+            EXPECT_TRUE(desiredGeometryRecipe.outputTransitionCorrelation->IsValid());
+          }
+          EXPECT_EQ(desiredGeometryRecipe.videoOutputPreparationIntent->sourceIdentity,
+                    geometrySourceIdentity);
+          EXPECT_EQ(desiredGeometryRecipe.videoOutputPreparationIntent
+                        ->presentationTargetGeneration,
+                    afterGeometryRequest.preparing->generation);
+          EXPECT_EQ(desiredGeometryRecipe.videoOutputPreparationIntent
+                        ->presentationTargetIdentity,
+                    afterGeometryRequest.preparing->identity);
+          const auto rejectsGeometryAuthority = [&](auto mutate, const char* label) {
+            auto invalidRecipe = desiredGeometryRecipe;
+            mutate(invalidRecipe);
+            EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+                system, *candidate, invalidRecipe, nativeSnapshot))
+                << label;
+          };
+          rejectsGeometryAuthority(
+              [&](auto& recipe) {
+                recipe.videoOutputPreparationIntent->presentationTargetGeneration =
+                    beforeGeometryChange.active->generation;
+                recipe.videoOutputPreparationIntent->presentationTargetIdentity =
+                    beforeGeometryChange.active->identity;
+              },
+              "the old ACTIVE runtime target cannot authorize the new drawable successor");
+          rejectsGeometryAuthority(
+              [](auto& recipe) {
+                recipe.videoOutputPreparationIntent->presentationTargetIdentity.drawable =
+                    KODI::WINDOWING::PresentationDrawableGeneration{1};
+              },
+              "a successor request with the old drawable generation must fail closed");
+          rejectsGeometryAuthority(
+              [](auto& recipe) { ++recipe.videoOutputPreparationIntent->sourceIdentity.epoch; },
+              "a different picture epoch cannot borrow the retained source authority");
+          rejectsGeometryAuthority(
+              [](auto& recipe) {
+                ++recipe.videoOutputPreparationIntent->sourceIdentity.timelineGeneration;
+              },
+              "a different playback timeline cannot borrow the retained source authority");
+          rejectsGeometryAuthority(
+              [](auto& recipe) {
+                ++recipe.videoOutputPreparationIntent->rendererExecutionGeneration;
+              },
+              "stale renderer execution authority cannot prepare the geometry successor");
+          if (desiredGeometryRecipe.outputTransitionCorrelation)
+            rejectsGeometryAuthority(
+                [](auto& recipe) { ++recipe.outputTransitionCorrelation->transitionGeneration; },
+                "an unrelated output-transition correlation cannot prepare the successor");
+          ASSERT_TRUE(
+              WaylandVulkanOutputRealizationTestAccess::CanPrepareDesiredRecipeBesideCurrentRuntime(
+                  system))
+              << "same-domain SDR VIDEO_GUI geometry replacement must pass the active-runtime "
+                 "successor gate before candidate build or output binding; reason="
+              << WaylandVulkanOutputRealizationTestAccess::LastSuccessorGateReason(system);
+          if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+          {
+            EXPECT_EQ(desiredGeometryRecipe.videoOutputPreparationIntent
+                          ->presentationTargetGeneration,
+                      afterGeometryRequest.preparing->generation);
+            EXPECT_EQ(desiredGeometryRecipe.videoOutputPreparationIntent
+                          ->presentationTargetIdentity,
+                      afterGeometryRequest.preparing->identity)
+                << "the production publication callback must transfer the exact preparation "
+                   "identity before candidate resolution";
+          }
+          auto geometryProgress = VulkanRuntimeGenerationProgress::WAITING;
+          for (unsigned int pass = 0;
+               pass < 16 &&
+               !WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+               ++pass)
+          {
+            geometryProgress =
+                WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+          }
+          const auto* const geometrySuccessor =
+              WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+          ASSERT_NE(geometrySuccessor, nullptr)
+              << "the accepted geometry recipe must build an independent VIDEO_GUI successor; "
+                 "controller reason="
+              << WaylandVulkanOutputRealizationTestAccess::
+                     RuntimeControllerLastProgressFailureReason(system)
+              << " progress=" << static_cast<int>(geometryProgress)
+              << " state="
+              << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                      ? static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::
+                                             RuntimeControllerState(system))
+                      : -1)
+              << " latest="
+              << WaylandVulkanOutputRealizationTestAccess::
+                     RuntimeControllerLatestRequestedGeneration(system)
+              << " stagedPreparation="
+              << WaylandVulkanOutputRealizationTestAccess::
+                     StagedPreparationObservation(system).has_value();
+          EXPECT_NE(geometrySuccessor->OwnerInstanceIdentity(), candidate->OwnerInstanceIdentity());
+          EXPECT_NE((KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+                        geometrySuccessor->OwnerInstanceIdentity(), geometrySuccessor->Generation()}),
+                    (KODI::VIDEO::PhysicalActivationRuntimeIdentity{
+                        candidate->OwnerInstanceIdentity(), candidate->Generation()}));
+          ASSERT_NE(geometrySuccessor->VideoGraph(), nullptr);
+          EXPECT_EQ(geometrySuccessor->OutputPresentationTargetGeneration(),
+                    afterGeometryRequest.preparing->generation.value);
+          EXPECT_EQ(geometrySuccessor->OutputPresentationTargetIdentity(),
+                    afterGeometryRequest.preparing->identity);
+          EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::RuntimeMatchesPresentationTarget(
+              system, *geometrySuccessor, *afterGeometryRequest.preparing));
+          if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+          {
+            const WaylandNativeSurfaceSnapshot geometrySurface{
+                nativeSnapshot.display, nativeSnapshot.surface, nativeSnapshot.surfaceIdentity,
+                geometry, std::nullopt, 0};
+            auto* const mutableSuccessor = const_cast<VulkanRuntimeBundle*>(geometrySuccessor);
+            const auto resolved =
+                WaylandVulkanOutputRealizationTestAccess::BuildOutputRealizationInput(
+                    system, *mutableSuccessor, geometrySurface,
+                    desiredGeometryRecipe.videoOutputPreparationIntent,
+                    desiredGeometryRecipe.runtimeOutputRequest);
+            ASSERT_TRUE(resolved)
+                << "the staged successor must resolve using its exact PTA-qualified preparation; "
+                   "reason="
+                << WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(
+                       system);
+            EXPECT_EQ(resolved->presentationGeneration,
+                      afterGeometryRequest.preparing->generation.value);
+            EXPECT_EQ(resolved->presentationTargetIdentity,
+                      afterGeometryRequest.preparing->identity);
+            EXPECT_EQ(mutableSuccessor->OutputPresentationTargetGeneration(),
+                      resolved->presentationGeneration);
+            EXPECT_EQ(mutableSuccessor->OutputPresentationTargetIdentity(),
+                      resolved->presentationTargetIdentity);
+            if (observations)
+              observations->sdrVideoGuiDrawableSuccessorStaged = true;
+            // This fixture proves the controller gate, retained-intent requalification, exact
+            // candidate target binding and output resolver. A candidate work ticket is created
+            // only after its execution route is published; submitting a fresh picture here
+            // would require modeling that separate publication lifecycle and must not be
+            // mistaken for physical successor execution or presentation qualification.
+            return;
+          }
+          auto* const mutableGeometrySuccessor =
+              const_cast<VulkanRuntimeBundle*>(geometrySuccessor);
+          const auto retainedVideoInfo = renderManager.GetVideoPresentationInfo();
+          ASSERT_TRUE(retainedVideoInfo.IsCurrent());
+          ASSERT_EQ(retainedVideoInfo.identity, geometrySourceIdentity);
+          ASSERT_TRUE(retainedVideoInfo.workTicket);
+          EXPECT_TRUE(renderManager.ValidateVideoPresentationWorkTicket(
+              *retainedVideoInfo.workTicket));
+          const auto retainedFrameAuthorization =
+              CTestVulkanNativeTransportAccess::CandidateFrameAuthorizationForTesting(
+                  renderManager, retainedVideoInfo.handle);
+          ASSERT_TRUE(retainedFrameAuthorization);
+          EXPECT_EQ(retainedFrameAuthorization->frameIdentity, geometrySourceIdentity);
+          EXPECT_EQ(retainedFrameAuthorization->executionBinding.owner,
+                    candidate->OwnerInstanceIdentity())
+              << "the existing decoded picture keeps the immutable execution binding under which "
+                 "it was admitted; geometry requalification must not rewrite that ticket or "
+                 "borrow its predecessor GPU target";
+          EXPECT_EQ(retainedFrameAuthorization->executionBinding.runtimeGeneration,
+                    candidate->Generation());
+
+          // The active frame's original producer lease is bound to owner 2 and cannot be
+          // relabelled as owner 3 work. Model the next normally decoded picture while the exact
+          // PTA-5 candidate is executable: ordinary RenderManager admission must issue a new
+          // owner-3 ticket and the candidate's own producer graph must publish its own target.
+          KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::SetSoftwareImporter(
+              *mutableGeometrySuccessor->VideoGraph(),
+              std::make_unique<Hdr10TestSourceImporter>());
+          VideoPicture geometrySuccessorPicture;
+          geometrySuccessorPicture.SetParams(switchPicture);
+          ++geometrySuccessorPicture.identity.sequence;
+          geometrySuccessorPicture.sourcePacketSequence =
+              geometrySuccessorPicture.identity.sequence;
+          geometrySuccessorPicture.sourceContributorIdentity = {
+              geometrySuccessorPicture.identity.sequence,
+              geometrySuccessorPicture.identity.timelineGeneration};
+          geometrySuccessorPicture.pts = std::max(
+              switchPicture.pts, clock.GetTimingSnapshot(false).mediaTime);
+          const auto geometrySuccessorPolicy =
+              renderManager.ResolveColorPolicy(geometrySuccessorPicture);
+          ASSERT_EQ(geometrySuccessorPolicy.desiredOutput.encoding,
+                    OutputEncoding::SDR_BT709);
+          const auto geometryExecutionAuthority =
+              WaylandVulkanOutputRealizationTestAccess::RuntimeExecutionAuthority(system);
+          ASSERT_NE(geometryExecutionAuthority, nullptr);
+          auto geometryExecutionRoutes = geometryExecutionAuthority->ObserveExecutionForOutput(
+              geometrySuccessorPolicy.desiredOutput);
+          for (unsigned int pass = 0;
+               pass < 16 && !geometryExecutionRoutes.candidate.published &&
+               geometryExecutionRoutes.active.owner !=
+                   geometrySuccessor->OwnerInstanceIdentity();
+               ++pass)
+          {
+            static_cast<void>(WaylandVulkanOutputRealizationTestAccess::
+                                  ProgressRuntimeController(system));
+            geometryExecutionRoutes = geometryExecutionAuthority->ObserveExecutionForOutput(
+                geometrySuccessorPolicy.desiredOutput);
+          }
+          ASSERT_TRUE(geometryExecutionRoutes.candidate.published ||
+                      geometryExecutionRoutes.active.owner ==
+                          geometrySuccessor->OwnerInstanceIdentity())
+              << "successor must become an exact execution route before its first normal frame; "
+                 "candidatePublished="
+              << geometryExecutionRoutes.candidate.published
+              << " candidateExecutable=" << geometryExecutionRoutes.candidate.executable
+              << " candidateBlock="
+              << static_cast<int>(geometryExecutionRoutes.candidate.blockReason)
+              << " activeOwner=" << geometryExecutionRoutes.active.owner.value
+              << " successorOwner=" << geometrySuccessor->OwnerInstanceIdentity().value;
+          renderManager.PublishQualifiedRuntimeContentRequirement(
+              geometrySuccessorPicture, geometrySuccessorPolicy);
+          CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
+              renderManager, geometrySuccessorPicture, 59.94F);
+          const auto geometrySuccessorReservation =
+              renderManager.ReservePresentation(geometrySuccessorPicture.identity);
+          ASSERT_TRUE(geometrySuccessorReservation);
+          const auto geometrySuccessorSubmission = renderManager.AddVideoPicture(
+              geometrySuccessorPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+              CRenderManager::PresentationRequestType::NORMAL,
+              *geometrySuccessorReservation, geometrySuccessorPolicy);
+          ASSERT_EQ(geometrySuccessorSubmission.result,
+                    CRenderManager::PictureSubmissionResult::ACCEPTED)
+              << "the next decoded frame must enter through normal exact candidate admission";
+          // Finish the current selected picture through RenderManager's draw path, then let its
+          // normal player FrameMove apply the queued due picture. No current/queue slot is
+          // rewritten by the test.
+          CScopedVulkanTestProcessThread renderOwnerThread;
+          for (unsigned int pass = 0; pass < 4; ++pass)
+          {
+            const auto current = renderManager.GetVideoPresentationInfo();
+            if (current.IsCurrent() && current.identity == geometrySuccessorPicture.identity)
+              break;
+            RenderFrame(renderManager, false);
+            renderManager.FrameMove();
+          }
+          const auto successorVideoInfo = renderManager.GetVideoPresentationInfo();
+          ASSERT_TRUE(successorVideoInfo.IsCurrent());
+          const auto selectionSlots =
+              CTestVulkanNativeTransportAccess::SlotSnapshots(renderManager);
+          const auto queuedSuccessor = std::find_if(
+              selectionSlots.begin(), selectionSlots.end(),
+              [&geometrySuccessorPicture](const auto& slot)
+              {
+                return slot.source == geometrySuccessorPicture.identity;
+              });
+          ASSERT_EQ(successorVideoInfo.identity, geometrySuccessorPicture.identity)
+              << " queuedSuccessor=" << (queuedSuccessor != selectionSlots.end())
+              << " queuedState="
+              << (queuedSuccessor != selectionSlots.end() ? queuedSuccessor->state : -1)
+              << " current=" << renderManager.GetVideoPresentationInfo().identity.epoch << ':'
+              << renderManager.GetVideoPresentationInfo().identity.sequence << ':'
+              << renderManager.GetVideoPresentationInfo().identity.timelineGeneration;
+          geometryExecutionRoutes = geometryExecutionAuthority->ObserveExecutionForOutput(
+              geometrySuccessorPolicy.desiredOutput);
+          ASSERT_TRUE(successorVideoInfo.workTicket)
+              << "candidate route published=" << geometryExecutionRoutes.candidate.published
+              << " executable=" << geometryExecutionRoutes.candidate.executable
+              << " block=" << static_cast<int>(geometryExecutionRoutes.candidate.blockReason)
+              << " owner=" << geometryExecutionRoutes.candidate.owner.value
+              << " runtime=" << geometryExecutionRoutes.candidate.runtimeGeneration
+              << " matches=" << geometryExecutionRoutes.candidate.matchesRequestedOutput
+              << " candidateFrameAuthorization="
+              << successorVideoInfo.candidateFrameExecutionAuthorization.has_value();
+          EXPECT_TRUE(renderManager.ValidateVideoPresentationWorkTicket(
+              *successorVideoInfo.workTicket));
+          EXPECT_EQ(successorVideoInfo.workTicket->runtimeOwnerIdentity,
+                    geometrySuccessor->OwnerInstanceIdentity().value);
+          EXPECT_EQ(successorVideoInfo.workTicket->runtimeGeneration,
+                    geometrySuccessor->Generation());
+          const auto successorFrameAuthorization =
+              CTestVulkanNativeTransportAccess::CandidateFrameAuthorizationForTesting(
+                  renderManager, successorVideoInfo.handle);
+          ASSERT_TRUE(successorFrameAuthorization);
+          EXPECT_EQ(successorFrameAuthorization->frameIdentity,
+                    geometrySuccessorPicture.identity);
+          EXPECT_EQ(successorFrameAuthorization->executionBinding.owner,
+                    geometrySuccessor->OwnerInstanceIdentity());
+          EXPECT_EQ(successorFrameAuthorization->executionBinding.runtimeGeneration,
+                    geometrySuccessor->Generation());
+          for (unsigned int pass = 0;
+               pass < 32 && !mutableGeometrySuccessor->HasCompletedVideoSdrOutputForPresentation();
+               ++pass)
+          {
+            CompleteTimeline(state);
+            if (system.BeginRender())
+            {
+              CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
+                  renderManager);
+              RenderFrame(renderManager, false);
+              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              ASSERT_TRUE(system.EndRender());
+            }
+          }
+          ASSERT_TRUE(mutableGeometrySuccessor->HasCompletedVideoSdrOutputForPresentation())
+              << "the next exact frame admitted on the replacement runtime must complete its "
+                 "own video output";
+          ASSERT_TRUE(mutableGeometrySuccessor->OutputGraph()->Publication().Current());
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()->videoSourceIdentity,
+                    std::optional<VideoPictureIdentity>{geometrySuccessorPicture.identity});
+          ASSERT_TRUE(mutableGeometrySuccessor->OutputGraph()->Publication().Current()->workTicket);
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()->workTicket->source,
+                    geometrySuccessorPicture.identity);
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()->workTicket
+                        ->runtimeOwnerIdentity,
+                    geometrySuccessor->OwnerInstanceIdentity().value);
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()->workTicket
+                        ->runtimeGeneration,
+                    geometrySuccessor->Generation());
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()->view.extent.width,
+                    4096U);
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()->view.extent.height,
+                    2160U);
+          EXPECT_NE(mutableGeometrySuccessor->OutputGraph()->Publication().Current()
+                        ->view.image,
+                    completedSdr->view.image)
+              << "successor output must own a newly executed target, not the predecessor image";
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()
+                        ->view.handle.executionContext,
+                    mutableGeometrySuccessor->VideoGraph()->ExecutionContext());
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()
+                        ->outputTransformGeneration,
+                    mutableGeometrySuccessor->OutputTransformGeneration());
+          EXPECT_EQ(mutableGeometrySuccessor->OutputTransform().outputWidth, 4096U);
+          EXPECT_EQ(mutableGeometrySuccessor->OutputTransform().outputHeight, 2160U);
+          EXPECT_EQ(mutableGeometrySuccessor->OutputGraph()->Publication().Current()
+                        ->realizationGeneration,
+                    VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
+          auto geometryPresentationProgress = VulkanRuntimeGenerationProgress::WAITING;
+          for (unsigned int pass = 0;
+               pass < 16 &&
+               !WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+               ++pass)
+          {
+            CompleteTimeline(state);
+            geometryPresentationProgress =
+                WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+          }
+          const auto geometryFirstPresentation =
+              WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+          ASSERT_TRUE(geometryFirstPresentation)
+              << "completed geometry-successor output must enter first-presentation authority; "
+                 "controllerProgress="
+              << static_cast<int>(geometryPresentationProgress)
+              << " controllerReason="
+              << WaylandVulkanOutputRealizationTestAccess::
+                     RuntimeControllerLastProgressFailureReason(system);
+          ASSERT_TRUE(geometryFirstPresentation->videoOutputActivationAuthority);
+          const auto& geometryActivation =
+              *geometryFirstPresentation->videoOutputActivationAuthority;
+          EXPECT_EQ(geometryActivation.intent.sourceIdentity, geometrySourceIdentity);
+          EXPECT_EQ(geometryActivation.intent.presentationTargetIdentity,
+                    afterGeometryRequest.preparing->identity);
+          EXPECT_EQ(geometryActivation.intent.presentationTargetGeneration,
+                    afterGeometryRequest.preparing->generation);
+          EXPECT_EQ(geometryFirstPresentation->candidateRuntime.owner,
+                    geometrySuccessor->OwnerInstanceIdentity());
+          EXPECT_EQ(geometryFirstPresentation->candidateRuntime.runtimeGeneration,
+                    geometrySuccessor->Generation());
+          EXPECT_EQ(geometryActivation.candidatePreparation.correlation,
+                    geometryFirstPresentation->reservation.correlation);
+          std::unique_ptr<CScopedVulkanGraphOperationContention> predecessorVideoReader;
+          if (!scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation)
+          {
+            predecessorVideoReader = std::make_unique<CScopedVulkanGraphOperationContention>(
+                *const_cast<VulkanRuntimeBundle*>(candidate)->VideoGraph());
+            ASSERT_TRUE(predecessorVideoReader->IsHeld())
+                << "hold a real predecessor graph operation across successor presentation";
+          }
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                    candidate)
+              << "a completed successor output still cannot replace the physical owner";
+          const auto beforeGeometryFeedback = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(beforeGeometryFeedback.active);
+          EXPECT_EQ(beforeGeometryFeedback.active->identity,
+                    beforeGeometryChange.active->identity);
+          EXPECT_EQ(beforeGeometryFeedback.active->generation.value,
+                    beforeGeometryChange.active->generation.value);
+
+          constexpr uint64_t geometryFeedbackId = 9929;
+          uint64_t geometryAssociatedFeedback{};
+          uint64_t geometryAssociatedAuthority{};
+          WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
+              system,
+              [](bool requestFeedback, bool) { return requestFeedback ? geometryFeedbackId : 0; },
+              [&geometryAssociatedFeedback, &geometryAssociatedAuthority,
+               &geometryFirstPresentation](uint64_t id, uint64_t authority) {
+                geometryAssociatedFeedback = id;
+                geometryAssociatedAuthority = authority;
+                return id == geometryFeedbackId &&
+                       authority == geometryFirstPresentation->feedbackProvenanceIdentity;
+              },
+              [](uint64_t id, uint64_t authority) { return id != 0 && authority != 0; },
+              [](const auto&) { return false; }, [](const auto&) { return true; });
+          WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(system, [] {});
+          const auto geometryPresentsBefore = state.presents;
+          WaylandVulkanOutputRealizationTestAccess::UseProductionBaseRenderForTesting(system);
+          for (unsigned int pass = 0;
+               pass < 32 && state.presents == geometryPresentsBefore; ++pass)
+          {
+            if (!system.PrepareRenderFrame())
+              continue;
+            if (system.BeginRender())
+            {
+              CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
+                  renderManager);
+              RenderFrame(renderManager, false);
+              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              ASSERT_TRUE(system.EndRender());
+            }
+            CompleteTimeline(state);
+            system.PresentRender(true, false);
+          }
+          ASSERT_EQ(state.presents, geometryPresentsBefore + 1);
+          ASSERT_NE(geometrySuccessor->WaylandTarget(), nullptr);
+          ASSERT_NE(geometrySuccessor->WaylandTarget()->Target().Swapchain(), nullptr);
+          EXPECT_EQ(geometrySuccessor->WaylandTarget()->Target().Swapchain()->Extent().width,
+                    4096U);
+          EXPECT_EQ(geometrySuccessor->WaylandTarget()->Target().Swapchain()->Extent().height,
+                    2160U);
+          EXPECT_EQ(geometryAssociatedFeedback, geometryFeedbackId);
+          EXPECT_EQ(geometryAssociatedAuthority,
+                    geometryFirstPresentation->feedbackProvenanceIdentity);
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                    candidate);
+          if (scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation)
+          {
+            WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+                system, {geometryFeedbackId,
+                         geometryFirstPresentation->feedbackProvenanceIdentity,
+                         CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {},
+                         16666667, 2});
+            WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+            ASSERT_TRUE(system.BeginRender());
+            ASSERT_TRUE(system.EndRender());
+            EXPECT_EQ(
+                WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+                VulkanRuntimeGenerationController::FirstPresentationAttemptState::DISCARDED);
+            const auto afterDiscardedGeometryPresentation =
+                system.GetPresentationTargetAuthority().Snapshot();
+            ASSERT_TRUE(afterDiscardedGeometryPresentation.active);
+            ASSERT_TRUE(afterDiscardedGeometryPresentation.preparing);
+            EXPECT_EQ(afterDiscardedGeometryPresentation.active->identity,
+                      beforeGeometryChange.active->identity);
+            EXPECT_EQ(afterDiscardedGeometryPresentation.preparing->identity,
+                      afterGeometryRequest.preparing->identity);
+            EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                      candidate)
+                << "DISCARDED feedback must retain the old physical VIDEO_GUI owner";
+            EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
+                system));
+            return;
+          }
+          WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+              system, {geometryFeedbackId + 1,
+                       geometryFirstPresentation->feedbackProvenanceIdentity,
+                       CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+                       16666667, 2});
+          WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+          ASSERT_TRUE(system.BeginRender());
+          EXPECT_EQ(
+              WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+              VulkanRuntimeGenerationController::FirstPresentationAttemptState::SUBMITTED)
+              << "feedback for a different WSI submission cannot promote the VIDEO_GUI target";
+          const auto afterUnrelatedFeedback = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(afterUnrelatedFeedback.active);
+          EXPECT_EQ(afterUnrelatedFeedback.active->identity,
+                    beforeGeometryChange.active->identity);
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                    candidate);
+          ASSERT_TRUE(system.EndRender());
+          WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+              system, {geometryFeedbackId,
+                       geometryFirstPresentation->feedbackProvenanceIdentity,
+                       CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
+                       16666667, 1});
+          WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+          ASSERT_TRUE(system.BeginRender());
+          ASSERT_TRUE(system.EndRender());
+          const auto afterGeometryFeedback = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(afterGeometryFeedback.active);
+          EXPECT_EQ(afterGeometryFeedback.active->identity,
+                    geometryFirstPresentation->candidateTarget.identity);
+          ASSERT_TRUE(afterGeometryRequest.preparing);
+          EXPECT_EQ(afterGeometryFeedback.active->identity.drawable,
+                    afterGeometryRequest.preparing->identity.drawable);
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                    geometrySuccessor);
+          EXPECT_EQ(
+              WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+              VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED);
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
+                    candidate)
+              << "the previous VIDEO_GUI runtime remains owned while its graph reader is active";
+          predecessorVideoReader.reset();
+          for (unsigned int pass = 0;
+               pass < 32 &&
+               WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+               ++pass)
+          {
+            CompleteTimeline(state);
+            if (system.BeginRender())
+              ASSERT_TRUE(system.EndRender());
+          }
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
+                    nullptr)
+              << "the prior active runtime retires only after exact successor presentation and "
+                 "its outstanding dependencies complete";
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                    geometrySuccessor);
+        }
+
+        // Geometry replacement is complete only after the exact VIDEO_GUI successor has been
+        // physically presented and its predecessor dependencies have retired.
         return;
       }
 
@@ -4985,7 +7946,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto candidateOutputTarget =
           renderer->GetOutputPreparationRenderTargetSnapshot();
       const auto* const submittedExactTarget =
-          mutableHdrCandidate->VideoGraph()->Producer().Publication().FindExact(
+          KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutableHdrCandidate->VideoGraph()).Publication().FindExact(
               nextHdrPicture.identity);
       const auto videoPreparationTrace =
           CTestVulkanNativeTransportAccess::InspectVideoOutputPreparation(
@@ -5010,7 +7971,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                        << " targetReferenceWhiteSdr=" << videoPreparationTrace.referenceWhiteIsSdr
                        << " targetAlphaOpaque=" << videoPreparationTrace.alphaOpaque;
       const auto producerFlightIdentity =
-          mutableHdrCandidate->VideoGraph()->Producer().CurrentFlightIdentity();
+          KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutableHdrCandidate->VideoGraph()).CurrentFlightIdentity();
       const auto scopeAfterRender =
           system.GetVideoOutputPreparationAuthority().CandidateScope();
       ASSERT_TRUE(scopeAfterRender);
@@ -5023,7 +7984,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
              "must publish this exact current frame's T; candidateGraphPending="
           << mutableHdrCandidate->VideoGraph()->HasPendingSubmission()
           << " producerActive="
-          << mutableHdrCandidate->VideoGraph()->Producer().HasActiveTransaction()
+          << KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutableHdrCandidate->VideoGraph()).HasActiveTransaction()
           << " exactCompletedTarget=" << (submittedExactTarget != nullptr)
           << " producerFlight=" << producerFlightIdentity.sourceEpoch << ':'
           << producerFlightIdentity.sourceSequence << ':'
@@ -6079,8 +9040,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       RenderFrame(renderManager, true);
       CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
       const auto* completedVideoC = mutableHdrCandidate->VideoGraph()
-                                        ? mutableHdrCandidate->VideoGraph()
-                                              ->Producer()
+                                        ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutableHdrCandidate->VideoGraph())
                                               .Publication()
                                               .FindExact(thirdHdrPicture.identity)
                                         : nullptr;
@@ -6270,8 +9230,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       RenderFrame(renderManager, true);
       CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
       const auto* completedVideoD = mutableHdrCandidate->VideoGraph()
-                                        ? mutableHdrCandidate->VideoGraph()
-                                              ->Producer()
+                                        ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutableHdrCandidate->VideoGraph())
                                               .Publication()
                                               .FindExact(fourthHdrPicture.identity)
                                         : nullptr;
@@ -8968,19 +11927,23 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             KODI::RENDERING::VULKAN::VulkanWaylandImageState::PRESENT_QUEUED)
           ++presentedPqImages;
       }
-      // At this point the controller is still quiescing the current PQ predecessor. Its
-      // activation transaction is deliberately not created until that authoritative release
-      // dependency is resolved; the durable first-presentation authority is also not created
-      // until commit. Do not infer either state from the transient transaction snapshot.
+      // Successor preparation/realization may proceed under the exact physical-replacement
+      // handoff while the predecessor's WSI release remains pending. That handoff does not
+      // transfer presentation authority or permit destruction of the predecessor target.
       const auto blockedControllerState =
           WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system);
-      EXPECT_FALSE(blockedOnPresentReleaseActivation.present);
+      EXPECT_TRUE(blockedOnPresentReleaseActivation.present);
+      EXPECT_FALSE(blockedOnPresentReleaseActivation.presentationCommitted)
+          << "predecessor release is still required before physical presentation commit";
+      EXPECT_FALSE(blockedOnPresentReleaseActivation.predecessorSurfaceDestructionPerformed)
+          << "successor realization must not destroy the predecessor while its exact WSI release "
+             "is pending";
       ASSERT_TRUE(blockedControllerState);
       EXPECT_EQ(*blockedControllerState,
-                KODI::RENDERING::VULKAN::VulkanRuntimeGenerationState::State::QUIESCING);
+                KODI::RENDERING::VULKAN::VulkanRuntimeGenerationState::State::REALIZING);
       EXPECT_EQ(lastSdrProgress,
                 KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::WAITING);
-      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ActivationPhase(system));
+      EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::ActivationPhase(system));
       EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
           system));
       ASSERT_TRUE(coordinator.GetPending());
@@ -11257,7 +14220,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(*stillOwnedAuthorization, *admittedFrameAuthorization);
     }
     EXPECT_TRUE(candidateGraph->HasPendingSubmission());
-    EXPECT_FALSE(candidateGraph->Producer().Publication().Current());
+    EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current());
     EXPECT_EQ(admissionState.renderCalls, 1U)
         << "the candidate graph must execute the deterministic producer exactly once";
     EXPECT_EQ(pqVideoCandidate->OutputPolicy()->encoding, OutputSurfaceEncoding::PQ);
@@ -11406,8 +14369,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ++observation.teardownSnapshotQueries;
             if (observation.testTeardownProbe)
               ++observation.testTeardownProbeQueries;
-            else
+            else if (observation.controllerProgressActive)
               ++observation.controllerProgressSnapshotQueries;
+            else
+              ++observation.otherTeardownSnapshotQueries;
             if (observation.exposed)
               observation.teardownSnapshot = observation.participant.GetSnapshot();
           }
@@ -11680,7 +14645,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       return;
     }
 
-    EXPECT_TRUE(candidateGraph->Producer().Publication().Current())
+    EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current())
         << "the exact SDR source frame must publish through the staged candidate producer";
     const auto candidateTrace = CTestVulkanNativeTransportAccess::InspectCandidatePreparation(
         renderManager, *exactCandidateScope);
@@ -11740,7 +14705,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << "frames=24 candidateExpected=" << pqVideoCandidate->IsVideoFrameExpected()
         << " candidateFrame=" << pqVideoCandidate->HasPresentedVideoFrame()
         << " graphState=" << static_cast<int>(candidateRuntime->FrameCoordinator()->State())
-        << " producerCurrent=" << candidateGraph->Producer().Publication().Current().has_value()
+        << " producerCurrent=" << KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current().has_value()
         << " compositionCurrent="
         << candidateRuntime->CompositionGraph()->Publication().Current().has_value()
         << " guiHasCurrentContent="
@@ -11760,13 +14725,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << " selectedSource=" << selectedPresentation.identity.epoch << ':'
         << selectedPresentation.identity.sequence << ':'
         << selectedPresentation.identity.timelineGeneration << " exactProducerSource="
-        << (candidateGraph->Producer().Publication().Current()
-                ? std::to_string(candidateGraph->Producer().Publication().Current()->source.epoch) +
-                      ":" + std::to_string(candidateGraph->Producer()
+        << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()
+                ? std::to_string(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->source.epoch) +
+                      ":" + std::to_string(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph)
                                                  .Publication()
                                                  .Current()
                                                  ->source.sequence) +
-                      ":" + std::to_string(candidateGraph->Producer()
+                      ":" + std::to_string(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph)
                                                  .Publication()
                                                  .Current()
                                                  ->source.timelineGeneration)
@@ -11782,18 +14747,18 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << " stagedStillControllerCandidate="
         << (WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system) == candidateRuntime)
         << " producerExactSelected="
-        << (candidateGraph->Producer().Publication().FindExact(selectedPresentation.identity) != nullptr)
+        << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().FindExact(selectedPresentation.identity) != nullptr)
         << " producerCurrentStructurallyValid="
-        << (candidateGraph->Producer().Publication().Current() &&
-            candidateGraph->Producer().Publication().Current()->IsStructurallyValid())
+        << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current() &&
+            KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->IsStructurallyValid())
         << " producerCurrentForCandidate="
-        << (candidateGraph->Producer().Publication().Current() &&
+        << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current() &&
             VTEST::VulkanRuntimeBundleTestAccess::PresentedVideoFrame(*candidateRuntime) &&
-            candidateGraph->Producer().Publication().Current()->IsCurrentFor(
+            KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->IsCurrentFor(
                 candidateGraph->ExecutionContext(),
                 VTEST::VulkanRuntimeBundleTestAccess::PresentedVideoFrame(*candidateRuntime)->source,
-                candidateGraph->Producer().Publication().Current()->targetGeneration,
-                candidateGraph->Producer().Publication().Current()->imageGeneration))
+                KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->targetGeneration,
+                KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->imageGeneration))
         << " lastCompositionMode="
         << static_cast<int>(candidateRuntime->FrameCoordinator()->LastAcceptedCompositionMode())
         << " compositionExecutorState="
@@ -11853,10 +14818,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << "NORMAL remains the default GUI-composited production path";
     }
 
-    if (candidateGraph->Producer().Publication().Current())
+    if (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current())
     {
       const auto& targetTicket =
-          candidateGraph->Producer().Publication().Current()->workTicket;
+          KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->workTicket;
       const auto& frameTicket =
           VTEST::VulkanRuntimeBundleTestAccess::PresentedVideoFrame(*candidateRuntime)
               ->workTicket;
@@ -12094,13 +15059,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                          ->source.sequence)
                     : std::string{"none"})
             << " producerCurrent="
-            << (candidateGraph->Producer().Publication().Current()
-                    ? std::to_string(candidateGraph->Producer().Publication().Current()->source.epoch) +
-                          ":" + std::to_string(candidateGraph->Producer().Publication().Current()->source.sequence) +
-                          ":" + std::to_string(candidateGraph->Producer().Publication().Current()->source.timelineGeneration)
+            << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()
+                    ? std::to_string(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->source.epoch) +
+                          ":" + std::to_string(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->source.sequence) +
+                          ":" + std::to_string(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().Current()->source.timelineGeneration)
                     : std::string{"none"})
             << " producerExactSelected="
-            << (candidateGraph->Producer().Publication().FindExact(selectedPresentation.identity) !=
+            << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().FindExact(selectedPresentation.identity) !=
                 nullptr)
             << " bridgedCurrent=" << bridgedPresentation.IsCurrent()
             << " bridgedSource=" << bridgedPresentation.identity.epoch << ':'
@@ -12116,7 +15081,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << bridgedPresentation.source.displayGeometry.orientationDegrees
             << " bridgedGeometryFacts=" << static_cast<bool>(bridgedPresentation.geometry)
             << " bridgedExactProducer="
-            << (candidateGraph->Producer().Publication().FindExact(bridgedPresentation.identity) !=
+            << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*candidateGraph).Publication().FindExact(bridgedPresentation.identity) !=
                 nullptr)
             << " semanticAuthority=" << static_cast<bool>(semanticGeometry)
             << " semanticIdentity=" << (semanticGeometry ? semanticGeometry->identity.value : 0);
@@ -12225,61 +15190,78 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(exactPendingVideoPredecessorWsiOperation)
           << "the VIDEO_ONLY replacement route must capture the exact predecessor WSI submit";
       ASSERT_TRUE(exactPendingVideoPredecessorWsiFence);
-      if (!videoFpa)
+      ASSERT_NE(exactVideoPredecessorRuntime, nullptr);
+      auto* const exactPredecessorWayland = exactVideoPredecessorRuntime->WaylandTarget();
+      ASSERT_NE(exactPredecessorWayland, nullptr);
+      auto* const exactPredecessorTarget = &exactPredecessorWayland->Target();
+      auto* const exactPredecessorSwapchain = exactPredecessorTarget->Swapchain();
+      ASSERT_NE(exactPredecessorSwapchain, nullptr);
+      const auto currentBeforeRelease =
+          WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
+      const auto retainedBeforeRelease =
+          WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+      ASSERT_TRUE(currentBeforeRelease == exactVideoPredecessorRuntime ||
+                  retainedBeforeRelease == exactVideoPredecessorRuntime)
+          << "the exact predecessor must remain owned by the controller until its captured WSI "
+             "release is consumed";
+      EXPECT_EQ(exactPredecessorSwapchain->PollPresentRelease(
+                    *exactPendingVideoPredecessorWsiOperation),
+                KODI::RENDERING::VULKAN::VulkanWaylandPresentReleaseStatus::PENDING)
+          << "the exact predecessor WSI release, not another image's fence, remains pending "
+             "regardless of whether successor realization has begun";
+      const auto shutdownSwapchainCount =
+          std::count(state.shutdownEvents.begin(), state.shutdownEvents.end(), "swapchain");
+      EXPECT_TRUE(exactPredecessorTarget->IsReady());
+      EXPECT_EQ(std::count(state.shutdownEvents.begin(), state.shutdownEvents.end(), "swapchain"),
+                shutdownSwapchainCount)
+          << "the predecessor's accepted WSI image remains intact before exact release";
+
+      state.presentFenceStatusByFence.emplace_back(*exactPendingVideoPredecessorWsiFence,
+                                                    VK_SUCCESS);
+      EXPECT_EQ(exactPredecessorSwapchain->PollPresentRelease(
+                    *exactPendingVideoPredecessorWsiOperation),
+                KODI::RENDERING::VULKAN::VulkanWaylandPresentReleaseStatus::RELEASED)
+          << "deliver completion for the same captured fence and operation identity";
+      exactVideoPredecessorWsiCompletionDelivered = true;
+      ASSERT_TRUE(exactVideoPredecessorRuntime->ProgressQuiesce())
+          << "the retained runtime owner must consume the exact WSI release into its image "
+             "lifecycle before retirement observations";
+      bool exactReleaseRecorded{};
+      for (uint32_t imageIndex = 0;
+           imageIndex < exactPredecessorWayland->Target().Swapchain()->ImageCount(); ++imageIndex)
       {
-        ASSERT_NE(exactVideoPredecessorRuntime, nullptr);
-        auto* const exactPredecessorTarget =
-            &exactVideoPredecessorRuntime->WaylandTarget()->Target();
-        auto* const exactPredecessorSwapchain = exactPredecessorTarget->Swapchain();
-        ASSERT_NE(exactPredecessorSwapchain, nullptr);
-        EXPECT_EQ(exactPredecessorSwapchain->PollPresentRelease(
-                      *exactPendingVideoPredecessorWsiOperation),
-                  KODI::RENDERING::VULKAN::VulkanWaylandPresentReleaseStatus::PENDING)
-            << "the exact predecessor WSI release, not another image's fence, blocks retirement";
-        const auto retainedBeforeRelease =
-            WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
-        EXPECT_EQ(retainedBeforeRelease, nullptr)
-            << "before candidate activation the predecessor is still CURRENT, not a retained "
-               "runtime";
-        ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system),
-                  exactVideoPredecessorRuntime)
-            << "the accepted predecessor remains controller-owned until exact successor "
-               "activation, even when quiescence temporarily removes execution authority";
-        const auto shutdownSwapchainCount =
-            std::count(state.shutdownEvents.begin(), state.shutdownEvents.end(), "swapchain");
-        EXPECT_TRUE(exactPredecessorTarget->IsReady());
-        EXPECT_EQ(std::count(state.shutdownEvents.begin(), state.shutdownEvents.end(), "swapchain"),
-                  shutdownSwapchainCount)
-            << "a current predecessor's accepted WSI image remains intact before successor "
-               "activation";
-
-        state.presentFenceStatusByFence.emplace_back(*exactPendingVideoPredecessorWsiFence,
-                                                      VK_SUCCESS);
-        EXPECT_EQ(exactPredecessorSwapchain->PollPresentRelease(
-                      *exactPendingVideoPredecessorWsiOperation),
-                  KODI::RENDERING::VULKAN::VulkanWaylandPresentReleaseStatus::RELEASED)
-            << "deliver completion for the same captured fence and operation identity";
-        exactVideoPredecessorWsiCompletionDelivered = true;
-        WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
-
-        for (unsigned int attempt = 0; attempt < 96 && !videoFpa; ++attempt)
+        const auto* const imageRecord =
+            exactPredecessorWayland->Target().Lifecycle()->Record(imageIndex);
+        if (imageRecord && imageRecord->presentOperation &&
+            imageRecord->presentOperation->identity == *exactPendingVideoPredecessorWsiOperation)
         {
-          CompleteTimeline(state);
-          state.autoComplete = true;
-          playerFrameMove();
-          const bool began = system.BeginRender();
-          videoActivationProgress = began ? VulkanRuntimeGenerationProgress::CURRENT
-                                          : VulkanRuntimeGenerationProgress::WAITING;
-          if (began && !WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
-                           system))
-          {
-            RenderFrame(renderManager, false);
-            RenderFrame(renderManager, true);
-            system.PresentRender(true, false);
-          }
-          videoFpa =
-              WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+          exactReleaseRecorded = true;
+          EXPECT_EQ(exactPredecessorWayland->Target().Lifecycle()->State(imageIndex),
+                    VulkanWaylandImageState::PRESENT_RELEASED)
+              << "exact fence completion is reflected in the matching predecessor image record";
         }
+      }
+      EXPECT_TRUE(exactReleaseRecorded)
+          << "the exact captured presentation operation must remain addressable until release";
+      WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+
+      for (unsigned int attempt = 0; attempt < 96 && !videoFpa; ++attempt)
+      {
+        CompleteTimeline(state);
+        state.autoComplete = true;
+        playerFrameMove();
+        const bool began = system.BeginRender();
+        videoActivationProgress = began ? VulkanRuntimeGenerationProgress::CURRENT
+                                        : VulkanRuntimeGenerationProgress::WAITING;
+        if (began && !WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+                         system))
+        {
+          RenderFrame(renderManager, false);
+          RenderFrame(renderManager, true);
+          system.PresentRender(true, false);
+        }
+        videoFpa =
+            WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
       }
     }
     ASSERT_TRUE(videoFpa)
@@ -12887,7 +15869,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       auto* const lateGraph = lateExecutionRuntime->VideoGraph();
       ASSERT_NE(lateGraph, nullptr);
       ASSERT_TRUE(lateGraph->HasPendingSubmission());
-      ASSERT_EQ(lateGraph->Producer().PendingWorkTicket(), lateCurrent.workTicket);
+      ASSERT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*lateGraph).PendingWorkTicket(), lateCurrent.workTicket);
       ASSERT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::
                     PendingSubmissionSource(*lateGraph),
                 std::optional{lateCurrent.identity});
@@ -12930,10 +15912,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(state.presents, nativePresentsBeforeLatePresent)
           << "the preparing successor cannot cause another native issue through the steady-state "
              "continuation";
-      EXPECT_FALSE(lateGraph->Producer().Publication().FindExact(lateCurrent.identity))
+      EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*lateGraph).Publication().FindExact(lateCurrent.identity))
           << "the completed signal is not producer-owner reconciliation or publication";
       EXPECT_TRUE(lateGraph->HasPendingSubmission());
-      EXPECT_EQ(lateGraph->Producer().PendingWorkTicket(), lateCurrent.workTicket);
+      EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*lateGraph).PendingWorkTicket(), lateCurrent.workTicket);
       EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::
                     PendingSubmissionSource(*lateGraph),
                 std::optional{lateCurrent.identity});
@@ -13605,8 +16587,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ? coordinator->PreparedVideoGuiOutput()
               : nullptr;
           const auto pendingProducerWorkTicket =
-              lateVideoGraph->Producer().PendingWorkTicket();
-          const auto* const pendingProducerTarget = lateVideoGraph->Producer().Target();
+              KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*lateVideoGraph).PendingWorkTicket();
+          const auto* const pendingProducerTarget = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*lateVideoGraph).Target();
           const auto pendingProducerContent = pendingProducerTarget
                                                   ? pendingProducerTarget->CurrentContent()
                                                   : std::nullopt;
@@ -13617,7 +16599,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                         lateVideoGraph->ExecutionContext())
                   : std::nullopt;
           const auto pendingProducerRegistry =
-              lateVideoGraph->Producer().CompletionProvider().Snapshot();
+              KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*lateVideoGraph).CompletionProvider().Snapshot();
           const bool exactVideoGuiInputAccepted = coordinator &&
               coordinator->InputCompositionModeForDiagnostics() ==
                   VulkanCompositionMode::VIDEO_GUI &&
@@ -13626,7 +16608,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           const auto clockAfterPass = clock.GetTimingSnapshot(false);
           const auto* const exactTAfterPass =
               mutablePqVideoCandidate->VideoGraph()
-                  ? mutablePqVideoCandidate->VideoGraph()->Producer().Publication().FindExact(
+                  ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                         issue.source)
                   : nullptr;
           const auto runtimeInputAfterPass =
@@ -13844,7 +16826,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 mutablePqVideoCandidate->FrameCoordinator();
             const auto* const cTarget =
                 mutablePqVideoCandidate->VideoGraph()
-                    ? mutablePqVideoCandidate->VideoGraph()->Producer().Publication().FindExact(
+                    ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                           issue.source)
                     : nullptr;
             const auto& outputPublication =
@@ -14008,7 +16990,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               state.completedValue = producerSignal;
               state.autoComplete = false;
               ASSERT_TRUE(runNextCApplicationLoop("RECONCILE_LATE_SOURCE_T", false));
-              const auto* const exactLateT = lateVideoGraph->Producer().Publication().FindExact(
+              const auto* const exactLateT = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*lateVideoGraph).Publication().FindExact(
                   issue.source);
               ASSERT_NE(exactLateT, nullptr)
                   << "the existing runtime owner must adopt the exact completed source T";
@@ -14403,7 +17385,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_TRUE(mutablePqVideoCandidate->FrameCoordinator()
                           ->HasUnconsumedAcceptedVideoInput(preAdmissionInput));
           const auto* const preAdmissionTarget =
-              mutablePqVideoCandidate->VideoGraph()->Producer().Publication().FindExact(
+              KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                   issue.source);
           ASSERT_TRUE(preAdmissionTarget);
           ASSERT_TRUE(preAdmissionTarget->IsStructurallyValid());
@@ -14719,7 +17701,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_EQ(KODI::RENDERING::VULKAN::TEST::
                           VulkanRuntimeVideoGraphTestAccess::PendingSubmissionHandle(*videoGraph),
                       std::optional{reservationB->handle});
-            EXPECT_TRUE(videoGraph->Producer().HasActiveTransaction())
+            EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).HasActiveTransaction())
                 << "the exact admitted source has begun its bounded Vulkan T producer work";
             const auto* const pqPublication =
                 mutablePqVideoCandidate->PqOutputGraph()->Publication().Current()
@@ -14738,7 +17720,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             // independently represented by the exact renderer work-use and Vulkan timeline.
             // The fake backend auto-completes that submitted signal; no RenderUpdate(B), PQ
             // publication, or scheduler-current authority has been consumed yet.
-            auto* const producerTarget = videoGraph->Producer().Target();
+            auto* const producerTarget = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Target();
             ASSERT_NE(producerTarget, nullptr);
             ASSERT_TRUE(producerTarget->CurrentContent());
             const auto& queuedContent = *producerTarget->CurrentContent();
@@ -14762,11 +17744,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       KODI::VIDEO::LIBPLACEBO::RenderTargetContentLifecycle::PRESENTABLE)
                 << "the exact producer target is complete/presentable, but still unpublished "
                    "until owner reconciliation";
-            EXPECT_EQ(videoGraph->Producer().Publication().FindExact(frameB.identity), nullptr)
+            EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExact(frameB.identity), nullptr)
                 << "completed queued T remains producer-owned until the selected handle's normal "
                    "RenderUpdate reconciliation";
             const auto* const retainedATarget =
-                videoGraph->Producer().Publication().FindExact(issue.source);
+                KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExact(issue.source);
             ASSERT_NE(retainedATarget, nullptr)
                 << "B's early producer completion must not evict A's independently retained T";
             ASSERT_EQ(retainedATarget->workTicket, std::optional{issue.ticket});
@@ -14776,14 +17758,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_TRUE(currentA.IsCurrent());
             ASSERT_EQ(currentA.identity, issue.source);
             ASSERT_EQ(currentA.workTicket, std::optional{issue.ticket});
-            ASSERT_EQ(videoGraph->Producer().PendingWorkTicket(), queuedB->workTicket);
-            ASSERT_NE(videoGraph->Producer().PendingWorkTicket(), currentA.workTicket);
-            EXPECT_EQ(videoGraph->Producer().Publication().FindExactCurrent(currentA),
+            ASSERT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).PendingWorkTicket(), queuedB->workTicket);
+            ASSERT_NE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).PendingWorkTicket(), currentA.workTicket);
+            EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExactCurrent(currentA),
                       retainedATarget)
                 << "the exact A T lookup remains available while the producer owns newer queued B";
-            EXPECT_EQ(videoGraph->Producer().PendingWorkTicket(), queuedB->workTicket)
+            EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).PendingWorkTicket(), queuedB->workTicket)
                 << "the read-only CURRENT lookup cannot reconcile or consume B";
-            EXPECT_TRUE(videoGraph->Producer().HasActiveTransaction());
+            EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).HasActiveTransaction());
             ASSERT_EQ(renderManager.GetVideoPresentationWorkTicketState(issue.ticket),
                       VideoPresentationWorkTicketState::VALID);
             const auto bridgeTicket = videoGraph->PreparationCandidateTicket();
@@ -14807,58 +17789,127 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_FALSE(videoGraph->PreparedCandidateTicket())
                   << "the production bridge must start from B's pending producer ticket, not a "
                      "pre-seeded prepared candidate";
-              EXPECT_TRUE(videoGraph->Producer().HasActiveTransaction());
-              EXPECT_EQ(videoGraph->Producer().PendingWorkTicket(), queuedB->workTicket);
-              EXPECT_FALSE(videoGraph->HasPreparedRead());
-              EXPECT_FALSE(mutablePqVideoCandidate->FrameCoordinator()
-                               ->HasQueuedVideoGuiTransaction());
+              EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).HasActiveTransaction());
+              EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).PendingWorkTicket(), queuedB->workTicket);
+              EXPECT_EQ(videoGraph->ObservePreparedRead().status,
+                        KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ABSENT);
+              EXPECT_FALSE(
+                  mutablePqVideoCandidate->FrameCoordinator()->HasQueuedVideoGuiTransaction());
             }
             else
             {
-              const auto preparedCompletion =
-                  videoGraph->ReconcilePendingSubmissionForPreparation(
-                      renderManager, *futureBPreparationSnapshot);
+              if (qualifyPreparedReadTransferBusy)
+              {
+                // B's producer target is GPU-complete and still graph-owned, but the
+                // preparation read has not yet been retained. A different runtime-owner thread
+                // holds the actual graph transaction claim; this owner attempt must return
+                // CPU_BUSY before producer reconciliation or publication changes.
+                const auto signalsBeforeGraphBusy = state.timelineSignals.size();
+                CScopedVulkanGraphOperationContention graphContention(*videoGraph);
+                ASSERT_TRUE(graphContention.IsHeld());
+                const auto graphBusyReconciliation =
+                    videoGraph->ReconcilePendingSubmissionForPreparation(
+                        renderManager, *futureBPreparationSnapshot);
+                EXPECT_EQ(graphBusyReconciliation.status,
+                          KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY)
+                    << "graph-operation contention must preserve the exact completed source for "
+                       "the next owner pass";
+                EXPECT_TRUE(videoGraph->HasPendingSubmission())
+                    << "a graph-level BUSY cannot consume the submission awaiting read retention";
+                EXPECT_EQ(videoGraph->ObserveProducerState().status,
+                          VulkanRuntimeVideoGraph::OperationClaimStatus::BUSY);
+                EXPECT_EQ(state.timelineSignals.size(), signalsBeforeGraphBusy)
+                    << "a rejected owner pass cannot create another producer completion signal";
+              }
+
+              if (qualifyPreparedReadTransferBusy)
+              {
+                CScopedVulkanPreparedReadContention contention(*videoGraph);
+                ASSERT_TRUE(contention.IsHeld());
+                const auto busyReconciliation =
+                    videoGraph->ReconcilePendingSubmissionForPreparation(
+                        renderManager, *futureBPreparationSnapshot);
+                EXPECT_EQ(busyReconciliation.status,
+                          KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY)
+                    << "producer completion may finish, but exact preparation-read contention "
+                       "must remain transient";
+                EXPECT_TRUE(videoGraph->HasPendingSubmission())
+                    << "BUSY must not terminalize the exact graph submission before read retention";
+                EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::
+                              VulkanRuntimeVideoGraphTestAccess::PendingSubmissionSource(*videoGraph),
+                          std::optional{frameB.identity});
+                EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::
+                              VulkanRuntimeVideoGraphTestAccess::PendingSubmissionHandle(*videoGraph),
+                          std::optional{reservationB->handle});
+              }
+              const auto preparedCompletion = videoGraph->ReconcilePendingSubmissionForPreparation(
+                  renderManager, *futureBPreparationSnapshot);
               ASSERT_EQ(preparedCompletion.status,
                         KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
               EXPECT_LE(preparedCompletion.completed, 1U);
-              ASSERT_TRUE(videoGraph->Producer().HasPreparedCandidate(
+              ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).HasPreparedCandidate(
                   futureBPreparationSnapshot->workTicket));
               EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source)
                   << "producer-owned queued-T reconciliation cannot change RenderManager CURRENT";
-              EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, issue.source)
+              EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source, issue.source)
                   << "queued B retention cannot replace A's semantic CURRENT publication";
-              EXPECT_EQ(videoGraph->Producer().Publication().FindExact(frameB.identity), nullptr)
+              EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExact(frameB.identity), nullptr)
                   << "preparation retention remains separate from semantic publication";
-              EXPECT_FALSE(videoGraph->Producer().HasActiveTransaction())
+              EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).HasActiveTransaction())
                   << "exact completion ownership transfers once to the bounded preparation record";
-              EXPECT_FALSE(videoGraph->Producer().PendingWorkTicket())
+              EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).PendingWorkTicket())
                   << "producer reconciliation terminates the in-flight ticket field";
-              EXPECT_EQ(videoGraph->PreparedCandidateTicket(),
-                        std::optional{*queuedB->workTicket})
+              EXPECT_EQ(videoGraph->PreparedCandidateTicket(), std::optional{*queuedB->workTicket})
                   << "the completed candidate ticket remains derivable from the authoritative "
                      "prepared-publication record";
-              ASSERT_TRUE(videoGraph->HasPreparedRead());
-              EXPECT_TRUE(videoGraph->PreparedRead()->IsValid());
+              auto preparedReadObservation = videoGraph->ObservePreparedRead();
+              ASSERT_EQ(preparedReadObservation.status,
+                        KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED);
+              ASSERT_TRUE(preparedReadObservation.facts);
               auto stalePreparation = *futureBPreparationSnapshot;
               ++stalePreparation.geometry.semantic.identity.value;
               KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPreparationReadLease staleRead;
-              EXPECT_EQ(videoGraph->AcquirePreparationRead(renderManager, stalePreparation,
-                                                           staleRead),
-                        KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetReadStatus::STALE_SOURCE)
-                  << "structurally similar but no-longer-authoritative geometry cannot acquire B's T";
+              EXPECT_EQ(
+                  videoGraph->AcquirePreparationRead(renderManager, stalePreparation, staleRead),
+                  KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetReadStatus::STALE_SOURCE)
+                  << "structurally similar but no-longer-authoritative geometry cannot acquire B's "
+                     "T";
               EXPECT_FALSE(staleRead.IsValid());
 
-              const auto* const preparedRead = videoGraph->PreparedRead();
-              ASSERT_NE(preparedRead, nullptr);
-              futureBRenderedWork = preparedRead->Identity().renderedWork;
-              futureBPreparationReadIdentity = preparedRead->Identity();
-              EXPECT_EQ(preparedRead->View().source, frameB.identity);
-              EXPECT_EQ(preparedRead->View().workTicket,
-                        std::optional{*queuedB->workTicket});
-              EXPECT_EQ(preparedRead->Identity().source, frameB.identity);
-              EXPECT_EQ(preparedRead->Identity().workTicketIdentity,
+              const auto& preparedRead = *preparedReadObservation.facts;
+              futureBRenderedWork = preparedRead.readIdentity.renderedWork;
+              futureBPreparationReadIdentity = preparedRead.readIdentity;
+              EXPECT_EQ(preparedRead.source, frameB.identity);
+              EXPECT_EQ(preparedRead.workTicket, *queuedB->workTicket);
+              EXPECT_EQ(preparedRead.readIdentity.source, frameB.identity);
+              EXPECT_EQ(preparedRead.readIdentity.workTicketIdentity,
                         queuedB->workTicket->identity);
-              EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, issue.source);
+              if (qualifyPreparedReadTransferBusy)
+              {
+                const auto exactReadIdentity = preparedRead.readIdentity;
+                const auto exactPublicationIdentity = preparedRead.publicationIdentity;
+                const auto exactTargetGeneration = preparedRead.targetGeneration;
+                {
+                  CScopedVulkanPreparedReadContention contention(*videoGraph);
+                  ASSERT_TRUE(contention.IsHeld());
+                  EXPECT_EQ(videoGraph->ObservePreparedRead().status,
+                            KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::BUSY);
+                  auto busyTransfer = videoGraph->TakePreparedRead(*queuedB->workTicket);
+                  EXPECT_EQ(busyTransfer.status,
+                            KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::BUSY);
+                  EXPECT_FALSE(busyTransfer.lease);
+                }
+
+                const auto retriedObservation = videoGraph->ObservePreparedRead();
+                ASSERT_EQ(retriedObservation.status,
+                          KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED);
+                ASSERT_TRUE(retriedObservation.facts);
+                EXPECT_EQ(retriedObservation.facts->readIdentity, exactReadIdentity);
+                EXPECT_EQ(retriedObservation.facts->workTicket, *queuedB->workTicket);
+                EXPECT_EQ(retriedObservation.facts->publicationIdentity, exactPublicationIdentity);
+                EXPECT_EQ(retriedObservation.facts->targetGeneration, exactTargetGeneration);
+              }
+              EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source, issue.source);
               KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPreparationReadLease duplicateRead;
               EXPECT_EQ(videoGraph->AcquirePreparationRead(
                             renderManager, *futureBPreparationSnapshot, duplicateRead),
@@ -15027,8 +18078,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             }
             EXPECT_FALSE(mutablePqVideoCandidate->PqPresentationGraph()->ActivePermit())
                 << "queued composition cannot create a native presentation permit";
-            EXPECT_TRUE(videoGraph->Producer().Publication().Current());
-            EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, issue.source);
+            EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current());
+            EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source, issue.source);
 
             if (qualifyQueuedVideoGuiCancellation)
             {
@@ -15050,7 +18101,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_EQ(currentBeforeRevoke.identity, issue.source);
               ASSERT_EQ(currentBeforeRevoke.workTicket, std::optional{issue.ticket});
               const auto& aProducerPublication =
-                  videoGraph->Producer().Publication().Current();
+                  KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current();
               ASSERT_TRUE(aProducerPublication);
               ASSERT_EQ(aProducerPublication->source, issue.source);
               const auto aProducerTarget = aProducerPublication->targetGeneration;
@@ -15074,8 +18125,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source);
               EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket,
                         std::optional{issue.ticket});
-              EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, issue.source);
-              EXPECT_EQ(videoGraph->Producer().Publication().Current()->targetGeneration,
+              EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source, issue.source);
+              EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->targetGeneration,
                         aProducerTarget);
               if (aPqIdentityBeforeCancel)
               {
@@ -15115,7 +18166,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     << "stale B work is neither reissued nor adopted on repeated progression";
                 EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source)
                     << "B cancellation leaves A scheduler-current";
-                EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, issue.source);
+                EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source, issue.source);
                 EXPECT_FALSE(CTestVulkanNativeTransportAccess::SubmittedPermitFor(
                     renderManager, frameB.identity, bTicket));
               }
@@ -15294,19 +18345,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 const auto* const baselineVideoGraph = baselineRuntime->VideoGraph();
                 const auto* const baselineVideoProducer =
                     baselineVideoGraph
-                        ? &const_cast<KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph*>(
-                               baselineVideoGraph)
-                               ->Producer()
+                        ? &KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(
+                               *const_cast<KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph*>(
+                                   baselineVideoGraph))
                         : nullptr;
-                const auto* const baselinePreparedRead =
-                    baselineVideoGraph ? baselineVideoGraph->PreparedRead() : nullptr;
+                const auto baselinePreparedRead =
+                    baselineVideoGraph ? baselineVideoGraph->ObservePreparedRead()
+                                       : KODI::RENDERING::VULKAN::VulkanPreparedReadObservation{};
                 const auto baselineRequest = applicationPolicy.CurrentRequest();
                 ASSERT_TRUE(baselineRequest);
                 WaylandVulkanOutputRealizationTestAccess::ResetOutputPreparationFactsDiagnostic(
                     system);
-                const int baselineStatus =
-                    WaylandVulkanOutputRealizationTestAccess::RevalidateActiveOutputPreparationFacts(
-                        system, *baselineRuntime);
+                const int baselineStatus = WaylandVulkanOutputRealizationTestAccess::
+                    RevalidateActiveOutputPreparationFacts(system, *baselineRuntime);
                 const auto baselineTrace =
                     WaylandVulkanOutputRealizationTestAccess::OutputPreparationFactsDiagnostic(
                         system);
@@ -15326,22 +18377,25 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     << " graphAccepting="
                     << (baselineVideoGraph && baselineVideoGraph->IsAcceptingNewWork())
                     << " graphAttachment="
-                    << (baselineVideoGraph
-                            ? static_cast<int>(baselineVideoGraph->AttachmentState())
-                            : -1)
+                    << (baselineVideoGraph ? static_cast<int>(baselineVideoGraph->AttachmentState())
+                                           : -1)
                     << " graphOutstanding="
                     << (baselineVideoGraph && baselineVideoGraph->HasOutstandingOwnership())
                     << " producerTransaction="
-                    << (baselineVideoProducer &&
-                        baselineVideoProducer->HasActiveTransaction())
+                    << (baselineVideoProducer && baselineVideoProducer->HasActiveTransaction())
                     << " producerReadOwnership="
                     << (baselineVideoProducer &&
                         baselineVideoProducer->Publication().HasOutstandingReadOwnership())
-                    << " preparedRead=" << (baselinePreparedRead != nullptr)
+                    << " preparedRead="
+                    << (baselinePreparedRead.status ==
+                        KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED)
                     << " preparedReadSource="
-                    << (baselinePreparedRead ? baselinePreparedRead->View().source.sequence : 0)
+                    << (baselinePreparedRead.facts ? baselinePreparedRead.facts->source.sequence
+                                                   : 0)
                     << " preparedReadTicket="
-                    << (baselinePreparedRead ? baselinePreparedRead->WorkTicket().identity.value : 0)
+                    << (baselinePreparedRead.facts
+                            ? baselinePreparedRead.facts->workTicket.identity.value
+                            : 0)
                     << " producerPendingTicket="
                     << (baselineVideoProducer && baselineVideoProducer->PendingWorkTicket()
                             ? baselineVideoProducer->PendingWorkTicket()->identity.value
@@ -15548,7 +18602,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               {
                 EXPECT_FALSE(stopBaselineOwner->VideoGraph()->IsAcceptingNewWork());
                 EXPECT_FALSE(stopBaselineOwner->VideoGraph()->HasPendingSubmission());
-                EXPECT_FALSE(stopBaselineOwner->VideoGraph()->Producer().HasActiveTransaction());
+                EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*stopBaselineOwner->VideoGraph()).HasActiveTransaction());
               }
               for (unsigned int ownerOpportunity = 0;
                    ownerOpportunity < 12 &&
@@ -16425,7 +19479,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_EQ(preparedBComposition->workTicket,
                       std::optional{futureBPreparationSnapshot->workTicket});
             if (!futureBRenderedWork)
-              futureBRenderedWork = videoGraph->Producer().Publication().PreparedWork(
+              futureBRenderedWork = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().PreparedWork(
                   futureBPreparationSnapshot->workTicket);
             ASSERT_TRUE(futureBRenderedWork);
             EXPECT_EQ(futureBRenderedWork->resource.primaryHandle,
@@ -16502,7 +19556,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             EXPECT_NE(preparedBComposition->view.identity.slot, aOwnedCompositionSlots.front());
             EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source)
                 << "B remains non-current after completed preparation";
-            EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, issue.source)
+            EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source, issue.source)
                 << "the current T publication still belongs to A";
             EXPECT_FALSE(mutablePqVideoCandidate->PqOutputGraph()->Publication().Current() &&
                          mutablePqVideoCandidate->PqOutputGraph()->Publication().Current()
@@ -16683,35 +19737,32 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             const auto bFrameMoveRetirement =
                 CTestVulkanNativeTransportAccess::LastRetirementNotificationAcknowledgement(
                     renderManager);
-            GTEST_LOG_(INFO) << "H4_POST_FRAMEMOVE prepared="
-                             << (mutablePqVideoCandidate->VideoGraph()->PreparedCandidateTicket()
-                                     ? mutablePqVideoCandidate->VideoGraph()
-                                           ->PreparedCandidateTicket()->identity.value
-                                     : 0)
-                             << " BState=" << static_cast<int>(
-                                    renderManager.GetVideoPresentationWorkTicketState(
-                                        *preadmittedBWorkTicket))
-                             << " retirement="
-                             << (bFrameMoveRetirement
-                                     ? bFrameMoveRetirement->frame.identity.sequence
-                                     : 0)
-                             << " retirementHandle="
-                             << (bFrameMoveRetirement
-                                     ? bFrameMoveRetirement->frame.handle.ToString()
-                                     : "none")
-                             << " retirementReason="
-                             << (bFrameMoveRetirement
-                                     ? static_cast<int>(bFrameMoveRetirement->reason)
-                                     : -1);
+            GTEST_LOG_(INFO)
+                << "H4_POST_FRAMEMOVE prepared="
+                << (mutablePqVideoCandidate->VideoGraph()->PreparedCandidateTicket()
+                        ? mutablePqVideoCandidate->VideoGraph()
+                              ->PreparedCandidateTicket()
+                              ->identity.value
+                        : 0)
+                << " BState="
+                << static_cast<int>(
+                       renderManager.GetVideoPresentationWorkTicketState(*preadmittedBWorkTicket))
+                << " retirement="
+                << (bFrameMoveRetirement ? bFrameMoveRetirement->frame.identity.sequence : 0)
+                << " retirementHandle="
+                << (bFrameMoveRetirement ? bFrameMoveRetirement->frame.handle.ToString() : "none")
+                << " retirementReason="
+                << (bFrameMoveRetirement ? static_cast<int>(bFrameMoveRetirement->reason) : -1);
           }
           preadmittedBWorkTicket = currentB.workTicket;
           if (qualifyFutureTBeforeCurrentSelection)
           {
             auto* const videoGraph = mutablePqVideoCandidate->VideoGraph();
             ASSERT_NE(videoGraph, nullptr);
-            EXPECT_FALSE(videoGraph->Producer().HasActiveTransaction())
+            EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).HasActiveTransaction())
                 << "selection must adopt the retained completion rather than rerun its producer";
-            ASSERT_FALSE(videoGraph->HasPreparedRead())
+            ASSERT_EQ(videoGraph->ObservePreparedRead().status,
+                      KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ABSENT)
                 << "the preparation lease has transferred into B's submitted composition and "
                    "was released only after its exact completion";
             EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(*currentB.workTicket),
@@ -16719,30 +19770,32 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             const auto selectedPreparation =
                 renderManager.GetVideoPresentationPreparationSnapshot(*currentB.workTicket);
             ASSERT_TRUE(selectedPreparation);
-            GTEST_LOG_(INFO) << "H4_B_SELECTION_PRE_OWNER source=" << frameB.identity.epoch << ':'
-                             << frameB.identity.sequence << ':'
-                             << frameB.identity.timelineGeneration << " ticket="
-                             << currentB.workTicket->identity.value << " ticketState="
-                             << static_cast<int>(renderManager.GetVideoPresentationWorkTicketState(
-                                    *currentB.workTicket))
-                             << " preparedCandidate="
-                             << (videoGraph->PreparedCandidateTicket()
-                                     ? videoGraph->PreparedCandidateTicket()->identity.value
-                                     : 0)
-                             << " preparedRead=" << videoGraph->HasPreparedRead()
-                             << " exactPublished="
-                             << (videoGraph->Producer().Publication().FindExact(frameB.identity) !=
-                                 nullptr)
-                             << " currentPublication="
-                             << (videoGraph->Producer().Publication().Current()
-                                     ? videoGraph->Producer().Publication().Current()->source.sequence
-                                     : 0);
-            EXPECT_FALSE(videoGraph->HasPreparedRead())
+            GTEST_LOG_(INFO)
+                << "H4_B_SELECTION_PRE_OWNER source=" << frameB.identity.epoch << ':'
+                << frameB.identity.sequence << ':' << frameB.identity.timelineGeneration
+                << " ticket=" << currentB.workTicket->identity.value << " ticketState="
+                << static_cast<int>(
+                       renderManager.GetVideoPresentationWorkTicketState(*currentB.workTicket))
+                << " preparedCandidate="
+                << (videoGraph->PreparedCandidateTicket()
+                        ? videoGraph->PreparedCandidateTicket()->identity.value
+                        : 0)
+                << " preparedRead="
+                << (videoGraph->ObservePreparedRead().status ==
+                    KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED)
+                << " exactPublished="
+                << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExact(frameB.identity) != nullptr)
+                << " currentPublication="
+                << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()
+                        ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source.sequence
+                        : 0);
+            EXPECT_EQ(videoGraph->ObservePreparedRead().status,
+                      KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ABSENT)
                 << "the preparation lease was discharged only by exact composition completion";
             GTEST_LOG_(INFO) << "H4_QUEUED_B_SELECTED_AWAITING_OWNER_ADOPTION source="
                              << frameB.identity.epoch << ':' << frameB.identity.sequence << ':'
-                             << frameB.identity.timelineGeneration << " ticket="
-                             << currentB.workTicket->identity.value << " renderWork="
+                             << frameB.identity.timelineGeneration
+                             << " ticket=" << currentB.workTicket->identity.value << " renderWork="
                              << (futureBRenderedWork ? futureBRenderedWork->workGeneration : 0)
                              << " completedTimeline=" << state.completedValue
                              << " schedulerSelected=true currentPublicationStillA=true";
@@ -16813,8 +19866,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           EXPECT_EQ(retainedAInfo->geometryPublication->semantic.identity,
                     retainedASemanticIdentity)
               << "retained composition consumes A's slot-bound semantic snapshot, not B's";
-          const auto* retainedATarget = mutablePqVideoCandidate->VideoGraph()
-                                            ->Producer().Publication().FindExact(issue.source);
+          const auto* retainedATarget = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(issue.source);
           ASSERT_NE(retainedATarget, nullptr);
           EXPECT_EQ(retainedATarget->workTicket, std::optional{issue.ticket});
           EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(issue.ticket),
@@ -16918,7 +19970,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                          ? outputGraph->Executor().CurrentSourceIdentity()->sequence
                                          : 0)
                                  << " bT="
-                                 << (mutablePqVideoCandidate->VideoGraph()->Producer()
+                                 << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph())
                                              .Publication().FindExact(frameB.identity) != nullptr)
                                  << " coordinator="
                                  << static_cast<int>(mutablePqVideoCandidate->FrameCoordinator()
@@ -17183,8 +20235,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               }
               const auto bBridgeSource =
                   mutablePqVideoCandidate->PresentedVideoSourceIdentity();
-              const auto* const bCompletedT = mutablePqVideoCandidate->VideoGraph()
-                                                  ->Producer().Publication().FindExact(
+              const auto* const bCompletedT = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                                                       frameB.identity);
               const auto bScheduler = renderManager.GetVideoPresentationInfo();
               GTEST_LOG_(INFO)
@@ -17341,9 +20392,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto exactCompletion = videoGraph->ReconcilePendingSubmission();
               ASSERT_EQ(exactCompletion.status,
                         KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
-              EXPECT_FALSE(videoGraph->Producer().PendingWorkTicket());
+              EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).PendingWorkTicket());
               const auto* const exactT =
-                  videoGraph->Producer().Publication().FindExact(issue.source);
+                  KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExact(issue.source);
               ASSERT_NE(exactT, nullptr);
               ASSERT_TRUE(exactT->IsStructurallyValid());
               ASSERT_EQ(exactT->workTicket, std::optional{issue.ticket});
@@ -17366,10 +20417,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_NE(videoGraph, nullptr);
             ASSERT_NE(coordinator, nullptr);
             const auto* const adoptedB =
-                videoGraph->Producer().Publication().FindExact(issue.source);
+                KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExact(issue.source);
             const auto coordinatorSource = coordinator->InputVideoSourceForDiagnostics();
-            if (adoptedB && videoGraph->Producer().Publication().Current() &&
-                videoGraph->Producer().Publication().Current()->source == issue.source &&
+            if (adoptedB && KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current() &&
+                KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source == issue.source &&
                 !coordinator->HasPreparedVideoGuiOutput() &&
                 coordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE &&
                 coordinatorSource == std::optional{issue.source})
@@ -17745,7 +20796,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           auto* const videoGraph = mutablePqVideoCandidate->VideoGraph();
           ASSERT_NE(videoGraph, nullptr);
           const auto* const selectedBT =
-              videoGraph->Producer().Publication().FindExact(issue.source);
+              KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().FindExact(issue.source);
           ASSERT_NE(selectedBT, nullptr)
               << "the selected B handle's normal RenderUpdate must reconcile and publish the "
                  "same T that completed while A was current";
@@ -17777,22 +20828,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                           ->LastCompositionDecisionForDiagnostics()
                     : -1)
             << " publishedT="
-            << (mutablePqVideoCandidate->VideoGraph()->Producer().Publication().Current()
-                    ? mutablePqVideoCandidate->VideoGraph()
-                          ->Producer()
+            << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().Current()
+                    ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph())
                           .Publication()
                           .Current()
                           ->source.sequence
                     : 0)
             << " publishedTTicket="
-            << (mutablePqVideoCandidate->VideoGraph()->Producer().Publication().Current() &&
-                        mutablePqVideoCandidate->VideoGraph()
-                                ->Producer()
+            << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().Current() &&
+                        KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph())
                                 .Publication()
                                 .Current()
                                 ->workTicket
-                    ? mutablePqVideoCandidate->VideoGraph()
-                          ->Producer()
+                    ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph())
                           .Publication()
                           .Current()
                           ->workTicket->identity.value
@@ -17859,7 +20907,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << " renderTargetValid="
             << videoRenderer->GetOutputPreparationRenderTargetSnapshot().IsValid()
             << " exactVideoTarget="
-            << (mutablePqVideoCandidate->VideoGraph()->Producer().Publication().FindExact(
+            << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                     issue.source) != nullptr)
             << " requestedFeedback=" << issue.requestedFeedback
             << " presentCount=" << state.presents
@@ -18025,9 +21073,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << " guiLeaseAvailable="
             << mutablePqVideoCandidate->GuiGraph()->Frame().HasCurrentContent()
             << " producerTicketMatches="
-            << (mutablePqVideoCandidate->VideoGraph()->Producer().Publication().FindExact(
+            << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                     issue.source) &&
-                mutablePqVideoCandidate->VideoGraph()->Producer().Publication().FindExact(
+                KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                     issue.source)->workTicket == std::optional{issue.ticket})
             << " controllerFailure="
             << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
@@ -18540,7 +21588,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                  "reach native acceptance";
         }
         const auto* const exactT =
-            mutablePqVideoCandidate->VideoGraph()->Producer().Publication().FindExact(issue.source);
+            KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(issue.source);
         if (qualifyFutureTBeforeCurrentSelection && index == 1)
         {
           ASSERT_NE(exactT, nullptr)
@@ -19093,12 +22141,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                ? coordinator->InputVideoWorkTicketForDiagnostics()->identity.value
                                : 0)
                        << " videoOutstanding=" << video->HasOutstandingOwnership()
-                       << " producerActive=" << video->Producer().HasActiveTransaction()
+                       << " producerActive=" << KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*video).HasActiveTransaction()
                        << " producerPending=" << video->HasPendingSubmission()
                        << " producerPublication="
-                       << video->Producer().Publication().Current().has_value()
+                       << KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*video).Publication().Current().has_value()
                        << " producerReadOwnership="
-                       << video->Producer().Publication().HasOutstandingReadOwnership()
+                       << KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*video).Publication().HasOutstandingReadOwnership()
                        << " pqExecutor="
                        << (pqOutput ? static_cast<int>(pqOutput->Executor().State()) : -1)
                        << " pqExecutorLease="
@@ -19165,7 +22213,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedExecutionOutstandingLeases(system),
               0U);
     ASSERT_TRUE(retainedVideoPredecessor->LocalQuiescenceCertificate());
-    EXPECT_TRUE(retainedVideoPredecessor->LocalQuiescenceCertificate()->IsComplete());
+    const auto& predecessorQuiescence =
+        *retainedVideoPredecessor->LocalQuiescenceCertificate();
+    EXPECT_TRUE(predecessorQuiescence.IsComplete() ||
+                (predecessorQuiescence.deferredNativePresentRelease &&
+                 predecessorQuiescence.IsCompleteForSuccessorHandoff()))
+        << "the certificate may be refreshed after owner release progression, or retain its "
+           "explicit successor-handoff exception; current ownership and exact WSI release are "
+           "asserted independently";
     EXPECT_EQ(retainedVideoPredecessor->LocalQuiescenceCertificate()->runtime,
               retainedVideoPredecessor->CommandOrigin());
     const auto& predecessorCommandObservation = predecessorCommandObservationBeforeDetach;
@@ -19805,6 +22860,37 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+       GuiOnlyGeometryReplacementPromotesOnlyAfterItsExactPresentedFeedback)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .firstPresentation = {.qualifyGuiOnlyGeometryReplacementPresentation = true},
+      });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       DiscardedGeometryReplacementCannotPromoteOrTransferProofToNewDrawable)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .firstPresentation = {.qualifyGeometryDiscardThenDrawableSupersession = true},
+      });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       DiscardedGeometryRetirementWaitsForExecutionLeaseDuringShutdown)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .firstPresentation = {.qualifyGeometryDiscardThenDrawableSupersession = true,
+                                .qualifyDiscardedGeometryShutdown = true},
+      });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      CurrentRenderManagerTicketAdmitsItsOwnCorrelatedReadyTransitionSuccessor)
 {
   JoinedScenarioObservations observations;
@@ -20312,6 +23398,60 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+       ActiveSdrVideoGuiRetainedPreparationRequalifiesForDrawableSuccessor)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = true,
+              .initialTargetGenerationAhead = true,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+              .continueAfterInitialPqStartupForGeometry = true,
+              .qualifyOwnPendingVideoTransitionAdmission = true,
+          },
+          .nativeSdrSuccessor = {
+              .qualifyPreparationBesidePq = true,
+              .qualifyPromotion = true,
+          },
+          .firstPresentation = {
+              .qualifySdrVideoGuiRetainedIntentDrawableSuccessor = true},
+      },
+      &observations);
+  EXPECT_TRUE(observations.initialPqStartupSectionCompleted);
+  EXPECT_TRUE(observations.callbackPacingSectionCompleted);
+  EXPECT_TRUE(observations.nativeSdrPreparationBranchEntered);
+  EXPECT_TRUE(observations.nativeSdrPromotionBranchEntered);
+  EXPECT_TRUE(observations.drawableGeometryBranchEntered);
+  EXPECT_TRUE(observations.sdrVideoGuiDrawableSuccessorStaged)
+      << "the fixture must prove exact successor target resolution and candidate staging";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       DiscardedSdrVideoGuiGeometrySuccessorKeepsActiveTargetAndRuntime)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = true,
+              .initialTargetGenerationAhead = true,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyOwnPendingVideoTransitionAdmission = true,
+          },
+          .nativeSdrSuccessor = {
+              .qualifyPreparationBesidePq = true,
+              .qualifyPromotion = true,
+          },
+          .firstPresentation = {.qualifySdrVideoGuiGeometryDiscardedPresentation = true},
+      });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      NativeSdrFirstFrameAdmissionPublishesExactTargetBeforePresentedPromotion)
 {
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
@@ -20383,10 +23523,16 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_GT(observations.guiSnapshotQueriesDuringSystemTeardown, 0U)
       << "the registered GUI snapshot callback must remain callable after shutdown progression "
          "begins";
-  EXPECT_EQ(observations.guiSnapshotQueriesDuringControllerProgress, 0U)
-      << "this fixture's production shutdown progression did not reach the GUI-resource-retirement "
-         "snapshot branch; the explicit test-only teardown query covers callback lifetime only";
+  EXPECT_GT(observations.guiSnapshotQueriesDuringControllerProgress, 0U)
+      << "runtime retirement must consult the external GUI participant before completing its "
+         "exact resource binding";
+  EXPECT_GT(observations.guiSnapshotQueriesDuringOtherTeardown, 0U)
+      << "the runtime host may recheck the participant while its destructor drains resources";
   EXPECT_EQ(observations.guiSnapshotQueriesFromTeardownProbe, 1U);
+  EXPECT_EQ(observations.guiSnapshotQueriesDuringSystemTeardown,
+            observations.guiSnapshotQueriesDuringControllerProgress +
+                observations.guiSnapshotQueriesDuringOtherTeardown +
+                observations.guiSnapshotQueriesFromTeardownProbe);
   ASSERT_TRUE(observations.guiParticipantSnapshotDuringSystemTeardown);
   EXPECT_EQ(observations.guiParticipantSnapshotDuringSystemTeardown->state,
             KODI::VIDEO::GuiCompositeParticipantState::READY);
@@ -20407,44 +23553,68 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   });
 }
 
-TEST_F(VulkanNativeRuntimeBuilderTest,
-     NearDueAsyncVideoOutputRemainsEligibleAfterSchedulerAdvances)
+TEST_F(VulkanNativeRuntimeBuilderTest, NearDueAsyncVideoOutputRemainsEligibleAfterSchedulerAdvances)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
-    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
-      .videoAdmission = {
-          .qualifyNativeVideoAdmission = true,
-      },
-      .frameOrdering = {
-          .qualifyDistinctSourceOrdering = true,
-          .qualifyAsyncRetainedNearDueOutput = true,
-          .qualifySupersededAOutputThenProgressB = true,
-      },
+      .videoAdmission =
+          {
+              .qualifyNativeVideoAdmission = true,
+          },
+      .frameOrdering =
+          {
+              .qualifyDistinctSourceOrdering = true,
+              .qualifyAsyncRetainedNearDueOutput = true,
+              .qualifySupersededAOutputThenProgressB = true,
+          },
   });
 }
 
-TEST_F(VulkanNativeRuntimeBuilderTest,
-     QueuedFutureTUsesProductionOwnerBridgeBeforeSelection)
+TEST_F(VulkanNativeRuntimeBuilderTest, QueuedFutureTUsesProductionOwnerBridgeBeforeSelection)
 {
-    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
-      .videoAdmission = {
-          .qualifyNativeVideoAdmission = true,
-      },
-      .frameOrdering = {
-          .qualifyDistinctSourceOrdering = true,
-          .qualifyAsyncRetainedNearDueOutput = true,
-      },
-      .compositionProgress = {
-          .qualifyFutureTBeforeCurrentSelection = true,
-          .qualifyProductionQueuedPreparationBridge = true,
-      },
+      .videoAdmission =
+          {
+              .qualifyNativeVideoAdmission = true,
+          },
+      .frameOrdering =
+          {
+              .qualifyDistinctSourceOrdering = true,
+              .qualifyAsyncRetainedNearDueOutput = true,
+          },
+      .compositionProgress =
+          {
+              .qualifyFutureTBeforeCurrentSelection = true,
+              .qualifyProductionQueuedPreparationBridge = true,
+          },
+  });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, PreparedReadBusyPreservesExactLeaseForProductionOwnerRetry)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission =
+          {
+              .qualifyNativeVideoAdmission = true,
+          },
+      .frameOrdering =
+          {
+              .qualifyDistinctSourceOrdering = true,
+              .qualifyAsyncRetainedNearDueOutput = true,
+          },
+      .compositionProgress =
+          {
+              .qualifyFutureTBeforeCurrentSelection = true,
+              .qualifyPreparedReadTransferBusy = true,
+          },
   });
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
-     QueuedVideoGuiPreparationPreservesAllNavigationWatermarkIdentityThroughAdoption)
+       QueuedVideoGuiPreparationPreservesAllNavigationWatermarkIdentityThroughAdoption)
 {
   if (!KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled())
     GTEST_SKIP() << "run with the GUI_NAVIGATION recorder profile to materialize watermark "

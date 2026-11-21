@@ -11,9 +11,74 @@
 #include "utils/HDRCapabilities.h"
 
 #include <cmath>
+#include <utility>
 
 namespace KODI::VIDEO
 {
+
+bool IsVideoToneMapMethodSupported(const RendererColorCapabilities& renderer,
+                                  VideoToneMapMethod method) noexcept
+{
+  if (method == VideoToneMapMethod::OFF)
+    return true;
+
+  // The absent refinement preserves the established shared capability contract. Backends
+  // with a known processor publish an explicit set so policy and settings use the same facts.
+  if (!renderer.toneMapMethods)
+    return method == VideoToneMapMethod::REINHARD || method == VideoToneMapMethod::HABLE;
+
+  switch (method)
+  {
+    case VideoToneMapMethod::REINHARD:
+      return HasToneMapMethodCapability(*renderer.toneMapMethods,
+                                        VideoToneMapMethodCapability::REINHARD);
+    case VideoToneMapMethod::HABLE:
+      return HasToneMapMethodCapability(*renderer.toneMapMethods,
+                                        VideoToneMapMethodCapability::HABLE);
+    case VideoToneMapMethod::OFF:
+    case VideoToneMapMethod::ACES:
+      return false;
+  }
+  return false;
+}
+
+bool IsVideoToneMapParameterValid(VideoToneMapMethod method, double parameter) noexcept
+{
+  if (!std::isfinite(parameter))
+    return false;
+
+  switch (method)
+  {
+    case VideoToneMapMethod::OFF:
+    case VideoToneMapMethod::HABLE:
+      return parameter == 1.0;
+    case VideoToneMapMethod::REINHARD:
+      return parameter >= VIDEO_REINHARD_CONTRAST_MIN &&
+             parameter <= VIDEO_REINHARD_CONTRAST_MAX;
+    case VideoToneMapMethod::ACES:
+      return false;
+  }
+  return false;
+}
+
+double GetDefaultVideoToneMapParameter(VideoToneMapMethod method) noexcept
+{
+  return method == VideoToneMapMethod::REINHARD ? VIDEO_REINHARD_CONTRAST_DEFAULT : 1.0;
+}
+
+bool IsVideoToneMapSelectionSupported(const RendererColorCapabilities& renderer,
+                                     VideoToneMapMethod method,
+                                     float parameter) noexcept
+{
+  return IsVideoToneMapMethodSupported(renderer, method) &&
+         IsVideoToneMapParameterValid(method, parameter);
+}
+
+bool HasSupportedVideoToneMapMethod(const RendererColorCapabilities& renderer) noexcept
+{
+  return IsVideoToneMapMethodSupported(renderer, VideoToneMapMethod::REINHARD) ||
+         IsVideoToneMapMethodSupported(renderer, VideoToneMapMethod::HABLE);
+}
 
 DolbyVisionReshapePreference ParseP81RouteOverride(std::string_view value) noexcept
 {
@@ -62,6 +127,8 @@ VideoOutputMode OutputMode(OutputEncoding encoding)
 }
 
 bool PeakDetectionRequested(const VideoColorPolicySettings& settings);
+bool WantsSdr(const DisplayColorCapabilities& display, const VideoColorPolicySettings& settings);
+bool CanUseColorProcessor(const VideoColorPolicySettings& settings);
 
 VideoColorPolicyResult Result(const VideoSourceColorState& source,
                               const RendererColorCapabilities& renderer,
@@ -80,6 +147,12 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   result.safeFallbackExecution = safeFallbackExecution;
   result.reason = reason;
   result.processing = processing;
+  result.sdrOutputRequested = WantsSdr(display, settings);
+  result.colorProcessorAllowed = CanUseColorProcessor(settings);
+  result.hdrOutputPreference = settings.hdrOutputPreference;
+  result.displayHdrEnabled = display.hdrEnabled;
+  result.toneMapPreference = settings.toneMapMethod;
+  result.toneMapPreferenceParameter = settings.toneMapParameter;
   const bool qualifiedExecution =
       execution == ColorExecutionDisposition::QUALIFIED ||
       (execution == ColorExecutionDisposition::SAFE_FALLBACK &&
@@ -196,12 +269,18 @@ bool WantsSdr(const DisplayColorCapabilities& display, const VideoColorPolicySet
   return settings.hdrOutputPreference == HdrOutputPreference::FORCE_SDR || !display.hdrEnabled;
 }
 
-bool CanToneMap(const RendererColorCapabilities& renderer,
+bool CanToneMap(const VideoSourceColorState& source,
+                const RendererColorCapabilities& renderer,
                 SourceScanMode scanMode,
                 const VideoColorPolicySettings& settings)
 {
-  return renderer.pqToneMapping && settings.toneMapMethod != VideoToneMapMethod::OFF &&
-         settings.rendererPreference != RendererPreference::DIRECT &&
+  // This capability describes the bounded HDR10 S081 route. ResolvePqOutput is also shared
+  // by HDR10+, HLG and Dolby Vision base-layer paths, which must not inherit this admission.
+  return source.classification == VideoSourceClassification::HDR10 && !source.dolbyVision &&
+         !source.HasUsableDynamicMetadata() && renderer.pqToneMapping &&
+         settings.toneMapMethod != VideoToneMapMethod::OFF &&
+         HasSupportedVideoToneMapMethod(renderer) &&
+         CanUseColorProcessor(settings) &&
          IsImportable(renderer, scanMode);
 }
 
@@ -527,13 +606,24 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                                        PolicyDisposition disposition = PolicyDisposition::SUPPORTED,
                                        PolicyReason reason = PolicyReason::NONE)
 {
+  // Evaluate once so the decision evidence describes the same eligibility predicate used below.
+  // CanToneMap is pure, and moving its evaluation before the output branch does not change the
+  // chosen route.
+  const bool canToneMap = CanToneMap(source, renderer, scanMode, settings);
+  const auto withToneMapEvidence = [canToneMap](VideoColorPolicyResult result)
+  {
+    result.canToneMapEvaluated = true;
+    result.canToneMap = canToneMap;
+    return result;
+  };
   if (!WantsSdr(display, settings) && display.pqBt2020 && HasValidHdrTargetLuminance(display))
   {
     if (processing.path == ProcessingPath::NONE)
     {
       if (!IsImportable(renderer, scanMode))
-        return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                            ImportFailureReason(scanMode));
+        return withToneMapEvidence(RejectResult(
+            source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+            ImportFailureReason(scanMode)));
       processing.path = (CanUseHdr10PeakDetection(source, renderer, settings, scanMode) ||
                          CanUseHdr10SignalContainment(source, renderer, settings, scanMode))
                             ? ProcessingPath::COLOR_PROCESSOR
@@ -549,7 +639,7 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                            reason, processing, OutputEncoding::PQ_BT2020);
       result.peakDetectionEligible =
           CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
-      return result;
+      return withToneMapEvidence(std::move(result));
     }
     auto result = Result(source, renderer, display, settings, disposition,
                          processing.path == ProcessingPath::COLOR_PROCESSOR
@@ -559,25 +649,31 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                          OutputEncoding::PQ_BT2020);
     result.peakDetectionEligible =
         CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
-    return result;
+    return withToneMapEvidence(std::move(result));
   }
 
-  if (CanToneMap(renderer, scanMode, settings))
+  if (canToneMap)
   {
+    if (!IsVideoToneMapSelectionSupported(renderer, settings.toneMapMethod,
+                                          settings.toneMapParameter))
+      return withToneMapEvidence(RejectResult(
+          source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
+          PolicyReason::TONE_MAPPING_METHOD_UNSUPPORTED));
+
     processing.path = ProcessingPath::COLOR_PROCESSOR;
     processing.toneMap = ToneMapMode::HDR_TO_SDR;
     if (processing.fallback.mode == VideoColorFallbackMode::LEGACY_DIRECT)
       processing.fallback = {};
     const PolicyDisposition mappedDisposition =
         disposition == PolicyDisposition::SUPPORTED ? PolicyDisposition::SUPPORTED : disposition;
-    return Result(source, renderer, display, settings, mappedDisposition,
+    return withToneMapEvidence(Result(source, renderer, display, settings, mappedDisposition,
                   mappedDisposition == PolicyDisposition::SAFE_FALLBACK
                       ? ColorExecutionDisposition::SAFE_FALLBACK
                       : ColorExecutionDisposition::QUALIFIED,
                   mappedDisposition == PolicyDisposition::SAFE_FALLBACK
                       ? SafeFallbackExecution::QUALIFIED_PROCESSING
                       : SafeFallbackExecution::NONE,
-                  reason, processing, OutputEncoding::SDR_BT709);
+                  reason, processing, OutputEncoding::SDR_BT709));
   }
 
   const PolicyReason failureReason = WantsSdr(display, settings)
@@ -585,8 +681,8 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                                      : display.pqBt2020 && !HasValidHdrTargetLuminance(display)
                                          ? PolicyReason::HDR_TARGET_LUMINANCE_UNAVAILABLE
                                          : PolicyReason::HDR_DISPLAY_UNAVAILABLE;
-  return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
-                      failureReason);
+  return withToneMapEvidence(RejectResult(source, renderer, display, settings,
+                                          PolicyDisposition::UNSUPPORTED, failureReason));
 }
 
 VideoColorPolicyResult ResolveBaseLayer(const VideoSourceColorState& source,

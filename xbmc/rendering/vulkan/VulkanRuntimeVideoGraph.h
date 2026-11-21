@@ -3,6 +3,7 @@
 #include "VulkanLibplaceboProducerBundle.h"
 #include "VulkanNativeOutputPolicy.h"
 #include "VulkanRuntimeFoundation.h"
+#include "VulkanRuntimeVideoGraphProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
 #if defined(HAVE_LIBVA)
@@ -30,6 +31,40 @@ enum class VulkanRuntimeVideoGraphStatus
   SUCCESS,
   INVALID_INPUT,
   PRODUCER_FAILED,
+};
+
+enum class VulkanPreparedReadAccessStatus
+{
+  ACQUIRED,
+  BUSY,
+  ABSENT,
+  STALE,
+};
+
+//! Pointer-free facts observed while the graph's prepared-read lock was held.
+//! These facts do not authorize use of the underlying Vulkan image; consumers
+//! must obtain the move-only lease through TakePreparedRead().
+struct VulkanPreparedReadFacts
+{
+  KODI::VIDEO::VideoPresentationWorkTicket workTicket;
+  KODI::VIDEO::LIBPLACEBO::RendererPreparationReadIdentity readIdentity;
+  VideoPictureIdentity source;
+  uint64_t publicationIdentity{};
+  uint64_t targetGeneration{};
+  uint64_t imageGeneration{};
+  VkExtent2D extent{};
+};
+
+struct VulkanPreparedReadObservation
+{
+  VulkanPreparedReadAccessStatus status{VulkanPreparedReadAccessStatus::ABSENT};
+  std::optional<VulkanPreparedReadFacts> facts;
+};
+
+struct VulkanPreparedReadTransfer
+{
+  VulkanPreparedReadAccessStatus status{VulkanPreparedReadAccessStatus::ABSENT};
+  std::optional<VulkanCompletedVideoTargetPreparationReadLease> lease;
 };
 
 // Topology admission is distinct from producer lifetime and GPU execution.
@@ -63,9 +98,99 @@ struct VulkanRuntimeVideoGraphInput
   }
 };
 
-class VulkanRuntimeVideoGraph final
+class VulkanRuntimeVideoGraph final : public VulkanRuntimeVideoGraphProvider
 {
 public:
+  //! Nonblocking reservation for this graph's synchronous producer transaction. It owns CPU
+  //! operation ordering only and never represents GPU completion or resource lifetime.
+  class OperationClaim final
+  {
+  public:
+    OperationClaim() = default;
+    ~OperationClaim() { Reset(); }
+    OperationClaim(const OperationClaim&) = delete;
+    OperationClaim& operator=(const OperationClaim&) = delete;
+    OperationClaim(OperationClaim&& other) noexcept { *this = std::move(other); }
+    OperationClaim& operator=(OperationClaim&& other) noexcept
+    {
+      if (this == &other)
+        return *this;
+      Reset();
+      m_graph = std::exchange(other.m_graph, nullptr);
+      m_runtimeGeneration = std::exchange(other.m_runtimeGeneration, 0);
+      m_executionContext = std::exchange(other.m_executionContext, {});
+      return *this;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return m_graph != nullptr; }
+    [[nodiscard]] bool IsFor(const VulkanRuntimeVideoGraph& graph) const noexcept
+    {
+      return m_graph == &graph && m_runtimeGeneration == graph.m_runtimeGeneration &&
+             m_executionContext == graph.m_identity &&
+             graph.m_operationClaimActive.load(std::memory_order_acquire);
+    }
+
+  private:
+    friend class VulkanRuntimeVideoGraph;
+    explicit OperationClaim(VulkanRuntimeVideoGraph* graph) noexcept
+      : m_graph(graph), m_runtimeGeneration(graph->m_runtimeGeneration),
+        m_executionContext(graph->m_identity)
+    {
+    }
+    void Reset() noexcept
+    {
+      if (m_graph)
+      {
+        m_graph->m_operationClaimActive.store(false, std::memory_order_release);
+        m_graph = nullptr;
+        m_runtimeGeneration = 0;
+        m_executionContext = {};
+      }
+    }
+    VulkanRuntimeVideoGraph* m_graph{};
+    uint64_t m_runtimeGeneration{};
+    GraphicsExecutionContextIdentity m_executionContext;
+  };
+
+  enum class OperationClaimStatus : uint8_t
+  {
+    ACQUIRED,
+    BUSY,
+  };
+
+  enum class AttachmentPendingStatus : uint8_t
+  {
+    PENDING,
+    BUSY,
+    NOT_PRISTINE,
+  };
+
+  struct ProducerStateFacts
+  {
+    bool producerTransactionActive{};
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingWorkTicket;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> preparedCandidateTicket;
+    KODI::UTILS::FlightVideoWorkIdentity flightIdentity;
+    bool pendingSubmission{};
+    std::optional<VideoPictureIdentity> pendingSource;
+    std::optional<RenderFrameHandle> pendingHandle;
+    bool pendingBobOperation{};
+    bool preparedRead{};
+    bool outstandingReadOwnership{};
+  };
+
+  struct ProducerStateObservation
+  {
+    OperationClaimStatus status{OperationClaimStatus::BUSY};
+    std::optional<ProducerStateFacts> facts;
+  };
+
+  struct PublicationObservation
+  {
+    OperationClaimStatus status{OperationClaimStatus::BUSY};
+    std::optional<VulkanCompletedVideoTargetSnapshot> current;
+    std::optional<VulkanCompletedVideoTargetSnapshot> exact;
+  };
+
   VulkanRuntimeVideoGraph(const VulkanRuntimeVideoGraph&) = delete;
   VulkanRuntimeVideoGraph& operator=(const VulkanRuntimeVideoGraph&) = delete;
   ~VulkanRuntimeVideoGraph()
@@ -78,11 +203,21 @@ public:
                                  std::unique_ptr<VulkanRuntimeVideoGraph>>
   Create(const VulkanRuntimeVideoGraphInput& input);
 
-  [[nodiscard]] VulkanLibplaceboProducerBundle& Producer() noexcept { return *m_producer; }
-  [[nodiscard]] const VulkanLibplaceboProducerBundle& Producer() const noexcept
+  [[nodiscard]] OperationClaimStatus TryAcquireOperationClaim(OperationClaim& claim) noexcept;
+  [[nodiscard]] ProducerStateObservation ObserveProducerState() const noexcept;
+  [[nodiscard]] ProducerStateObservation ObserveProducerStateOwned(
+      const OperationClaim& claim) const noexcept;
+  [[nodiscard]] PublicationObservation ObserveCurrentAndExactPublication(
+      const VideoPictureIdentity& source,
+      std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> operation,
+      uint64_t rendererExecutionGeneration) const noexcept;
+  [[nodiscard]] bool ProducerTransactionMayBeActive() const noexcept;
+  [[nodiscard]] constexpr KODI::VIDEO::VideoRenderTargetColorState::TargetMode RenderTargetMode()
+      const noexcept
   {
-    return *m_producer;
+    return KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
   }
+
   [[nodiscard]] std::shared_ptr<std::atomic_bool> RuntimeValidityToken() const noexcept
   {
     return m_runtimeValid;
@@ -104,35 +239,27 @@ public:
   {
     if (source && !source->IsPresentationAdmissible())
       source.reset();
+    std::lock_guard lock(m_publicationSourceAuthorityMutex);
     m_publicationSourceAuthority = std::move(source);
+  }
+  [[nodiscard]] std::optional<::VideoPictureIdentity>
+  PublicationSourceAuthoritySnapshot() const noexcept
+  {
+    std::lock_guard lock(m_publicationSourceAuthorityMutex);
+    return m_publicationSourceAuthority;
   }
   void SetCanonicalSourceLifetimeAuthority(
       ::VideoSourceLifetimeIdentity lifetime) noexcept
   {
-    std::lock_guard lock(m_sourceLifetimeMutex);
-    const auto previous = m_canonicalSourceLifetimeAuthority;
-    if (lifetime.IsValid())
-      m_canonicalSourceLifetimeAuthority = lifetime;
-    else
-      m_canonicalSourceLifetimeAuthority.reset();
-    if (previous != m_canonicalSourceLifetimeAuthority)
-    {
-      ++m_canonicalSourceLifetimeAuthorityGeneration;
-      if (m_canonicalSourceLifetimeAuthorityGeneration == 0)
-        ++m_canonicalSourceLifetimeAuthorityGeneration;
-    }
+    SetCanonicalSourceLifetimeAuthorityPair(this, nullptr, lifetime);
   }
-  [[nodiscard]] bool SetAttachmentPending() noexcept
-  {
-    if (m_producer && !m_producer->HasActiveTransaction() && !m_pendingSubmission &&
-        !m_pendingBobOperation)
-    {
-      auto expected = VulkanVideoGraphAttachmentState::ACTIVE;
-      return m_attachmentState.compare_exchange_strong(
-          expected, VulkanVideoGraphAttachmentState::PENDING, std::memory_order_acq_rel);
-    }
-    return false;
-  }
+  //! Atomically applies one source lifetime to the exact selected graph pair. A null graph is
+  //! ignored and a shared graph identity is locked and updated only once.
+  static void SetCanonicalSourceLifetimeAuthorityPair(
+      VulkanRuntimeVideoGraph* first,
+      VulkanRuntimeVideoGraph* second,
+      ::VideoSourceLifetimeIdentity lifetime) noexcept;
+  [[nodiscard]] AttachmentPendingStatus SetAttachmentPending() noexcept;
   [[nodiscard]] bool ActivateAttachment() noexcept
   {
     auto expected = VulkanVideoGraphAttachmentState::PENDING;
@@ -150,8 +277,6 @@ public:
     if (m_runtimeValid)
       m_runtimeValid->store(false, std::memory_order_release);
   }
-  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* ImporterFor(
-      const VideoPicture& picture) noexcept;
   [[nodiscard]] bool SupportsSoftwareImport() const noexcept
   {
     return m_softwareImporter != nullptr;
@@ -162,20 +287,19 @@ public:
   }
   [[nodiscard]] bool SupportsFieldAwareExecution() const noexcept
   {
-    return m_producer && m_producer->SupportsFieldAwareExecution();
+    return m_supportsFieldAwareExecution;
   }
   [[nodiscard]] bool SupportsHdr10SignalContainment() const noexcept
   {
-    return m_producer && m_producer->SupportsHdr10SignalContainment();
+    return m_supportsHdr10SignalContainment;
   }
   [[nodiscard]] KODI::VIDEO::DolbyVisionProcessingCapability DolbyVisionCapability() const noexcept
   {
-    return m_producer ? m_producer->DolbyVisionCapability()
-                      : KODI::VIDEO::DolbyVisionProcessingCapability::NONE;
+    return m_dolbyVisionCapability;
   }
   [[nodiscard]] uint32_t PresentationBufferCapacity() const noexcept
   {
-    return m_producer ? m_producer->PresentationBufferCapacity() : 0;
+    return m_presentationBufferCapacity;
   }
   [[nodiscard]] static KODI::VIDEO::SourceImportCapability ResolveSourceImportCapability(
       bool software, bool hardware, bool fieldAwareExecution) noexcept
@@ -203,28 +327,56 @@ public:
       uint32_t height,
       std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
           successorField = std::nullopt) noexcept;
-  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult SubmitOwned(
+      OperationClaim& claim,
+      const VideoPicture& picture,
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+      const KODI::VIDEO::VideoColorRenderRequest& color,
+      uint32_t width,
+      uint32_t height,
+      std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
+          successorField = std::nullopt) noexcept;
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept override
   {
     return m_identity;
   }
-  [[nodiscard]] uint64_t RuntimeGeneration() const noexcept { return m_runtimeGeneration; }
+  [[nodiscard]] uint64_t RuntimeGeneration() const noexcept override { return m_runtimeGeneration; }
   [[nodiscard]] const std::optional<VulkanNativeOutputPolicySnapshot>& OutputPolicy() const noexcept
   {
     return m_outputPolicy;
   }
-  [[nodiscard]] bool HasOutstandingOwnership() const noexcept
-  {
-    return m_producer &&
-           (m_producer->HasActiveTransaction() ||
-            m_producer->Publication().HasOutstandingReadOwnership() ||
-            static_cast<bool>(m_pendingBobOperation));
-  }
-  [[nodiscard]] bool HasPendingSubmission() const noexcept
-  {
-    return m_pendingSubmission.has_value();
-  }
+  [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
+  [[nodiscard]] bool HasOutstandingPublicationOwnership() const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactPublication(
+      const VideoPictureIdentity& source,
+      std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> operation = std::nullopt,
+      uint64_t rendererExecutionGeneration = 0) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveCurrentPublication(
+      uint64_t rendererExecutionGeneration = 0) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot>
+  ObserveForOutputPreparation(const VideoPictureIdentity& source,
+                             uint64_t rendererExecutionGeneration = 0) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrent(
+      const KODI::VIDEO::VideoPresentationInfo& current) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrent(
+      const KODI::VIDEO::VideoPresentationInfo& current,
+      const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrentSource(
+      const KODI::VIDEO::VideoPresentationInfo& current) const noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireExactRead(
+      const VulkanCompletedVideoTargetSnapshot& snapshot,
+      VulkanCompletionAuthority& completion,
+      VulkanCompletedVideoTargetReadLease& lease) noexcept;
+  [[nodiscard]] bool OwnsExactReadLease(
+      const VulkanCompletedVideoTargetSnapshot& snapshot,
+      const VulkanCompletedVideoTargetReadLease& lease) const noexcept override;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus PollReadCompletions() noexcept override;
+  [[nodiscard]] bool HasPendingSubmission() const noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
   ReconcilePendingSubmission() noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+  ReconcilePendingSubmissionOwned(OperationClaim& claim) noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
   ReconcilePendingSubmissionForPreparation(
       ::CRenderManager& renderManager,
@@ -236,78 +388,131 @@ public:
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus RetainPreparedRead(
       ::CRenderManager& renderManager,
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
-  [[nodiscard]] bool HasPreparedRead() const noexcept
-  {
-    return m_preparationRead && m_preparationRead->IsValid();
-  }
+  [[nodiscard]] VulkanPreparedReadObservation ObservePreparedRead() const noexcept;
   //! Read-only projection of the producer publication's exact retained preparation candidate.
-  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
-  PreparedCandidateTicket() const noexcept
-  {
-    return m_producer ? m_producer->PreparedCandidateTicket() : std::nullopt;
-  }
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket> PreparedCandidateTicket()
+      const noexcept;
   //! Read-only projection of the one bounded queued-preparation source: prefer a retained
   //! completed candidate, otherwise expose the exact in-flight producer ticket for completion
   //! reconciliation. This does not create or retain candidate state.
-  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
-  PreparationCandidateTicket() const noexcept
-  {
-    if (!m_producer)
-      return std::nullopt;
-    if (const auto prepared = m_producer->PreparedCandidateTicket())
-      return prepared;
-    if (m_producer->HasActiveTransaction())
-      return m_producer->PendingWorkTicket();
-    return std::nullopt;
-  }
-  [[nodiscard]] const VulkanCompletedVideoTargetPreparationReadLease* PreparedRead() const noexcept
-  {
-    return HasPreparedRead() ? &*m_preparationRead : nullptr;
-  }
-  [[nodiscard]] std::optional<VulkanCompletedVideoTargetPreparationReadLease>
-  TakePreparedRead(const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
-  void ProgressPreparedRead(::CRenderManager& renderManager) noexcept;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket> PreparationCandidateTicket()
+      const noexcept;
+  [[nodiscard]] VulkanPreparedReadTransfer TakePreparedRead(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
+  [[nodiscard]] VulkanPreparedReadAccessStatus ProgressPreparedRead(
+      ::CRenderManager& renderManager) noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetPublicationStatus AdoptPrepared(
       ::CRenderManager& renderManager,
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
-  [[nodiscard]] RendererRetirementNotificationStatus RetireFrame(
-      const RenderFrameHandle& handle, RendererRetirementReason reason);
+  [[nodiscard]] RendererRetirementNotificationStatus RetireFrame(const RenderFrameHandle& handle,
+                                                                 RendererRetirementReason reason);
   [[nodiscard]] RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle);
 
 private:
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult SubmitImpl(
+      OperationClaim& claim,
+      const VideoPicture& picture,
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+      const KODI::VIDEO::VideoColorRenderRequest& color,
+      uint32_t width,
+      uint32_t height,
+      std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
+          successorField) noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+  ReconcilePendingSubmissionForPreparationOwned(
+      OperationClaim& claim,
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus RetainPreparedReadImpl(
+      OperationClaim& claim,
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
+  [[nodiscard]] bool RevokePreparedCandidateImpl(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      std::unique_lock<std::mutex>& preparedReadLock) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetPublicationStatus AdoptPreparedImpl(
+      OperationClaim& claim,
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactPublicationOwned(
+      const OperationClaim& claim,
+      const VideoPictureIdentity& source,
+      std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> operation,
+      uint64_t rendererExecutionGeneration) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveCurrentPublicationOwned(
+      const OperationClaim& claim,
+      uint64_t rendererExecutionGeneration) const noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot>
+  ObserveForOutputPreparationOwned(const OperationClaim& claim,
+                                   const VideoPictureIdentity& source,
+                                   uint64_t rendererExecutionGeneration) const noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquirePreparationReadImpl(
+      OperationClaim& claim,
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      VulkanCompletedVideoTargetPreparationReadLease& lease) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus AcquireExactReadImpl(
+      const VulkanCompletedVideoTargetSnapshot& snapshot,
+      VulkanCompletionAuthority& completion,
+      VulkanCompletedVideoTargetReadLease& lease) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetPublicationStatus AdoptPreparedOwned(
+      OperationClaim& claim,
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus RetainPreparedReadOwned(
+      OperationClaim& claim,
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) noexcept;
+  [[nodiscard]] VulkanPreparedReadAccessStatus ProgressPreparedReadOwned(
+      OperationClaim& claim,
+      ::CRenderManager& renderManager) noexcept;
+  [[nodiscard]] VulkanPreparedReadTransfer TakePreparedReadOwned(
+      OperationClaim& claim,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
+  [[nodiscard]] RendererRetirementNotificationStatus RetireFrameOwned(
+      OperationClaim& claim,
+      const RenderFrameHandle& handle,
+      RendererRetirementReason reason);
+  [[nodiscard]] RendererReleaseStatus TryReleaseBufferOwned(
+      OperationClaim& claim,
+      const RenderFrameHandle& handle);
+
+  void SetCanonicalSourceLifetimeAuthorityLocked(::VideoSourceLifetimeIdentity lifetime) noexcept;
+
   friend class TEST::VulkanRuntimeVideoGraphTestAccess;
 
   struct PendingBobOperation;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
-  ProgressPendingBobOperation() noexcept;
+  ProgressPendingBobOperation(OperationClaim& claim) noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult SubmitOperation(
+      OperationClaim& claim,
       const VideoPicture& picture,
       const KODI::VIDEO::QualifiedVideoExecution& execution,
       KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
       const KODI::VIDEO::VideoColorRenderRequest& color,
       uint32_t width,
       uint32_t height) noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* ImporterFor(
+      const VideoPicture& picture) noexcept;
 
   [[nodiscard]] bool RevokePreparedCandidate(
+      OperationClaim& claim,
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
 
-  VulkanRuntimeVideoGraph(VulkanRuntimeFoundation& foundation,
-                          std::unique_ptr<VulkanLibplaceboProducerBundle> producer,
-                          std::unique_ptr<KODI::RENDERING::IGraphicsExecutionContextObserver>
-                              contextObserver,
-                          std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter>
-                              softwareImporter,
-                          std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter>
-                              vaapiImporter,
-                          std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter>
-                              vulkanImporter,
+  VulkanRuntimeVideoGraph(
+      VulkanRuntimeFoundation& foundation,
+      std::unique_ptr<VulkanLibplaceboProducerBundle> producer,
+      std::unique_ptr<KODI::RENDERING::IGraphicsExecutionContextObserver> contextObserver,
+      std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> softwareImporter,
+      std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> vaapiImporter,
+      std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> vulkanImporter,
 #if defined(HAVE_LIBVA)
-                          std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter>
-                              vaapiExporter,
+      std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter> vaapiExporter,
 #endif
-                          GraphicsExecutionContextIdentity identity,
-                          uint64_t runtimeGeneration,
-                          std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy) noexcept
+      GraphicsExecutionContextIdentity identity,
+      uint64_t runtimeGeneration,
+      std::optional<VulkanNativeOutputPolicySnapshot> outputPolicy) noexcept
     : m_foundation(&foundation),
       m_producer(std::move(producer)),
       m_contextObserver(std::move(contextObserver)),
@@ -321,10 +526,21 @@ private:
       m_runtimeGeneration(runtimeGeneration),
       m_outputPolicy(std::move(outputPolicy))
   {
+    m_supportsFieldAwareExecution = m_producer && m_producer->SupportsFieldAwareExecution();
+    m_supportsHdr10SignalContainment = m_producer && m_producer->SupportsHdr10SignalContainment();
+    m_dolbyVisionCapability = m_producer
+                                  ? m_producer->DolbyVisionCapability()
+                                  : KODI::VIDEO::DolbyVisionProcessingCapability::NONE;
+    m_presentationBufferCapacity = m_producer ? m_producer->PresentationBufferCapacity() : 0;
   }
 
   VulkanRuntimeFoundation* m_foundation{};
   std::unique_ptr<VulkanLibplaceboProducerBundle> m_producer;
+  bool m_supportsFieldAwareExecution{};
+  bool m_supportsHdr10SignalContainment{};
+  KODI::VIDEO::DolbyVisionProcessingCapability m_dolbyVisionCapability{
+      KODI::VIDEO::DolbyVisionProcessingCapability::NONE};
+  uint32_t m_presentationBufferCapacity{};
   std::unique_ptr<KODI::RENDERING::IGraphicsExecutionContextObserver> m_contextObserver;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_softwareImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vaapiImporter;
@@ -337,6 +553,7 @@ private:
   const std::optional<VulkanNativeOutputPolicySnapshot> m_outputPolicy;
   std::shared_ptr<std::atomic_bool> m_runtimeValid{std::make_shared<std::atomic_bool>(true)};
   std::atomic_bool m_acceptingNewWork{true};
+  mutable std::atomic_bool m_operationClaimActive{false};
   // Per-runtime, one-record-per-rejection-class diagnostics for Bob graph admission. This is
   // consulted only on a rejected submission, so normal frame admission has no extra work.
   std::atomic<uint32_t> m_bobAdmissionDiagnosticMask{0};
@@ -352,10 +569,23 @@ private:
   };
   std::optional<PendingSubmission> m_pendingSubmission;
   std::shared_ptr<PendingBobOperation> m_pendingBobOperation;
+  // Presentation-source context is distinct from the canonical source-lifetime
+  // commit mutex. This protects only the optional snapshot; graph transaction
+  // ordering remains the responsibility of the C4 operation reservation.
+  mutable std::mutex m_publicationSourceAuthorityMutex;
   std::optional<::VideoPictureIdentity> m_publicationSourceAuthority;
   std::mutex m_sourceLifetimeMutex;
   std::optional<::VideoSourceLifetimeIdentity> m_canonicalSourceLifetimeAuthority;
+  // Serializes only the optional prepared-read lease's observation and transfer.
+  // It is not the graph transaction reservation and is never held through GPU
+  // completion. Public graph operations remain the future P2D claim boundary;
+  // nested graph helpers call their private Impl form rather than re-entering
+  // a public operation wrapper.
+  mutable std::mutex m_preparationReadMutex;
   std::optional<VulkanCompletedVideoTargetPreparationReadLease> m_preparationRead;
+  // One-shot deterministic fault injection used only by Vulkan runtime tests.
+  // It sits at the same boundary as the real publication read result.
+  std::optional<VulkanCompletedVideoTargetReadStatus> m_testNextExactReadStatus;
   uint64_t m_canonicalSourceLifetimeAuthorityGeneration{0};
 };
 } // namespace KODI::RENDERING::VULKAN

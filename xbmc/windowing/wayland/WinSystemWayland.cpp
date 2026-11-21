@@ -6,13 +6,16 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "KWinNativeConfigurationOwner.h"
 #include "WinSystemWayland.h"
+#include "KWinOutputPolicyProjection.h"
 #include "utils/FlightRecorder.h"
 #include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "CompileInfo.h"
 #include "Connection.h"
+#include "GamescopeHdrControl.h"
 #include "DisplayOutputSnapshot.h"
 #include "OSScreenSaverIdleInhibitUnstableV1.h"
 #include "OptionalsReg.h"
@@ -181,7 +184,58 @@ bool CWinSystemWayland::InitWindowSystem()
                                          std::bind(&CWinSystemWayland::OnOutputAdded, this, _1, _2),
                                          std::bind(&CWinSystemWayland::OnOutputRemoved, this, _1));
 
+  // W3-C2C-2D: optional KDE device observation only. No configuration requests,
+  // no policy influence and no replacement of wl_surface.enter output authority.
+  const char* kwinObservationOptIn = getenv("KODI_W3_KWIN_OUTPUT_OBSERVE");
+  if (kwinObservationOptIn && kwinObservationOptIn[0] == '1' &&
+      kwinObservationOptIn[1] == '\0')
+  {
+    m_kwinOutputObserver = std::make_unique<CKWinOutputDeviceObserver>();
+    m_kwinOutputObserver->Register(*m_registry);
+    CLog::Log(LOGINFO, "KWOUTPUT-BOUNDARY optIn=ENABLED registration=REQUESTED");
+  }
+
+  // W3-C3-B2-H2: optional read-only management-global observation.
+  const char* managementOptIn = getenv("KODI_W3_KWIN_MANAGEMENT_OBSERVE");
+  if (managementOptIn && managementOptIn[0] == '1' &&
+      managementOptIn[1] == '\0')
+  {
+    m_kwinManagementObserver =
+        std::make_unique<CKWinOutputManagementObserver>();
+    m_kwinManagementObserver->Register(*m_registry);
+  }
+
   m_registry->Bind();
+  // W3-C3-B2-J5B7: native-holder lifecycle only.
+  // No configuration is created and no display request is sent.
+  const char* nativeOwnerOptIn = getenv("KODI_W3_KWIN_NATIVE_OWNER");
+  if (nativeOwnerOptIn && nativeOwnerOptIn[0] == '1' &&
+      nativeOwnerOptIn[1] == '\0' &&
+      m_kwinOutputObserver && m_kwinManagementObserver)
+  {
+    m_kwinNativeConfigurationOwner =
+        std::make_unique<
+            KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner>();
+
+    CLog::Log(LOGINFO,
+              "KWOUTPUT-NATIVE-OWNER lifecycle=CREATED "
+              "configuration=false submitted=false");
+  }
+
+
+  // Optional native-Gamescope report only for Kodi's Vulkan window system.
+  // OpenGL/other windowing paths retain their original discovery and roundtrips.
+  if (GetName() == "wayland-vulkan")
+  {
+    m_gamescopeHdrControl = std::make_unique<CGamescopeHdrControl>();
+    if (!m_gamescopeHdrControl->Start(
+            reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr())))
+    {
+      // A failed probe must not break the ordinary KWin/SDR route.
+      m_gamescopeHdrControl.reset();
+      CLog::Log(LOGWARNING, "GAMESCOPE-CONTROL initial observation unavailable");
+    }
+  }
 
   if (m_presentation)
   {
@@ -248,6 +302,38 @@ bool CWinSystemWayland::DestroyWindowSystem()
   if (m_systemNeutralOutputCompletionLedger)
     m_systemNeutralOutputCompletionLedger->CancelPending();
   SetSystemNeutralOutputCompletionLedger({});
+  // Destroy our optional v2 proxy before its borrowed wl_display is disconnected.
+  m_gamescopeHdrControl.reset();
+
+  // Revoke native-holder authority and release native resources
+  // before either KDE observer and the display connection.
+  if (m_kwinNativeConfigurationOwner)
+  {
+    const bool hadConfiguration =
+        m_kwinNativeConfigurationOwner->HasConfiguration();
+
+    m_kwinNativeConfigurationOwner->Stop();
+    m_kwinNativeConfigurationOwner.reset();
+
+    if (m_kwinConfigLifetimeProbeAttempted)
+    {
+      CLog::Log(LOGINFO,
+                "KWOUTPUT-CONFIG-LIFETIME result=RELEASED "
+                "hadConfiguration={} submitted=false",
+                hadConfiguration);
+    }
+
+    CLog::Log(LOGINFO,
+              "KWOUTPUT-NATIVE-OWNER lifecycle=STOPPED "
+              "configuration=false submitted=false");
+  }
+
+  if (m_kwinOutputObserver)
+    m_kwinOutputObserver->Stop();
+  m_kwinOutputObserver.reset();
+  if (m_kwinManagementObserver)
+    m_kwinManagementObserver->Stop();
+  m_kwinManagementObserver.reset();
   m_colorManager.reset();
   // wl_display_disconnect frees all proxy objects, so we have to make sure
   // all stuff is gone on the C++ side before that
@@ -257,6 +343,16 @@ bool CWinSystemWayland::DestroyWindowSystem()
   m_cursorTheme = wayland::cursor_theme_t{};
   m_outputsInPreparation.clear();
   m_outputs.clear();
+  {
+    std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+    m_gamescopeLiveOutputGlobals.clear();
+    if (m_gamescopeRegistryGeneration == std::numeric_limits<uint64_t>::max())
+      m_gamescopeRegistryGenerationExhausted = true;
+    else
+      ++m_gamescopeRegistryGeneration;
+  }
+  m_gamescopeVirtualOutputAssociation.Revoke();
+  m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
   if (m_frameCallback && KODI::UTILS::FlightRecorderIsEnabled())
   {
     const auto surface = GetPresentationSurfaceIdentity();
@@ -343,6 +439,8 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
     return false;
   }
 
+  m_gamescopeVirtualOutputAssociation.Revoke();
+  m_gamescopeSurfaceExplicitLeave.store(false, std::memory_order_release);
   m_surface = m_compositor.create_surface();
   if (!m_surface)
   {
@@ -378,10 +476,14 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
     }
     else
     {
+      // An enter for an unconfigured output is not an absent enter event.
+      m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
       CLog::Log(LOGWARNING, "Entering output that was not configured yet, ignoring");
     }
   };
   m_surface.on_leave() = [this](const wayland::output_t& wloutput) {
+    // An explicit leave defeats the missing-enter fallback for this surface.
+    m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
     if (auto output = FindOutputByWaylandOutput(wloutput))
     {
       CLog::Log(LOGDEBUG, "Leaving output \"{}\" with scale {}", UserFriendlyOutputName(output),
@@ -622,6 +724,8 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   m_fractionalScale = wayland::fractional_scale_v1_t();
   m_surface = wayland::surface_t();
   m_presentationSurfaceIdentity.reset();
+  m_gamescopeVirtualOutputAssociation.Revoke();
+  m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
   m_windowDecorator.reset();
   m_seats.clear();
   m_lastSetOutput.proxy_release();
@@ -1047,6 +1151,143 @@ CWinSystemWayland::GetVulkanNativeSurfaceSnapshot() const
     snapshot.graphicsDeviceGeneration = m_graphicsDeviceFeedback->Generation();
   }
   return snapshot.IsValid() ? std::optional{snapshot} : std::nullopt;
+}
+
+void CWinSystemWayland::InvalidateGamescopeHdrConnection() noexcept
+{
+  if (m_gamescopeHdrControl)
+    m_gamescopeHdrControl->InvalidateConnection();
+}
+
+GamescopeHdrOutputObservation CWinSystemWayland::ObserveGamescopeHdrOutput(
+    std::optional<PresentationSurfaceIdentity> acceptedPresentedSurface)
+{
+  GamescopeHdrOutputObservation observation;
+  if (!m_gamescopeHdrControl || !m_connection ||
+      m_gamescopeHdrControl->Display() !=
+          reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr()))
+  {
+    m_gamescopeVirtualOutputAssociation.Revoke();
+    return observation;
+  }
+  observation.control = m_gamescopeHdrControl->Snapshot();
+
+  // The normal wl_surface.enter path always takes precedence. Do not weaken
+  // canonical output selection for KWin or any other Wayland compositor.
+  std::shared_ptr<COutput> entered;
+  bool noEnteredOutputs{};
+  {
+    std::unique_lock lock(m_surfaceOutputsMutex);
+    if (m_surfaceOutputs.size() > 1)
+    {
+      m_gamescopeVirtualOutputAssociation.Revoke();
+      return observation;
+    }
+    noEnteredOutputs = m_surfaceOutputs.empty();
+    if (!noEnteredOutputs)
+      entered = *m_surfaceOutputs.begin();
+  }
+  if (entered)
+  {
+    m_gamescopeVirtualOutputAssociation.Revoke();
+    {
+      std::unique_lock lock(m_outputsMutex);
+      if (m_outputs.size() != 1)
+        return observation;
+      const auto found = m_outputs.find(entered->GetGlobalName());
+      if (found == m_outputs.end() || found->second != entered)
+        return observation;
+    }
+    {
+      std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
+      if (entered->GetGlobalName() != m_gamescopeSelectedGlobal)
+        return observation;
+      observation.outputGeneration = m_gamescopeSelectedOutputGeneration;
+    }
+  }
+  else
+  {
+    // Gamescope's native nested output may never send wl_surface.enter.
+    // This branch supplies *observation identity only*, not a canonical
+    // DisplayOutputSnapshot. It requires a previously accepted, exact-surface
+    // PRESENTED receipt; fullscreen intent and a connector string are insufficient.
+    const auto native = GetVulkanNativeSurfaceSnapshot();
+    GamescopeVirtualOutputEvidence evidence;
+    evidence.connectionGeneration = observation.control.connectionGeneration;
+    evidence.bindingGeneration = observation.control.bindingGeneration;
+    evidence.displayInfoGeneration = observation.control.displayInfoGeneration;
+    evidence.currentHdrReport = observation.control.IsCurrentReport() &&
+                                observation.control.hdrSupported;
+    evidence.noEnteredOutputs = noEnteredOutputs;
+    evidence.noExplicitSurfaceLeave =
+        !m_gamescopeSurfaceExplicitLeave.load(std::memory_order_acquire);
+    evidence.exactSurfacePresented = native && native->IsValid() &&
+                                     acceptedPresentedSurface &&
+                                     native->surfaceIdentity == *acceptedPresentedSurface;
+    evidence.surfaceGeneration = native ? native->surfaceIdentity.generation : 0;
+    {
+      std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+      evidence.registryGeneration = m_gamescopeRegistryGenerationExhausted
+                                        ? 0 : m_gamescopeRegistryGeneration;
+      if (m_gamescopeLiveOutputGlobals.size() == 1)
+      {
+        evidence.oneLiveRegistryOutput = true;
+        evidence.outputGlobalName = *m_gamescopeLiveOutputGlobals.begin();
+      }
+    }
+    {
+      std::unique_lock lock(m_outputsMutex);
+      evidence.oneConfiguredOutput = m_outputs.size() == 1 &&
+                                     m_outputs.contains(evidence.outputGlobalName);
+    }
+    // A registry callback may have raced the two independent snapshots.
+    {
+      std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+      if (m_gamescopeRegistryGenerationExhausted ||
+          evidence.registryGeneration != m_gamescopeRegistryGeneration ||
+          m_gamescopeLiveOutputGlobals.size() != 1 ||
+          !m_gamescopeLiveOutputGlobals.contains(evidence.outputGlobalName))
+        evidence.oneLiveRegistryOutput = false;
+    }
+    // Recheck the asynchronous leave edge after reading the registry mirror.
+    evidence.noExplicitSurfaceLeave = evidence.noExplicitSurfaceLeave &&
+        !m_gamescopeSurfaceExplicitLeave.load(std::memory_order_acquire);
+    observation.outputGeneration = m_gamescopeVirtualOutputAssociation.Observe(evidence);
+    if (observation.outputGeneration &&
+        observation.outputGeneration != m_gamescopeLastLoggedAssociationGeneration)
+    {
+      m_gamescopeLastLoggedAssociationGeneration = observation.outputGeneration;
+      CLog::Log(LOGDEBUG,
+                "GAMESCOPE-OUTPUT-ASSOCIATION source=single-registry-presented global={} "
+                "surface={} registry={} generation={}",
+                evidence.outputGlobalName, evidence.surfaceGeneration,
+                evidence.registryGeneration, observation.outputGeneration);
+    }
+  }
+  observation.outputAuthoritative = observation.outputGeneration != 0;
+  if (!observation.outputAuthoritative)
+    return observation;
+
+  // A competing Wayland colour manager always retains precedence. An incomplete,
+  // untrusted or contradictory publication is UNKNOWN rather than evidence of absence.
+  if (m_colorManager)
+  {
+    const auto publication = m_colorManager->GetColorCapabilityPublication();
+    if (publication.IsTrustworthy() &&
+        publication.snapshot.status == WaylandColorCapabilityStatus::UNAVAILABLE &&
+        publication.activeGlobalName == 0)
+    {
+      observation.waylandColorAuthorityKnown = true;
+    }
+    else if (publication.IsTrustworthy() &&
+             publication.snapshot.status == WaylandColorCapabilityStatus::AVAILABLE &&
+             publication.activeGlobalName != 0)
+    {
+      observation.waylandColorAuthorityKnown = true;
+      observation.waylandColorAuthorityAvailable = true;
+    }
+  }
+  return observation;
 }
 
 WaylandCandidateImageDescriptionAuthoritySnapshot
@@ -1916,6 +2157,14 @@ void CWinSystemWayland::OnSeatRemoved(std::uint32_t name)
 
 void CWinSystemWayland::OnOutputAdded(std::uint32_t name, wayland::proxy_t&& proxy)
 {
+  {
+    std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+    m_gamescopeLiveOutputGlobals.insert(name);
+    if (m_gamescopeRegistryGeneration == std::numeric_limits<uint64_t>::max())
+      m_gamescopeRegistryGenerationExhausted = true;
+    else
+      ++m_gamescopeRegistryGeneration;
+  }
   wayland::output_t output(proxy);
   // This is not accessed from multiple threads
   m_outputsInPreparation.emplace(
@@ -1925,6 +2174,15 @@ void CWinSystemWayland::OnOutputAdded(std::uint32_t name, wayland::proxy_t&& pro
 
 void CWinSystemWayland::OnOutputDone(std::uint32_t name, bool labelChanged)
 {
+  // A new mode/label publication must also revoke a fallback association,
+  // even if the wl_output registry global itself did not change.
+  {
+    std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+    if (m_gamescopeRegistryGeneration == std::numeric_limits<uint64_t>::max())
+      m_gamescopeRegistryGenerationExhausted = true;
+    else
+      ++m_gamescopeRegistryGeneration;
+  }
   auto it = m_outputsInPreparation.find(name);
   if (it != m_outputsInPreparation.end())
   {
@@ -1948,6 +2206,12 @@ void CWinSystemWayland::OnOutputDone(std::uint32_t name, bool labelChanged)
   OnOutputEnvironmentMayHaveChanged();
 }
 
+uint32_t CWinSystemWayland::GetSelectedSurfaceOutputGlobalName() const
+{
+  std::lock_guard lock(m_gamescopeOutputMirrorMutex);
+  return m_gamescopeSelectedGlobal;
+}
+
 void CWinSystemWayland::UpdateDisplayOutputAuthority()
 {
   DisplayOutputAuthoritySelection selection;
@@ -1969,6 +2233,11 @@ void CWinSystemWayland::UpdateDisplayOutputAuthority()
     }
     m_displayOutputAuthorityState = selection.state;
     m_displayOutputSnapshot.reset();
+    {
+      std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
+      m_gamescopeSelectedGlobal = 0;
+      m_gamescopeSelectedOutputGeneration = 0;
+    }
     return;
   }
 
@@ -1991,10 +2260,26 @@ void CWinSystemWayland::UpdateDisplayOutputAuthority()
     m_displayOutputSnapshot = std::move(nextSnapshot);
   }
   m_displayOutputAuthorityState = selection.state;
+  {
+    std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
+    m_gamescopeSelectedGlobal = selection.output->GetGlobalName();
+    m_gamescopeSelectedOutputGeneration =
+        m_displayOutputSnapshot && m_displayOutputSnapshot->generation
+            ? m_displayOutputSnapshot->generation->value
+            : 0;
+  }
 }
 
 void CWinSystemWayland::OnOutputRemoved(std::uint32_t name)
 {
+  {
+    std::scoped_lock lock(m_gamescopeOutputMirrorMutex);
+    m_gamescopeLiveOutputGlobals.erase(name);
+    if (m_gamescopeRegistryGeneration == std::numeric_limits<uint64_t>::max())
+      m_gamescopeRegistryGenerationExhausted = true;
+    else
+      ++m_gamescopeRegistryGeneration;
+  }
   m_outputsInPreparation.erase(name);
 
   bool removed{false};
@@ -2005,6 +2290,14 @@ void CWinSystemWayland::OnOutputRemoved(std::uint32_t name)
 
   if (removed)
   {
+    {
+      std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
+      if (m_gamescopeSelectedGlobal == name)
+      {
+        m_gamescopeSelectedGlobal = 0;
+        m_gamescopeSelectedOutputGeneration = 0;
+      }
+    }
     if (m_colorManager)
       static_cast<void>(m_colorManager->UnsetOutput(name));
     m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_HOTPLUG);
@@ -3139,5 +3432,732 @@ bool CWinSystemWayland::MessagePump()
   // This is the application-owner service boundary. Process queued Wayland invalidations first;
   // ProcessRuntimeWaylandState then services recovery only after that delivery has unwound.
   ProcessRuntimeWaylandState();
+
+  // W3-C2C-2D: consume completed KDE evidence without touching existing
+  // colour, surface, refresh, output authority or presentation machinery.
+  if (m_kwinOutputObserver)
+  {
+    const std::string diagnostic = m_kwinOutputObserver->DiagnosticSnapshot();
+    if (diagnostic != m_lastKWinBoundaryDiagnostic)
+    {
+      m_lastKWinBoundaryDiagnostic = diagnostic;
+      CLog::Log(LOGINFO, "KWOUTPUT-BOUNDARY {}", diagnostic);
+    }
+    KWinSelectedOutputEvidence selected;
+    if (m_displayOutputAuthorityState == DisplayOutputAuthorityState::AUTHORITATIVE &&
+        m_displayOutputSnapshot && m_displayOutputSnapshot->generation &&
+        m_displayOutputSnapshot->currentMode &&
+        m_displayOutputSnapshot->identity.backendId)
+    {
+      std::shared_ptr<COutput> output;
+      {
+        std::unique_lock lock(m_surfaceOutputsMutex);
+        const auto authority = SelectObservedDisplayOutput(m_surfaceOutputs);
+        if (authority.state == DisplayOutputAuthorityState::AUTHORITATIVE)
+          output = authority.output;
+      }
+      if (output &&
+          *m_displayOutputSnapshot->identity.backendId ==
+              std::to_string(output->GetGlobalName()))
+      {
+        const auto& mode = *m_displayOutputSnapshot->currentMode;
+        selected = {output->GetName(), mode.pixelExtent.Width(), mode.pixelExtent.Height(),
+                    mode.refreshMilliHz, m_displayOutputSnapshot->generation->value, true};
+      }
+    }
+    const auto completedKWinDevices = m_kwinOutputObserver->Completed();
+    const auto& observed =
+        m_kwinObservationResolver.Resolve(selected, completedKWinDevices);
+
+    // J6E5C: transaction-scoped physical reconciliation.
+    // Do not relax the selected-output resolver's MODE_MISMATCH policy.
+    // A pending transaction can observe completed KDE device evidence
+    // while Kodi's normal display snapshot is converging.
+    if (m_kwinTransactionBaseline && m_kwinNativeConfigurationOwner)
+    {
+      constexpr std::uint64_t transactionToken = 2;
+      const auto& baseline = *m_kwinTransactionBaseline;
+      const auto phaseBefore = m_kwinNativeConfigurationOwner->Phase();
+
+      if ((phaseBefore == KWinTransactionPhase::SUBMITTED ||
+           phaseBefore == KWinTransactionPhase::ACKED) &&
+          selected.authoritative &&
+          selected.connectorName == m_kwinTransactionConnector)
+      {
+        const KWinOutputDeviceEvidence* candidate = nullptr;
+        unsigned int matches = 0;
+
+        // Select by the original connector, never by device order.
+        // A replacement of that connector is passed to J4, which
+        // compares its UUID, EDID digest and device lifetime.
+        for (const auto& completed : completedKWinDevices)
+        {
+          if (completed.connectorName != m_kwinTransactionConnector)
+            continue;
+
+          ++matches;
+          candidate = &completed;
+        }
+
+        if (matches == 1 && candidate &&
+            candidate->complete &&
+            candidate->completedGeneration != 0 &&
+            !candidate->uuid.empty() &&
+            !candidate->edidDigest.empty() &&
+            candidate->deviceLifetime != 0 &&
+            candidate->width > 0 &&
+            candidate->height > 0 &&
+            candidate->refreshMilliHz > 0 &&
+            candidate->completedGeneration >
+                m_kwinTransactionLastDeviceGeneration &&
+            observed.publicationGeneration >
+                baseline.publicationGeneration)
+        {
+          KWinTransactionOutput physical;
+          physical.identity = {
+              candidate->uuid,
+              candidate->edidDigest,
+              candidate->deviceLifetime};
+          physical.deviceGeneration = candidate->completedGeneration;
+          physical.publicationGeneration =
+              observed.publicationGeneration;
+          physical.width = candidate->width;
+          physical.height = candidate->height;
+          physical.refreshMilliHz = candidate->refreshMilliHz;
+          physical.hdr = candidate->hdrEnabled;
+
+          // Mark this completed generation consumed, regardless
+          // of whether the compositor has acknowledged yet.
+          m_kwinTransactionLastDeviceGeneration =
+              physical.deviceGeneration;
+
+          const bool verified =
+              m_kwinNativeConfigurationOwner->Observe(
+                  transactionToken, physical);
+
+          CLog::Log(
+              LOGINFO,
+              "KWOUTPUT-J6E-RECONCILE "
+              "verified={} phase={} "
+              "deviceGeneration={} publication={} "
+              "mode={}x{}@{}mHz hdr={} "
+              "status={} identityMatch={}",
+              verified,
+              static_cast<int>(
+                  m_kwinNativeConfigurationOwner->Phase()),
+              physical.deviceGeneration,
+              physical.publicationGeneration,
+              physical.width,
+              physical.height,
+              physical.refreshMilliHz,
+              physical.hdr,
+              static_cast<int>(observed.status),
+              physical.identity.uuid == baseline.identity.uuid &&
+                  physical.identity.edidDigest ==
+                      baseline.identity.edidDigest &&
+                  physical.identity.deviceLifetime ==
+                      baseline.identity.deviceLifetime);
+        }
+      }
+
+      // The native applied/failed callbacks update J4's phase.
+      // The owner consumes and reports that value on the normal
+      // Wayland message-pump sequence.
+      const auto phaseAfter = m_kwinNativeConfigurationOwner->Phase();
+
+      if (phaseAfter != m_kwinTransactionLastReportedPhase)
+      {
+        CLog::Log(
+            LOGINFO,
+            "KWOUTPUT-J6E-PHASE from={} to={} "
+            "publication={} deviceGeneration={} reason={}",
+            static_cast<int>(m_kwinTransactionLastReportedPhase),
+            static_cast<int>(phaseAfter),
+            observed.publicationGeneration,
+            m_kwinTransactionLastDeviceGeneration,
+            m_kwinNativeConfigurationOwner->FailureReason());
+
+        m_kwinTransactionLastReportedPhase = phaseAfter;
+      }
+    }
+
+    // J5B9: opt-in REAL KWin configuration lifetime experiment.
+    // No output property requests, no apply(), no mode change.
+    const char* configProbeOptIn =
+        getenv("KODI_W3_KWIN_CONFIG_LIFETIME_PROBE");
+
+    if (configProbeOptIn && configProbeOptIn[0] == '1' &&
+        configProbeOptIn[1] == '\0' &&
+        m_kwinNativeConfigurationOwner &&
+        m_kwinManagementObserver &&
+        !m_kwinConfigLifetimeProbeAttempted &&
+        observed.status == KWinOutputObservationStatus::CURRENT &&
+        observed.device && observed.publicationGeneration != 0)
+    {
+      auto configuration =
+          m_kwinManagementObserver->CreateUnappliedConfigurationProbe();
+
+      // A missing management binding is not a terminal attempt.
+      // Retry when KWin has published its global.
+      if (configuration)
+      {
+        m_kwinConfigLifetimeProbeAttempted = true;
+
+        const auto& device = *observed.device;
+
+        KWinTransactionOutput baseline;
+        baseline.identity = {
+            device.uuid, device.edidDigest, device.deviceLifetime};
+        baseline.deviceGeneration = device.completedGeneration;
+        baseline.publicationGeneration =
+            observed.publicationGeneration;
+        baseline.width = device.width;
+        baseline.height = device.height;
+        baseline.refreshMilliHz = device.refreshMilliHz;
+        baseline.hdr = device.hdrEnabled;
+
+        // Value-only placeholder intent to exercise the existing
+        // callback owner. Nothing is ever submitted.
+        KWinTransactionIntent intent;
+        intent.changeHdr = true;
+        intent.hdr = !baseline.hdr;
+
+        const bool prepared =
+            m_kwinNativeConfigurationOwner->Begin(
+                1, baseline, intent);
+
+        bool adopted = false;
+        if (prepared)
+        {
+          adopted = m_kwinNativeConfigurationOwner->Adopt(
+              1, std::move(*configuration));
+        }
+
+        CLog::Log(LOGINFO,
+                  "KWOUTPUT-CONFIG-LIFETIME result={} "
+                  "prepared={} adopted={} submitted=false "
+                  "deviceLifetime={} publicationGeneration={}",
+                  adopted ? "CREATED" : "REJECTED",
+                  prepared, adopted, baseline.identity.deviceLifetime,
+                  baseline.publicationGeneration);
+      }
+    }
+
+
+    // W3-C3-B2-I4E: non-actuating physical native-proxy qualification.
+    // A proposed mode is test data only. No configuration is created.
+    const char* nativeProbeOptIn = getenv("KODI_W3_KWIN_NATIVE_PROBE");
+
+    // J6E5F4: an actuating native output transaction must not
+    // interrupt an unresolved first physical Vulkan presentation.
+    // This is an admission gate, not a synthetic presentation ACK.
+    // Do not consume the once-per-publication probe generation
+    // until the exact existing presentation target is ACTIVE.
+    const char* appliedModeFlightOptIn =
+        getenv("KODI_W3_KWIN_TRANSACTION_SUBMIT");
+    const bool appliedModeFlightRequested =
+        appliedModeFlightOptIn &&
+        std::string_view(appliedModeFlightOptIn) ==
+            "4096x2160@60000";
+
+    const auto presentationBeforeKWin =
+        GetPresentationTargetAuthority().Snapshot();
+
+    const bool initialPhysicalPresentationCurrent =
+        presentationBeforeKWin.active &&
+        !presentationBeforeKWin.preparing &&
+        !presentationBeforeKWin.retiring &&
+        m_presentationSurfaceIdentity &&
+        m_presentationGeometry.drawableGeneration &&
+        presentationBeforeKWin.active->identity.surface ==
+            *m_presentationSurfaceIdentity &&
+        presentationBeforeKWin.active->identity.drawable ==
+            *m_presentationGeometry.drawableGeneration;
+
+    if (nativeProbeOptIn && nativeProbeOptIn[0] == '1' &&
+        nativeProbeOptIn[1] == '\0' &&
+        (!appliedModeFlightRequested ||
+         initialPhysicalPresentationCurrent) &&
+        observed.status == KWinOutputObservationStatus::CURRENT &&
+        observed.device && observed.publicationGeneration != 0 &&
+        observed.publicationGeneration != m_lastKWinNativeProbeGeneration)
+    {
+      m_lastKWinNativeProbeGeneration = observed.publicationGeneration;
+      const auto& device = *observed.device;
+
+      if (!device.modeCatalogueComplete)
+      {
+        CLog::Log(LOGINFO,
+                  "KWOUTPUT-NATIVE-PROBE result=SKIPPED reason=CATALOGUE_INCOMPLETE "
+                  "connector={} publication={}",
+                  device.connectorName, observed.publicationGeneration);
+      }
+      else
+      {
+        KWinPolicyMode target{};
+        bool found = false;
+
+        // Select only an alternate mode advertised exactly once.
+        // Never choose a different output or an ambiguous mode.
+        for (const auto& mode : device.availableModes)
+        {
+          if (mode.width == device.width &&
+              mode.height == device.height &&
+              mode.refreshMilliHz == device.refreshMilliHz)
+            continue;
+
+          unsigned int matches = 0;
+          for (const auto& other : device.availableModes)
+          {
+            if (mode.width == other.width &&
+                mode.height == other.height &&
+                mode.refreshMilliHz == other.refreshMilliHz)
+              ++matches;
+          }
+
+          // J6E4E: exact, uniquely advertised qualification target.
+          // Never substitute a different mode for an applied flight.
+          if (matches == 1 &&
+              mode.width == 4096 &&
+              mode.height == 2160 &&
+              mode.refreshMilliHz == 60000)
+          {
+            target = {mode.width, mode.height, mode.refreshMilliHz};
+            found = true;
+            break;
+          }
+        }
+
+        if (!found)
+        {
+          CLog::Log(LOGINFO,
+                    "KWOUTPUT-NATIVE-PROBE result=SKIPPED reason=NO_UNIQUE_ALTERNATE_MODE "
+                    "connector={} publication={}",
+                    device.connectorName, observed.publicationGeneration);
+        }
+        else
+        {
+          KWinOutputRequest request;
+          request.expectedUuid = device.uuid;
+          request.expectedEdidDigest = device.edidDigest;
+          request.expectedDeviceLifetime = device.deviceLifetime;
+          request.expectedDeviceGeneration = device.completedGeneration;
+          request.expectedSelectedGeneration = observed.selectedOutputGeneration;
+          request.expectedPublicationGeneration = observed.publicationGeneration;
+          request.changeMode = true;
+          request.targetMode = target;
+
+          const auto proposal = ResolveKWinObservedRequest(
+              observed, request, false, false);
+
+          const auto nativeResult = m_kwinOutputObserver->ValidateNative(
+              observed, request, proposal);
+
+          // J6E4C: prepare a REAL mode-intent transaction, but do not
+          // marshal a mode request or submit it to KWin.
+          //
+          // Separate from the J5B9 configuration-lifetime experiment.
+          // A future stage will submit only after native revalidation
+          // and independent timed restoration have been qualified.
+          const char* transactionPrepareOptIn =
+              getenv("KODI_W3_KWIN_TRANSACTION_PREPARE");
+
+          const char* lifetimeProbeGuard =
+              getenv("KODI_W3_KWIN_CONFIG_LIFETIME_PROBE");
+
+          const bool conflictingLifetimeProbe =
+              lifetimeProbeGuard && lifetimeProbeGuard[0] == '1' &&
+              lifetimeProbeGuard[1] == '\0';
+
+          if (transactionPrepareOptIn &&
+              transactionPrepareOptIn[0] == '1' &&
+              transactionPrepareOptIn[1] == '\0' &&
+              !conflictingLifetimeProbe &&
+              !m_kwinTransactionPrepareAttempted &&
+              !m_kwinConfigLifetimeProbeAttempted &&
+              m_kwinManagementObserver &&
+              m_kwinNativeConfigurationOwner &&
+              proposal.decision == KWinOutputRequestDecision::PROPOSED &&
+              nativeResult == KWinNativeValidation::ACCEPT)
+          {
+            // One attempt per window-system lifetime.
+            // A failure cannot silently retry with a changed output.
+            m_kwinTransactionPrepareAttempted = true;
+
+            KWinTransactionOutput baseline;
+            baseline.identity = {
+                device.uuid,
+                device.edidDigest,
+                device.deviceLifetime};
+            baseline.deviceGeneration = device.completedGeneration;
+            baseline.publicationGeneration =
+                observed.publicationGeneration;
+            baseline.width = device.width;
+            baseline.height = device.height;
+            baseline.refreshMilliHz = device.refreshMilliHz;
+            baseline.hdr = device.hdrEnabled;
+
+            KWinTransactionIntent intent;
+            intent.changeMode = true;
+            intent.width = target.width;
+            intent.height = target.height;
+            intent.refreshMilliHz = target.refreshMilliHz;
+            intent.changeHdr = false;
+            intent.hdr = baseline.hdr;
+
+            // This is a fresh native object, not the J5B9 probe.
+            auto configuration =
+                m_kwinManagementObserver->CreateUnappliedConfigurationProbe();
+
+            bool prepared = false;
+            bool adopted = false;
+
+            if (configuration)
+            {
+              constexpr std::uint64_t transactionToken = 2;
+
+              prepared = m_kwinNativeConfigurationOwner->Begin(
+                  transactionToken, baseline, intent);
+
+              if (prepared)
+              {
+                adopted = m_kwinNativeConfigurationOwner->Adopt(
+                    transactionToken, std::move(*configuration));
+              }
+            }
+
+            if (adopted)
+            {
+              m_kwinTransactionBaseline = baseline;
+              m_kwinTransactionConnector = device.connectorName;
+              m_kwinTransactionLastDeviceGeneration =
+                  baseline.deviceGeneration;
+              m_kwinTransactionLastReportedPhase =
+                  KWinTransactionPhase::PREPARED;
+            }
+
+            CLog::Log(LOGINFO,
+                      "KWOUTPUT-J6E-PREPARE result={} "
+                      "prepared={} adopted={} "
+                      "target={}x{}@{}mHz "
+                      "baseline={}x{}@{}mHz hdr={} "
+                      "deviceLifetime={} publication={} "
+                      "submitted=false applyIssued=false",
+                      adopted ? "ADOPTED" : "REJECTED",
+                      prepared, adopted,
+                      intent.width, intent.height,
+                      intent.refreshMilliHz,
+                      baseline.width, baseline.height,
+                      baseline.refreshMilliHz, baseline.hdr,
+                      baseline.identity.deviceLifetime,
+                      baseline.publicationGeneration);
+
+            // J6E5B: physically qualified native proxy selection,
+            // followed by one token-bound native mode submission.
+            //
+            // No request is issued unless the exact flight opt-in
+            // is present. The external launcher must arm independent
+            // recovery before enabling this opt-in.
+            const char* submitOptIn =
+                getenv("KODI_W3_KWIN_TRANSACTION_SUBMIT");
+
+            const bool submitEnabled =
+                submitOptIn &&
+                std::string_view(submitOptIn) ==
+                    "4096x2160@60000";
+
+            if (submitEnabled)
+            {
+              constexpr std::uint64_t transactionToken = 2;
+
+              bool callbackInvoked = false;
+              bool nativeModeValid = false;
+              bool submitted = false;
+
+              KWinNativeValidation executionResult =
+                  nativeResult;
+
+              // Every necessary property must have been admitted
+              // before requesting live native proxies.
+              if (adopted &&
+                  m_kwinNativeConfigurationOwner->Phase() ==
+                      KWinTransactionPhase::PREPARED &&
+                  request.changeMode &&
+                  request.targetMode.width == 4096 &&
+                  request.targetMode.height == 2160 &&
+                  request.targetMode.refreshMilliHz == 60000 &&
+                  !request.changeHdr)
+              {
+                executionResult =
+                    m_kwinOutputObserver->WithValidatedNative(
+                        observed, request, proposal,
+                        [&](const wayland::kde_output_device_v2_t&
+                                nativeDevice,
+                            const wayland::kde_output_device_mode_v2_t*
+                                nativeMode)
+                        {
+                          callbackInvoked = true;
+                          nativeModeValid =
+                              nativeMode &&
+                              static_cast<bool>(*nativeMode);
+
+                          if (nativeDevice && nativeModeValid)
+                          {
+                            submitted =
+                                m_kwinNativeConfigurationOwner->SubmitMode(
+                                    transactionToken,
+                                    nativeDevice,
+                                    *nativeMode);
+                          }
+                        });
+              }
+
+              CLog::Log(
+                  LOGINFO,
+                  "KWOUTPUT-J6E-SUBMIT result={} "
+                  "invoked={} modeValid={} "
+                  "submitted={} target=4096x2160@60000mHz "
+                  "phase={} token={} publication={} "
+                  "deviceLifetime={}",
+                  submitted &&
+                          executionResult ==
+                              KWinNativeValidation::ACCEPT
+                      ? "SUBMITTED"
+                      : "REJECTED",
+                  callbackInvoked, nativeModeValid, submitted,
+                  static_cast<int>(
+                      m_kwinNativeConfigurationOwner->Phase()),
+                  transactionToken,
+                  observed.publicationGeneration,
+                  device.deviceLifetime);
+            }
+
+          }
+
+
+          // W3-C3-B2-J6D: physically execute the protected native
+          // selection boundary. The callback only inspects validity.
+          // No configuration object or output request is involved.
+          const char* nativeExecOptIn =
+              getenv("KODI_W3_KWIN_NATIVE_EXEC_PROBE");
+
+          if (nativeExecOptIn && nativeExecOptIn[0] == '1' &&
+              nativeExecOptIn[1] == '\0')
+          {
+            bool callbackInvoked = false;
+            bool nativeDeviceValid = false;
+            bool nativeModeValid = false;
+
+            const auto executionResult =
+                m_kwinOutputObserver->WithValidatedNative(
+                    observed, request, proposal,
+                    [&](const wayland::kde_output_device_v2_t& nativeDevice,
+                        const wayland::kde_output_device_mode_v2_t* nativeMode)
+                    {
+                      callbackInvoked = true;
+                      nativeDeviceValid = static_cast<bool>(nativeDevice);
+                      nativeModeValid =
+                          nativeMode && static_cast<bool>(*nativeMode);
+                    });
+
+            CLog::Log(LOGINFO,
+                      "KWOUTPUT-NATIVE-EXEC result={} "
+                      "validationMatch={} invoked={} "
+                      "deviceValid={} modeValid={} "
+                      "publication={} deviceLifetime={} "
+                      "submitted=false",
+                      executionResult == KWinNativeValidation::ACCEPT
+                          ? "ACCEPT" : "REJECT",
+                      executionResult == nativeResult,
+                      callbackInvoked, nativeDeviceValid, nativeModeValid,
+                      observed.publicationGeneration,
+                      device.deviceLifetime);
+          }
+
+          CLog::Log(LOGINFO,
+                    "KWOUTPUT-NATIVE-PROBE connector={} uuid={} "
+                    "publication={} selectedGeneration={} "
+                    "deviceLifetime={} deviceGeneration={} "
+                    "target={}x{}@{}mHz policy={} native={} "
+                    "accepted={} submitted=false",
+                    device.connectorName, device.uuid,
+                    observed.publicationGeneration,
+                    observed.selectedOutputGeneration,
+                    device.deviceLifetime,
+                    device.completedGeneration,
+                    target.width,
+                    target.height,
+                    target.refreshMilliHz,
+                    static_cast<int>(proposal.decision),
+                    static_cast<int>(nativeResult),
+                    proposal.decision == KWinOutputRequestDecision::PROPOSED &&
+                        nativeResult == KWinNativeValidation::ACCEPT);
+        }
+      }
+    }
+
+    if (!m_kwinInitialSelectionDiagnosticLogged)
+    {
+      m_kwinInitialSelectionDiagnosticLogged = true;
+      CLog::Log(LOGINFO,
+                "KWOUTPUT-SELECTED initial authoritative={} connector={} "
+                "selectedGeneration={} publicationGeneration={} status={}",
+                selected.authoritative, selected.connectorName,
+                selected.selectedOutputGeneration,
+                observed.publicationGeneration,
+                static_cast<int>(observed.status));
+    }
+    if (observed.publicationGeneration != 0 &&
+        observed.publicationGeneration != m_lastKWinObservationLoggedGeneration)
+    {
+      m_lastKWinObservationLoggedGeneration = observed.publicationGeneration;
+      const auto status = [](KWinOutputObservationStatus value) {
+        switch (value)
+        {
+          case KWinOutputObservationStatus::CURRENT: return "CURRENT";
+          case KWinOutputObservationStatus::AMBIGUOUS: return "AMBIGUOUS";
+          case KWinOutputObservationStatus::INCOMPLETE: return "INCOMPLETE";
+          case KWinOutputObservationStatus::MODE_MISMATCH: return "MODE_MISMATCH";
+          case KWinOutputObservationStatus::UNAVAILABLE: return "UNAVAILABLE";
+        }
+        return "UNKNOWN";
+      };
+      CLog::Log(LOGINFO,
+                "KWOUTPUT-OBSERVED status={} connector={} uuid={} edidSha256={} "
+                "mode={}x{}@{}mHz hdr={} deviceLifetime={} deviceGeneration={} "
+                "selectedGeneration={} publicationGeneration={}",
+                status(observed.status),
+                observed.device ? observed.device->connectorName : selected.connectorName,
+                observed.device ? observed.device->uuid : "",
+                observed.device ? observed.device->edidDigest : "",
+                observed.device ? observed.device->width : 0,
+                observed.device ? observed.device->height : 0,
+                observed.device ? observed.device->refreshMilliHz : 0,
+                observed.device ? observed.device->hdrEnabled : false,
+                observed.device ? observed.device->deviceLifetime : 0,
+                observed.device ? observed.device->completedGeneration : 0,
+                observed.selectedOutputGeneration, observed.publicationGeneration);
+    }
+  }
+
+  // W3-C3-B2-H2: value-only management availability diagnostics.
+  if (m_kwinManagementObserver)
+  {
+    const std::string diagnostic =
+        m_kwinManagementObserver->DiagnosticSnapshot();
+    if (diagnostic != m_lastKWinManagementDiagnostic)
+    {
+      m_lastKWinManagementDiagnostic = diagnostic;
+      CLog::Log(LOGINFO, "KWOUTPUT-MANAGEMENT {}", diagnostic);
+    }
+  }
+
+  // W3-B1-P2: shared owner-thread observation consumption.
+  // No policy refresh, output invalidation or presentation mutation.
+  if (m_colorManager)
+  {
+    // W3-B2-C2: acquire one coherent owner-thread query/observation pair for B1 and C2.
+    const auto colourQuery = m_colorManager->GetCurrentOutputCapabilityQuerySnapshot();
+    const auto colourObservation = m_colorManager->GetCurrentOutputImageDescriptionObservation();
+    const auto consumed = m_outputObservationConsumer.Consume(colourQuery, colourObservation);
+
+    // W3-B2-C2: diagnostic publication only. Do not infer a qualified profile
+    // from KWin-like values or KDE build/runtime assumptions. A separately
+    // verified compositor-profile selector belongs to subsequent qualification.
+    const auto& beforeColour = m_outputColourPublication.GetSnapshot();
+    const auto beforeGeneration = beforeColour.semanticGeneration;
+    const auto beforeFreshness = beforeColour.freshness;
+    const auto beforeClassification = beforeColour.result.classification;
+    // W3-B2-D3: explicit diagnostic test opt-in only.
+    // Never infer compositor identity or grant output authority.
+    const char* requestedReferenceProfile =
+        getenv("KODI_W3_B2_KWIN_REFERENCE_20261118");
+    const bool useReferenceProfile =
+        requestedReferenceProfile &&
+        requestedReferenceProfile[0] == '1' &&
+        requestedReferenceProfile[1] == '\0';
+    const auto evidenceProfile =
+        useReferenceProfile
+            ? CurrentOutputColourEvidenceProfile::KWIN_REFERENCE_20261118
+            : CurrentOutputColourEvidenceProfile::UNQUALIFIED;
+    const auto publishedColour = m_outputColourPublication.Update(
+        colourQuery, colourObservation, consumed, evidenceProfile);
+
+    if (publishedColour.semanticGeneration != beforeGeneration ||
+        publishedColour.freshness != beforeFreshness ||
+        publishedColour.result.classification != beforeClassification)
+    {
+      using Classification = CurrentOutputColourClassification;
+      using Freshness = CurrentOutputColourFreshness;
+      const auto classificationName = [](Classification value) -> const char* {
+        switch (value)
+        {
+          case Classification::SDR_CLASSIFIED: return "SDR_CLASSIFIED";
+          case Classification::HDR_CLASSIFIED: return "HDR_CLASSIFIED";
+          case Classification::NOT_DETERMINED: return "NOT_DETERMINED";
+          case Classification::NO_OBSERVATION: return "NO_OBSERVATION";
+        }
+        return "UNKNOWN";
+      };
+      const auto freshnessName = [](Freshness value) -> const char* {
+        switch (value)
+        {
+          case Freshness::NO_OBSERVATION: return "NO_OBSERVATION";
+          case Freshness::CURRENT: return "CURRENT";
+          case Freshness::REFRESHING: return "REFRESHING";
+          case Freshness::PREVIOUS_OUTPUT: return "PREVIOUS_OUTPUT";
+        }
+        return "UNKNOWN";
+      };
+      CLog::Log(LOGDEBUG,
+                "WAYLAND-OUTPUT-COLOUR-PUBLISHED classification={} freshness={} "
+                "reason={} profile={} semanticGeneration={} "
+                "outputGlobal={} outputGeneration={} queryGeneration={} "
+                "observationPresent={} queryStatus={}",
+                classificationName(publishedColour.result.classification),
+                freshnessName(publishedColour.freshness),
+                static_cast<int>(publishedColour.result.reason),
+                useReferenceProfile ? "KWIN_REFERENCE_20261118" : "UNQUALIFIED",
+                publishedColour.semanticGeneration,
+                colourQuery.outputGlobalName,
+                colourQuery.outputLifetimeGeneration,
+                colourQuery.queryGeneration,
+                publishedColour.observation.has_value(),
+                static_cast<int>(colourQuery.status));
+    }
+    // No policy refresh, HDR activation, output switching or presentation mutation.
+
+    using Change = CurrentOutputObservationChange;
+
+    if (consumed.change == Change::REVOKED)
+    {
+      CLog::Log(LOGDEBUG,
+                "WAYLAND-OUTPUT-OBSERVATION-CONSUMED kind=REVOKED");
+    }
+    else if (consumed.observation &&
+             (consumed.change == Change::AVAILABLE ||
+              consumed.change == Change::CHANGED))
+    {
+      const auto& observation = *consumed.observation;
+      const auto& facts = observation.facts;
+
+      CLog::Log(LOGDEBUG,
+                "WAYLAND-OUTPUT-OBSERVATION-CONSUMED kind={} "
+                "outputGlobal={} outputGeneration={} queryGeneration={} "
+                "transferNamed={} transfer={} primariesNamed={} primaries={} "
+                "maxNits={} referenceNits={}",
+                consumed.change == Change::AVAILABLE ? "AVAILABLE" : "CHANGED",
+                observation.outputGlobalName,
+                observation.outputLifetimeGeneration,
+                observation.queryGeneration,
+                facts.namedTransfer,
+                facts.transfer,
+                facts.namedPrimaries,
+                facts.primaries,
+                facts.maxLuminance,
+                facts.referenceLuminance);
+    }
+  }
+
   return result;
 }

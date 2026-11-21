@@ -1,3 +1,4 @@
+#include "windowing/wayland/CurrentOutputTargetColourVolumeResolver.h"
 /*
  *  Copyright (C) 2026 Team Kodi
  *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -290,7 +291,7 @@ CWaylandEglInventoryQuery MakeRecordingQuery(CRecordingEglInventoryApi& api)
 
 TEST(TestWaylandCurrentOutputCapabilityQueryState, NewOutputStartsIndependentLifetimeAndQuery)
 {
-  CWaylandCurrentOutputCapabilityQueryState state;
+  KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState state;
   const auto output = state.BeginOutput(41);
   ASSERT_TRUE(output);
   EXPECT_TRUE(output->changed);
@@ -306,7 +307,7 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState, NewOutputStartsIndependentLif
 
 TEST(TestWaylandCurrentOutputCapabilityQueryState, SameOutputRequeryKeepsPhysicalLifetime)
 {
-  CWaylandCurrentOutputCapabilityQueryState state;
+  KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState state;
   const auto first = state.BeginOutput(42);
   ASSERT_TRUE(first);
   const auto q1 = state.BeginQuery(first->generation);
@@ -323,7 +324,7 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState, SameOutputRequeryKeepsPhysica
 
 TEST(TestWaylandCurrentOutputCapabilityQueryState, PhysicalOutputChangeCreatesNewLifetime)
 {
-  CWaylandCurrentOutputCapabilityQueryState state;
+  KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState state;
   const auto first = state.BeginOutput(43);
   ASSERT_TRUE(first);
   const auto q1 = state.BeginQuery(first->generation);
@@ -340,7 +341,7 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState, PhysicalOutputChangeCreatesNe
 
 TEST(TestWaylandCurrentOutputCapabilityQueryState, LateReadyFromSupersededOutputIsRejected)
 {
-  CWaylandCurrentOutputCapabilityQueryState state;
+  KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState state;
   const auto first = state.BeginOutput(45);
   ASSERT_TRUE(first);
   const auto q1 = state.BeginQuery(first->generation);
@@ -355,7 +356,7 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState, LateReadyFromSupersededOutput
 
 TEST(TestWaylandCurrentOutputCapabilityQueryState, LateFailureFromOlderQueryIsRejected)
 {
-  CWaylandCurrentOutputCapabilityQueryState state;
+  KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState state;
   const auto output = state.BeginOutput(47);
   ASSERT_TRUE(output);
   const auto q1 = state.BeginQuery(output->generation);
@@ -368,7 +369,7 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState, LateFailureFromOlderQueryIsRe
 
 TEST(TestWaylandCurrentOutputCapabilityQueryState, RemovalClearsAuthorityAndRejectsLateCallback)
 {
-  CWaylandCurrentOutputCapabilityQueryState state;
+  KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState state;
   const auto output = state.BeginOutput(48);
   ASSERT_TRUE(output);
   const auto q = state.BeginQuery(output->generation);
@@ -1622,4 +1623,946 @@ TEST(TestWaylandCurrentOutputCapabilityQueryState,
   EXPECT_TRUE(replacementBindings[1]);
   ASSERT_EQ(queriedGenerations.size(), 3U);
   EXPECT_EQ(queriedGenerations[2], 3U);
+}
+
+TEST(TestWaylandCurrentOutputObservation, PublicationAndStableCopy)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto output = state.BeginOutput(81);
+  ASSERT_TRUE(output);
+  const auto query = state.BeginQuery(output->generation);
+  ASSERT_TRUE(query);
+  WaylandCurrentOutputImageDescriptionFacts facts;
+  facts.namedTransfer = true;
+  facts.transfer = 2;
+  facts.namedPrimaries = true;
+  facts.primaries = 6;
+  facts.hasLuminances = true;
+  facts.maxLuminance = 1900;
+  facts.referenceLuminance = 970;
+  EXPECT_FALSE(state.GetCompletedObservation());
+  EXPECT_FALSE(state.PublishCompletedObservation(output->generation, *query, facts));
+  ASSERT_TRUE(state.MarkReady(output->generation, *query));
+  const auto published = state.PublishCompletedObservation(output->generation, *query, facts);
+  ASSERT_TRUE(published);
+  EXPECT_EQ(published->outputGlobalName, 81U);
+  EXPECT_EQ(published->facts.transfer, 2U);
+  EXPECT_EQ(published->facts.primaries, 6U);
+  EXPECT_EQ(published->facts.maxLuminance, 1900U);
+  facts.primaries = 1; // The published snapshot is a copy.
+  const auto read = state.GetCompletedObservation();
+  ASSERT_TRUE(read);
+  EXPECT_EQ(read->facts.primaries, 6U);
+  EXPECT_FALSE(state.PublishCompletedObservation(output->generation, *query, facts));
+}
+
+TEST(TestWaylandCurrentOutputObservation, SupersessionAndFailureRevoke)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto output = state.BeginOutput(82);
+  ASSERT_TRUE(output);
+  const auto first = state.BeginQuery(output->generation);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(state.MarkReady(output->generation, *first));
+  WaylandCurrentOutputImageDescriptionFacts facts;
+  ASSERT_TRUE(state.PublishCompletedObservation(output->generation, *first, facts));
+  const auto second = state.BeginQuery(output->generation);
+  ASSERT_TRUE(second);
+  EXPECT_FALSE(state.GetCompletedObservation());
+  EXPECT_FALSE(state.PublishCompletedObservation(output->generation, *first, facts));
+  ASSERT_TRUE(state.MarkFailed(output->generation, *second));
+  EXPECT_FALSE(state.MarkReady(output->generation, *second));
+  EXPECT_FALSE(state.PublishCompletedObservation(output->generation, *second, facts));
+  EXPECT_FALSE(state.GetCompletedObservation());
+}
+
+TEST(TestWaylandCurrentOutputObservation, OutputReplacementAndRemovalRevoke)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto firstOutput = state.BeginOutput(83);
+  ASSERT_TRUE(firstOutput);
+  const auto first = state.BeginQuery(firstOutput->generation);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(state.MarkReady(firstOutput->generation, *first));
+  WaylandCurrentOutputImageDescriptionFacts facts;
+  ASSERT_TRUE(state.PublishCompletedObservation(firstOutput->generation, *first, facts));
+  const auto secondOutput = state.BeginOutput(84);
+  ASSERT_TRUE(secondOutput);
+  EXPECT_FALSE(state.GetCompletedObservation());
+  EXPECT_FALSE(state.PublishCompletedObservation(firstOutput->generation, *first, facts));
+  const auto second = state.BeginQuery(secondOutput->generation);
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(state.MarkReady(secondOutput->generation, *second));
+  ASSERT_TRUE(state.PublishCompletedObservation(secondOutput->generation, *second, facts));
+  ASSERT_TRUE(state.ClearOutput(84));
+  EXPECT_FALSE(state.GetCompletedObservation());
+}
+
+TEST(TestWaylandCurrentOutputInformationReply, AdmitsOnlyExactReadyInformation)
+{
+  auto state = std::make_shared<KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState>();
+  const std::weak_ptr<KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState> weak = state;
+  const auto output = state->BeginOutput(81);
+  ASSERT_TRUE(output);
+  const auto query = state->BeginQuery(output->generation);
+  ASSERT_TRUE(query);
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(weak, output->generation, *query));
+  ASSERT_TRUE(state->MarkReady(output->generation, *query));
+  const auto accepted = KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(
+      weak, output->generation, *query);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->outputGlobalName, 81U);
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(weak, 0, *query));
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(weak, output->generation, 0));
+}
+
+TEST(TestWaylandCurrentOutputInformationReply, SupersededSameOutputCannotPublish)
+{
+  auto state = std::make_shared<KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState>();
+  const std::weak_ptr<KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState> weak = state;
+  const auto output = state->BeginOutput(82);
+  ASSERT_TRUE(output);
+  const auto first = state->BeginQuery(output->generation);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(state->MarkReady(output->generation, *first));
+  const auto second = state->BeginQuery(output->generation);
+  ASSERT_TRUE(second);
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(weak, output->generation, *first));
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(weak, output->generation, *second));
+  ASSERT_TRUE(state->MarkReady(output->generation, *second));
+  EXPECT_TRUE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(weak, output->generation, *second));
+}
+
+TEST(TestWaylandCurrentOutputInformationReply, OutputReplacementAndRemovalRevokeReply)
+{
+  auto state = std::make_shared<KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState>();
+  const std::weak_ptr<KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState> weak = state;
+  const auto firstOutput = state->BeginOutput(83);
+  ASSERT_TRUE(firstOutput);
+  const auto firstQuery = state->BeginQuery(firstOutput->generation);
+  ASSERT_TRUE(firstQuery);
+  ASSERT_TRUE(state->MarkReady(firstOutput->generation, *firstQuery));
+  const auto replacement = state->BeginOutput(84);
+  ASSERT_TRUE(replacement);
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(
+      weak, firstOutput->generation, *firstQuery));
+  const auto replacementQuery = state->BeginQuery(replacement->generation);
+  ASSERT_TRUE(replacementQuery);
+  ASSERT_TRUE(state->MarkReady(replacement->generation, *replacementQuery));
+  EXPECT_TRUE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(
+      weak, replacement->generation, *replacementQuery));
+  ASSERT_TRUE(state->ClearOutput(84));
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(
+      weak, replacement->generation, *replacementQuery));
+}
+
+TEST(TestWaylandCurrentOutputInformationReply, ReleasedOwnerRejectsOutstandingCallback)
+{
+  auto state = std::make_shared<KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState>();
+  const std::weak_ptr<KODI::WINDOWING::WAYLAND::CWaylandCurrentOutputCapabilityQueryState> weak = state;
+  const auto output = state->BeginOutput(85);
+  ASSERT_TRUE(output);
+  const auto query = state->BeginQuery(output->generation);
+  ASSERT_TRUE(query);
+  ASSERT_TRUE(state->MarkReady(output->generation, *query));
+  state.reset();
+  EXPECT_TRUE(weak.expired());
+  EXPECT_FALSE(KODI::WINDOWING::WAYLAND::CurrentOutputImageDescriptionInformationReply(weak, output->generation, *query));
+}
+
+// W3-B1-P2: diagnostic-only shared observation consumption.
+#include "windowing/wayland/CurrentOutputObservationConsumer.h"
+
+TEST(TestWaylandCurrentOutputObservationConsumer, FirstPublicationAndEquivalentRequery)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CWaylandCurrentOutputCapabilityQueryState state;
+  CCurrentOutputObservationConsumer consumer;
+
+  const auto output = state.BeginOutput(64);
+  ASSERT_TRUE(output);
+  const auto q1 = state.BeginQuery(output->generation);
+  ASSERT_TRUE(q1);
+  ASSERT_TRUE(state.MarkReady(output->generation, *q1));
+
+  WaylandCurrentOutputImageDescriptionFacts facts;
+  facts.namedPrimaries = true;
+  facts.primaries = 6;
+
+  ASSERT_TRUE(state.PublishCompletedObservation(output->generation, *q1, facts));
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::AVAILABLE);
+
+  const auto q2 = state.BeginQuery(output->generation);
+  ASSERT_TRUE(q2);
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::NONE);
+
+  ASSERT_TRUE(state.MarkReady(output->generation, *q2));
+  ASSERT_TRUE(state.PublishCompletedObservation(output->generation, *q2, facts));
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::NONE);
+}
+
+TEST(TestWaylandCurrentOutputObservationConsumer, ChangedFactsAndConfirmedRevocation)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CWaylandCurrentOutputCapabilityQueryState state;
+  CCurrentOutputObservationConsumer consumer;
+
+  const auto output = state.BeginOutput(64);
+  ASSERT_TRUE(output);
+
+  auto q = state.BeginQuery(output->generation);
+  ASSERT_TRUE(q);
+  ASSERT_TRUE(state.MarkReady(output->generation, *q));
+
+  WaylandCurrentOutputImageDescriptionFacts facts;
+  facts.namedPrimaries = true;
+  facts.primaries = 1;
+
+  ASSERT_TRUE(state.PublishCompletedObservation(output->generation, *q, facts));
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::AVAILABLE);
+
+  q = state.BeginQuery(output->generation);
+  ASSERT_TRUE(q);
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::NONE);
+
+  facts.primaries = 6;
+  ASSERT_TRUE(state.MarkReady(output->generation, *q));
+  ASSERT_TRUE(state.PublishCompletedObservation(output->generation, *q, facts));
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::CHANGED);
+
+  ASSERT_TRUE(state.ClearOutput(64));
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::REVOKED);
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::NONE);
+}
+
+TEST(TestWaylandCurrentOutputObservationConsumer, SupersededPublicationCannotDeliver)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CWaylandCurrentOutputCapabilityQueryState state;
+  CCurrentOutputObservationConsumer consumer;
+
+  const auto output = state.BeginOutput(64);
+  ASSERT_TRUE(output);
+  const auto stale = state.BeginQuery(output->generation);
+  ASSERT_TRUE(stale);
+
+  const auto current = state.BeginQuery(output->generation);
+  ASSERT_TRUE(current);
+
+  WaylandCurrentOutputImageDescriptionFacts facts;
+  EXPECT_FALSE(state.PublishCompletedObservation(output->generation, *stale, facts));
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::NONE);
+
+  ASSERT_TRUE(state.MarkReady(output->generation, *current));
+  ASSERT_TRUE(state.PublishCompletedObservation(output->generation, *current, facts));
+  EXPECT_EQ(consumer.Consume(state.GetSnapshot(), state.GetCompletedObservation()).change,
+            CurrentOutputObservationChange::AVAILABLE);
+}
+
+// W3_B2_B_CLASSIFIER_TESTS_BEGIN
+#include "windowing/wayland/CurrentOutputColourClassifier.h"
+
+namespace
+{
+namespace W3B2 = KODI::WINDOWING::WAYLAND;
+W3B2::WaylandCurrentOutputImageDescriptionFacts
+W3B2ReferenceFacts(uint32_t primaries, uint32_t maximum, uint32_t reference)
+{
+  W3B2::WaylandCurrentOutputImageDescriptionFacts facts{};
+  facts.namedTransfer = true;
+  facts.transfer = 2;
+  facts.namedPrimaries = true;
+  facts.primaries = primaries;
+  facts.hasLuminances = true;
+  facts.minLuminanceTimes10000 = primaries == 6 ? 0 : 100;
+  facts.maxLuminance = maximum;
+  facts.referenceLuminance = reference;
+  facts.hasTargetLuminance = true;
+  facts.targetMinimumLuminanceTimes10000 = primaries == 6 ? 50 : 100;
+  facts.targetMaximumLuminance = maximum;
+  return facts;
+}
+constexpr auto W3B2Profile =
+    W3B2::CurrentOutputColourEvidenceProfile::KWIN_REFERENCE_20261118;
+} // namespace
+
+TEST(TestW3B2CurrentOutputColour, QualifiedKWinSdr)
+{
+  const auto result = W3B2::ClassifyCurrentOutputColour(
+      W3B2ReferenceFacts(1, 200, 200), W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::SDR_CLASSIFIED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::QUALIFIED_SDR_SIGNATURE);
+}
+
+TEST(TestW3B2CurrentOutputColour, QualifiedKWinHdr)
+{
+  const auto result = W3B2::ClassifyCurrentOutputColour(
+      W3B2ReferenceFacts(6, 1900, 970), W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::HDR_CLASSIFIED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::QUALIFIED_HDR_SIGNATURE);
+}
+
+TEST(TestW3B2CurrentOutputColour, ExplicitProfileRequired)
+{
+  const auto result = W3B2::ClassifyCurrentOutputColour(
+      W3B2ReferenceFacts(6, 1900, 970), W3B2::CurrentOutputColourEvidenceProfile::UNQUALIFIED);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::PROFILE_NOT_QUALIFIED);
+}
+
+TEST(TestW3B2CurrentOutputColour, MissingLuminance)
+{
+  auto facts = W3B2ReferenceFacts(6, 1900, 970);
+  facts.hasLuminances = false;
+  const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::INCOMPLETE_INFORMATION);
+}
+
+TEST(TestW3B2CurrentOutputColour, Bt2020AloneIsNotHdr)
+{
+  W3B2::WaylandCurrentOutputImageDescriptionFacts facts{};
+  facts.namedPrimaries = true;
+  facts.primaries = 6;
+  const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+}
+
+TEST(TestW3B2CurrentOutputColour, UnrecognisedTransfer)
+{
+  auto facts = W3B2ReferenceFacts(6, 1900, 970);
+  facts.transfer = 99;
+  const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::NO_QUALIFIED_SIGNATURE);
+}
+
+TEST(TestW3B2CurrentOutputColour, ParametricTransferNotQualified)
+{
+  auto facts = W3B2ReferenceFacts(6, 1900, 970);
+  facts.powerTransfer = true;
+  facts.powerTimes10000 = 22000;
+  const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::UNSUPPORTED_CHARACTERISTICS);
+}
+
+TEST(TestW3B2CurrentOutputColour, InvalidLuminance)
+{
+  const auto result = W3B2::ClassifyCurrentOutputColour(
+      W3B2ReferenceFacts(6, 800, 970), W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::INVALID_LUMINANCE);
+}
+
+TEST(TestW3B2CurrentOutputColour, NoUniversalLuminanceThreshold)
+{
+  const auto result = W3B2::ClassifyCurrentOutputColour(
+      W3B2ReferenceFacts(6, 1000, 500), W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::NO_QUALIFIED_SIGNATURE);
+}
+
+TEST(TestW3B2CurrentOutputColour, DeterministicAndReadOnly)
+{
+  const auto facts = W3B2ReferenceFacts(6, 1900, 970);
+  const auto first = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+  const auto second = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+  EXPECT_EQ(first, second);
+  EXPECT_EQ(facts.transfer, 2u);
+  EXPECT_EQ(facts.primaries, 6u);
+  EXPECT_EQ(facts.maxLuminance, 1900u);
+  EXPECT_EQ(facts.referenceLuminance, 970u);
+}
+
+TEST(TestW3B2CurrentOutputColour, IccNotQualified)
+{
+  auto facts = W3B2ReferenceFacts(6, 1900, 970);
+  facts.icc = true;
+  const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+  EXPECT_EQ(result.classification, W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+  EXPECT_EQ(result.reason, W3B2::CurrentOutputColourReason::UNSUPPORTED_CHARACTERISTICS);
+}
+
+// W3-B2-D2-B: complete native reference evidence qualification.
+TEST(TestW3B2CurrentOutputColour, MissingTargetLuminanceRejectsBothReferences)
+{
+  for (const auto primaries : {1u, 6u})
+  {
+    const bool hdr = primaries == 6;
+    auto facts = W3B2ReferenceFacts(
+        primaries, hdr ? 1900 : 200, hdr ? 970 : 200);
+    facts.hasTargetLuminance = false;
+    const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+    EXPECT_EQ(result.classification,
+              W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+    EXPECT_EQ(result.reason,
+              W3B2::CurrentOutputColourReason::INCOMPLETE_INFORMATION);
+  }
+}
+
+TEST(TestW3B2CurrentOutputColour, PrimaryMinimumMismatchRejectsBothReferences)
+{
+  for (const auto primaries : {1u, 6u})
+  {
+    const bool hdr = primaries == 6;
+    auto facts = W3B2ReferenceFacts(
+        primaries, hdr ? 1900 : 200, hdr ? 970 : 200);
+    ++facts.minLuminanceTimes10000;
+    const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+    EXPECT_EQ(result.classification,
+              W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+    EXPECT_EQ(result.reason,
+              W3B2::CurrentOutputColourReason::NO_QUALIFIED_SIGNATURE);
+  }
+}
+
+TEST(TestW3B2CurrentOutputColour, TargetMinimumMismatchRejectsBothReferences)
+{
+  for (const auto primaries : {1u, 6u})
+  {
+    const bool hdr = primaries == 6;
+    auto facts = W3B2ReferenceFacts(
+        primaries, hdr ? 1900 : 200, hdr ? 970 : 200);
+    ++facts.targetMinimumLuminanceTimes10000;
+    const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+    EXPECT_EQ(result.classification,
+              W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+    EXPECT_EQ(result.reason,
+              W3B2::CurrentOutputColourReason::NO_QUALIFIED_SIGNATURE);
+  }
+}
+
+TEST(TestW3B2CurrentOutputColour, TargetMaximumMismatchRejectsBothReferences)
+{
+  for (const auto primaries : {1u, 6u})
+  {
+    const bool hdr = primaries == 6;
+    auto facts = W3B2ReferenceFacts(
+        primaries, hdr ? 1900 : 200, hdr ? 970 : 200);
+    --facts.targetMaximumLuminance;
+    const auto result = W3B2::ClassifyCurrentOutputColour(facts, W3B2Profile);
+    EXPECT_EQ(result.classification,
+              W3B2::CurrentOutputColourClassification::NOT_DETERMINED);
+    EXPECT_EQ(result.reason,
+              W3B2::CurrentOutputColourReason::NO_QUALIFIED_SIGNATURE);
+  }
+}
+
+// W3_B2_B_CLASSIFIER_TESTS_END
+
+
+// W3-B3-L1-P1: output target luminance stays distinct from primary luminance.
+TEST(TestWaylandCurrentOutputTargetLuminance, StoresSeparateTarget)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CWaylandCurrentOutputCapabilityQueryState state;
+  const auto output = state.BeginOutput(64);
+  ASSERT_TRUE(output);
+  const auto query = state.BeginQuery(output->generation);
+  ASSERT_TRUE(query);
+  ASSERT_TRUE(state.MarkReady(output->generation, *query));
+
+  WaylandCurrentOutputImageDescriptionFacts facts;
+  facts.hasLuminances = true;
+  facts.maxLuminance = 1900;
+  facts.referenceLuminance = 970;
+  facts.hasTargetLuminance = true;
+  facts.targetMinimumLuminanceTimes10000 = 25;
+  facts.targetMaximumLuminance = 1000;
+
+  ASSERT_TRUE(state.PublishCompletedObservation(
+      output->generation, *query, facts));
+
+  const auto stored = state.GetCompletedObservation();
+  ASSERT_TRUE(stored);
+  EXPECT_EQ(stored->facts.maxLuminance, 1900u);
+  EXPECT_EQ(stored->facts.referenceLuminance, 970u);
+  EXPECT_EQ(stored->facts.targetMaximumLuminance, 1000u);
+  EXPECT_EQ(stored->facts.targetMinimumLuminanceTimes10000, 25u);
+}
+
+TEST(TestWaylandCurrentOutputTargetLuminance, TargetOnlyChangeIsSemantic)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CWaylandCurrentOutputCapabilityQueryState state;
+  CCurrentOutputObservationConsumer consumer;
+
+  const auto output = state.BeginOutput(64);
+  ASSERT_TRUE(output);
+
+  WaylandCurrentOutputImageDescriptionFacts facts;
+  facts.hasLuminances = true;
+  facts.maxLuminance = 1900;
+  facts.referenceLuminance = 970;
+  facts.hasTargetLuminance = true;
+  facts.targetMaximumLuminance = 1000;
+
+  auto query = state.BeginQuery(output->generation);
+  ASSERT_TRUE(query);
+  ASSERT_TRUE(state.MarkReady(output->generation, *query));
+  ASSERT_TRUE(state.PublishCompletedObservation(
+      output->generation, *query, facts));
+
+  EXPECT_EQ(consumer.Consume(
+      state.GetSnapshot(), state.GetCompletedObservation()).change,
+      CurrentOutputObservationChange::AVAILABLE);
+
+  query = state.BeginQuery(output->generation);
+  ASSERT_TRUE(query);
+  ASSERT_TRUE(state.MarkReady(output->generation, *query));
+  ASSERT_TRUE(state.PublishCompletedObservation(
+      output->generation, *query, facts));
+
+  EXPECT_EQ(consumer.Consume(
+      state.GetSnapshot(), state.GetCompletedObservation()).change,
+      CurrentOutputObservationChange::NONE);
+
+  facts.targetMaximumLuminance = 1900;
+  query = state.BeginQuery(output->generation);
+  ASSERT_TRUE(query);
+  ASSERT_TRUE(state.MarkReady(output->generation, *query));
+  ASSERT_TRUE(state.PublishCompletedObservation(
+      output->generation, *query, facts));
+
+  EXPECT_EQ(consumer.Consume(
+      state.GetSnapshot(), state.GetCompletedObservation()).change,
+      CurrentOutputObservationChange::CHANGED);
+}
+
+// W3_B2_C1_TESTS_BEGIN
+#include "windowing/wayland/CurrentOutputColourPublication.h"
+
+namespace
+{
+namespace W3C = KODI::WINDOWING::WAYLAND;
+using W3CStatus = W3C::WaylandCurrentOutputCapabilityQueryStatus;
+using W3CChange = W3C::CurrentOutputObservationChange;
+using W3CFreshness = W3C::CurrentOutputColourFreshness;
+using W3CClass = W3C::CurrentOutputColourClassification;
+constexpr auto W3CProfile = W3C::CurrentOutputColourEvidenceProfile::KWIN_REFERENCE_20261118;
+
+W3C::WaylandCurrentOutputImageDescriptionObservation
+W3CObservation(uint64_t outputGen, uint64_t queryGen, bool hdr, uint32_t global = 64)
+{
+  W3C::WaylandCurrentOutputImageDescriptionObservation o{};
+  o.outputGlobalName = global;
+  o.outputLifetimeGeneration = outputGen;
+  o.queryGeneration = queryGen;
+  o.facts.namedTransfer = true;
+  o.facts.transfer = 2;
+  o.facts.namedPrimaries = true;
+  o.facts.primaries = hdr ? 6 : 1;
+  o.facts.hasLuminances = true;
+  o.facts.minLuminanceTimes10000 = hdr ? 0 : 100;
+  o.facts.maxLuminance = hdr ? 1900 : 200;
+  o.facts.referenceLuminance = hdr ? 970 : 200;
+  o.facts.hasTargetLuminance = true;
+  o.facts.targetMinimumLuminanceTimes10000 = hdr ? 50 : 100;
+  o.facts.targetMaximumLuminance = hdr ? 1900 : 200;
+  return o;
+}
+
+W3C::WaylandCurrentOutputCapabilityQuerySnapshot
+W3CQuery(W3CStatus status, uint64_t outputGen, uint64_t queryGen, uint32_t global = 64)
+{
+  W3C::WaylandCurrentOutputCapabilityQuerySnapshot q{};
+  q.status = status;
+  q.outputGlobalName = global;
+  q.outputLifetimeGeneration = outputGen;
+  q.queryGeneration = queryGen;
+  return q;
+}
+
+W3C::CurrentOutputObservationConsumption W3CDeliver(
+    W3CChange change, const W3C::WaylandCurrentOutputImageDescriptionObservation& o)
+{
+  return {change, o};
+}
+} // namespace
+
+TEST(TestW3B2C1Publication, InitialStateIsNoObservation)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  EXPECT_EQ(pub.GetSnapshot().result.classification, W3CClass::NO_OBSERVATION);
+  EXPECT_EQ(pub.GetSnapshot().freshness, W3CFreshness::NO_OBSERVATION);
+  EXPECT_EQ(pub.GetSnapshot().semanticGeneration, 0u);
+}
+
+TEST(TestW3B2C1Publication, AvailablePublishesClassifiedFactsAndIdentity)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto o = W3CObservation(1, 1, true);
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+                            o, W3CDeliver(W3CChange::AVAILABLE, o), W3CProfile);
+  ASSERT_TRUE(s.observation);
+  EXPECT_EQ(s.observation->queryGeneration, 1u);
+  EXPECT_EQ(s.result.classification, W3CClass::HDR_CLASSIFIED);
+  EXPECT_EQ(s.freshness, W3CFreshness::CURRENT);
+  EXPECT_EQ(s.semanticGeneration, 1u);
+}
+
+TEST(TestW3B2C1Publication, EquivalentRequeryPreservesSemanticGeneration)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto a = W3CObservation(1, 1, false);
+  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+             a, W3CDeliver(W3CChange::AVAILABLE, a), W3CProfile);
+  pub.Update(W3CQuery(W3CStatus::QUERYING, 1, 2), std::nullopt, {}, W3CProfile);
+  EXPECT_EQ(pub.GetSnapshot().freshness, W3CFreshness::REFRESHING);
+  const auto b = W3CObservation(1, 2, false);
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 2), b, {}, W3CProfile);
+  EXPECT_EQ(s.result.classification, W3CClass::SDR_CLASSIFIED);
+  EXPECT_EQ(s.freshness, W3CFreshness::CURRENT);
+  EXPECT_EQ(s.semanticGeneration, 1u);
+  ASSERT_TRUE(s.observation);
+  EXPECT_EQ(s.observation->queryGeneration, 2u);
+}
+
+TEST(TestW3B2C1Publication, LiveSdrHdrSdrChangesAreSeparate)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto sdr1 = W3CObservation(1, 1, false);
+  const auto hdr = W3CObservation(1, 2, true);
+  const auto sdr2 = W3CObservation(1, 3, false);
+  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+             sdr1, W3CDeliver(W3CChange::AVAILABLE, sdr1), W3CProfile);
+  const auto b = pub.Update(W3CQuery(W3CStatus::READY, 1, 2),
+                            hdr, W3CDeliver(W3CChange::CHANGED, hdr), W3CProfile);
+  EXPECT_EQ(b.result.classification, W3CClass::HDR_CLASSIFIED);
+  EXPECT_EQ(b.semanticGeneration, 2u);
+  const auto c = pub.Update(W3CQuery(W3CStatus::READY, 1, 3),
+                            sdr2, W3CDeliver(W3CChange::CHANGED, sdr2), W3CProfile);
+  EXPECT_EQ(c.result.classification, W3CClass::SDR_CLASSIFIED);
+  EXPECT_EQ(c.semanticGeneration, 3u);
+}
+
+TEST(TestW3B2C1Publication, RefreshDoesNotInventSdr)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto o = W3CObservation(1, 1, true);
+  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+             o, W3CDeliver(W3CChange::AVAILABLE, o), W3CProfile);
+  const auto s = pub.Update(W3CQuery(W3CStatus::QUERYING, 1, 2),
+                            std::nullopt, {}, W3CProfile);
+  EXPECT_EQ(s.result.classification, W3CClass::HDR_CLASSIFIED);
+  EXPECT_EQ(s.freshness, W3CFreshness::REFRESHING);
+  EXPECT_EQ(s.semanticGeneration, 1u);
+}
+
+TEST(TestW3B2C1Publication, FailureRevokesOnce)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto o = W3CObservation(1, 1, true);
+  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+             o, W3CDeliver(W3CChange::AVAILABLE, o), W3CProfile);
+  const auto a = pub.Update(W3CQuery(W3CStatus::FAILED, 1, 2), std::nullopt,
+                            {W3CChange::REVOKED, std::nullopt}, W3CProfile);
+  EXPECT_EQ(a.result.classification, W3CClass::NO_OBSERVATION);
+  EXPECT_EQ(a.freshness, W3CFreshness::NO_OBSERVATION);
+  EXPECT_EQ(a.semanticGeneration, 2u);
+  const auto b = pub.Update(W3CQuery(W3CStatus::FAILED, 1, 2), std::nullopt,
+                            {}, W3CProfile);
+  EXPECT_EQ(b.semanticGeneration, 2u);
+}
+
+TEST(TestW3B2C1Publication, OutputReplacementMarksOldObservation)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto old = W3CObservation(1, 1, true);
+  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+             old, W3CDeliver(W3CChange::AVAILABLE, old), W3CProfile);
+  const auto s = pub.Update(W3CQuery(W3CStatus::QUERYING, 2, 2, 65),
+                            std::nullopt, {}, W3CProfile);
+  EXPECT_EQ(s.freshness, W3CFreshness::PREVIOUS_OUTPUT);
+  EXPECT_EQ(s.semanticGeneration, 2u);
+  ASSERT_TRUE(s.observation);
+  EXPECT_EQ(s.observation->outputGlobalName, 64u);
+  const auto next = W3CObservation(2, 2, false, 65);
+  const auto n = pub.Update(W3CQuery(W3CStatus::READY, 2, 2, 65),
+                            next, W3CDeliver(W3CChange::CHANGED, next), W3CProfile);
+  EXPECT_EQ(n.result.classification, W3CClass::SDR_CLASSIFIED);
+  EXPECT_EQ(n.freshness, W3CFreshness::CURRENT);
+  EXPECT_EQ(n.semanticGeneration, 3u);
+}
+
+TEST(TestW3B2C1Publication, StalePositiveCannotReplaceCurrent)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto old = W3CObservation(1, 1, false);
+  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+             old, W3CDeliver(W3CChange::AVAILABLE, old), W3CProfile);
+  const auto stale = W3CObservation(1, 2, true);
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 2, 3, 65),
+                            stale, W3CDeliver(W3CChange::CHANGED, stale), W3CProfile);
+  EXPECT_EQ(s.result.classification, W3CClass::SDR_CLASSIFIED);
+  EXPECT_EQ(s.freshness, W3CFreshness::PREVIOUS_OUTPUT);
+  EXPECT_EQ(s.semanticGeneration, 2u);
+}
+
+TEST(TestW3B2C1Publication, UnqualifiedProfileDoesNotGrantHdr)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto o = W3CObservation(1, 1, true);
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o,
+                            W3CDeliver(W3CChange::AVAILABLE, o),
+                            W3C::CurrentOutputColourEvidenceProfile::UNQUALIFIED);
+  EXPECT_EQ(s.result.classification, W3CClass::NOT_DETERMINED);
+  EXPECT_EQ(s.freshness, W3CFreshness::CURRENT);
+}
+
+TEST(TestW3B2C1Publication, ProfileChangeReclassifiesWithoutNewB1Event)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto o = W3CObservation(1, 1, true);
+  pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o,
+             W3CDeliver(W3CChange::AVAILABLE, o),
+             W3C::CurrentOutputColourEvidenceProfile::UNQUALIFIED);
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o, {}, W3CProfile);
+  EXPECT_EQ(s.result.classification, W3CClass::HDR_CLASSIFIED);
+  EXPECT_EQ(s.semanticGeneration, 2u);
+}
+
+TEST(TestW3B2C1Publication, TargetLuminanceChangeHonoursB1SemanticChange)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  auto a = W3CObservation(1, 1, true);
+  pub.Update(W3CQuery(W3CStatus::READY, 1, 1), a,
+             W3CDeliver(W3CChange::AVAILABLE, a), W3CProfile);
+  auto b = W3CObservation(1, 2, true);
+  // B1 owns the full-facts comparison. Simulate its semantic CHANGED result
+  // without assuming all B1 fields are interpreted by the B2 classifier.
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 2), b,
+                            W3CDeliver(W3CChange::CHANGED, b), W3CProfile);
+  EXPECT_EQ(s.semanticGeneration, 2u);
+  EXPECT_EQ(s.result.classification, W3CClass::HDR_CLASSIFIED);
+}
+
+TEST(TestW3B2C1Publication, ReadyWithoutB1DeliveryCannotCreateFirstObservation)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto o = W3CObservation(1, 1, true);
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o, {}, W3CProfile);
+  EXPECT_EQ(s.result.classification, W3CClass::NO_OBSERVATION);
+  EXPECT_EQ(s.semanticGeneration, 0u);
+}
+// W3_B2_C1_TESTS_END
+
+// W3_B2_C1_LIFECYCLE_FIX_TESTS_BEGIN
+TEST(TestW3B2C1Publication, FailedQueryOverridesStalePositiveDelivery)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto original = W3CObservation(1, 1, true);
+  const auto initial = pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+                                  original, W3CDeliver(W3CChange::AVAILABLE, original),
+                                  W3CProfile);
+  EXPECT_EQ(initial.semanticGeneration, 1u);
+  const auto stale = W3CObservation(1, 1, true);
+  const auto revoked = pub.Update(W3CQuery(W3CStatus::FAILED, 1, 2),
+                                  std::nullopt, W3CDeliver(W3CChange::CHANGED, stale),
+                                  W3CProfile);
+  EXPECT_EQ(revoked.result.classification, W3CClass::NO_OBSERVATION);
+  EXPECT_EQ(revoked.freshness, W3CFreshness::NO_OBSERVATION);
+  EXPECT_FALSE(revoked.observation.has_value());
+  EXPECT_EQ(revoked.semanticGeneration, 2u);
+}
+
+TEST(TestW3B2C1Publication, ReadyReplacementWithoutDeliveryIsNotCurrent)
+{
+  W3C::CCurrentOutputColourPublication pub;
+  const auto original = W3CObservation(1, 1, true);
+  const auto initial = pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
+                                  original, W3CDeliver(W3CChange::AVAILABLE, original),
+                                  W3CProfile);
+  EXPECT_EQ(initial.semanticGeneration, 1u);
+  const auto replacement = W3CObservation(2, 2, false, 65);
+  const auto previous = pub.Update(W3CQuery(W3CStatus::READY, 2, 2, 65),
+                                   replacement, {}, W3CProfile);
+  EXPECT_EQ(previous.freshness, W3CFreshness::PREVIOUS_OUTPUT);
+  EXPECT_EQ(previous.semanticGeneration, 2u);
+  ASSERT_TRUE(previous.observation);
+  EXPECT_EQ(previous.observation->outputGlobalName, 64u);
+  const auto repeat = pub.Update(W3CQuery(W3CStatus::READY, 2, 2, 65),
+                                 replacement, {}, W3CProfile);
+  EXPECT_EQ(repeat.semanticGeneration, 2u);
+}
+// W3_B2_C1_LIFECYCLE_FIX_TESTS_END
+
+
+// W3-B3-I TARGET COLOUR VOLUME TESTS
+// Diagnostic-only qualification: no mutation of video policy.
+
+namespace
+{
+namespace W3B3I = KODI::WINDOWING::WAYLAND;
+
+struct W3B3IFixture
+{
+  W3B3I::WaylandCurrentOutputCapabilityQuerySnapshot query{};
+  W3B3I::CurrentOutputColourPublicationSnapshot publication{};
+
+  explicit W3B3IFixture(bool hdr)
+  {
+    query.outputGlobalName = 71;
+    query.outputLifetimeGeneration = 12;
+    query.queryGeneration = 5;
+    query.status = W3B3I::WaylandCurrentOutputCapabilityQueryStatus::READY;
+
+    W3B3I::WaylandCurrentOutputImageDescriptionObservation observation{};
+    observation.outputGlobalName = query.outputGlobalName;
+    observation.outputLifetimeGeneration = query.outputLifetimeGeneration;
+    observation.queryGeneration = query.queryGeneration;
+
+    auto& f = observation.facts;
+    f.namedTransfer = true;
+    f.transfer = 2;
+    f.namedPrimaries = true;
+    f.primaries = hdr ? 6 : 1;
+    f.hasLuminances = true;
+    f.minLuminanceTimes10000 = hdr ? 0 : 100;
+    f.maxLuminance = hdr ? 1900 : 200;
+    f.referenceLuminance = hdr ? 970 : 200;
+    f.hasTargetLuminance = true;
+    f.targetMinimumLuminanceTimes10000 = hdr ? 50 : 100;
+    f.targetMaximumLuminance = hdr ? 1900 : 200;
+
+    publication.freshness = W3B3I::CurrentOutputColourFreshness::CURRENT;
+    publication.profile =
+        W3B3I::CurrentOutputColourEvidenceProfile::KWIN_REFERENCE_20261118;
+    publication.observation = observation;
+    publication.semanticGeneration = 9;
+    publication.result = W3B3I::ClassifyCurrentOutputColour(
+        observation.facts, publication.profile);
+  }
+
+  W3B3I::CurrentOutputTargetColourVolumeResult Resolve() const
+  {
+    return W3B3I::ResolveCurrentOutputTargetColourVolume(
+        publication, query);
+  }
+};
+} // namespace
+
+TEST(TestW3B3ITargetColourVolume, QualifiedHdrPreservesDistinctLuminances)
+{
+  const W3B3IFixture f(true);
+  const auto result = f.Resolve();
+  ASSERT_TRUE(result.IsAvailable());
+
+  EXPECT_EQ(result.volume->outputGlobalName, 71U);
+  EXPECT_EQ(result.volume->outputLifetimeGeneration, 12U);
+  EXPECT_EQ(result.volume->queryGeneration, 5U);
+  EXPECT_EQ(result.volume->semanticGeneration, 9U);
+
+  EXPECT_FLOAT_EQ(result.volume->primaryMinimumNits, 0.0F);
+  EXPECT_FLOAT_EQ(result.volume->primaryMaximumNits, 1900.0F);
+  EXPECT_FLOAT_EQ(result.volume->referenceWhiteNits, 970.0F);
+  EXPECT_FLOAT_EQ(result.volume->targetMinimumNits, 0.005F);
+  EXPECT_FLOAT_EQ(result.volume->targetMaximumNits, 1900.0F);
+}
+
+TEST(TestW3B3ITargetColourVolume, QualifiedSdrPreservesOwnScale)
+{
+  const W3B3IFixture f(false);
+  const auto result = f.Resolve();
+  ASSERT_TRUE(result.IsAvailable());
+  EXPECT_FLOAT_EQ(result.volume->primaryMinimumNits, 0.01F);
+  EXPECT_FLOAT_EQ(result.volume->primaryMaximumNits, 200.0F);
+  EXPECT_FLOAT_EQ(result.volume->referenceWhiteNits, 200.0F);
+  EXPECT_FLOAT_EQ(result.volume->targetMinimumNits, 0.01F);
+  EXPECT_FLOAT_EQ(result.volume->targetMaximumNits, 200.0F);
+}
+
+TEST(TestW3B3ITargetColourVolume, UnqualifiedProfileCannotProvideVolume)
+{
+  W3B3IFixture f(true);
+  f.publication.profile =
+      W3B3I::CurrentOutputColourEvidenceProfile::UNQUALIFIED;
+  const auto result = f.Resolve();
+  EXPECT_EQ(result.status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::UNQUALIFIED);
+  EXPECT_FALSE(result.volume);
+}
+
+TEST(TestW3B3ITargetColourVolume, MismatchedQueryGenerationIsStale)
+{
+  W3B3IFixture f(true);
+  ++f.query.queryGeneration;
+  const auto result = f.Resolve();
+  EXPECT_EQ(result.status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::STALE);
+  EXPECT_FALSE(result.volume);
+}
+
+TEST(TestW3B3ITargetColourVolume, ReplacedOutputLifetimeIsStale)
+{
+  W3B3IFixture f(true);
+  ++f.query.outputLifetimeGeneration;
+  const auto result = f.Resolve();
+  EXPECT_EQ(result.status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::STALE);
+  EXPECT_FALSE(result.volume);
+}
+
+TEST(TestW3B3ITargetColourVolume, RefreshingCannotRetainAuthority)
+{
+  W3B3IFixture f(true);
+  f.publication.freshness =
+      W3B3I::CurrentOutputColourFreshness::REFRESHING;
+  EXPECT_EQ(f.Resolve().status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::STALE);
+}
+
+TEST(TestW3B3ITargetColourVolume, MissingTargetMetadataIsIncomplete)
+{
+  W3B3IFixture f(true);
+  f.publication.observation->facts.hasTargetLuminance = false;
+  EXPECT_EQ(f.Resolve().status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::INCOMPLETE);
+}
+
+TEST(TestW3B3ITargetColourVolume, UnsupportedIccFailsClosed)
+{
+  W3B3IFixture f(true);
+  f.publication.observation->facts.icc = true;
+  EXPECT_EQ(f.Resolve().status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::UNSUPPORTED);
+}
+
+TEST(TestW3B3ITargetColourVolume, AlteredTargetIsNotQualified)
+{
+  W3B3IFixture f(true);
+  --f.publication.observation->facts.targetMaximumLuminance;
+  EXPECT_EQ(f.Resolve().status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::UNQUALIFIED);
+}
+
+TEST(TestW3B3ITargetColourVolume, ForgedClassificationIsRejected)
+{
+  W3B3IFixture f(true);
+  f.publication.result.classification =
+      W3B3I::CurrentOutputColourClassification::SDR_CLASSIFIED;
+  EXPECT_EQ(f.Resolve().status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::UNQUALIFIED);
+}
+
+TEST(TestW3B3ITargetColourVolume, FailedQueryIsStale)
+{
+  W3B3IFixture f(true);
+  f.query.status =
+      W3B3I::WaylandCurrentOutputCapabilityQueryStatus::FAILED;
+  EXPECT_EQ(f.Resolve().status,
+            W3B3I::CurrentOutputTargetColourVolumeStatus::STALE);
 }

@@ -20,6 +20,9 @@ enum class VulkanRuntimeFrameCoordinatorStatus
   COMPLETE,
   COMPOSITION_COMPLETE,
   PENDING,
+  // Temporary CPU-side graph operation contention. State remains at its
+  // preceding retryable value; this is not GPU PENDING or VIDEO_UNAVAILABLE.
+  CPU_BUSY,
   INVALID_INPUT,
   GUI_UNAVAILABLE,
   VIDEO_UNAVAILABLE,
@@ -41,6 +44,7 @@ enum class VulkanRuntimeVideoGraphAttachDisposition
 {
   IMMEDIATE_ACTIVE,
   DEFERRED_TRANSACTION,
+  OPERATION_BUSY,
   REJECTED,
 };
 
@@ -52,7 +56,12 @@ struct VulkanRuntimeVideoGraphAttachResult
 
   [[nodiscard]] bool IsAccepted() const noexcept
   {
-    return disposition != VulkanRuntimeVideoGraphAttachDisposition::REJECTED;
+    return disposition == VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE ||
+           disposition == VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION;
+  }
+  [[nodiscard]] bool IsBusy() const noexcept
+  {
+    return disposition == VulkanRuntimeVideoGraphAttachDisposition::OPERATION_BUSY;
   }
   explicit operator bool() const noexcept { return IsAccepted(); }
 };
@@ -278,6 +287,21 @@ public:
   //! Retire an exact held, unpublished output after caller-proven candidate invalidation.
   [[nodiscard]] bool CancelFirstCandidateGuiOnlySdr(
       const VulkanFirstCandidateSdrBinding& binding) noexcept;
+  //! True only for the exact unread first-candidate publication whose target/runtime has been
+  //! superseded by an authorized geometry-only transition. This is a preflight; it grants no
+  //! presentation authority and does not mutate the publication.
+  [[nodiscard]] bool CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+      const KODI::VIDEO::PhysicalActivationRuntimeIdentity& runtime,
+      uint64_t targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+      const VulkanOutputTargetHandle& output) const noexcept;
+  //! Retire that exact candidate-scoped output after the caller has established native WSI
+  //! release. Returns true only after the candidate publication is gone.
+  [[nodiscard]] bool CancelFirstCandidateGuiOnlySdrForSupersededTarget(
+      const KODI::VIDEO::PhysicalActivationRuntimeIdentity& runtime,
+      uint64_t targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+      const VulkanOutputTargetHandle& output) noexcept;
   //! Candidate-scoped publication used only by the exact first-present route. This is not
   //! generic output visibility or presentation authority; the binding must match exactly.
   [[nodiscard]] VulkanCompletedSdrOutputPublication* FirstCandidateSdrPublication(

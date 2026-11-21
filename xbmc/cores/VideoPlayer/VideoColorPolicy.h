@@ -239,6 +239,39 @@ enum class VideoToneMapMethod
   HABLE,
 };
 
+// libplacebo v7.387.0's Reinhard control descriptor is [.001, .99], with .50
+// as its default. Keep the float32 descriptor values so persisted CVideoSettings
+// values compare against the same representable boundaries.
+inline constexpr double VIDEO_REINHARD_CONTRAST_MIN = 0.001F;
+inline constexpr double VIDEO_REINHARD_CONTRAST_DEFAULT = 0.5F;
+inline constexpr double VIDEO_REINHARD_CONTRAST_MAX = 0.99F;
+
+[[nodiscard]] bool IsVideoToneMapParameterValid(VideoToneMapMethod method,
+                                                double parameter) noexcept;
+[[nodiscard]] double GetDefaultVideoToneMapParameter(VideoToneMapMethod method) noexcept;
+
+// Optional backend refinement for the shared tone-mapping capability. When present, this
+// advertises the algorithms the active processor can execute for the qualified HDR10 route.
+enum class VideoToneMapMethodCapability : uint8_t
+{
+  NONE = 0,
+  REINHARD = 1U << 0,
+  HABLE = 1U << 1,
+};
+
+[[nodiscard]] constexpr VideoToneMapMethodCapability operator|(
+    VideoToneMapMethodCapability left, VideoToneMapMethodCapability right) noexcept
+{
+  return static_cast<VideoToneMapMethodCapability>(static_cast<uint8_t>(left) |
+                                                   static_cast<uint8_t>(right));
+}
+
+[[nodiscard]] constexpr bool HasToneMapMethodCapability(
+    VideoToneMapMethodCapability capabilities, VideoToneMapMethodCapability method) noexcept
+{
+  return (static_cast<uint8_t>(capabilities) & static_cast<uint8_t>(method)) != 0;
+}
+
 enum class ProcessingPath
 {
   DIRECT,
@@ -398,6 +431,7 @@ enum class PolicyReason
   HDR10_PLUS_OUTPUT_UNAVAILABLE,
   NATIVE_PLATFORM_REQUIRED,
   INTERLACED_PROCESSING_UNAVAILABLE,
+  TONE_MAPPING_METHOD_UNSUPPORTED,
 };
 
 struct VideoRenderTargetColorState
@@ -433,7 +467,17 @@ struct RendererColorCapabilities
   // general PQ tone mapping.
   bool peakDetection{false};
   bool nativePlatformPresentation{false};
+  std::optional<VideoToneMapMethodCapability> toneMapMethods;
 };
+
+[[nodiscard]] bool IsVideoToneMapSelectionSupported(
+    const RendererColorCapabilities& renderer,
+    VideoToneMapMethod method,
+    float parameter) noexcept;
+[[nodiscard]] bool IsVideoToneMapMethodSupported(const RendererColorCapabilities& renderer,
+                                                 VideoToneMapMethod method) noexcept;
+[[nodiscard]] bool HasSupportedVideoToneMapMethod(
+    const RendererColorCapabilities& renderer) noexcept;
 
 struct VideoColorPolicyInput
 {
@@ -573,6 +617,18 @@ struct VideoColorPolicyResult
   uint64_t settingsGeneration{0};
   std::optional<OutputEnvironmentSnapshot> outputEnvironment;
   std::optional<VideoOutputProcessingIntent> outputProcessingIntent;
+  // Output-intent context used by the existing settings applicability resolver. These facts
+  // do not grant output or presentation authority.
+  bool sdrOutputRequested{false};
+  bool colorProcessorAllowed{false};
+  // Exact inputs used by the policy decision. These are carried for bounded flight evidence;
+  // they do not add output or presentation authority.
+  HdrOutputPreference hdrOutputPreference{HdrOutputPreference::AUTO};
+  bool displayHdrEnabled{false};
+  bool canToneMapEvaluated{false};
+  bool canToneMap{false};
+  VideoToneMapMethod toneMapPreference{VideoToneMapMethod::OFF};
+  float toneMapPreferenceParameter{1.0F};
 };
 
 [[nodiscard]] VideoColorPolicyResult ResolveVideoColorPolicy(

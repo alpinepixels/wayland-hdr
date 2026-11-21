@@ -4,6 +4,7 @@
 #include "VulkanWaylandOutputRealization.h"
 #include "VulkanWaylandPresentationTarget.h"
 
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -12,6 +13,7 @@ struct wl_surface;
 
 namespace KODI::RENDERING::VULKAN
 {
+struct VulkanGamescopePqSignalCertificate;
 enum class VulkanRuntimeWaylandTargetStatus
 {
   SUCCESS,
@@ -23,6 +25,9 @@ enum class VulkanRuntimeWaylandTargetStatus
   TARGET_FAILED,
   STALE_PRESENTATION_FORMAT,
   TERMINAL_TEARDOWN_STARTED,
+  GAMESCOPE_AUTHORITY_REVOKED,
+  HDR_METADATA_UNAVAILABLE,
+  HDR_METADATA_INVALID,
 };
 
 [[nodiscard]] const char* VulkanRuntimeWaylandTargetStatusToString(
@@ -69,7 +74,26 @@ public:
       KODI::VIDEO::OutputColorRange range,
       uint8_t channelDepth,
       uint64_t presentationGeneration);
+  //! Stage 2D transport preparation: consumes only an exact, still-current
+  //! Gamescope authority candidate, not a surface-advertised HDR format alone.
+  //! Native activation and HDR metadata submission are separate, guarded steps.
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus PrepareGamescopePqPresentation(
+      KODI::VIDEO::OutputColorRange range,
+      uint8_t channelDepth,
+      uint64_t presentationGeneration,
+      const VulkanGamescopePqAuthorityCandidate& authority);
   [[nodiscard]] bool RevalidatePreparedPqPresentation() noexcept;
+
+  //! Probe the live Vulkan surface for a Gamescope WSI PQ candidate. This only qualifies
+  //! candidate authority: it does not select a swapchain or authorize frames. The caller must
+  //! provide live gamescope_control evidence and identities from the same Wayland connection.
+  [[nodiscard]] VulkanGamescopePqAuthorityDecision ProbeGamescopePqAuthority(
+      const VulkanGamescopePqTargetIdentity& target,
+      const VulkanGamescopeHdrControlSnapshot& control) const noexcept;
+  [[nodiscard]] bool RevalidateGamescopePqAuthority(
+      const VulkanGamescopePqAuthorityCandidate& candidate,
+      const VulkanGamescopePqTargetIdentity& target,
+      const VulkanGamescopeHdrControlSnapshot& control) const noexcept;
   [[nodiscard]] VulkanWaylandOutputRealizationStatus LastPqPresentationFormatStatus() const noexcept
   {
     return m_lastPqPresentationFormatStatus;
@@ -79,6 +103,30 @@ public:
   {
     return m_pqPresentationRepresentation;
   }
+  [[nodiscard]] const std::optional<VulkanGamescopePqAuthorityCandidate>&
+  PreparedGamescopePqAuthority() const noexcept
+  {
+    return m_preparedGamescopePqAuthority;
+  }
+  //! Must read the *currently selected output* and compositor control from the
+  //! live Wayland owner on the committing thread. A cached candidate is not a
+  //! substitute, and a changed output/connection generation always revokes.
+  using GamescopePqAuthorityRefresh =
+      std::function<std::optional<VulkanGamescopePqAuthorityCandidate>()>;
+
+  //! Separate WSI-owned HDR activation path. Never called by ordinary KWin SDR
+  //! or Kodi-owned PQ; metadata is sourced by the caller's qualified output
+  //! signal policy. Explicit omission creates the HDR10 swapchain without
+  //! vkSetHdrMetadataEXT; valid preservation submits the qualified payload.
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus CommitGamescopePqPresentation(
+      uint64_t swapchainGeneration,
+      const GamescopePqAuthorityRefresh& refreshLiveAuthority,
+      const VulkanGamescopePqSignalCertificate& certificate,
+      VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
+
+  //! Callers cannot commit a prepared Gamescope representation with the
+  //! ordinary Kodi-owned presentation entry point; the future WSI activation
+  //! entry point must supply fresh compositor report and sealed signal policy.
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus CommitPresentation(
       uint64_t swapchainGeneration,
       VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
@@ -155,6 +203,14 @@ public:
   }
 
 private:
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus CommitPresentationImpl(
+      uint64_t swapchainGeneration,
+      VkSwapchainKHR oldSwapchain,
+      const VulkanGamescopePqSignalCertificate* gamescopeCertificate,
+      const GamescopePqAuthorityRefresh* refreshLiveAuthority);
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus PreparePqRepresentation(
+      const VulkanWaylandOutputRealization& realization,
+      uint64_t presentationGeneration);
   VulkanRuntimeFoundation* m_foundation{};
   VulkanWaylandPresentationTarget m_target;
   std::shared_ptr<VulkanWaylandSurfaceOwner> m_surface;
@@ -165,6 +221,7 @@ private:
   std::optional<VulkanWaylandPresentationRepresentation> m_pqPresentationRepresentation;
   std::optional<VulkanWaylandPresentationTargetIdentity> m_destructivelyRetiredTargetIdentity;
   bool m_pqPresentationPrepared{};
+  std::optional<VulkanGamescopePqAuthorityCandidate> m_preparedGamescopePqAuthority;
   VulkanWaylandOutputRealizationStatus m_lastPqPresentationFormatStatus{
       VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT};
   uint64_t m_nextSwapchainGeneration{1};

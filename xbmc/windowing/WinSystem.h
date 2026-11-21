@@ -287,7 +287,7 @@ public:
   KODI::VIDEO::VideoColorPolicySnapshots PublishInitialVideoColorPolicySnapshot();
 
   //! Resolve only display/output-environment facts, independently of video source state.
-  [[nodiscard]] KODI::VIDEO::VideoColorPolicySnapshots
+  [[nodiscard]] virtual KODI::VIDEO::VideoColorPolicySnapshots
   ResolveVideoColorPolicyEnvironment();
 
   //! Refresh the published environment while preserving the last video-policy facts.

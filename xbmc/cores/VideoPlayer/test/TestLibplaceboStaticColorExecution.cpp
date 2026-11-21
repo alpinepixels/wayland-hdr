@@ -346,7 +346,7 @@ protected:
 };
 } // namespace
 
-TEST_F(LibplaceboStaticColorExecutionTest, SdrTargetIsBt709Bt1886WithoutTargetHdrMetadata)
+TEST_F(LibplaceboStaticColorExecutionTest, SdrTargetUsesExplicitBt709ReferenceWhiteMetadata)
 {
   auto target = Target();
   ASSERT_NE(target, nullptr);
@@ -362,7 +362,8 @@ TEST_F(LibplaceboStaticColorExecutionTest, SdrTargetIsBt709Bt1886WithoutTargetHd
   EXPECT_EQ(frame.repr.bits.color_depth, 16);
   EXPECT_EQ(frame.color.primaries, PL_COLOR_PRIM_BT_709);
   EXPECT_EQ(frame.color.transfer, PL_COLOR_TRC_BT_1886);
-  EXPECT_EQ(frame.color.hdr.max_luma, 0.0F);
+  EXPECT_EQ(frame.color.hdr.max_luma, PL_COLOR_SDR_WHITE);
+  EXPECT_EQ(frame.color.hdr.min_luma, PL_COLOR_SDR_WHITE / PL_COLOR_SDR_CONTRAST);
   EXPECT_EQ(frame.acquire, nullptr);
   EXPECT_EQ(frame.release, nullptr);
   EXPECT_EQ(frame.crop.x1, 32.0F);
@@ -381,7 +382,9 @@ TEST_F(LibplaceboStaticColorExecutionTest, SdrLinearCompositionUsesBt709Linear)
   ASSERT_TRUE(result.IsSuccess());
   EXPECT_EQ(result.prepared->Frame().color.primaries, PL_COLOR_PRIM_BT_709);
   EXPECT_EQ(result.prepared->Frame().color.transfer, PL_COLOR_TRC_LINEAR);
-  EXPECT_EQ(result.prepared->Frame().color.hdr.max_luma, 0.0F);
+  EXPECT_EQ(result.prepared->Frame().color.hdr.max_luma, PL_COLOR_SDR_WHITE);
+  EXPECT_EQ(result.prepared->Frame().color.hdr.min_luma,
+            PL_COLOR_SDR_WHITE / PL_COLOR_SDR_CONTRAST);
   EXPECT_EQ(request.outputEnvironment->guiReferenceWhiteNits, 146.0F);
   EXPECT_EQ(request.outputEnvironment->guiReferenceWhiteProvenance,
             GuiReferenceWhiteProvenance::USER_POLICY);
@@ -435,6 +438,9 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   EXPECT_EQ(directFrame.repr.bits.color_depth, qualifiedFrame.repr.bits.color_depth);
   EXPECT_EQ(directFrame.color.primaries, qualifiedFrame.color.primaries);
   EXPECT_EQ(directFrame.color.transfer, qualifiedFrame.color.transfer);
+  EXPECT_EQ(directFrame.color.hdr.max_luma, PL_COLOR_SDR_WHITE);
+  EXPECT_EQ(directFrame.color.hdr.min_luma,
+            PL_COLOR_SDR_WHITE / PL_COLOR_SDR_CONTRAST);
   EXPECT_EQ(directFrame.color.hdr.min_luma, qualifiedFrame.color.hdr.min_luma);
   EXPECT_EQ(directFrame.color.hdr.max_luma, qualifiedFrame.color.hdr.max_luma);
 }
@@ -590,6 +596,11 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
                       .reinhard_contrast,
                   0.45F);
 
+  auto invalidReinhard = reinhard;
+  invalidReinhard.processing.colorMap.toneMapParameter = 1.0;
+  EXPECT_EQ(builder.Build(invalidReinhard).status,
+            LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST);
+
   auto hable = reinhard;
   hable.processing.colorMap.toneMapMethod = VideoToneMapMethod::HABLE;
   hable.processing.colorMap.toneMapParameter = 1.0;
@@ -599,7 +610,7 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
             &pl_tone_map_hable);
   hable.processing.colorMap.toneMapParameter = 0.75;
   EXPECT_EQ(builder.Build(hable).status,
-            LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING);
+            LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST);
 
   auto aces = reinhard;
   aces.processing.colorMap.toneMapMethod = VideoToneMapMethod::ACES;

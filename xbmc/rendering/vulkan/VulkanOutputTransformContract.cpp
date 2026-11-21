@@ -57,6 +57,8 @@ bool AdmitsMode(VulkanCompositionWorkingMode mode, const VideoOutputContracts& c
 
 bool VulkanOutputTransformContract::IsValid() const noexcept
 {
+  const bool outputRangeValid = range == KODI::VIDEO::OutputColorRange::FULL ||
+                                range == KODI::VIDEO::OutputColorRange::LIMITED;
   const bool sdrOutput = encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
                          surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
                          primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
@@ -77,12 +79,11 @@ bool VulkanOutputTransformContract::IsValid() const noexcept
          inputTarget.executionContext == inputExecutionContext && inputExtent.width != 0 &&
          inputExtent.height != 0 && inputFormat == VulkanGuiWorkingTargetContract::FORMAT &&
          inputLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && inputReferenceWhiteIsSdr &&
-         inputPremultipliedAlpha && outputWidth != 0 && outputHeight != 0 && channelDepth != 0 &&
-         encoding != KODI::VIDEO::OutputEncoding::INVALID &&
+         inputPremultipliedAlpha && outputRangeValid && outputWidth != 0 && outputHeight != 0 &&
+         channelDepth != 0 && encoding != KODI::VIDEO::OutputEncoding::INVALID &&
          targetFormat != KODI::VIDEO::VideoRenderTargetFormat::RGBA8 &&
-         (guiOnlyRequest || nativeSdrVideoRequest) &&
-         std::isfinite(sdrReferenceWhiteNits) && sdrReferenceWhiteNits > 0.0F &&
-         (!videoProvenance || ValidGenerations(*videoProvenance));
+         (guiOnlyRequest || nativeSdrVideoRequest) && std::isfinite(sdrReferenceWhiteNits) &&
+         sdrReferenceWhiteNits > 0.0F && (!videoProvenance || ValidGenerations(*videoProvenance));
 }
 
 bool VulkanOutputTransformContract::HasValidVideoProvenance() const noexcept

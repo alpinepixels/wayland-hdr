@@ -47,12 +47,15 @@ struct VulkanDeviceCapabilitySnapshot
   bool swapchainMaintenance1{false};
   bool swapchainPresentFence{false};
   bool swapchainImageRelease{false};
+  //! Device extension enabled; this alone never authorizes WSI HDR metadata.
+  bool hdrMetadata{false};
 
   [[nodiscard]] bool DirectDmaBufImportCapable() const noexcept { return directDmaBufImport; }
   [[nodiscard]] bool DynamicRenderingEnabled() const noexcept { return dynamicRendering; }
   [[nodiscard]] bool SwapchainMaintenance1Enabled() const noexcept { return swapchainMaintenance1; }
   [[nodiscard]] bool SwapchainPresentFenceEnabled() const noexcept { return swapchainPresentFence; }
   [[nodiscard]] bool SwapchainImageReleaseEnabled() const noexcept { return swapchainImageRelease; }
+  [[nodiscard]] bool HdrMetadataEnabled() const noexcept { return hdrMetadata; }
 };
 
 struct VulkanEnabledFeatureChain

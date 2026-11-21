@@ -97,13 +97,16 @@ VideoOutputContractBuildResult NativeSdrOutputFromBuilder()
 
 TEST(VulkanOutputTransformContractTest, SdrPqAndHlgMappingsAreExplicit)
 {
-  const auto sdr = ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709),
-                                                        Output(OutputSurfaceEncoding::SDR));
+  const auto sdr = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), Output(OutputSurfaceEncoding::SDR));
   EXPECT_TRUE(sdr.IsValid());
   EXPECT_EQ(sdr.contract->encoding, OutputEncoding::SDR_BT709);
+  auto invalidSdrRange = *sdr.contract;
+  invalidSdrRange.range = static_cast<OutputColorRange>(255);
+  EXPECT_FALSE(invalidSdrRange.IsValid());
 
-  const auto pq = ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020),
-                                                       Output(OutputSurfaceEncoding::PQ));
+  const auto pq = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020), Output(OutputSurfaceEncoding::PQ));
   EXPECT_TRUE(pq.IsValid());
   EXPECT_EQ(pq.contract->encoding, OutputEncoding::PQ_BT2020);
 

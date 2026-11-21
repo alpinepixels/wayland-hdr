@@ -58,6 +58,28 @@ TEST(VideoOutputPreparationDomainContract, MapsQualifiedPqAndNativeSdrVideoGuiDo
   EXPECT_FALSE(sdr->imageDescriptionResourceRequired);
 }
 
+TEST(VideoOutputPreparationDomainContract, GamescopeWsiHdr10IsAnExplicitPqOnlyRoute)
+{
+  const auto original = ExpectedVideoGuiDomainContract(OutputEncoding::PQ_BT2020,
+                                                        VideoOutputMode::HDR_PQ);
+  const auto gamescope = ExpectedVideoGuiDomainContract(OutputEncoding::PQ_BT2020,
+                                                         VideoOutputMode::HDR_PQ, true);
+  ASSERT_TRUE(original);
+  ASSERT_TRUE(gamescope);
+  EXPECT_EQ(original->metadataKind, OutputMetadataPreparationKind::PREPARED_RESOURCE);
+  EXPECT_TRUE(original->imageDescriptionResourceRequired);
+  EXPECT_EQ(gamescope->metadataKind, OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10);
+  EXPECT_FALSE(gamescope->imageDescriptionResourceRequired);
+  EXPECT_EQ(gamescope->surfaceEncoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(gamescope->surfaceChannelDepth, 10);
+  EXPECT_EQ(gamescope->primaries, OutputColorPrimaries::BT2020);
+  EXPECT_EQ(gamescope->transfer, OutputColorTransfer::PQ);
+  EXPECT_FALSE(ExpectedVideoGuiDomainContract(OutputEncoding::SDR_BT709,
+                                               VideoOutputMode::SDR, true));
+  EXPECT_FALSE(ExpectedVideoGuiDomainContract(OutputEncoding::HLG_BT2020,
+                                               VideoOutputMode::HDR_HLG, true));
+}
+
 TEST(VideoOutputPreparationDomainContract, RejectsUnsupportedOrMismatchedDomains)
 {
   EXPECT_FALSE(ExpectedVideoGuiDomainContract(OutputEncoding::HLG_BT2020,
@@ -68,6 +90,30 @@ TEST(VideoOutputPreparationDomainContract, RejectsUnsupportedOrMismatchedDomains
                                              VideoOutputMode::HDR_PQ));
   EXPECT_FALSE(ExpectedVideoGuiDomainContract(OutputEncoding::PQ_BT2020,
                                              VideoOutputMode::SDR));
+}
+
+TEST(VideoOutputPreparationDomainContract, SeparatesUnavailableTargetFactsFromDomainMismatch)
+{
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::INCOMPLETE,
+                                              OutputEncoding::INVALID,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::TARGET_FACTS_UNAVAILABLE);
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::UNSUPPORTED,
+                                              OutputEncoding::INVALID,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::TARGET_FACTS_UNAVAILABLE);
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::AVAILABLE,
+                                              OutputEncoding::PQ_BT2020,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::TARGET_DOMAIN_MISMATCH);
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::AVAILABLE,
+                                              OutputEncoding::INVALID,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::TARGET_DOMAIN_MISMATCH);
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::AVAILABLE,
+                                              OutputEncoding::SDR_BT709,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::MATCH);
 }
 
 TEST(VideoOutputPreparationDomainContract, ClassifiesExactTargetNominationAndSameDomainReuse)
@@ -276,9 +322,49 @@ VideoOutputPreparationCandidateScope PqCandidateScope(uint64_t intent = 3,
   EXPECT_TRUE(identity);
   VideoOutputPreparationCandidateScope scope{
       {1, 2, 4}, intent, 6, 7, 8, {ptaGeneration}, *identity, {runtimeOwner},
-      runtimeGeneration, {7, 9}, {7, 8}, 9, 101, {}};
+      runtimeGeneration, {7, 9}, {7, 8}, 9, 101, {}, std::nullopt};
   scope.desiredOutputState = PqOutput();
   return scope;
+}
+
+VideoStaticHdrMetadata CompleteGamescopeMetadata()
+{
+  VideoMasteringDisplayPrimaries primaries;
+  primaries.red = {{640, 1000}, {330, 1000}};
+  primaries.green = {{300, 1000}, {600, 1000}};
+  primaries.blue = {{150, 1000}, {60, 1000}};
+  primaries.whitePoint = {{3127, 10000}, {3290, 10000}};
+  VideoMasteringDisplayMetadata mastering;
+  mastering.primaries = primaries;
+  mastering.luminance = VideoMasteringDisplayLuminance{{1, 10000}, {1000, 1}};
+  VideoStaticHdrMetadata result;
+  result.masteringDisplay = mastering;
+  result.contentLight = VideoContentLightMetadata{1000, 400};
+  return result;
+}
+
+VideoOutputPreparationCandidateScope GamescopeWsiCandidateScope()
+{
+  auto scope = PqCandidateScope();
+  scope.imageDescriptionResourceGeneration = 0;
+  scope.desiredOutputState.outputSignal.decision =
+      OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE;
+  scope.desiredOutputState.outputSignal.equivalence = OutputMetadataEquivalence::PROVEN_SOURCE;
+  scope.desiredOutputState.outputSignal.staticMetadata = CompleteGamescopeMetadata();
+  scope.gamescopeWsiHdr10 = VideoOutputPreparationCandidateScope::GamescopeWsiHdr10Witness{
+      34, 35, 36, 37, 38, scope.presentationIdentity.surface.generation,
+      scope.presentationIdentity.drawable.value, scope.runtimeCandidateOwner,
+      scope.runtimeGeneration, scope.executionContextGeneration,
+      scope.outputPolicy, scope.outputEnvironment};
+  return scope;
+}
+
+OutputImageDescriptionPreparationPublication GamescopeWsiMetadata()
+{
+  auto metadata = Metadata();
+  metadata.preparedResourceGeneration = 0;
+  metadata.kind = OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10;
+  return metadata;
 }
 
 VideoOutputPreparationCandidateScope SdrCandidateScope(uint64_t intent = 3,
@@ -404,6 +490,160 @@ TEST(TestVideoOutputPreparationCollector,
                   .PrepareCandidate(candidate, CandidateAuthorization(candidate), PqOutput(), 9,
                                     CandidateEnvironment())
                   .IsValid());
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     GamescopePqWitnessPublishesOnlyItsOwnCandidateSemanticFacts)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto scope = GamescopeWsiCandidateScope();
+  ASSERT_TRUE(scope.IsValid());
+  ASSERT_TRUE(FrameAuthorization(scope).IsValid());
+  ASSERT_TRUE(authority.BeginCandidate(scope));
+  EXPECT_EQ(authority.PublishCandidateSurface(scope, Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, Metadata()).status,
+            OutputPreparationPublicationStatus::INVALID)
+      << "Kodi-owned resource cannot be substituted for the WSI route";
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, GamescopeWsiMetadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = Gui();
+  gui.preparedResourceGeneration = scope.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(static_cast<unsigned int>(*authority.CandidateStoredComponentMask(scope)),
+            static_cast<unsigned int>(OutputPreparationComponentMask::SURFACE) |
+                static_cast<unsigned int>(OutputPreparationComponentMask::OUTPUT_METADATA) |
+                static_cast<unsigned int>(OutputPreparationComponentMask::GUI));
+  EXPECT_FALSE(authority
+                   .PrepareCandidate(scope, CandidateAuthorization(scope),
+                                     scope.desiredOutputState, scope.executionContextGeneration,
+                                     CandidateEnvironment())
+                   .IsValid())
+      << "S/I/G facts alone do not authorize a video frame";
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(scope), Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  const auto prepared = authority.PrepareCandidate(
+      scope, CandidateAuthorization(scope), scope.desiredOutputState,
+      scope.executionContextGeneration, CandidateEnvironment());
+  ASSERT_TRUE(prepared.IsValid())
+      << "Exact Gamescope S/I/G plus admitted T must prepare the semantic PQ contract";
+  EXPECT_EQ(prepared.preparation.metadata.kind,
+            OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10);
+  EXPECT_EQ(prepared.preparation.metadata.preparedResourceGeneration, 0U);
+
+  const auto stale = [&]() {
+    auto changed = scope;
+    ++changed.runtimeGeneration;
+    return changed;
+  }();
+  EXPECT_FALSE(stale.IsValid());
+  EXPECT_EQ(authority.PublishCandidateImageDescription(stale, GamescopeWsiMetadata()).status,
+            OutputPreparationPublicationStatus::STALE);
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     GamescopePqWitnessRejectsStaleSurfaceDrawableOwnerAndMetadata)
+{
+  const auto scope = GamescopeWsiCandidateScope();
+  ASSERT_TRUE(scope.IsValid());
+  auto changed = scope;
+  ++changed.gamescopeWsiHdr10->surfaceGeneration;
+  EXPECT_FALSE(changed.IsValid());
+  changed = scope;
+  ++changed.gamescopeWsiHdr10->drawableGeneration;
+  EXPECT_FALSE(changed.IsValid());
+  changed = scope;
+  ++changed.gamescopeWsiHdr10->runtimeOwner.value;
+  EXPECT_FALSE(changed.IsValid());
+  changed = scope;
+  ++changed.gamescopeWsiHdr10->controlDisplayInfoGeneration;
+  EXPECT_TRUE(changed.IsValid());
+  EXPECT_NE(changed, scope) << "revoked Gamescope report must change candidate identity";
+  changed = scope;
+  ++changed.gamescopeWsiHdr10->outputPolicy.generation;
+  EXPECT_FALSE(changed.IsValid());
+  changed = scope;
+  ++changed.gamescopeWsiHdr10->outputEnvironment.displayGeneration;
+  EXPECT_FALSE(changed.IsValid());
+  changed = scope;
+  ++changed.gamescopeWsiHdr10->executionContextGeneration;
+  EXPECT_FALSE(changed.IsValid());
+  changed = scope;
+  changed.gamescopeWsiHdr10.reset();
+  EXPECT_FALSE(changed.IsValid());
+  changed = scope;
+  changed.imageDescriptionResourceGeneration = 77;
+  EXPECT_FALSE(changed.IsValid());
+  changed = scope;
+  changed.desiredOutputState.outputSignal.staticMetadata.contentLight.reset();
+  EXPECT_FALSE(changed.IsValid());
+
+  VideoOutputPreparationAuthority authority;
+  ASSERT_TRUE(authority.BeginCandidate(scope));
+  auto wrongKind = GamescopeWsiMetadata();
+  wrongKind.kind = OutputMetadataPreparationKind::NATIVE_SDR;
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, wrongKind).status,
+            OutputPreparationPublicationStatus::INVALID);
+  auto wrongEncoding = GamescopeWsiMetadata();
+  wrongEncoding.transfer = OutputColorTransfer::SDR;
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, wrongEncoding).status,
+            OutputPreparationPublicationStatus::INVALID);
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     GamescopePqOmittedMetadataPreparesExactWitnessWithoutFabrication)
+{
+  auto scope = GamescopeWsiCandidateScope();
+  scope.desiredOutputState.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  scope.desiredOutputState.outputSignal.equivalence = OutputMetadataEquivalence::NOT_PROVEN;
+  scope.desiredOutputState.outputSignal.staticMetadata = {};
+  ASSERT_TRUE(scope.IsValid());
+  ASSERT_TRUE(FrameAuthorization(scope).IsValid());
+
+  VideoOutputPreparationAuthority authority;
+  ASSERT_TRUE(authority.BeginCandidate(scope));
+  EXPECT_EQ(authority.PublishCandidateSurface(scope, Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, GamescopeWsiMetadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = Gui();
+  gui.preparedResourceGeneration = scope.runtimeGeneration;
+  EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_FALSE(authority
+                   .PrepareCandidate(scope, CandidateAuthorization(scope),
+                                     scope.desiredOutputState, scope.executionContextGeneration,
+                                     CandidateEnvironment())
+                   .IsValid()) << "S/I/G alone must not grant candidate frame execution";
+  EXPECT_EQ(authority.PublishCandidateRenderTarget(FrameAuthorization(scope), Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  const auto prepared = authority.PrepareCandidate(
+      scope, CandidateAuthorization(scope), scope.desiredOutputState,
+      scope.executionContextGeneration, CandidateEnvironment());
+  ASSERT_TRUE(prepared.IsValid());
+  EXPECT_EQ(prepared.preparation.metadata.kind,
+            OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10);
+  EXPECT_EQ(prepared.preparation.metadata.preparedResourceGeneration, 0U);
+  EXPECT_FALSE(scope.desiredOutputState.outputSignal.staticMetadata.masteringDisplay);
+  EXPECT_FALSE(scope.desiredOutputState.outputSignal.staticMetadata.contentLight);
+
+  auto stale = scope;
+  ++stale.gamescopeWsiHdr10->runtimeOwner.value;
+  EXPECT_FALSE(stale.IsValid());
+  stale = scope;
+  ++stale.gamescopeWsiHdr10->outputEnvironment.displayGeneration;
+  EXPECT_FALSE(stale.IsValid());
+  stale = scope;
+  ++stale.gamescopeWsiHdr10->controlDisplayInfoGeneration;
+  EXPECT_NE(stale, scope) << "Changed compositor report must change candidate identity";
+
+  auto fabricated = scope;
+  fabricated.desiredOutputState.outputSignal.staticMetadata = CompleteGamescopeMetadata();
+  EXPECT_FALSE(fabricated.IsValid()) << "OMIT cannot conceal attached mastering metadata";
+  auto incomplete = GamescopeWsiCandidateScope();
+  incomplete.desiredOutputState.outputSignal.staticMetadata.contentLight.reset();
+  EXPECT_FALSE(incomplete.IsValid()) << "Present-but-incomplete metadata cannot become OMIT";
 }
 
 TEST(TestVideoOutputPreparationCollector, CandidateTupleRejectsMixedAndSupersededFacts)

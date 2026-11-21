@@ -1,0 +1,16 @@
+ M xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+ M xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+ M xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+ M xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+ M xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+ M xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+ M xbmc/cores/AudioEngine/Interfaces/AESink.h
+ M xbmc/cores/AudioEngine/Interfaces/AEStream.h
+ M xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.cpp
+ M xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.h
+ M xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.cpp
+ M xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.h
+ M xbmc/cores/AudioEngine/Sinks/test/TestActiveAESinkPassthrough.cpp
+ M xbmc/cores/AudioEngine/Utils/AEUtil.cpp
+ M xbmc/cores/AudioEngine/Utils/AEUtil.h
+ M xbmc/cores/VideoPlayer/AudioSinkAE.cpp

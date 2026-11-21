@@ -26,7 +26,8 @@ bool IsValidEnum(Enum value)
   if constexpr (std::is_same_v<Enum, OutputPreparationSupport>)
     return value == Enum::SUPPORTED || value == Enum::UNSUPPORTED;
   if constexpr (std::is_same_v<Enum, OutputMetadataPreparationKind>)
-    return value == Enum::PREPARED_RESOURCE || value == Enum::NATIVE_SDR;
+    return value == Enum::PREPARED_RESOURCE || value == Enum::NATIVE_SDR ||
+           value == Enum::GAMESCOPE_WSI_HDR10;
   if constexpr (std::is_same_v<Enum, OutputSurfaceEncoding>)
     return value == Enum::SDR || value == Enum::PQ || value == Enum::HLG;
   if constexpr (std::is_same_v<Enum, OutputColorPrimaries>)
@@ -141,6 +142,14 @@ bool IsValid(const OutputImageDescriptionPreparationPublication& value)
   if (value.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE)
     return value.availability != OutputPreparationAvailability::AVAILABLE ||
            value.preparedResourceGeneration != 0;
+  if (value.kind == OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10)
+    return value.preparedResourceGeneration == 0 &&
+           (value.availability != OutputPreparationAvailability::AVAILABLE ||
+            (value.encoding == OutputSurfaceEncoding::PQ &&
+             value.primaries == OutputColorPrimaries::BT2020 &&
+             value.transfer == OutputColorTransfer::PQ &&
+             value.staticMetadata == OutputPreparationSupport::SUPPORTED &&
+             value.nativeHlg == OutputPreparationSupport::UNSUPPORTED));
   return value.preparedResourceGeneration == 0 &&
          (value.availability != OutputPreparationAvailability::AVAILABLE ||
           (value.encoding == OutputSurfaceEncoding::SDR &&
@@ -699,14 +708,15 @@ VideoOutputPreparationAuthority::PublishCandidateImageDescription(
   if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
   const auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
-                                                       scope.desiredOutputState.mode);
+                                                       scope.desiredOutputState.mode,
+                                                       scope.gamescopeWsiHdr10.has_value());
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
       (!contract || publication.kind != contract->metadataKind ||
        publication.preparedResourceGeneration != scope.imageDescriptionResourceGeneration ||
        publication.encoding != contract->surfaceEncoding ||
        publication.primaries != contract->primaries ||
        publication.transfer != contract->transfer ||
-       (!contract->imageDescriptionResourceRequired &&
+       (contract->metadataKind == OutputMetadataPreparationKind::NATIVE_SDR &&
         (publication.staticMetadata != OutputPreparationSupport::UNSUPPORTED ||
          publication.nativeHlg != OutputPreparationSupport::UNSUPPORTED)) ||
        publication.nativeHlg != OutputPreparationSupport::UNSUPPORTED ||

@@ -76,6 +76,138 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+       NativeGraphCallbacksResolveExactResourceOwnerAcrossBindings)
+{
+  TEST::NativeGraphState first;
+  TEST::NativeGraphState second;
+  VkDevice firstDevice{};
+  VkDevice secondDevice{};
+  VkInstance firstInstance{};
+  VkInstance secondInstance{};
+  VkPipeline firstPipeline{};
+  VkPipeline secondPipeline{};
+  VkPipelineLayout firstLayout{};
+  VkPipelineLayout secondLayout{};
+  VkImage firstImage{};
+  VkImage secondImage{};
+  VkDeviceMemory firstMemory{};
+  VkDeviceMemory secondMemory{};
+  VkImageView firstView{};
+  VkImageView secondView{};
+  VkSurfaceKHR firstSurface{};
+  VkSurfaceKHR secondSurface{};
+  VkSwapchainKHR firstSwapchain{};
+  VkSwapchainKHR secondSwapchain{};
+  VkDeviceCreateInfo createInfo{};
+  createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+
+  {
+    TEST::ScopedNativeGraphStateBinding binding{first};
+    ASSERT_EQ(TEST::CreateInstance(nullptr, nullptr, &firstInstance), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateDevice(VK_NULL_HANDLE, &createInfo, nullptr, &firstDevice), VK_SUCCESS);
+    ASSERT_EQ(TEST::PipelineCreate(firstDevice, VK_NULL_HANDLE, 0, nullptr, nullptr,
+                                   &firstPipeline),
+              VK_SUCCESS);
+    ASSERT_EQ(TEST::LayoutCreate(firstDevice, nullptr, nullptr, &firstLayout), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateImage(firstDevice, nullptr, nullptr, &firstImage), VK_SUCCESS);
+    ASSERT_EQ(TEST::AllocateMemory(firstDevice, nullptr, nullptr, &firstMemory), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateView(firstDevice, nullptr, nullptr, &firstView), VK_SUCCESS);
+    VkWaylandSurfaceCreateInfoKHR surfaceInfo{};
+    ASSERT_EQ(TEST::CreateWaylandSurface(VK_NULL_HANDLE, &surfaceInfo, nullptr, &firstSurface),
+              VK_SUCCESS);
+    VkSwapchainCreateInfoKHR swapchainInfo{};
+    ASSERT_EQ(TEST::CreateSwapchain(firstDevice, &swapchainInfo, nullptr, &firstSwapchain),
+              VK_SUCCESS);
+  }
+  {
+    TEST::ScopedNativeGraphStateBinding binding{second};
+    ASSERT_EQ(TEST::CreateInstance(nullptr, nullptr, &secondInstance), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateDevice(VK_NULL_HANDLE, &createInfo, nullptr, &secondDevice), VK_SUCCESS);
+    ASSERT_EQ(TEST::PipelineCreate(secondDevice, VK_NULL_HANDLE, 0, nullptr, nullptr,
+                                   &secondPipeline),
+              VK_SUCCESS);
+    ASSERT_EQ(TEST::LayoutCreate(secondDevice, nullptr, nullptr, &secondLayout), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateImage(secondDevice, nullptr, nullptr, &secondImage), VK_SUCCESS);
+    ASSERT_EQ(TEST::AllocateMemory(secondDevice, nullptr, nullptr, &secondMemory), VK_SUCCESS);
+    ASSERT_EQ(TEST::CreateView(secondDevice, nullptr, nullptr, &secondView), VK_SUCCESS);
+    VkWaylandSurfaceCreateInfoKHR surfaceInfo{};
+    ASSERT_EQ(TEST::CreateWaylandSurface(VK_NULL_HANDLE, &surfaceInfo, nullptr, &secondSurface),
+              VK_SUCCESS);
+    VkSwapchainCreateInfoKHR swapchainInfo{};
+    ASSERT_EQ(TEST::CreateSwapchain(secondDevice, &swapchainInfo, nullptr, &secondSwapchain),
+              VK_SUCCESS);
+  }
+
+  ASSERT_NE(firstDevice, VK_NULL_HANDLE);
+  ASSERT_NE(secondDevice, VK_NULL_HANDLE);
+  EXPECT_NE(firstDevice, secondDevice);
+  EXPECT_NE(firstInstance, secondInstance);
+  EXPECT_NE(firstPipeline, secondPipeline);
+  EXPECT_NE(firstLayout, secondLayout);
+  EXPECT_NE(firstImage, secondImage);
+  EXPECT_NE(firstMemory, secondMemory);
+  EXPECT_NE(firstView, secondView);
+  EXPECT_NE(firstSurface, secondSurface);
+  EXPECT_NE(firstSwapchain, secondSwapchain);
+
+  // The active legacy binding intentionally names the second runtime. Destruction callbacks must
+  // route by each exact resource identity created for the first runtime.
+  {
+    TEST::ScopedNativeGraphStateBinding binding{second};
+    TEST::PipelineDestroy(firstDevice, firstPipeline, nullptr);
+    TEST::LayoutDestroy(firstDevice, firstLayout, nullptr);
+    TEST::DestroyView(firstDevice, firstView, nullptr);
+    TEST::DestroyImage(firstDevice, firstImage, nullptr);
+    TEST::FreeMemory(firstDevice, firstMemory, nullptr);
+    TEST::DestroySwapchain(firstDevice, firstSwapchain, nullptr);
+    TEST::DestroyWaylandSurface(VK_NULL_HANDLE, firstSurface, nullptr);
+    TEST::DestroyDevice(firstDevice, nullptr);
+    TEST::DestroyInstance(firstInstance, nullptr);
+  }
+
+  EXPECT_EQ(first.draw.pipelineCreate, 1);
+  EXPECT_EQ(first.draw.pipelineDestroy, 1);
+  EXPECT_EQ(first.draw.layoutDestroy, 1);
+  EXPECT_EQ(first.draw.imageCreate, 1);
+  EXPECT_EQ(first.draw.imageDestroy, 1);
+  EXPECT_EQ(first.draw.memoryAllocate, 1);
+  EXPECT_EQ(first.draw.memoryFree, 1);
+  EXPECT_EQ(first.draw.viewCreate, 1);
+  EXPECT_EQ(first.draw.viewDestroy, 1);
+  EXPECT_EQ(first.shutdownEvents[first.shutdownEvents.size() - 1], "instance");
+  EXPECT_EQ(first.shutdownEvents[first.shutdownEvents.size() - 2], "device");
+  EXPECT_EQ(first.surfaceDestroys, 1U);
+  EXPECT_EQ(first.shutdownEvents[first.shutdownEvents.size() - 3], "surface");
+  EXPECT_EQ(first.shutdownEvents[first.shutdownEvents.size() - 4], "swapchain");
+  EXPECT_EQ(second.draw.pipelineCreate, 1);
+  EXPECT_EQ(second.draw.pipelineDestroy, 0);
+  EXPECT_EQ(second.draw.layoutDestroy, 0);
+  EXPECT_EQ(second.draw.imageDestroy, 0);
+  EXPECT_EQ(second.draw.memoryFree, 0);
+  EXPECT_EQ(second.draw.viewDestroy, 0);
+  EXPECT_TRUE(TEST::NativeGraphStateForDevice(firstDevice) == nullptr);
+  EXPECT_NE(TEST::NativeGraphStateForDevice(secondDevice), nullptr);
+
+  TEST::PipelineDestroy(secondDevice, secondPipeline, nullptr);
+  TEST::LayoutDestroy(secondDevice, secondLayout, nullptr);
+  TEST::DestroyView(secondDevice, secondView, nullptr);
+  TEST::DestroyImage(secondDevice, secondImage, nullptr);
+  TEST::FreeMemory(secondDevice, secondMemory, nullptr);
+  TEST::DestroySwapchain(secondDevice, secondSwapchain, nullptr);
+  TEST::DestroyWaylandSurface(VK_NULL_HANDLE, secondSurface, nullptr);
+  TEST::DestroyDevice(secondDevice, nullptr);
+  TEST::DestroyInstance(secondInstance, nullptr);
+  EXPECT_EQ(second.draw.pipelineDestroy, 1);
+  EXPECT_EQ(second.draw.layoutDestroy, 1);
+  EXPECT_EQ(second.draw.imageDestroy, 1);
+  EXPECT_EQ(second.draw.memoryFree, 1);
+  EXPECT_EQ(second.draw.viewDestroy, 1);
+  EXPECT_EQ(second.shutdownEvents.back(), "instance");
+  EXPECT_EQ(second.surfaceDestroys, 1U);
+  EXPECT_TRUE(TEST::NativeGraphStateForDevice(secondDevice) == nullptr);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
        ScopedNativeGraphStateBindingOutlivesReturnedRuntimeBundle)
 {
   TEST::NativeGraphState state;
@@ -777,6 +909,61 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
   result.bundle.reset();
   g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       ScopedExecutionGraphPinDefersDetachAndOwnerRetryDestroysAfterRelease)
+{
+  ScopedVideoGraphAttachState attachState;
+  TEST::NativeGraphState state;
+  auto built = TEST::BuildGuiOnlyRuntime(state, 1, std::nullopt, {64, 36}, nullptr, 2);
+  ASSERT_TRUE(built.Succeeded());
+  auto runtime = std::shared_ptr<VulkanRuntimeBundle>{std::move(built.bundle)};
+  ASSERT_NE(runtime, nullptr);
+  ASSERT_TRUE(runtime->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(runtime->Activate());
+  ASSERT_TRUE(runtime->AttachVideoGraph(VideoGraphAttachRequest()).IsAccepted());
+  ASSERT_NE(runtime->VideoGraph(), nullptr);
+
+  auto authority = std::make_shared<VulkanRuntimeExecutionAuthority>();
+  runtime->SetExecutionAuthority(authority);
+  auto record = authority->CreateRecord(runtime);
+  ASSERT_NE(record, nullptr);
+  authority->PublishActive(record);
+
+  KODI::VIDEO::VideoOutputColorState output;
+  output.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  output.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  output.renderTarget.mode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  ASSERT_TRUE(KODI::VIDEO::IsVideoColorOutputStateValid(output));
+  auto lease = authority->AcquireForOutput(output);
+  ASSERT_TRUE(lease);
+  ASSERT_EQ(lease.Runtime(), runtime.get());
+  auto pin = TEST::VulkanRuntimeExecutionAuthorityTestAccess::PinGraph(
+      *authority, lease, runtime->VideoGraph());
+  ASSERT_TRUE(pin);
+  auto* const pinnedGraph = pin.Graph();
+  ASSERT_EQ(pinnedGraph, runtime->VideoGraph());
+
+  // Detach closes new storage-pin acquisition and returns to its existing owner retry path. The
+  // current graph remains alive until this synchronous admission scope releases its pin.
+  EXPECT_FALSE(runtime->DetachVideoGraph());
+  EXPECT_EQ(runtime->VideoGraph(), pinnedGraph);
+  EXPECT_FALSE(TEST::VulkanRuntimeExecutionAuthorityTestAccess::PinGraph(
+      *authority, lease, pinnedGraph));
+
+  pin = VulkanRuntimeExecutionAuthority::GraphLifetimePin{};
+  EXPECT_TRUE(runtime->DetachVideoGraph());
+  EXPECT_EQ(runtime->VideoGraph(), nullptr);
+  EXPECT_EQ(lease.Runtime(), runtime.get());
+  EXPECT_FALSE(authority->AcquireExecutableForOutput(output));
+
+  // A later player can attach a fresh graph to the still-live GUI runtime after the owner retry.
+  ASSERT_TRUE(runtime->AttachVideoGraph(VideoGraphAttachRequest()).IsAccepted());
+  ASSERT_NE(runtime->VideoGraph(), nullptr);
+  EXPECT_TRUE(runtime->DetachVideoGraph());
+  authority->ClearAll("TEST_COMPLETE");
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -2270,7 +2457,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(graph->HasPendingSubmission());
   EXPECT_EQ(TEST::VulkanRuntimeVideoGraphTestAccess::PendingSubmissionSource(*graph),
             std::optional{source});
-  EXPECT_FALSE(graph->Producer().Publication().FindExact(source, *field0Operation));
+  EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field0Operation));
 
   // The normal graph owner observes field 0's exact completion, publishes it and submits field 1
   // on that owner turn. No GUI redraw, RenderUpdate call or second renderer admission is needed.
@@ -2286,11 +2473,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(graph->HasPendingSubmission());
   EXPECT_EQ(TEST::VulkanRuntimeVideoGraphTestAccess::PendingSubmissionSource(*graph),
             std::optional{source});
-  EXPECT_EQ(graph->Producer().Target()->CurrentContent()->identity.renderedWork.fieldRealization
+  EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Target()->CurrentContent()->identity.renderedWork.fieldRealization
                 .outputOperation,
             field1Operation);
-  EXPECT_TRUE(graph->Producer().Publication().FindExact(source, *field0Operation));
-  EXPECT_FALSE(graph->Producer().Publication().FindExact(source, *field1Operation));
+  EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field0Operation));
+  EXPECT_FALSE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field1Operation));
 
   EXPECT_EQ(graph->ReconcilePendingSubmission().status,
             KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING);
@@ -2300,8 +2487,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(graph->ReconcilePendingSubmission().status,
             KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
   EXPECT_EQ(attachState.renderCalls, 2U);
-  EXPECT_TRUE(graph->Producer().Publication().FindExact(source, *field0Operation));
-  EXPECT_TRUE(graph->Producer().Publication().FindExact(source, *field1Operation));
+  EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field0Operation));
+  EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph).Publication().FindExact(source, *field1Operation));
 
   graph.reset();
 }
@@ -2318,14 +2505,25 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   VideoGraphAttachState attachState;
   g_videoGraphAttachState = &attachState;
   auto& bundle = *result.bundle;
-  auto [videoGraphStatus, videoGraph] =
-      VulkanRuntimeVideoGraph::Create({*bundle.Foundation(), VideoGraphAttachRequest()});
-  ASSERT_EQ(videoGraphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
-  ASSERT_NE(videoGraph, nullptr);
-  ASSERT_EQ(attachState.imports, 1U);
   VulkanRuntimeFrameCoordinator coordinator(*bundle.GuiGraph(), *bundle.CompositionGraph(),
                                              *bundle.OutputGraph());
-  ASSERT_TRUE(coordinator.AttachVideoGraph(*videoGraph, bundle.Generation()));
+  auto [mismatchedGraphStatus, mismatchedGraph] = VulkanRuntimeVideoGraph::Create(
+      {*bundle.Foundation(), VideoGraphAttachRequest(), bundle.Generation() + 1});
+  ASSERT_EQ(mismatchedGraphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
+  ASSERT_NE(mismatchedGraph, nullptr);
+  const auto mismatchedAttach = coordinator.AttachVideoGraph(*mismatchedGraph,
+                                                              bundle.Generation());
+  EXPECT_EQ(mismatchedAttach.disposition, VulkanRuntimeVideoGraphAttachDisposition::REJECTED);
+  EXPECT_EQ(mismatchedAttach.reason, "RUNTIME_GENERATION_MISMATCH");
+  mismatchedGraph.reset();
+
+  auto [videoGraphStatus, videoGraph] = VulkanRuntimeVideoGraph::Create(
+      {*bundle.Foundation(), VideoGraphAttachRequest(), bundle.Generation()});
+  ASSERT_EQ(videoGraphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
+  ASSERT_NE(videoGraph, nullptr);
+  ASSERT_EQ(attachState.imports, 2U);
+  const auto attach = coordinator.AttachVideoGraph(*videoGraph, bundle.Generation());
+  ASSERT_TRUE(attach) << attach.reason;
 
   const VideoPictureIdentity sourceN{1, 101, 1};
   const VideoPictureIdentity sourceNext{1, 102, 1};
@@ -2465,7 +2663,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
                          refreshedCompletionValue, true);
   EXPECT_NE(refreshedOutputHandle.targetGeneration, firstOutputHandle.targetGeneration);
   EXPECT_NE(refreshedCompletionValue, firstCompositionCompletionValue);
-  EXPECT_EQ(videoGraph->Producer().Publication().Current()->source, sourceN);
+  EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source, sourceN);
 
   ASSERT_TRUE(PublishVideoTarget(*videoGraph, *bundle.Foundation(), sourceNext, 2, 1,
                                  {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
@@ -2517,8 +2715,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   geometryOnlyInput.videoFrame->placement = *MakeVulkanCompositionVideoPlacement(
       *geometryOnlyInput.videoFrame->geometry, bundle.CompositionGraph()->Targets().Extent());
   EXPECT_TRUE(coordinator.HasUnconsumedAcceptedVideoInput(geometryOnlyInput));
-  ASSERT_TRUE(videoGraph->Producer().Publication().Current());
-  const auto publishedVideoSource = videoGraph->Producer().Publication().Current()->source;
+  ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current());
+  const auto publishedVideoSource = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*videoGraph).Publication().Current()->source;
   EXPECT_EQ(publishedVideoSource.epoch, sourceNext.epoch);
   EXPECT_EQ(publishedVideoSource.sequence, sourceNext.sequence);
   EXPECT_EQ(publishedVideoSource.timelineGeneration, sourceNext.timelineGeneration);
@@ -2675,4 +2873,345 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.presents, 0U);
   result.bundle.reset();
   g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       GuiOnlySdrReplacementFirstPresentationRequiresExactPreservedPredecessor)
+{
+  using Controller = VulkanRuntimeGenerationController;
+  using namespace KODI::VIDEO;
+  const KODI::RENDERING::GraphicsExecutionContextIdentity context{
+      KODI::RENDERING::GraphicsBackendType::VULKAN,
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{1}, 4};
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface{7};
+  const KODI::WINDOWING::PresentationDrawableGeneration drawable{3};
+  const PresentationTargetOutputProjection sdr{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto alpha = BuildPresentationTargetFormatAlphaRequirements(sdr);
+  ASSERT_TRUE(alpha);
+  const auto identity = BuildPresentationTargetIdentity(surface, drawable, sdr, *alpha);
+  ASSERT_TRUE(identity);
+
+  const PresentationTargetInstance predecessor{
+      *identity, {11}, PresentationTargetLifecycle::ACTIVE,
+      PresentationTargetUseAdmission::CLOSED};
+  const PresentationTargetInstance successor{
+      *identity, {12}, PresentationTargetLifecycle::PREPARING,
+      PresentationTargetUseAdmission::CLOSED};
+  const VulkanWaylandPresentationTargetIdentity priorNative{surface, drawable, 11, 20, context};
+  const VulkanWaylandPresentationTargetIdentity nextNative{surface, drawable, 12, 21, context};
+
+  Controller::FirstPresentationAuthority authority;
+  authority.provenance = Controller::FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT;
+  authority.feedbackProvenanceIdentity = 8;
+  // This structural test never dereferences the ticket's runtime pointer.
+  authority.hostTicket = {1, reinterpret_cast<VulkanRuntimeBundle*>(0x1),
+                          PresentationTargetActivationTicket{PresentationTargetGeneration{12}, *identity,
+                                                             PresentationTargetGeneration{11},
+                                                             9, false}};
+  authority.candidateRuntime = {OutputOwnerInstanceIdentity{32}, 42};
+  authority.candidateTarget = successor;
+  authority.predecessorTarget = predecessor;
+  authority.predecessorBacking = Controller::PredecessorBackingDisposition::PRESERVED;
+  authority.preservedPredecessorBacking = Controller::PreservedPredecessorBackingEvidence{
+      {OutputOwnerInstanceIdentity{31}, 41}, authority.candidateRuntime, priorNative,
+      nextNative, surface, true};
+  authority.initialRealization =
+      VulkanRuntimeRealizationKey{surface, KODI::WINDOWING::PresentationGeneration{2}, drawable,
+                                  context.physicalDevice};
+  authority.initialNativeTarget = nextNative;
+  authority.initialCompositionTarget = VulkanCompositionTargetIdentity{1, 0, 1, 1, 1, context};
+  ASSERT_TRUE(authority.IsValid());
+
+  auto wrong = authority;
+  wrong.hostTicket.presentation->expectedActive.reset();
+  EXPECT_FALSE(wrong.IsValid()) << "replacement requires actual previous ACTIVE PTA";
+  wrong = authority;
+  wrong.predecessorTarget->lifecycle = PresentationTargetLifecycle::RETIRING;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = authority;
+  wrong.predecessorTarget->identity.output.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  EXPECT_FALSE(wrong.IsValid()) << "HDR predecessors cannot enter SDR GUI-only handoff";
+  wrong = authority;
+  wrong.candidateTarget.identity.output.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = authority;
+  wrong.candidateTarget.generation.value++;
+  EXPECT_FALSE(wrong.IsValid()) << "stale successor PTA must not inherit presentation proof";
+  wrong = authority;
+  wrong.preservedPredecessorBacking->predecessorNativeTarget.swapchainGeneration = 21;
+  EXPECT_FALSE(wrong.IsValid()) << "one swapchain cannot be both predecessor and successor";
+  wrong = authority;
+  wrong.preservedPredecessorBacking->sharedSurfaceDomain = false;
+  EXPECT_FALSE(wrong.IsValid()) << "replacement requires the exact same native surface";
+  wrong = authority;
+  wrong.runtimeOutputCandidateScope.emplace();
+  EXPECT_FALSE(wrong.IsValid()) << "a video transition must use the existing correlated path";
+  wrong = authority;
+  wrong.feedbackProvenanceIdentity = 0;
+  EXPECT_FALSE(wrong.IsValid()) << "no presentation without independent feedback authority";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       GuiOnlyGeometryReplacementRequiresExactDrawableOnlySuccessor)
+{
+  using Controller = VulkanRuntimeGenerationController;
+  using namespace KODI::VIDEO;
+  const KODI::RENDERING::GraphicsExecutionContextIdentity context{
+      KODI::RENDERING::GraphicsBackendType::VULKAN,
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{1}, 4};
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface{7};
+  const PresentationTargetOutputProjection sdr{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto alpha = BuildPresentationTargetFormatAlphaRequirements(sdr);
+  ASSERT_TRUE(alpha);
+  const auto predecessorIdentity =
+      BuildPresentationTargetIdentity(surface, KODI::WINDOWING::PresentationDrawableGeneration{3},
+                                      sdr, *alpha);
+  const auto candidateIdentity =
+      BuildPresentationTargetIdentity(surface, KODI::WINDOWING::PresentationDrawableGeneration{4},
+                                      sdr, *alpha);
+  ASSERT_TRUE(predecessorIdentity);
+  ASSERT_TRUE(candidateIdentity);
+  const PresentationTargetInstance predecessor{
+      *predecessorIdentity, {3}, PresentationTargetLifecycle::ACTIVE,
+      PresentationTargetUseAdmission::CLOSED};
+  const PresentationTargetInstance candidate{
+      *candidateIdentity, {4}, PresentationTargetLifecycle::PREPARING,
+      PresentationTargetUseAdmission::CLOSED};
+  const VulkanWaylandPresentationTargetIdentity predecessorNative{surface, {3}, 3, 20, context};
+  const VulkanWaylandPresentationTargetIdentity candidateNative{surface, {4}, 4, 21, context};
+
+  Controller::FirstPresentationAuthority authority;
+  authority.provenance =
+      Controller::FirstPresentationProvenance::GUI_ONLY_GEOMETRY_REPLACEMENT;
+  authority.feedbackProvenanceIdentity = 18;
+  authority.hostTicket = {
+      8, reinterpret_cast<VulkanRuntimeBundle*>(0x1),
+      PresentationTargetActivationTicket{PresentationTargetGeneration{4}, *candidateIdentity,
+                                         PresentationTargetGeneration{3}, 9, false}};
+  authority.candidateRuntime = {OutputOwnerInstanceIdentity{32}, 42};
+  authority.candidateTarget = candidate;
+  authority.predecessorTarget = predecessor;
+  authority.predecessorBacking = Controller::PredecessorBackingDisposition::PRESERVED;
+  authority.preservedPredecessorBacking = Controller::PreservedPredecessorBackingEvidence{
+      {OutputOwnerInstanceIdentity{31}, 41}, authority.candidateRuntime, predecessorNative,
+      candidateNative, surface, true};
+  authority.initialRealization = VulkanRuntimeRealizationKey{
+      surface, KODI::WINDOWING::PresentationGeneration{9}, candidateIdentity->drawable,
+      context.physicalDevice};
+  authority.initialNativeTarget = candidateNative;
+  authority.initialCompositionTarget = VulkanCompositionTargetIdentity{1, 0, 1, 1, 1, context};
+
+  EXPECT_TRUE(authority.hostTicket.IsValid());
+  ASSERT_TRUE(authority.hostTicket.presentation);
+  EXPECT_TRUE(authority.hostTicket.presentation->IsValid());
+  EXPECT_TRUE(authority.candidateRuntime.IsValid());
+  EXPECT_TRUE(authority.candidateTarget.IsStructurallyValid());
+  EXPECT_TRUE(authority.predecessorTarget->IsStructurallyValid());
+  EXPECT_TRUE(authority.preservedPredecessorBacking->IsValid());
+  EXPECT_FALSE(authority.plan.IsValid());
+  EXPECT_FALSE(authority.reservation.IsValid());
+  EXPECT_FALSE(authority.runtimeOutputCandidateScope);
+  EXPECT_FALSE(authority.videoOutputActivationAuthority);
+  EXPECT_EQ(authority.candidateTarget.identity, authority.hostTicket.presentation->identity);
+  EXPECT_EQ(authority.candidateTarget.generation, authority.hostTicket.presentation->generation);
+  EXPECT_EQ(authority.predecessorTarget->generation,
+            authority.hostTicket.presentation->expectedActive);
+  EXPECT_EQ(authority.preservedPredecessorBacking->successorRuntime,
+            authority.candidateRuntime);
+  EXPECT_EQ(authority.preservedPredecessorBacking->predecessorNativeTarget.presentationGeneration,
+            authority.predecessorTarget->generation.value);
+  EXPECT_EQ(authority.preservedPredecessorBacking->successorNativeTarget.presentationGeneration,
+            authority.candidateTarget.generation.value);
+  EXPECT_EQ(authority.initialNativeTarget,
+            authority.preservedPredecessorBacking->successorNativeTarget);
+  ASSERT_TRUE(authority.initialRealization);
+  ASSERT_TRUE(authority.initialNativeTarget);
+  ASSERT_TRUE(authority.initialCompositionTarget);
+  EXPECT_EQ(authority.initialRealization->physicalDevice,
+            authority.initialNativeTarget->executionContext.physicalDevice);
+  EXPECT_EQ(authority.initialCompositionTarget->executionContext,
+            authority.initialNativeTarget->executionContext);
+  auto expectedGeometryIdentity = authority.predecessorTarget->identity;
+  expectedGeometryIdentity.drawable = authority.candidateTarget.identity.drawable;
+  EXPECT_EQ(expectedGeometryIdentity, authority.candidateTarget.identity);
+
+  ASSERT_TRUE(authority.IsValid());
+  auto drawableOnly = predecessor.identity;
+  drawableOnly.drawable = candidate.identity.drawable;
+  EXPECT_EQ(drawableOnly, candidate.identity)
+      << "the output projection and storage/alpha requirements are identical";
+
+  auto wrong = authority;
+  wrong.candidateTarget.identity.drawable = predecessor.identity.drawable;
+  wrong.hostTicket.presentation->identity.drawable = predecessor.identity.drawable;
+  wrong.initialNativeTarget->drawable = predecessor.identity.drawable;
+  wrong.preservedPredecessorBacking->successorNativeTarget.drawable =
+      predecessor.identity.drawable;
+  EXPECT_FALSE(wrong.IsValid()) << "same-drawable replacement keeps the distinct old provenance";
+
+  wrong = authority;
+  wrong.candidateTarget.identity.formatAlpha.alpha =
+      wrong.candidateTarget.identity.formatAlpha.alpha == PresentationTargetAlphaRequirement::REQUIRED
+          ? PresentationTargetAlphaRequirement::NOT_REQUIRED
+          : PresentationTargetAlphaRequirement::REQUIRED;
+  wrong.hostTicket.presentation->identity = wrong.candidateTarget.identity;
+  wrong.initialNativeTarget->drawable = candidate.identity.drawable;
+  EXPECT_FALSE(wrong.IsValid()) << "format/alpha changes are not geometry-only replacements";
+
+  wrong = authority;
+  wrong.candidateTarget.identity.surface = KODI::WINDOWING::PresentationSurfaceIdentity{8};
+  wrong.hostTicket.presentation->identity = wrong.candidateTarget.identity;
+  wrong.initialNativeTarget->surface = wrong.candidateTarget.identity.surface;
+  wrong.preservedPredecessorBacking->successorNativeTarget.surface =
+      wrong.candidateTarget.identity.surface;
+  EXPECT_FALSE(wrong.IsValid()) << "cross-surface replacement is rejected";
+
+  wrong = authority;
+  wrong.predecessorTarget->lifecycle = PresentationTargetLifecycle::RETIRING;
+  EXPECT_FALSE(wrong.IsValid()) << "the predecessor must remain the exact ACTIVE target";
+  wrong = authority;
+  wrong.candidateTarget.useAdmission = PresentationTargetUseAdmission::OPEN;
+  EXPECT_FALSE(wrong.IsValid()) << "the successor remains closed until exact presentation";
+  wrong = authority;
+  wrong.hostTicket.presentation->expectedActive = PresentationTargetGeneration{99};
+  EXPECT_FALSE(wrong.IsValid()) << "the host ticket binds the exact predecessor generation";
+  wrong = authority;
+  wrong.preservedPredecessorBacking->successorNativeTarget.swapchainGeneration =
+      predecessorNative.swapchainGeneration;
+  EXPECT_FALSE(wrong.IsValid()) << "predecessor and successor swapchains stay distinct";
+  wrong = authority;
+  wrong.preservedPredecessorBacking->successorNativeTarget.executionContext.contextGeneration++;
+  wrong.initialNativeTarget->executionContext.contextGeneration++;
+  wrong.initialCompositionTarget->executionContext.contextGeneration++;
+  EXPECT_FALSE(wrong.IsValid()) << "native and composition execution contexts must match";
+  wrong = authority;
+  wrong.plan.generation = 1;
+  wrong.plan.correlation = {{1}, 1};
+  wrong.plan.requestGeneration = 1;
+  EXPECT_FALSE(wrong.IsValid()) << "a GUI-only geometry replacement has no transition plan";
+  wrong = authority;
+  wrong.reservation.correlation = {{1}, 2};
+  wrong.reservation.coordinator = {1, 2, 3, std::nullopt, std::nullopt,
+                                   OutputActiveOwnerIdentity{4}, 0};
+  wrong.reservation.ownerBindings.correlation = wrong.reservation.correlation;
+  wrong.reservation.ownerBindings.activation = wrong.reservation.coordinator;
+  wrong.reservation.ownerBindings.bindingRevision = 1;
+  EXPECT_FALSE(wrong.IsValid()) << "a geometry-only replacement has no output reservation";
+  wrong = authority;
+  wrong.runtimeOutputCandidateScope.emplace();
+  EXPECT_FALSE(wrong.IsValid()) << "a real output transition uses its correlated route";
+  wrong = authority;
+  wrong.feedbackProvenanceIdentity = 0;
+  EXPECT_FALSE(wrong.IsValid()) << "feedback authority remains unique and nonzero";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       GuiOnlyGeometryReplacementFirstPresentationRequiresExactDrawableOnlySuccessor)
+{
+  using Controller = VulkanRuntimeGenerationController;
+  using namespace KODI::VIDEO;
+  const KODI::RENDERING::GraphicsExecutionContextIdentity context{
+      KODI::RENDERING::GraphicsBackendType::VULKAN,
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{1}, 4};
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface{7};
+  const KODI::WINDOWING::PresentationDrawableGeneration priorDrawable{3};
+  const KODI::WINDOWING::PresentationDrawableGeneration nextDrawable{4};
+  const PresentationTargetOutputProjection sdr{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto alpha = BuildPresentationTargetFormatAlphaRequirements(sdr);
+  ASSERT_TRUE(alpha);
+  const auto predecessorIdentity =
+      BuildPresentationTargetIdentity(surface, priorDrawable, sdr, *alpha);
+  const auto candidateIdentity = BuildPresentationTargetIdentity(surface, nextDrawable, sdr, *alpha);
+  ASSERT_TRUE(predecessorIdentity);
+  ASSERT_TRUE(candidateIdentity);
+
+  const PresentationTargetInstance predecessor{
+      *predecessorIdentity, {11}, PresentationTargetLifecycle::ACTIVE,
+      PresentationTargetUseAdmission::CLOSED};
+  const PresentationTargetInstance candidate{
+      *candidateIdentity, {12}, PresentationTargetLifecycle::PREPARING,
+      PresentationTargetUseAdmission::CLOSED};
+  const VulkanWaylandPresentationTargetIdentity priorNative{surface, priorDrawable, 11, 20, context};
+  const VulkanWaylandPresentationTargetIdentity nextNative{surface, nextDrawable, 12, 21, context};
+
+  Controller::FirstPresentationAuthority authority;
+  authority.provenance = Controller::FirstPresentationProvenance::GUI_ONLY_GEOMETRY_REPLACEMENT;
+  authority.feedbackProvenanceIdentity = 18;
+  authority.hostTicket = {2, reinterpret_cast<VulkanRuntimeBundle*>(0x1),
+                          PresentationTargetActivationTicket{PresentationTargetGeneration{12},
+                                                             *candidateIdentity,
+                                                             PresentationTargetGeneration{11},
+                                                             10, false}};
+  authority.candidateRuntime = {OutputOwnerInstanceIdentity{32}, 42};
+  authority.candidateTarget = candidate;
+  authority.predecessorTarget = predecessor;
+  authority.predecessorBacking = Controller::PredecessorBackingDisposition::PRESERVED;
+  authority.preservedPredecessorBacking = Controller::PreservedPredecessorBackingEvidence{
+      {OutputOwnerInstanceIdentity{31}, 41}, authority.candidateRuntime, priorNative,
+      nextNative, surface, true};
+  authority.initialRealization = VulkanRuntimeRealizationKey{
+      surface, KODI::WINDOWING::PresentationGeneration{3}, nextDrawable, context.physicalDevice};
+  authority.initialNativeTarget = nextNative;
+  authority.initialCompositionTarget = VulkanCompositionTargetIdentity{1, 0, 1, 1, 1, context};
+  ASSERT_TRUE(authority.IsValid());
+
+  auto wrong = authority;
+  wrong.candidateTarget.identity.drawable = priorDrawable;
+  wrong.hostTicket.presentation->identity.drawable = priorDrawable;
+  EXPECT_FALSE(wrong.IsValid()) << "the geometry route requires a different drawable";
+  wrong = authority;
+  wrong.candidateTarget.lifecycle = PresentationTargetLifecycle::RETIRING;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = authority;
+  wrong.predecessorTarget->lifecycle = PresentationTargetLifecycle::RETIRING;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = authority;
+  wrong.hostTicket.presentation->expectedActive = PresentationTargetGeneration{10};
+  EXPECT_FALSE(wrong.IsValid()) << "the ticket must name the exact ACTIVE predecessor";
+  wrong = authority;
+  wrong.preservedPredecessorBacking->successorNativeTarget.swapchainGeneration = 20;
+  EXPECT_FALSE(wrong.IsValid()) << "the predecessor and successor need distinct WSI ownership";
+  wrong = authority;
+  wrong.preservedPredecessorBacking->sharedSurfaceDomain = false;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = authority;
+  wrong.candidateTarget.identity.surface = KODI::WINDOWING::PresentationSurfaceIdentity{8};
+  wrong.hostTicket.presentation->identity.surface = KODI::WINDOWING::PresentationSurfaceIdentity{8};
+  EXPECT_FALSE(wrong.IsValid()) << "drawable changes cannot change the surface identity";
+  wrong = authority;
+  const PresentationTargetOutputProjection changedOutput{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::LIMITED, OutputEncoding::SDR_BT709};
+  const auto changedAlpha = BuildPresentationTargetFormatAlphaRequirements(changedOutput);
+  ASSERT_TRUE(changedAlpha);
+  const auto changedIdentity = BuildPresentationTargetIdentity(
+      surface, nextDrawable, changedOutput, *changedAlpha);
+  ASSERT_TRUE(changedIdentity);
+  wrong.candidateTarget.identity = *changedIdentity;
+  wrong.hostTicket.presentation->identity = *changedIdentity;
+  EXPECT_FALSE(wrong.IsValid()) << "range and format/alpha contract are part of target identity";
+  wrong = authority;
+  wrong.candidateTarget.identity.formatAlpha.alpha = PresentationTargetAlphaRequirement::REQUIRED;
+  wrong.hostTicket.presentation->identity = wrong.candidateTarget.identity;
+  EXPECT_FALSE(wrong.IsValid()) << "alpha requirements cannot be changed by geometry alone";
+  wrong = authority;
+  wrong.reservation.correlation = KODI::VIDEO::OutputTransitionCorrelation{{1}, 2};
+  wrong.reservation.coordinator = {1, 2, 3, std::nullopt, std::nullopt,
+                                   KODI::VIDEO::OutputActiveOwnerIdentity{4}, 0};
+  wrong.reservation.ownerBindings.correlation = wrong.reservation.correlation;
+  wrong.reservation.ownerBindings.activation = wrong.reservation.coordinator;
+  wrong.reservation.ownerBindings.bindingRevision = 1;
+  EXPECT_FALSE(wrong.IsValid()) << "geometry-only authority cannot carry a transition reservation";
+  wrong = authority;
+  wrong.videoOutputActivationAuthority.emplace();
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = authority;
+  wrong.feedbackProvenanceIdentity = 0;
+  EXPECT_FALSE(wrong.IsValid());
 }

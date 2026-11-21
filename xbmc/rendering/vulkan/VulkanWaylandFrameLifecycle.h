@@ -83,7 +83,8 @@ public:
       const VulkanWaylandAcquiredImage& acquired,
       VulkanWaylandPresentOperation& operation,
       uint64_t diagnosticOpportunityIdentity = 0,
-      const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent = {}) noexcept;
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus PollPresentRelease(
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;
@@ -108,6 +109,12 @@ public:
   [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForPresentedReleases(
       VulkanWaylandSwapchain& swapchain) noexcept;
   [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept;
+  // Predicate over one immutable native record; reusable in fail-closed tests.
+  [[nodiscard]] static bool IsKnownQueuedPresentRelease(
+      const VulkanWaylandFrameRecord& record, uint64_t swapchainGeneration) noexcept;
+  // True only when at least one recorded present is awaiting its release fence
+  // and every other record is FREE or PRESENT_RELEASED.
+  [[nodiscard]] bool HasOnlyKnownQueuedPresentReleases() const noexcept;
 
   [[nodiscard]] VulkanWaylandImageState State(uint32_t index) const noexcept;
   [[nodiscard]] const VulkanWaylandFrameRecord* Record(uint32_t index) const noexcept;

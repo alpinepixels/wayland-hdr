@@ -417,6 +417,7 @@ enum class OutputCoordinatorResultCode
   DUPLICATE_RESOURCE_OWNERSHIP,
   GENERATION_EXHAUSTED,
   TRANSITION_IN_PROGRESS,
+  ADOPTED_GUI_SDR_REPLACEMENT,
 };
 
 enum class PhysicalActivationPlanRejection
@@ -641,6 +642,25 @@ public:
       PresentationTargetUseCorrelation targetUse,
       const VideoOutputContracts& contracts,
       const OutputResourceTokens& resources);
+  // Semantic mirror of an already-PRESENTED GUI-only SDR PTA replacement. Unlike
+  // startup adoption this preserves the old active output in normal retirement.
+  [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiSdrBaseline(
+      PresentationTargetUseCorrelation predecessor,
+      PresentationTargetUseCorrelation successor,
+      const VideoOutputContracts& contracts,
+      const OutputResourceTokens& resources);
+  //! Geometry-only sibling of the same GUI SDR baseline handoff. The predecessor and successor
+  //! target identities must match except for a different drawable generation.
+  [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiGeometryBaseline(
+      PresentationTargetUseCorrelation predecessor,
+      PresentationTargetUseCorrelation successor,
+      const VideoOutputContracts& contracts,
+      const OutputResourceTokens& resources);
+  //! Consumes only the discarded GUI-only SDR request already fulfilled by an exact
+  //! physically presented C4 baseline. Never revokes an activatable or different request.
+  [[nodiscard]] bool CompleteSupersededGuiSdrPending(
+      OutputTransitionCorrelation correlation,
+      PresentationTargetUseCorrelation presentedTarget) noexcept;
   //! Cancel only unpublished transition state while retaining the exact drawable active tuple and
   //! existing retiring resources. Used for logical requalification, not physical invalidation.
   [[nodiscard]] bool RequalifyActive() noexcept;
@@ -740,6 +760,13 @@ public:
 
 private:
   friend class VideoOutputShadowObserver;
+
+  [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiBaseline(
+      PresentationTargetUseCorrelation predecessor,
+      PresentationTargetUseCorrelation successor,
+      const VideoOutputContracts& contracts,
+      const OutputResourceTokens& resources,
+      bool geometryOnly);
 
   // Called only after the transition-service commit gate has validated the prepared ticket and
   // excluded coordinator mutation. The retiring vector capacity is reserved during preparation.

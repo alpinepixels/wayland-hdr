@@ -735,8 +735,10 @@ PrepareAuthorizedPresentationTransaction(
 {
   KODI::VIDEO::LIBPLACEBO::RendererSlotHandle slot;
   const KODI::VIDEO::QualifiedVideoExecution* execution{};
-  if (const auto* staged =
-          graph.slots->FindStagedSubmission(authorization.handle, backend.executionContext, &slot))
+  std::optional<KODI::VIDEO::QualifiedVideoExecution> retainedExecution;
+  const auto staged =
+      graph.slots->FindStagedSubmission(authorization.handle, backend.executionContext, &slot);
+  if (staged)
   {
     if (!staged->picture || !SamePresentation(staged->picture->identity, authorization.identity))
       return std::nullopt;
@@ -744,8 +746,10 @@ PrepareAuthorizedPresentationTransaction(
   }
   else
   {
-    execution =
+    retainedExecution =
         graph.slots->FindRetainedExecution(authorization.handle, backend.executionContext, &slot);
+    if (retainedExecution)
+      execution = &*retainedExecution;
   }
 
   const auto snapshot = execution ? graph.slots->Snapshot(slot) : std::nullopt;
@@ -869,6 +873,7 @@ static constexpr RendererRouteFailureReason ClassifyLibplaceboRouteFailure(
       return RendererRouteFailureReason::NONE;
 
     case Status::RETRY_LATER:
+    case Status::CPU_BUSY:
       return RendererRouteFailureReason::TRANSIENT_UNAVAILABLE;
 
     // UNSUPPORTED is intentionally generic inside libplacebo. At this point
@@ -1433,7 +1438,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
   }
 
   KODI::VIDEO::LIBPLACEBO::RendererSlotHandle slot;
-  if (const auto* staged =
+  if (const auto staged =
           graph.slots->FindStagedSubmission(handle, backend.executionContext, &slot))
   {
     if (!staged->picture || slot != transaction.identity.rendererSlot ||
@@ -2000,11 +2005,11 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     if (!requestedFieldAlreadyReady)
     {
       KODI::VIDEO::LIBPLACEBO::RendererSlotHandle retainedSlot;
-      const auto* retainedExecution =
+      const auto retainedExecution =
           graph.slots->FindRetainedExecution(
               handle, backend.executionContext, &retainedSlot);
 
-      if (retainedExecution != nullptr)
+      if (retainedExecution)
       {
         if (retainedSlot != transaction.identity.rendererSlot)
           return outcome;
@@ -2716,6 +2721,9 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
   capabilities.hlg = KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   capabilities.pqToneMapping = true;
+  capabilities.toneMapMethods =
+      KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
+      KODI::VIDEO::VideoToneMapMethodCapability::HABLE;
   capabilities.peakDetection =
       KODI::VIDEO::LIBPLACEBO::CanExecuteLibplaceboPeakDetection(
           m_graph->backend->Snapshot().gpu);
@@ -2873,7 +2881,7 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   // belongs behind the later presentation authorization boundary.
   std::optional<KODI::VIDEO::OutputEncoding> expectedEncoding;
   KODI::VIDEO::LIBPLACEBO::RendererSlotHandle stagedSlot;
-  if (const auto* staged =
+  if (const auto staged =
           m_graph->slots->FindStagedSubmission(handle, backend.executionContext, &stagedSlot))
   {
     const bool picturePresent = staged->picture != nullptr;
@@ -3351,7 +3359,7 @@ RendererReleaseStatus CRendererLibplacebo::TryReleaseBuffer(const RenderFrameHan
   if (!snapshot || snapshot->resourceStates.empty())
     return RendererReleaseStatus::BACKEND_ERROR;
   bool pending{false};
-  const auto* retainedExecution =
+  const auto retainedExecution =
       m_graph->slots->FindRetainedExecution(handle, backend.executionContext);
   const bool fel = retainedExecution && retainedExecution->contributors.enhancement.has_value();
   for (const auto& resource : snapshot->resourceStates)

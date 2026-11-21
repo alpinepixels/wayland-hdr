@@ -102,7 +102,8 @@ bool HasValidAdapterEnums(const VideoOutputAdapterPreparation& preparation)
                  {OutputPreparationSupport::UNSUPPORTED, OutputPreparationSupport::SUPPORTED}) &&
          IsOneOf(preparation.metadata.kind,
                  {OutputMetadataPreparationKind::PREPARED_RESOURCE,
-                  OutputMetadataPreparationKind::NATIVE_SDR}) &&
+                  OutputMetadataPreparationKind::NATIVE_SDR,
+                  OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10}) &&
          IsOneOf(preparation.target.encoding,
                  {OutputEncoding::SDR_BT709, OutputEncoding::PQ_BT2020, OutputEncoding::HLG_BT2020,
                   OutputEncoding::NATIVE_DOLBY_VISION, OutputEncoding::INVALID}) &&
@@ -238,6 +239,24 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
     result.status = VideoOutputContractBuildStatus::MISSING_SURFACE_FACTS;
     return result;
   }
+  // Gamescope's PQ WSI signalling capability is distinct from optional source HDR metadata.
+  // Only an explicit OMIT policy may prepare an absent payload; a present payload still
+  // requires an equivalent-source decision and complete, structurally valid metadata.
+  // This grants no Vulkan swapchain, metadata dispatch or presentation authority.
+  const auto& gamescopeSignal = policy.desiredOutput.outputSignal;
+  const bool gamescopeMetadataPolicyValid =
+      (gamescopeSignal.decision == OutputStaticMetadataDecision::OMIT &&
+       gamescopeSignal.equivalence == OutputMetadataEquivalence::NOT_PROVEN &&
+       !gamescopeSignal.staticMetadata.masteringDisplay &&
+       !gamescopeSignal.staticMetadata.contentLight) ||
+      (gamescopeSignal.decision == OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE &&
+       gamescopeSignal.equivalence != OutputMetadataEquivalence::NOT_PROVEN &&
+       gamescopeSignal.staticMetadata.masteringDisplay &&
+       gamescopeSignal.staticMetadata.masteringDisplay->primaries &&
+       gamescopeSignal.staticMetadata.masteringDisplay->luminance &&
+       gamescopeSignal.staticMetadata.contentLight &&
+       gamescopeSignal.staticMetadata.IsStructurallyValid());
+
   if (preparation.metadata.generation == 0 ||
       (preparation.metadata.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
        preparation.metadata.preparedResourceGeneration == 0) ||
@@ -247,7 +266,17 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
         preparation.metadata.primaries != OutputColorPrimaries::BT709 ||
         preparation.metadata.transfer != OutputColorTransfer::SDR ||
         preparation.metadata.staticMetadata != OutputPreparationSupport::UNSUPPORTED ||
-        preparation.metadata.nativeHlg != OutputPreparationSupport::UNSUPPORTED)))
+        preparation.metadata.nativeHlg != OutputPreparationSupport::UNSUPPORTED)) ||
+      (preparation.metadata.kind == OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10 &&
+       (preparation.metadata.preparedResourceGeneration != 0 ||
+        preparation.metadata.encoding != OutputSurfaceEncoding::PQ ||
+        preparation.metadata.primaries != OutputColorPrimaries::BT2020 ||
+        preparation.metadata.transfer != OutputColorTransfer::PQ ||
+        preparation.metadata.staticMetadata != OutputPreparationSupport::SUPPORTED ||
+        preparation.metadata.nativeHlg != OutputPreparationSupport::UNSUPPORTED ||
+        policy.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
+        policy.desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+        !gamescopeMetadataPolicyValid)))
   {
     result.status = VideoOutputContractBuildStatus::MISSING_METADATA_FACTS;
     return result;

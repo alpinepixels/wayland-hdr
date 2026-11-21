@@ -56,6 +56,31 @@ bool SupportsFeature(const VideoPresentationInfo& presentation, ERENDERFEATURE f
   return supported.has_value() && *supported;
 }
 
+bool IsToneMappingInputEligible(const VideoPresentationInfo& presentation)
+{
+  if (!presentation.source.color.IsStructurallyValid() ||
+      presentation.source.color.classification != VideoSourceClassification::HDR10 ||
+      !HasCurrentPolicy(presentation) || !presentation.colorPolicy.sdrOutputRequested ||
+      !presentation.colorPolicy.colorProcessorAllowed ||
+      !presentation.rendererCapabilities.colorCapabilities->pqToneMapping ||
+      !HasSupportedVideoToneMapMethod(
+          *presentation.rendererCapabilities.colorCapabilities))
+    return false;
+
+  const auto import = presentation.rendererCapabilities.colorCapabilities->sourceImport;
+  switch (presentation.executionScanState.scan)
+  {
+    case VideoSourceScanType::PROGRESSIVE:
+      return import == SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
+             import == SourceImportCapability::FIELD_AWARE_IMPORTABLE;
+    case VideoSourceScanType::INTERLACED:
+      return import == SourceImportCapability::FIELD_AWARE_IMPORTABLE;
+    case VideoSourceScanType::UNKNOWN:
+      return false;
+  }
+  return false;
+}
+
 bool IsHdrSource(VideoSourceClassification classification)
 {
   switch (classification)
@@ -205,17 +230,10 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
           Hidden(classification == VideoSourceClassification::SDR
                      ? VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_SOURCE
                      : VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_SOURCE);
-      const bool toneMapRelevant =
-          IsHdrSource(classification) &&
-          presentation.colorPolicy.processing.toneMap == ToneMapMode::HDR_TO_SDR;
       result.toneMapping =
-          toneMapRelevant
-              ? incomplete
-              : Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_SOURCE);
+          Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_SOURCE);
       result.toneMappingParameter =
-          toneMapRelevant
-              ? incomplete
-              : Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_SOURCE);
+          Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_SOURCE);
     }
     else
     {
@@ -230,10 +248,36 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
       else
         result.peakDetection = Available();
 
-      result.toneMapping =
-          Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_OUTPUT);
-      result.toneMappingParameter =
-          Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_OUTPUT);
+      if (!HasCurrentPolicy(presentation))
+      {
+        result.toneMapping = incomplete;
+        result.toneMappingParameter = incomplete;
+      }
+      else if (presentation.colorPolicy.sdrOutputRequested)
+      {
+        const bool eligible = IsToneMappingInputEligible(presentation);
+        result.toneMapping = eligible
+                                 ? Available()
+                                 : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+
+        const auto method = presentation.colorPolicy.toneMapPreference;
+        const float parameter = presentation.colorPolicy.toneMapPreferenceParameter;
+        if (method == VideoToneMapMethod::REINHARD ||
+            (method == VideoToneMapMethod::HABLE && parameter != 1.0F))
+          result.toneMappingParameter =
+              eligible ? Available()
+                       : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+        else
+          result.toneMappingParameter =
+              Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION);
+      }
+      else
+      {
+        result.toneMapping =
+            Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_OUTPUT);
+        result.toneMappingParameter =
+            Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_OUTPUT);
+      }
     }
   }
 
@@ -327,47 +371,6 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   result.postProcessing = legacy(RENDERFEATURE_POSTPROCESS);
   result.noiseReduction = legacy(RENDERFEATURE_NOISE);
   result.sharpness = legacy(RENDERFEATURE_SHARPNESS);
-
-  const bool toneMapRelevant =
-      colorValid && IsHdrSource(presentation.source.color.classification) &&
-      presentation.colorPolicy.processing.toneMap == ToneMapMode::HDR_TO_SDR;
-  if (toneMapRelevant)
-  {
-    const bool executable =
-        HasCurrentPolicy(presentation) &&
-        presentation.colorPolicy.execution == ColorExecutionDisposition::QUALIFIED &&
-        presentation.colorPolicy.processing.path == ProcessingPath::COLOR_PROCESSOR &&
-        presentation.rendererCapabilities.colorCapabilities->pqToneMapping;
-    result.toneMapping = executable
-                             ? Available()
-                             : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
-    const auto method = presentation.colorPolicy.processing.colorMap.toneMapMethod;
-    if (method == VideoToneMapMethod::OFF)
-    {
-      result.toneMappingParameter =
-          Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION);
-    }
-    else
-    {
-      const int activeMethod = presentation.rendererCapabilities.activeRenderMethod.value_or(-1);
-      const bool legacyShaderPath = activeMethod == RENDER_METHOD_GLSL ||
-                                    activeMethod == RENDER_METHOD_D3D_PS ||
-                                    activeMethod == RENDER_METHOD_DXVA;
-      const bool libplaceboPath = activeMethod == RENDER_METHOD_LIBPLACEBO ||
-                                  activeMethod == RENDER_METHOD_STANDALONE_LIBPLACEBO;
-      const bool parameterConsumed = (legacyShaderPath && (method == VideoToneMapMethod::REINHARD ||
-                                                           method == VideoToneMapMethod::ACES ||
-                                                           method == VideoToneMapMethod::HABLE)) ||
-                                     (libplaceboPath && method == VideoToneMapMethod::REINHARD);
-      const bool knownNonConsumingPath = libplaceboPath && !parameterConsumed;
-      result.toneMappingParameter =
-          knownNonConsumingPath
-              ? Hidden(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION)
-              : (parameterConsumed && executable
-                     ? Available()
-                     : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED));
-    }
-  }
 
   result.stereo = Available();
   result.stereoInvert =

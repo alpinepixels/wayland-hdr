@@ -156,6 +156,48 @@ public:
     system.m_shellSurfaceState.set(IShellSurface::STATE_FULLSCREEN);
   }
 
+  static void UpdateSizeVariablesForTesting(CWinSystemWaylandVulkan& system,
+                                            CSizeInt size,
+                                            double scale,
+                                            bool sizeIncludesDecoration)
+  {
+    static_cast<void>(system.UpdateSizeVariables(size, scale, system.m_shellSurfaceState,
+                                                 sizeIncludesDecoration));
+  }
+
+  static KODI::VIDEO::PresentationTargetCoordinatorResult
+  PublishGuiPresentationTargetForTesting(
+      CWinSystemWaylandVulkan& system,
+      const std::optional<PresentationSurfaceIdentity>& surface,
+      const std::optional<PresentationDrawableGeneration>& drawable,
+      bool successorRequired)
+  {
+    return system.PublishGuiPresentationTarget(surface, drawable, successorRequired);
+  }
+
+  static void SetCurrentNativeSdrVideoPreparationRequestForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::optional<KODI::VIDEO::VideoOutputPreparationRequest> request)
+  {
+    system.m_currentNativeSdrVideoPreparationRequest = std::move(request);
+  }
+
+  static void ClearPendingVideoOutputPreparationForTesting(CWinSystemWaylandVulkan& system)
+  {
+    std::lock_guard lock(system.m_videoOutputPreparationMutex);
+    system.m_pendingVideoOutputPreparation.reset();
+  }
+
+  static void ProgressRuntimeStateBeforeRenderForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.ProgressRuntimeStateBeforeRender();
+  }
+
+  static void DrainRuntimeWaylandStateForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.ProcessRuntimeWaylandState();
+  }
+
   static void UpdateNativeRuntimeSnapshotForTesting(
       CWinSystemWaylandVulkan& system,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot)
@@ -183,6 +225,11 @@ public:
   static void UseProductionBaseRenderForTesting(CWinSystemWaylandVulkan& system)
   {
     system.m_beginBaseRenderForTesting = false;
+  }
+
+  static void UseFakeBaseRenderForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.m_beginBaseRenderForTesting = true;
   }
 
   static bool MarkFirstPresentationSubmitted(CWinSystemWaylandVulkan& system,
@@ -642,6 +689,13 @@ public:
     return system.m_claimedFirstPresentationAuthority.has_value();
   }
 
+  static std::optional<
+      KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationAuthority>
+  ClaimedFirstPresentationAuthority(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_claimedFirstPresentationAuthority;
+  }
+
   static std::optional<KODI::RENDERING::VULKAN::VulkanPqSurfaceActivationPhase>
   PqActivationPhase(const CWinSystemWaylandVulkan& system)
   {
@@ -815,6 +869,13 @@ public:
       system.m_runtimeController->RequestShutdown();
   }
 
+  static void SetFinalShutdownOwnerTaskWaitForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<KODI::RENDERING::VULKAN::VulkanRuntimeShutdownWaitStatus()> wait)
+  {
+    system.m_waitForFinalShutdownOwnerTasksForTesting = std::move(wait);
+  }
+
   static KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ResolveCommittedPresentationOwner(
       const CWinSystemWaylandVulkan& system,
       KODI::VIDEO::PresentationTargetGeneration generation,
@@ -866,6 +927,13 @@ public:
       CWinSystemWaylandVulkan& system, bool available)
   {
     system.m_imageDescriptionPlatformAvailableForTesting = available;
+  }
+
+  static void PublishGamescopeHdrPolicyForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::optional<KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityCandidate> candidate)
+  {
+    system.PublishGamescopeHdrPolicyCandidate(std::move(candidate));
   }
 
   static bool EstablishOwnerThread(CWinSystemWaylandVulkan& system)
@@ -1208,6 +1276,17 @@ public:
   {
     return system.BuildOutputRealizationInput(runtime, snapshot, std::move(preparationIntent),
                                               std::move(runtimeOutputRequest));
+  }
+
+  static std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+  RequalifyNativeSdrVideoPreparationForDrawableSuccessor(
+      const CWinSystemWaylandVulkan&,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent,
+      const KODI::VIDEO::PresentationTargetInstance& active,
+      const KODI::VIDEO::PresentationTargetInstance& preparing) noexcept
+  {
+    return CWinSystemWaylandVulkan::RequalifyNativeSdrVideoPreparationForDrawableSuccessor(
+        intent, active, preparing);
   }
 
   static bool CanPrepareSuccessorWhileActive(

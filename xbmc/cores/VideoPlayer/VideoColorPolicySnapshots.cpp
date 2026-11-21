@@ -66,6 +66,7 @@ bool HasSameRendererColorCapabilities(const RendererColorCapabilities& left,
   return left.sourceImport == right.sourceImport && left.dolbyVision == right.dolbyVision &&
          left.renderTargetMode == right.renderTargetMode && left.hlg == right.hlg &&
          left.hdr10Plus == right.hdr10Plus && left.pqToneMapping == right.pqToneMapping &&
+         left.toneMapMethods == right.toneMapMethods &&
          left.hdr10SignalContainment == right.hdr10SignalContainment &&
          left.peakDetection == right.peakDetection &&
          left.nativePlatformPresentation == right.nativePlatformPresentation;
@@ -283,7 +284,7 @@ VideoAuthorityTargetResult VideoColorPolicySnapshotOwner::Revoke(
 std::string ToString(const VideoColorPolicySnapshots& snapshots)
 {
   return StringUtils::Format(
-      "rendererGen={} import={} targetMode={} dv={} hlg={} hdr10plus={} pqToneMap={} "
+      "rendererGen={} import={} targetMode={} dv={} hlg={} hdr10plus={} pqToneMap={} toneMaps={} "
       "hdr10Containment={} peakDetectCap={} native={} "
       "displayGen={} hdr={} pq={} hlg={} hdr10plus={} dv={} min={} peak={} peakSource={} "
       "settingsGen={} rendererPref={} "
@@ -292,6 +293,9 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
       static_cast<int>(snapshots.renderer.renderTargetMode),
       static_cast<int>(snapshots.renderer.dolbyVision), static_cast<int>(snapshots.renderer.hlg),
       static_cast<int>(snapshots.renderer.hdr10Plus), snapshots.renderer.pqToneMapping,
+      snapshots.renderer.toneMapMethods
+          ? static_cast<int>(*snapshots.renderer.toneMapMethods)
+          : -1,
       snapshots.renderer.hdr10SignalContainment, snapshots.renderer.peakDetection,
       snapshots.renderer.nativePlatformPresentation, snapshots.display.generation,
       snapshots.display.hdrEnabled, snapshots.display.pqBt2020,

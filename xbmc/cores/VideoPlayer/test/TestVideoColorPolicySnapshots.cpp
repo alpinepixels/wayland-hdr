@@ -594,6 +594,10 @@ TEST(TestVideoColorPolicySnapshots, SemanticEqualityIgnoresGeneration)
   right.renderer.renderTargetMode =
       VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
   EXPECT_FALSE(HasSameRendererColorCapabilities(left.renderer, right.renderer));
+  right = left;
+  right.renderer.toneMapMethods = VideoToneMapMethodCapability::REINHARD |
+                                  VideoToneMapMethodCapability::HABLE;
+  EXPECT_FALSE(HasSameRendererColorCapabilities(left.renderer, right.renderer));
   EXPECT_TRUE(HasSameDisplayColorCapabilities(left.display, right.display));
   EXPECT_TRUE(HasSameVideoColorPolicySettings(left.settings, right.settings));
 }

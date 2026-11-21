@@ -1,0 +1,236 @@
+#pragma once
+
+#include "KWinOutputRequestPolicy.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+namespace KODI::WINDOWING::WAYLAND
+{
+
+// Value projection of proxy state, captured while the device observer
+// owns its state mutex. No Wayland proxy escapes this boundary.
+struct KWinNativeModeView
+{
+  KWinPolicyMode mode;
+  bool proxyValid{};
+  bool removed{};
+  bool hasSize{};
+  bool hasRefresh{};
+};
+
+struct KWinNativeDeviceView
+{
+  KWinOutputDeviceEvidence published;
+  std::vector<KWinNativeModeView> modes;
+  bool proxyValid{};
+  bool removed{};
+  bool publishedComplete{};
+};
+
+enum class KWinNativeValidation
+{
+  ACCEPT,
+  NOT_READY,
+  STALE,
+  IDENTITY_MISMATCH,
+  MODE_UNAVAILABLE,
+  AMBIGUOUS_MODE,
+  POLICY_MISMATCH
+};
+
+[[nodiscard]] inline KWinNativeValidation ValidateKWinNativeView(
+    const KWinSelectedOutputObservation& observation,
+    const KWinOutputRequest& request,
+    const KWinOutputRequestResult& proposal,
+    const KWinNativeDeviceView& native)
+{
+  using R = KWinNativeValidation;
+
+  if (proposal.decision != KWinOutputRequestDecision::PROPOSED ||
+      (!proposal.changeMode && !proposal.changeHdr))
+    return R::POLICY_MISMATCH;
+
+  if (observation.status != KWinOutputObservationStatus::CURRENT ||
+      !observation.device || observation.publicationGeneration == 0 ||
+      observation.selectedOutputGeneration == 0)
+    return R::NOT_READY;
+
+  const auto& expected = *observation.device;
+  const auto& actual = native.published;
+
+  if (!native.proxyValid || native.removed ||
+      !native.publishedComplete || !actual.complete ||
+      actual.deviceLifetime == 0 || actual.completedGeneration == 0)
+    return R::NOT_READY;
+
+  if (request.expectedPublicationGeneration !=
+          observation.publicationGeneration ||
+      request.expectedSelectedGeneration !=
+          observation.selectedOutputGeneration ||
+      request.expectedDeviceGeneration != expected.completedGeneration)
+    return R::STALE;
+
+  if (actual.completedGeneration != expected.completedGeneration ||
+      actual.deviceLifetime != expected.deviceLifetime)
+    return R::STALE;
+
+  if (request.expectedUuid.empty() ||
+      request.expectedEdidDigest.empty() ||
+      request.expectedDeviceLifetime == 0 ||
+      expected.uuid.empty() || expected.edidDigest.empty() ||
+      request.expectedUuid != expected.uuid ||
+      request.expectedEdidDigest != expected.edidDigest ||
+      request.expectedDeviceLifetime != expected.deviceLifetime ||
+      actual.uuid != expected.uuid ||
+      actual.edidDigest != expected.edidDigest ||
+      actual.connectorName != expected.connectorName)
+    return R::IDENTITY_MISMATCH;
+
+  const auto same = [](const KWinPolicyMode& a,
+                       const KWinPolicyMode& b) {
+    return a.width == b.width && a.height == b.height &&
+           a.refreshMilliHz == b.refreshMilliHz;
+  };
+
+  const KWinPolicyMode observedMode{
+      expected.width, expected.height, expected.refreshMilliHz};
+  const KWinPolicyMode actualMode{
+      actual.width, actual.height, actual.refreshMilliHz};
+
+  if (!same(observedMode, actualMode) ||
+      expected.hdrEnabled != actual.hdrEnabled)
+    return R::STALE;
+
+  if (proposal.changeMode != request.changeMode &&
+      !request.changeMode)
+    return R::POLICY_MISMATCH;
+
+  if (proposal.changeMode &&
+      (!request.changeMode ||
+       !same(proposal.mode, request.targetMode) ||
+       same(proposal.mode, observedMode)))
+    return R::POLICY_MISMATCH;
+
+  if (!proposal.changeMode &&
+      !same(proposal.mode, observedMode))
+    return R::POLICY_MISMATCH;
+
+  if (proposal.changeHdr &&
+      (!request.changeHdr ||
+       proposal.hdrEnabled != request.targetHdr ||
+       proposal.hdrEnabled == expected.hdrEnabled))
+    return R::POLICY_MISMATCH;
+
+  if (!proposal.changeHdr &&
+      proposal.hdrEnabled != expected.hdrEnabled)
+    return R::POLICY_MISMATCH;
+
+  // Every proposal, including HDR-only, depends on the exact
+  // completed physical-output evidence used by the policy.
+  if (actual.connectorName != expected.connectorName ||
+      actual.uuid != expected.uuid ||
+      actual.edidDigest != expected.edidDigest ||
+      actual.width != expected.width ||
+      actual.height != expected.height ||
+      actual.refreshMilliHz != expected.refreshMilliHz ||
+      actual.hdrEnabled != expected.hdrEnabled ||
+      actual.deviceLifetime != expected.deviceLifetime ||
+      actual.completedGeneration != expected.completedGeneration ||
+      actual.modeCatalogueComplete != expected.modeCatalogueComplete ||
+      actual.availableModes.size() != expected.availableModes.size())
+    return R::STALE;
+
+  for (std::size_t i = 0; i < actual.availableModes.size(); ++i)
+  {
+    const auto& a = actual.availableModes[i];
+    const auto& b = expected.availableModes[i];
+
+    if (a.width != b.width || a.height != b.height ||
+        a.refreshMilliHz != b.refreshMilliHz)
+      return R::STALE;
+  }
+
+  // Compare the complete published catalogue to the exact live
+  // native mode set. Mode order is not an identity.
+  if (proposal.changeMode || proposal.changeHdr)
+  {
+    if (!expected.modeCatalogueComplete ||
+        !actual.modeCatalogueComplete)
+      return R::NOT_READY;
+
+    std::vector<KWinPolicyMode> live;
+    for (const auto& mode : native.modes)
+    {
+      if (mode.removed)
+        continue;
+
+      if (!mode.proxyValid || !mode.hasSize || !mode.hasRefresh ||
+          mode.mode.width <= 0 || mode.mode.height <= 0 ||
+          mode.mode.refreshMilliHz <= 0)
+        return R::NOT_READY;
+
+      live.push_back(mode.mode);
+    }
+
+    if (live.size() != expected.availableModes.size() ||
+        live.size() != actual.availableModes.size())
+      return R::STALE;
+
+    const auto less = [](const KWinPolicyMode& a,
+                         const KWinPolicyMode& b) {
+      if (a.width != b.width)
+        return a.width < b.width;
+      if (a.height != b.height)
+        return a.height < b.height;
+      return a.refreshMilliHz < b.refreshMilliHz;
+    };
+
+    const auto sortModes = [&](std::vector<KWinPolicyMode>& modes) {
+      std::sort(modes.begin(), modes.end(), less);
+    };
+
+    std::vector<KWinPolicyMode> expectedModes;
+    std::vector<KWinPolicyMode> actualModes;
+    expectedModes.reserve(expected.availableModes.size());
+    actualModes.reserve(actual.availableModes.size());
+
+    for (const auto& mode : expected.availableModes)
+      expectedModes.push_back(
+          {mode.width, mode.height, mode.refreshMilliHz});
+
+    for (const auto& mode : actual.availableModes)
+      actualModes.push_back(
+          {mode.width, mode.height, mode.refreshMilliHz});
+
+    sortModes(live);
+    sortModes(expectedModes);
+    sortModes(actualModes);
+
+    for (std::size_t i = 0; i < live.size(); ++i)
+    {
+      if (!same(live[i], expectedModes[i]) ||
+          !same(live[i], actualModes[i]))
+        return R::STALE;
+    }
+
+    unsigned matches = 0;
+
+    for (const auto& mode : native.modes)
+    {
+      if (!mode.removed && mode.proxyValid &&
+          same(mode.mode, proposal.mode))
+        ++matches;
+    }
+
+    if (matches == 0)
+      return R::MODE_UNAVAILABLE;
+    if (matches != 1)
+      return R::AMBIGUOUS_MODE;
+  }
+
+  return R::ACCEPT;
+}
+
+} // namespace KODI::WINDOWING::WAYLAND

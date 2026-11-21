@@ -15,6 +15,9 @@ namespace KODI::VIDEO::LIBPLACEBO
 enum class LibplaceboOperationStatus
 {
   SUCCESS,
+  // Synchronous CPU graph transaction contention. Unlike RETRY_LATER this
+  // does not describe capacity or an incomplete submitted GPU operation.
+  CPU_BUSY,
   RETRY_LATER,
   UNSUPPORTED,
   INVALID_REQUEST,

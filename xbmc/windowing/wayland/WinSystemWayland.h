@@ -8,9 +8,15 @@
 
 #pragma once
 
+#include "KWinOutputTransactionLifecycle.h"
+
 #include "ColorManager.h"
+#include "CurrentOutputObservationConsumer.h"
+#include "CurrentOutputColourPublication.h" // W3-B2-C2 diagnostic publication
 #include "Connection.h"
 #include "DisplayOutputAuthority.h"
+#include "KWinOutputDeviceObserver.h"
+#include "KWinOutputManagementObserver.h"
 #include "Output.h"
 #include "Seat.h"
 #include "SeatInputProcessing.h"
@@ -39,6 +45,7 @@
 #include <utility>
 
 #include <wayland-client.hpp>
+#include "GamescopeHdrControlState.h"
 #include <wayland-cursor.hpp>
 #include <wayland-extra-protocols.hpp>
 
@@ -69,6 +76,7 @@ constexpr bool IsWaylandFrameCallbackCompletionCurrent(uint64_t requestGeneratio
 }
 
 class CRegistry;
+class CGamescopeHdrControl;
 class CWaylandGraphicsDeviceFeedback;
 class CWindowDecorator;
 
@@ -83,6 +91,8 @@ struct ZeroSizeConfigureResolution
   CSizeInt size;
   bool sizeIncludesDecoration{true};
 };
+
+class KWinNativeConfigurationOwner;
 
 class CWinSystemWayland : public CWinSystemBase,
                           public IInputHandler,
@@ -168,10 +178,19 @@ public:
   [[nodiscard]] std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
   GetVideoRealizedOutputObservation() const override;
 
+  //! Live source observation only. Does not grant WSI-owned output authority.
+  [[nodiscard]] GamescopeHdrOutputObservation ObserveGamescopeHdrOutput(
+      std::optional<PresentationSurfaceIdentity> acceptedPresentedSurface = std::nullopt);
+  void InvalidateGamescopeHdrConnection() noexcept;
+
   const std::optional<DisplayOutputSnapshot>& GetDisplayOutputSnapshot() const
   {
     return m_displayOutputSnapshot;
   }
+
+  //! Exact wl_output global selected by the current main-surface output authority, or zero when
+  //! no unique entered output is authoritative. Global names are connection-local diagnostics.
+  [[nodiscard]] uint32_t GetSelectedSurfaceOutputGlobalName() const;
 
   float GetSyncOutputRefreshRate();
   float GetDisplayLatency() override;
@@ -525,6 +544,7 @@ private:
   // -------
   std::unique_ptr<CConnection> m_connection;
   std::unique_ptr<CRegistry> m_registry;
+  std::unique_ptr<CGamescopeHdrControl> m_gamescopeHdrControl;
   std::unique_ptr<CWaylandGraphicsDeviceFeedback> m_graphicsDeviceFeedback;
   /**
    * Registry used exclusively for wayland::seat_t
@@ -642,7 +662,40 @@ private:
   DisplayOutputAuthorityState m_displayOutputAuthorityState{
       DisplayOutputAuthorityState::UNAVAILABLE};
   std::optional<DisplayOutputSnapshot> m_displayOutputSnapshot;
+  // W3-C2C-2D: opt-in, read-only KDE physical-output observation.
+  std::unique_ptr<CKWinOutputDeviceObserver> m_kwinOutputObserver;
+  std::unique_ptr<CKWinOutputManagementObserver> m_kwinManagementObserver;
+  std::unique_ptr<KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner> m_kwinNativeConfigurationOwner;
+  bool m_kwinConfigLifetimeProbeAttempted{false};
+  bool m_kwinTransactionPrepareAttempted{false};
+  // J6E5C: value-only transaction baseline. No proxy references.
+  std::optional<KODI::WINDOWING::WAYLAND::KWinTransactionOutput>
+      m_kwinTransactionBaseline;
+  std::string m_kwinTransactionConnector;
+  std::uint64_t m_kwinTransactionLastDeviceGeneration{};
+  KODI::WINDOWING::WAYLAND::KWinTransactionPhase
+      m_kwinTransactionLastReportedPhase{
+          KODI::WINDOWING::WAYLAND::KWinTransactionPhase::IDLE};
+  std::string m_lastKWinManagementDiagnostic;
+  CKWinOutputObservationResolver m_kwinObservationResolver;
+  std::uint64_t m_lastKWinObservationLoggedGeneration{};
+  std::uint64_t m_lastKWinNativeProbeGeneration{};
+  bool m_kwinInitialSelectionDiagnosticLogged{false};
+  std::string m_lastKWinBoundaryDiagnostic;
   std::uint64_t m_nextDisplayOutputGeneration{0};
+  // Publication mirror for the optional Gamescope control observer. The display
+  // authority snapshot itself is owned by the normal Wayland output path.
+  mutable std::mutex m_gamescopeOutputMirrorMutex;
+  uint32_t m_gamescopeSelectedGlobal{};
+  uint64_t m_gamescopeSelectedOutputGeneration{};
+  // Separate from the canonical wl_surface.enter authority. Registry changes
+  // revoke an observation even if a compositor later reuses a global name.
+  std::set<uint32_t> m_gamescopeLiveOutputGlobals;
+  uint64_t m_gamescopeRegistryGeneration{};
+  bool m_gamescopeRegistryGenerationExhausted{};
+  std::atomic<bool> m_gamescopeSurfaceExplicitLeave{false};
+  GamescopeVirtualOutputAssociation m_gamescopeVirtualOutputAssociation;
+  uint64_t m_gamescopeLastLoggedAssociationGeneration{};
   std::optional<PhysicalDisplayMode> m_appliedPhysicalDisplayMode;
   std::optional<PhysicalDisplayMode> m_nextPhysicalDisplayMode;
   /// Size of our surface in "surface coordinates" (i.e. without scaling applied)
@@ -686,6 +739,10 @@ private:
   bool m_isInitialSetFullScreen{true};
 
   std::unique_ptr<CColorManager> m_colorManager;
+  // Diagnostic-only shared Wayland observation consumer.
+  CCurrentOutputObservationConsumer m_outputObservationConsumer;
+  // W3-B2-C2: owner-thread-only, diagnostic snapshot; no HDR/output policy authority.
+  CCurrentOutputColourPublication m_outputColourPublication;
   std::atomic_bool m_servicingCanonicalIdleSdrSuccessor{false};
   // Overrides only the external display query in deterministic integration tests. Production
   // leaves this empty and continues to query the initialized CColorManager.

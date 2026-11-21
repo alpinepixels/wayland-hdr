@@ -20,6 +20,10 @@ namespace KODI::RENDERING::VULKAN
 {
 class CVulkanLibplaceboRenderTargetProvider;
 }
+namespace KODI::RENDERING::VULKAN::TEST
+{
+class VulkanCompletedVideoTargetPublicationTestAccess;
+}
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -467,6 +471,7 @@ public:
       const RendererPreparationReadIdentity& use, RendererCompletionState completion) noexcept;
 
 private:
+  friend class KODI::RENDERING::VULKAN::TEST::VulkanCompletedVideoTargetPublicationTestAccess;
   friend class LibplaceboRenderTargetBorrow;
   friend class COpenGLLibplaceboRenderTargetProvider;
   friend class KODI::RENDERING::VULKAN::CVulkanLibplaceboRenderTargetProvider;
@@ -493,6 +498,7 @@ private:
   uint64_t m_nextPreparationReadGeneration{};
   std::optional<RenderTargetContentRecord> m_content;
   bool m_retirementRequested{};
+  bool m_failNextPresenterUseRegistrationForTesting{};
 };
 
 /*!\brief Backend-neutral target-provider admission boundary.

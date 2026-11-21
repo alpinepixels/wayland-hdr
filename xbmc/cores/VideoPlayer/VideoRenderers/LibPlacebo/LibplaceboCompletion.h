@@ -205,6 +205,9 @@ public:
 enum class RendererCompletionReconcileStatus
 {
   SUCCESS,
+  // CPU-side graph transaction was already owned. No completion polling or
+  // publication mutation was performed; retry the same transaction later.
+  CPU_BUSY,
   PENDING,
   CONTAINED,
   STALE_CONTEXT,
@@ -218,6 +221,7 @@ enum class RendererCompletionReconcileStatus
   switch (status)
   {
     case RendererCompletionReconcileStatus::SUCCESS:
+    case RendererCompletionReconcileStatus::CPU_BUSY:
     case RendererCompletionReconcileStatus::PENDING:
     case RendererCompletionReconcileStatus::CONTAINED:
       return false;
@@ -236,6 +240,8 @@ enum class RendererCompletionReconcileStatus
   {
     case RendererCompletionReconcileStatus::SUCCESS:
       return "SUCCESS";
+    case RendererCompletionReconcileStatus::CPU_BUSY:
+      return "CPU_BUSY";
     case RendererCompletionReconcileStatus::PENDING:
       return "PENDING";
     case RendererCompletionReconcileStatus::CONTAINED:

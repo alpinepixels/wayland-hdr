@@ -1,0 +1,2588 @@
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index c2c8ea4a54..fa10817348 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -39,7 +39,6 @@ constexpr float STREAM_BUFFER_CAPACITY = 0.4f; // allocation headroom, not a fil
+ constexpr float SINK_BUFFER_CAPACITY = 0.2f; // allocation headroom, not a fill target
+ constexpr float MIN_WATER_LEVEL = 0.02f; // min buffer time to prevent underrun
+ constexpr float MIN_WATER_LEVEL_RESAMPLE = 0.1f; // min buffer time in resample mode
+-constexpr float BUFFER_LEVEL_INCREMENT = 0.0001f; // increment step for ramp-up
+ constexpr double MAX_BUFFER_TIME = 0.1; // max time of a buffer in seconds;
+ } // unnamed namespace
+ 
+@@ -154,7 +153,17 @@ bool ActiveAE::DataMessageReferencesStream(const Message& message, const CActive
+ void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
+ {
+   std::unique_lock lock(m_lock);
+-  m_sinkDelay.SetDelay(0.0);
++
++  // A6_DELAY_STATUS_VALIDITY
++  // Reset establishes no physical timing fact.
++  m_sinkDelay.Invalidate();
++
++  // A6_C1_FRONTIER_RESET
++  m_audioPresentationFrontier = {};
++  m_audioPresentationContaminated = false;
++  m_audioPresentationMediaAfterContaminationMs = 0.0;
++  m_audioPresentationAwaitingDiscard = false;
++
+   m_sinkSampleRate = sampleRate;
+   m_bufferedSamples = 0;
+   m_suspended = false;
+@@ -165,7 +174,16 @@ void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
+ void CEngineStats::InvalidateSink()
+ {
+   std::unique_lock lock(m_lock);
+-  m_sinkDelay.SetDelay(0.0);
++
++  // A6_DELAY_STATUS_VALIDITY
++  m_sinkDelay.Invalidate();
++
++  // A6_C1_FRONTIER_SINK_INVALIDATE
++  m_audioPresentationFrontier = {};
++  m_audioPresentationContaminated = false;
++  m_audioPresentationMediaAfterContaminationMs = 0.0;
++  m_audioPresentationAwaitingDiscard = false;
++
+   m_sinkSampleRate = 0;
+   m_bufferedSamples = 0;
+   m_sinkCacheTotal = 0;
+@@ -177,10 +195,156 @@ void CEngineStats::InvalidateSink()
+   m_sinkFormat.m_dataFormat = AE_FMT_INVALID;
+ }
+ 
++// A6_DELAY_STATUS_VALIDITY
++void CEngineStats::InvalidateSinkDelay()
++{
++  std::unique_lock lock(m_lock);
++  m_sinkDelay.Invalidate();
++
++  // A6_C1_FRONTIER_DISCONTINUITY_INVALIDATE
++  //
++  // The old generation loses timing authority synchronously.
++  //
++  // A new backend write is not allowed to establish presentation
++  // authority until the receiver-owned sink DISCARD has completed.
++  m_audioPresentationFrontier = {};
++  m_audioPresentationContaminated = false;
++  m_audioPresentationMediaAfterContaminationMs = 0.0;
++  m_audioPresentationAwaitingDiscard = true;
++}
++
++// A6_C1_FRONTIER_DISCARD_CONFIRM
++void CEngineStats::ConfirmAudioPresentationDiscard(bool discarded)
++{
++  std::unique_lock lock(m_lock);
++
++  // DISCARD destroys any previously published physical tail.
++  m_audioPresentationFrontier = {};
++
++  if (!discarded)
++    return;
++
++  m_audioPresentationAwaitingDiscard = false;
++  m_audioPresentationContaminated = false;
++  m_audioPresentationMediaAfterContaminationMs = 0.0;
++}
++
++// A6_C1_FRONTIER_CONTAMINATION
++void CEngineStats::ObserveAudioPresentationNonMedia()
++{
++  std::unique_lock lock(m_lock);
++
++  if (m_audioPresentationAwaitingDiscard)
++    return;
++
++  // A synthetic/silence carrier occupies physical presentation time but
++  // has no MEDIA PTS.  Do not construct a MEDIA frontier through it.
++  m_audioPresentationFrontier = {};
++  m_audioPresentationContaminated = true;
++  m_audioPresentationMediaAfterContaminationMs = 0.0;
++}
++
++// A6_C1_FRONTIER_MEDIA_PROGRESS
++void CEngineStats::ObserveAudioPresentationMediaProgress(
++    double acceptedDurationMs,
++    const AEDelayStatus& physicalDelay)
++{
++  std::unique_lock lock(m_lock);
++
++  if (m_audioPresentationAwaitingDiscard ||
++      !m_audioPresentationContaminated ||
++      acceptedDurationMs <= 0.0)
++  {
++    return;
++  }
++
++  m_audioPresentationMediaAfterContaminationMs +=
++      acceptedDurationMs;
++
++  if (!physicalDelay.IsValid())
++    return;
++
++  const double physicalDelayMs =
++      physicalDelay.GetDelay() * 1000.0;
++
++  if (physicalDelayMs < 0.0)
++    return;
++
++  // If MEDIA accepted after the most recent contaminant now spans at
++  // least the entire physical FIFO depth, FIFO order proves that the
++  // contaminating non-media output is behind the presentation head.
++  //
++  // 0.25 ms is arithmetic/measurement tolerance, not buffering policy.
++  if (m_audioPresentationMediaAfterContaminationMs + 0.25 >=
++      physicalDelayMs)
++  {
++    m_audioPresentationContaminated = false;
++    m_audioPresentationMediaAfterContaminationMs = 0.0;
++  }
++}
++
++// A6_C1_FRONTIER_PUBLISH
++bool CEngineStats::PublishAudioPresentationFrontier(
++    const AudioPresentationFrontier& frontier)
++{
++  std::unique_lock lock(m_lock);
++
++  if (m_audioPresentationAwaitingDiscard ||
++      m_audioPresentationContaminated ||
++      !frontier.valid ||
++      !frontier.physicalDelay.IsValid() ||
++      frontier.carrierRate == 0 ||
++      frontier.totalCarrierFrames == 0 ||
++      frontier.acceptedCarrierFrames == 0 ||
++      frontier.acceptedCarrierFrames >
++          frontier.totalCarrierFrames)
++  {
++    return false;
++  }
++
++  if (frontier.physicalDelay.GetDelay() <= 0.0)
++    return false;
++
++  m_audioPresentationFrontier = frontier;
++  return true;
++}
++
++// A6_C1_FRONTIER_READ
++bool CEngineStats::GetAudioPresentationFrontier(
++    AudioPresentationFrontier& frontier)
++{
++  std::unique_lock lock(m_lock);
++
++  if (m_audioPresentationAwaitingDiscard ||
++      m_audioPresentationContaminated ||
++      !m_audioPresentationFrontier.valid ||
++      !m_audioPresentationFrontier.physicalDelay.IsValid())
++  {
++    return false;
++  }
++
++  // A frontier is authoritative only while its accepted physical tail
++  // is still ahead of the presentation head.
++  if (m_audioPresentationFrontier.physicalDelay.GetDelay() <= 0.0)
++  {
++    m_audioPresentationFrontier = {};
++    return false;
++  }
++
++  frontier = m_audioPresentationFrontier;
++  return true;
++}
++
+ void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples)
+ {
+   std::unique_lock lock(m_lock);
+-  m_sinkDelay = status;
++
++  // Physical timing publication and sample accounting are separate facts.
++  // An unavailable measurement may retire samples but may not manufacture
++  // new presentation timing.
++  if (status.IsValid())
++    m_sinkDelay = status;
++
+   if (samples > m_bufferedSamples)
+   {
+     CLog::Log(LOGERROR, "CEngineStats::UpdateSinkDelay - inconsistency in buffer time");
+@@ -295,6 +459,37 @@ void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)
+       std::unique_lock lock(stream->m_statsLock);
+       float buffertime = static_cast<float>(str.m_bufferedTime) + stream->m_bufferedTime;
+       status.delay += static_cast<double>(buffertime) * str.m_resampleRatio;
++
++      // A6_DELAY_COMPONENTS
++      // Diagnostic only: expose the independently owned delay terms
++      // while preserving the exact existing GetDelay() arithmetic.
++      if (!m_pcmOutput)
++      {
++        const double sinkDelay = m_sinkDelay.GetDelay();
++        const double staticLatency = static_cast<double>(m_sinkLatency);
++        const double packetDurationMs = m_sinkFormat.m_streamInfo.GetDuration();
++        const double waterDelay =
++            static_cast<double>(m_bufferedSamples) *
++            packetDurationMs /
++            1000.0;
++        const double streamDelay =
++            static_cast<double>(buffertime) *
++            str.m_resampleRatio;
++
++        CLog::Log(
++            LOGDEBUG,
++            "A6DELAY raw sink={:.6f} static={:.6f} "
++            "water={:.6f} stream={:.6f} total={:.6f} "
++            "rawPackets={} packetMs={:.3f}",
++            sinkDelay,
++            staticLatency,
++            waterDelay,
++            streamDelay,
++            status.GetDelay(),
++            m_bufferedSamples,
++            packetDurationMs);
++      }
++
+       return;
+     }
+   }
+@@ -1927,6 +2122,66 @@ bool CActiveAE::RollbackProvisionalStream(CActiveAEStream* stream)
+ 
+ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+ {
++  // A6_AUDIO_SUBMISSION_HANDLE
++  //
++  // Revoke first. Any working buffer stamped with the old generation loses
++  // transport authority before ordinary flush cleanup begins.
++  // A6_BACKEND_REVOCATION_AUTHORITY
++  //
++  // This atomic advancement is visible immediately to an ActiveAESink
++  // operation that may already have left the engine queue.
++  const std::uint64_t oldSubmissionGeneration =
++      stream->m_audioSubmissionAuthority->generation.fetch_add(
++          1, std::memory_order_acq_rel);
++  const std::uint64_t newSubmissionGeneration =
++      oldSubmissionGeneration + 1;
++
++  stream->m_nextAudioSubmissionSequence.store(
++      1, std::memory_order_release);
++  stream->m_lastLoggedSyncSubmissionGeneration = 0;
++  stream->m_lastLoggedSyncSubmissionSequence = 0;
++
++  CLog::Log(
++      LOGDEBUG,
++      "AUDIOFRONTIER revoke stream={} reason=flush "
++      "oldGeneration={} newGeneration={}",
++      stream->m_id,
++      oldSubmissionGeneration,
++      newSubmissionGeneration);
++
++  // A6_DELAY_STATUS_VALIDITY
++  //
++  // Generation N+1 may never inherit physical timing authority from N.
++  m_stats.InvalidateSinkDelay();
++
++  // A6_C2_FRONTIER_CONTROL_REVOKE
++  //
++  // Generation revocation synchronously destroys synchronization
++  // authority. Generation N+1 cannot inherit N control state.
++  stream->m_audioFrontierControl.Reset();
++
++
++  // A6_PHYSICAL_DISCARD
++  //
++  // Revoke remains the synchronous authority change. Physical purge is
++  // receiver-owned asynchronous work and may never delay this lifecycle
++  // operation.
++  if (m_streams.size() == 1)
++  {
++    CLog::Log(
++        LOGDEBUG,
++        "AUDIOFRONTIER physical-discard-request stream={} "
++        "oldGeneration={} newGeneration={}",
++        stream->m_id,
++        oldSubmissionGeneration,
++        newSubmissionGeneration);
++
++    m_sink.m_controlPort.SendOutMessage(
++        CSinkControlProtocol::FLUSH,
++        static_cast<const void*>(nullptr),
++        0);
++  }
++
+   while (!stream->m_processingSamples.empty())
+   {
+     stream->m_processingSamples.front()->Return();
+@@ -2080,10 +2335,14 @@ void CActiveAE::ConfigureDemandDrivenBuffering()
+     }
+   }
+ 
++  // A6_EXACT_WORKING_QUANTUM
++  //
++  // The working target is the actual required duration, not the
++  // required duration plus an epsilon. Adding 0.1ms to a 20ms target
++  // forces packetized 20ms audio to retain a second complete packet.
+   m_initialTargetBufferLevel =
+-      (resample ? MIN_WATER_LEVEL_RESAMPLE
+-                : MIN_WATER_LEVEL) +
+-      BUFFER_LEVEL_INCREMENT;
++      resample ? MIN_WATER_LEVEL_RESAMPLE
++               : MIN_WATER_LEVEL;
+ 
+   m_targetBufferLevel =
+       m_initialTargetBufferLevel;
+@@ -2539,11 +2798,13 @@ bool CActiveAE::RunStages()
+           (*it)->m_streamResampleMode != 0 ||
+           (*it)->m_resampleMode != 0;
+ 
++      // A6_EXACT_STREAM_WORKING_QUANTUM
++      //
++      // One complete working quantum satisfies the target. Do not
++      // request another whole buffer because of a 0.1ms epsilon.
+       const float streamTarget =
+-          (streamResampling
+-               ? MIN_WATER_LEVEL_RESAMPLE
+-               : MIN_WATER_LEVEL) +
+-          BUFFER_LEVEL_INCREMENT;
++          streamResampling ? MIN_WATER_LEVEL_RESAMPLE
++                           : MIN_WATER_LEVEL;
+ 
+       // Buffers already issued to CActiveAEStream are immediately usable
+       // transport capacity. Count them so RunStages does not repeatedly
+@@ -2616,7 +2877,14 @@ bool CActiveAE::RunStages()
+   // The buffer level "GetWaterLevel()" always tries to follow m_targetBufferLevel because when it
+   // is lower, audio samples are added, and when it is higher, audio samples stop being added
+   // and the level goes down.
+-  if ((m_stats.GetWaterLevel() < m_targetBufferLevel || isTrueHDPassthrough) &&
++  // A6_TRUEHD_DEMAND_DRIVEN_WATER
++  //
++  // TrueHD packet arrival may be uneven before IEC packing, but that
++  // does not authorize unlimited downstream presentation inventory.
++  // The same demand-driven water authority applies to RAW TrueHD.
++  //
++  // Keep the TrueHD-specific sync-error treatment below independently.
++  if (m_stats.GetWaterLevel() < m_targetBufferLevel &&
+       (m_mode != MODE_TRANSCODE || (m_encoderBuffers && !m_encoderBuffers->m_freeSamples.empty())))
+   {
+     // calculate sync error
+@@ -2629,6 +2897,35 @@ bool CActiveAE::RunStages()
+         continue;
+ 
+       CSampleBuffer *buf = (*it)->m_processingBuffers->m_outputSamples.front();
++
++      // A6_AUDIO_SUBMISSION_HANDLE
++      //
++      // Identify the exact ActiveAE working buffer supplying timing to the
++      // legacy RAW TrueHD sync estimator.
++      if (isTrueHDPassthrough &&
++          (buf->audioSubmissionGeneration !=
++               (*it)->m_lastLoggedSyncSubmissionGeneration ||
++           buf->audioSubmissionSequence !=
++               (*it)->m_lastLoggedSyncSubmissionSequence))
++      {
++        CLog::Log(
++            LOGDEBUG,
++            "AUDIOFRONTIER sync-source stream={} generation={} "
++            "sequence={} class={} pts={:.6f} offset={} state={}",
++            buf->audioSubmissionStreamId,
++            buf->audioSubmissionGeneration,
++            buf->audioSubmissionSequence,
++            static_cast<unsigned int>(buf->audioSubmissionClass),
++            static_cast<double>(buf->timestamp),
++            buf->pkt_start_offset,
++            static_cast<int>((*it)->m_syncState));
++
++        (*it)->m_lastLoggedSyncSubmissionGeneration =
++            buf->audioSubmissionGeneration;
++        (*it)->m_lastLoggedSyncSubmissionSequence =
++            buf->audioSubmissionSequence;
++      }
++
+       if (buf->timestamp)
+       {
+         AEDelayStatus status;
+@@ -2637,12 +2934,229 @@ bool CActiveAE::RunStages()
+         double delay = status.GetDelay() * 1000;
+         double playingPts = pts - delay;
+         double maxError = ((*it)->m_syncState == CAESyncInfo::SYNC_INSYNC) ? 1000 : 5000;
+-        double error = playingPts - (*it)->m_pClock->GetClock();
+-
+-        // underestimate error for TrueHD passthrough
+-        // oscillations should be less than frametime 40ms to avoid unnecessary a/v sync corrections
++        // A6_C1_SHARED_CLOCK_OBSERVATION
++        const double clockPts =
++            (*it)->m_pClock->GetClock();
++
++        double error =
++            playingPts - clockPts;
++
++        // A6_C2C_TRUEHD_WORKAROUND_RETIRED
++        //
++        // TrueHD synchronization authority:
++        //
++        // generation-qualified MEDIA
++        //   -> post-IEC backend acceptance
++        //   -> physical sink delay
++        //   -> NO_FRONTIER / ACQUIRING / LOCKED
++        //   -> drift-only correction
++        //
++        // The pre-architecture 2024 ×0.45 compensation is retired.
+         if (isTrueHDPassthrough)
+-          error *= 0.45;
++        {
++          const double legacyRawTrueHDError =
++              error;
++
++          // A6_C2_FRONTIER_CONTROL
++          CEngineStats::AudioPresentationFrontier frontier;
++
++          bool frontierControlLocked = false;
++
++          double frontierErrorMs = 0.0;
++          double frontierControlErrorMs = 0.0;
++
++          const std::uint64_t currentGeneration =
++              (*it)->m_audioSubmissionAuthority->generation.load(
++                  std::memory_order_acquire);
++
++
++          if (m_stats.GetAudioPresentationFrontier(frontier) &&
++              frontier.streamId == (*it)->m_id &&
++              frontier.generation == currentGeneration)
++          {
++            const double frontierPhysicalDelayMs =
++                frontier.physicalDelay.GetDelay() *
++                1000.0;
++
++            const double frontierPlayingPtsMs =
++                frontier.acceptedEndPtsMs -
++                frontierPhysicalDelayMs;
++
++            frontierErrorMs =
++                frontierPlayingPtsMs -
++                clockPts;
++
++
++            const AudioFrontierControlDecision decision =
++                (*it)->m_audioFrontierControl.Observe(
++                    currentGeneration,
++                    frontier.sequence,
++                    frontierErrorMs);
++
++            frontierControlLocked =
++                decision.locked;
++
++            frontierControlErrorMs =
++                decision.controlErrorMs;
++
++
++            switch (decision.transition)
++            {
++              case AudioFrontierControlTransition::NEW_FRONTIER:
++              {
++                CLog::Log(
++                    LOGDEBUG,
++                    "A6FRONTIER control-transition "
++                    "stream={} generation={} sequence={} "
++                    "from={} to=ACQUIRING "
++                    "reason=new-frontier "
++                    "frontierErrorMs={:.6f}",
++                    (*it)->m_id,
++                    currentGeneration,
++                    frontier.sequence,
++                    static_cast<int>(
++                        decision.previousState),
++                    frontierErrorMs);
++
++                break;
++              }
++
++              case AudioFrontierControlTransition::ACQUIRE_RESTART:
++              {
++                CLog::Log(
++                    LOGDEBUG,
++                    "A6FRONTIER acquire-restart "
++                    "stream={} generation={} sequence={} "
++                    "stepMs={:.6f} "
++                    "frontierErrorMs={:.6f}",
++                    (*it)->m_id,
++                    currentGeneration,
++                    frontier.sequence,
++                    decision.stepMs,
++                    frontierErrorMs);
++
++                break;
++              }
++
++              case AudioFrontierControlTransition::LOCKED:
++              {
++                CLog::Log(
++                    LOGDEBUG,
++                    "A6FRONTIER control-transition "
++                    "stream={} generation={} sequence={} "
++                    "from=ACQUIRING to=LOCKED "
++                    "samples={} baselineMs={:.6f} "
++                    "frontierErrorMs={:.6f} "
++                    "controlErrorMs={:.6f}",
++                    (*it)->m_id,
++                    currentGeneration,
++                    frontier.sequence,
++                    decision.acquireCount,
++                    decision.baselineMs,
++                    frontierErrorMs,
++                    decision.controlErrorMs);
++
++                break;
++              }
++
++              case AudioFrontierControlTransition::DISCONTINUITY:
++              {
++                CLog::Log(
++                    LOGDEBUG,
++                    "A6FRONTIER control-transition "
++                    "stream={} generation={} sequence={} "
++                    "from=LOCKED to=ACQUIRING "
++                    "reason=discontinuity "
++                    "stepMs={:.6f} driftMs={:.6f} "
++                    "frontierErrorMs={:.6f}",
++                    (*it)->m_id,
++                    currentGeneration,
++                    frontier.sequence,
++                    decision.stepMs,
++                    decision.driftMs,
++                    frontierErrorMs);
++
++                break;
++              }
++
++              case AudioFrontierControlTransition::NONE:
++              default:
++                break;
++            }
++
++
++            CLog::Log(
++                LOGDEBUG,
++                "A6FRONTIER control "
++                "stream={} generation={} sequence={} "
++                "state={} acquireCount={} "
++                "frontierErrorMs={:.6f} "
++                "baselineMs={:.6f} "
++                "stepMs={:.6f} "
++                "controlErrorMs={:.6f} "
++                "legacyRawErrorMs={:.6f}",
++                (*it)->m_id,
++                currentGeneration,
++                frontier.sequence,
++                static_cast<int>(
++                    decision.state),
++                decision.acquireCount,
++                frontierErrorMs,
++                decision.baselineMs,
++                decision.stepMs,
++                decision.controlErrorMs,
++                legacyRawTrueHDError);
++          }
++          else
++          {
++            const AudioFrontierControlState previousState =
++                (*it)->m_audioFrontierControl.GetState();
++
++            if (previousState !=
++                AudioFrontierControlState::NO_FRONTIER)
++            {
++              CLog::Log(
++                  LOGDEBUG,
++                  "A6FRONTIER control-transition "
++                  "stream={} generation={} "
++                  "from={} to=NO_FRONTIER "
++                  "reason=frontier-unavailable",
++                  (*it)->m_id,
++                  currentGeneration,
++                  static_cast<int>(
++                      previousState));
++            }
++
++            (*it)->m_audioFrontierControl.Reset();
++
++            frontierControlErrorMs = 0.0;
++          }
++
++
++          CLog::Log(
++              LOGDEBUG,
++              "A6SYNC truehd rawErrorMs={:.6f} "
++              "delayMs={:.6f} syncState={} maxErrorMs={:.6f}",
++              legacyRawTrueHDError,
++              delay,
++              static_cast<int>((*it)->m_syncState),
++              maxError);
++
++
++          // A6_C2_FRONTIER_CONTROL_AUTHORITY
++          if (!frontierControlLocked)
++          {
++            (*it)->m_syncState =
++                CAESyncInfo::SYNC_INSYNC;
++
++            error = 0.0;
++          }
++          else
++          {
++            error =
++                frontierControlErrorMs;
++          }
++        }
+ 
+         if (error > maxError)
+         {
+@@ -2998,6 +3512,28 @@ bool CActiveAE::RunStages()
+     CSampleBuffer *out = NULL;
+     out = m_sinkBuffers->m_outputSamples.front();
+     m_sinkBuffers->m_outputSamples.pop_front();
++
++    // A6_AUDIO_SUBMISSION_HANDLE
++    //
++    // This is the final handoff from the ActiveAE engine to ActiveAESink.
++    // It is NOT yet proof of physical backend acceptance.
++    if (m_mode == MODE_RAW && out)
++    {
++      CLog::Log(
++          LOGDEBUG,
++          "AUDIOFRONTIER sink-handoff stream={} generation={} "
++          "sequence={} class={} pts={:.6f} offset={} "
++          "samples={} pauseBurstMs={}",
++          out->audioSubmissionStreamId,
++          out->audioSubmissionGeneration,
++          out->audioSubmissionSequence,
++          static_cast<unsigned int>(out->audioSubmissionClass),
++          static_cast<double>(out->timestamp),
++          out->pkt_start_offset,
++          out->pkt->nb_samples,
++          out->pkt->pause_burst_ms);
++    }
++
+     m_sink.m_dataPort.SendOutMessage(CSinkDataProtocol::SAMPLE,
+         &out, sizeof(CSampleBuffer*));
+     busy = true;
+@@ -3082,8 +3618,16 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+     CSampleBuffer *buf = stream->m_processingBuffers->m_outputSamples.front();
+     if (m_mode == MODE_RAW)
+     {
++      // A6_AUDIO_SUBMISSION_CLASS
++      //
++      // The old servo consumes an already-owned media operation and
++      // converts it into a mute/pause operation. Keep exact transport
++      // ownership, but it is no longer MEDIA presentation.
++      buf->audioSubmissionClass = 2; // SYNC_MUTE
++
+       buf->pkt->nb_samples = 0;
+-      buf->pkt->pause_burst_ms = stream->m_processingBuffers->m_inputFormat.m_streamInfo.GetDuration();
++      buf->pkt->pause_burst_ms =
++          stream->m_processingBuffers->m_inputFormat.m_streamInfo.GetDuration();
+     }
+     else
+     {
+@@ -3115,10 +3659,28 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+         ret->pkt->nb_samples = framesToDelay;
+         if (m_mode == MODE_RAW)
+         {
++          // A6_AUDIO_SUBMISSION_CLASS
++          //
++          // Synthetic servo mutations are still real physical transport
++          // operations. Give them exact identity, but never classify them
++          // as MEDIA.
++          // A6_BACKEND_REVOCATION_AUTHORITY
++          ret->audioSubmissionAuthority =
++              stream->m_audioSubmissionAuthority;
++          ret->audioSubmissionStreamId = stream->m_id;
++          ret->audioSubmissionGeneration =
++              stream->m_audioSubmissionAuthority->generation.load(
++                  std::memory_order_acquire);
++          ret->audioSubmissionSequence =
++              stream->m_nextAudioSubmissionSequence.fetch_add(
++                  1, std::memory_order_acq_rel);
++          ret->audioSubmissionClass = 3; // SYNC_ADJUST
++
+           ret->pkt->nb_samples = 0;
+           ret->pkt->pause_burst_ms = error;
+           if (error > stream->m_format.m_streamInfo.GetDuration())
+-            ret->pkt->pause_burst_ms = stream->m_format.m_streamInfo.GetDuration();
++            ret->pkt->pause_burst_ms =
++                stream->m_format.m_streamInfo.GetDuration();
+ 
+           stream->m_syncError.Correction(-ret->pkt->pause_burst_ms);
+           error -= ret->pkt->pause_burst_ms;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 60d4e05132..2ed1661cf4 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
++
+ #include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
+ 
+ #include "ActiveAESink.h"
+@@ -236,8 +238,61 @@ bool DataMessageReferencesStream(const Message& message, const CActiveAEStream*
+ class CEngineStats
+ {
+ public:
++  // A6_C1_PRESENTATION_FRONTIER
++  //
++  // A backend-qualified MEDIA tail.
++  //
++  // acceptedEndPtsMs is the logical media PTS at the end of the
++  // physically accepted IEC-carrier prefix.
++  //
++  // physicalDelay is copied at the same post-backend observation and
++  // continues to decay using AEDelayStatus::GetDelay().
++  struct AudioPresentationFrontier
++  {
++    bool valid{false};
++
++    std::uint64_t streamId{0};
++    std::uint64_t generation{0};
++    std::uint64_t sequence{0};
++
++    double acceptedEndPtsMs{0.0};
++    AEDelayStatus physicalDelay{};
++
++    unsigned int acceptedCarrierFrames{0};
++    unsigned int totalCarrierFrames{0};
++    unsigned int carrierRate{0};
++
++    double sourceDurationMs{0.0};
++  };
++
+   void Reset(unsigned int sampleRate, bool pcm);
+   void InvalidateSink();
++
++  // A6_DELAY_STATUS_VALIDITY
++  void InvalidateSinkDelay();
++
++  // A6_C1_PRESENTATION_FRONTIER_API
++  //
++  // Non-media physical output contaminates the MEDIA timeline mapping.
++  // Subsequent MEDIA carrier duration is observed until FIFO geometry
++  // proves the contaminant is behind the presentation head.
++  //
++  // A discontinuity waits for the receiver-owned physical DISCARD before
++  // allowing a new frontier to become authoritative.
++  void ConfirmAudioPresentationDiscard(bool discarded);
++
++  void ObserveAudioPresentationNonMedia();
++
++  void ObserveAudioPresentationMediaProgress(
++      double acceptedDurationMs,
++      const AEDelayStatus& physicalDelay);
++
++  bool PublishAudioPresentationFrontier(
++      const AudioPresentationFrontier& frontier);
++
++  bool GetAudioPresentationFrontier(
++      AudioPresentationFrontier& frontier);
++
+   void UpdateSinkDelay(const AEDelayStatus& status, int samples);
+   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
+   void GetDelay(AEDelayStatus& status);
+@@ -263,6 +318,18 @@ protected:
+   int m_bufferedSamples;
+   unsigned int m_sinkSampleRate;
+   AEDelayStatus m_sinkDelay;
++
++  // A6_C1_PRESENTATION_FRONTIER_STATE
++  AudioPresentationFrontier m_audioPresentationFrontier{};
++
++  bool m_audioPresentationContaminated{false};
++
++  double m_audioPresentationMediaAfterContaminationMs{0.0};
++
++  // Set synchronously by discontinuity invalidation and cleared only
++  // after receiver-owned sink DISCARD reports success.
++  bool m_audioPresentationAwaitingDiscard{false};
++
+   bool m_suspended;
+   AEAudioFormat m_sinkFormat;
+   bool m_sinkAvailable{false};
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 9feff2c558..996bc4b37a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -8,6 +8,9 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <cstdint>
++
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include <cmath>
+@@ -42,6 +45,18 @@ public:
+ 
+ class CActiveAEBufferPool;
+ 
++// A6_BACKEND_REVOCATION_AUTHORITY
++//
++// Lifetime-safe authority shared by the ActiveAE producer and any sink
++// operation that has already crossed the engine/sink queue boundary.
++//
++// Revocation is generation advancement. It is intentionally lock-free:
++// reset must never wait behind transport capacity or backend submission.
++struct AudioSubmissionAuthority
++{
++  std::atomic<std::uint64_t> generation{1};
++};
++
+ class CSampleBuffer
+ {
+ public:
+@@ -53,6 +68,49 @@ public:
+   CActiveAEBufferPool *pool = nullptr;
+   int64_t timestamp;
+   int pkt_start_offset = 0;
++
++  // A6_AUDIO_SUBMISSION_HANDLE
++  //
++  // Transport ownership identity. This is intentionally separate from
++  // source/decoder packet lineage. A submission handle identifies the exact
++  // ActiveAE working-buffer operation that currently owns these samples.
++  // A6_AUDIO_SUBMISSION_CLASS
++  //
++  // 0 = NONE
++  // 1 = MEDIA
++  // 2 = SYNC_MUTE
++  // 3 = SYNC_ADJUST
++  //
++  // streamId disambiguates independent ActiveAE stream domains.
++  //
++  // A6_BACKEND_REVOCATION_AUTHORITY
++  // Keep the authority alive even after the owning stream has revoked,
++  // flushed, or otherwise moved on.
++  std::shared_ptr<AudioSubmissionAuthority> audioSubmissionAuthority;
++  std::uint64_t audioSubmissionStreamId = 0;
++  std::uint64_t audioSubmissionGeneration = 0;
++  std::uint64_t audioSubmissionSequence = 0;
++  std::uint8_t audioSubmissionClass = 0;
++
++  // A6_C1_PRESENTATION_SOURCE_OWNERSHIP
++  //
++  // Logical-media timing carried by this exact submission operation.
++  //
++  // Source counts are transport units only.  For RAW passthrough they
++  // are encoded bytes, so they are qualification metadata and are never
++  // converted proportionally into presentation time.
++  bool audioPresentationHasPts = false;
++  double audioPresentationStartPtsMs = 0.0;
++  double audioPresentationDurationMs = 0.0;
++
++  unsigned int audioPresentationSourceOffset = 0;
++  unsigned int audioPresentationSourceFrames = 0;
++  unsigned int audioPresentationOwnedFrames = 0;
++
++  // True only when this working buffer owns the entire logical source
++  // submission beginning at source offset zero.
++  bool audioPresentationSourceComplete = false;
++
+   int refCount = 0;
+   double centerMixLevel;
+ };
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 4eaddca5e5..9a77ad2045 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -405,9 +405,99 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           return;
+ 
+         case CSinkControlProtocol::FLUSH:
++        {
++          // A6_PHYSICAL_DISCARD
++          //
++          // FLUSH means obsolete presentation, not natural completion.
+           ReturnBuffers();
++
++          // A6_DELAY_STATUS_VALIDITY
++          //
++          // Any FLUSH invalidates physical timing authority even when this
++          // control path was reached outside single-stream SFlushStream.
++          //
++          // A FLUSH can also arrive before CONFIGURE has bound CEngineStats.
++          // In that lifecycle state there is no published sink timing to
++          // invalidate. Never dereference the intentionally-null m_stats.
++          if (m_stats)
++          {
++            m_stats->InvalidateSinkDelay();
++          }
++          else
++          {
++            CLog::Log(
++                LOGDEBUG,
++                "AUDIOFRONTIER timing-invalidate-skipped "
++                "reason=no-stats lifecycle=pre-configure");
++          }
++
++          bool discarded = true;
++
++          bool beforeValid = false;
++          bool afterValid = false;
++
++          double beforeDelayMs = 0.0;
++          double afterDelayMs = 0.0;
++
++          const char* sinkName = "none";
++
++          if (m_sink)
++          {
++            sinkName = m_sink->GetName();
++
++            AEDelayStatus beforeStatus;
++            m_sink->GetDelay(beforeStatus);
++
++            beforeValid =
++                beforeStatus.IsValid();
++
++            if (beforeValid)
++            {
++              beforeDelayMs =
++                  beforeStatus.GetDelay() *
++                  1000.0;
++            }
++
++            discarded =
++                m_sink->Discard();
++
++            AEDelayStatus afterStatus;
++            m_sink->GetDelay(afterStatus);
++
++            afterValid =
++                afterStatus.IsValid();
++
++            if (afterValid)
++            {
++              afterDelayMs =
++                  afterStatus.GetDelay() *
++                  1000.0;
++            }
++          }
++
++          // A6_C1_FRONTIER_DISCARD_BARRIER
++          //
++          // SFlushStream revoked the logical generation first.  Only this
++          // receiver-owned physical completion may reopen frontier
++          // acquisition for the new generation.
++          if (m_stats)
++            m_stats->ConfirmAudioPresentationDiscard(discarded);
++
++          CLog::Log(
++              LOGDEBUG,
++              "AUDIOFRONTIER physical-discard sink={} result={} "
++              "beforeValid={} beforeDelayMs={:.6f} "
++              "afterValid={} afterDelayMs={:.6f}",
++              sinkName,
++              discarded,
++              beforeValid,
++              beforeDelayMs,
++              afterValid,
++              afterDelayMs);
++
+           msg->Reply(CSinkControlProtocol::ACC);
+           return;
++        }
+ 
+         case CSinkControlProtocol::APPFOCUSED:
+           m_extAppFocused = *(bool*)msg->data;
+@@ -1222,9 +1312,80 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+ 
+   int framesOrPackets;
+ 
++  // A6_BACKEND_REVOCATION_AUTHORITY
++  //
++  // NONE is sink-internal silence/keepalive and has no stream authority.
++  // MEDIA/SYNC_MUTE/SYNC_ADJUST are exact stream-owned transport work.
++  const bool streamOwnedSubmission =
++      samples &&
++      samples->audioSubmissionClass >= 1 &&
++      samples->audioSubmissionClass <= 3;
++
+   while (frames > 0)
+   {
+     maxFrames = std::min(frames, m_sinkFormat.m_frames);
++
++    // Revalidate directly at the physical side-effect boundary.
++    //
++    // Never acquire a lease/mutex around AddPackets(): revocation must not
++    // wait for the backend. A revoked operation simply loses permission to
++    // issue another physical write.
++    if (streamOwnedSubmission)
++    {
++      const auto authority = samples->audioSubmissionAuthority;
++
++      if (!authority)
++      {
++        m_sink->GetDelay(status);
++
++        // A6_DELAY_STATUS_VALIDITY
++        // Rejected transport has no presentation timing authority.
++        status.Invalidate();
++
++        if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
++          m_stats->UpdateSinkDelay(status, samples->pool ? 1 : 0);
++
++        CLog::Log(
++            LOGDEBUG,
++            "AUDIOFRONTIER backend-rejected stream={} generation={} "
++            "sequence={} class={} reason=missing-authority",
++            samples->audioSubmissionStreamId,
++            samples->audioSubmissionGeneration,
++            samples->audioSubmissionSequence,
++            static_cast<unsigned int>(samples->audioSubmissionClass));
++
++        return status.delay * 1000;
++      }
++
++      const std::uint64_t currentGeneration =
++          authority->generation.load(std::memory_order_acquire);
++
++      if (currentGeneration != samples->audioSubmissionGeneration)
++      {
++        m_sink->GetDelay(status);
++
++        // A6_DELAY_STATUS_VALIDITY
++        // Rejected transport has no presentation timing authority.
++        status.Invalidate();
++
++        if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
++          m_stats->UpdateSinkDelay(status, samples->pool ? 1 : 0);
++
++        CLog::Log(
++            LOGDEBUG,
++            "AUDIOFRONTIER backend-rejected stream={} generation={} "
++            "sequence={} class={} reason=revoked-before-write "
++            "currentGeneration={}",
++            samples->audioSubmissionStreamId,
++            samples->audioSubmissionGeneration,
++            samples->audioSubmissionSequence,
++            static_cast<unsigned int>(samples->audioSubmissionClass),
++            currentGeneration);
++
++        return status.delay * 1000;
++      }
++    }
++
+     written = m_sink->AddPackets(buffer, maxFrames, totalFrames - frames);
+     if (written == 0)
+     {
+@@ -1260,6 +1421,291 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+ 
+     m_sink->GetDelay(status);
+ 
++    // A6_AUDIO_SUBMISSION_CLASS
++    // A6_BACKEND_REVOCATION_AUTHORITY
++    //
++    // Post-IEC physical-backend completion evidence.
++    if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && samples)
++    {
++      const unsigned int acceptedTotal = totalFrames - frames;
++
++      bool stillAuthoritative = true;
++      std::uint64_t currentGeneration =
++          samples->audioSubmissionGeneration;
++
++      if (streamOwnedSubmission)
++      {
++        const auto authority = samples->audioSubmissionAuthority;
++
++        if (!authority)
++        {
++          stillAuthoritative = false;
++          currentGeneration = 0;
++        }
++        else
++        {
++          currentGeneration =
++              authority->generation.load(std::memory_order_acquire);
++
++          stillAuthoritative =
++              currentGeneration ==
++              samples->audioSubmissionGeneration;
++        }
++      }
++
++      if (streamOwnedSubmission && !stillAuthoritative)
++      {
++        // Revocation raced the backend call itself.
++        //
++        // Physical completion is recorded, but this operation has NO
++        // presentation authority and A6.4C must never consume it.
++        CLog::Log(
++            LOGDEBUG,
++            "AUDIOFRONTIER backend-completed-revoked "
++            "stream={} generation={} sequence={} class={} "
++            "currentGeneration={} sourceSamples={} packedFrames={} "
++            "written={} acceptedTotal={} remaining={} "
++            "sinkDelayMs={:.6f} iecPacked={} timingValid={}",
++            samples->audioSubmissionStreamId,
++            samples->audioSubmissionGeneration,
++            samples->audioSubmissionSequence,
++            static_cast<unsigned int>(samples->audioSubmissionClass),
++            currentGeneration,
++            samples->pkt->nb_samples,
++            totalFrames,
++            written,
++            acceptedTotal,
++            frames,
++            status.GetDelay() * 1000.0,
++            m_needIecPack,
++            status.IsValid());
++
++        // A6_DELAY_STATUS_VALIDITY
++        //
++        // Completion happened physically but the generation was revoked.
++        // Preserve buffer accounting only.
++        status.Invalidate();
++      }
++      else
++      {
++        // A6_C1_BACKEND_PRESENTATION_FRONTIER
++        //
++        // This is the first point where all required facts can coexist:
++        //
++        //   logical MEDIA source anchor
++        //   generation-qualified submission owner
++        //   post-IEC carrier geometry
++        //   positive backend acceptance
++        //   valid physical sink timing
++        //
++        // Synthetic output never publishes MEDIA presentation authority.
++        if (m_stats)
++        {
++          const bool isMedia =
++              samples->audioSubmissionClass == 1;
++
++          const bool isTrueHD =
++              m_sinkFormat.m_streamInfo.m_type ==
++                  CAEStreamInfo::STREAM_TYPE_TRUEHD;
++
++          if (!isMedia)
++          {
++            m_stats->ObserveAudioPresentationNonMedia();
++
++            CLog::Log(
++                LOGDEBUG,
++                "A6FRONTIER contaminate stream={} generation={} "
++                "sequence={} class={} written={} packedFrames={}",
++                samples->audioSubmissionStreamId,
++                samples->audioSubmissionGeneration,
++                samples->audioSubmissionSequence,
++                static_cast<unsigned int>(
++                    samples->audioSubmissionClass),
++                written,
++                totalFrames);
++          }
++          else if (isTrueHD &&
++                   m_needIecPack &&
++                   m_sinkFormat.m_sampleRate > 0)
++          {
++            const unsigned int carrierRate =
++                m_sinkFormat.m_sampleRate;
++
++            const double acceptedMediaDurationMs =
++                static_cast<double>(written) *
++                1000.0 /
++                static_cast<double>(carrierRate);
++
++            m_stats->ObserveAudioPresentationMediaProgress(
++                acceptedMediaDurationMs,
++                status);
++
++            const double carrierDurationMs =
++                static_cast<double>(totalFrames) *
++                1000.0 /
++                static_cast<double>(carrierRate);
++
++            const double sourceDurationMs =
++                samples->audioPresentationDurationMs;
++
++            const double onePercentDuration =
++                sourceDurationMs * 0.01;
++
++            const double durationToleranceMs =
++                onePercentDuration > 0.25
++                    ? onePercentDuration
++                    : 0.25;
++
++            const bool durationMatchesCarrier =
++                sourceDurationMs > 0.0 &&
++                carrierDurationMs + durationToleranceMs >=
++                    sourceDurationMs &&
++                sourceDurationMs + durationToleranceMs >=
++                    carrierDurationMs;
++
++            const bool sourceQualified =
++                samples->audioPresentationHasPts &&
++                samples->audioPresentationSourceComplete &&
++                samples->audioPresentationSourceOffset == 0 &&
++                samples->audioPresentationSourceFrames > 0 &&
++                samples->audioPresentationOwnedFrames ==
++                    samples->audioPresentationSourceFrames;
++
++            const bool geometryQualified =
++                totalFrames > 0 &&
++                acceptedTotal > 0 &&
++                acceptedTotal <= totalFrames &&
++                durationMatchesCarrier;
++
++            const bool candidateQualified =
++                sourceQualified &&
++                geometryQualified &&
++                status.IsValid();
++
++            if (candidateQualified)
++            {
++              CEngineStats::AudioPresentationFrontier frontier;
++
++              frontier.valid = true;
++
++              frontier.streamId =
++                  samples->audioSubmissionStreamId;
++
++              frontier.generation =
++                  samples->audioSubmissionGeneration;
++
++              frontier.sequence =
++                  samples->audioSubmissionSequence;
++
++              frontier.acceptedCarrierFrames =
++                  acceptedTotal;
++
++              frontier.totalCarrierFrames =
++                  totalFrames;
++
++              frontier.carrierRate =
++                  carrierRate;
++
++              frontier.sourceDurationMs =
++                  sourceDurationMs;
++
++              // Authoritative physical progression:
++              //
++              // Never derive TrueHD time from encoded RAW byte count.
++              // acceptedTotal is the physically accepted IEC carrier prefix.
++              frontier.acceptedEndPtsMs =
++                  samples->audioPresentationStartPtsMs +
++                  static_cast<double>(acceptedTotal) *
++                      1000.0 /
++                      static_cast<double>(carrierRate);
++
++              frontier.physicalDelay =
++                  status;
++
++              const bool published =
++                  m_stats->PublishAudioPresentationFrontier(
++                      frontier);
++
++              const double physicalDelayMs =
++                  status.GetDelay() * 1000.0;
++
++              const double playingPtsMs =
++                  frontier.acceptedEndPtsMs -
++                  physicalDelayMs;
++
++              CLog::Log(
++                  LOGDEBUG,
++                  "A6FRONTIER publish stream={} generation={} "
++                  "sequence={} published={} "
++                  "acceptedCarrier={} totalCarrier={} rate={} "
++                  "sourcePtsMs={:.6f} sourceDurationMs={:.6f} "
++                  "acceptedEndPtsMs={:.6f} physicalDelayMs={:.6f} "
++                  "playingPtsMs={:.6f}",
++                  frontier.streamId,
++                  frontier.generation,
++                  frontier.sequence,
++                  published,
++                  frontier.acceptedCarrierFrames,
++                  frontier.totalCarrierFrames,
++                  frontier.carrierRate,
++                  samples->audioPresentationStartPtsMs,
++                  frontier.sourceDurationMs,
++                  frontier.acceptedEndPtsMs,
++                  physicalDelayMs,
++                  playingPtsMs);
++            }
++            else
++            {
++              CLog::Log(
++                  LOGDEBUG,
++                  "A6FRONTIER candidate-unavailable "
++                  "stream={} generation={} sequence={} "
++                  "hasPts={} sourceComplete={} sourceOffset={} "
++                  "sourceFrames={} ownedFrames={} "
++                  "sourceDurationMs={:.6f} "
++                  "carrierDurationMs={:.6f} "
++                  "durationMatch={} timingValid={} "
++                  "acceptedCarrier={} totalCarrier={} rate={}",
++                  samples->audioSubmissionStreamId,
++                  samples->audioSubmissionGeneration,
++                  samples->audioSubmissionSequence,
++                  samples->audioPresentationHasPts,
++                  samples->audioPresentationSourceComplete,
++                  samples->audioPresentationSourceOffset,
++                  samples->audioPresentationSourceFrames,
++                  samples->audioPresentationOwnedFrames,
++                  sourceDurationMs,
++                  carrierDurationMs,
++                  durationMatchesCarrier,
++                  status.IsValid(),
++                  acceptedTotal,
++                  totalFrames,
++                  carrierRate);
++            }
++          }
++        }
++
++        CLog::Log(
++            LOGDEBUG,
++            "AUDIOFRONTIER backend-accepted stream={} generation={} "
++            "sequence={} class={} sourceSamples={} packedFrames={} "
++            "written={} acceptedTotal={} remaining={} "
++            "sinkDelayMs={:.6f} iecPacked={} timingValid={}",
++            samples->audioSubmissionStreamId,
++            samples->audioSubmissionGeneration,
++            samples->audioSubmissionSequence,
++            static_cast<unsigned int>(samples->audioSubmissionClass),
++            samples->pkt->nb_samples,
++            totalFrames,
++            written,
++            acceptedTotal,
++            frames,
++            status.GetDelay() * 1000.0,
++            m_needIecPack,
++            status.IsValid());
++      }
++    }
++
+     if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+       m_stats->UpdateSinkDelay(status, samples->pool ? written : 0);
+   }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index 971067c94e..1b4c725edd 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -328,6 +328,69 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
+         m_lastPts = pts;
+         m_currentBuffer->timestamp = pts;
+         m_currentBuffer->pkt_start_offset = m_currentBuffer->pkt->nb_samples;
++
++        // A6_AUDIO_SUBMISSION_HANDLE
++        //
++        // Allocate transport identity exactly when this working buffer first
++        // acquires sample ownership. Do not overwrite an existing owner if a
++        // later AddData operation appends to the same buffer.
++        if (m_currentBuffer->audioSubmissionGeneration == 0)
++        {
++          // A6_AUDIO_SUBMISSION_CLASS
++          // A6_BACKEND_REVOCATION_AUTHORITY
++          m_currentBuffer->audioSubmissionAuthority =
++              m_audioSubmissionAuthority;
++          m_currentBuffer->audioSubmissionStreamId = m_id;
++          m_currentBuffer->audioSubmissionGeneration =
++              m_audioSubmissionAuthority->generation.load(
++                  std::memory_order_acquire);
++          m_currentBuffer->audioSubmissionSequence =
++              m_nextAudioSubmissionSequence.fetch_add(
++                  1, std::memory_order_acq_rel);
++          m_currentBuffer->audioSubmissionClass = 1; // MEDIA
++
++          // A6_C1_PRESENTATION_SOURCE_STAMP
++          //
++          // This source contract belongs to the exact submission handle.
++          // A later append may never overwrite the original owner.
++          m_currentBuffer->audioPresentationHasPts =
++              extData && extData->hasPresentationPts;
++
++          m_currentBuffer->audioPresentationStartPtsMs =
++              m_currentBuffer->audioPresentationHasPts
++                  ? extData->presentationPtsMs
++                  : 0.0;
++
++          m_currentBuffer->audioPresentationDurationMs =
++              extData
++                  ? extData->presentationDurationMs
++                  : 0.0;
++
++          m_currentBuffer->audioPresentationSourceOffset =
++              extData
++                  ? extData->presentationSourceOffset
++                  : 0;
++
++          m_currentBuffer->audioPresentationSourceFrames =
++              extData
++                  ? extData->presentationSourceFrames
++                  : 0;
++
++          m_currentBuffer->audioPresentationOwnedFrames =
++              static_cast<unsigned int>(minFrames);
++
++          // RAW source units are encoded transport bytes.  They have no
++          // linear time meaning.  C1 therefore qualifies a source anchor
++          // only when the complete logical RAW submission was copied into
++          // this working buffer in one ownership operation from offset 0.
++          m_currentBuffer->audioPresentationSourceComplete =
++              m_format.m_dataFormat == AE_FMT_RAW &&
++              extData &&
++              extData->presentationSourceOffset == 0 &&
++              extData->presentationSourceFrames > 0 &&
++              static_cast<unsigned int>(minFrames) ==
++                  extData->presentationSourceFrames;
++        }
+       }
+ 
+       for (int i=0; i<planes; i++)
+@@ -373,6 +436,24 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
+       {
+         m_currentBuffer = *((CSampleBuffer**)msg->data);
+         m_currentBuffer->timestamp = 0;
++
++        // A6_AUDIO_SUBMISSION_HANDLE
++        // Free buffers carry no presentation authority.
++        m_currentBuffer->audioSubmissionAuthority.reset();
++        m_currentBuffer->audioSubmissionStreamId = 0;
++        m_currentBuffer->audioSubmissionGeneration = 0;
++        m_currentBuffer->audioSubmissionSequence = 0;
++        m_currentBuffer->audioSubmissionClass = 0; // NONE
++
++        // A6_C1_PRESENTATION_SOURCE_CLEAR
++        m_currentBuffer->audioPresentationHasPts = false;
++        m_currentBuffer->audioPresentationStartPtsMs = 0.0;
++        m_currentBuffer->audioPresentationDurationMs = 0.0;
++        m_currentBuffer->audioPresentationSourceOffset = 0;
++        m_currentBuffer->audioPresentationSourceFrames = 0;
++        m_currentBuffer->audioPresentationOwnedFrames = 0;
++        m_currentBuffer->audioPresentationSourceComplete = false;
++
+         m_currentBuffer->pkt->nb_samples = 0;
+         m_currentBuffer->pkt->pause_burst_ms = 0;
+         msg->Release();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 4ead6e193e..06ae2394f9 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -8,6 +8,9 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
++#include <cmath>
++
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
+ #include "cores/AudioEngine/Interfaces/AEStream.h"
+@@ -92,6 +95,321 @@ protected:
+   XbmcThreads::EndTime<> m_timer;
+ };
+ 
++
++// A6_C2B_FRONTIER_POLICY
++//
++// Deterministic TrueHD synchronization authority.
++//
++// NO_FRONTIER:
++//   no correction.
++//
++// ACQUIRING:
++//   establish current-generation timeline relationship;
++//   no correction.
++//
++// LOCKED:
++//   correct only drift from the acquired relationship.
++//
++// A discontinuity returns to ACQUIRING instead of becoming a packet shove.
++enum class AudioFrontierControlState : std::uint8_t
++{
++  NO_FRONTIER = 0,
++  ACQUIRING = 1,
++  LOCKED = 2,
++};
++
++enum class AudioFrontierControlTransition : std::uint8_t
++{
++  NONE = 0,
++  NEW_FRONTIER,
++  ACQUIRE_RESTART,
++  LOCKED,
++  DISCONTINUITY,
++};
++
++struct AudioFrontierControlDecision
++{
++  AudioFrontierControlState previousState{
++      AudioFrontierControlState::NO_FRONTIER};
++
++  AudioFrontierControlState state{
++      AudioFrontierControlState::NO_FRONTIER};
++
++  AudioFrontierControlTransition transition{
++      AudioFrontierControlTransition::NONE};
++
++  bool locked{false};
++
++  unsigned int acquireCount{0};
++
++  double baselineMs{0.0};
++  double stepMs{0.0};
++  double driftMs{0.0};
++  double controlErrorMs{0.0};
++};
++
++class AudioFrontierControlPolicy
++{
++public:
++  static constexpr unsigned int ACQUIRE_SAMPLES = 4;
++
++  static constexpr double ACQUIRE_MAX_STEP_MS = 8.0;
++  static constexpr double LOCK_MAX_STEP_MS = 8.0;
++  static constexpr double MAX_CONTINUOUS_DRIFT_MS = 80.0;
++
++  void Reset()
++  {
++    m_state = AudioFrontierControlState::NO_FRONTIER;
++
++    m_generation = 0;
++    m_sequence = 0;
++
++    m_acquireCount = 0;
++    m_acquireSumMs = 0.0;
++
++    m_lockBaselineMs = 0.0;
++
++    m_lastErrorMs = 0.0;
++    m_haveLastError = false;
++  }
++
++  AudioFrontierControlState GetState() const
++  {
++    return m_state;
++  }
++
++  std::uint64_t GetGeneration() const
++  {
++    return m_generation;
++  }
++
++  std::uint64_t GetSequence() const
++  {
++    return m_sequence;
++  }
++
++  unsigned int GetAcquireCount() const
++  {
++    return m_acquireCount;
++  }
++
++  double GetBaselineMs() const
++  {
++    return m_lockBaselineMs;
++  }
++
++  AudioFrontierControlDecision Observe(
++      std::uint64_t generation,
++      std::uint64_t sequence,
++      double frontierErrorMs)
++  {
++    AudioFrontierControlDecision decision;
++
++    decision.previousState = m_state;
++
++    double stepMs = 0.0;
++    double driftMs = 0.0;
++    double controlErrorMs = 0.0;
++
++
++    // ---------------------------------------------------------------
++    // NO_FRONTIER / generation change
++    // ---------------------------------------------------------------
++
++    if (m_state == AudioFrontierControlState::NO_FRONTIER ||
++        m_generation != generation)
++    {
++      m_state =
++          AudioFrontierControlState::ACQUIRING;
++
++      m_generation = generation;
++      m_sequence = sequence;
++
++      m_acquireCount = 1;
++      m_acquireSumMs = frontierErrorMs;
++
++      m_lockBaselineMs = 0.0;
++
++      m_lastErrorMs = frontierErrorMs;
++      m_haveLastError = true;
++
++      decision.transition =
++          AudioFrontierControlTransition::NEW_FRONTIER;
++    }
++
++
++    // ---------------------------------------------------------------
++    // ACQUIRING
++    // ---------------------------------------------------------------
++
++    else if (m_state ==
++             AudioFrontierControlState::ACQUIRING)
++    {
++      if (m_haveLastError)
++      {
++        stepMs =
++            std::abs(
++                frontierErrorMs -
++                m_lastErrorMs);
++      }
++
++      if (!m_haveLastError ||
++          stepMs <= ACQUIRE_MAX_STEP_MS)
++      {
++        ++m_acquireCount;
++
++        m_acquireSumMs +=
++            frontierErrorMs;
++      }
++      else
++      {
++        m_acquireCount = 1;
++
++        m_acquireSumMs =
++            frontierErrorMs;
++
++        decision.transition =
++            AudioFrontierControlTransition::ACQUIRE_RESTART;
++      }
++
++      m_lastErrorMs =
++          frontierErrorMs;
++
++      m_haveLastError =
++          true;
++
++      m_sequence =
++          sequence;
++
++      if (m_acquireCount >= ACQUIRE_SAMPLES)
++      {
++        m_lockBaselineMs =
++            m_acquireSumMs /
++            static_cast<double>(
++                m_acquireCount);
++
++        m_state =
++            AudioFrontierControlState::LOCKED;
++
++        driftMs =
++            frontierErrorMs -
++            m_lockBaselineMs;
++
++        controlErrorMs =
++            driftMs;
++
++        decision.transition =
++            AudioFrontierControlTransition::LOCKED;
++      }
++    }
++
++
++    // ---------------------------------------------------------------
++    // LOCKED
++    // ---------------------------------------------------------------
++
++    else
++    {
++      stepMs =
++          std::abs(
++              frontierErrorMs -
++              m_lastErrorMs);
++
++      driftMs =
++          frontierErrorMs -
++          m_lockBaselineMs;
++
++      const bool discontinuity =
++          stepMs > LOCK_MAX_STEP_MS ||
++          std::abs(driftMs) >
++              MAX_CONTINUOUS_DRIFT_MS;
++
++      if (discontinuity)
++      {
++        m_state =
++            AudioFrontierControlState::ACQUIRING;
++
++        m_acquireCount = 1;
++
++        m_acquireSumMs =
++            frontierErrorMs;
++
++        m_lockBaselineMs = 0.0;
++
++        m_lastErrorMs =
++            frontierErrorMs;
++
++        m_haveLastError =
++            true;
++
++        m_sequence =
++            sequence;
++
++        controlErrorMs = 0.0;
++
++        decision.transition =
++            AudioFrontierControlTransition::DISCONTINUITY;
++      }
++      else
++      {
++        controlErrorMs =
++            driftMs;
++
++        m_lastErrorMs =
++            frontierErrorMs;
++
++        m_sequence =
++            sequence;
++      }
++    }
++
++
++    decision.state =
++        m_state;
++
++    decision.locked =
++        m_state ==
++        AudioFrontierControlState::LOCKED;
++
++    decision.acquireCount =
++        m_acquireCount;
++
++    decision.baselineMs =
++        m_lockBaselineMs;
++
++    decision.stepMs =
++        stepMs;
++
++    decision.driftMs =
++        driftMs;
++
++    // Hard invariant:
++    // no correction before LOCKED.
++    decision.controlErrorMs =
++        decision.locked
++            ? controlErrorMs
++            : 0.0;
++
++    return decision;
++  }
++
++private:
++  AudioFrontierControlState m_state{
++      AudioFrontierControlState::NO_FRONTIER};
++
++  std::uint64_t m_generation{0};
++  std::uint64_t m_sequence{0};
++
++  unsigned int m_acquireCount{0};
++
++  double m_acquireSumMs{0.0};
++  double m_lockBaselineMs{0.0};
++
++  double m_lastErrorMs{0.0};
++
++  bool m_haveLastError{false};
++};
++
+ class CActiveAEStreamBuffers
+ {
+ public:
+@@ -250,6 +568,25 @@ protected:
+   IAEStream::DataReadinessHandle m_dataReadiness{
+       std::make_shared<IAEStream::DataReadiness>()};
+ 
++  // A6_AUDIO_SUBMISSION_HANDLE
++  //
++  // Independent transport identity.
++  //
++  // generation:
++  //   revocation authority; incremented before flush work.
++  //
++  // sequence:
++  //   exact ActiveAE working-buffer operation within that generation.
++  // A6_BACKEND_REVOCATION_AUTHORITY
++  std::shared_ptr<AudioSubmissionAuthority> m_audioSubmissionAuthority{
++      std::make_shared<AudioSubmissionAuthority>()};
++
++  std::atomic<std::uint64_t> m_nextAudioSubmissionSequence{1};
++
++  // Diagnostic suppression only. Engine-thread owned.
++  std::uint64_t m_lastLoggedSyncSubmissionGeneration{0};
++  std::uint64_t m_lastLoggedSyncSubmissionSequence{0};
++
+   CEvent m_inMsgEvent;
+   bool m_drain;
+   bool m_paused;
+@@ -274,6 +611,11 @@ protected:
+   CSyncError m_syncError;
+   double m_lastSyncError;
+   CAESyncInfo::AESyncState m_syncState;
++
++  // A6_C2_FRONTIER_CONTROL_STATE
++  AudioFrontierControlPolicy m_audioFrontierControl{};
++
++
+ };
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AESink.h b/xbmc/cores/AudioEngine/Interfaces/AESink.h
+index 5637c691e3..fb51d27273 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AESink.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AESink.h
+@@ -67,6 +67,18 @@ public:
+   */
+   virtual void GetDelay(AEDelayStatus& status) = 0;
+ 
++  /*
++    A6_PHYSICAL_DISCARD
++
++    Discard queued physical output without draining obsolete audio.
++
++    This operation is for discontinuities such as seek/reset/stop where
++    already queued presentation no longer owns the current timeline.
++
++    Return true only when the backend performed the discard.
++   */
++  virtual bool Discard() { return false; }
++
+   /*
+     Drain the sink
+    */
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AEStream.h b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+index e29ecd65b2..09154cd115 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AEStream.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+@@ -67,6 +67,23 @@ public:
+   struct ExtData
+   {
+     double pts = 0;
++
++    // A6_C1_PRESENTATION_SOURCE_ANCHOR
++    //
++    // Explicit logical-media timing contract.
++    //
++    // pts above is legacy ActiveAE timing and deliberately remains
++    // unchanged.  These fields are independent frontier metadata.
++    //
++    // Source units are the units accepted by IAEStream.  For RAW
++    // passthrough those units are encoded bytes and MUST NOT be
++    // interpreted as time.
++    bool hasPresentationPts = false;
++    double presentationPtsMs = 0.0;
++    double presentationDurationMs = 0.0;
++    unsigned int presentationSourceOffset = 0;
++    unsigned int presentationSourceFrames = 0;
++
+     bool hasDownmix = false;
+     double centerMixLevel = 1;
+   };
+diff --git a/xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.cpp b/xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.cpp
+index 82e3210ee5..370dab5c13 100644
+--- a/xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.cpp
+@@ -27,6 +27,8 @@
+ #include <spa/param/audio/raw.h>
+ #include <spa/pod/builder.h>
+ #include <spa/utils/result.h>
++#include <cmath>
++#include <limits>
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -223,24 +225,57 @@ std::vector<CAEStreamInfo::DataType> PWIEC958CodecToAEStreamInfoDataTypeList(
+   return {};
+ }
+ 
+-std::chrono::duration<double, std::ratio<1>> PWTimeToAEDelay(const pw_time& time,
+-                                                             const uint32_t& samplerate)
++// A6_DELAY_STATUS_VALIDITY
++std::chrono::duration<double, std::ratio<1>> PWTimeToAEDelay(
++    const pw_time& time,
++    const uint32_t& samplerate,
++    const uint64_t nowNsec)
+ {
+-  const auto now = std::chrono::steady_clock::now();
+-
+-  const int64_t diff = now.time_since_epoch().count() - time.now;
+-  const int64_t elapsed = (time.rate.denom * diff) / (time.rate.num * SPA_NSEC_PER_SEC);
+-
+-  const double fraction = static_cast<double>(time.rate.num) / time.rate.denom;
+-
+-  const auto delay = std::chrono::duration<double, std::ratio<1>>(
+-      (time.buffered * fraction) + ((time.delay - elapsed) * fraction) +
+-      (static_cast<double>(time.queued) / samplerate));
+-
+-  return delay;
++  // pw_time.now and pw_stream_get_nsec() share PipeWire's clock domain.
++  const double diffNsec =
++      static_cast<double>(
++          nowNsec - static_cast<uint64_t>(time.now));
++
++  // Use floating point for the intermediate calculation so
++  // rate.denom * diff cannot overflow int64_t before division.
++  const double elapsed =
++      (static_cast<double>(time.rate.denom) * diffNsec) /
++      (static_cast<double>(time.rate.num) *
++       static_cast<double>(SPA_NSEC_PER_SEC));
++
++  const double fraction =
++      static_cast<double>(time.rate.num) /
++      static_cast<double>(time.rate.denom);
++
++  // PipeWire permits negative graph delay; playback may clamp it to zero.
++  const double remainingGraphTicks =
++      std::max(
++          0.0,
++          static_cast<double>(time.delay) - elapsed);
++
++  const double bufferedSeconds =
++      static_cast<double>(time.buffered) /
++      static_cast<double>(samplerate);
++
++  const double queuedSeconds =
++      static_cast<double>(time.queued) /
++      static_cast<double>(samplerate);
++
++  const double graphSeconds =
++      remainingGraphTicks * fraction;
++
++  return std::chrono::duration<double, std::ratio<1>>(
++      bufferedSeconds +
++      queuedSeconds +
++      graphSeconds);
+ }
+ 
+-constexpr std::chrono::duration<double, std::ratio<1>> DEFAULT_BUFFER_DURATION = 0.100s;
++// A6_PIPEWIRE_DEMAND_BUFFER
++// Keep physical backend capacity small and demand-driven. Two periods
++// remain for normal PipeWire scheduling, but total nominal inventory
++// is reduced from 100ms to 50ms.
++constexpr std::chrono::duration<double, std::ratio<1>>
++    DEFAULT_BUFFER_DURATION = 0.050s;
+ constexpr unsigned int DEFAULT_NUM_PERIODS = 2;
+ 
+ } // namespace
+@@ -787,27 +822,181 @@ unsigned int CAESinkPipewire::AddPackets(uint8_t** data,
+ 
+ void CAESinkPipewire::GetDelay(AEDelayStatus& status)
+ {
++  // A6_DELAY_STATUS_VALIDITY
++  //
++  // Every query begins with NO TIMING FACT.
++  // SetDelay() below is the sole publication point.
++  status.Invalidate();
++
++  if (!m_stream)
++    return;
++
+   auto& loop = pipewire->GetThreadLoop();
+ 
+   PIPEWIRE::CLoopLockGuard lock(loop);
+ 
+-  pw_stream_state state = m_stream->GetState();
++  if (m_stream->GetState() != PW_STREAM_STATE_STREAMING)
++    return;
++
++  pw_time time{};
++
++  const int timeResult =
++      m_stream->GetTime(time);
++
++  if (timeResult < 0)
++    return;
++
++  if (m_format.m_sampleRate == 0 ||
++      time.rate.num == 0 ||
++      time.rate.denom == 0)
++  {
++    CLog::Log(
++        LOGDEBUG,
++        "AUDIOFRONTIER pipewire-delay-unavailable "
++        "reason=invalid-rate sampleRate={} rate={}/{}",
++        m_format.m_sampleRate,
++        time.rate.num,
++        time.rate.denom);
++
++    return;
++  }
++
++  // A6_PIPEWIRE_WRAPPED_FRAME_VALIDITY
++  //
++  // PipeWire exposes queued/buffered as uint64_t, but upstream stream
++  // position accounting passes queued through a signed int64_t before
++  // publishing it into pw_time. A negative signed value therefore appears
++  // in the upper half of uint64_t after conversion.
++  //
++  // Such a value cannot represent authoritative playback inventory.
++  constexpr uint64_t MAX_SIGNED_FRAME_VALUE =
++      static_cast<uint64_t>(
++          std::numeric_limits<int64_t>::max());
++
++  if (time.buffered > MAX_SIGNED_FRAME_VALUE ||
++      time.queued > MAX_SIGNED_FRAME_VALUE)
++  {
++    CLog::Log(
++        LOGDEBUG,
++        "AUDIOFRONTIER pipewire-delay-unavailable "
++        "reason=wrapped-frame-field buffered={} queued={}",
++        time.buffered,
++        time.queued);
++
++    return;
++  }
++
++  // The two stream-domain terms must also be representable together
++  // without crossing the signed accounting boundary.
++  if (time.buffered >
++      MAX_SIGNED_FRAME_VALUE - time.queued)
++  {
++    CLog::Log(
++        LOGDEBUG,
++        "AUDIOFRONTIER pipewire-delay-unavailable "
++        "reason=wrapped-frame-sum buffered={} queued={}",
++        time.buffered,
++        time.queued);
++
++    return;
++  }
++
++  const uint64_t nowNsec =
++      m_stream->GetNsec();
+ 
+-  pw_time time = m_stream->GetTime();
++  if (time.now <= 0 ||
++      nowNsec < static_cast<uint64_t>(time.now))
++  {
++    CLog::Log(
++        LOGDEBUG,
++        "AUDIOFRONTIER pipewire-delay-unavailable "
++        "reason=invalid-clock nowNsec={} snapshotNow={}",
++        nowNsec,
++        time.now);
+ 
+-  if (state != PW_STREAM_STATE_STREAMING)
+     return;
++  }
++
++  pw_buffer* buffer =
++      m_stream->PeekBuffer();
+ 
+-  pw_buffer* buffer = m_stream->PeekBuffer();
+   if (buffer)
++  {
++    if (buffer->size >
++        MAX_SIGNED_FRAME_VALUE - time.queued)
++    {
++      CLog::Log(
++          LOGDEBUG,
++          "AUDIOFRONTIER pipewire-delay-unavailable "
++          "reason=wrapped-local-queue queued={} localBuffer={}",
++          time.queued,
++          buffer->size);
++
++      return;
++    }
++
+     time.queued += buffer->size;
+ 
++    // Keep this assertion explicit even though the guarded addition above
++    // already guarantees it. This is the final publication boundary.
++    if (time.queued > MAX_SIGNED_FRAME_VALUE)
++    {
++      CLog::Log(
++          LOGDEBUG,
++          "AUDIOFRONTIER pipewire-delay-unavailable "
++          "reason=wrapped-post-local queued={}",
++          time.queued);
++
++      return;
++    }
++  }
++
+   const std::chrono::duration<double, std::ratio<1>> delay =
+-      PWTimeToAEDelay(time, m_format.m_sampleRate);
++      PWTimeToAEDelay(
++          time,
++          m_format.m_sampleRate,
++          nowNsec);
++
++  if (!std::isfinite(delay.count()) ||
++      delay.count() < 0.0)
++  {
++    CLog::Log(
++        LOGDEBUG,
++        "AUDIOFRONTIER pipewire-delay-unavailable "
++        "reason=invalid-result delay={}",
++        delay.count());
++
++    return;
++  }
+ 
+   status.SetDelay(delay.count());
+ }
+ 
++// A6_PHYSICAL_DISCARD
++bool CAESinkPipewire::Discard()
++{
++  if (!m_stream)
++    return true;
++
++  auto& loop = pipewire->GetThreadLoop();
++
++  PIPEWIRE::CLoopLockGuard lock(loop);
++
++  const int ret = m_stream->DiscardQueued();
++  if (ret < 0)
++  {
++    CLog::Log(
++        LOGERROR,
++        "CAESinkPipewire::{} - non-draining physical discard failed: {}",
++        __FUNCTION__,
++        spa_strerror(ret));
++
++    return false;
++  }
++
++  return true;
++}
++
+ void CAESinkPipewire::Drain()
+ {
+   auto& loop = pipewire->GetThreadLoop();
+diff --git a/xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.h b/xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.h
+index 6e408d8b76..4ddf5c787f 100644
+--- a/xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.h
++++ b/xbmc/cores/AudioEngine/Sinks/pipewire/AESinkPipewire.h
+@@ -64,6 +64,10 @@ public:
+   void GetDelay(AEDelayStatus& status) override;
+ 
+   unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override;
++
++  // A6_PHYSICAL_DISCARD
++  bool Discard() override;
++
+   void Drain() override;
+ 
+ private:
+diff --git a/xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.cpp b/xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.cpp
+index c4b85d803a..9a39b60efd 100644
+--- a/xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.cpp
+@@ -176,6 +176,15 @@ void CPipewireStream::Flush(bool drain)
+   pw_stream_flush(m_stream.get(), drain);
+ }
+ 
++// A6_PHYSICAL_DISCARD
++//
++// Unlike lifecycle Flush(), this is an in-playback transport discard.
++// Do not Stop(), drain, or change m_running here.
++int CPipewireStream::DiscardQueued()
++{
++  return pw_stream_flush(m_stream.get(), false);
++}
++
+ uint32_t CPipewireStream::GetNodeId()
+ {
+   return pw_stream_get_node_id(m_stream.get());
+@@ -186,12 +195,23 @@ void CPipewireStream::UpdateProperties(spa_dict* dict)
+   pw_stream_update_properties(m_stream.get(), dict);
+ }
+ 
+-pw_time CPipewireStream::GetTime() const
++// A6_PIPEWIRE_TIMING_VALIDITY
++int CPipewireStream::GetTime(pw_time& time) const
+ {
+-  pw_time time;
+-  pw_stream_get_time_n(m_stream.get(), &time, sizeof(time));
++  // Never let an unsuccessful PipeWire timing query expose uninitialized
++  // stack state as physical presentation timing.
++  time = {};
++
++  return pw_stream_get_time_n(
++      m_stream.get(),
++      &time,
++      sizeof(time));
++}
+ 
+-  return time;
++// A6_DELAY_STATUS_VALIDITY
++uint64_t CPipewireStream::GetNsec() const
++{
++  return pw_stream_get_nsec(m_stream.get());
+ }
+ 
+ void CPipewireStream::StateChanged(void* userdata,
+diff --git a/xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.h b/xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.h
+index 36901051ca..ff9e23527b 100644
+--- a/xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.h
++++ b/xbmc/cores/AudioEngine/Sinks/pipewire/PipewireStream.h
+@@ -58,11 +58,24 @@ public:
+ 
+   void Flush(bool drain);
+ 
++  // A6_PHYSICAL_DISCARD
++  // Non-draining queue/converter purge. Caller owns thread-loop locking.
++  int DiscardQueued();
++
+   uint32_t GetNodeId();
+ 
+   void UpdateProperties(spa_dict* dict);
+ 
+-  pw_time GetTime() const;
++  // A6_PIPEWIRE_TIMING_VALIDITY
++  //
++  // Return PipeWire's timing-query status explicitly. The output snapshot
++  // is zero-initialized and is authoritative only when the return value is
++  // non-negative.
++  int GetTime(pw_time& time) const;
++
++  // A6_DELAY_STATUS_VALIDITY
++  // PipeWire clock directly comparable with pw_time::now.
++  uint64_t GetNsec() const;
+ 
+   bool NeedsData() const;
+   bool IsWritable() const;
+diff --git a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAESinkPassthrough.cpp b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAESinkPassthrough.cpp
+index 91f6976732..6c222fb023 100644
+--- a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAESinkPassthrough.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAESinkPassthrough.cpp
+@@ -4,6 +4,7 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Interfaces/AEStreamLifecycle.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h"
+@@ -1067,3 +1068,245 @@ TEST(TestActiveAESinkPassthrough,
+ 
+   pending->Release();
+ }
++
++
++// A6_C2B_FRONTIER_POLICY_TESTS
++
++namespace
++{
++
++ActiveAE::AudioFrontierControlDecision LockAudioFrontierPolicy(
++    ActiveAE::AudioFrontierControlPolicy& policy,
++    std::uint64_t generation = 1,
++    double baselineMs = 100.0)
++{
++  policy.Observe(generation, 1, baselineMs);
++  policy.Observe(generation, 2, baselineMs);
++  policy.Observe(generation, 3, baselineMs);
++
++  return policy.Observe(
++      generation,
++      4,
++      baselineMs);
++}
++
++} // unnamed namespace
++
++
++TEST(TestAudioFrontierControlPolicy, DefaultIsNoFrontier)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  EXPECT_EQ(
++      policy.GetState(),
++      ActiveAE::AudioFrontierControlState::NO_FRONTIER);
++
++  EXPECT_EQ(policy.GetGeneration(), 0U);
++}
++
++
++TEST(TestAudioFrontierControlPolicy, FirstFrontierAcquiresWithoutCorrection)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  const auto d =
++      policy.Observe(7, 10, 172.5);
++
++  EXPECT_EQ(
++      d.state,
++      ActiveAE::AudioFrontierControlState::ACQUIRING);
++
++  EXPECT_EQ(
++      d.transition,
++      ActiveAE::AudioFrontierControlTransition::NEW_FRONTIER);
++
++  EXPECT_FALSE(d.locked);
++  EXPECT_EQ(d.acquireCount, 1U);
++  EXPECT_DOUBLE_EQ(d.controlErrorMs, 0.0);
++}
++
++
++TEST(TestAudioFrontierControlPolicy, FourCoherentSamplesLock)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  policy.Observe(1, 1, 100.0);
++  policy.Observe(1, 2, 101.0);
++  policy.Observe(1, 3, 99.0);
++
++  const auto d =
++      policy.Observe(1, 4, 100.0);
++
++  EXPECT_EQ(
++      d.state,
++      ActiveAE::AudioFrontierControlState::LOCKED);
++
++  EXPECT_EQ(
++      d.transition,
++      ActiveAE::AudioFrontierControlTransition::LOCKED);
++
++  EXPECT_TRUE(d.locked);
++  EXPECT_EQ(d.acquireCount, 4U);
++  EXPECT_NEAR(d.baselineMs, 100.0, 0.000001);
++  EXPECT_NEAR(d.controlErrorMs, 0.0, 0.000001);
++}
++
++
++TEST(TestAudioFrontierControlPolicy, AcquisitionJumpRestartsWithoutCorrection)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  policy.Observe(1, 1, 100.0);
++  policy.Observe(1, 2, 100.5);
++
++  const auto d =
++      policy.Observe(1, 3, 110.0);
++
++  EXPECT_EQ(
++      d.state,
++      ActiveAE::AudioFrontierControlState::ACQUIRING);
++
++  EXPECT_EQ(
++      d.transition,
++      ActiveAE::AudioFrontierControlTransition::ACQUIRE_RESTART);
++
++  EXPECT_EQ(d.acquireCount, 1U);
++  EXPECT_DOUBLE_EQ(d.controlErrorMs, 0.0);
++}
++
++
++TEST(TestAudioFrontierControlPolicy, LockedSmallDriftIsExactCorrection)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  ASSERT_TRUE(
++      LockAudioFrontierPolicy(policy).locked);
++
++  const auto d =
++      policy.Observe(1, 5, 105.0);
++
++  EXPECT_TRUE(d.locked);
++
++  EXPECT_EQ(
++      d.transition,
++      ActiveAE::AudioFrontierControlTransition::NONE);
++
++  EXPECT_NEAR(d.stepMs, 5.0, 0.000001);
++  EXPECT_NEAR(d.controlErrorMs, 5.0, 0.000001);
++}
++
++
++TEST(TestAudioFrontierControlPolicy, LockedLargeStepReacquires)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  ASSERT_TRUE(
++      LockAudioFrontierPolicy(policy).locked);
++
++  const auto d =
++      policy.Observe(1, 5, 109.0);
++
++  EXPECT_EQ(
++      d.state,
++      ActiveAE::AudioFrontierControlState::ACQUIRING);
++
++  EXPECT_EQ(
++      d.transition,
++      ActiveAE::AudioFrontierControlTransition::DISCONTINUITY);
++
++  EXPECT_FALSE(d.locked);
++  EXPECT_DOUBLE_EQ(d.controlErrorMs, 0.0);
++}
++
++
++TEST(TestAudioFrontierControlPolicy, LockedLargeAccumulatedDriftReacquires)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  ASSERT_TRUE(
++      LockAudioFrontierPolicy(policy).locked);
++
++  std::uint64_t seq = 5;
++
++  for (int i = 1; i <= 11; ++i)
++  {
++    const auto d =
++        policy.Observe(
++            1,
++            seq++,
++            100.0 +
++                7.0 *
++                static_cast<double>(i));
++
++    ASSERT_TRUE(d.locked);
++  }
++
++  const auto d =
++      policy.Observe(
++          1,
++          seq,
++          184.0);
++
++  EXPECT_EQ(
++      d.state,
++      ActiveAE::AudioFrontierControlState::ACQUIRING);
++
++  EXPECT_EQ(
++      d.transition,
++      ActiveAE::AudioFrontierControlTransition::DISCONTINUITY);
++
++  EXPECT_DOUBLE_EQ(d.controlErrorMs, 0.0);
++}
++
++
++TEST(TestAudioFrontierControlPolicy, GenerationChangeReacquires)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  ASSERT_TRUE(
++      LockAudioFrontierPolicy(
++          policy,
++          1,
++          100.0).locked);
++
++  const auto d =
++      policy.Observe(
++          2,
++          1,
++          189.0);
++
++  EXPECT_EQ(
++      d.previousState,
++      ActiveAE::AudioFrontierControlState::LOCKED);
++
++  EXPECT_EQ(
++      d.state,
++      ActiveAE::AudioFrontierControlState::ACQUIRING);
++
++  EXPECT_EQ(
++      d.transition,
++      ActiveAE::AudioFrontierControlTransition::NEW_FRONTIER);
++
++  EXPECT_EQ(policy.GetGeneration(), 2U);
++  EXPECT_DOUBLE_EQ(d.controlErrorMs, 0.0);
++}
++
++
++TEST(TestAudioFrontierControlPolicy, ResetRevokesAllAuthority)
++{
++  ActiveAE::AudioFrontierControlPolicy policy;
++
++  ASSERT_TRUE(
++      LockAudioFrontierPolicy(policy).locked);
++
++  policy.Reset();
++
++  EXPECT_EQ(
++      policy.GetState(),
++      ActiveAE::AudioFrontierControlState::NO_FRONTIER);
++
++  EXPECT_EQ(policy.GetGeneration(), 0U);
++  EXPECT_EQ(policy.GetSequence(), 0U);
++  EXPECT_EQ(policy.GetAcquireCount(), 0U);
++  EXPECT_DOUBLE_EQ(policy.GetBaselineMs(), 0.0);
++}
+diff --git a/xbmc/cores/AudioEngine/Utils/AEUtil.cpp b/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
+index 45928621cf..d6fb81c231 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
+@@ -26,6 +26,14 @@ void AEDelayStatus::SetDelay(double d)
+   tick = CurrentHostCounter();
+ }
+ 
++// A6_DELAY_STATUS_VALIDITY
++void AEDelayStatus::Invalidate()
++{
++  delay = 0.0;
++  maxcorrection = 0.0;
++  tick = 0;
++}
++
+ double AEDelayStatus::GetDelay() const
+ {
+   double d = 0;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEUtil.h b/xbmc/cores/AudioEngine/Utils/AEUtil.h
+index e47137ab95..249af22037 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEUtil.h
++++ b/xbmc/cores/AudioEngine/Utils/AEUtil.h
+@@ -29,7 +29,15 @@ enum AVSync
+ 
+ struct AEDelayStatus
+ {
+-  void   SetDelay(double d);
++  void SetDelay(double d);
++
++  // A6_DELAY_STATUS_VALIDITY
++  //
++  // tick == 0 means no physical timing fact exists.
++  // SetDelay() publishes a timestamped measurement.
++  void Invalidate();
++  bool IsValid() const { return tick != 0; }
++
+   double GetDelay() const;
+ 
+   double delay = 0.0;  // delay in sink currently
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index 054c9d1927..8dd87ff307 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -176,6 +176,29 @@ AudioTransportResult CAudioSinkAE::SubmitPackets(
+   if (audioframe.framesOut == 0)
+     ext.pts = audioframe.pts / DVD_TIME_BASE * 1000;
+ 
++  // A6_C1_PRESENTATION_SOURCE_HANDOFF
++  //
++  // hasTimestamp distinguishes a real codec/demux timeline anchor from
++  // VideoPlayer's synthesized m_audioClock fallback.
++  //
++  // Carry the original logical frame geometry on every bounded attempt.
++  // For RAW passthrough nb_frames/framesOut are encoded-byte ownership
++  // units; their ratio is NEVER used as presentation time.
++  ext.hasPresentationPts = audioframe.hasTimestamp;
++
++  if (ext.hasPresentationPts)
++    ext.presentationPtsMs =
++        audioframe.pts / DVD_TIME_BASE * 1000.0;
++
++  ext.presentationDurationMs =
++      audioframe.duration / DVD_TIME_BASE * 1000.0;
++
++  ext.presentationSourceOffset =
++      audioframe.framesOut;
++
++  ext.presentationSourceFrames =
++      audioframe.nb_frames;
++
+   if (audioframe.hasDownmix)
+   {
+     ext.hasDownmix = true;

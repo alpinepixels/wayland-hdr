@@ -30,9 +30,49 @@ public:
     observer.m_observationGeneration = generation;
   }
 
+  static void InjectAbandonedGuiOwner(VideoOutputShadowObserver& observer,
+                                     OutputTransitionCorrelation correlation,
+                                     OutputOwnerInstanceIdentity owner,
+                                     uint64_t resourceGeneration,
+                                     OutputResourceToken token,
+                                     OutputOwnerBindingLifecycle lifecycle =
+                                         OutputOwnerBindingLifecycle::PENDING,
+                                     OutputActiveOwnerIdentity current = {})
+  {
+    observer.m_ownerBindings.push_back(
+        {correlation, current, OutputResourceKind::GUI_COMPOSITE,
+         OutputResourceRequirement::Ready(token), resourceGeneration,
+         owner, owner, lifecycle});
+  }
+
+  static OutputOwnerBindingLifecycle BindingLifecycle(const VideoOutputShadowObserver& observer,
+                                                     size_t index = 0)
+  {
+    return observer.m_ownerBindings.at(index).lifecycle;
+  }
+
   static void AdvanceOwnerBindingRevision(VideoOutputShadowObserver& observer)
   {
     observer.BumpOwnerBindingRevision();
+  }
+
+  static bool RemoveOwnerBinding(VideoOutputShadowObserver& observer,
+                                 OutputActiveOwnerIdentity owner,
+                                 OutputResourceKind kind)
+  {
+    const auto found = std::find_if(observer.m_ownerBindings.begin(), observer.m_ownerBindings.end(),
+                                    [&](const auto& binding)
+                                    {
+                                      return binding.currentOwner == owner &&
+                                             binding.kind == kind &&
+                                             binding.lifecycle ==
+                                                 OutputOwnerBindingLifecycle::ACTIVE;
+                                    });
+    if (found == observer.m_ownerBindings.end())
+      return false;
+    observer.m_ownerBindings.erase(found);
+    observer.BumpOwnerBindingRevision();
+    return true;
   }
 
   static void RestoreSealedBinding(VideoOutputShadowObserver& observer,
@@ -181,6 +221,53 @@ CurrentOutputAuthorizationCommand NativeSdrCommand(uint64_t sequence = 1)
   return command;
 }
 
+PresentationTargetIdentity RuntimeTarget(uint64_t surface, uint64_t drawable, bool pq);
+
+CurrentOutputAuthorizationCommand GamescopeWsiPqCandidateCommand()
+{
+  auto command = Command();
+  command.policy.desiredOutput.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  command.policy.desiredOutput.outputSignal.equivalence = OutputMetadataEquivalence::NOT_PROVEN;
+  command.policy.desiredOutput.outputSignal.staticMetadata = {};
+  command.preparation->metadata.kind = OutputMetadataPreparationKind::GAMESCOPE_WSI_HDR10;
+  command.preparation->metadata.preparedResourceGeneration = 0;
+  command.preparation->gui.preparedResourceGeneration = 7;
+
+  VideoOutputPreparationCandidateScope scope;
+  scope.sourceIdentity = command.authorization.identity;
+  scope.intentGeneration = 5;
+  scope.rendererGeneration = command.policy.rendererGeneration;
+  scope.displayGeneration = command.policy.displayGeneration;
+  scope.settingsGeneration = command.policy.settingsGeneration;
+  scope.presentationGeneration = {40};
+  scope.presentationIdentity = RuntimeTarget(20, 30, true);
+  scope.runtimeCandidateOwner = {8101};
+  scope.runtimeGeneration = 7;
+  scope.outputPolicy = {90, 1};
+  scope.outputEnvironment = {2, 3};
+  scope.executionContextGeneration = 4;
+  scope.imageDescriptionResourceGeneration = 0;
+  scope.desiredOutputState = command.policy.desiredOutput;
+  auto& witness = scope.gamescopeWsiHdr10.emplace();
+  witness.connectionGeneration = 1;
+  witness.outputGeneration = 2;
+  witness.controlBindingGeneration = 3;
+  witness.controlDisplayInfoGeneration = 4;
+  witness.transportSurfaceGeneration = 5;
+  witness.surfaceGeneration = scope.presentationIdentity.surface.generation;
+  witness.drawableGeneration = scope.presentationIdentity.drawable.value;
+  witness.runtimeOwner = scope.runtimeCandidateOwner;
+  witness.runtimeGeneration = scope.runtimeGeneration;
+  witness.executionContextGeneration = scope.executionContextGeneration;
+  witness.outputPolicy = scope.outputPolicy;
+  witness.outputEnvironment = scope.outputEnvironment;
+
+  command.authorization.targetUse =
+      PresentationTargetUseCorrelation{scope.presentationGeneration, scope.presentationIdentity};
+  command.candidatePreparationScope = scope;
+  return command;
+}
+
 PresentationTargetIdentity RuntimeTarget(uint64_t surface, uint64_t drawable, bool pq)
 {
   const auto projection = PresentationTargetOutputProjection{
@@ -213,6 +300,43 @@ VideoOutputContracts RuntimeContracts(bool pq, uint32_t width = 1920, uint32_t h
   contracts.outputHeight = height;
   contracts.executionContextGeneration = executionContext;
   return contracts;
+}
+
+VideoOutputContracts SdrVideoGuiContracts(uint32_t width = 4096, uint32_t height = 2160)
+{
+  auto policy = Policy(OutputEncoding::SDR_BT709);
+  auto preparation = Preparation(OutputEncoding::SDR_BT709);
+  preparation.target.allocationWidth = width;
+  preparation.target.allocationHeight = height;
+  const auto built = BuildVideoOutputContracts(policy, preparation);
+  return built.contracts;
+}
+
+CurrentOutputAuthorizationCommand SdrVideoGuiCandidateCommand(uint64_t sequence = 2)
+{
+  auto command = NativeSdrCommand(sequence);
+  command.preparation->target.allocationWidth = 4096;
+  command.preparation->target.allocationHeight = 2160;
+
+  VideoOutputPreparationCandidateScope scope;
+  scope.sourceIdentity = command.authorization.identity;
+  scope.intentGeneration = 5;
+  scope.rendererGeneration = command.policy.rendererGeneration;
+  scope.displayGeneration = command.policy.displayGeneration;
+  scope.settingsGeneration = command.policy.settingsGeneration;
+  scope.presentationGeneration = {41};
+  scope.presentationIdentity = RuntimeTarget(20, 31, false);
+  scope.runtimeCandidateOwner = {5};
+  scope.runtimeGeneration = 8;
+  scope.outputPolicy = {90, 1};
+  scope.outputEnvironment = {2, 3};
+  scope.executionContextGeneration = 4;
+  scope.imageDescriptionResourceGeneration = 0;
+  scope.desiredOutputState = command.policy.desiredOutput;
+  command.authorization.targetUse =
+      PresentationTargetUseCorrelation{scope.presentationGeneration, scope.presentationIdentity};
+  command.candidatePreparationScope = scope;
+  return command;
 }
 
 OutputExistingPhysicalBaselineFacts PhysicalBaseline()
@@ -770,7 +894,9 @@ TEST(TestVideoOutputShadow, FinalShutdownRetiresExactActiveOwnerWithoutSuccessor
   for (const auto& binding : bindings)
   {
     if (binding.requirement.HasToken())
+    {
       EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::RETIRING);
+    }
   }
   EXPECT_EQ(service.CompleteOwnerResourceRetirement(
                 physicalOwner, OutputResourceKind::SURFACE, surfaceToken,
@@ -809,6 +935,752 @@ TEST(TestVideoOutputShadow, PhysicalStartupBaselineAdoptionIsIdempotentAndFailCl
   EXPECT_EQ(conflict.code, OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS);
   EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, activeOwner);
   EXPECT_EQ(service.Observer().Coordinator().GetActive()->targetUse, facts.targetUse);
+}
+
+TEST(TestVideoOutputShadow, PresentedGuiSdrReplacementTransfersSemanticOwnerAndRetiresPredecessor)
+{
+  VideoOutputTransitionService service;
+  const auto predecessor = PhysicalBaseline();
+  const auto contracts = RuntimeContracts(false);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto old = service.Observer().Coordinator().GetActive();
+  ASSERT_TRUE(old);
+  ASSERT_TRUE(old->resources.surface);
+  ASSERT_TRUE(old->resources.runtimeOutputTarget);
+  ASSERT_TRUE(old->resources.runtimeOutputTarget->token);
+
+  auto successor = predecessor;
+  successor.targetUse.targetGeneration = {41};
+  successor.runtimeOwner = {101};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  const OutputPresentedGuiSdrPredecessor proof{
+      predecessor.targetUse, predecessor.runtimeOwner, predecessor.runtimeGeneration,
+      predecessor.swapchainGeneration};
+
+  // The successor is already PRESENTED in the host. This semantic operation
+  // transfers no physical PTA authority; it preserves old tokens for retirement.
+  const auto adopted = service.AdoptPresentedGuiSdrReplacement(proof, successor, contracts);
+  ASSERT_EQ(adopted.code, OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  const auto& coordinator = service.Observer().Coordinator();
+  ASSERT_TRUE(coordinator.GetActive());
+  const auto newOwner = coordinator.GetActive()->ownerIdentity;
+  EXPECT_NE(newOwner, old->ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->targetUse, successor.targetUse);
+  EXPECT_EQ(coordinator.GetActive()->contracts.participants,
+            OutputParticipantComposition::GUI_ONLY);
+  EXPECT_FALSE(coordinator.GetActive()->transitionProvenance);
+  ASSERT_EQ(coordinator.GetRetiring().size(), 1U);
+  EXPECT_EQ(coordinator.GetRetiring().front().ownerIdentity, old->ownerIdentity);
+  EXPECT_EQ(coordinator.GetRetiring().front().targetUse, predecessor.targetUse);
+  EXPECT_NE(coordinator.GetActive()->resources.surface, old->resources.surface);
+  EXPECT_FALSE(coordinator.HasDuplicateResourceOwnership());
+
+  const auto oldBindings = service.OwnerBindingsFor(old->ownerIdentity);
+  ASSERT_EQ(oldBindings.size(), 5U);
+  for (const auto& binding : oldBindings)
+  {
+    if (binding.requirement.HasToken())
+    {
+      EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::RETIRING);
+    }
+  }
+  EXPECT_EQ(service.OwnerBindingsFor(newOwner).size(), 5U);
+
+  // Revalidation is now exact against the new physical target, not the old one.
+  EXPECT_EQ(service.AdoptExistingPhysicalBaseline(successor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  EXPECT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS);
+
+  EXPECT_EQ(service.CompleteOwnerResourceRetirement(
+                old->ownerIdentity, OutputResourceKind::SURFACE,
+                *old->resources.surface, OutputResourceCompletion::TERMINAL_SUCCESS).status,
+            OutputOwnerRetirementStatus::UPDATED);
+  EXPECT_EQ(service.CompleteOwnerResourceRetirement(
+                old->ownerIdentity, OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                *old->resources.runtimeOutputTarget->token,
+                OutputResourceCompletion::TERMINAL_SUCCESS).status,
+            OutputOwnerRetirementStatus::COMPLETE);
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, newOwner);
+}
+
+TEST(TestVideoOutputShadow,
+     PresentedGuiGeometryReplacementTransfersExactDrawableSuccessorAndRetiresPredecessor)
+{
+  VideoOutputTransitionService service;
+  auto predecessor = PhysicalBaseline();
+  predecessor.drawableWidth = 3840;
+  predecessor.drawableHeight = 2160;
+  const auto contracts = RuntimeContracts(false, 3840, 2160);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto old = service.Observer().Coordinator().GetActive();
+  ASSERT_TRUE(old);
+
+  auto successor = predecessor;
+  successor.targetUse.targetIdentity = RuntimeTarget(20, 31, false);
+  successor.targetUse.targetGeneration = {41};
+  successor.runtimeOwner = {101};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  successor.drawableWidth = 4096;
+  successor.drawableHeight = 2160;
+  const auto successorContracts = RuntimeContracts(false, 4096, 2160);
+  const OutputPresentedGuiGeometryPredecessor proof{
+      predecessor.targetUse, predecessor.runtimeOwner, predecessor.runtimeGeneration,
+      predecessor.swapchainGeneration};
+
+  const auto adopted =
+      service.AdoptPresentedGuiGeometryReplacement(proof, successor, successorContracts);
+  ASSERT_EQ(adopted.code, OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  const auto& coordinator = service.Observer().Coordinator();
+  ASSERT_TRUE(coordinator.GetActive());
+  const auto newOwner = coordinator.GetActive()->ownerIdentity;
+  EXPECT_NE(newOwner, old->ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->targetUse, successor.targetUse);
+  EXPECT_EQ(coordinator.GetActive()->contracts.participants,
+            OutputParticipantComposition::GUI_ONLY);
+  EXPECT_EQ(coordinator.GetActive()->contracts.outputWidth, 4096U);
+  EXPECT_EQ(coordinator.GetActive()->contracts.outputHeight, 2160U);
+  ASSERT_EQ(coordinator.GetRetiring().size(), 1U);
+  EXPECT_EQ(coordinator.GetRetiring().front().ownerIdentity, old->ownerIdentity);
+  EXPECT_EQ(coordinator.GetRetiring().front().targetUse, predecessor.targetUse);
+  EXPECT_FALSE(coordinator.HasDuplicateResourceOwnership());
+  const auto successorBindings = service.OwnerBindingsFor(newOwner);
+  ASSERT_EQ(successorBindings.size(), 5U);
+  EXPECT_EQ(std::count_if(successorBindings.begin(), successorBindings.end(), [](const auto& binding)
+                         { return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE; }),
+            2);
+  const auto newSurface = coordinator.GetActive()->resources.surface;
+  const auto newRuntimeTarget = coordinator.GetActive()->resources.runtimeOutputTarget->token;
+  ASSERT_TRUE(newSurface);
+  ASSERT_TRUE(newRuntimeTarget);
+  EXPECT_NE(newSurface, old->resources.surface);
+  EXPECT_NE(newRuntimeTarget, old->resources.runtimeOutputTarget->token);
+  for (const auto& binding : service.OwnerBindingsFor(old->ownerIdentity))
+  {
+    if (binding.requirement.HasToken())
+    {
+      EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::RETIRING);
+    }
+  }
+
+  EXPECT_EQ(service.CompleteOwnerResourceRetirement(
+                old->ownerIdentity, OutputResourceKind::SURFACE,
+                *old->resources.surface, OutputResourceCompletion::TERMINAL_SUCCESS).status,
+            OutputOwnerRetirementStatus::UPDATED);
+  EXPECT_EQ(service.CompleteOwnerResourceRetirement(
+                old->ownerIdentity, OutputResourceKind::RUNTIME_OUTPUT_TARGET,
+                *old->resources.runtimeOutputTarget->token,
+                OutputResourceCompletion::TERMINAL_SUCCESS).status,
+            OutputOwnerRetirementStatus::COMPLETE);
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, newOwner);
+  EXPECT_EQ(coordinator.GetActive()->targetUse, successor.targetUse);
+}
+
+TEST(TestVideoOutputShadow, PresentedGuiGeometryReplacementRejectsNonGeometryAuthority)
+{
+  VideoOutputTransitionService service;
+  auto predecessor = PhysicalBaseline();
+  predecessor.drawableWidth = 3840;
+  predecessor.drawableHeight = 2160;
+  const auto contracts = RuntimeContracts(false, 3840, 2160);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto oldOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
+  const auto bindingCount = service.Observer().OwnerBindings().size();
+
+  auto successor = predecessor;
+  successor.targetUse.targetIdentity = RuntimeTarget(20, 31, false);
+  successor.targetUse.targetGeneration = {41};
+  successor.runtimeOwner = {101};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  successor.drawableWidth = 4096;
+  successor.drawableHeight = 2160;
+  const auto successorContracts = RuntimeContracts(false, 4096, 2160);
+  const OutputPresentedGuiGeometryPredecessor exact{
+      predecessor.targetUse, predecessor.runtimeOwner, predecessor.runtimeGeneration,
+      predecessor.swapchainGeneration};
+  const auto rejected = [&](OutputPresentedGuiGeometryPredecessor proof,
+                            OutputExistingPhysicalBaselineFacts next,
+                            VideoOutputContracts nextContracts)
+  {
+    EXPECT_NE(service.AdoptPresentedGuiGeometryReplacement(proof, next, nextContracts).code,
+              OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+    ASSERT_TRUE(service.Observer().Coordinator().GetActive());
+    EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, oldOwner);
+    EXPECT_EQ(service.Observer().Coordinator().GetActive()->targetUse, predecessor.targetUse);
+    EXPECT_TRUE(service.Observer().Coordinator().GetRetiring().empty());
+    EXPECT_EQ(service.Observer().OwnerBindings().size(), bindingCount);
+  };
+
+  auto forged = exact;
+  forged.runtimeOwner = {500};
+  rejected(forged, successor, contracts);
+  forged = exact;
+  forged.runtimeGeneration++;
+  rejected(forged, successor, contracts);
+  forged = exact;
+  forged.swapchainGeneration++;
+  rejected(forged, successor, contracts);
+  forged = exact;
+  forged.targetUse.targetGeneration = {39};
+  rejected(forged, successor, contracts);
+
+  auto mixed = successor;
+  mixed.targetUse.targetIdentity = RuntimeTarget(21, 31, false);
+  rejected(exact, mixed, successorContracts);
+  mixed = successor;
+  mixed.targetUse.targetIdentity = RuntimeTarget(20, 30, false);
+  rejected(exact, mixed, successorContracts);
+  mixed = successor;
+  mixed.targetUse.targetIdentity = RuntimeTarget(20, 31, true);
+  rejected(exact, mixed, successorContracts);
+  mixed = successor;
+  mixed.swapchainGeneration = predecessor.swapchainGeneration;
+  rejected(exact, mixed, successorContracts);
+  auto videoContracts = successorContracts;
+  videoContracts.participants = OutputParticipantComposition::VIDEO_GUI;
+  videoContracts.videoRenderTargetRequired = true;
+  videoContracts.target = {OutputEncoding::SDR_BT709, OutputColorPrimaries::BT709,
+                           OutputColorTransfer::SDR, OutputColorRange::FULL, std::nullopt,
+                           std::nullopt, HdrOutputLuminanceSource::NONE, 4096, 2160,
+                           VideoRenderTargetFormat::RGBA16_FLOAT, 4};
+  rejected(exact, successor, videoContracts);
+
+  auto sameDrawable = successor;
+  sameDrawable.targetUse.targetIdentity = predecessor.targetUse.targetIdentity;
+  sameDrawable.drawableWidth = 3840;
+  rejected(exact, sameDrawable, contracts);
+
+  auto wrongExtent = successorContracts;
+  wrongExtent.outputWidth = 4095;
+  rejected(exact, successor, wrongExtent);
+  auto zeroExtent = successor;
+  zeroExtent.drawableWidth = 0;
+  rejected(exact, zeroExtent, successorContracts);
+
+  auto changedContextFacts = successor;
+  changedContextFacts.executionContextGeneration = 5;
+  auto changedContext = RuntimeContracts(false, 4096, 2160, 5);
+  rejected(exact, changedContextFacts, changedContext);
+
+  auto changedDepthFacts = successor;
+  changedDepthFacts.surface.channelDepth = 10;
+  auto changedDepth = successorContracts;
+  changedDepth.surface.channelDepth = 10;
+  rejected(exact, changedDepthFacts, changedDepth);
+
+  auto changedRangeFacts = successor;
+  changedRangeFacts.surface.range = OutputColorRange::LIMITED;
+  auto changedRange = successorContracts;
+  changedRange.surface.range = OutputColorRange::LIMITED;
+  changedRange.metadata.range = OutputColorRange::LIMITED;
+  changedRange.gui.range = OutputColorRange::LIMITED;
+  rejected(exact, changedRangeFacts, changedRange);
+
+  auto changedGuiWhite = successorContracts;
+  changedGuiWhite.gui.sdrReferenceWhiteNits = 250.0F;
+  rejected(exact, successor, changedGuiWhite);
+
+  auto changedMetadataPrimaries = successorContracts;
+  changedMetadataPrimaries.metadata.primaries = OutputColorPrimaries::BT2020;
+  rejected(exact, successor, changedMetadataPrimaries);
+  auto changedMetadataTransfer = successorContracts;
+  changedMetadataTransfer.metadata.transfer = OutputColorTransfer::PQ;
+  rejected(exact, successor, changedMetadataTransfer);
+  auto changedGuiEncoding = successorContracts;
+  changedGuiEncoding.gui.encoding = GuiCompositeEncoding::SDR_IN_PQ;
+  rejected(exact, successor, changedGuiEncoding);
+  auto missingExtent = successorContracts;
+  missingExtent.outputHeight = 0;
+  rejected(exact, successor, missingExtent);
+
+  EXPECT_EQ(service.AdoptPresentedGuiSdrReplacement(
+                OutputPresentedGuiSdrPredecessor{predecessor.targetUse,
+                                                  predecessor.runtimeOwner,
+                                                  predecessor.runtimeGeneration,
+                                                  predecessor.swapchainGeneration},
+                successor, successorContracts)
+                .code,
+            OutputCoordinatorResultCode::INVALID_PREREQUISITES)
+      << "the same-drawable route must remain strict when the target changed geometry";
+
+  VideoOutputTransitionService missingBindingService;
+  auto missingBindingPredecessor = PhysicalBaseline();
+  missingBindingPredecessor.drawableWidth = 3840;
+  missingBindingPredecessor.drawableHeight = 2160;
+  ASSERT_EQ(missingBindingService.AdoptExistingPhysicalBaseline(
+                missingBindingPredecessor, RuntimeContracts(false, 3840, 2160)).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto missingBindingOwner =
+      missingBindingService.Observer().Coordinator().GetActive()->ownerIdentity;
+  ASSERT_TRUE(VideoOutputShadowTestAccess::RemoveOwnerBinding(
+      missingBindingService.Observer(), missingBindingOwner, OutputResourceKind::SURFACE));
+  auto missingBindingSuccessor = missingBindingPredecessor;
+  missingBindingSuccessor.targetUse.targetIdentity = RuntimeTarget(20, 31, false);
+  missingBindingSuccessor.targetUse.targetGeneration = {41};
+  missingBindingSuccessor.runtimeOwner = {101};
+  missingBindingSuccessor.runtimeGeneration = 8;
+  missingBindingSuccessor.swapchainGeneration = 12;
+  missingBindingSuccessor.drawableWidth = 4096;
+  missingBindingSuccessor.drawableHeight = 2160;
+  const OutputPresentedGuiGeometryPredecessor missingBindingProof{
+      missingBindingPredecessor.targetUse, missingBindingPredecessor.runtimeOwner,
+      missingBindingPredecessor.runtimeGeneration,
+      missingBindingPredecessor.swapchainGeneration};
+  EXPECT_NE(missingBindingService.AdoptPresentedGuiGeometryReplacement(
+                missingBindingProof, missingBindingSuccessor,
+                RuntimeContracts(false, 4096, 2160)).code,
+            OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  ASSERT_TRUE(missingBindingService.Observer().Coordinator().GetActive());
+  EXPECT_EQ(missingBindingService.Observer().Coordinator().GetActive()->targetUse,
+            missingBindingPredecessor.targetUse);
+  EXPECT_TRUE(missingBindingService.Observer().Coordinator().GetRetiring().empty());
+}
+
+TEST(TestVideoOutputShadow, CoordinatorGeometryReplacementPermitsOnlyQualifiedExtentChange)
+{
+  const auto predecessor = PhysicalBaseline();
+  const auto oldContracts = RuntimeContracts(false, 3840, 2160);
+  auto successor = predecessor.targetUse;
+  successor.targetGeneration = {41};
+  successor.targetIdentity = RuntimeTarget(20, 31, false);
+  const OutputResourceTokens baselineResources{
+      .surface = OutputResourceToken{201},
+      .metadata = OutputResourceRequirement::NotRequired(),
+      .target = OutputResourceRequirement::NotRequired(),
+      .gui = OutputResourceRequirement::NotRequired(),
+      .runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{202})};
+  const OutputResourceTokens replacementResources{
+      .surface = OutputResourceToken{203},
+      .metadata = OutputResourceRequirement::NotRequired(),
+      .target = OutputResourceRequirement::NotRequired(),
+      .gui = OutputResourceRequirement::NotRequired(),
+      .runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{204})};
+
+  const auto run = [&](const VideoOutputContracts& nextContracts)
+  {
+    VideoOutputCoordinator coordinator;
+    EXPECT_EQ(coordinator.AdoptExistingOutputBaseline(predecessor.targetUse, oldContracts,
+                                                       baselineResources).code,
+              OutputCoordinatorResultCode::ADOPTED_BASELINE);
+    return coordinator.ReplacePresentedGuiGeometryBaseline(predecessor.targetUse, successor,
+                                                            nextContracts, replacementResources);
+  };
+
+  const auto resized = RuntimeContracts(false, 4096, 2160);
+  EXPECT_EQ(run(resized).code, OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+
+  const auto rejected = [&](const VideoOutputContracts& nextContracts)
+  {
+    EXPECT_EQ(run(nextContracts).code, OutputCoordinatorResultCode::INVALID_CONTRACT);
+  };
+  auto changed = resized;
+  changed.surface.channelDepth = 10;
+  rejected(changed);
+
+  changed = resized;
+  changed.surface.range = OutputColorRange::LIMITED;
+  changed.metadata.range = OutputColorRange::LIMITED;
+  changed.gui.range = OutputColorRange::LIMITED;
+  rejected(changed);
+
+  changed = resized;
+  changed.metadata.primaries = OutputColorPrimaries::BT2020;
+  rejected(changed);
+  changed = resized;
+  changed.metadata.transfer = OutputColorTransfer::PQ;
+  rejected(changed);
+
+  changed = resized;
+  changed.gui.sdrReferenceWhiteNits = 250.0F;
+  rejected(changed);
+  changed = resized;
+  changed.gui.encoding = GuiCompositeEncoding::SDR_IN_PQ;
+  rejected(changed);
+
+  changed = resized;
+  changed.participants = OutputParticipantComposition::VIDEO_GUI;
+  changed.videoRenderTargetRequired = true;
+  changed.target = {OutputEncoding::SDR_BT709, OutputColorPrimaries::BT709,
+                    OutputColorTransfer::SDR, OutputColorRange::FULL, std::nullopt,
+                    std::nullopt, HdrOutputLuminanceSource::NONE, 4096, 2160,
+                    VideoRenderTargetFormat::RGBA16_FLOAT, 4};
+  rejected(changed);
+
+  changed = RuntimeContracts(true, 4096, 2160);
+  rejected(changed);
+  changed = resized;
+  changed.executionContextGeneration = 5;
+  rejected(changed);
+  changed = resized;
+  changed.outputWidth = 0;
+  rejected(changed);
+  changed = resized;
+  changed.outputHeight = 0;
+  rejected(changed);
+}
+
+TEST(TestVideoOutputShadow, GeometryReplacementCannotDisplacePreparedCorrelatedActivation)
+{
+  VideoOutputCoordinator coordinator;
+  const auto predecessor = PhysicalBaseline();
+  ASSERT_EQ(coordinator.AdoptExistingOutputBaseline(
+                predecessor.targetUse, RuntimeContracts(false, 3840, 2160),
+                OutputResourceTokens{
+                    .surface = OutputResourceToken{201},
+                    .metadata = OutputResourceRequirement::NotRequired(),
+                    .target = OutputResourceRequirement::NotRequired(),
+                    .gui = OutputResourceRequirement::NotRequired(),
+                    .runtimeOutputTarget =
+                        OutputResourceRequirement::Ready(OutputResourceToken{202})})
+                .code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+
+  auto command = RuntimeOutputCommand(11, {101}, 8, 20, 31, 41, 50, 60, 0, 80, false);
+  const PresentationTargetUseCorrelation successor{{41}, RuntimeTarget(20, 31, false)};
+  command.authorization.targetUse = successor;
+  const auto candidateContracts = RuntimeContracts(false, 4096, 2160);
+  const auto request = coordinator.Request(command.authorization, candidateContracts, 0, true);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  ASSERT_TRUE(request.correlation);
+
+  OutputResourceTokens ready;
+  ready.metadata = OutputResourceRequirement::NotRequired();
+  ready.target = OutputResourceRequirement::NotRequired();
+  ready.gui = OutputResourceRequirement::Ready(OutputResourceToken{205});
+  ready.runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{206});
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, ready).code,
+            OutputCoordinatorResultCode::READY);
+  PhysicalActivationPlan plan;
+  const PhysicalActivationPlanContext context{
+      PhysicalActivationRuntimeIdentity{predecessor.runtimeOwner, predecessor.runtimeGeneration},
+      PhysicalActivationRuntimeIdentity{OutputOwnerInstanceIdentity{101}, 8}};
+  ASSERT_EQ(coordinator.PreparePhysicalActivationPlan(*request.correlation, plan, context).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+
+  const auto activeBefore = coordinator.GetActive();
+  const auto pendingBefore = coordinator.GetPending();
+  ASSERT_TRUE(activeBefore);
+  ASSERT_TRUE(pendingBefore);
+  const auto result = coordinator.ReplacePresentedGuiGeometryBaseline(
+      predecessor.targetUse, successor, candidateContracts,
+      OutputResourceTokens{
+          .surface = OutputResourceToken{207},
+          .metadata = OutputResourceRequirement::NotRequired(),
+          .target = OutputResourceRequirement::NotRequired(),
+          .gui = OutputResourceRequirement::NotRequired(),
+          .runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{208})});
+  EXPECT_EQ(result.code, OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS);
+  const auto activeAfter = coordinator.GetActive();
+  ASSERT_TRUE(activeAfter);
+  EXPECT_EQ(activeAfter->outputGeneration, activeBefore->outputGeneration);
+  EXPECT_EQ(activeAfter->ownerIdentity, activeBefore->ownerIdentity);
+  EXPECT_EQ(activeAfter->targetUse, activeBefore->targetUse);
+  EXPECT_EQ(activeAfter->resources, activeBefore->resources);
+  const auto pendingAfter = coordinator.GetPending();
+  ASSERT_TRUE(pendingAfter);
+  EXPECT_EQ(pendingAfter->transitionGeneration, pendingBefore->transitionGeneration);
+  EXPECT_EQ(pendingAfter->state, pendingBefore->state);
+  EXPECT_EQ(pendingAfter->preparedResources, pendingBefore->preparedResources);
+  ASSERT_TRUE(coordinator.GetPhysicalActivationPlan());
+  EXPECT_EQ(coordinator.GetPhysicalActivationPlan()->generation, plan.generation);
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+}
+
+TEST(TestVideoOutputShadow, PresentedGuiSdrReplacementRequiresExactSdrPredecessor)
+{
+  VideoOutputTransitionService service;
+  const auto predecessor = PhysicalBaseline();
+  const auto contracts = RuntimeContracts(false);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto oldOwner = service.Observer().Coordinator().GetActive()->ownerIdentity;
+  const auto oldBindingCount = service.Observer().OwnerBindings().size();
+
+  auto successor = predecessor;
+  successor.targetUse.targetGeneration = {41};
+  successor.runtimeOwner = {101};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  const OutputPresentedGuiSdrPredecessor exact{
+      predecessor.targetUse, predecessor.runtimeOwner, predecessor.runtimeGeneration,
+      predecessor.swapchainGeneration};
+  const auto rejected = [&](OutputPresentedGuiSdrPredecessor proof,
+                            OutputExistingPhysicalBaselineFacts next,
+                            VideoOutputContracts nextContracts)
+  {
+    EXPECT_NE(service.AdoptPresentedGuiSdrReplacement(proof, next, nextContracts).code,
+              OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+    const auto& coordinator = service.Observer().Coordinator();
+    ASSERT_TRUE(coordinator.GetActive());
+    EXPECT_EQ(coordinator.GetActive()->ownerIdentity, oldOwner);
+    EXPECT_EQ(coordinator.GetActive()->targetUse, predecessor.targetUse);
+    EXPECT_TRUE(coordinator.GetRetiring().empty());
+    EXPECT_EQ(service.Observer().OwnerBindings().size(), oldBindingCount);
+  };
+
+  auto forged = exact;
+  forged.runtimeOwner = {500};
+  rejected(forged, successor, contracts);
+  forged = exact;
+  forged.runtimeGeneration++;
+  rejected(forged, successor, contracts);
+  forged = exact;
+  forged.swapchainGeneration++;
+  rejected(forged, successor, contracts);
+  forged = exact;
+  forged.targetUse.targetGeneration = {39};
+  rejected(forged, successor, contracts);
+  auto mixedSuccessor = successor;
+  mixedSuccessor.targetUse.targetIdentity = RuntimeTarget(21, 30, false);
+  rejected(exact, mixedSuccessor, contracts);
+  mixedSuccessor = successor;
+  mixedSuccessor.swapchainGeneration = predecessor.swapchainGeneration;
+  rejected(exact, mixedSuccessor, contracts);
+  rejected(exact, successor, RuntimeContracts(true));
+  auto video = contracts;
+  video.participants = OutputParticipantComposition::VIDEO_GUI;
+  video.videoRenderTargetRequired = true;
+  rejected(exact, successor, video);
+
+  EXPECT_EQ(service.AdoptPresentedGuiSdrReplacement(exact, successor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  // Stale and repeated feedback cannot shift the new semantic owner again.
+  const auto activeAfter = service.Observer().Coordinator().GetActive();
+  ASSERT_TRUE(activeAfter);
+  const auto ownerAfter = activeAfter->ownerIdentity;
+  EXPECT_NE(service.AdoptPresentedGuiSdrReplacement(exact, successor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->ownerIdentity, ownerAfter);
+}
+
+TEST(TestVideoOutputShadow, PresentedGuiSdrReplacementPreservesRequestedVideoSuccessor)
+{
+  VideoOutputTransitionService service;
+  const auto baseline = PhysicalBaseline();
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(baseline, RuntimeContracts(false)).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto admission = service.AdmitRuntimeOutputCandidate(
+      RuntimeOutputCommand(10, {102}, 8, 20, 30, 41, 50, 60, 0, 80, false));
+  ASSERT_NE(admission.classification, VideoOutputShadowClassification::REJECTED);
+  ASSERT_TRUE(admission.correlation);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  const auto pendingGeneration =
+      service.Observer().Coordinator().GetPending()->transitionGeneration;
+  ASSERT_EQ(service.BeginActivationDeferral(*admission.correlation),
+            OutputActivationDeferralResult::BEGUN);
+  PhysicalActivationPlan plan;
+  const PhysicalActivationPlanContext context{
+      PhysicalActivationRuntimeIdentity{baseline.runtimeOwner, baseline.runtimeGeneration},
+      PhysicalActivationRuntimeIdentity{OutputOwnerInstanceIdentity{102}, 8}};
+  ASSERT_EQ(service.PreparePhysicalActivationPlan(*admission.correlation, plan, context).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+  ASSERT_TRUE(plan.IsValid());
+  const auto& prepared = service.Observer().Coordinator().GetPending()->preparedResources;
+  const auto token = prepared.runtimeOutputTarget &&
+                             prepared.runtimeOutputTarget->HasToken()
+                         ? prepared.runtimeOutputTarget->token
+                         : std::nullopt;
+  ASSERT_TRUE(service.Observer().Coordinator().DiscardPreparedRuntimeCandidate(
+      pendingGeneration, token));
+  ASSERT_TRUE(service.Observer().Coordinator().GetPhysicalActivationPlan());
+  ASSERT_EQ(service.Observer().Coordinator().GetPending()->state,
+            PendingOutputState::REQUESTED);
+
+  auto successor = baseline;
+  successor.targetUse.targetGeneration = {41};
+  successor.runtimeOwner = {101};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  const OutputPresentedGuiSdrPredecessor proof{
+      baseline.targetUse, baseline.runtimeOwner, baseline.runtimeGeneration,
+      baseline.swapchainGeneration};
+  ASSERT_EQ(service.AdoptPresentedGuiSdrReplacement(
+                proof, successor, RuntimeContracts(false)).code,
+            OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  EXPECT_EQ(service.Observer().Coordinator().GetPending()->transitionGeneration,
+            pendingGeneration);
+  EXPECT_FALSE(service.Observer().Coordinator().GetPhysicalActivationPlan())
+      << "discarded correlated candidate must not retain a live activation plan";
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->targetUse, successor.targetUse);
+}
+
+TEST(TestVideoOutputShadow, PresentedGuiSdrReplacementCompletesExactCancelledRuntimeRequest)
+{
+  VideoOutputTransitionService service;
+  const auto predecessor = PhysicalBaseline();
+  const auto contracts = RuntimeContracts(false);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+
+  const OutputOwnerInstanceIdentity cancelledOwner{102};
+  const auto command = RuntimeOutputCommand(10, cancelledOwner, 8, 20, 30, 41,
+                                            50, 60, 0, 80, false);
+  const auto admitted = service.AdmitRuntimeOutputCandidate(command);
+  ASSERT_TRUE(admitted.correlation);
+  ASSERT_EQ(service.CancelRuntimeOutputOwnersCandidate(*admitted.correlation, cancelledOwner),
+            OutputOwnerBindingStatus::BOUND);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  ASSERT_EQ(service.Observer().Coordinator().GetPending()->state,
+            PendingOutputState::REQUESTED);
+
+  const auto cancelledBindings = service.Observer().OwnerBindingsFor(*admitted.correlation);
+  for (const auto& binding : cancelledBindings)
+  {
+    if (binding.kind == OutputResourceKind::GUI_COMPOSITE &&
+        binding.lifecycle == OutputOwnerBindingLifecycle::PENDING && binding.requirement.token)
+    {
+      ASSERT_EQ(service.CancelAbandonedGuiCandidateBinding(
+                    *admitted.correlation, cancelledOwner,
+                    GuiCompositeResourceIdentity{8, cancelledOwner}, *binding.requirement.token),
+                OutputOwnerBindingStatus::BOUND);
+    }
+  }
+
+  auto successor = predecessor;
+  successor.targetUse.targetGeneration = {41};
+  successor.runtimeOwner = {103};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  const OutputPresentedGuiSdrPredecessor proof{
+      predecessor.targetUse, predecessor.runtimeOwner, predecessor.runtimeGeneration,
+      predecessor.swapchainGeneration};
+  ASSERT_EQ(service.AdoptPresentedGuiSdrReplacement(proof, successor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  const auto& coordinator = service.Observer().Coordinator();
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->targetUse, successor.targetUse);
+  EXPECT_FALSE(coordinator.GetPending());
+  ASSERT_EQ(coordinator.GetRetiring().size(), 1U);
+  EXPECT_EQ(coordinator.GetRetiring().front().targetUse, predecessor.targetUse);
+  EXPECT_FALSE(coordinator.HasDuplicateResourceOwnership());
+  // A cancelled correlation cannot subsequently be reused as a new candidate.
+  EXPECT_NE(service.RegisterRuntimeOutputOwnersCandidate(*admitted.correlation, cancelledOwner),
+            OutputOwnerBindingStatus::BOUND);
+}
+
+TEST(TestVideoOutputShadow, PresentedGuiSdrReplacementWaitsForCancelledGuiBindingTerminal)
+{
+  VideoOutputTransitionService service;
+  const auto predecessor = PhysicalBaseline();
+  const auto contracts = RuntimeContracts(false);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+
+  const OutputOwnerInstanceIdentity cancelledOwner{102};
+  const auto admitted = service.AdmitRuntimeOutputCandidate(
+      RuntimeOutputCommand(10, cancelledOwner, 8, 20, 30, 41, 50, 60, 0, 80, false));
+  ASSERT_TRUE(admitted.correlation);
+  ASSERT_EQ(service.CancelRuntimeOutputOwnersCandidate(*admitted.correlation, cancelledOwner),
+            OutputOwnerBindingStatus::BOUND);
+  const auto candidateBindings = service.Observer().OwnerBindingsFor(*admitted.correlation);
+  auto gui = std::find_if(candidateBindings.begin(), candidateBindings.end(), [](const auto& b)
+  {
+    return b.kind == OutputResourceKind::GUI_COMPOSITE &&
+           b.lifecycle == OutputOwnerBindingLifecycle::PENDING && b.requirement.HasToken();
+  });
+  ASSERT_NE(gui, candidateBindings.end());
+  const auto token = *gui->requirement.token;
+
+  auto successor = predecessor;
+  successor.targetUse.targetGeneration = {41};
+  successor.runtimeOwner = {103};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  const OutputPresentedGuiSdrPredecessor proof{
+      predecessor.targetUse, predecessor.runtimeOwner, predecessor.runtimeGeneration,
+      predecessor.swapchainGeneration};
+  ASSERT_EQ(service.AdoptPresentedGuiSdrReplacement(proof, successor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending())
+      << "live GUI resource prevents premature coordinator cleanup";
+  ASSERT_EQ(service.CancelAbandonedGuiCandidateBinding(
+                *admitted.correlation, cancelledOwner,
+                GuiCompositeResourceIdentity{8, cancelledOwner}, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_FALSE(service.Observer().Coordinator().GetPending())
+      << "terminal GUI evidence permits exact cleanup after C4 promotion";
+  ASSERT_TRUE(service.Observer().Coordinator().GetActive());
+  EXPECT_EQ(service.Observer().Coordinator().GetActive()->targetUse, successor.targetUse);
+}
+
+TEST(TestVideoOutputShadow, PresentedGuiSdrReplacementKeepsReissuedRuntimeCandidate)
+{
+  VideoOutputTransitionService service;
+  const auto predecessor = PhysicalBaseline();
+  const auto contracts = RuntimeContracts(false);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+
+  const OutputOwnerInstanceIdentity discardedOwner{102};
+  const auto admitted = service.AdmitRuntimeOutputCandidate(
+      RuntimeOutputCommand(10, discardedOwner, 8, 20, 30, 41, 50, 60, 0, 80, false));
+  ASSERT_TRUE(admitted.correlation);
+  ASSERT_EQ(service.CancelRuntimeOutputOwnersCandidate(*admitted.correlation, discardedOwner),
+            OutputOwnerBindingStatus::BOUND);
+  // The same transition is still live: a new runtime owner prepared resources.
+  const OutputOwnerInstanceIdentity liveOwner{104};
+  ASSERT_EQ(service.RegisterRuntimeOutputOwnersCandidate(*admitted.correlation, liveOwner),
+            OutputOwnerBindingStatus::BOUND);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  ASSERT_EQ(service.Observer().Coordinator().GetPending()->state,
+            PendingOutputState::READY);
+
+  auto successor = predecessor;
+  successor.targetUse.targetGeneration = {41};
+  successor.runtimeOwner = {103};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  const OutputPresentedGuiSdrPredecessor proof{
+      predecessor.targetUse, predecessor.runtimeOwner, predecessor.runtimeGeneration,
+      predecessor.swapchainGeneration};
+  ASSERT_EQ(service.AdoptPresentedGuiSdrReplacement(proof, successor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  EXPECT_EQ(service.Observer().Coordinator().Correlate(
+                service.Observer().Coordinator().GetPending()->transitionGeneration),
+            admitted.correlation);
+}
+
+TEST(TestVideoOutputShadow, PresentedGuiSdrReplacementKeepsCancelledDifferentTarget)
+{
+  VideoOutputTransitionService service;
+  const auto predecessor = PhysicalBaseline();
+  const auto contracts = RuntimeContracts(false);
+  ASSERT_EQ(service.AdoptExistingPhysicalBaseline(predecessor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+
+  const OutputOwnerInstanceIdentity cancelledOwner{102};
+  const auto admitted = service.AdmitRuntimeOutputCandidate(
+      RuntimeOutputCommand(10, cancelledOwner, 8, 20, 30, 41, 50, 60, 0, 80, false));
+  ASSERT_TRUE(admitted.correlation);
+  ASSERT_EQ(service.CancelRuntimeOutputOwnersCandidate(*admitted.correlation, cancelledOwner),
+            OutputOwnerBindingStatus::BOUND);
+
+  auto successor = predecessor;
+  successor.targetUse.targetGeneration = {42}; // not the cancelled request's target
+  successor.runtimeOwner = {103};
+  successor.runtimeGeneration = 8;
+  successor.swapchainGeneration = 12;
+  const OutputPresentedGuiSdrPredecessor proof{
+      predecessor.targetUse, predecessor.runtimeOwner, predecessor.runtimeGeneration,
+      predecessor.swapchainGeneration};
+  ASSERT_EQ(service.AdoptPresentedGuiSdrReplacement(proof, successor, contracts).code,
+            OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT);
+  ASSERT_TRUE(service.Observer().Coordinator().GetPending());
+  EXPECT_EQ(service.Observer().Coordinator().Correlate(
+                service.Observer().Coordinator().GetPending()->transitionGeneration),
+            admitted.correlation);
 }
 
 TEST(TestVideoOutputShadow, TerminalBaselineRejectsMismatchedPhysicalTargetIdentity)
@@ -880,6 +1752,9 @@ TEST(TestVideoOutputShadow,
 {
   VideoOutputTransitionService service;
   const auto request = RuntimeOutputCommand();
+  ASSERT_FALSE(request.preparation)
+      << "runtime-output requests carry logical contracts, not adapter preparation snapshots";
+  ASSERT_TRUE(request.runtimeOutputContracts);
   const auto pendingAdmission = service.AdmitRuntimeOutputCandidate(request);
   ASSERT_NE(pendingAdmission.classification, VideoOutputShadowClassification::REJECTED);
   ASSERT_TRUE(pendingAdmission.correlation);
@@ -1536,6 +2411,108 @@ TEST(TestVideoOutputShadow, CandidateScopedMetadataBindingRetainsExactRuntimeOwn
       << "candidate scope generation 47 must not authorize metadata resource generation 48";
 }
 
+TEST(TestVideoOutputShadow, GamescopeB1eExactWsiMetadataAdvancesCoordinatorToReady)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  const auto command = GamescopeWsiPqCandidateCommand();
+  ASSERT_TRUE(command.candidatePreparationScope->IsValid());
+  EXPECT_FALSE(command.IsTransportValid()); // Not yet assigned mailbox generations.
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  ASSERT_TRUE(event->command);
+  ASSERT_TRUE(event->command->IsTransportValid());
+  const auto observed = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_EQ(observed.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  ASSERT_TRUE(observed.correlation);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
+
+  const auto owner = command.candidatePreparationScope->runtimeCandidateOwner;
+  const auto runtimeGeneration = command.candidatePreparationScope->runtimeGeneration;
+  EXPECT_EQ(observer.RegisterRuntimeOutputOwnersCandidate(*observed.correlation, owner),
+            OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE);
+  EXPECT_EQ(observer.ReportGuiOwnerReady(
+                *observed.correlation, GuiCompositeResourceIdentity{runtimeGeneration, owner}),
+            OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE);
+  EXPECT_EQ(observer.ReportMetadataOwnerReady(*observed.correlation, std::nullopt),
+            OutputOwnerBindingStatus::NOT_REQUIRED);
+  const auto& pending = observer.Coordinator().GetPending();
+  ASSERT_TRUE(pending);
+  EXPECT_EQ(pending->state, PendingOutputState::READY);
+  EXPECT_EQ(pending->preparedResources.metadata.state,
+            OutputResourceRequirementState::NOT_REQUIRED);
+  EXPECT_FALSE(pending->preparedResources.metadata.token);
+  EXPECT_EQ(pending->preparedResources.gui.state, OutputResourceRequirementState::READY);
+  ASSERT_TRUE(pending->preparedResources.runtimeOutputTarget);
+  EXPECT_EQ(pending->preparedResources.runtimeOutputTarget->state,
+            OutputResourceRequirementState::READY);
+
+  const auto bindings = observer.OwnerBindingsFor(*observed.correlation);
+  const auto metadata = std::find_if(bindings.begin(), bindings.end(), [](const auto& binding)
+  { return binding.kind == OutputResourceKind::METADATA; });
+  ASSERT_NE(metadata, bindings.end());
+  EXPECT_EQ(metadata->lifecycle, OutputOwnerBindingLifecycle::TERMINAL);
+  EXPECT_EQ(metadata->ownerInstanceIdentity, owner);
+  EXPECT_FALSE(metadata->ownerResourceGeneration);
+}
+
+TEST(TestVideoOutputShadow, GamescopeB1eRejectsInventedMetadataAndWrongCorrelation)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  const auto command = GamescopeWsiPqCandidateCommand();
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto observed = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_TRUE(observed.correlation);
+  const auto correlation = *observed.correlation;
+  auto wrongCorrelation = correlation;
+  ++wrongCorrelation.transitionGeneration;
+  EXPECT_EQ(observer.ReportMetadataOwnerReady(wrongCorrelation, std::nullopt),
+            OutputOwnerBindingStatus::STALE_TRANSITION);
+  EXPECT_EQ(observer.ReportMetadataOwnerReady(correlation, 47),
+            OutputOwnerBindingStatus::INVALID);
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
+  EXPECT_TRUE(observer.OwnerBindingsFor(correlation).empty());
+}
+
+TEST(TestVideoOutputShadow, GamescopeB1eRejectsUnwitnessedAndWrongDomainMetadata)
+{
+  const auto base = GamescopeWsiPqCandidateCommand();
+  ASSERT_TRUE(base.candidatePreparationScope);
+  ASSERT_TRUE(base.preparation);
+  EXPECT_TRUE(IsGamescopeWsiHdr10MetadataWithoutDescription(
+      *base.candidatePreparationScope, base.preparation->metadata));
+
+  auto noWitness = *base.candidatePreparationScope;
+  noWitness.gamescopeWsiHdr10.reset();
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(noWitness,
+                                                               base.preparation->metadata));
+  auto wrongOwner = *base.candidatePreparationScope;
+  wrongOwner.gamescopeWsiHdr10->runtimeOwner = {9999};
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(wrongOwner,
+                                                               base.preparation->metadata));
+  auto wrongDescriptionGeneration = *base.candidatePreparationScope;
+  wrongDescriptionGeneration.imageDescriptionResourceGeneration = 47;
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(
+      wrongDescriptionGeneration, base.preparation->metadata));
+  auto wrongDomain = base.preparation->metadata;
+  wrongDomain.encoding = OutputSurfaceEncoding::SDR;
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(*base.candidatePreparationScope,
+                                                               wrongDomain));
+  wrongDomain = base.preparation->metadata;
+  wrongDomain.kind = OutputMetadataPreparationKind::NATIVE_SDR;
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(*base.candidatePreparationScope,
+                                                               wrongDomain));
+  wrongDomain = base.preparation->metadata;
+  wrongDomain.preparedResourceGeneration = 47;
+  EXPECT_FALSE(IsGamescopeWsiHdr10MetadataWithoutDescription(*base.candidatePreparationScope,
+                                                               wrongDomain));
+}
+
 TEST(TestVideoOutputShadow,
      CandidateScopedNativeSdrRegistersNoDescriptionAndExactDirectGraphOwners)
 {
@@ -1704,6 +2681,153 @@ TEST(TestVideoOutputShadow, ActiveRebindPreservesExactTargetUseForTheNextActivat
             std::optional<PresentationTargetUseCorrelation>{reboundTargetUse});
   EXPECT_EQ(plan.candidateTargetUse,
             std::optional<PresentationTargetUseCorrelation>{successorTargetUse});
+}
+
+TEST(TestVideoOutputShadow, SameContractVideoGuiGeometryCandidateRequiresCorrelatedSuccessor)
+{
+  VideoOutputShadowObserver observer;
+  const auto contracts = SdrVideoGuiContracts();
+  ASSERT_EQ(contracts.participants, OutputParticipantComposition::VIDEO_GUI);
+  ASSERT_TRUE(contracts.videoRenderTargetRequired);
+
+  const PresentationTargetUseCorrelation activeTargetUse{{40}, RuntimeTarget(20, 30, false)};
+  OutputResourceTokens activeResources{
+      .surface = OutputResourceToken{201},
+      .metadata = OutputResourceRequirement::NotRequired(),
+      .target = OutputResourceRequirement::NotRequired(),
+      .gui = OutputResourceRequirement::NotRequired(),
+      .runtimeOutputTarget = OutputResourceRequirement::Ready(OutputResourceToken{202})};
+  ASSERT_EQ(observer.Coordinator()
+                .AdoptExistingOutputBaseline(activeTargetUse, contracts, activeResources)
+                .code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  const auto activeBefore = observer.Coordinator().GetActive();
+  ASSERT_TRUE(activeBefore);
+
+  auto ordinary = NativeSdrCommand(1);
+  ordinary.preparation->target.allocationWidth = 4096;
+  ordinary.preparation->target.allocationHeight = 2160;
+  ordinary.authorization.targetUse = activeTargetUse;
+  VideoOutputCoordinator sameTargetControl;
+  ASSERT_EQ(sameTargetControl.AdoptExistingOutputBaseline(activeTargetUse, contracts,
+                                                          activeResources)
+                .code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  EXPECT_EQ(sameTargetControl.Request(ordinary.authorization, contracts, 0).code,
+            OutputCoordinatorResultCode::REBOUND_ACTIVE);
+  CurrentOutputAuthorizationMailbox ordinaryMailbox;
+  ASSERT_EQ(ordinaryMailbox.Publish(ordinary), CurrentOutputMailboxResult::PUBLISHED);
+  const auto ordinaryEvent = ordinaryMailbox.Take();
+  ASSERT_TRUE(ordinaryEvent);
+  const auto ordinaryObservation = observer.CommitPrepared(
+      PrepareVideoOutputShadowEvent(*ordinaryEvent), ordinaryMailbox.QualificationGeneration());
+  EXPECT_EQ(ordinaryObservation.classification, VideoOutputShadowClassification::UNCHANGED);
+  EXPECT_FALSE(ordinaryObservation.correlation);
+  EXPECT_FALSE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetActive()->targetUse,
+            std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
+
+  auto candidate = SdrVideoGuiCandidateCommand();
+  CurrentOutputAuthorizationMailbox mailbox;
+  ASSERT_EQ(mailbox.Publish(candidate), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  const auto prepared = PrepareVideoOutputShadowEvent(*event);
+  ASSERT_TRUE(prepared.build);
+  ASSERT_TRUE(prepared.build->IsValid());
+  ASSERT_TRUE(candidate.authorization.targetUse);
+  EXPECT_NE(*candidate.authorization.targetUse, activeTargetUse);
+
+  const auto exactCandidateTarget = *candidate.authorization.targetUse;
+  const auto observed = observer.CommitPrepared(
+      prepared, mailbox.QualificationGeneration(), std::nullopt, exactCandidateTarget);
+  EXPECT_EQ(observed.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  ASSERT_TRUE(observed.coordinatorRequest)
+      << "a different exact candidate PTA target must create a pending transition";
+  ASSERT_EQ(observed.coordinatorRequest->code, OutputCoordinatorResultCode::REQUESTED);
+  ASSERT_TRUE(observed.correlation);
+  ASSERT_TRUE(observed.transitionGeneration);
+  ASSERT_TRUE(observed.correlation->IsValid());
+  EXPECT_NE(observed.transitionGeneration.value_or(0), 0U);
+  EXPECT_FALSE(activeBefore->transitionProvenance);
+  EXPECT_EQ(observer.Coordinator().Correlate(*observed.transitionGeneration),
+            observed.correlation);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetPending()->state, PendingOutputState::REQUESTED);
+  EXPECT_EQ(observer.Coordinator().GetPending()->authorization.targetUse,
+            candidate.authorization.targetUse);
+  EXPECT_EQ(observer.Coordinator().GetActive()->ownerIdentity, activeBefore->ownerIdentity);
+  EXPECT_EQ(observer.Coordinator().GetActive()->targetUse,
+            std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
+
+  VideoOutputPreparationAuthority preparationAuthority;
+  ASSERT_TRUE(preparationAuthority.BeginCandidate(*candidate.candidatePreparationScope));
+  EXPECT_TRUE(preparationAuthority.BindCandidateCorrelation(
+      *candidate.candidatePreparationScope, *observed.correlation));
+  EXPECT_EQ(preparationAuthority.CandidateCorrelation(*candidate.candidatePreparationScope),
+            observed.correlation);
+  auto wrongCorrelation = *observed.correlation;
+  ++wrongCorrelation.transitionGeneration;
+  EXPECT_FALSE(preparationAuthority.BindCandidateCorrelation(
+      *candidate.candidatePreparationScope, wrongCorrelation));
+
+  const auto repeated = observer.CommitPrepared(
+      prepared, mailbox.QualificationGeneration(), std::nullopt, exactCandidateTarget);
+  EXPECT_EQ(repeated.correlation, observed.correlation);
+  EXPECT_EQ(repeated.transitionGeneration, observed.transitionGeneration);
+  EXPECT_EQ(observer.Coordinator().GetPending()->transitionGeneration,
+            observed.transitionGeneration);
+  EXPECT_EQ(observer.Coordinator().GetActive()->targetUse,
+            std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
+
+  auto& coordinator = observer.Coordinator();
+  if (coordinator.GetPending()->state == PendingOutputState::REQUESTED)
+  {
+    EXPECT_EQ(coordinator.MarkReady(observed.transitionGeneration.value(), {}).code,
+              OutputCoordinatorResultCode::READY);
+  }
+  ASSERT_EQ(coordinator.GetPending()->state, PendingOutputState::READY);
+  ASSERT_TRUE(coordinator.DiscardPreparedRuntimeCandidate(
+      observed.transitionGeneration.value(), std::nullopt));
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::REQUESTED);
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, activeBefore->ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->targetUse,
+            std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
+
+  VideoOutputShadowObserver staleObserver;
+  ASSERT_EQ(staleObserver.Coordinator()
+                .AdoptExistingOutputBaseline(activeTargetUse, contracts, activeResources)
+                .code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+  CurrentOutputAuthorizationMailbox staleMailbox;
+  ASSERT_EQ(staleMailbox.Publish(SdrVideoGuiCandidateCommand(3)),
+            CurrentOutputMailboxResult::PUBLISHED);
+  const auto staleEvent = staleMailbox.Take();
+  ASSERT_TRUE(staleEvent);
+  const auto stalePrepared = PrepareVideoOutputShadowEvent(*staleEvent);
+  const auto staleWitness = PresentationTargetUseCorrelation{{42}, RuntimeTarget(20, 31, false)};
+  const auto stale = staleObserver.CommitPrepared(
+      stalePrepared, staleMailbox.QualificationGeneration(), std::nullopt, staleWitness);
+  EXPECT_EQ(stale.classification, VideoOutputShadowClassification::REJECTED);
+  EXPECT_EQ(stale.reason, VideoOutputShadowReason::STALE_CANDIDATE_PRESENTATION_TARGET);
+  EXPECT_FALSE(staleObserver.Coordinator().GetPending());
+  EXPECT_EQ(staleObserver.Coordinator().GetActive()->targetUse,
+            std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
+
+  auto mismatched = SdrVideoGuiCandidateCommand(4);
+  mismatched.authorization.targetUse->targetGeneration = {42};
+  EXPECT_FALSE(mismatched.IsTransportValid());
+  CurrentOutputAuthorizationMailbox mismatchedMailbox;
+  ASSERT_EQ(mismatchedMailbox.Publish(mismatched), CurrentOutputMailboxResult::PUBLISHED);
+  const auto mismatchedEvent = mismatchedMailbox.Take();
+  ASSERT_TRUE(mismatchedEvent);
+  const auto rejectedMismatch = staleObserver.CommitPrepared(
+      PrepareVideoOutputShadowEvent(*mismatchedEvent),
+      mismatchedMailbox.QualificationGeneration(), std::nullopt,
+      mismatched.authorization.targetUse);
+  EXPECT_EQ(rejectedMismatch.classification, VideoOutputShadowClassification::REJECTED);
+  EXPECT_EQ(rejectedMismatch.reason, VideoOutputShadowReason::INVALID_COMMAND_TRANSPORT);
+  EXPECT_FALSE(staleObserver.Coordinator().GetPending());
 }
 
 TEST(TestVideoOutputShadow,
@@ -3105,4 +4229,72 @@ TEST(TestVideoOutputShadow, PresentationRetirementLedgerRequiresExactTargetIdent
   EXPECT_TRUE(observed.realizations.empty());
   EXPECT_TRUE(observed.terminalities.empty());
   EXPECT_FALSE(observed.frameReferences);
+}
+
+TEST(TestVideoOutputShadow, AbandonedUnactivatedGuiOwnerCancelsOnlyExactPendingBinding)
+{
+  VideoOutputShadowObserver observer;
+  const OutputTransitionCorrelation correlation{{71}, 12};
+  const OutputOwnerInstanceIdentity owner{14};
+  const GuiCompositeResourceIdentity resource{3, owner};
+  const OutputResourceToken token{901};
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      observer, correlation, owner, resource.generation, token);
+  EXPECT_EQ(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer),
+            OutputOwnerBindingLifecycle::TERMINAL);
+  EXPECT_NE(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, token),
+            OutputOwnerBindingStatus::BOUND);
+}
+
+TEST(TestVideoOutputShadow, AbandonedGuiOwnerRefusesWrongIdentityOrActiveBinding)
+{
+  VideoOutputShadowObserver observer;
+  const OutputTransitionCorrelation correlation{{71}, 12};
+  const OutputOwnerInstanceIdentity owner{14};
+  const GuiCompositeResourceIdentity resource{3, owner};
+  const OutputResourceToken token{901};
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      observer, correlation, owner, resource.generation, token);
+  EXPECT_NE(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, {4, owner}, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_NE(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, {902}),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer),
+            OutputOwnerBindingLifecycle::PENDING);
+
+  VideoOutputShadowObserver active;
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      active, correlation, owner, resource.generation, token,
+      OutputOwnerBindingLifecycle::ACTIVE, OutputActiveOwnerIdentity{22});
+  EXPECT_NE(active.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(active),
+            OutputOwnerBindingLifecycle::ACTIVE);
+}
+
+TEST(TestVideoOutputShadow, AbandonedGuiOwnerRejectsDuplicateCandidateToken)
+{
+  VideoOutputShadowObserver observer;
+  const OutputTransitionCorrelation correlation{{71}, 12};
+  const OutputOwnerInstanceIdentity owner{14};
+  const GuiCompositeResourceIdentity resource{3, owner};
+  const OutputResourceToken token{901};
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      observer, correlation, owner, resource.generation, token);
+  VideoOutputShadowTestAccess::InjectAbandonedGuiOwner(
+      observer, correlation, owner, resource.generation, token);
+  EXPECT_EQ(observer.CancelAbandonedGuiCandidateBinding(
+                correlation, owner, resource, token),
+            OutputOwnerBindingStatus::CONFLICT);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer),
+            OutputOwnerBindingLifecycle::PENDING);
+  EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer, 1),
+            OutputOwnerBindingLifecycle::PENDING);
 }

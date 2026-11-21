@@ -19,6 +19,29 @@ COMPONENTS = {1: "render_manager", 2: "video_renderer", 3: "libplacebo",
               21: "gui_application", 22: "gui_output_lifecycle",
               23: "pq_gui_coordinator", 24: "sdr_output_lifecycle",
               25: "gui_only_pq_handoff", 26: "resource_admission"}
+VIDEO_SOURCE_CLASSES = {0: "UNKNOWN", 1: "CONTRADICTORY", 2: "SDR", 3: "HDR10",
+                        4: "HLG", 5: "HDR10_PLUS", 6: "DOLBY_VISION_PROFILE_5",
+                        7: "DOLBY_VISION_PROFILE_7", 8: "DOLBY_VISION_PROFILE_8_1",
+                        9: "DOLBY_VISION_PROFILE_8_4", 10: "DOLBY_VISION_PROFILE_10",
+                        11: "DOLBY_VISION_UNSUPPORTED"}
+HDR_OUTPUT_PREFERENCES = {0: "AUTO", 1: "FORCE_HDR", 2: "FORCE_SDR"}
+VIDEO_TONE_MAP_METHODS = {0: "OFF", 1: "REINHARD", 2: "ACES", 3: "HABLE"}
+POLICY_DISPOSITIONS = {0: "SUPPORTED", 1: "SAFE_FALLBACK", 2: "UNSUPPORTED",
+                       3: "INVALID_INPUT"}
+COLOR_EXECUTION_DISPOSITIONS = {0: "DIRECT", 1: "QUALIFIED", 2: "SAFE_FALLBACK", 3: "REJECT"}
+SAFE_FALLBACK_EXECUTIONS = {0: "NONE", 1: "DIRECT_PRESENTATION", 2: "QUALIFIED_PROCESSING"}
+POLICY_REASONS = {
+    0: "NONE", 1: "INVALID_SOURCE", 2: "INVALID_CAPABILITY_GENERATION",
+    3: "INVALID_SETTINGS_GENERATION", 4: "UNKNOWN_SOURCE", 5: "CONTRADICTORY_SOURCE",
+    6: "SOURCE_IMPORT_UNAVAILABLE", 7: "MANDATORY_DV_RESHAPE_UNAVAILABLE", 8: "DV_RPU_ABSENT",
+    9: "DV_RPU_UNVALIDATED", 10: "DV_RPU_MALFORMED", 11: "DV_RPU_UNSUPPORTED",
+    12: "DV_RESIDUAL_REQUIRED", 13: "DV_BASE_LAYER_NOT_PROVEN", 14: "DV_BASE_LAYER_FALLBACK",
+    15: "DV_OPTIONAL_RESHAPE_SKIPPED", 16: "INVALID_DV81_ROUTE_OVERRIDE",
+    17: "DISPLAY_CAPABILITY_UNKNOWN", 18: "HDR_DISPLAY_UNAVAILABLE",
+    19: "HDR_TARGET_LUMINANCE_UNAVAILABLE", 20: "TONE_MAPPING_UNAVAILABLE",
+    21: "HLG_NATIVE_OUTPUT_UNAVAILABLE", 22: "HDR10_PLUS_PROCESSING_UNAVAILABLE",
+    23: "HDR10_PLUS_OUTPUT_UNAVAILABLE", 24: "NATIVE_PLATFORM_REQUIRED",
+    25: "INTERLACED_PROCESSING_UNAVAILABLE", 26: "TONE_MAPPING_METHOD_UNSUPPORTED"}
 PQ_GUI_RECONCILE_REASONS = {
     1: "ENTRY", 2: "COMPOSITION_RECONCILE", 3: "EXECUTION_CAPACITY",
     4: "EXECUTE_PENDING_COMPOSITION", 5: "WAITING_FOR_SUBMISSION",
@@ -354,6 +377,7 @@ CURRENT_T_RECONCILE_REASONS = {
     9: "RECONCILE_STALE_CONTEXT", 10: "RECONCILE_STALE_IDENTITY",
     11: "RECONCILE_INVALID_RESULT", 12: "CURRENT_CHANGED_DURING_RECONCILE",
     13: "SUCCESS_EXACT_T_AVAILABLE", 14: "SUCCESS_EXACT_T_UNAVAILABLE",
+    15: "RECONCILE_GRAPH_OPERATION_BUSY",
 }
 RECONCILE_STATUSES = {
     0: "SUCCESS", 1: "PENDING", 2: "CONTAINED", 3: "STALE_CONTEXT",
@@ -3533,6 +3557,233 @@ def build_generic_sdr_composition_lifecycle(events):
     return rows
 
 
+def build_wayland_output_routes(events):
+    """Join output authority and realization to WSI facts by exact generations."""
+    selections = {}
+    contracts = {}
+    wsi_presents = defaultdict(list)
+    for event in events:
+        if event["component"] != 6:
+            continue
+        facts = event["facts"]
+        # VulkanWaylandSwapchain reason 100 records the exact surface/swapchain generations and
+        # VkColorSpaceKHR/VkFormat used by each vkQueuePresentKHR call. It has no runtime-owner
+        # field; use the exact resource-generation pair and never a timestamp join.
+        if event["reason"] == 100 and event["event"] in (3, 5) and len(facts) >= 8:
+            wsi_presents[(facts[0], facts[1])].append(event)
+            continue
+        if event["event"] != 12:
+            continue
+        if event["reason"] not in (350, 351) or len(facts) < 12:
+            continue
+        key = tuple(facts[:4])  # runtime owner/generation + surface/swapchain generation
+        if event["reason"] == 350:
+            selections[key] = event
+        else:
+            contracts[key] = event
+
+    route_keys = set(selections) | set(contracts)
+    # Preserve recorder-only WSI format evidence even for legacy captures that predate the
+    # activation snapshot. These rows explicitly lack runtime-owner mapping; no owner is inferred.
+    route_surface_swapchains = {(key[2], key[3]) for key in route_keys}
+    route_keys.update((0, 0, surface_generation, swapchain_generation)
+                      for surface_generation, swapchain_generation in wsi_presents
+                      if (surface_generation, swapchain_generation) not in
+                      route_surface_swapchains)
+
+    rows = []
+    for key in sorted(route_keys):
+        selection = selections.get(key)
+        contract = contracts.get(key)
+        sf = selection["facts"] if selection else [0] * 12
+        cf = contract["facts"] if contract else [0] * 12
+        capability_flags = sf[9]
+        contract_flags = cf[11]
+        present_events = wsi_presents.get((key[2], key[3]), [])
+        present_facts = [event["facts"] for event in present_events]
+        rows.append({
+            "runtime_owner": key[0] if key[0] else "",
+            "runtime_generation": key[1] if key[1] else "",
+            "surface_generation": key[2], "swapchain_generation": key[3],
+            "selection_record": "PRESENT" if selection else "MISSING",
+            "selection_seq": selection["seq"] if selection else "",
+            "selected_output_global": sf[4] if selection else "",
+            "backend_id_fnv1a64": sf[5] if selection else "",
+            "display_output_generation": sf[6] if selection else "",
+            "environment_display_generation": sf[7] if selection else "",
+            "environment_settings_generation": sf[8] if selection else "",
+            "display_capability_query_status": capability_flags & 0xFF,
+            "supports_hdr10": (capability_flags >> 8) & 1,
+            "supports_hlg": (capability_flags >> 9) & 1,
+            "effective_kodi_hdr_enabled": (capability_flags >> 10) & 1,
+            "policy_snapshot_matches_runtime_environment": (capability_flags >> 11) & 1,
+            "hdr_output_preference": (capability_flags >> 16) & 0xFF,
+            "output_policy_authority": sf[10] if selection else "",
+            "output_policy_generation": sf[11] if selection else "",
+            "realized_contract_record": "PRESENT" if contract else "MISSING",
+            "contract_seq": contract["seq"] if contract else "",
+            "vk_format": cf[4] if contract else "",
+            "vk_color_space": cf[5] if contract else "",
+            "presentation_signal": cf[6] if contract else "",
+            "surface_encoding": cf[7] if contract else "",
+            "primaries": cf[8] if contract else "",
+            "transfer": cf[9] if contract else "",
+            "range": cf[10] if contract else "",
+            "channel_depth": contract_flags & 0xFF if contract else "",
+            "semantic_authority": (contract_flags >> 8) & 0xFF if contract else "",
+            "wsi_color_authority": (contract_flags >> 16) & 0xFF if contract else "",
+            "policy_encoding": (contract_flags >> 24) & 0xFF if contract else "",
+            "policy_primaries": (contract_flags >> 32) & 0xFF if contract else "",
+            "explicit_transfer": (contract_flags >> 40) & 1 if contract else "",
+            "explicit_range": (contract_flags >> 41) & 1 if contract else "",
+            "opaque_alpha": (contract_flags >> 42) & 1 if contract else "",
+            "wsi_join": ("EXACT_SURFACE_SWAPCHAIN_GENERATIONS" if present_events
+                         else "NO_MATCHING_WSI_PRESENT_CALL"),
+            "wsi_present_call_count": len(present_events),
+            "wsi_present_success_count": sum(event["event"] == 3 for event in present_events),
+            "wsi_present_reject_count": sum(event["event"] == 5 for event in present_events),
+            "wsi_vk_formats": ";".join(str(value) for value in sorted(
+                {facts[7] for facts in present_facts})),
+            "wsi_vk_color_spaces": ";".join(str(value) for value in sorted(
+                {facts[6] for facts in present_facts})),
+            "wsi_image_generations": ";".join(str(value) for value in sorted(
+                {facts[2] for facts in present_facts})),
+            "wsi_image_indices": ";".join(str(value) for value in sorted(
+                {facts[3] for facts in present_facts})),
+        })
+    return rows
+
+
+def build_video_color_policy_decisions(events):
+    """Decode exact VideoColorPolicy inputs and route for each source decision."""
+    rows = []
+    for event in events:
+        if (event["component"] != 2 or event["event"] != 12 or event["reason"] != 503 or
+                len(event["facts"]) < 12):
+            continue
+        f = event["facts"]
+        inputs = f[7]
+        outcome = f[8]
+        disposition = outcome & 0xFF
+        execution = (outcome >> 8) & 0xFF
+        fallback = (outcome >> 16) & 0xFF
+        rows.append({
+            "seq": event["seq"], "mono_ns": event["mono_ns"],
+            "source_identity": f"{f[0]}:{f[1]}:{f[2]}",
+            "source_epoch": f[0], "source_sequence": f[1], "timeline_generation": f[2],
+            "renderer_generation": f[3], "display_generation": f[4],
+            "settings_generation": f[5], "source_class": VIDEO_SOURCE_CLASSES.get(f[6], "UNKNOWN"),
+            "hdr_output_preference": HDR_OUTPUT_PREFERENCES.get(inputs & 0xFF, "UNKNOWN"),
+            "display_hdr_enabled": (inputs >> 8) & 1,
+            "tone_map_method": VIDEO_TONE_MAP_METHODS.get((inputs >> 16) & 0xFF, "UNKNOWN"),
+            "sdr_output_requested": (inputs >> 24) & 1,
+            "color_processor_allowed": (inputs >> 25) & 1,
+            "can_tone_map_evaluated": (inputs >> 26) & 1,
+            "can_tone_map": (inputs >> 27) & 1,
+            "policy_disposition": POLICY_DISPOSITIONS.get(disposition, "UNKNOWN"),
+            "execution": COLOR_EXECUTION_DISPOSITIONS.get(execution, "UNKNOWN"),
+            "safe_fallback_execution": SAFE_FALLBACK_EXECUTIONS.get(fallback, "UNKNOWN"),
+            "policy_reason": POLICY_REASONS.get(f[9], "UNKNOWN"),
+            "policy_reason_value": f[9], "output_encoding": f[10],
+            "processing_tone_map": f[11], "facts": ":".join(str(value) for value in f)})
+    return rows
+
+
+def build_wayland_image_description_presentations(events):
+    """Join marshalled description -> WSI attempt -> queuePresent -> exact feedback.
+
+    No timestamp or serial-number-only association is used. The WSI key is
+    (surface generation, swapchain generation, present serial); the image-description key
+    includes runtime/output-policy/capability and surface/drawable generations.
+    """
+    attachments = []
+    bindings = {}
+    binding_details = {}
+    wsi = defaultdict(list)
+    feedback = defaultdict(list)
+    wsi_surface_commits = defaultdict(list)
+    for event in events:
+        if event["component"] != 6:
+            continue
+        f = event["facts"]
+        if event["reason"] == 352 and event["event"] == 12 and len(f) >= 12:
+            attachments.append(event)
+        elif event["reason"] == 353 and event["event"] == 12 and len(f) >= 12:
+            bindings[(f[0], f[1], f[2], f[3])] = event
+        elif event["reason"] == 354 and event["event"] == 12 and len(f) >= 12:
+            binding_details[(f[0], f[1], f[2], f[3])] = event
+        elif event["reason"] == 100 and event["event"] in (3, 5) and len(f) >= 8:
+            # reason 100: surface, swapchain, image, index, serial, context, colorspace, format...
+            wsi[(f[0], f[1], f[4])].append(event)
+        elif event["reason"] == 318 and event["event"] in (4, 5) and len(f) >= 2:
+            feedback[f[1]].append(event)
+        elif (event["reason"] == 118 and event["event"] == 3 and event["result"] == 2 and
+              len(f) >= 7):
+            # Result 2 is the WSI-owned commit correlation schema. Other reason-118 records
+            # describe separate Kodi commits whose facts[4] is an application iteration.
+            wsi_surface_commits[(f[4], f[1], f[3], f[5], f[6], f[2])].append(event)
+
+    rows = []
+    for key, binding in sorted(bindings.items(), key=lambda item: item[1]["seq"]):
+        detail = binding_details.get(key)
+        a = binding["facts"]
+        matching_attachments = []
+        if detail:
+            b = detail["facts"]
+            for attachment in attachments:
+                d = attachment["facts"]
+                if (attachment["result"] == 1 and
+                        a[4] == d[0] and a[5] == d[1] and a[6] == d[2] and a[7] == d[3] and
+                        b[4] == d[4] and b[5] == d[5] and b[6] == d[6] and b[7] == d[7] and
+                        a[9] == d[8] and b[8] == d[8] and a[10] == d[9] and b[9] == d[9] and
+                        a[11] == d[10] and b[10] == d[10] and b[11] == d[11]):
+                    matching_attachments.append(attachment)
+        present_events = wsi.get((a[2], a[3], a[0]), [])
+        feedback_events = feedback.get(a[1], [])
+        commit_events = wsi_surface_commits.get((a[1], a[2], a[3], a[4], a[5], a[11]), [])
+        description_exact = (binding["result"] == 1 and detail is not None and
+                             detail["result"] == 1 and bool(matching_attachments))
+        wsi_accepted = bool(present_events and present_events[-1]["event"] == 3)
+        rows.append({
+            "present_serial": a[0], "feedback_id": a[1],
+            "runtime_owner": a[4], "runtime_generation": a[5],
+            "output_policy_authority": a[6], "output_policy_generation": a[7],
+            "capability_generation": a[8], "surface_generation": a[9],
+            "drawable_generation": a[10], "presentation_generation": a[11],
+            "swapchain_generation": a[3],
+            "description_marshal_record": "MATCHED" if matching_attachments else "MISSING_OR_MISMATCHED",
+            "description_marshal_seq": matching_attachments[-1]["seq"] if matching_attachments else "",
+            "description_identity_exact": int(description_exact),
+            "wsi_present_record": "MATCHED" if present_events else "MISSING",
+            "wsi_present_seq": present_events[-1]["seq"] if present_events else "",
+            "wsi_call_result": present_events[-1]["result"] if present_events else "",
+            "wsi_status": ("QUEUE_PRESENT_ACCEPTED" if present_events and
+                           present_events[-1]["event"] == 3 else
+                           "QUEUE_PRESENT_REJECTED" if present_events else "NO_QUEUE_PRESENT_RECORD"),
+            # Vulkan WSI does not expose the internal Wayland wl_surface.commit request serial.
+            # The result-2 reason-118 record is an exact Kodi-local WSI commit correlation;
+            # other result variants are intentionally excluded from this identity join.
+            "wl_surface_commit_protocol_identity": "NOT_EXPOSED_BY_VULKAN_WSI",
+            "wsi_surface_commit_trace_record": "MATCHED" if commit_events else "MISSING",
+            "wsi_surface_commit_trace_ids": ";".join(
+                str(item["facts"][0]) for item in commit_events),
+            "wsi_surface_commit_trace_seqs": ";".join(
+                str(item["seq"]) for item in commit_events),
+            "commit_relation": ("EXACT_DESCRIPTION_WSI_AND_LOCAL_COMMIT_TRACE;PROTOCOL_SERIAL_UNAVAILABLE"
+                                if wsi_accepted and description_exact and commit_events else
+                                "ACCEPTED_WSI_OR_EXACT_DESCRIPTION_COMMIT_LINK_MISSING"),
+            "separate_kodi_surface_commits_joined": 0,
+            "feedback_record": "MATCHED" if feedback_events else "MISSING",
+            "feedback_seqs": ";".join(str(row["seq"]) for row in feedback_events),
+            "feedback_outcomes": ";".join(
+                "PRESENTED" if row["event"] == 4 else "DISCARDED_OR_REJECTED"
+                for row in feedback_events),
+            "attachment_binding_seq": binding["seq"],
+            "binding_details_seq": detail["seq"] if detail else "",
+            "timestamp_join_used": False})
+    return rows
+
+
 def build_physical_presentation(events, start_ns=None, end_ns=None):
     """Join compositor timestamps and exact output identity to native attempts."""
     scheduler = {}
@@ -4621,7 +4872,8 @@ def build_wayland_callback_commit_liveness(events):
         feedback_ids = {item["facts"][9] for item in decisions if item["facts"][9]}
         wsi = [attempt for fid in feedback_ids for attempt in wsi_by_feedback[fid]]
         correlated_wsi_commits = [item for item in commits
-                                  if item["result"] == 2 and item["facts"][4] in feedback_ids]
+                                  if item["event"] == 3 and item["result"] == 2 and
+                                  item["facts"][4] in feedback_ids]
         timed_out_then_progressed = False
         for wait in owned_waits:
             if wait["facts"][2]:
@@ -4669,7 +4921,8 @@ def build_wayland_callback_commit_liveness(events):
             "wsi_surface_commit_correlations": ";".join(
                 str(item["facts"][0]) for item in correlated_wsi_commits),
             "direct_commit_ids_temporal": ";".join(str(item["facts"][0]) for item in commits
-                                                       if item["mono_ns"] >= start and
+                                                       if item["result"] != 2 and
+                                                       item["mono_ns"] >= start and
                                                        (end is None or item["mono_ns"] <= end)),
             "recipe_wait_codes_temporal_only": ";".join(str(item["result"]) for item in recipe),
             "recipe_wait_reasons_temporal_only": ";".join(
@@ -4722,7 +4975,8 @@ def build_first_presentation_liveness(events):
         native = sorted([attempt for fid in feedback_ids for attempt in attempt_by_feedback[fid]],
                         key=lambda item: item["seq"])
         wsi_commit_events = [item for item in commits
-                             if item["result"] == 2 and item["facts"][4] in feedback_ids]
+                             if item["event"] == 3 and item["result"] == 2 and
+                             item["facts"][4] in feedback_ids]
         feedback_outcomes = [attempt_rows.get(item["facts"][5], {}).get("feedback_outcome", "PENDING")
                              for item in native]
         if native and "PRESENTED" in feedback_outcomes:
@@ -4988,7 +5242,8 @@ def build_wsi_present_eligibility(events):
             permit_request_by_identity[facts[1]] = facts[0]
         elif event["reason"] == 112 and facts[5]:
             feedback_to_serial[facts[5]].append(facts[6])
-        elif event["reason"] == 118 and facts[4]:
+        elif (event["reason"] == 118 and event["event"] == 3 and event["result"] == 2 and
+              facts[4]):
             commit_by_feedback[facts[4]].append(facts[0])
         elif event["reason"] in (274, 275):
             call_by_serial[facts[0]].append(event)
@@ -8284,6 +8539,9 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
     pipeline_rows, pipeline_summary = build_frame_pipeline(events)
     physical_rows, physical_summary = build_physical_presentation(
         events, presentation_start_ns, presentation_end_ns)
+    wayland_output_route_rows = build_wayland_output_routes(events)
+    wayland_description_presentation_rows = build_wayland_image_description_presentations(events)
+    video_color_policy_rows = build_video_color_policy_decisions(events)
     native_attempt_rows = build_native_present_attempts(events)
     gui_progression = build_gui_progression_reports(events, native_attempt_rows)
     gui_progression["gui_snapshot_presentation_correlations"] = (
@@ -8723,6 +8981,39 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
                "target_identity_matches", "selected_output_source_matches",
                "runtime_owner", "runtime_generation",
                "execution_context", "completion_token"])
+    write_csv(outdir / "wayland_output_routing.csv", wayland_output_route_rows,
+              ["runtime_owner", "runtime_generation", "surface_generation",
+               "swapchain_generation", "selection_record", "selection_seq",
+               "selected_output_global", "backend_id_fnv1a64", "display_output_generation",
+               "environment_display_generation", "environment_settings_generation",
+               "display_capability_query_status", "supports_hdr10", "supports_hlg",
+               "effective_kodi_hdr_enabled", "policy_snapshot_matches_runtime_environment",
+               "hdr_output_preference", "output_policy_authority", "output_policy_generation",
+               "realized_contract_record", "contract_seq", "vk_format", "vk_color_space",
+               "presentation_signal", "surface_encoding", "primaries", "transfer", "range",
+               "channel_depth", "semantic_authority", "wsi_color_authority", "policy_encoding",
+               "policy_primaries", "explicit_transfer", "explicit_range", "opaque_alpha"])
+    write_csv(outdir / "wayland_image_description_presentations.csv",
+              wayland_description_presentation_rows,
+              ["present_serial", "feedback_id", "runtime_owner", "runtime_generation",
+               "output_policy_authority", "output_policy_generation", "capability_generation",
+               "surface_generation", "drawable_generation", "presentation_generation",
+               "swapchain_generation", "description_marshal_record", "description_marshal_seq",
+               "description_identity_exact", "wsi_present_record", "wsi_present_seq",
+               "wsi_call_result", "wsi_status", "wl_surface_commit_protocol_identity",
+               "wsi_surface_commit_trace_record", "wsi_surface_commit_trace_ids",
+               "wsi_surface_commit_trace_seqs", "commit_relation",
+               "separate_kodi_surface_commits_joined", "feedback_record",
+               "feedback_seqs", "feedback_outcomes", "attachment_binding_seq",
+               "binding_details_seq", "timestamp_join_used"])
+    write_csv(outdir / "video_color_policy_decisions.csv", video_color_policy_rows,
+              ["seq", "mono_ns", "source_identity", "source_epoch", "source_sequence",
+               "timeline_generation", "renderer_generation", "display_generation",
+               "settings_generation", "source_class", "hdr_output_preference",
+               "display_hdr_enabled", "tone_map_method", "sdr_output_requested",
+               "color_processor_allowed", "can_tone_map_evaluated", "can_tone_map",
+               "policy_disposition", "execution", "safe_fallback_execution", "policy_reason",
+               "policy_reason_value", "output_encoding", "processing_tone_map", "facts"])
     current_t_reconciliation_rows = build_current_t_reconciliation(events)
     write_csv(outdir / "current_t_reconciliation.csv", current_t_reconciliation_rows,
               ["seq", "mono_ns", "thread", "source", "ticket_authority_generation",
@@ -9029,6 +9320,36 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
         "frame_pipeline_csv": "frame_pipeline.csv",
         "physical_presentation": physical_summary,
         "physical_presentation_csv": "physical_presentation.csv",
+        "wayland_output_routing": {
+            "activation_contract_rows": len(wayland_output_route_rows),
+            "complete_selection_and_realization_rows": sum(
+                row["selection_record"] == "PRESENT" and
+                row["realized_contract_record"] == "PRESENT"
+                for row in wayland_output_route_rows),
+            "csv": "wayland_output_routing.csv",
+            "join_key": "runtime owner/generation + surface/swapchain generation",
+        },
+        "wayland_image_description_presentations": {
+            "binding_attempts": len(wayland_description_presentation_rows),
+            "exact_description_matches": sum(
+                row["description_identity_exact"] == 1
+                for row in wayland_description_presentation_rows),
+            "successful_exact_description_wsi_correlations": sum(
+                row["commit_relation"] ==
+                "EXACT_DESCRIPTION_WSI_AND_LOCAL_COMMIT_TRACE;PROTOCOL_SERIAL_UNAVAILABLE"
+                for row in wayland_description_presentation_rows),
+            "literal_protocol_commit_serial_available": False,
+            "rows_with_feedback": sum(row["feedback_record"] == "MATCHED"
+                                      for row in wayland_description_presentation_rows),
+            "csv": "wayland_image_description_presentations.csv",
+            "join_key": "exact image-description identity + surface/swapchain/present serial + feedback id",
+            "protocol_commit_identity": "NOT_EXPOSED_BY_VULKAN_WSI; exact WSI-owned local commit trace is linked by feedback/surface/swapchain/runtime/target IDs",
+        },
+        "video_color_policy_decisions": {
+            "decision_count": len(video_color_policy_rows),
+            "csv": "video_color_policy_decisions.csv",
+            "source_join": "exact epoch:sequence:timeline identity",
+        },
         "resource_admission": {
             "attempt_count": len(admission_attempt_rows),
             "slot_observation_count": len(admission_slot_rows),
@@ -9255,6 +9576,16 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
         f"{sum(row['samples'] > 0 for row in latency_summary)}/{len(latency_summary)}",
         f"- Source/ticket-linked Vulkan commands: {gpu_command_summary['linked_command_count']}; "
         f"unlinked submitted commands: {gpu_command_summary['unlinked_submitted_command_count']}",
+        "",
+        "## Realized Wayland output contracts",
+        "",
+        f"- Activation-time output contract rows: {len(wayland_output_route_rows):,}; "
+        f"complete selection/realization pairs: "
+        f"{sum(row['selection_record'] == 'PRESENT' and row['realized_contract_record'] == 'PRESENT' for row in wayland_output_route_rows):,}",
+        "- `wayland_output_routing.csv` joins display/output-environment facts and the selected "
+        "VkFormat/VkColorSpace to runtime owner, runtime generation, surface generation, and "
+        "swapchain generation. A Wayland global name is connection-local; the backend identifier "
+        "is recorded as FNV-1a-64 and can be matched against the archived connector snapshot.",
         "",
         "`frame_pipeline.csv` joins only exact source-bearing events; blank stages mean the "
         "capture has no matching instrumented observation, not that the operation did not occur.",

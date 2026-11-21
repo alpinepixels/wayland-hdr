@@ -7,6 +7,7 @@
 #include <cstring>
 #include <functional>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -84,13 +85,27 @@ struct NativeGraphState
   unsigned int deviceWaitIdleCalls{};
   VkExtent2D surfaceExtent{64, 36};
   std::vector<VkSwapchainKHR> createdSwapchains;
+  std::vector<VkSwapchainKHR> destroyedSwapchains;
   std::vector<VkSwapchainKHR> oldSwapchains;
   std::vector<std::string> shutdownEvents;
 };
 
 inline NativeGraphState* g_nativeGraphState{};
+inline std::unordered_map<VkInstance, NativeGraphState*> g_nativeGraphStatesByInstance;
+inline std::unordered_map<VkDevice, NativeGraphState*> g_nativeGraphStatesByDevice;
+inline std::unordered_map<VkSurfaceKHR, NativeGraphState*> g_nativeGraphStatesBySurface;
+inline std::unordered_map<VkSwapchainKHR, NativeGraphState*> g_nativeGraphStatesBySwapchain;
+inline uint64_t g_nextNativeGraphDeviceHandle{0x700000};
+inline uint64_t g_nextNativeGraphInstanceHandle{0x730000};
+inline uint64_t g_nextNativeGraphSurfaceHandle{0x720000};
 inline uint64_t g_nextSwapchainHandle{0x5000};
 inline uint64_t g_nextSwapchainImageHandle{0x6000};
+
+inline NativeGraphState* NativeGraphStateForDevice(VkDevice device) noexcept
+{
+  const auto it = g_nativeGraphStatesByDevice.find(device);
+  return it == g_nativeGraphStatesByDevice.end() ? nullptr : it->second;
+}
 
 // Keeps both fake-runtime globals bound to storage whose lifetime is controlled by the caller.
 // Nested bindings restore their live parent; the outermost binding restores the initially unbound
@@ -197,12 +212,19 @@ inline VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo*
                                              const VkAllocationCallbacks*, VkInstance* instance)
 {
   ++g_nativeGraphState->instanceCreates;
-  *instance = Opaque<VkInstance>(0x101);
+  *instance = Opaque<VkInstance>(++g_nextNativeGraphInstanceHandle);
+  g_nativeGraphStatesByInstance[*instance] = g_nativeGraphState;
   return VK_SUCCESS;
 }
-inline VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance, const VkAllocationCallbacks*)
+inline VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance instance,
+                                                   const VkAllocationCallbacks*)
 {
-  g_nativeGraphState->shutdownEvents.emplace_back("instance");
+  const auto it = g_nativeGraphStatesByInstance.find(instance);
+  if (it != g_nativeGraphStatesByInstance.end())
+  {
+    it->second->shutdownEvents.emplace_back("instance");
+    g_nativeGraphStatesByInstance.erase(it);
+  }
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL EnumeratePhysicalDevices(VkInstance, uint32_t* count,
                                                         VkPhysicalDevice* devices)
@@ -297,13 +319,22 @@ inline VKAPI_ATTR void VKAPI_CALL DeviceFeatures(VkPhysicalDevice, VkPhysicalDev
 inline VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo*,
                                             const VkAllocationCallbacks*, VkDevice* device)
 {
-  ++g_nativeGraphState->deviceCreates;
-  *device = Opaque<VkDevice>(0x103);
+  auto& state = *g_nativeGraphState;
+  ++state.deviceCreates;
+  *device = Opaque<VkDevice>(++g_nextNativeGraphDeviceHandle);
+  g_nativeGraphStatesByDevice[*device] = &state;
+  RegisterDrawFixtureStateForDevice(*device, state.draw);
   return VK_SUCCESS;
 }
-inline VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice, const VkAllocationCallbacks*)
+inline VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device,
+                                                const VkAllocationCallbacks*)
 {
-  g_nativeGraphState->shutdownEvents.emplace_back("device");
+  if (auto* const state = NativeGraphStateForDevice(device))
+  {
+    state->shutdownEvents.emplace_back("device");
+    g_nativeGraphStatesByDevice.erase(device);
+    UnregisterDrawFixtureStateForDevice(device);
+  }
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL WaitDeviceIdle(VkDevice)
 {
@@ -345,6 +376,9 @@ inline VKAPI_ATTR void VKAPI_CALL DestroyTestSemaphore(VkDevice, VkSemaphore,
 inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
                                                       const VkSubmitInfo* submits, VkFence)
 {
+  auto* const state = g_nativeGraphState;
+  if (!state)
+    return VK_ERROR_DEVICE_LOST;
   if (submits)
   {
     NativeGraphSubmission submission;
@@ -366,22 +400,22 @@ inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
       {
         const auto value = timeline->pSignalSemaphoreValues[s];
         submission.signalValues.emplace_back(value);
-        g_nativeGraphState->timelineSignals.push_back(value);
-        g_nativeGraphState->lastTimelineSignalValue =
-            std::max(g_nativeGraphState->lastTimelineSignalValue, value);
-        if (g_nativeGraphState->autoComplete)
-          g_nativeGraphState->completedValue =
-              std::max(g_nativeGraphState->completedValue, value);
+        state->timelineSignals.push_back(value);
+        state->lastTimelineSignalValue = std::max(state->lastTimelineSignalValue, value);
+        if (state->autoComplete)
+          state->completedValue = std::max(state->completedValue, value);
       }
       else
         submission.signalValues.emplace_back(0);
     }
-    g_nativeGraphState->submissions.emplace_back(std::move(submission));
+    state->submissions.emplace_back(std::move(submission));
   }
   return VK_SUCCESS;
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL CounterValue(VkDevice, VkSemaphore, uint64_t* value)
 {
+  if (!g_nativeGraphState)
+    return VK_ERROR_DEVICE_LOST;
   ++g_nativeGraphState->counterQueries;
   if (g_nativeGraphState->counterResult != VK_SUCCESS)
     return g_nativeGraphState->counterResult;
@@ -518,14 +552,20 @@ inline VKAPI_ATTR VkResult VKAPI_CALL CreateWaylandSurface(VkInstance,
                                                     VkSurfaceKHR* out)
 {
   ++g_nativeGraphState->surfaceCreates;
-  *out = Opaque<VkSurfaceKHR>(0x201);
+  *out = Opaque<VkSurfaceKHR>(++g_nextNativeGraphSurfaceHandle);
+  g_nativeGraphStatesBySurface[*out] = g_nativeGraphState;
   return VK_SUCCESS;
 }
-inline VKAPI_ATTR void VKAPI_CALL DestroyWaylandSurface(VkInstance, VkSurfaceKHR,
+inline VKAPI_ATTR void VKAPI_CALL DestroyWaylandSurface(VkInstance, VkSurfaceKHR surface,
                                                  const VkAllocationCallbacks*)
 {
-  ++g_nativeGraphState->surfaceDestroys;
-  g_nativeGraphState->shutdownEvents.emplace_back("surface");
+  const auto it = g_nativeGraphStatesBySurface.find(surface);
+  if (it != g_nativeGraphStatesBySurface.end())
+  {
+    ++it->second->surfaceDestroys;
+    it->second->shutdownEvents.emplace_back("surface");
+    g_nativeGraphStatesBySurface.erase(it);
+  }
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL SurfaceCapabilities(VkPhysicalDevice, VkSurfaceKHR,
                                                    VkSurfaceCapabilitiesKHR* caps)
@@ -569,14 +609,21 @@ inline VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice,
   if (g_nativeGraphState->swapchainCreateResult != VK_SUCCESS)
     return g_nativeGraphState->swapchainCreateResult;
   *out = Opaque<VkSwapchainKHR>(++g_nextSwapchainHandle);
+  g_nativeGraphStatesBySwapchain[*out] = g_nativeGraphState;
   g_nativeGraphState->createdSwapchains.push_back(*out);
   g_nativeGraphState->oldSwapchains.push_back(info->oldSwapchain);
   return VK_SUCCESS;
 }
-inline VKAPI_ATTR void VKAPI_CALL DestroySwapchain(VkDevice, VkSwapchainKHR,
+inline VKAPI_ATTR void VKAPI_CALL DestroySwapchain(VkDevice, VkSwapchainKHR swapchain,
                                             const VkAllocationCallbacks*)
 {
-  g_nativeGraphState->shutdownEvents.emplace_back("swapchain");
+  const auto it = g_nativeGraphStatesBySwapchain.find(swapchain);
+  if (it != g_nativeGraphStatesBySwapchain.end())
+  {
+    it->second->shutdownEvents.emplace_back("swapchain");
+    it->second->destroyedSwapchains.emplace_back(swapchain);
+    g_nativeGraphStatesBySwapchain.erase(it);
+  }
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL SwapchainImages(VkDevice, VkSwapchainKHR, uint32_t* count,
                                                VkImage* images)

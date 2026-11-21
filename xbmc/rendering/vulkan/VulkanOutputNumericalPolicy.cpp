@@ -221,14 +221,16 @@ double EvaluateVulkanSdrOutputDitherReference(uint32_t x, uint32_t y) noexcept
 VulkanSdrOutputReferenceResult EvaluateVulkanSdrOutputReference(
     const VulkanOutputTransformContract& contract, double linear, uint32_t x, uint32_t y) noexcept
 {
+  if (contract.range != KODI::VIDEO::OutputColorRange::FULL &&
+      contract.range != KODI::VIDEO::OutputColorRange::LIMITED)
+    return {VulkanOutputTransferStatus::INVALID_RANGE, 0.0};
   if (!contract.IsValid())
     return {VulkanOutputTransferStatus::INVALID_CONTRACT, 0.0};
   if (contract.inputMode != VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
       contract.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
       contract.primaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
       contract.transfer != KODI::VIDEO::OutputColorTransfer::SDR ||
-      contract.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709 ||
-      contract.channelDepth != 8)
+      contract.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709 || contract.channelDepth != 8)
     return {VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER, 0.0};
   if (!std::isfinite(linear))
     return {VulkanOutputTransferStatus::NON_FINITE_INPUT, 0.0};

@@ -44,7 +44,7 @@ void LogExecutionAuthorityMutation(
               target.surface.generation, target.drawable.value,
               runtime ? runtime->OutputPresentationTargetGeneration() : 0,
               runtime && runtime->CompositionGraph(), runtime && runtime->GuiGraph(),
-              runtime && runtime->VideoGraph(), record ? record->OutstandingLeases() : 0);
+              runtime && runtime->VideoGraphForExecution(), record ? record->OutstandingLeases() : 0);
   };
   CLog::Log(LOGINFO, "VULKAN-RUNTIME-EXECUTION-AUTHORITY operation={} reason={}", operation,
             reason ? reason : "UNSPECIFIED_CALLER");
@@ -105,6 +105,40 @@ void VulkanRuntimeExecutionAuthority::Lease::Release() noexcept
   assert(previous != 0);
   static_cast<void>(previous);
   m_record.reset();
+}
+
+VulkanRuntimeExecutionAuthority::GraphLifetimePin::~GraphLifetimePin()
+{
+  Release();
+}
+
+VulkanRuntimeExecutionAuthority::GraphLifetimePin::GraphLifetimePin(
+    GraphLifetimePin&& other) noexcept
+  : m_runtime(std::move(other.m_runtime)), m_graph(std::exchange(other.m_graph, nullptr))
+{
+}
+
+VulkanRuntimeExecutionAuthority::GraphLifetimePin&
+VulkanRuntimeExecutionAuthority::GraphLifetimePin::operator=(GraphLifetimePin&& other) noexcept
+{
+  if (this != &other)
+  {
+    Release();
+    m_runtime = std::move(other.m_runtime);
+    m_graph = std::exchange(other.m_graph, nullptr);
+  }
+  return *this;
+}
+
+void VulkanRuntimeExecutionAuthority::GraphLifetimePin::Release() noexcept
+{
+  if (!m_runtime)
+  {
+    m_graph = nullptr;
+    return;
+  }
+  m_graph = nullptr;
+  VulkanRuntimeExecutionAuthority::ReleaseGraphLifetimePin(std::move(m_runtime));
 }
 
 VulkanRuntimeExecutionAuthority::RecordHandle VulkanRuntimeExecutionAuthority::CreateRecord(
@@ -292,6 +326,21 @@ void VulkanRuntimeExecutionAuthority::ClearAll(const char* reason) noexcept
     LogExecutionAuthorityMutation("CLEAR_ALL", reason, activeBefore, candidateBefore, {}, {});
 }
 
+void VulkanRuntimeExecutionAuthority::SetCanonicalSourceLifetimeAuthority(
+    ::VideoSourceLifetimeIdentity lifetime) noexcept
+{
+  // Keep exact record handles alive and execution selection stable until both graph mutexes have
+  // been acquired and updated. Runtime graphs are detached only at the owner-thread terminal
+  // boundary after RenderManager has joined producers and destroyed the renderer.
+  std::lock_guard authorityLock(m_mutex);
+  const RecordHandle active = m_active;
+  const RecordHandle candidate = m_candidate;
+  auto activePin = PinGraphForRecord(active);
+  auto candidatePin = candidate == active ? GraphLifetimePin{} : PinGraphForRecord(candidate);
+  VulkanRuntimeVideoGraph::SetCanonicalSourceLifetimeAuthorityPair(
+      activePin.Graph(), candidatePin.Graph(), lifetime);
+}
+
 VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::Pin(
     RecordHandle record, Route route) noexcept
 {
@@ -306,6 +355,55 @@ VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::Pin(
       return Lease{std::move(record), route};
   }
   return {};
+}
+
+VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::DuplicateLease(
+    const Lease& selected) const noexcept
+{
+  if (!selected.m_record)
+    return {};
+  std::lock_guard lock(m_mutex);
+  const bool current = selected.m_route == Route::STAGED_CANDIDATE
+                           ? m_candidate == selected.m_record || m_active == selected.m_record
+                           : m_active == selected.m_record;
+  if (!current)
+    return {};
+  return Pin(selected.m_record, selected.m_route);
+}
+
+VulkanRuntimeExecutionAuthority::GraphLifetimePin
+VulkanRuntimeExecutionAuthority::PinGraphForRecord(
+    const RecordHandle& record, const VulkanRuntimeVideoGraph* expectedGraph) noexcept
+{
+  if (!record || !record->Runtime())
+    return {};
+  auto runtime = record->m_runtime;
+  auto* const graph = runtime->AcquireVideoGraphStoragePin(expectedGraph);
+  if (!graph)
+    return {};
+  return GraphLifetimePin{std::move(runtime), graph};
+}
+
+VulkanRuntimeExecutionAuthority::GraphLifetimePin
+VulkanRuntimeExecutionAuthority::AcquireGraphLifetimePin(
+    const Lease& selected, const VulkanRuntimeVideoGraph* expectedGraph) const noexcept
+{
+  if (!selected.m_record)
+    return {};
+  std::lock_guard lock(m_mutex);
+  const bool current = selected.m_route == Route::STAGED_CANDIDATE
+                           ? m_candidate == selected.m_record || m_active == selected.m_record
+                           : m_active == selected.m_record;
+  if (!current)
+    return {};
+  return PinGraphForRecord(selected.m_record, expectedGraph);
+}
+
+void VulkanRuntimeExecutionAuthority::ReleaseGraphLifetimePin(
+    std::shared_ptr<VulkanRuntimeBundle> runtime) noexcept
+{
+  if (runtime)
+    runtime->ReleaseVideoGraphStoragePin();
 }
 
 VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::AcquireForOutput(
@@ -324,9 +422,9 @@ VulkanRuntimeExecutionAuthority::AcquireExecutableForOutput(
     const KODI::VIDEO::VideoOutputColorState& output) const noexcept
 {
   std::lock_guard lock(m_mutex);
-  if (m_candidate && MatchesOutput(*m_candidate, output) && IsExecutable(*m_candidate))
+  if (m_candidate && MatchesOutput(*m_candidate, output) && IsExecutable(m_candidate))
     return Pin(m_candidate, Route::STAGED_CANDIDATE);
-  if (m_active && MatchesOutput(*m_active, output) && IsExecutable(*m_active))
+  if (m_active && MatchesOutput(*m_active, output) && IsExecutable(m_active))
     return Pin(m_active, Route::ACTIVE);
   return {};
 }
@@ -335,9 +433,9 @@ VulkanRuntimeExecutionAuthority::Lease VulkanRuntimeExecutionAuthority::AcquireE
     const noexcept
 {
   std::lock_guard lock(m_mutex);
-  if (m_active && IsExecutable(*m_active))
+  if (m_active && IsExecutable(m_active))
     return Pin(m_active, Route::ACTIVE);
-  if (m_candidate && IsExecutable(*m_candidate))
+  if (m_candidate && IsExecutable(m_candidate))
     return Pin(m_candidate, Route::STAGED_CANDIDATE);
   return {};
 }
@@ -392,13 +490,14 @@ bool VulkanRuntimeExecutionAuthority::IsCurrent(
 }
 
 VulkanRuntimeExecutionAuthority::ExecutionBlockReason
-VulkanRuntimeExecutionAuthority::ExecutionBlockReasonFor(const Record& record) noexcept
+VulkanRuntimeExecutionAuthority::ExecutionBlockReasonFor(const RecordHandle& record) noexcept
 {
-  auto* const runtime = record.Runtime();
+  auto* const runtime = record ? record->Runtime() : nullptr;
   if (!runtime)
     return ExecutionBlockReason::RUNTIME_UNAVAILABLE;
 
-  auto* const graph = runtime->VideoGraphForExecution();
+  auto graphPin = PinGraphForRecord(record);
+  auto* const graph = graphPin.Graph();
   if (!graph)
     return ExecutionBlockReason::VIDEO_GRAPH_UNAVAILABLE;
 
@@ -437,8 +536,8 @@ VulkanRuntimeExecutionAuthority::ObserveRecord(
   observation.matchesRequestedOutput =
       requestedOutput && MatchesOutput(*record, *requestedOutput);
 
-  auto* const runtime = record->Runtime();
-  auto* const graph = runtime ? runtime->VideoGraphForExecution() : nullptr;
+  auto graphPin = PinGraphForRecord(record);
+  auto* const graph = graphPin.Graph();
   observation.graphIdentity = reinterpret_cast<uintptr_t>(graph);
 
   if (graph)
@@ -451,12 +550,23 @@ VulkanRuntimeExecutionAuthority::ObserveRecord(
     observation.accepting = graph->IsAcceptingNewWork();
   }
 
-  observation.blockReason = ExecutionBlockReasonFor(*record);
+  if (!record->Runtime())
+    observation.blockReason = ExecutionBlockReason::RUNTIME_UNAVAILABLE;
+  else if (!graph)
+    observation.blockReason = ExecutionBlockReason::VIDEO_GRAPH_UNAVAILABLE;
+  else if (!observation.runtimeValid)
+    observation.blockReason = ExecutionBlockReason::RUNTIME_INVALID;
+  else if (!observation.attachmentActive)
+    observation.blockReason = ExecutionBlockReason::ATTACHMENT_INACTIVE;
+  else if (!observation.accepting)
+    observation.blockReason = ExecutionBlockReason::ADMISSION_CLOSED;
+  else
+    observation.blockReason = ExecutionBlockReason::NONE;
   observation.executable = observation.blockReason == ExecutionBlockReason::NONE;
   return observation;
 }
 
-bool VulkanRuntimeExecutionAuthority::IsExecutable(const Record& record) noexcept
+bool VulkanRuntimeExecutionAuthority::IsExecutable(const RecordHandle& record) noexcept
 {
   return ExecutionBlockReasonFor(record) == ExecutionBlockReason::NONE;
 }

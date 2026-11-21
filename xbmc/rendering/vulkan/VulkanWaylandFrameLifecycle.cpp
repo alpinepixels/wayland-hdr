@@ -114,7 +114,8 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
     const VulkanWaylandAcquiredImage& acquired,
     VulkanWaylandPresentOperation& operation,
     uint64_t diagnosticOpportunityIdentity,
-    const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent) noexcept
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
   bool nativePresentCalled{};
   VulkanWaylandPresentStatus nativePresentResult{VulkanWaylandPresentStatus::FAILED};
@@ -155,9 +156,7 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
          0, 0, 0, 0, 0});
   const auto status = swapchain.Present(
       *queue, acquired.index, record->renderFinishedSemaphore, operation,
-      beforeNativePresent ? std::function<bool()>{[&beforeNativePresent, &acquired]
-                                                { return beforeNativePresent(acquired); }}
-                          : std::function<bool()>{});
+      beforeNativePresent);
   nativePresentResult = status;
   record->presentEnqueue = operation.enqueue;
   record->presentOperation = operation;
@@ -279,6 +278,30 @@ bool VulkanWaylandFrameLifecycle::HasOutstandingPresentationOwnership() const no
            record.state == VulkanWaylandImageState::PRESENT_QUEUED ||
            record.state == VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN;
   });
+}
+
+bool VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(
+    const VulkanWaylandFrameRecord& record, uint64_t swapchainGeneration) noexcept
+{
+  return swapchainGeneration != 0 && record.swapchainGeneration == swapchainGeneration &&
+         record.state == VulkanWaylandImageState::PRESENT_QUEUED &&
+         record.presentEnqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED &&
+         record.presentOperation && record.presentOperation->releaseFenceRequired;
+}
+
+bool VulkanWaylandFrameLifecycle::HasOnlyKnownQueuedPresentReleases() const noexcept
+{
+  bool hasQueued = false;
+  for (const auto& record : m_records)
+  {
+    if (record.state == VulkanWaylandImageState::FREE ||
+        record.state == VulkanWaylandImageState::PRESENT_RELEASED)
+      continue;
+    if (!IsKnownQueuedPresentRelease(record, m_generation))
+      return false; // ACQUIRED, SUBMITTED, UNKNOWN or unproven release.
+    hasQueued = true;
+  }
+  return hasQueued;
 }
 
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::PollAcquiredPresentRelease(

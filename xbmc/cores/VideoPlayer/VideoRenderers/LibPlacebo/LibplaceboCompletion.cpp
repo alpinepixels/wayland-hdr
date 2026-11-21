@@ -38,18 +38,20 @@ int ReconcileStatusRank(RendererCompletionReconcileStatus status)
   {
     case RendererCompletionReconcileStatus::SUCCESS:
       return 0;
-    case RendererCompletionReconcileStatus::PENDING:
+    case RendererCompletionReconcileStatus::CPU_BUSY:
       return 1;
-    case RendererCompletionReconcileStatus::CONTAINED:
+    case RendererCompletionReconcileStatus::PENDING:
       return 2;
-    case RendererCompletionReconcileStatus::STALE_IDENTITY:
+    case RendererCompletionReconcileStatus::CONTAINED:
       return 3;
-    case RendererCompletionReconcileStatus::STALE_CONTEXT:
+    case RendererCompletionReconcileStatus::STALE_IDENTITY:
       return 4;
-    case RendererCompletionReconcileStatus::INVALID_RESULT:
+    case RendererCompletionReconcileStatus::STALE_CONTEXT:
       return 5;
+    case RendererCompletionReconcileStatus::INVALID_RESULT:
+      return 6;
   }
-  return 5;
+  return 6;
 }
 
 void MergeReconcileStatus(RendererCompletionReconcileResult& result,
@@ -67,9 +69,9 @@ void LogStage5FelRenderCompletion(const CLibplaceboRendererSlots& slots,
   if (!snapshot || !completion.work.resource.primaryHandle)
     return;
 
-  const auto* execution = slots.FindRetainedExecution(*completion.work.resource.primaryHandle,
-                                                        completion.executionContext);
-  if (execution == nullptr || !execution->contributors.enhancement)
+  const auto execution = slots.FindRetainedExecution(*completion.work.resource.primaryHandle,
+                                                       completion.executionContext);
+  if (!execution || !execution->contributors.enhancement)
     return;
 
   const auto enhancement = std::find_if(

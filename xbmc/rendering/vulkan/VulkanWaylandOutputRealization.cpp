@@ -127,6 +127,122 @@ std::optional<VkFormat> SelectFormat(const VulkanWaylandSurfaceSnapshot& surface
 }
 } // namespace
 
+VulkanWaylandNamedPqTransportObservation ObserveVulkanWaylandNamedPqTransport(
+    const VulkanWaylandSurfaceSnapshot& surface) noexcept
+{
+  VulkanWaylandNamedPqTransportObservation result;
+  if (!surface.IsValid())
+    return result;
+  if (surface.colorSpaceExtension != VulkanSwapchainColorSpaceExtension::ENABLED)
+  {
+    result.status = VulkanWaylandNamedPqTransportStatus::COLORSPACE_EXTENSION_UNAVAILABLE;
+    return result;
+  }
+  if (!HasFormatWithColorSpace(surface, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                               VK_COLOR_SPACE_HDR10_ST2084_EXT))
+  {
+    result.status = VulkanWaylandNamedPqTransportStatus::HDR10_PAIR_UNAVAILABLE;
+    return result;
+  }
+  if (!HasVulkanSurfaceUsage(surface.capabilities, VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+  {
+    result.status = VulkanWaylandNamedPqTransportStatus::TRANSFER_DESTINATION_UNSUPPORTED;
+    return result;
+  }
+  if ((surface.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0)
+  {
+    result.status = VulkanWaylandNamedPqTransportStatus::OPAQUE_COMPOSITE_UNSUPPORTED;
+    return result;
+  }
+  result.status = VulkanWaylandNamedPqTransportStatus::VALID;
+  result.surfaceGeneration = surface.generation;
+  result.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  result.colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+  return result;
+}
+
+bool IsVulkanWaylandNamedPqTransportCurrent(
+    const VulkanWaylandNamedPqTransportObservation& observed,
+    const VulkanWaylandSurfaceSnapshot& current) noexcept
+{
+  if (!observed.IsValid() || !current.IsValid() ||
+      observed.surfaceGeneration != current.generation)
+    return false;
+  const auto refreshed = ObserveVulkanWaylandNamedPqTransport(current);
+  return refreshed.IsValid() && refreshed.surfaceGeneration == observed.surfaceGeneration &&
+         refreshed.format == observed.format && refreshed.colorSpace == observed.colorSpace;
+}
+
+
+VulkanGamescopePqAuthorityDecision ResolveVulkanGamescopePqAuthorityCandidate(
+    const VulkanWaylandSurfaceSnapshot& surface,
+    const VulkanGamescopePqTargetIdentity& target,
+    const VulkanGamescopeHdrControlSnapshot& control) noexcept
+{
+  VulkanGamescopePqAuthorityDecision result;
+  if (!target.IsValid())
+    return result;
+  if (!control.bound || control.globalName == 0 || control.bindingGeneration == 0)
+  {
+    result.status = VulkanGamescopePqAuthorityStatus::CONTROL_NOT_BOUND;
+    return result;
+  }
+  if (!control.IsLive())
+  {
+    result.status = VulkanGamescopePqAuthorityStatus::CONTROL_REPORT_UNAVAILABLE;
+    return result;
+  }
+  if (control.connectionGeneration != target.connectionGeneration)
+  {
+    result.status = VulkanGamescopePqAuthorityStatus::CONTROL_CONNECTION_MISMATCH;
+    return result;
+  }
+  if (control.outputGeneration != target.outputGeneration)
+  {
+    result.status = VulkanGamescopePqAuthorityStatus::CONTROL_OUTPUT_MISMATCH;
+    return result;
+  }
+  if (!control.hdrSupported)
+  {
+    result.status = VulkanGamescopePqAuthorityStatus::HDR_NOT_SUPPORTED;
+    return result;
+  }
+  if (!control.waylandColorAuthorityKnown)
+  {
+    result.status = VulkanGamescopePqAuthorityStatus::WAYLAND_COLOR_AUTHORITY_UNDETERMINED;
+    return result;
+  }
+  if (control.waylandColorAuthorityAvailable)
+  {
+    result.status = VulkanGamescopePqAuthorityStatus::WAYLAND_COLOR_AUTHORITY_PREFERRED;
+    return result;
+  }
+  const auto transport = ObserveVulkanWaylandNamedPqTransport(surface);
+  if (!transport.IsValid())
+  {
+    result.status = VulkanGamescopePqAuthorityStatus::NAMED_PQ_TRANSPORT_UNAVAILABLE;
+    return result;
+  }
+  result.status = VulkanGamescopePqAuthorityStatus::QUALIFIED_CANDIDATE;
+  result.candidate = VulkanGamescopePqAuthorityCandidate{target, control, transport};
+  return result;
+}
+
+bool IsVulkanGamescopePqAuthorityCandidateCurrent(
+    const VulkanGamescopePqAuthorityCandidate& candidate,
+    const VulkanWaylandSurfaceSnapshot& currentSurface,
+    const VulkanGamescopePqTargetIdentity& currentTarget,
+    const VulkanGamescopeHdrControlSnapshot& currentControl) noexcept
+{
+  if (!candidate.IsValid() || candidate.target != currentTarget ||
+      candidate.control != currentControl ||
+      !IsVulkanWaylandNamedPqTransportCurrent(candidate.transport, currentSurface))
+    return false;
+  const auto resolved =
+      ResolveVulkanGamescopePqAuthorityCandidate(currentSurface, currentTarget, currentControl);
+  return resolved.Qualified() && *resolved.candidate == candidate;
+}
+
 VulkanWaylandWsiColorAuthorityResolution ResolveVulkanWaylandWsiColorAuthority(
     const VulkanWaylandSurfaceSnapshot& surface) noexcept
 {
@@ -380,6 +496,60 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandPqOutputRealization(
   return result;
 }
 
+VulkanWaylandOutputRealizationResult ResolveVulkanWaylandGamescopePqOutputRealization(
+    OutputColorRange range,
+    uint8_t channelDepth,
+    const GraphicsExecutionContextIdentity& executionContext,
+    const VulkanWaylandSurfaceSnapshot& surface,
+    const VulkanGamescopePqAuthorityCandidate& authority) noexcept
+{
+  VulkanWaylandOutputRealizationResult result;
+  result.status = VulkanWaylandOutputRealizationStatus::GAMESCOPE_AUTHORITY_UNQUALIFIED;
+  if (!authority.IsValid() || !executionContext.IsValid() ||
+      authority.target.executionContext != executionContext ||
+      !surface.IsValid() || authority.transport.surfaceGeneration != surface.generation)
+    return result;
+  if (!IsVulkanWaylandNamedPqTransportCurrent(authority.transport, surface))
+  {
+    result.status = VulkanWaylandOutputRealizationStatus::GAMESCOPE_PQ_TRANSPORT_STALE;
+    return result;
+  }
+  if (range != OutputColorRange::FULL && range != OutputColorRange::LIMITED)
+  {
+    result.status = VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT;
+    return result;
+  }
+  if (channelDepth != 10)
+  {
+    result.status = VulkanWaylandOutputRealizationStatus::UNSUPPORTED_CHANNEL_DEPTH;
+    return result;
+  }
+  VulkanWaylandOutputRealization realization;
+  realization.format = authority.transport.format;
+  realization.colorSpace = authority.transport.colorSpace;
+  realization.storagePrecision = VulkanWaylandStoragePrecision::PACKED_UNORM10;
+  realization.channelDepth = 10;
+  realization.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  realization.primaries = OutputColorPrimaries::BT2020;
+  realization.transfer = OutputColorTransfer::PQ;
+  realization.range = range;
+  realization.executionContext = executionContext;
+  realization.semanticAuthority = VulkanWaylandSemanticAuthority::GAMESCOPE_WSI_HDR10;
+  realization.wsiColorAuthority = VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ;
+  realization.explicitTransfer = true;
+  realization.explicitRange = true;
+  realization.opaqueAlpha = true;
+  const auto presentation = MakeVulkanWaylandPresentationFormatContract(realization);
+  if (!presentation.IsValidFor(realization.format, realization.colorSpace))
+  {
+    result.status = VulkanWaylandOutputRealizationStatus::INVALID_CONTRACT;
+    return result;
+  }
+  result.status = VulkanWaylandOutputRealizationStatus::VALID;
+  result.realization = realization;
+  return result;
+}
+
 VulkanWaylandPresentationFormatContract MakeVulkanWaylandPresentationFormatContract(
     const VulkanWaylandOutputRealization& realization) noexcept
 {
@@ -408,10 +578,22 @@ VulkanWaylandPqRepresentationCurrentness ValidateVulkanWaylandPqRepresentationCu
     return VulkanWaylandPqRepresentationCurrentness::INVALID_REPRESENTATION;
   // A recreated or re-queried surface must keep the exact colour authority the representation was
   // prepared for; switching between Kodi-owned and WSI-owned colour is never a silent reuse.
-  const auto authority = ResolveVulkanWaylandWsiColorAuthority(currentSurface);
-  if (authority.status != VulkanWaylandWsiColorAuthorityStatus::RESOLVED ||
-      authority.authority != representation.signal.wsiColorAuthority)
-    return VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED;
+  if (representation.signal.wsiColorAuthority ==
+      VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ)
+  {
+    // The named pair must remain present even if the same WSI additionally
+    // enumerates PASS_THROUGH for Kodi-owned SDR. Actual HDR authority is a
+    // separate connection/output/runtime check at the commit boundary.
+    if (!ObserveVulkanWaylandNamedPqTransport(currentSurface).IsValid())
+      return VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED;
+  }
+  else
+  {
+    const auto authority = ResolveVulkanWaylandWsiColorAuthority(currentSurface);
+    if (authority.status != VulkanWaylandWsiColorAuthorityStatus::RESOLVED ||
+        authority.authority != representation.signal.wsiColorAuthority)
+      return VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED;
+  }
   if (!HasFormatWithColorSpace(currentSurface, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                                representation.colorSpace))
     return VulkanWaylandPqRepresentationCurrentness::FORMAT_PAIR_DISAPPEARED;

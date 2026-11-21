@@ -226,6 +226,40 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::SupersedeUnpres
   return result;
 }
 
+PresentationTargetCoordinatorResult
+PresentationTargetAuthority::SupersedeUnpresentedGeometryReplacementActivation(
+    const PresentationTargetActivationTicket& ticket,
+    const PresentationTargetIdentity& successorIdentity)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!ticket.IsValid() || !successorIdentity.IsValid() || ticket.reaffirmsActive ||
+      !ticket.expectedActive || !m_activationTicket || *m_activationTicket != ticket ||
+      successorIdentity.drawable == ticket.identity.drawable)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+
+  auto expectedSuccessor = ticket.identity;
+  expectedSuccessor.drawable = successorIdentity.drawable;
+  if (expectedSuccessor != successorIdentity)
+    return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
+
+  const auto snapshot = m_coordinator.Snapshot();
+  if (!snapshot.active || snapshot.active->generation != *ticket.expectedActive ||
+      snapshot.active->lifecycle != PresentationTargetLifecycle::ACTIVE ||
+      snapshot.active->useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      !snapshot.preparing || snapshot.preparing->generation != ticket.generation ||
+      snapshot.preparing->identity != ticket.identity ||
+      snapshot.preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
+      snapshot.preparing->useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      snapshot.retiring)
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+
+  const auto result = m_coordinator.SupersedePreparingCandidate(
+      ticket.generation, ticket.identity, successorIdentity);
+  if (result == PresentationTargetCoordinatorResult::ACCEPTED)
+    m_activationTicket.reset();
+  return result;
+}
+
 PresentationTargetCoordinatorResult PresentationTargetAuthority::InvalidateActive(
     PresentationTargetGeneration generation)
 {
@@ -251,6 +285,89 @@ PresentationTargetCoordinatorResult PresentationTargetAuthority::CloseActiveUseA
   if (m_activationTicket)
     return PresentationTargetCoordinatorResult::SLOT_OCCUPIED;
   return m_coordinator.CloseActiveUseAdmission(generation, identity);
+}
+
+PresentationTargetCoordinatorResult
+PresentationTargetAuthority::CloseActiveUseAdmissionForGuiSdrSuccessor(
+    const PresentationTargetActivationTicket& ticket,
+    const PresentationTargetIdentity& predecessorIdentity)
+{
+  std::scoped_lock lock(m_mutex);
+  // A generic CloseActiveUseAdmission is deliberately forbidden during any activation ticket.
+  // Check this exact successor ticket under the same lock as the eventual predecessor mutation.
+  if (!ticket.IsValid() || !m_activationTicket || *m_activationTicket != ticket)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (ticket.reaffirmsActive || !ticket.expectedActive || !predecessorIdentity.IsValid())
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+
+  const auto snapshot = m_coordinator.Snapshot();
+  if (!snapshot.active || !snapshot.preparing || snapshot.retiring ||
+      snapshot.active->generation != *ticket.expectedActive ||
+      snapshot.preparing->generation != ticket.generation ||
+      snapshot.preparing->identity != ticket.identity)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (snapshot.active->identity != predecessorIdentity)
+    return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
+
+  // This exceptional closure cannot be used for PQ, an unrelated drawable/surface, an
+  // active reaffirmation, or a candidate that already acquired physical presentation.
+  const auto& active = *snapshot.active;
+  const auto& preparing = *snapshot.preparing;
+  if (active.lifecycle != PresentationTargetLifecycle::ACTIVE ||
+      preparing.lifecycle != PresentationTargetLifecycle::PREPARING ||
+      preparing.useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      active.generation == preparing.generation ||
+      active.identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      preparing.identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      active.identity.output.targetEncoding != OutputEncoding::SDR_BT709 ||
+      preparing.identity.output.targetEncoding != OutputEncoding::SDR_BT709 ||
+      active.identity.surface != preparing.identity.surface ||
+      active.identity.drawable != preparing.identity.drawable)
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+
+  return m_coordinator.CloseActiveUseAdmission(active.generation, active.identity);
+}
+
+PresentationTargetCoordinatorResult
+PresentationTargetAuthority::CloseActiveUseAdmissionForGuiSdrGeometrySuccessor(
+    const PresentationTargetActivationTicket& ticket,
+    const PresentationTargetIdentity& predecessorIdentity)
+{
+  std::scoped_lock lock(m_mutex);
+  // Keep the exact ticket check and predecessor mutation in one authority transaction. The
+  // geometry route differs from the same-drawable GUI route only in the drawable generation.
+  if (!ticket.IsValid() || !m_activationTicket || *m_activationTicket != ticket)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (ticket.reaffirmsActive || !ticket.expectedActive || !predecessorIdentity.IsValid())
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+
+  const auto snapshot = m_coordinator.Snapshot();
+  if (!snapshot.active || !snapshot.preparing || snapshot.retiring ||
+      snapshot.active->generation != *ticket.expectedActive ||
+      snapshot.preparing->generation != ticket.generation ||
+      snapshot.preparing->identity != ticket.identity)
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  if (snapshot.active->identity != predecessorIdentity)
+    return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
+
+  const auto& active = *snapshot.active;
+  const auto& preparing = *snapshot.preparing;
+  auto expectedSuccessor = active.identity;
+  expectedSuccessor.drawable = preparing.identity.drawable;
+  if (active.lifecycle != PresentationTargetLifecycle::ACTIVE ||
+      preparing.lifecycle != PresentationTargetLifecycle::PREPARING ||
+      preparing.useAdmission != PresentationTargetUseAdmission::CLOSED ||
+      active.generation == preparing.generation ||
+      active.identity.surface != preparing.identity.surface ||
+      active.identity.drawable == preparing.identity.drawable ||
+      expectedSuccessor != preparing.identity ||
+      active.identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      preparing.identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      active.identity.output.targetEncoding != OutputEncoding::SDR_BT709 ||
+      preparing.identity.output.targetEncoding != OutputEncoding::SDR_BT709)
+    return PresentationTargetCoordinatorResult::INVALID_STATE;
+
+  return m_coordinator.CloseActiveUseAdmission(active.generation, active.identity);
 }
 
 PresentationTargetCoordinatorResult PresentationTargetAuthority::MarkTerminal(

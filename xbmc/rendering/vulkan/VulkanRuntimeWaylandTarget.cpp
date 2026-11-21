@@ -1,4 +1,5 @@
 #include "VulkanRuntimeWaylandTarget.h"
+#include "VulkanGamescopePqActivation.h"
 
 #include <algorithm>
 #include <utility>
@@ -22,6 +23,12 @@ const char* VulkanRuntimeWaylandTargetStatusToString(
       return "stale_presentation_format";
     case VulkanRuntimeWaylandTargetStatus::TERMINAL_TEARDOWN_STARTED:
       return "terminal_teardown_started";
+    case VulkanRuntimeWaylandTargetStatus::GAMESCOPE_AUTHORITY_REVOKED:
+      return "gamescope_authority_revoked";
+    case VulkanRuntimeWaylandTargetStatus::HDR_METADATA_UNAVAILABLE:
+      return "hdr_metadata_unavailable";
+    case VulkanRuntimeWaylandTargetStatus::HDR_METADATA_INVALID:
+      return "hdr_metadata_invalid";
   }
   return "unknown";
 }
@@ -178,10 +185,56 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PreparePqPresentati
   m_lastPqPresentationFormatStatus = realization.status;
   if (!realization.IsValid())
     return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+  return PreparePqRepresentation(*realization.realization, presentationGeneration);
+}
+
+VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PrepareGamescopePqPresentation(
+    KODI::VIDEO::OutputColorRange range,
+    uint8_t channelDepth,
+    uint64_t presentationGeneration,
+    const VulkanGamescopePqAuthorityCandidate& authority)
+{
+  if (!m_foundation || !m_surface || !m_surface->IsValid() || m_target.IsReady() ||
+      presentationGeneration == 0 || m_pqPresentationPrepared || !authority.IsValid() ||
+      authority.target.surfaceIdentity != m_surface->SurfaceIdentity().generation ||
+      (!m_geometry.drawableGeneration ||
+       authority.target.drawableGeneration != m_geometry.drawableGeneration->value) ||
+      authority.target.executionContext != m_foundation->Device().ExecutionContext() ||
+      !RevalidateGamescopePqAuthority(authority, authority.target, authority.control))
+  {
+    m_lastPqPresentationFormatStatus =
+        VulkanWaylandOutputRealizationStatus::GAMESCOPE_AUTHORITY_UNQUALIFIED;
+    return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+  }
+
+  VulkanWaylandSurfaceSnapshot current;
+  if (!QuerySurfaceFacts(m_foundation->Device().PhysicalDevice(), m_surface->Surface(),
+                         m_surfaceFacts.generation, m_foundation->Instance(), current,
+                         m_surfaceFactsApi))
+    return VulkanRuntimeWaylandTargetStatus::SURFACE_FACTS_FAILED;
+  const auto resolution = ResolveVulkanWaylandGamescopePqOutputRealization(
+      range, channelDepth, m_foundation->Device().ExecutionContext(), current, authority);
+  m_lastPqPresentationFormatStatus = resolution.status;
+  if (!resolution.IsValid())
+    return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
+
+  const auto status = PreparePqRepresentation(*resolution.realization, presentationGeneration);
+  if (status == VulkanRuntimeWaylandTargetStatus::SUCCESS)
+  {
+    m_surfaceFacts = std::move(current);
+    m_preparedGamescopePqAuthority = authority;
+  }
+  return status;
+}
+
+VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PreparePqRepresentation(
+    const VulkanWaylandOutputRealization& selectedRealization,
+    uint64_t presentationGeneration)
+{
   const auto presentationContract =
-      MakeVulkanWaylandPresentationFormatContract(*realization.realization);
-  if (!presentationContract.IsValidFor(realization.realization->format,
-                                       realization.realization->colorSpace))
+      MakeVulkanWaylandPresentationFormatContract(selectedRealization);
+  if (!presentationContract.IsValidFor(selectedRealization.format,
+                                       selectedRealization.colorSpace))
     return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
   const VkExtent2D drawableExtent{
       static_cast<uint32_t>(m_geometry.drawableExtent.Width()),
@@ -192,7 +245,6 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PreparePqPresentati
         m_surfaceFacts.capabilities.currentExtent.height != drawableExtent.height)))
     return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;
 
-  const auto& selectedRealization = *realization.realization;
   VulkanWaylandPresentationRepresentation representation;
   representation.signal = presentationContract;
   representation.format = selectedRealization.format;
@@ -211,6 +263,39 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PreparePqPresentati
   m_lastPqPresentationFormatStatus = VulkanWaylandOutputRealizationStatus::VALID;
   m_presentationGeneration = presentationGeneration;
   return VulkanRuntimeWaylandTargetStatus::SUCCESS;
+}
+
+VulkanGamescopePqAuthorityDecision VulkanRuntimeWaylandTarget::ProbeGamescopePqAuthority(
+    const VulkanGamescopePqTargetIdentity& target,
+    const VulkanGamescopeHdrControlSnapshot& control) const noexcept
+{
+  VulkanGamescopePqAuthorityDecision rejected;
+  if (!m_foundation || !m_surface || !m_surface->IsValid() || !target.IsValid() ||
+      !m_geometry.IsValid() || !m_geometry.generation ||
+      !m_geometry.drawableGeneration ||
+      target.surfaceIdentity != m_surface->SurfaceIdentity().generation ||
+      target.drawableGeneration != m_geometry.drawableGeneration->value ||
+      !(target.executionContext == m_foundation->Device().ExecutionContext()))
+    return rejected;
+
+  VulkanWaylandSurfaceSnapshot current;
+  if (!QuerySurfaceFacts(m_foundation->Device().PhysicalDevice(), m_surface->Surface(),
+                         m_geometry.generation->value, m_foundation->Instance(), current,
+                         m_surfaceFactsApi))
+  {
+    rejected.status = VulkanGamescopePqAuthorityStatus::NAMED_PQ_TRANSPORT_UNAVAILABLE;
+    return rejected;
+  }
+  return ResolveVulkanGamescopePqAuthorityCandidate(current, target, control);
+}
+
+bool VulkanRuntimeWaylandTarget::RevalidateGamescopePqAuthority(
+    const VulkanGamescopePqAuthorityCandidate& candidate,
+    const VulkanGamescopePqTargetIdentity& target,
+    const VulkanGamescopeHdrControlSnapshot& control) const noexcept
+{
+  const auto refreshed = ProbeGamescopePqAuthority(target, control);
+  return refreshed.Qualified() && *refreshed.candidate == candidate;
 }
 
 bool VulkanRuntimeWaylandTarget::RevalidatePreparedPqPresentation() noexcept
@@ -249,14 +334,92 @@ bool VulkanRuntimeWaylandTarget::RevalidatePreparedPqPresentation() noexcept
 VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
     uint64_t swapchainGeneration, VkSwapchainKHR oldSwapchain)
 {
+  // The ordinary Kodi-owned route cannot consume a Gamescope PQ candidate.
+  if (m_preparedGamescopePqAuthority)
+    return VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT;
+  return CommitPresentationImpl(swapchainGeneration, oldSwapchain, nullptr, nullptr);
+}
+
+VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitGamescopePqPresentation(
+    uint64_t swapchainGeneration,
+    const GamescopePqAuthorityRefresh& refreshLiveAuthority,
+    const VulkanGamescopePqSignalCertificate& certificate,
+    VkSwapchainKHR oldSwapchain)
+{
+  if (!m_preparedGamescopePqAuthority || !refreshLiveAuthority || !m_foundation ||
+      !m_surface || !m_surface->IsValid() || !m_pqPresentationRepresentation ||
+      !m_pqPresentationPrepared || m_target.IsReady() || swapchainGeneration == 0)
+    return VulkanRuntimeWaylandTargetStatus::GAMESCOPE_AUTHORITY_REVOKED;
+
+  if (m_foundation->Device().QueueAuthority().IsClosedForTerminalTeardown())
+    return VulkanRuntimeWaylandTargetStatus::TERMINAL_TEARDOWN_STARTED;
+  if (!certificate.IsValid())
+    return VulkanRuntimeWaylandTargetStatus::HDR_METADATA_INVALID;
+  if (certificate.authority != *m_preparedGamescopePqAuthority)
+    return VulkanRuntimeWaylandTargetStatus::GAMESCOPE_AUTHORITY_REVOKED;
+
+  // HDR10's WSI colour space and optional HDR mastering metadata are separate.
+  // Only a fully validated PRESERVE policy needs VK_EXT_hdr_metadata.
+  if (certificate.signal.decision ==
+      KODI::VIDEO::OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE)
+  {
+    if (!m_foundation->Device().Capabilities().HdrMetadataEnabled())
+      return VulkanRuntimeWaylandTargetStatus::HDR_METADATA_UNAVAILABLE;
+    // Resolve this function on the actual device; tests may inject a fake.
+    if (!m_swapchainApi.setHdrMetadata)
+      m_swapchainApi.setHdrMetadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(
+          vkGetDeviceProcAddr(m_foundation->Device().Get(), "vkSetHdrMetadataEXT"));
+    if (!m_swapchainApi.setHdrMetadata)
+      return VulkanRuntimeWaylandTargetStatus::HDR_METADATA_UNAVAILABLE;
+  }
+
+  return CommitPresentationImpl(swapchainGeneration, oldSwapchain, &certificate,
+                                &refreshLiveAuthority);
+}
+
+VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationImpl(
+    uint64_t swapchainGeneration,
+    VkSwapchainKHR oldSwapchain,
+    const VulkanGamescopePqSignalCertificate* gamescopeCertificate,
+    const GamescopePqAuthorityRefresh* refreshLiveAuthority)
+{
   if (m_foundation &&
       m_foundation->Device().QueueAuthority().IsClosedForTerminalTeardown())
     return VulkanRuntimeWaylandTargetStatus::TERMINAL_TEARDOWN_STARTED;
   if (!m_foundation || !m_surface || !m_surface->IsValid() || m_target.IsReady() ||
       m_presentationGeneration == 0 || swapchainGeneration == 0)
     return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
+  // The Gamescope route requires its *explicit* policy and live owner reader.
+  // A null HDR metadata payload is never permission to omit it.
+  const bool gamescope = m_preparedGamescopePqAuthority.has_value();
+  if (gamescope != (gamescopeCertificate != nullptr) ||
+      gamescope != (refreshLiveAuthority != nullptr))
+    return VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT;
   if (m_pqPresentationPrepared && !RevalidatePreparedPqPresentation())
     return VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT;
+  std::optional<VkHdrMetadataEXT> nativeMetadata;
+  if (gamescope)
+  {
+    if (!gamescopeCertificate->IsValid())
+      return VulkanRuntimeWaylandTargetStatus::HDR_METADATA_INVALID;
+    if (gamescopeCertificate->signal.decision ==
+        KODI::VIDEO::OutputStaticMetadataDecision::PRESERVE_EQUIVALENT_SOURCE)
+    {
+      nativeMetadata = ConvertGamescopePqOutputMetadata(
+          gamescopeCertificate->signal.staticMetadata);
+      if (!nativeMetadata)
+        return VulkanRuntimeWaylandTargetStatus::HDR_METADATA_INVALID;
+    }
+    const auto live = (*refreshLiveAuthority)();
+    if (!live || !m_pqPresentationRepresentation ||
+        CheckGamescopePqCertifiedActivation(
+            *m_preparedGamescopePqAuthority, *live, *m_pqPresentationRepresentation,
+            m_surfaceFacts, m_foundation->Device().Capabilities().HdrMetadataEnabled(),
+            m_swapchainApi.setHdrMetadata != nullptr, *gamescopeCertificate) !=
+            VulkanGamescopePqActivationCheck::READY ||
+        !RevalidateGamescopePqAuthority(*live, live->target, live->control))
+      return VulkanRuntimeWaylandTargetStatus::GAMESCOPE_AUTHORITY_REVOKED;
+  }
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest request{
       m_foundation->Device().Get(), m_surface->Surface(), oldSwapchain,
@@ -279,6 +442,29 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentation(
           m_swapchainApi.releaseSwapchainImages != nullptr};
   if (swapchain.Create(request, m_swapchainApi) != VulkanWaylandSwapchainStatus::SUCCESS)
     return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;
+  if (gamescope)
+  {
+    // Gamescope is the sole HDR metadata signal owner. Re-read live control
+    // after native creation: if the output disappeared, destroy this candidate
+    // locally without publishing or presenting a single swapchain image.
+    const auto live = (*refreshLiveAuthority)();
+    if (!live || *live != *m_preparedGamescopePqAuthority ||
+        !m_pqPresentationRepresentation ||
+        CheckGamescopePqCertifiedActivation(
+            *m_preparedGamescopePqAuthority, *live, *m_pqPresentationRepresentation,
+            m_surfaceFacts, m_foundation->Device().Capabilities().HdrMetadataEnabled(),
+            m_swapchainApi.setHdrMetadata != nullptr, *gamescopeCertificate) !=
+            VulkanGamescopePqActivationCheck::READY ||
+        !RevalidateGamescopePqAuthority(*live, live->target, live->control))
+      return VulkanRuntimeWaylandTargetStatus::GAMESCOPE_AUTHORITY_REVOKED;
+
+    if (nativeMetadata)
+    {
+      const VkSwapchainKHR handle = swapchain.Swapchain();
+      m_swapchainApi.setHdrMetadata(m_foundation->Device().Get(), 1, &handle,
+                                    &*nativeMetadata);
+    }
+  }
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
   VulkanWaylandPresentationTargetIdentity identity{
       m_surface->SurfaceIdentity(),
@@ -314,6 +500,7 @@ VulkanWaylandPresentationShutdownStatus VulkanRuntimeWaylandTarget::DestroyForFi
   m_presentationGeneration = 0;
   m_pqPresentationRepresentation.reset();
   m_presentationFormatContract.reset();
+  m_preparedGamescopePqAuthority.reset();
   m_pqPresentationPrepared = false;
   return status;
 }
@@ -362,6 +549,7 @@ VulkanWaylandPresentationShutdownStatus VulkanRuntimeWaylandTarget::DestroyForFi
   m_presentationGeneration = 0;
   m_pqPresentationRepresentation.reset();
   m_presentationFormatContract.reset();
+  m_preparedGamescopePqAuthority.reset();
   m_pqPresentationPrepared = false;
   return VulkanWaylandPresentationShutdownStatus::DESTROYED;
 }

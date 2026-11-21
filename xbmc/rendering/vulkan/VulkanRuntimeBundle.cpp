@@ -1,4 +1,5 @@
 #include "VulkanRuntimeBundle.h"
+#include "VulkanGamescopePqActivation.h"
 #include "VulkanVideoDiagnosticMode.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "utils/VulkanDiagnosticControl.h"
@@ -409,7 +410,10 @@ bool VulkanRuntimeBundle::BeginQuiesce() noexcept
   // Commands owned by another runtime may continue on the shared Foundation; whole-pool
   // quiescence remains required only by IsQuiescent() before destroying the Foundation itself.
   auto certificate = ObserveLocalQuiescenceCertificate();
-  if (certificate && certificate->IsComplete())
+  if (certificate &&
+      (certificate->IsComplete() ||
+       (m_physicalSuccessorGuiHandoffAuthorized && !m_finalShutdownGuiRetirementAuthorized &&
+        certificate->IsCompleteForSuccessorHandoff())))
   {
     if (m_native.gui)
       m_native.gui->RecordOwnershipFlightEvents(m_ownerInstanceIdentity.value, m_generation,
@@ -446,6 +450,28 @@ VulkanRuntimeBundle::ObserveLocalQuiescenceCertificate() const noexcept
   certificate.nativeTrackingRequired = m_nativeReady;
   certificate.runtime = CommandOrigin();
   certificate.graphOwnership = ObserveOutstandingOwnership();
+  // This exception is authorized only by BeginQuiesceForPhysicalReplacement(),
+  // which validates the exact predecessor runtime and PTA target. It is not
+  // available during ordinary quiescence or final shutdown. It preserves the
+  // native present in graphOwnership for the retained-runtime retirement gate.
+  if (m_state == VulkanRuntimeState::QUIESCING &&
+      m_physicalSuccessorGuiHandoffAuthorized && !m_finalShutdownGuiRetirementAuthorized &&
+      m_native.wayland && m_native.wayland->Target().IsReady() &&
+      m_native.wayland->Target().Lifecycle() &&
+      m_native.wayland->Target().Swapchain() &&
+      m_native.wayland->Target().Lifecycle()->HasOnlyKnownQueuedPresentReleases() &&
+      !(m_native.presentation && m_native.presentation->Coordinator().IsPending()) &&
+      !(m_native.pqPresentation && m_native.pqPresentation->HasOutstandingOwnership()))
+  {
+    const auto& native = m_native.wayland->Target().Identity();
+    certificate.deferredNativePresentRelease =
+        certificate.graphOwnership.presentation &&
+        m_presentationTargetIdentity.IsValid() &&
+        native.surface == m_presentationTargetIdentity.surface &&
+        native.drawable == m_presentationTargetIdentity.drawable &&
+        native.presentationGeneration == m_pendingPresentationGeneration &&
+        native.swapchainGeneration == m_native.wayland->Target().Swapchain()->Generation();
+  }
   if (m_native.gui && m_physicalSuccessorGuiHandoffAuthorized)
     certificate.retainedGuiContent = m_native.gui->ObserveRetainableCurrentContent(
         &certificate.retainedGuiQualification);
@@ -495,6 +521,12 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
   auto* presentation = m_native.presentation.get();
   const VulkanWaylandPresentationTargetIdentity* nativeIdentity =
       wayland && wayland->Target().IsReady() ? &wayland->Target().Identity() : nullptr;
+  const KODI::VIDEO::PhysicalActivationRuntimeIdentity runtimeIdentity{
+      m_ownerInstanceIdentity, m_generation};
+  const bool exactFirstCandidateOutputCanBeRetired =
+      m_lastPresentedOutput && m_frameCoordinator &&
+      m_frameCoordinator->CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+          runtimeIdentity, generation.value, identity, *m_lastPresentedOutput);
   const char* rejectReason =
       !generation.IsValid()                 ? "INVALID_PTA_GENERATION"
       : !identity.IsValid()                 ? "INVALID_TARGET_IDENTITY"
@@ -512,7 +544,10 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
       : (presentation && presentation->Coordinator().IsPending()) ||
                 (m_native.pqPresentation && m_native.pqPresentation->HasOutstandingOwnership())
           ? "NATIVE_PRESENTATION_PENDING"
-      : m_lastPresentedOutput                ? "OUTPUT_ALREADY_PRESENTED"
+      : (wayland && wayland->HasOutstandingPresentationOwnership())
+          ? "NATIVE_WSI_OWNERSHIP_OUTSTANDING"
+      : (m_lastPresentedOutput && !exactFirstCandidateOutputCanBeRetired)
+          ? "OUTPUT_ALREADY_PRESENTED"
       : m_unsubmittedPresentationRevoked      ? "ALREADY_REVOKED"
                                                : nullptr;
   if (rejectReason)
@@ -528,6 +563,31 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
             (m_native.pqPresentation && m_native.pqPresentation->HasOutstandingOwnership()),
         m_lastPresentedOutput.has_value(), m_unsubmittedPresentationRevoked);
     return false;
+  }
+
+  // A discarded compositor callback does not release the WSI image. The guard above therefore
+  // keeps this branch closed until the exact present-fence ownership has been observed. Once
+  // released, retire only the candidate-scoped first-present publication that matches this
+  // runtime, old drawable and exact last-presented output handle. Ordinary or otherwise
+  // presented output remains protected by OUTPUT_ALREADY_PRESENTED.
+  if (m_lastPresentedOutput)
+  {
+    const auto exactOutput = *m_lastPresentedOutput;
+    if (!m_frameCoordinator ||
+        !m_frameCoordinator->CancelFirstCandidateGuiOnlySdrForSupersededTarget(
+            runtimeIdentity, generation.value, identity, exactOutput))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-RUNTIME-PRESENTATION phase=INITIAL_SUPERSESSION_CHECK result=REJECTED "
+          "reason=FIRST_CANDIDATE_OUTPUT_RETIREMENT_PENDING runtimeOwner={} "
+          "runtimeGeneration={} ptaGeneration={} outputPoolGeneration={} outputSlot={} "
+          "outputSlotGeneration={}",
+          m_ownerInstanceIdentity.value, m_generation, generation.value,
+          exactOutput.poolGeneration, exactOutput.slot, exactOutput.slotGeneration);
+      return false;
+    }
+    m_lastPresentedOutput.reset();
   }
 
   if (m_frameCoordinator)
@@ -664,7 +724,7 @@ std::vector<uint64_t> VulkanRuntimeBundle::ShutdownProgressSnapshot() const
   if (m_native.video)
   {
     add(m_native.video->HasPendingSubmission());
-    add(m_native.video->Producer().HasActiveTransaction());
+    add(m_native.video->ProducerTransactionMayBeActive());
   }
   if (m_frameCoordinator)
     add(static_cast<uint64_t>(m_frameCoordinator->State()));
@@ -731,11 +791,26 @@ std::vector<uint64_t> VulkanRuntimeBundle::ShutdownProgressSnapshot() const
 bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
 {
   if (m_state == VulkanRuntimeState::QUIESCENT)
+  {
+    // The successor may already execute, but the retained predecessor still
+    // owns this present until its exact native release fence is acknowledged.
+    if (m_native.wayland && m_native.wayland->Target().IsReady())
+      static_cast<void>(m_native.wayland->ProgressPresentedReleasesForQuiesce());
     return IsLocallyQuiescent();
+  }
   if (m_state != VulkanRuntimeState::QUIESCING)
     return false;
 
   ProgressNativeFrame(NativeFrameProgressMode::DRAIN);
+
+  const auto coordinatorState =
+      m_frameCoordinator ? m_frameCoordinator->State()
+                         : VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+  const bool failedCoordinatorDrained =
+      m_frameCoordinator &&
+      (coordinatorState == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED ||
+       coordinatorState == VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED) &&
+      !m_frameCoordinator->HasPendingCompositionTargetForDiagnostics();
   // After all *accepted* GPU and native consumers are terminal, an unpresented
   // current GUI content lease is no longer usable on final shutdown. It otherwise
   // keeps the GUI graph non-quiescent and drives the controller into terminal
@@ -745,7 +820,9 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
       !m_physicalSuccessorGuiHandoffAuthorized && !m_unsubmittedPresentationRevoked &&
       m_native.gui && m_frameCoordinator && Foundation() &&
       Foundation()->Commands().IsQuiescent() &&
-      m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
+      (coordinatorState == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+       failedCoordinatorDrained) &&
+      !m_frameCoordinator->HasPendingCompositionTargetForDiagnostics() &&
       !m_frameCoordinator->HasPendingSdrOutputFlight() &&
       !m_frameCoordinator->HasRetainedComposition() &&
       !m_frameCoordinator->RetainedGuiOnlySdrHandleForDiagnostics())
@@ -799,7 +876,9 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
     return false;
   }
 
-  if (!certificate->IsComplete())
+  if (!certificate->IsComplete() &&
+      !(m_physicalSuccessorGuiHandoffAuthorized && !m_finalShutdownGuiRetirementAuthorized &&
+        certificate->IsCompleteForSuccessorHandoff()))
   {
     const auto& graph = certificate->graphOwnership;
     const auto& commands = certificate->foundationCommands;
@@ -1190,8 +1269,49 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
     const auto commandOrigin = CommandOrigin();
     graphResult.second->SetCommandOrigin(commandOrigin);
 
-    result.waylandTargetStatus = m_native.wayland->PreparePqPresentation(
-        contract.range, contract.channelDepth, presentationGeneration);
+    // The ordinary Kodi-owned PQ path still prepares its own Wayland image
+    // description. A named Gamescope PQ path instead requires current, runtime-
+    // bound compositor/WSI authority and structurally valid signal metadata.
+    // Neither path creates a swapchain or publishes physical presentation here.
+    if (input.gamescopePqAuthority)
+    {
+      const auto& authority = *input.gamescopePqAuthority;
+      const auto* const owner = m_native.wayland->SurfaceOwner();
+      const bool exactTarget = owner && m_realizationKey &&
+          authority.target.runtimeCandidate == m_ownerInstanceIdentity.value &&
+          authority.target.runtimeGeneration == m_generation &&
+          authority.target.surfaceIdentity == owner->SurfaceIdentity().generation &&
+          authority.target.drawableGeneration == m_realizationKey->drawable.value &&
+          authority.target.executionContext == foundation->Device().ExecutionContext();
+      if (!exactTarget || input.candidateImageDescription ||
+          !input.gamescopePqStaticMetadata || !input.gamescopePqSignalCertificate ||
+          !input.gamescopePqSignalCertificate->Matches(
+              authority, m_outputPolicy->authorityIdentity, m_outputPolicy->generation) ||
+          !KODI::VIDEO::HasSameStaticHdrMetadata(
+              input.gamescopePqSignalCertificate->signal.staticMetadata,
+              *input.gamescopePqStaticMetadata) ||
+          CheckGamescopePqPreparationHandoff(
+              authority, m_native.wayland->SurfaceFacts(), authority.target,
+              m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ,
+              input.gamescopePqStaticMetadata->IsStructurallyValid()) !=
+              VulkanGamescopePqHandoffCheck::READY_FOR_PREPARATION)
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+        return result;
+      }
+      result.waylandTargetStatus = m_native.wayland->PrepareGamescopePqPresentation(
+          contract.range, contract.channelDepth, presentationGeneration, authority);
+    }
+    else
+    {
+      if (input.gamescopePqStaticMetadata || input.gamescopePqSignalCertificate)
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+        return result;
+      }
+      result.waylandTargetStatus = m_native.wayland->PreparePqPresentation(
+          contract.range, contract.channelDepth, presentationGeneration);
+    }
     if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
     {
       result.status = VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED;
@@ -1216,9 +1336,33 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
       return result;
     }
 
+    // Snapshot the exact Gamescope-native transport on this owner thread.
+    // VideoPlayer may borrow the published runtime but must never read live
+    // WaylandTarget state, which can change during commit/revocation.
+    if (input.gamescopePqAuthority)
+    {
+      const auto& authority = m_native.wayland->PreparedGamescopePqAuthority();
+      const auto& representation = m_native.wayland->PreparedPqPresentationRepresentation();
+      if (!authority || !representation ||
+          CheckGamescopePqVideoSignalPreparation(
+              *authority, m_native.wayland->SurfaceFacts(), input.gamescopePqAuthority->target,
+              representation) != VulkanGamescopePqVideoSignalCheck::READY)
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+        return result;
+      }
+      m_preparedGamescopePqVideoSignal =
+          VulkanGamescopePqPreparedVideoSignal{*authority, m_native.wayland->SurfaceFacts(),
+                                              *representation};
+    }
+
     m_native.pqOutput = std::move(graphResult.second);
     m_native.pqPresentation = std::move(pqPresentationResult.second);
     m_candidateImageDescription = input.candidateImageDescription;
+    // Policy data, not VkHdrMetadataEXT and not permission to submit. C2 must
+    // validate and convert it against the currently selected HDR output.
+    m_preparedGamescopePqStaticMetadata = input.gamescopePqStaticMetadata;
+    m_preparedGamescopePqSignalCertificate = input.gamescopePqSignalCertificate;
     m_pqOutputContract = std::move(contract);
     m_pendingPresentationGeneration = presentationGeneration;
     m_pendingPresentationApi = input.presentationApi;
@@ -1398,7 +1542,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
 
 VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
     VulkanRuntimeBundle* predecessor,
-    bool predecessorSurfaceDestructionAuthorized) noexcept
+    bool predecessorSurfaceDestructionAuthorized,
+    const VulkanRuntimeWaylandTarget::GamescopePqAuthorityRefresh& refreshGamescopeAuthority) noexcept
 {
   m_presentationCommitEntered = true;
   VulkanRuntimeOutputRealizationResult result;
@@ -1415,6 +1560,34 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   {
     if (m_native.pqOutput && m_pqOutputContract)
       result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE;
+    return result;
+  }
+
+  // The exact owner-side policy certificate controls whether HDR metadata is
+  // submitted. Never infer OMIT from a blank metadata payload or a null pointer.
+  // Neither branch grants presentation or weakens the live Gamescope WSI checks.
+  const bool gamescopePq =
+      pqRoute && m_native.wayland->PreparedGamescopePqAuthority().has_value();
+  if (gamescopePq)
+  {
+    const auto& preparedAuthority = *m_native.wayland->PreparedGamescopePqAuthority();
+    if (!m_outputPolicy || !m_preparedGamescopePqStaticMetadata ||
+        !m_preparedGamescopePqSignalCertificate || !refreshGamescopeAuthority ||
+        !m_preparedGamescopePqSignalCertificate->Matches(
+            preparedAuthority, m_outputPolicy->authorityIdentity, m_outputPolicy->generation) ||
+        !KODI::VIDEO::HasSameStaticHdrMetadata(
+            m_preparedGamescopePqSignalCertificate->signal.staticMetadata,
+            *m_preparedGamescopePqStaticMetadata))
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+      result.waylandTargetStatus = VulkanRuntimeWaylandTargetStatus::HDR_METADATA_INVALID;
+      return result;
+    }
+  }
+  else if (m_preparedGamescopePqStaticMetadata || m_preparedGamescopePqSignalCertificate)
+  {
+    // Ordinary KWin PQ and SDR cannot consume Gamescope's policy certificate.
+    result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
     return result;
   }
 
@@ -1493,12 +1666,21 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   // This call is the irreversible presentation-generation boundary. From this point onward,
   // failure is fail-closed; the predecessor is never described as resumable.
   result.irreversiblePresentationAttemptStarted = true;
-  result.waylandTargetStatus = pqRoute
-                                   ? m_native.wayland->CommitPresentation(swapchainGeneration,
-                                                                          oldSwapchain)
-                                   : m_native.wayland->RealizeOutput(
-                                         m_outputTransform, m_pendingPresentationGeneration,
-                                         swapchainGeneration, oldSwapchain);
+  if (gamescopePq)
+  {
+    // The WSI owner validates the sealed policy and the live Gamescope output
+    // before AND after swapchain creation. Metadata is dispatched only when
+    // the exact certificate says PRESERVE_EQUIVALENT_SOURCE.
+    result.waylandTargetStatus = m_native.wayland->CommitGamescopePqPresentation(
+        swapchainGeneration, refreshGamescopeAuthority,
+        *m_preparedGamescopePqSignalCertificate, oldSwapchain);
+  }
+  else if (pqRoute)
+    result.waylandTargetStatus =
+        m_native.wayland->CommitPresentation(swapchainGeneration, oldSwapchain);
+  else
+    result.waylandTargetStatus = m_native.wayland->RealizeOutput(
+        m_outputTransform, m_pendingPresentationGeneration, swapchainGeneration, oldSwapchain);
   if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
   {
     result.status = VulkanRuntimeOutputRealizationStatus::WAYLAND_TARGET_FAILED;
@@ -1620,8 +1802,12 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
                 "reason={}", attachResult.reason);
       return attachResult;
     }
-    m_native.video = std::move(result.second);
-    m_videoExecutionGraph.store(m_native.video.get(), std::memory_order_release);
+    {
+      std::lock_guard lock(m_videoGraphStorageMutex);
+      m_native.video = std::move(result.second);
+      m_videoGraphDetachPending = false;
+      m_videoExecutionGraph.store(m_native.video.get(), std::memory_order_release);
+    }
     m_native.video->SetPublicationSourceAuthority(
         m_presentedVideoFrame
             ? std::optional<::VideoPictureIdentity>{m_presentedVideoFrame->source}
@@ -1637,8 +1823,12 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
   }
   else
   {
-    m_native.video = std::move(result.second);
-    m_videoExecutionGraph.store(m_native.video.get(), std::memory_order_release);
+    {
+      std::lock_guard lock(m_videoGraphStorageMutex);
+      m_native.video = std::move(result.second);
+      m_videoGraphDetachPending = false;
+      m_videoExecutionGraph.store(m_native.video.get(), std::memory_order_release);
+    }
     m_native.video->SetPublicationSourceAuthority(
         m_presentedVideoFrame
             ? std::optional<::VideoPictureIdentity>{m_presentedVideoFrame->source}
@@ -1653,8 +1843,11 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
     if (!attachResult.IsAccepted())
     {
       m_native.video->Invalidate();
-      m_videoExecutionGraph.store(nullptr, std::memory_order_release);
-      m_native.video.reset();
+      {
+        std::lock_guard lock(m_videoGraphStorageMutex);
+        m_videoExecutionGraph.store(nullptr, std::memory_order_release);
+        m_native.video.reset();
+      }
       m_frameCoordinator.reset();
       return attachResult;
     }
@@ -1672,21 +1865,59 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
 
 bool VulkanRuntimeBundle::DetachVideoGraph() noexcept
 {
-  if (!m_native.video)
-    return false;
-  m_native.video->SetAcceptingNewWork(false);
-  if (m_frameCoordinator && m_frameCoordinator->HasPendingVideoGraphAttachment())
+  VulkanRuntimeVideoGraph* graph{};
   {
-    if (!m_frameCoordinator->CancelPendingVideoGraph(*m_native.video) ||
-        m_native.video->HasOutstandingOwnership())
+    std::lock_guard lock(m_videoGraphStorageMutex);
+    graph = m_native.video.get();
+    if (!graph)
+      return false;
+    // Close lifetime-pin acquisition before inspecting/detaching the unique_ptr. Existing scoped
+    // admissions finish synchronously; the established owner retry calls this again afterwards.
+    m_videoGraphDetachPending = true;
+    if (m_videoGraphStoragePins != 0)
       return false;
   }
-  else if (!m_frameCoordinator || !m_frameCoordinator->DetachActiveVideoGraph(*m_native.video))
+  graph->SetAcceptingNewWork(false);
+  if (m_frameCoordinator && m_frameCoordinator->HasPendingVideoGraphAttachment())
+  {
+    if (!m_frameCoordinator->CancelPendingVideoGraph(*graph) || graph->HasOutstandingOwnership())
+      return false;
+  }
+  else if (!m_frameCoordinator || !m_frameCoordinator->DetachActiveVideoGraph(*graph))
     return false;
-  m_native.video->Invalidate();
-  m_videoExecutionGraph.store(nullptr, std::memory_order_release);
-  m_native.video.reset();
+  graph->Invalidate();
+  {
+    std::lock_guard lock(m_videoGraphStorageMutex);
+    // Detachment is owner-thread serialized. The pending bit prevents any new scoped pin from
+    // entering between the zero-count check and this reset.
+    if (m_native.video.get() != graph || m_videoGraphStoragePins != 0)
+      return false;
+    m_videoExecutionGraph.store(nullptr, std::memory_order_release);
+    m_native.video.reset();
+  }
   return true;
+}
+
+VulkanRuntimeVideoGraph* VulkanRuntimeBundle::AcquireVideoGraphStoragePin(
+    const VulkanRuntimeVideoGraph* expectedGraph) noexcept
+{
+  std::lock_guard lock(m_videoGraphStorageMutex);
+  if (m_videoGraphDetachPending || !m_native.video ||
+      m_videoGraphStoragePins == std::numeric_limits<size_t>::max())
+    return nullptr;
+  auto* const graph = m_native.video.get();
+  if (expectedGraph && graph != expectedGraph)
+    return nullptr;
+  ++m_videoGraphStoragePins;
+  return graph;
+}
+
+void VulkanRuntimeBundle::ReleaseVideoGraphStoragePin() noexcept
+{
+  std::lock_guard lock(m_videoGraphStorageMutex);
+  assert(m_videoGraphStoragePins != 0);
+  if (m_videoGraphStoragePins != 0)
+    --m_videoGraphStoragePins;
 }
 
 bool VulkanRuntimeBundle::SetPresentedVideoFrame(
@@ -1743,13 +1974,16 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
       if (current)
         pqPublication = &*current;
     }
-    const auto* const oldTarget = oldSource && m_native.video
-                                      ? m_native.video->Producer().Publication().FindExact(*oldSource)
-                                      : nullptr;
-    const auto* const newTarget = videoFrame && m_native.video
-                                      ? m_native.video->Producer().Publication().FindExact(
-                                            videoFrame->source)
-                                      : nullptr;
+    const auto oldTarget = oldSource && m_native.video && m_presentedVideoFrame
+                               ? m_native.video->ObserveExactPublication(
+                                     *oldSource, std::nullopt,
+                                     m_presentedVideoFrame->rendererExecutionGeneration)
+                               : std::nullopt;
+    const auto newTarget = videoFrame && m_native.video
+                               ? m_native.video->ObserveExactPublication(
+                                     videoFrame->source, videoFrame->fieldOperation,
+                                     videoFrame->rendererExecutionGeneration)
+                               : std::nullopt;
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "VULKAN-VIDEO-FRAME-SOURCE-CHANGE runtimeOwner={} runtimeGeneration={} "
@@ -1758,12 +1992,12 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
         "pqTicket={}",
         m_ownerInstanceIdentity.value, m_generation, oldSource ? oldSource->epoch : 0,
         oldSource ? oldSource->sequence : 0, oldSource ? oldSource->timelineGeneration : 0,
-        oldTicket ? oldTicket->identity.value : 0, oldTarget != nullptr,
-        oldTarget ? oldTarget->targetGeneration : 0, videoFrame ? videoFrame->source.epoch : 0,
+        oldTicket ? oldTicket->identity.value : 0, oldTarget.has_value(),
+        oldTarget ? oldTarget->key.targetGeneration : 0, videoFrame ? videoFrame->source.epoch : 0,
         videoFrame ? videoFrame->source.sequence : 0,
         videoFrame ? videoFrame->source.timelineGeneration : 0,
         videoFrame && videoFrame->workTicket ? videoFrame->workTicket->identity.value : 0,
-        newTarget != nullptr, newTarget ? newTarget->targetGeneration : 0,
+        newTarget.has_value(), newTarget ? newTarget->key.targetGeneration : 0,
         m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
         m_native.composition ? static_cast<int>(m_native.composition->Executor().State()) : -1,
         pqPublication && pqPublication->videoSourceIdentity
@@ -2247,7 +2481,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
             static_cast<int>(mode), static_cast<int>(m_state), IsActive(), m_native.gui != nullptr,
             m_frameCoordinator != nullptr, coordinatorState,
             m_native.video && m_native.video->HasPendingSubmission(),
-            m_native.video && m_native.video->Producer().HasActiveTransaction(),
+            m_native.video && m_native.video->ProducerTransactionMayBeActive(),
             m_native.presentation && m_native.presentation->Coordinator().IsPending());
   if (Foundation())
     Foundation()->Retirement().Poll();
@@ -2822,7 +3056,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
       origin != VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI)
   {
     const auto producerBeforePending = m_native.video->HasPendingSubmission();
-    const auto producerBeforeActive = m_native.video->Producer().HasActiveTransaction();
+    const auto producerBeforeActive = m_native.video->ProducerTransactionMayBeActive();
     const auto producerResult = m_native.video->ReconcilePendingSubmission();
     KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
               "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRODUCER beforePending={} beforeActive={} "
@@ -2831,7 +3065,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
               static_cast<int>(producerResult.status), producerResult.pending,
               producerResult.completed, producerResult.contained,
               m_native.video->HasPendingSubmission(),
-              m_native.video->Producer().HasActiveTransaction());
+              m_native.video->ProducerTransactionMayBeActive());
   }
 
   if (!pqPresentationReconciledBeforeGui && m_native.pqPresentation &&
@@ -2878,19 +3112,21 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
            ? m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input)
            : true))
   {
-    const auto* const exactTarget =
-        m_native.video->Producer().Publication().FindExact(input.videoFrame->source);
+    const auto exactTarget = m_native.video->ObserveExactPublication(
+        input.videoFrame->source, input.videoFrame->fieldOperation,
+        input.videoFrame->rendererExecutionGeneration);
     const auto& geometry = *input.videoFrame->geometry;
     const bool exactTargetReady =
         exactTarget && exactTarget->IsStructurallyValid() &&
-        exactTarget->executionContext == m_native.composition->ExecutionContext() &&
+        exactTarget->key.executionContext == m_native.composition->ExecutionContext() &&
         exactTarget->extent.width == geometry.compositionResourceExtent.width &&
         exactTarget->extent.height == geometry.compositionResourceExtent.height &&
-        exactTarget->targetGeneration == geometry.compositionResourceIdentity.targetGeneration &&
-        exactTarget->imageGeneration == geometry.compositionResourceIdentity.imageGeneration &&
-        exactTarget->IsCurrentFor(m_native.composition->ExecutionContext(),
-                                  input.videoFrame->source, exactTarget->targetGeneration,
-                                  exactTarget->imageGeneration);
+        exactTarget->key.targetGeneration == geometry.compositionResourceIdentity.targetGeneration &&
+        exactTarget->key.imageGeneration == geometry.compositionResourceIdentity.imageGeneration &&
+        exactTarget->IsCurrentFor(
+            m_native.composition->ExecutionContext(), input.videoFrame->source,
+            input.videoFrame->fieldOperation, exactTarget->key.targetGeneration,
+            exactTarget->key.imageGeneration);
     const bool guiOnlyOutputPendingRetirement =
         m_native.pqOutput
             ? m_native.pqOutput->Publication().Current() &&
@@ -2924,18 +3160,20 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
       m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
       m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input))
   {
-    const auto* const exactTarget =
-        m_native.video->Producer().Publication().FindExact(input.videoFrame->source);
+    const auto exactTarget = m_native.video->ObserveExactPublication(
+        input.videoFrame->source, input.videoFrame->fieldOperation,
+        input.videoFrame->rendererExecutionGeneration);
     const auto& geometry = *input.videoFrame->geometry;
     const bool exactTargetReady = exactTarget && exactTarget->IsStructurallyValid() &&
-        exactTarget->executionContext == m_native.composition->ExecutionContext() &&
+        exactTarget->key.executionContext == m_native.composition->ExecutionContext() &&
         exactTarget->extent.width == geometry.compositionResourceExtent.width &&
         exactTarget->extent.height == geometry.compositionResourceExtent.height &&
-        exactTarget->targetGeneration == geometry.compositionResourceIdentity.targetGeneration &&
-        exactTarget->imageGeneration == geometry.compositionResourceIdentity.imageGeneration &&
-        exactTarget->IsCurrentFor(m_native.composition->ExecutionContext(),
-                                  input.videoFrame->source, exactTarget->targetGeneration,
-                                  exactTarget->imageGeneration);
+        exactTarget->key.targetGeneration == geometry.compositionResourceIdentity.targetGeneration &&
+        exactTarget->key.imageGeneration == geometry.compositionResourceIdentity.imageGeneration &&
+        exactTarget->IsCurrentFor(
+            m_native.composition->ExecutionContext(), input.videoFrame->source,
+            input.videoFrame->fieldOperation, exactTarget->key.targetGeneration,
+            exactTarget->key.imageGeneration);
     const bool guiOnlyOutputPendingRetirement =
         m_native.pqOutput
             ? m_native.pqOutput->Publication().Current() &&
@@ -3042,11 +3280,17 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   // concrete pre-quiesce input remains unconsumed: a completed GUI lease or a
   // new exact VIDEO_GUI input identity. Reacquiring retained GUI content alone
   // would manufacture another frame after the finite accepted work set ended.
+  const auto drainCoordinatorState = m_frameCoordinator->State();
   const bool coordinatorWasPending =
-      m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::PENDING;
+      drainCoordinatorState == VulkanRuntimeFrameCoordinatorStatus::PENDING;
   const bool sdrOutputWasPending = m_frameCoordinator->HasPendingSdrOutputFlight();
+  const bool failedCoordinatorHasPendingComposition =
+      mode == NativeFrameProgressMode::DRAIN &&
+      m_frameCoordinator->HasPendingCompositionTargetForDiagnostics() &&
+      (drainCoordinatorState == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED ||
+       drainCoordinatorState == VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED);
   bool coordinatorCompletedDuringReconcile{};
-  if (coordinatorWasPending || sdrOutputWasPending)
+  if (coordinatorWasPending || sdrOutputWasPending || failedCoordinatorHasPendingComposition)
   {
     if (progressFlightEnabled)
       progressFlags |= uint64_t{1} << 1;
@@ -3057,7 +3301,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
               static_cast<int>(m_native.composition->Executor().State()),
               m_native.composition->Executor().HasPendingCompletionToken(),
               m_native.composition->Executor().PendingCompletionValue());
-    const auto status = retiringUnpresentedCandidate
+    const auto status = retiringUnpresentedCandidate || failedCoordinatorHasPendingComposition
                             ? m_frameCoordinator->ReconcileRevokedCandidate(
                                   diagnosticOpportunityIdentity)
                             : m_frameCoordinator->Reconcile(diagnosticOpportunityIdentity);
@@ -3372,7 +3616,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
             "videoPending={} videoActive={} presentationPending={}",
             static_cast<int>(m_state), static_cast<int>(m_frameCoordinator->State()),
             m_native.video && m_native.video->HasPendingSubmission(),
-            m_native.video && m_native.video->Producer().HasActiveTransaction(),
+            m_native.video && m_native.video->ProducerTransactionMayBeActive(),
             m_native.presentation && m_native.presentation->Coordinator().IsPending());
 
   // Publication is work progression, not permission to issue WSI work. In particular,
@@ -3749,7 +3993,8 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
     KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
     uint64_t diagnosticOpportunityIdentity,
     const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding,
-    const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent) noexcept
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
   const auto recordTargetGate = [this, generation, identity, presentationFeedbackId,
                                  diagnosticOpportunityIdentity](
@@ -3861,7 +4106,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
     uint64_t diagnosticOpportunityIdentity,
     VulkanCompletedSdrOutputPublication* candidateSdrPublication,
-    const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent) noexcept
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
   VulkanNativeFrameProgressResult result;
   const auto recordOwnerGate = [this, mode, presentationFeedbackId,
@@ -4345,6 +4591,15 @@ bool VulkanRuntimeBundle::FinalizeForTerminalShutdown(
       !IsCandidateImageDescriptionRetirementTerminal())
     return false;
 
+  // Terminal teardown may reset the graph without going through normal detach. Refuse the
+  // teardown before touching any borrower while an admission/submission scope still pins it.
+  {
+    std::lock_guard lock(m_videoGraphStorageMutex);
+    m_videoGraphDetachPending = true;
+    if (m_videoGraphStoragePins != 0)
+      return false;
+  }
+
   // Drop borrowers first. Their destructors may contain submitted work, but the exact terminal
   // authority proves the device can no longer access any generation-local resource. Such cleanup
   // is deliberately terminal-only and never changes command-pool slot or normal quiescence state.
@@ -4365,8 +4620,13 @@ bool VulkanRuntimeBundle::FinalizeForTerminalShutdown(
   m_native.output.reset();
   m_pqOutputContract.reset();
   m_native.composition.reset();
-  m_videoExecutionGraph.store(nullptr, std::memory_order_release);
-  m_native.video.reset();
+  {
+    std::lock_guard lock(m_videoGraphStorageMutex);
+    if (m_videoGraphStoragePins != 0)
+      return false;
+    m_videoExecutionGraph.store(nullptr, std::memory_order_release);
+    m_native.video.reset();
+  }
   m_native.gui.reset();
   m_nativeReady = false;
   m_finalShutdownTerminal = true;

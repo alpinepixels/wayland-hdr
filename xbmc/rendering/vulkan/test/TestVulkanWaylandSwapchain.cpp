@@ -350,9 +350,11 @@ TEST(TestVulkanWaylandSwapchain, PrePresentHookRunsImmediatelyBeforeNativeSubmis
             VulkanWaylandAcquireStatus::ACQUIRED);
 
   VulkanWaylandPresentOperation operation{};
+  VulkanWaylandPresentOperationIdentity observedAttempt{};
   EXPECT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), acquired.index, Sem1, operation,
-                              [&]
+                              [&](const VulkanWaylandPresentOperationIdentity& attempt)
                               {
+                                observedAttempt = attempt;
                                 presentOrder.emplace_back("unset");
                                 return true;
                               }),
@@ -360,6 +362,8 @@ TEST(TestVulkanWaylandSwapchain, PrePresentHookRunsImmediatelyBeforeNativeSubmis
   EXPECT_EQ(presentOrder, (std::vector<std::string>{"unset", "queue-present"}));
   EXPECT_EQ(queuePresentCalls, 1U);
   EXPECT_EQ(operation.enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+  EXPECT_TRUE(observedAttempt.IsValid());
+  EXPECT_EQ(observedAttempt, operation.identity);
 }
 
 TEST(TestVulkanWaylandSwapchain, FailedPrePresentHookPreventsNativeSubmission)
@@ -374,9 +378,11 @@ TEST(TestVulkanWaylandSwapchain, FailedPrePresentHookPreventsNativeSubmission)
             VulkanWaylandAcquireStatus::ACQUIRED);
 
   VulkanWaylandPresentOperation operation{};
+  VulkanWaylandPresentOperationIdentity observedAttempt{};
   EXPECT_EQ(swapchain.Present(reinterpret_cast<VkQueue>(0x41), acquired.index, Sem1, operation,
-                              [&]
+                              [&](const VulkanWaylandPresentOperationIdentity& attempt)
                               {
+                                observedAttempt = attempt;
                                 presentOrder.emplace_back("reservation-failed");
                                 return false;
                               }),
@@ -384,6 +390,8 @@ TEST(TestVulkanWaylandSwapchain, FailedPrePresentHookPreventsNativeSubmission)
   EXPECT_EQ(presentOrder, (std::vector<std::string>{"reservation-failed"}));
   EXPECT_EQ(queuePresentCalls, 0U);
   EXPECT_EQ(operation.enqueue, VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED);
+  EXPECT_TRUE(observedAttempt.IsValid());
+  EXPECT_EQ(observedAttempt, operation.identity);
 }
 
 TEST(TestVulkanWaylandSwapchain, CreatesExactPackedTenBitPqRepresentation)

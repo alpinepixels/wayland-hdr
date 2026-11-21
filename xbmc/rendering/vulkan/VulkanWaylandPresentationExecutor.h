@@ -104,7 +104,8 @@ public:
 
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
                                                         uint64_t timeout = 0,
-      const std::function<bool(const VulkanWaylandAcquiredImage&)>& beforeNativePresent = {}) noexcept;
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
   [[nodiscard]] VulkanWaylandPresentationStatus Reconcile() noexcept;
   [[nodiscard]] bool IsPending() const noexcept
   {

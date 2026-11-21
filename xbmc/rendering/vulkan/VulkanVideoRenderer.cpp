@@ -1,6 +1,7 @@
 #include "VulkanVideoRenderer.h"
 
 #include "VulkanVideoRenderTargetPreparation.h"
+#include "VulkanGamescopePqActivation.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/VulkanBackgroundVideoTrace.h"
 
@@ -59,6 +60,7 @@ const char* OperationStatusName(
   switch (status)
   {
     case SUCCESS: return "SUCCESS";
+    case CPU_BUSY: return "CPU_BUSY";
     case RETRY_LATER: return "RETRY_LATER";
     case UNSUPPORTED: return "UNSUPPORTED";
     case INVALID_REQUEST: return "INVALID_REQUEST";
@@ -123,7 +125,7 @@ const char* OutputSignalSupportFailure(
     return "OUTPUT_POLICY_UNAVAILABLE";
   if (output.renderTarget.mode !=
           VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
-      output.renderTarget.mode != graph->Producer().ColorMode())
+      output.renderTarget.mode != graph->RenderTargetMode())
     return "RENDER_TARGET_MODE_UNSUPPORTED";
 
   switch (output.encoding)
@@ -165,6 +167,30 @@ const char* OutputSignalSupportFailure(
       else
         return "OUTPUT_IMAGE_DESCRIPTION_METADATA_POLICY_UNSUPPORTED";
 
+      // Gamescope's native WSI owns PQ colour signalling and does not publish a
+      // wp_image_description_v1. Validate its separate, exact prepared transport
+      // instead of demanding an impossible Wayland object. This is a *preflight*
+      // for renderer admission, not a PRESENTED receipt or a substitute for the
+      // committing owner's live Gamescope authority re-read.
+      if (runtime && runtime->PreparedGamescopePqVideoSignal())
+      {
+        const auto& signal = *runtime->PreparedGamescopePqVideoSignal();
+        const auto& target = runtime->OutputPresentationTargetIdentity();
+        const auto* foundation = runtime->Foundation();
+        const VulkanGamescopePqTargetIdentity runtimeTarget{
+            signal.authority.target.connectionGeneration,
+            signal.authority.target.outputGeneration, target.surface.generation,
+            target.drawable.value, runtime->OwnerInstanceIdentity().value,
+            runtime->Generation(),
+            foundation ? foundation->Device().ExecutionContext()
+                       : GraphicsExecutionContextIdentity{}};
+        const auto check = CheckGamescopePqVideoSignalPreparation(
+            signal.authority, signal.surface, runtimeTarget, signal.representation);
+        if (check != VulkanGamescopePqVideoSignalCheck::READY ||
+            runtime->CandidateImageDescription())
+          return "GAMESCOPE_PQ_PREPARATION_NOT_CURRENT";
+        return nullptr;
+      }
       if (!runtime || !runtime->CandidateImageDescription())
         return "CANDIDATE_IMAGE_DESCRIPTION_UNAVAILABLE";
       {
@@ -283,19 +309,8 @@ void VulkanVideoRenderer::SetCurrentSourceLifetimeAuthority(
   m_sourceLifetime = lifetime.IsValid()
                          ? std::optional<::VideoSourceLifetimeIdentity>{lifetime}
                          : std::nullopt;
-  const auto apply = [&lifetime](VulkanRuntimeExecutionAuthority::Lease& lease) {
-    auto* runtime = lease.Runtime();
-    auto* graph = runtime ? runtime->VideoGraphForExecution() : nullptr;
-    if (graph)
-      graph->SetCanonicalSourceLifetimeAuthority(lifetime);
-  };
   if (m_executionAuthority)
-  {
-    auto candidate = m_executionAuthority->AcquireCandidate();
-    apply(candidate);
-    auto active = m_executionAuthority->AcquireActive();
-    apply(active);
-  }
+    m_executionAuthority->SetCanonicalSourceLifetimeAuthority(lifetime);
   else if (m_graph)
     m_graph->SetCanonicalSourceLifetimeAuthority(lifetime);
 }
@@ -384,8 +399,9 @@ VulkanVideoRenderer::SubmitColorOutputSignalForRuntimeRequest(
   m_outputSignalAcknowledgement.reset();
   const uint64_t rendererExecutionGeneration = GetRendererExecutionGeneration();
   VulkanRuntimeExecutionAuthority::Lease executionLease;
+  VulkanRuntimeExecutionAuthority::GraphLifetimePin graphLifetimePin;
   VulkanRuntimeBundle* runtimeBundle{};
-  VulkanRuntimeVideoGraph* graph = m_graph;
+  VulkanRuntimeVideoGraph* graph{};
   std::shared_ptr<std::atomic_bool> runtimeValid = m_runtimeValid;
   if (m_executionAuthority)
   {
@@ -452,11 +468,17 @@ VulkanVideoRenderer::SubmitColorOutputSignalForRuntimeRequest(
           routes.candidate.owner.value, routes.candidate.runtimeGeneration);
     }
     runtimeBundle = executionLease ? executionLease.Runtime() : nullptr;
-    graph = executionLease && executionLease.Runtime()
-                ? executionLease.Runtime()->VideoGraphForExecution()
-                : nullptr;
+    if (executionLease)
+    {
+      graphLifetimePin = m_executionAuthority->AcquireGraphLifetimePin(executionLease);
+      graph = graphLifetimePin.Graph();
+    }
+    else
+      graph = nullptr;
     runtimeValid = graph ? graph->RuntimeValidityToken() : nullptr;
   }
+  else
+    graph = m_graph;
   const char* failure = OutputSignalSupportFailure(
       output, imageDescription, runtimeBundle, graph, runtimeValid,
       rendererExecutionGeneration);
@@ -477,8 +499,9 @@ VulkanVideoRenderer::SubmitColorOutputSignalForRuntimeRequest(
   m_outputSignalAcknowledgement = OutputSignalAcknowledgement{
       output,
       imageDescription ? std::optional{*imageDescription} : std::nullopt,
-      graph, runtimeValid, graph->OutputPolicy(), graph->RuntimeGeneration(),
-      rendererExecutionGeneration, std::move(executionLease)};
+      m_executionAuthority ? nullptr : graph, runtimeValid, graph->OutputPolicy(),
+      graph->RuntimeGeneration(), rendererExecutionGeneration, std::move(executionLease),
+      std::move(graphLifetimePin)};
   KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
       KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=ACCEPTED encoding={} mode={} "
@@ -514,7 +537,7 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
                   "OUTPUT_SIGNAL_NOT_ACKNOWLEDGED");
 
   const auto& acknowledgement = *m_outputSignalAcknowledgement;
-  auto* graph = acknowledgement.graph;
+  auto* graph = acknowledgement.Graph();
   if (!graph || (m_executionAuthority &&
                  (!acknowledgement.executionLease ||
                   !m_executionAuthority->IsCurrent(acknowledgement.executionLease,
@@ -634,8 +657,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   {
     const auto* const color = execution.ProcessRequest();
     const bool exactFelOperation =
-        color && m_outputSignalAcknowledgement && m_outputSignalAcknowledgement->graph &&
-        m_outputSignalAcknowledgement->graph->DolbyVisionCapability() ==
+        color && m_outputSignalAcknowledgement && m_outputSignalAcknowledgement->Graph() &&
+        m_outputSignalAcknowledgement->Graph()->DolbyVisionCapability() ==
             DolbyVisionProcessingCapability::RESIDUAL_FEL &&
         KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(*color) &&
         execution.contributors.enhancement &&
@@ -671,6 +694,13 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
     return admission;
 
   const auto& acknowledgement = *m_outputSignalAcknowledgement;
+  auto* const acknowledgedGraph = acknowledgement.Graph();
+  VulkanRuntimeVideoGraph::OperationClaim graphOperationClaim;
+  if (!acknowledgedGraph ||
+      acknowledgedGraph->TryAcquireOperationClaim(graphOperationClaim) !=
+          VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED)
+    return RejectQualifiedVideoExecution(
+        execution, RendererQualifiedExecutionRejection::GRAPH_OPERATION_BUSY);
   if (direct)
   {
     // A direct frame on a staged successor needs a binding to qualify its first output. After
@@ -694,10 +724,11 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
         acknowledgement.output.mode == VideoOutputMode::SDR &&
         direct->fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB;
     if (!stagedCandidate && !activePqRuntime && !activeSdrBobRuntime)
-      return admission;
+      return AttachAdmissionContext(execution, std::move(admission), acknowledgement,
+                                    std::move(graphOperationClaim));
 
     auto* const runtime = acknowledgement.executionLease.Runtime();
-    auto* const graph = acknowledgement.graph;
+    auto* const graph = acknowledgement.Graph();
     const auto domain = ExpectedVideoGuiDomainContract(direct->desiredOutput.encoding,
                                                         direct->desiredOutput.mode);
     const auto* const runtimeEnvironment =
@@ -879,15 +910,16 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
           execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
     }
     admission.outputBinding = std::move(binding);
-    return admission;
+    return AttachAdmissionContext(execution, std::move(admission), acknowledgement,
+                                  std::move(graphOperationClaim));
   }
 
-  if (!acknowledgement.executionLease || !acknowledgement.graph ||
+  if (!acknowledgement.executionLease || !acknowledgedGraph ||
       request->identity != admission.identity || request->handle != admission.handle ||
       request->rendererExecutionGeneration != acknowledgement.rendererExecutionGeneration ||
       acknowledgement.rendererExecutionGeneration != admission.rendererExecutionGeneration ||
-      acknowledgement.graph->RuntimeGeneration() != acknowledgement.runtimeGeneration ||
-      acknowledgement.graph->OutputPolicy() != acknowledgement.outputPolicy ||
+      acknowledgedGraph->RuntimeGeneration() != acknowledgement.runtimeGeneration ||
+      acknowledgedGraph->OutputPolicy() != acknowledgement.outputPolicy ||
       (m_executionAuthority &&
        !m_executionAuthority->IsCurrent(acknowledgement.executionLease,
                                         acknowledgement.output)))
@@ -905,8 +937,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   binding.outputPolicy = {acknowledgement.outputPolicy->authorityIdentity,
                           acknowledgement.outputPolicy->generation};
   binding.outputEnvironment = runtime->OutputEnvironment()->Identity();
-  binding.executionContextGeneration = acknowledgement.graph
-                                           ? acknowledgement.graph->ExecutionContext()
+  binding.executionContextGeneration = acknowledgedGraph
+                                           ? acknowledgedGraph->ExecutionContext()
                                                  .contextGeneration
                                            : 0;
   binding.presentationGeneration =
@@ -917,6 +949,80 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
         description->GetSnapshot().preparedResourceGeneration;
   if (binding.IsValid())
     admission.outputBinding = std::move(binding);
+  return AttachAdmissionContext(execution, std::move(admission), acknowledgement,
+                                std::move(graphOperationClaim));
+}
+
+KODI::VIDEO::RendererQualifiedExecutionAdmission
+VulkanVideoRenderer::AttachAdmissionContext(
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    KODI::VIDEO::RendererQualifiedExecutionAdmission admission,
+    const OutputSignalAcknowledgement& acknowledgement,
+    VulkanRuntimeVideoGraph::OperationClaim operationClaim) const
+{
+  using namespace KODI::VIDEO;
+  if (!admission.IsAccepted() || !m_executionAuthority)
+    return admission;
+
+  const auto* const identity = execution.Identity();
+  const auto* const handle = execution.Handle();
+  const auto* const process = execution.ProcessRequest();
+  const auto* const direct = execution.DirectAuthorization();
+  const auto* const desiredOutput = process ? &process->desiredOutput
+                                  : direct ? &direct->desiredOutput
+                                           : nullptr;
+  if (!identity || !handle || !desiredOutput || !acknowledgement.executionLease ||
+      !acknowledgement.Graph() || admission.identity != *identity ||
+      admission.handle != *handle || !SameOutputState(*desiredOutput, acknowledgement.output))
+    return RejectQualifiedVideoExecution(
+        execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+
+  auto selectedLease = m_executionAuthority->DuplicateLease(acknowledgement.executionLease);
+  if (!selectedLease || selectedLease.Identity() != acknowledgement.executionLease.Identity() ||
+      selectedLease.SelectedRoute() != acknowledgement.executionLease.SelectedRoute())
+    return RejectQualifiedVideoExecution(
+        execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+  auto graphPin = m_executionAuthority->AcquireGraphLifetimePin(
+      selectedLease, acknowledgement.Graph());
+  auto* const graph = graphPin.Graph();
+  auto* const runtime = selectedLease.Runtime();
+  if (!graph || !runtime || graph != acknowledgement.Graph() ||
+      !operationClaim.IsFor(*graph) ||
+      !m_executionAuthority->IsCurrent(selectedLease, *desiredOutput) ||
+      graph->RuntimeGeneration() != selectedLease.RuntimeGeneration() ||
+      graph->ExecutionContext() != selectedLease.Identity()->ExecutionContext() ||
+      !acknowledgement.runtimeValidity ||
+      graph->RuntimeValidityToken() != acknowledgement.runtimeValidity ||
+      !acknowledgement.runtimeValidity->load(std::memory_order_acquire) ||
+      graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE ||
+      !graph->IsAcceptingNewWork())
+    return RejectQualifiedVideoExecution(
+        execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+
+  try
+  {
+    auto context = std::make_unique<AdmissionContext>();
+    context->identity = *identity;
+    context->handle = *handle;
+    context->rendererGeneration = admission.rendererGeneration;
+    context->rendererExecutionGeneration = admission.rendererExecutionGeneration;
+    context->output = *desiredOutput;
+    context->outputBinding = admission.outputBinding;
+    context->route = selectedLease.SelectedRoute();
+    context->owner = selectedLease.Identity()->OwnerIdentity();
+    context->runtimeGeneration = selectedLease.RuntimeGeneration();
+    context->authorityGeneration = selectedLease.AuthorityGeneration();
+    context->executionContext = selectedLease.Identity()->ExecutionContext();
+    context->executionLease = std::move(selectedLease);
+    context->graphLifetimePin = std::move(graphPin);
+    context->graphOperationClaim = std::move(operationClaim);
+    admission.backendContext = std::move(context);
+  }
+  catch (...)
+  {
+    return RejectQualifiedVideoExecution(
+        execution, RendererQualifiedExecutionRejection::EXECUTION_TARGET_UNAVAILABLE);
+  }
   return admission;
 }
 
@@ -980,7 +1086,16 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
   capabilities.sourceImport = VulkanRuntimeVideoGraph::ResolveSourceImportCapability(
       graph->SupportsSoftwareImport(), graph->SupportsHardwareImport(),
       graph->SupportsFieldAwareExecution());
-  capabilities.renderTargetMode = graph->Producer().ColorMode();
+  capabilities.renderTargetMode = graph->RenderTargetMode();
+  capabilities.pqToneMapping =
+      (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
+       capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
+      capabilities.renderTargetMode ==
+          KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  capabilities.toneMapMethods = capabilities.pqToneMapping
+                                    ? KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
+                                          KODI::VIDEO::VideoToneMapMethodCapability::HABLE
+                                    : KODI::VIDEO::VideoToneMapMethodCapability::NONE;
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
   capabilities.dolbyVision = graph->DolbyVisionCapability();
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
@@ -991,50 +1106,339 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
 KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
 VulkanVideoRenderer::GetOutputPreparationRenderTargetSnapshot() const
 {
+  std::scoped_lock lock(m_outputPreparationMutex);
   return m_outputPreparationTargetProducer.GetSnapshot();
 }
 
-VulkanRuntimeVideoGraph* VulkanVideoRenderer::FrameGraphForOutputPreparation(
-    const RenderFrameHandle& handle) const noexcept
+VulkanRuntimeVideoGraph* VulkanVideoRenderer::FrameExecutionRecord::GraphForExecution() const noexcept
 {
-  const auto frame = m_frameExecutionLeases.find(FrameKey(handle));
+  if (executionLease.Runtime())
+    return executionLease.Runtime()->VideoGraphForExecution();
+  return fallbackGraph;
+}
 
-  if (frame != m_frameExecutionLeases.end() && frame->second.Runtime())
-    return frame->second.Runtime()->VideoGraphForExecution();
+VulkanVideoRenderer::FrameExecutionRecordPtr VulkanVideoRenderer::FindFrameRecord(
+    const RenderFrameHandle& handle, uint64_t rendererExecutionGeneration) const
+{
+  std::scoped_lock lock(m_frameRecordsMutex);
+  const auto frame = m_frameRecords.find(FrameKey(handle));
+  if (frame == m_frameRecords.end() || !frame->second || frame->second->handle != handle ||
+      (rendererExecutionGeneration != 0 &&
+       frame->second->rendererExecutionGeneration != rendererExecutionGeneration))
+  {
+    return {};
+  }
+  return frame->second;
+}
 
-  // Exact-frame qualification must never migrate to whichever runtime happens
-  // to be configuration-current.
-  return m_executionAuthority ? nullptr : m_graph;
+bool VulkanVideoRenderer::InsertFrameRecord(const FrameExecutionRecordPtr& record) noexcept
+{
+  if (!record || !record->handle.HasGeneration() || !record->source.IsValid() ||
+      record->rendererExecutionGeneration == 0 || record->runtimeGeneration == 0)
+    return false;
+
+  try
+  {
+    std::scoped_lock lock(m_frameRecordsMutex);
+    return m_frameRecords.try_emplace(FrameKey(record->handle), record).second;
+  }
+  catch (...)
+  {
+    return false;
+  }
+}
+
+VulkanVideoRenderer::FrameExecutionRecordPtr VulkanVideoRenderer::RemoveFrameRecordIfCurrent(
+    const RenderFrameHandle& handle, const FrameExecutionRecordPtr& expected) noexcept
+{
+  if (!expected)
+    return {};
+
+  FrameExecutionRecordPtr removed;
+  {
+    std::scoped_lock lock(m_frameRecordsMutex);
+    const auto frame = m_frameRecords.find(FrameKey(handle));
+    if (frame == m_frameRecords.end() || frame->second != expected)
+      return {};
+    removed = std::move(frame->second);
+    m_frameRecords.erase(frame);
+  }
+  return removed;
+}
+
+VulkanVideoRenderer::FrameExecutionRecordPtr
+VulkanVideoRenderer::RemoveFrameRecordAfterRelease(
+    const RenderFrameHandle& handle,
+    const FrameExecutionRecordPtr& expected,
+    RendererReleaseStatus releaseStatus) noexcept
+{
+  if (releaseStatus != RendererReleaseStatus::RELEASED)
+    return {};
+  return RemoveFrameRecordIfCurrent(handle, expected);
+}
+
+std::vector<VulkanVideoRenderer::FrameExecutionRecordPtr>
+VulkanVideoRenderer::SnapshotFrameRecords() const
+{
+  std::vector<FrameExecutionRecordPtr> records;
+  std::scoped_lock lock(m_frameRecordsMutex);
+  records.reserve(m_frameRecords.size());
+  for (const auto& [key, record] : m_frameRecords)
+  {
+    static_cast<void>(key);
+    records.emplace_back(record);
+  }
+  return records;
+}
+
+void VulkanVideoRenderer::RetireOutputPreparationTargetIfCurrent(
+    const OutputPreparationPublicationIdentity& expected,
+    uint64_t owner,
+    const char* reason,
+    uint8_t reasonCode,
+    std::string_view frameHandle) noexcept
+{
+  using KODI::VIDEO::OutputPreparationProducerPublicationStatus;
+
+  KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot beforeSnapshot;
+  KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot afterSnapshot;
+  std::optional<OutputPreparationPublicationIdentity> currentIdentity;
+  OutputPreparationProducerPublicationStatus status{OutputPreparationProducerPublicationStatus::INVALID};
+  bool retired = false;
+  {
+    std::scoped_lock lock(m_outputPreparationMutex);
+    currentIdentity = m_outputPreparationPublicationIdentity;
+    beforeSnapshot = m_outputPreparationTargetProducer.GetSnapshot();
+    afterSnapshot = beforeSnapshot;
+    if (currentIdentity && *currentIdentity == expected &&
+        beforeSnapshot.publicationGeneration == expected.producerPublicationGeneration)
+    {
+      status = m_outputPreparationTargetProducer
+                   .RetirePhysicalLifetimeIfCurrent(beforeSnapshot)
+                   .status;
+      retired = status == OutputPreparationProducerPublicationStatus::PUBLISHED ||
+                status == OutputPreparationProducerPublicationStatus::UNCHANGED;
+      if (retired)
+      {
+        afterSnapshot = m_outputPreparationTargetProducer.GetSnapshot();
+        m_outputPreparationPublicationIdentity.reset();
+      }
+    }
+  }
+
+  const uint8_t outcome = retired ? 1 : !currentIdentity || *currentIdentity != expected ? 2 : 3;
+  if (ShouldLogOutputPreparationDiagnostic(owner, expected.runtimeGeneration, 3,
+                                           static_cast<uint8_t>(reasonCode * 4 + outcome)))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
+        retired ? LOGINFO : LOGWARNING,
+        "VULKAN-TARGET-FACTS-RETIRE owner={} runtime={} reason={} outcome={} handle={} "
+        "expectedSource={}:{}:{} expectedRenderer={} expectedExecution={} expectedTarget={} "
+        "expectedImage={} "
+        "expectedPublication={} expectedProducerGeneration={} currentIdentityPresent={} "
+        "currentSource={}:{}:{} currentRenderer={} currentRuntime={} currentExecution={} "
+        "currentTarget={} "
+        "currentImage={} currentPublication={} currentProducerGeneration={} "
+        "expectedColorModel={} expectedColorPrimaries={} expectedColorTransfer={} "
+        "expectedColorQualification={} expectedCompletionValue={} expectedCompletionGeneration={} "
+        "expectedExecutionOwner={} expectedAuthorityGeneration={} expectedRoute={} "
+        "currentColorModel={} currentColorPrimaries={} currentColorTransfer={} "
+        "currentColorQualification={} currentCompletionValue={} currentCompletionGeneration={} "
+        "currentExecutionOwner={} currentAuthorityGeneration={} currentRoute={} "
+        "beforeAvailability={} beforeEncoding={} beforeProducerGeneration={} "
+        "afterAvailability={} afterEncoding={} afterProducerGeneration={} "
+        "factsExecution={} factsExtent={}x{} result={}",
+        owner, expected.runtimeGeneration, reason, outcome, frameHandle,
+        expected.source.epoch, expected.source.sequence, expected.source.timelineGeneration,
+        expected.rendererExecutionGeneration, expected.executionContext.contextGeneration,
+        expected.targetGeneration, expected.imageGeneration,
+        expected.publicationIdentity, expected.producerPublicationGeneration,
+        currentIdentity.has_value(), currentIdentity ? currentIdentity->source.epoch : 0,
+        currentIdentity ? currentIdentity->source.sequence : 0,
+        currentIdentity ? currentIdentity->source.timelineGeneration : 0,
+        currentIdentity ? currentIdentity->rendererExecutionGeneration : 0,
+        currentIdentity ? currentIdentity->runtimeGeneration : 0,
+        currentIdentity ? currentIdentity->executionContext.contextGeneration : 0,
+        currentIdentity ? currentIdentity->targetGeneration : 0,
+        currentIdentity ? currentIdentity->imageGeneration : 0,
+        currentIdentity ? currentIdentity->publicationIdentity : 0,
+        currentIdentity ? currentIdentity->producerPublicationGeneration : 0,
+        static_cast<int>(expected.targetColor.model),
+        static_cast<int>(expected.targetColor.primaries),
+        static_cast<int>(expected.targetColor.transfer),
+        static_cast<int>(expected.targetColor.qualification), expected.producerCompletionValue,
+        expected.producerCompletionGeneration, expected.executionOwner,
+        expected.authorityGeneration, static_cast<int>(expected.executionRoute),
+        currentIdentity ? static_cast<int>(currentIdentity->targetColor.model) : -1,
+        currentIdentity ? static_cast<int>(currentIdentity->targetColor.primaries) : -1,
+        currentIdentity ? static_cast<int>(currentIdentity->targetColor.transfer) : -1,
+        currentIdentity ? static_cast<int>(currentIdentity->targetColor.qualification) : -1,
+        currentIdentity ? currentIdentity->producerCompletionValue : 0,
+        currentIdentity ? currentIdentity->producerCompletionGeneration : 0,
+        currentIdentity ? currentIdentity->executionOwner : 0,
+        currentIdentity ? currentIdentity->authorityGeneration : 0,
+        currentIdentity ? static_cast<int>(currentIdentity->executionRoute) : -1,
+        static_cast<int>(beforeSnapshot.facts.availability),
+        static_cast<int>(beforeSnapshot.facts.encoding), beforeSnapshot.publicationGeneration,
+        static_cast<int>(afterSnapshot.facts.availability),
+        static_cast<int>(afterSnapshot.facts.encoding), afterSnapshot.publicationGeneration,
+        afterSnapshot.facts.executionContextGeneration, afterSnapshot.facts.allocationWidth,
+        afterSnapshot.facts.allocationHeight, static_cast<int>(status));
+  }
+}
+
+void VulkanVideoRenderer::RetireOutputPreparationTargetForFrame(
+    const FrameExecutionRecordPtr& record,
+    const char* reason,
+    uint8_t reasonCode) noexcept
+{
+  if (!record)
+    return;
+  const auto expected = record->OutputPublicationIdentity();
+  if (expected)
+  {
+    const auto leaseIdentity = record->executionLease.Identity();
+    RetireOutputPreparationTargetIfCurrent(
+        *expected, leaseIdentity ? leaseIdentity->OwnerIdentity().value : 0, reason, reasonCode,
+        record->handle.ToString());
+  }
 }
 
 void VulkanVideoRenderer::RetireOutputPreparationTarget() noexcept
 {
-  static_cast<void>(
-      m_outputPreparationTargetProducer.RetirePhysicalLifetime());
-  m_outputPreparationPublicationIdentity.reset();
+  using KODI::VIDEO::OutputPreparationProducerPublicationStatus;
+
+  std::optional<OutputPreparationPublicationIdentity> identity;
+  KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot beforeSnapshot;
+  KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot afterSnapshot;
+  OutputPreparationProducerPublicationStatus status{OutputPreparationProducerPublicationStatus::INVALID};
+  bool retirementRejected = false;
+  {
+    std::scoped_lock lock(m_outputPreparationMutex);
+    identity = m_outputPreparationPublicationIdentity;
+    beforeSnapshot = m_outputPreparationTargetProducer.GetSnapshot();
+    afterSnapshot = beforeSnapshot;
+    if (beforeSnapshot.facts.availability ==
+        KODI::VIDEO::OutputPreparationAvailability::AVAILABLE)
+    {
+      status = m_outputPreparationTargetProducer
+                   .RetirePhysicalLifetimeIfCurrent(beforeSnapshot)
+                   .status;
+      retirementRejected = status != OutputPreparationProducerPublicationStatus::PUBLISHED &&
+                           status != OutputPreparationProducerPublicationStatus::UNCHANGED;
+      afterSnapshot = m_outputPreparationTargetProducer.GetSnapshot();
+    }
+    if (!retirementRejected)
+      m_outputPreparationPublicationIdentity.reset();
+  }
+
+  const uint64_t owner = identity ? identity->executionOwner : 0;
+  const uint64_t runtime = identity ? identity->runtimeGeneration : 0;
+  if (ShouldLogOutputPreparationDiagnostic(owner, runtime, 3, 25))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
+        retirementRejected ? LOGERROR : LOGINFO,
+        "VULKAN-TARGET-FACTS-RETIRE owner={} runtime={} reason=RENDERER_UNINIT "
+        "outcome={} identityPresent={} expectedSource={}:{}:{} expectedRenderer={} "
+        "expectedExecution={} expectedTarget={} expectedImage={} expectedPublication={} "
+        "expectedProducerGeneration={} targetColorModel={} targetPrimaries={} targetTransfer={} "
+        "targetQualification={} completionValue={} completionGeneration={} authorityGeneration={} "
+        "route={} beforeAvailability={} beforeEncoding={} beforeProducerGeneration={} "
+        "afterAvailability={} afterEncoding={} afterProducerGeneration={} result={}",
+        owner, runtime,
+        retirementRejected ? "RETIRE_REJECTED"
+                           : beforeSnapshot.facts.availability ==
+                                     KODI::VIDEO::OutputPreparationAvailability::AVAILABLE
+                                 ? "RETIRED"
+                                 : "IDENTITY_CLEARED_NO_AVAILABLE_FACTS",
+        identity.has_value(), identity ? identity->source.epoch : 0,
+        identity ? identity->source.sequence : 0,
+        identity ? identity->source.timelineGeneration : 0,
+        identity ? identity->rendererExecutionGeneration : 0,
+        identity ? identity->executionContext.contextGeneration : 0,
+        identity ? identity->targetGeneration : 0, identity ? identity->imageGeneration : 0,
+        identity ? identity->publicationIdentity : 0,
+        identity ? identity->producerPublicationGeneration : 0,
+        identity ? static_cast<int>(identity->targetColor.model) : -1,
+        identity ? static_cast<int>(identity->targetColor.primaries) : -1,
+        identity ? static_cast<int>(identity->targetColor.transfer) : -1,
+        identity ? static_cast<int>(identity->targetColor.qualification) : -1,
+        identity ? identity->producerCompletionValue : 0,
+        identity ? identity->producerCompletionGeneration : 0,
+        identity ? identity->authorityGeneration : 0,
+        identity ? static_cast<int>(identity->executionRoute) : -1,
+        static_cast<int>(beforeSnapshot.facts.availability),
+        static_cast<int>(beforeSnapshot.facts.encoding), beforeSnapshot.publicationGeneration,
+        static_cast<int>(afterSnapshot.facts.availability),
+        static_cast<int>(afterSnapshot.facts.encoding), afterSnapshot.publicationGeneration,
+        static_cast<int>(status));
+  }
+}
+
+bool VulkanVideoRenderer::ShouldLogOutputPreparationDiagnostic(uint64_t owner,
+                                                               uint64_t runtimeGeneration,
+                                                               uint8_t stage,
+                                                               uint8_t reason) noexcept
+{
+  std::scoped_lock lock(m_outputPreparationDiagnosticMutex);
+  for (size_t i = 0; i < m_outputPreparationDiagnosticKeyCount; ++i)
+  {
+    const auto& key = m_outputPreparationDiagnosticKeys[i];
+    if (key.valid && key.owner == owner && key.runtimeGeneration == runtimeGeneration &&
+        key.stage == stage && key.reason == reason)
+      return false;
+  }
+  if (m_outputPreparationDiagnosticKeyCount == m_outputPreparationDiagnosticKeys.size())
+    return false;
+  m_outputPreparationDiagnosticKeys[m_outputPreparationDiagnosticKeyCount++] =
+      {owner, runtimeGeneration, stage, reason, true};
+  return true;
 }
 
 void VulkanVideoRenderer::PublishOutputPreparationTarget(
     VulkanRuntimeVideoGraph& graph,
-    const RenderFrameHandle& handle,
+    const FrameExecutionRecordPtr& record,
     uint32_t fieldFlags) noexcept
 {
   using namespace KODI::VIDEO;
+  if (!record)
+    return;
 
-  const auto frameKey = FrameKey(handle);
-  const auto frame = m_frameOutputPreparation.find(frameKey);
-
-  if (frame == m_frameOutputPreparation.end() ||
-      frame->second.graph != &graph ||
-      FrameGraphForOutputPreparation(handle) != &graph)
+  const auto handle = record->handle;
+  const auto frame = record->OutputPreparation();
+  const auto leaseIdentity = record->executionLease.Identity();
+  const uint64_t diagnosticOwner = leaseIdentity ? leaseIdentity->OwnerIdentity().value : 0;
+  const uint64_t diagnosticRuntime =
+      leaseIdentity ? leaseIdentity->RuntimeGeneration() : record->runtimeGeneration;
+  const auto diagnosticRoute = record->executionLease.SelectedRoute();
+  const auto workTicket = record->workTicket;
+  const auto recordPublicationIdentity = record->OutputPublicationIdentity();
+  if (!frame || frame->graph != &graph || record->GraphForExecution() != &graph ||
+      frame->source != record->source ||
+      frame->rendererExecutionGeneration != record->rendererExecutionGeneration ||
+      frame->runtimeGeneration != record->runtimeGeneration ||
+      graph.RuntimeGeneration() != record->runtimeGeneration)
   {
-    RetireOutputPreparationTarget();
-
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGDEBUG,
-        "R1-NATIVE-T-PREP result=WAIT "
-        "reason=FRAME_AUTHORITY_MISSING handle={}",
-        handle.ToString());
+    RetireOutputPreparationTargetForFrame(record, "FRAME_AUTHORITY_MISSING", 1);
+    if (ShouldLogOutputPreparationDiagnostic(diagnosticOwner, diagnosticRuntime, 1, 1))
+    {
+      const auto producerSnapshot = m_outputPreparationTargetProducer.GetSnapshot();
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
+          "VULKAN-TARGET-FACTS-PREP result=WAIT reason=FRAME_AUTHORITY_MISSING "
+          "owner={} runtime={} route={} authority={} source={}:{}:{} handle={} "
+          "workTicketPresent={} workAuthority={} workTicket={} recordIdentityPresent={} "
+          "factsAvailability={} factsEncoding={} factsPublication={}",
+          diagnosticOwner, diagnosticRuntime, static_cast<int>(diagnosticRoute),
+          leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0, record->source.epoch,
+          record->source.sequence, record->source.timelineGeneration, handle.ToString(),
+          workTicket.has_value(), workTicket ? workTicket->identity.authorityGeneration : 0,
+          workTicket ? workTicket->identity.value : 0, recordPublicationIdentity.has_value(),
+          static_cast<int>(producerSnapshot.facts.availability),
+          static_cast<int>(producerSnapshot.facts.encoding), producerSnapshot.publicationGeneration);
+    }
     return;
   }
 
@@ -1052,88 +1456,100 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
 
   if (!runtimeValid || !runtimeValid->load(std::memory_order_acquire))
   {
-    RetireOutputPreparationTarget();
-
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGDEBUG,
-        "R1-NATIVE-T-PREP result=WAIT "
-        "reason=RUNTIME_INVALID handle={}",
-        handle.ToString());
+    RetireOutputPreparationTargetForFrame(record, "RUNTIME_INVALID", 2);
+    if (ShouldLogOutputPreparationDiagnostic(diagnosticOwner, diagnosticRuntime, 1, 2))
+    {
+      const auto producerSnapshot = m_outputPreparationTargetProducer.GetSnapshot();
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
+          "VULKAN-TARGET-FACTS-PREP result=WAIT reason=RUNTIME_INVALID owner={} runtime={} "
+          "route={} authority={} source={}:{}:{} handle={} workTicketPresent={} "
+          "workAuthority={} workTicket={} recordIdentityPresent={} producerGeneration={} "
+          "factsAvailability={} factsEncoding={}",
+          diagnosticOwner, diagnosticRuntime, static_cast<int>(diagnosticRoute),
+          leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0, frame->source.epoch,
+          frame->source.sequence, frame->source.timelineGeneration, handle.ToString(),
+          workTicket.has_value(), workTicket ? workTicket->identity.authorityGeneration : 0,
+          workTicket ? workTicket->identity.value : 0, recordPublicationIdentity.has_value(),
+          producerSnapshot.publicationGeneration,
+          static_cast<int>(producerSnapshot.facts.availability),
+          static_cast<int>(producerSnapshot.facts.encoding));
+    }
     return;
   }
-
-  auto& publication = graph.Producer().Publication();
 
   // Use the retained exact-source publication, not merely Current(). A frame
   // can legitimately remain pinned to its predecessor runtime across an SDR
   // environment successor. A Bob source has only field-qualified publications;
   // any of them carries the same physical target facts this producer qualifies.
-  const auto* target = publication.FindForOutputPreparation(frame->second.source);
+  const auto target = graph.ObserveForOutputPreparation(
+      frame->source, frame->rendererExecutionGeneration);
 
   if (!target || !target->IsStructurallyValid())
   {
-    RetireOutputPreparationTarget();
-
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGDEBUG,
-        "R1-NATIVE-T-PREP result=WAIT "
-        "reason=EXACT_COMPLETED_TARGET_MISSING "
-        "handle={} source={}:{}:{}",
-        handle.ToString(),
-        frame->second.source.epoch,
-        frame->second.source.sequence,
-        frame->second.source.timelineGeneration);
+    RetireOutputPreparationTargetForFrame(record, "EXACT_COMPLETED_TARGET_MISSING", 3);
+    if (ShouldLogOutputPreparationDiagnostic(diagnosticOwner, diagnosticRuntime, 1, 3))
+    {
+      const auto producerSnapshot = m_outputPreparationTargetProducer.GetSnapshot();
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
+          "VULKAN-TARGET-FACTS-PREP result=WAIT reason=EXACT_COMPLETED_TARGET_MISSING "
+          "owner={} runtime={} route={} authority={} frame={}:{}:{} handle={} "
+          "workTicketPresent={} workAuthority={} workTicket={} requestedEncoding={} "
+          "recordIdentityPresent={} recordTarget={} recordImage={} recordPublication={} "
+          "recordProducerGeneration={} completedTargetPresent=false producerGeneration={} "
+          "factsAvailability={} factsEncoding={} factsExecution={} factsExtent={}x{}",
+          diagnosticOwner, diagnosticRuntime, static_cast<int>(diagnosticRoute),
+          leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0, frame->source.epoch,
+          frame->source.sequence, frame->source.timelineGeneration, handle.ToString(),
+          workTicket.has_value(), workTicket ? workTicket->identity.authorityGeneration : 0,
+          workTicket ? workTicket->identity.value : 0, static_cast<int>(frame->encoding),
+          recordPublicationIdentity.has_value(),
+          recordPublicationIdentity ? recordPublicationIdentity->targetGeneration : 0,
+          recordPublicationIdentity ? recordPublicationIdentity->imageGeneration : 0,
+          recordPublicationIdentity ? recordPublicationIdentity->publicationIdentity : 0,
+          recordPublicationIdentity ? recordPublicationIdentity->producerPublicationGeneration : 0,
+          producerSnapshot.publicationGeneration,
+          static_cast<int>(producerSnapshot.facts.availability),
+          static_cast<int>(producerSnapshot.facts.encoding),
+          producerSnapshot.facts.executionContextGeneration,
+          producerSnapshot.facts.allocationWidth, producerSnapshot.facts.allocationHeight);
+    }
     return;
   }
 
   const auto facts = ResolveVulkanVideoRenderTargetPreparationFacts(
-      target, frame->second.source, graph.ExecutionContext(), frame->second.encoding,
-      frame->second.outputRange);
+      *target, frame->source, graph.ExecutionContext(), frame->encoding, frame->outputRange);
 
   if (!facts)
   {
-    RetireOutputPreparationTarget();
-
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGERROR,
-        "R1-NATIVE-T-PREP result=REJECT "
-        "reason=COMPLETED_TARGET_CONTRACT "
-        "handle={} targetExecution={} graphExecution={} "
-        "format={} model={} primaries={} transfer={} qualification={} "
-        "referenceWhiteIsSdr={} alphaOpaque={} sourceMatch={}",
-        handle.ToString(),
-        target->executionContext.contextGeneration,
-        graph.ExecutionContext().contextGeneration,
-        static_cast<int>(target->format),
-        static_cast<int>(target->color.model),
-        static_cast<int>(target->color.primaries),
-        static_cast<int>(target->color.transfer),
-        static_cast<int>(target->color.qualification),
-        target->referenceWhiteIsSdr,
-        target->alphaOpaque,
-        target->source.epoch == frame->second.source.epoch &&
-            target->source.sequence == frame->second.source.sequence &&
-            target->source.timelineGeneration == frame->second.source.timelineGeneration);
+    RetireOutputPreparationTargetForFrame(record, "COMPLETED_TARGET_CONTRACT", 4);
+    if (ShouldLogOutputPreparationDiagnostic(diagnosticOwner, diagnosticRuntime, 1, 4))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGERROR,
+          "VULKAN-TARGET-FACTS-PREP result=REJECT reason=COMPLETED_TARGET_CONTRACT "
+          "owner={} runtime={} route={} authority={} frame={}:{}:{} handle={} "
+          "workTicketPresent={} workAuthority={} workTicket={} requestedEncoding={} "
+          "completedSource={}:{}:{} completedPublication={} targetGeneration={} imageGeneration={} "
+          "targetExecution={} graphExecution={} format={} model={} primaries={} transfer={} "
+          "qualification={} referenceWhiteIsSdr={} alphaOpaque={} sourceMatch={}",
+          diagnosticOwner, diagnosticRuntime, static_cast<int>(diagnosticRoute),
+          leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0, frame->source.epoch,
+          frame->source.sequence, frame->source.timelineGeneration, handle.ToString(),
+          workTicket.has_value(), workTicket ? workTicket->identity.authorityGeneration : 0,
+          workTicket ? workTicket->identity.value : 0, static_cast<int>(frame->encoding),
+          target->key.source.epoch, target->key.source.sequence,
+          target->key.source.timelineGeneration, target->key.publicationIdentity,
+          target->key.targetGeneration, target->key.imageGeneration,
+          target->key.executionContext.contextGeneration,
+          graph.ExecutionContext().contextGeneration, static_cast<int>(target->format),
+          static_cast<int>(target->color.model), static_cast<int>(target->color.primaries),
+          static_cast<int>(target->color.transfer), static_cast<int>(target->color.qualification),
+          target->referenceWhiteIsSdr, target->alphaOpaque, target->key.source == frame->source);
+    }
     return;
   }
-
-  // Physical preparation lifetime follows the native physical target, not the
-  // RenderFrameHandle.
-  const OutputPreparationPublicationIdentity identity{
-      &graph,
-      target->executionContext,
-      target->targetGeneration,
-      target->imageGeneration};
-
-  const bool samePhysicalTarget =
-      m_outputPreparationPublicationIdentity &&
-      m_outputPreparationPublicationIdentity->graph == identity.graph &&
-      m_outputPreparationPublicationIdentity->executionContext ==
-          identity.executionContext &&
-      m_outputPreparationPublicationIdentity->targetGeneration ==
-          identity.targetGeneration &&
-      m_outputPreparationPublicationIdentity->imageGeneration ==
-          identity.imageGeneration;
 
   const auto accepted = [](const auto& result)
   {
@@ -1143,79 +1559,186 @@ void VulkanVideoRenderer::PublishOutputPreparationTarget(
                OutputPreparationProducerPublicationStatus::UNCHANGED;
   };
 
-  if (!samePhysicalTarget)
+  OutputPreparationProducerPublicationResult prepared;
+  bool publicationSucceeded = false;
+  OutputPreparationPublicationIdentity identity;
   {
-    const auto begin =
-        m_outputPreparationTargetProducer.BeginPhysicalLifetime(
-            facts->executionContextGeneration, facts->encoding, facts->format,
-            OutputPreparationSupport::UNSUPPORTED);
+    // Serialize only the small metadata/publication transaction. All graph and
+    // completed-target observation above happens without this mutex held.
+    std::scoped_lock lock(m_outputPreparationMutex);
+    const OutputPreparationPublicationIdentity targetIdentity{
+        &graph, target->key.executionContext, target->key.targetGeneration,
+        target->key.imageGeneration, target->key.publicationIdentity, frame->source,
+        frame->rendererExecutionGeneration, frame->runtimeGeneration, 0, target->color,
+        target->key.producerCompletionValue, target->key.producerCompletionGeneration,
+        diagnosticOwner, leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0,
+        static_cast<uint8_t>(diagnosticRoute)};
+    const bool samePhysicalTarget =
+        m_outputPreparationPublicationIdentity &&
+        m_outputPreparationPublicationIdentity->graph == targetIdentity.graph &&
+        m_outputPreparationPublicationIdentity->executionContext ==
+            targetIdentity.executionContext &&
+        m_outputPreparationPublicationIdentity->targetGeneration ==
+            targetIdentity.targetGeneration &&
+        m_outputPreparationPublicationIdentity->imageGeneration ==
+            targetIdentity.imageGeneration &&
+        m_outputPreparationPublicationIdentity->publicationIdentity ==
+            targetIdentity.publicationIdentity &&
+        m_outputPreparationPublicationIdentity->runtimeGeneration == targetIdentity.runtimeGeneration;
 
-    if (!accepted(begin))
+    if (!samePhysicalTarget)
     {
-    RetireOutputPreparationTarget();
+      const auto begin = m_outputPreparationTargetProducer.BeginPhysicalLifetime(
+          facts->executionContextGeneration, facts->encoding, facts->format,
+          OutputPreparationSupport::UNSUPPORTED);
 
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
-          LOGERROR,
-          "R1-NATIVE-T-PREP result=REJECT "
-          "reason=BEGIN_PUBLICATION handle={} status={}",
-          handle.ToString(),
-          static_cast<int>(begin.status));
-      return;
+      if (!accepted(begin))
+      {
+        if (ShouldLogOutputPreparationDiagnostic(
+                diagnosticOwner, diagnosticRuntime, 2,
+                static_cast<uint8_t>(16 + static_cast<uint8_t>(begin.status))))
+        {
+          KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+              KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGERROR,
+              "VULKAN-TARGET-FACTS-PUBLISH result=REJECT reason=BEGIN_PHYSICAL_LIFETIME "
+              "owner={} runtime={} route={} authority={} frame={}:{}:{} handle={} "
+              "workTicketPresent={} workAuthority={} workTicket={} targetSource={}:{}:{} "
+              "targetPublication={} targetGeneration={} imageGeneration={} factsAvailability={} "
+              "factsEncoding={} targetColorModel={} targetPrimaries={} targetTransfer={} "
+              "targetQualification={} completionValue={} completionGeneration={} status={}",
+              diagnosticOwner, diagnosticRuntime, static_cast<int>(diagnosticRoute),
+              leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0, frame->source.epoch,
+              frame->source.sequence, frame->source.timelineGeneration, handle.ToString(),
+              workTicket.has_value(), workTicket ? workTicket->identity.authorityGeneration : 0,
+              workTicket ? workTicket->identity.value : 0, target->key.source.epoch,
+              target->key.source.sequence, target->key.source.timelineGeneration,
+              target->key.publicationIdentity, target->key.targetGeneration,
+              target->key.imageGeneration, static_cast<int>(facts->availability),
+              static_cast<int>(facts->encoding), static_cast<int>(target->color.model),
+              static_cast<int>(target->color.primaries), static_cast<int>(target->color.transfer),
+              static_cast<int>(target->color.qualification),
+              target->key.producerCompletionValue, target->key.producerCompletionGeneration,
+              static_cast<int>(begin.status));
+        }
+        return;
+      }
+      // BeginPhysicalLifetime atomically superseded the prior producer state.
+      // Do not leave the old identity paired with this new physical lifetime.
+      m_outputPreparationPublicationIdentity.reset();
+    }
+
+    prepared = m_outputPreparationTargetProducer.PublishAvailable(
+        facts->executionContextGeneration, facts->encoding, *facts->range,
+        facts->allocationWidth, facts->allocationHeight, facts->format, facts->nativeHlg);
+
+    if (accepted(prepared))
+    {
+      identity = {&graph, target->key.executionContext, target->key.targetGeneration,
+                  target->key.imageGeneration, target->key.publicationIdentity, frame->source,
+                  frame->rendererExecutionGeneration, frame->runtimeGeneration,
+                  prepared.publicationGeneration, target->color,
+                  target->key.producerCompletionValue,
+                  target->key.producerCompletionGeneration, diagnosticOwner,
+                  leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0,
+                  static_cast<uint8_t>(diagnosticRoute)};
+      m_outputPreparationPublicationIdentity = identity;
+      publicationSucceeded = true;
     }
   }
 
-  const auto prepared =
-      m_outputPreparationTargetProducer.PublishAvailable(
-          facts->executionContextGeneration, facts->encoding, *facts->range,
-          facts->allocationWidth, facts->allocationHeight, facts->format, facts->nativeHlg);
-
-  if (!accepted(prepared))
+  if (!publicationSucceeded)
   {
-    RetireOutputPreparationTarget();
-
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGERROR,
-        "R1-NATIVE-T-PREP result=REJECT "
-        "reason=AVAILABLE_PUBLICATION handle={} status={}",
-        handle.ToString(),
-        static_cast<int>(prepared.status));
+    if (ShouldLogOutputPreparationDiagnostic(
+            diagnosticOwner, diagnosticRuntime, 2,
+            static_cast<uint8_t>(32 + static_cast<uint8_t>(prepared.status))))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGERROR,
+          "VULKAN-TARGET-FACTS-PUBLISH result=REJECT reason=AVAILABLE_PUBLICATION "
+          "owner={} runtime={} route={} authority={} frame={}:{}:{} handle={} "
+          "workTicketPresent={} workAuthority={} workTicket={} targetSource={}:{}:{} "
+          "targetPublication={} targetGeneration={} imageGeneration={} factsAvailability={} "
+          "factsEncoding={} factsExecution={} factsExtent={}x{} targetColorModel={} "
+          "targetPrimaries={} targetTransfer={} targetQualification={} completionValue={} "
+          "completionGeneration={} producerGeneration={} status={}",
+          diagnosticOwner, diagnosticRuntime, static_cast<int>(diagnosticRoute),
+          leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0, frame->source.epoch,
+          frame->source.sequence, frame->source.timelineGeneration, handle.ToString(),
+          workTicket.has_value(), workTicket ? workTicket->identity.authorityGeneration : 0,
+          workTicket ? workTicket->identity.value : 0, target->key.source.epoch,
+          target->key.source.sequence, target->key.source.timelineGeneration,
+          target->key.publicationIdentity, target->key.targetGeneration,
+          target->key.imageGeneration, static_cast<int>(facts->availability),
+          static_cast<int>(facts->encoding), facts->executionContextGeneration,
+          facts->allocationWidth, facts->allocationHeight,
+          static_cast<int>(target->color.model), static_cast<int>(target->color.primaries),
+          static_cast<int>(target->color.transfer),
+          static_cast<int>(target->color.qualification), target->key.producerCompletionValue,
+          target->key.producerCompletionGeneration, prepared.publicationGeneration,
+          static_cast<int>(prepared.status));
+    }
     return;
   }
+  record->SetOutputPublicationIdentity(identity);
 
-  m_outputPreparationPublicationIdentity = identity;
-
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGDEBUG,
-      "R1-NATIVE-T-PREP result=READY "
-      "handle={} source={}:{}:{} execution={} "
-      "targetGeneration={} imageGeneration={} producerGeneration={}",
-      handle.ToString(),
-      target->source.epoch,
-      target->source.sequence,
-      target->source.timelineGeneration,
-      target->executionContext.contextGeneration,
-      target->targetGeneration,
-      target->imageGeneration,
-      prepared.publicationGeneration);
+  // A semantic UNCHANGED result repeats for subsequent frames using this same
+  // physical target. The PUBLISHED edge is the useful lineage event and avoids
+  // taking the diagnostic deduplication lock on every normal frame.
+  if (prepared.status == OutputPreparationProducerPublicationStatus::PUBLISHED &&
+      ShouldLogOutputPreparationDiagnostic(
+          diagnosticOwner, diagnosticRuntime, 2,
+          static_cast<uint8_t>(64 + static_cast<uint8_t>(prepared.status))))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGINFO,
+        "VULKAN-TARGET-FACTS-PUBLISH result=ACCEPTED owner={} runtime={} route={} authority={} "
+        "frame={}:{}:{} handle={} workTicketPresent={} workAuthority={} workTicket={} "
+        "identitySource={}:{}:{} identityRenderer={} identityRuntime={} "
+        "identityExecution={} identityTarget={} identityImage={} identityPublication={} "
+        "producerGeneration={} factsAvailability={} factsEncoding={} factsRange={} "
+        "factsExecution={} factsExtent={}x{} factsFormat={} targetSource={}:{}:{} "
+        "targetExecution={} targetPublication={} targetGeneration={} imageGeneration={} "
+        "targetColorModel={} targetPrimaries={} targetTransfer={} targetQualification={} "
+        "referenceWhiteIsSdr={} alphaOpaque={} completionValue={} completionGeneration={} "
+        "resultStatus={}",
+        diagnosticOwner, diagnosticRuntime, static_cast<int>(diagnosticRoute),
+        leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0, frame->source.epoch,
+        frame->source.sequence, frame->source.timelineGeneration, handle.ToString(),
+        workTicket.has_value(), workTicket ? workTicket->identity.authorityGeneration : 0,
+        workTicket ? workTicket->identity.value : 0, identity.source.epoch, identity.source.sequence,
+        identity.source.timelineGeneration, identity.rendererExecutionGeneration,
+        identity.runtimeGeneration, identity.executionContext.contextGeneration,
+        identity.targetGeneration, identity.imageGeneration, identity.publicationIdentity,
+        identity.producerPublicationGeneration, static_cast<int>(facts->availability),
+        static_cast<int>(facts->encoding), facts->range ? static_cast<int>(*facts->range) : -1,
+        facts->executionContextGeneration, facts->allocationWidth, facts->allocationHeight,
+        static_cast<int>(facts->format), target->key.source.epoch, target->key.source.sequence,
+        target->key.source.timelineGeneration, target->key.executionContext.contextGeneration,
+        target->key.publicationIdentity, target->key.targetGeneration, target->key.imageGeneration,
+        static_cast<int>(target->color.model), static_cast<int>(target->color.primaries),
+        static_cast<int>(target->color.transfer), static_cast<int>(target->color.qualification),
+        target->referenceWhiteIsSdr, target->alphaOpaque,
+        target->key.producerCompletionValue, target->key.producerCompletionGeneration,
+        static_cast<int>(prepared.status));
+  }
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::VIDEO_RENDERER,
       KODI::UTILS::FlightEvent::COMPLETE, 1, 0,
-      {target->source.epoch, target->source.sequence, target->source.timelineGeneration,
+      {target->key.source.epoch, target->key.source.sequence, target->key.source.timelineGeneration,
        static_cast<uint64_t>(handle.index), handle.generation, facts->executionContextGeneration,
-       target->targetGeneration, prepared.publicationGeneration,
-       target->workTicket ? target->workTicket->identity.authorityGeneration : 0,
-       target->workTicket ? target->workTicket->identity.value : 0});
+       target->key.targetGeneration, prepared.publicationGeneration,
+       target->key.workTicket ? target->key.workTicket->identity.authorityGeneration : 0,
+       target->key.workTicket ? target->key.workTicket->identity.value : 0});
 }
 
 void VulkanVideoRenderer::PrepareQualifiedOutputRenderTarget(
     const RenderFrameHandle& handle,
     uint32_t fieldFlags)
 {
-  auto* graph = FrameGraphForOutputPreparation(handle);
+  const auto record = FindFrameRecord(handle, GetRendererExecutionGeneration());
+  auto* graph = record ? record->GraphForExecution() : nullptr;
   if (!graph)
   {
-    RetireOutputPreparationTarget();
-
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "R1-NATIVE-T-PREP result=WAIT "
@@ -1225,10 +1748,12 @@ void VulkanVideoRenderer::PrepareQualifiedOutputRenderTarget(
   }
 
   // One normal completion progression only. No retry/fallback loop.
-  if (graph->HasPendingSubmission())
+  const auto observation = graph->ObserveProducerState();
+  if (observation.status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED &&
+      observation.facts && observation.facts->pendingSubmission)
     static_cast<void>(graph->ReconcilePendingSubmission());
 
-  PublishOutputPreparationTarget(*graph, handle, fieldFlags);
+  PublishOutputPreparationTarget(*graph, record, fieldFlags);
 }
 
 bool VulkanVideoRenderer::ConfigChanged(const VideoPicture& picture)
@@ -1241,10 +1766,115 @@ bool VulkanVideoRenderer::ConfigChanged(const VideoPicture& picture)
 RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
     const VideoPicture& picture,
     const RenderFrameHandle& handle,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    KODI::VIDEO::RendererQualifiedExecutionAdmission admission)
+{
+  using namespace KODI::VIDEO;
+  const auto reject = [] {
+    return RendererSubmissionResult{RendererSubmissionStatus::STALE_HANDLE,
+                                    RendererSubmissionDisposition::CALLER_RETAINED};
+  };
+  if (!admission.IsAccepted() || admission.identity != picture.identity ||
+      admission.handle != handle ||
+      admission.rendererExecutionGeneration != execution.RendererExecutionGeneration())
+    return reject();
+
+  if (!m_executionAuthority)
+  {
+    if (admission.backendContext)
+      return reject();
+    return SubmitVideoPicture(picture, handle, execution);
+  }
+
+  if (!admission.backendContext ||
+      admission.backendContext->BackendTypeTag() != AdmissionContext::TypeTag())
+    return reject();
+  auto& context = static_cast<AdmissionContext&>(*admission.backendContext);
+  const auto* const identity = execution.Identity();
+  const auto* const executionHandle = execution.Handle();
+  const auto* const process = execution.ProcessRequest();
+  const auto* const direct = execution.DirectAuthorization();
+  const auto* const desiredOutput = process ? &process->desiredOutput
+                                  : direct ? &direct->desiredOutput
+                                           : nullptr;
+  const auto& acknowledgement = m_outputSignalAcknowledgement;
+  if (!identity || !executionHandle || !desiredOutput || !acknowledgement ||
+      !context.executionLease || !context.graphLifetimePin ||
+      context.identity != *identity || context.identity != picture.identity ||
+      context.handle != *executionHandle || context.handle != handle ||
+      context.rendererGeneration != admission.rendererGeneration ||
+      context.rendererExecutionGeneration != admission.rendererExecutionGeneration ||
+      context.rendererExecutionGeneration != GetRendererExecutionGeneration() ||
+      context.outputBinding != admission.outputBinding ||
+      !SameOutputState(context.output, *desiredOutput) ||
+      context.executionLease.SelectedRoute() != context.route ||
+      context.executionLease.RuntimeGeneration() != context.runtimeGeneration ||
+      context.executionLease.AuthorityGeneration() != context.authorityGeneration ||
+      !context.executionLease.Identity() ||
+      context.executionLease.Identity()->OwnerIdentity() != context.owner ||
+      context.executionLease.Identity()->ExecutionContext() != context.executionContext ||
+      context.graphLifetimePin.Graph() != acknowledgement->Graph() ||
+      context.executionLease.Identity() != acknowledgement->executionLease.Identity() ||
+      !m_executionAuthority->IsCurrent(context.executionLease, context.output))
+    return reject();
+
+  if (context.outputBinding)
+  {
+    const auto* const ticket = execution.contributors.presentationWorkTicket
+                                   ? &*execution.contributors.presentationWorkTicket
+                                   : nullptr;
+    const auto& binding = *context.outputBinding;
+    if (!ticket || !ticket->IsValid() || ticket->source != context.identity ||
+        ticket->handle != context.handle || ticket->runtimeOwnerIdentity != binding.owner.value ||
+        ticket->runtimeGeneration != binding.runtimeGeneration ||
+        ticket->executionContextGeneration != binding.executionContextGeneration ||
+        ticket->presentationTargetGeneration != binding.presentationGeneration.value ||
+        ticket->presentationTargetIdentity != binding.presentationIdentity ||
+        ticket->outputPolicyAuthorityIdentity != binding.outputPolicy.authorityIdentity ||
+        ticket->outputPolicyGeneration != binding.outputPolicy.generation)
+      return reject();
+  }
+  else if (execution.contributors.presentationWorkTicket)
+    return reject();
+
+  // The moved admission context remains alive across the complete synchronous backend Submit.
+  // The existing output acknowledgement lease is still transferred independently to the
+  // per-source frame record by the legacy overload below; this pin does not outlive submission.
+  if (!context.graphOperationClaim.IsFor(*context.graphLifetimePin.Graph()))
+    return {RendererSubmissionStatus::OPERATION_BUSY,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  return SubmitVideoPictureWithClaim(picture, handle, execution,
+                                     context.graphOperationClaim);
+}
+
+RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
+    const VideoPicture& picture,
+    const RenderFrameHandle& handle,
     const KODI::VIDEO::QualifiedVideoExecution& execution)
 {
+  if (!m_outputSignalAcknowledgement)
+    return {RendererSubmissionStatus::STALE_HANDLE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  auto* const graph = m_outputSignalAcknowledgement->Graph();
+  if (!graph)
+    return {RendererSubmissionStatus::STALE_HANDLE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  VulkanRuntimeVideoGraph::OperationClaim operationClaim;
+  if (graph->TryAcquireOperationClaim(operationClaim) !=
+      VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED)
+    return {RendererSubmissionStatus::OPERATION_BUSY,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  return SubmitVideoPictureWithClaim(picture, handle, execution, operationClaim);
+}
+
+RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
+    const VideoPicture& picture,
+    const RenderFrameHandle& handle,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    VulkanRuntimeVideoGraph::OperationClaim& operationClaim)
+{
   auto acknowledgement = std::exchange(m_outputSignalAcknowledgement, std::nullopt);
-  auto* graph = acknowledgement ? acknowledgement->graph : nullptr;
+  auto* graph = acknowledgement ? acknowledgement->Graph() : nullptr;
   const auto& sourceLayout = picture.sourceColorState.layout;
   const char* sourcePixelFormat = av_get_pix_fmt_name(sourceLayout.pixelFormat);
   const auto* const workTicket = execution.contributors.presentationWorkTicket
@@ -1286,6 +1916,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
                               : directAuthorization ? &directAuthorization->desiredOutput
                                                     : nullptr;
   if (!acknowledgement || !desiredOutput || !graph ||
+      !operationClaim.IsFor(*graph) ||
       (m_executionAuthority &&
        (!acknowledgement->executionLease ||
         !m_executionAuthority->IsCurrent(acknowledgement->executionLease, *desiredOutput))) ||
@@ -1323,53 +1954,84 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   if (m_sourceLifetime)
     graph->SetCanonicalSourceLifetimeAuthority(*m_sourceLifetime);
 
-  const auto frameKey = FrameKey(handle);
-  bool executionLeasePinned = false;
-  if (acknowledgement->executionLease)
+  FrameExecutionRecordPtr frameRecord;
+  try
   {
-    try
-    {
-      const auto [entry, inserted] = m_frameExecutionLeases.try_emplace(
-          frameKey, std::move(acknowledgement->executionLease));
-      static_cast<void>(entry);
-      if (!inserted)
-        return {RendererSubmissionStatus::STALE_HANDLE,
-                RendererSubmissionDisposition::CALLER_RETAINED};
-      executionLeasePinned = true;
-    }
-    catch (...)
-    {
-      return {RendererSubmissionStatus::BACKEND_ERROR,
-              RendererSubmissionDisposition::CALLER_RETAINED};
-    }
+    frameRecord = std::make_shared<FrameExecutionRecord>(
+        handle, picture.identity, execution.RendererExecutionGeneration(),
+        acknowledgement->runtimeGeneration,
+        execution.contributors.presentationWorkTicket,
+        std::move(acknowledgement->executionLease), graph);
   }
-
-  if (graph->HasPendingSubmission() || graph->Producer().HasActiveTransaction())
+  catch (...)
   {
-    const auto pendingIdentity = graph->Producer().CurrentFlightIdentity();
-    const bool pendingSubmissionBefore = graph->HasPendingSubmission();
-    const bool activeProducerBefore = graph->Producer().HasActiveTransaction();
+    return {RendererSubmissionStatus::BACKEND_ERROR,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+  if (!InsertFrameRecord(frameRecord))
+    return {RendererSubmissionStatus::STALE_HANDLE,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+
+  const auto discardFrameRecord = [&]
+  {
+    static_cast<void>(RemoveFrameRecordIfCurrent(handle, frameRecord));
+  };
+
+  const auto stateBefore = graph->ObserveProducerStateOwned(operationClaim);
+  if (stateBefore.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED ||
+      !stateBefore.facts)
+  {
+    discardFrameRecord();
+    return {RendererSubmissionStatus::OPERATION_BUSY,
+            RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+  if (stateBefore.facts->pendingSubmission || stateBefore.facts->producerTransactionActive)
+  {
+    const auto pendingIdentity = stateBefore.facts->flightIdentity;
+    const bool pendingSubmissionBefore = stateBefore.facts->pendingSubmission;
+    const bool activeProducerBefore = stateBefore.facts->producerTransactionActive;
     KODI::UTILS::FlightVideoSpan reconcileSpan{
         KODI::UTILS::FlightVideoStage::RENDERER_PENDING_RECONCILE,
-        graph->Producer().CurrentFlightIdentity()};
-    const auto completion = graph->ReconcilePendingSubmission();
+        stateBefore.facts->flightIdentity};
+    const auto completion = graph->ReconcilePendingSubmissionOwned(operationClaim);
     reconcileSpan.SetResult(static_cast<uint16_t>(completion.status));
     reconcileSpan.Finish();
     const bool terminal =
         completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
         completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED;
-    const bool outstandingOwnershipAfter = graph->HasOutstandingOwnership();
+    // CPU_BUSY means the graph operation owner deliberately performed no state
+    // observation. Keep the diagnostic honest and avoid peeking into producer
+    // state while the competing transaction owns it.
+    const bool cpuBusy = completion.status ==
+                         KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY;
+    const auto stateAfter = cpuBusy
+                                ? VulkanRuntimeVideoGraph::ProducerStateObservation{}
+                                : graph->ObserveProducerStateOwned(operationClaim);
+    const bool transactionStateAfterKnown =
+        stateAfter.status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED &&
+        stateAfter.facts.has_value();
+    const bool outstandingOwnershipKnown = transactionStateAfterKnown;
+    const bool outstandingOwnershipAfter =
+        transactionStateAfterKnown &&
+        (stateAfter.facts->producerTransactionActive || stateAfter.facts->pendingSubmission ||
+         stateAfter.facts->pendingBobOperation || stateAfter.facts->outstandingReadOwnership);
+    const bool pendingSubmissionAfter =
+        transactionStateAfterKnown && stateAfter.facts->pendingSubmission;
+    const bool producerTransactionAfter =
+        transactionStateAfterKnown && stateAfter.facts->producerTransactionActive;
     if (!terminal || outstandingOwnershipAfter)
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(
-          completion.status ==
-                  KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING
+          (completion.status ==
+               KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING ||
+           cpuBusy)
               ? LOGDEBUG
               : LOGERROR,
           "VULKAN-VIDEO-SUBMIT stage=PENDING_RECONCILE_BLOCK requested={}:{}:{} "
           "handle={}:{} ticket={}/{} pendingSource={}:{}:{} pendingTicket={}/{} "
           "result={} completed={} pending={} contained={} terminal={} "
-          "pendingBefore={} activeBefore={} pendingAfter={} activeAfter={} ownershipAfter={}",
+          "pendingBefore={} activeBefore={} pendingAfter={} activeAfter={} "
+          "transactionStateAfterKnown={} ownershipAfterKnown={} ownershipAfter={}",
           picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
           handle.index, handle.generation,
           execution.contributors.presentationWorkTicket
@@ -1381,11 +2043,13 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
           pendingIdentity.ticketValue,
           KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatusName(completion.status),
           completion.completed, completion.pending, completion.contained, terminal,
-          pendingSubmissionBefore, activeProducerBefore, graph->HasPendingSubmission(),
-          graph->Producer().HasActiveTransaction(), outstandingOwnershipAfter);
-      if (executionLeasePinned)
-        m_frameExecutionLeases.erase(frameKey);
-      return {completion.status ==
+          pendingSubmissionBefore, activeProducerBefore, pendingSubmissionAfter,
+          producerTransactionAfter, transactionStateAfterKnown, outstandingOwnershipKnown,
+          outstandingOwnershipAfter);
+      discardFrameRecord();
+      return {cpuBusy
+                  ? RendererSubmissionStatus::OPERATION_BUSY
+              : completion.status ==
                       KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING
                   ? RendererSubmissionStatus::RETRY_LATER
                   : RendererSubmissionStatus::BACKEND_ERROR,
@@ -1404,6 +2068,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   }
   else
   {
+    discardFrameRecord();
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
@@ -1416,8 +2081,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
       acknowledgement->runtimeGeneration);
   if (!fieldSequence)
   {
-    if (executionLeasePinned)
-      m_frameExecutionLeases.erase(frameKey);
+    discardFrameRecord();
     return {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
@@ -1480,15 +2144,17 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
   }
   KODI::UTILS::FlightVideoSpan graphSubmitSpan{
       KODI::UTILS::FlightVideoStage::RENDERER_GRAPH_SUBMIT, flightIdentity};
-  const auto render = graph->Submit(picture, execution, std::move(fieldSequence->first), color,
-                                    width, height, std::move(fieldSequence->successor));
+  const auto render = graph->SubmitOwned(operationClaim, picture, execution,
+                                         std::move(fieldSequence->first), color, width, height,
+                                         std::move(fieldSequence->successor));
   graphSubmitSpan.SetResult(static_cast<uint16_t>(render.status));
   graphSubmitSpan.Finish();
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::VIDEO_RENDERER,
       render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
           ? KODI::UTILS::FlightEvent::SUBMIT
-          : render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER
+          : (render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER ||
+             render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::CPU_BUSY)
                 ? KODI::UTILS::FlightEvent::DEFER
                 : KODI::UTILS::FlightEvent::REJECT,
       static_cast<uint16_t>(render.status), 0,
@@ -1509,38 +2175,35 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPicture(
              execution.RendererExecutionGeneration(), graph->ExecutionContext().contextGeneration);
   if (render.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
   {
-    if (executionLeasePinned)
-      m_frameExecutionLeases.erase(frameKey);
-    return {render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER
+    discardFrameRecord();
+    return {render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::CPU_BUSY
+                ? RendererSubmissionStatus::OPERATION_BUSY
+            : render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER
                 ? RendererSubmissionStatus::RETRY_LATER
                 : RendererSubmissionStatus::BACKEND_ERROR,
             RendererSubmissionDisposition::CALLER_RETAINED};
   }
 
-  try
+  const bool preparationRecorded = frameRecord->SetOutputPreparation(
+      FrameOutputPreparationRecord{
+          picture.identity,
+          desiredOutput->encoding,
+          acknowledgement->imageDescription
+              ? std::optional{acknowledgement->imageDescription->range}
+              : (desiredOutput->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709
+                     ? std::optional{KODI::VIDEO::OutputColorRange::FULL}
+                     : std::nullopt),
+          graph,
+          execution.RendererExecutionGeneration(),
+          acknowledgement->runtimeGeneration});
+  if (!preparationRecorded)
   {
-    m_frameOutputPreparation.insert_or_assign(
-        frameKey,
-        FrameOutputPreparationRecord{
-            picture.identity,
-            desiredOutput->encoding,
-            acknowledgement->imageDescription
-                ? std::optional{acknowledgement->imageDescription->range}
-                : (desiredOutput->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709
-                       ? std::optional{KODI::VIDEO::OutputColorRange::FULL}
-                       : std::nullopt),
-            graph});
-  }
-  catch (...)
-  {
-    // Submission is already backend-retained. Do not fabricate rollback.
-    RetireOutputPreparationTarget();
-
-    CLog::Log(
-        LOGERROR,
-        "R1-NATIVE-T-PREP result=REJECT "
-        "reason=FRAME_PREPARATION_RECORD_ALLOCATION handle={}",
-        handle.ToString());
+    // Submission is already backend-retained. Keep its source/runtime lease
+    // until the normal release boundary; this impossible mismatch is observable.
+    CLog::Log(LOGERROR,
+              "R1-NATIVE-T-PREP result=REJECT "
+              "reason=FRAME_PREPARATION_RECORD_IDENTITY_MISMATCH handle={}",
+              handle.ToString());
   }
 
   KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-COMPLETION SUBMISSION_ACCEPTED source={}:{}:{} handle={} "
@@ -1555,10 +2218,10 @@ void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,
 {
   VulkanRuntimeExecutionAuthority::Lease configurationLease;
   VulkanRuntimeVideoGraph* graph = nullptr;
-  const auto frameLease = m_frameExecutionLeases.find(FrameKey(handle));
-  if (frameLease != m_frameExecutionLeases.end() && frameLease->second.Runtime())
+  const auto frameRecord = FindFrameRecord(handle);
+  if (frameRecord && frameRecord->GraphForExecution())
   {
-    graph = frameLease->second.Runtime()->VideoGraphForExecution();
+    graph = frameRecord->GraphForExecution();
     auto* const gui = CServiceBroker::GetGUI();
     auto* const winSystem = CServiceBroker::GetWinSystem();
     if (gui && winSystem)
@@ -1572,22 +2235,24 @@ void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,
         const auto observations = m_executionAuthority
                                      ? m_executionAuthority->ObserveExecution()
                                      : VulkanRuntimeExecutionAuthority::ExecutionObservation{};
-        const auto& route = frameLease->second.SelectedRoute() ==
+        const auto& route = frameRecord->executionLease.SelectedRoute() ==
                                     VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE
                                 ? observations.candidate
                                 : observations.active;
-        const auto record = frameLease->second.Identity();
-        const bool executionCurrent = record && route.published && route.executable &&
-                                      route.owner == record->OwnerIdentity() &&
-                                      route.runtimeGeneration == record->RuntimeGeneration() &&
-                                      route.authorityGeneration == record->AuthorityGeneration();
+        const auto leaseIdentity = frameRecord->executionLease.Identity();
+        const bool executionCurrent =
+            leaseIdentity && route.published && route.executable &&
+            route.owner == leaseIdentity->OwnerIdentity() &&
+            route.runtimeGeneration == leaseIdentity->RuntimeGeneration() &&
+            route.authorityGeneration == leaseIdentity->AuthorityGeneration();
         CLog::Log(LOGDEBUG,
                   "VULKAN-BACKGROUND-VIDEO stage=RENDERER_EXECUTION handle={} owner={} "
                   "runtimeGeneration={} authorityGeneration={} routePublished={} routeExecutable={} "
                   "executionCurrent={} videoGraphAvailable={} window={} fullscreenVideo={}",
-                  handle.ToString(), record ? record->OwnerIdentity().value : 0,
-                  record ? record->RuntimeGeneration() : 0,
-                  record ? record->AuthorityGeneration() : 0, route.published, route.executable,
+                  handle.ToString(), leaseIdentity ? leaseIdentity->OwnerIdentity().value : 0,
+                  leaseIdentity ? leaseIdentity->RuntimeGeneration() : 0,
+                  leaseIdentity ? leaseIdentity->AuthorityGeneration() : 0,
+                  route.published, route.executable,
                   executionCurrent, graph != nullptr, activeWindow, fullscreenVideo);
       }
     }
@@ -1607,17 +2272,14 @@ void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,
   if (CServiceBroker::GetWinSystem())
     ManageRenderArea();
   static_cast<void>(graph->ReconcilePendingSubmission());
-  PublishOutputPreparationTarget(*graph, handle, 0);
+  PublishOutputPreparationTarget(*graph, frameRecord, 0);
 }
 
 RendererRetirementNotificationStatus VulkanVideoRenderer::RetireFrame(
     const RenderFrameHandle& handle, RendererRetirementReason reason)
 {
-  const auto frame = m_frameExecutionLeases.find(FrameKey(handle));
-  VulkanRuntimeVideoGraph* graph =
-      frame != m_frameExecutionLeases.end() && frame->second.Runtime()
-          ? frame->second.Runtime()->VideoGraphForExecution()
-          : nullptr;
+  const auto frameRecord = FindFrameRecord(handle);
+  VulkanRuntimeVideoGraph* graph = frameRecord ? frameRecord->GraphForExecution() : nullptr;
   VulkanRuntimeExecutionAuthority::Lease configurationLease;
   if (!graph)
   {
@@ -1633,12 +2295,8 @@ RendererRetirementNotificationStatus VulkanVideoRenderer::RetireFrame(
 
 RendererReleaseStatus VulkanVideoRenderer::TryReleaseBuffer(const RenderFrameHandle& handle)
 {
-  const auto frameKey = FrameKey(handle);
-  const auto frame = m_frameExecutionLeases.find(frameKey);
-  VulkanRuntimeVideoGraph* graph =
-      frame != m_frameExecutionLeases.end() && frame->second.Runtime()
-          ? frame->second.Runtime()->VideoGraphForExecution()
-          : nullptr;
+  const auto frameRecord = FindFrameRecord(handle);
+  VulkanRuntimeVideoGraph* graph = frameRecord ? frameRecord->GraphForExecution() : nullptr;
   VulkanRuntimeExecutionAuthority::Lease configurationLease;
   if (!graph)
   {
@@ -1652,30 +2310,13 @@ RendererReleaseStatus VulkanVideoRenderer::TryReleaseBuffer(const RenderFrameHan
   const auto status = graph->TryReleaseBuffer(handle);
   if (status == RendererReleaseStatus::RELEASED)
   {
-    const auto preparation = m_frameOutputPreparation.find(frameKey);
-
-    if (preparation != m_frameOutputPreparation.end())
-    {
-      const auto* exact =
-          graph->Producer().Publication().FindForOutputPreparation(
-              preparation->second.source);
-
-      if (!exact ||
-          (m_outputPreparationPublicationIdentity &&
-           m_outputPreparationPublicationIdentity->graph == graph &&
-           m_outputPreparationPublicationIdentity->targetGeneration ==
-               exact->targetGeneration &&
-           m_outputPreparationPublicationIdentity->imageGeneration ==
-               exact->imageGeneration))
-      {
-        RetireOutputPreparationTarget();
-      }
-
-      m_frameOutputPreparation.erase(preparation);
-    }
-
-    if (frame != m_frameExecutionLeases.end())
-      m_frameExecutionLeases.erase(frame);
+    if (frameRecord)
+      RetireOutputPreparationTargetForFrame(frameRecord, "FRAME_RELEASE", 5);
+    // The local snapshot and the removed registry entry are released after the
+    // map lock is gone. Other readers may still retain frameRecord until their
+    // graph operation completes.
+    static_cast<void>(
+        RemoveFrameRecordAfterRelease(handle, frameRecord, status));
   }
   return status;
 }
@@ -1683,7 +2324,8 @@ RendererReleaseStatus VulkanVideoRenderer::TryReleaseBuffer(const RenderFrameHan
 void VulkanVideoRenderer::UnInit()
 {
   RetireOutputPreparationTarget();
-  m_frameOutputPreparation.clear();
+  for (const auto& record : SnapshotFrameRecords())
+    record->ClearOutputPreparation();
   m_outputSignalAcknowledgement.reset();
   m_configured = false;
   m_configurationKey.reset();
@@ -1693,13 +2335,22 @@ void VulkanVideoRenderer::UnInit()
 
 bool VulkanVideoRenderer::Flush(bool)
 {
-  std::vector<VulkanRuntimeVideoGraph*> graphs;
-  graphs.reserve(m_frameExecutionLeases.size() + 1);
-  for (const auto& [key, lease] : m_frameExecutionLeases)
+  std::vector<FrameExecutionRecordPtr> frameRecords;
+  try
   {
-    static_cast<void>(key);
-    if (lease.Runtime() && lease.Runtime()->VideoGraphForExecution())
-      graphs.emplace_back(lease.Runtime()->VideoGraphForExecution());
+    frameRecords = SnapshotFrameRecords();
+  }
+  catch (...)
+  {
+    return false;
+  }
+
+  std::vector<VulkanRuntimeVideoGraph*> graphs;
+  graphs.reserve(frameRecords.size() + 1);
+  for (const auto& record : frameRecords)
+  {
+    if (record && record->GraphForExecution())
+      graphs.emplace_back(record->GraphForExecution());
   }
   VulkanRuntimeExecutionAuthority::Lease configurationLease = AcquireConfigurationLease();
   auto* current = configurationLease && configurationLease.Runtime()
@@ -1723,7 +2374,11 @@ bool VulkanVideoRenderer::Flush(bool)
     }
     graph->SetPublicationSourceAuthority(std::nullopt);
     static_cast<void>(graph->ReconcilePendingSubmission());
-    complete = complete && !graph->Producer().HasActiveTransaction();
+    const auto observation = graph->ObserveProducerState();
+    complete = complete &&
+               observation.status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED &&
+               observation.facts && !observation.facts->producerTransactionActive &&
+               !observation.facts->pendingSubmission && !observation.facts->pendingBobOperation;
   }
   return complete;
 }

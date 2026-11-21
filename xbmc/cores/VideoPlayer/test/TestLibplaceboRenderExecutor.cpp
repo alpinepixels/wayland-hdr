@@ -1201,12 +1201,7 @@ TEST(LibplaceboRenderExecutorTest,
       RendererSlotStageStatus::ACCEPTED);
 
   RendererSlotHandle retainedSlot;
-  ASSERT_NE(
-      scene.slots.FindRetainedExecution(
-          scene.request.handle,
-          Context(),
-          &retainedSlot),
-      nullptr);
+  ASSERT_TRUE(scene.slots.FindRetainedExecution(scene.request.handle, Context(), &retainedSlot));
   EXPECT_EQ(retainedSlot, scene.slot);
 
   scene.slots.ClearStagedSubmission(scene.slot, Context());
@@ -1218,13 +1213,13 @@ TEST(LibplaceboRenderExecutorTest,
       nullptr);
 
   retainedSlot = {};
-  const auto* retained =
+  const auto retained =
       scene.slots.FindRetainedExecution(
           scene.request.handle,
           Context(),
           &retainedSlot);
 
-  ASSERT_NE(retained, nullptr);
+  ASSERT_TRUE(retained);
   ASSERT_EQ(retainedSlot, scene.slot);
   ASSERT_NE(retained->Identity(), nullptr);
   ASSERT_NE(retained->Handle(), nullptr);

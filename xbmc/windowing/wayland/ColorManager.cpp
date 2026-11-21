@@ -7,6 +7,8 @@
  */
 
 #include "ColorManager.h"
+#include "application/AppInboundProtocol.h"
+#include "application/ApplicationWakeSignal.h"
 
 #include "Connection.h"
 #include "ImageDescriptionPreparationOwner.h"
@@ -28,6 +30,7 @@
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <unistd.h> // close ICC-profile fd supplied by the Wayland protocol
 
 // Output-transition diagnostic probes (added during the Nov 2026 HDR<->SDR live-switch
 // investigation, review item 5e). Each logs the first failing predicate on a path that
@@ -674,6 +677,7 @@ CWaylandCurrentOutputCapabilityQueryState::BeginOutput(uint32_t outputGlobalName
       m_snapshot.status != WaylandCurrentOutputCapabilityQueryStatus::ABSENT;
   const uint64_t generation = m_lastOutputLifetimeGeneration + 1;
   m_lastOutputLifetimeGeneration = generation;
+  m_completedObservation.reset();
   m_snapshot = {outputGlobalName, generation, 0,
                 WaylandCurrentOutputCapabilityQueryStatus::QUERYING};
   return WaylandCurrentOutputCapabilityLifetimeResult{generation, true, replacesExistingOutput};
@@ -691,6 +695,7 @@ std::optional<uint64_t> CWaylandCurrentOutputCapabilityQueryState::BeginQuery(
     return std::nullopt;
   const uint64_t generation = m_lastQueryGeneration + 1;
   m_lastQueryGeneration = generation;
+  m_completedObservation.reset();
   m_snapshot.queryGeneration = generation;
   m_snapshot.status = WaylandCurrentOutputCapabilityQueryStatus::QUERYING;
   return generation;
@@ -703,7 +708,7 @@ bool CWaylandCurrentOutputCapabilityQueryState::MarkReady(
   if (outputLifetimeGeneration == 0 || queryGeneration == 0 ||
       m_snapshot.outputLifetimeGeneration != outputLifetimeGeneration ||
       m_snapshot.queryGeneration != queryGeneration ||
-      m_snapshot.status == WaylandCurrentOutputCapabilityQueryStatus::ABSENT)
+      m_snapshot.status != WaylandCurrentOutputCapabilityQueryStatus::QUERYING)
     return false;
   m_snapshot.status = WaylandCurrentOutputCapabilityQueryStatus::READY;
   return true;
@@ -718,6 +723,7 @@ bool CWaylandCurrentOutputCapabilityQueryState::MarkFailed(
       m_snapshot.queryGeneration != queryGeneration ||
       m_snapshot.status == WaylandCurrentOutputCapabilityQueryStatus::ABSENT)
     return false;
+  m_completedObservation.reset();
   m_snapshot.status = WaylandCurrentOutputCapabilityQueryStatus::FAILED;
   return true;
 }
@@ -728,6 +734,7 @@ bool CWaylandCurrentOutputCapabilityQueryState::ClearOutput(uint32_t outputGloba
   if (m_snapshot.outputGlobalName == 0 ||
       (outputGlobalName != 0 && m_snapshot.outputGlobalName != outputGlobalName))
     return false;
+  m_completedObservation.reset();
   m_snapshot.outputGlobalName = 0;
   m_snapshot.queryGeneration = 0;
   m_snapshot.status = WaylandCurrentOutputCapabilityQueryStatus::ABSENT;
@@ -749,6 +756,37 @@ CWaylandCurrentOutputCapabilityQueryState::GetSnapshot() const
 {
   std::scoped_lock lock(m_mutex);
   return m_snapshot;
+}
+
+std::optional<WaylandCurrentOutputImageDescriptionObservation>
+CWaylandCurrentOutputCapabilityQueryState::PublishCompletedObservation(
+    uint64_t outputLifetimeGeneration, uint64_t queryGeneration,
+    const WaylandCurrentOutputImageDescriptionFacts& facts)
+{
+  std::scoped_lock lock(m_mutex);
+  if (outputLifetimeGeneration == 0 || queryGeneration == 0 ||
+      m_snapshot.outputGlobalName == 0 ||
+      m_snapshot.outputLifetimeGeneration != outputLifetimeGeneration ||
+      m_snapshot.queryGeneration != queryGeneration ||
+      m_snapshot.status != WaylandCurrentOutputCapabilityQueryStatus::READY ||
+      m_completedObservation.has_value())
+    return std::nullopt;
+
+  m_completedObservation = WaylandCurrentOutputImageDescriptionObservation{
+      m_snapshot.outputGlobalName, outputLifetimeGeneration, queryGeneration, facts};
+  return m_completedObservation;
+}
+
+std::optional<WaylandCurrentOutputImageDescriptionObservation>
+CWaylandCurrentOutputCapabilityQueryState::GetCompletedObservation() const
+{
+  std::scoped_lock lock(m_mutex);
+  if (!m_completedObservation || m_snapshot.status != WaylandCurrentOutputCapabilityQueryStatus::READY ||
+      m_snapshot.outputGlobalName != m_completedObservation->outputGlobalName ||
+      m_snapshot.outputLifetimeGeneration != m_completedObservation->outputLifetimeGeneration ||
+      m_snapshot.queryGeneration != m_completedObservation->queryGeneration)
+    return std::nullopt;
+  return m_completedObservation;
 }
 
 WaylandActivationReceiverStatus KODI::WINDOWING::WAYLAND::QualifyWaylandImageDescriptionAttachment(
@@ -1427,6 +1465,12 @@ CColorManager::~CColorManager()
               "WAYLAND-QUIESCENCE refusing color-manager destruction with unresolved output work");
     std::terminate();
   }
+  // Owner work has quiesced: retire observational callbacks before releasing proxies.
+  // Wayland dispatch and manager teardown must remain serialized on the owner thread.
+  m_outputObservationLifetime.reset();
+  m_outputImageDescriptionInfo = {};
+  m_outputImageDescription = {};
+  m_output = {};
   if (m_restorationSurfaceTarget)
     m_restorationSurfaceTarget->Close();
   UnsetSurface();
@@ -1448,6 +1492,9 @@ CColorManager::~CColorManager()
 }
 
 
+// A single Wayland image-description information response. The compositor may
+// provide either an ICC profile or parametric transfer/luminance facts; neither
+// is by itself proof of the actual HDMI signal or permission to activate HDR.
 bool CColorManager::QueryCurrentOutputImageDescription(uint64_t outputLifetimeGeneration)
 {
   if (!m_output ||
@@ -1459,6 +1506,7 @@ bool CColorManager::QueryCurrentOutputImageDescription(uint64_t outputLifetimeGe
   if (!queryGeneration)
     return false;
 
+  m_outputImageDescriptionInfo = {};
   m_outputImageDescription = m_output.get_image_description();
   if (!m_outputImageDescription)
   {
@@ -1469,21 +1517,154 @@ bool CColorManager::QueryCurrentOutputImageDescription(uint64_t outputLifetimeGe
     return false;
   }
 
+  const std::weak_ptr<int> observerLifetime = m_outputObservationLifetime;
   m_outputImageDescription.on_ready() =
-      [this, outputLifetimeGeneration, queryGeneration = *queryGeneration](uint32_t)
+      [this, observerLifetime, outputLifetimeGeneration, queryGeneration = *queryGeneration](uint32_t)
   {
+    if (observerLifetime.expired())
+      return;
     if (!m_currentOutputCapabilityQueryState->MarkReady(
             outputLifetimeGeneration, queryGeneration))
       return;
     CLog::Log(LOGDEBUG,
               "WAYLAND-OUTPUT-CAPABILITY query ready outputGeneration={} queryGeneration={}",
               outputLifetimeGeneration, queryGeneration);
+
+    // READY says the image description is available, not which colour encoding
+    // it describes. Read the standard Wayland information stream independently
+    // of video colour policy, and publish the diagnostic only after DONE.
+    m_outputImageDescriptionInfo = m_outputImageDescription.get_information();
+    if (!m_outputImageDescriptionInfo)
+    {
+      CLog::Log(LOGWARNING,
+                "WAYLAND-OUTPUT-ENCODING information unavailable outputGeneration={} queryGeneration={}",
+                outputLifetimeGeneration, queryGeneration);
+      return;
+    }
+
+    const auto facts = std::make_shared<WaylandCurrentOutputImageDescriptionFacts>();
+    m_outputImageDescriptionInfo.on_primaries_named() =
+        [facts](wayland::color_manager_v1_primaries value)
+    {
+      facts->namedPrimaries = true;
+      facts->primaries = static_cast<uint32_t>(value);
+    };
+    m_outputImageDescriptionInfo.on_tf_named() =
+        [facts](wayland::color_manager_v1_transfer_function value)
+    {
+      facts->namedTransfer = true;
+      facts->transfer = static_cast<uint32_t>(value);
+    };
+    m_outputImageDescriptionInfo.on_tf_power() = [facts](uint32_t value)
+    {
+      facts->powerTransfer = true;
+      facts->powerTimes10000 = value;
+    };
+    m_outputImageDescriptionInfo.on_luminances() =
+        [facts](uint32_t minimum, uint32_t maximum, uint32_t reference)
+    {
+      facts->hasLuminances = true;
+      facts->minLuminanceTimes10000 = minimum;
+      facts->maxLuminance = maximum;
+      facts->referenceLuminance = reference;
+    };
+    m_outputImageDescriptionInfo.on_target_luminance() =
+        [facts](uint32_t minimum, uint32_t maximum)
+    {
+      facts->hasTargetLuminance = true;
+      facts->targetMinimumLuminanceTimes10000 = minimum;
+      facts->targetMaximumLuminance = maximum;
+    };
+    m_outputImageDescriptionInfo.on_icc_file() = [facts](int fd, uint32_t)
+    {
+      facts->icc = true;
+      if (fd >= 0)
+        close(fd);
+    };
+    const std::weak_ptr<CWaylandCurrentOutputCapabilityQueryState> queryState =
+        m_currentOutputCapabilityQueryState;
+    m_outputImageDescriptionInfo.on_done() =
+        [queryState, facts, outputLifetimeGeneration, queryGeneration]
+    {
+      const auto state = queryState.lock();
+      if (!state)
+        return;
+      const auto current = state->PublishCompletedObservation(
+          outputLifetimeGeneration, queryGeneration, *facts);
+      if (!current)
+        return; // Superseded, retired or owner-released: no observation.
+
+      // W3-B1-P2: observation notification only.
+      // Does not grant output or policy authority.
+      if (const auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(
+            ApplicationWakeReason::OUTPUT_ENVIRONMENT,
+            queryGeneration);
+
+      CLog::Log(LOGDEBUG,
+                "WAYLAND-OUTPUT-TARGET-LUMINANCE "
+                "outputGlobal={} outputGeneration={} queryGeneration={} "
+                "present={} minTimes10000={} maxNits={} "
+                "primaryMaxNits={} referenceNits={}",
+                current->outputGlobalName,
+                current->outputLifetimeGeneration,
+                current->queryGeneration,
+                current->facts.hasTargetLuminance,
+                current->facts.targetMinimumLuminanceTimes10000,
+                current->facts.targetMaximumLuminance,
+                current->facts.maxLuminance,
+                current->facts.referenceLuminance);
+
+      // W3-B1-P1 native qualification: verify stored observation
+      // retrieval independently of the callback-local information.
+      const auto stored = state->GetCompletedObservation();
+      if (stored &&
+          stored->outputGlobalName == current->outputGlobalName &&
+          stored->outputLifetimeGeneration == outputLifetimeGeneration &&
+          stored->queryGeneration == queryGeneration)
+      {
+        CLog::Log(LOGDEBUG,
+                  "WAYLAND-OUTPUT-OBSERVATION-STORED outputGlobal={} "
+                  "outputGeneration={} queryGeneration={} "
+                  "transferNamed={} transfer={} primariesNamed={} primaries={} "
+                  "maxNits={} referenceNits={}",
+                  stored->outputGlobalName,
+                  stored->outputLifetimeGeneration,
+                  stored->queryGeneration,
+                  stored->facts.namedTransfer,
+                  stored->facts.transfer,
+                  stored->facts.namedPrimaries,
+                  stored->facts.primaries,
+                  stored->facts.maxLuminance,
+                  stored->facts.referenceLuminance);
+      }
+      else
+      {
+        CLog::Log(LOGWARNING,
+                  "WAYLAND-OUTPUT-OBSERVATION-STORAGE-MISMATCH "
+                  "outputGeneration={} queryGeneration={}",
+                  outputLifetimeGeneration, queryGeneration);
+      }
+
+      CLog::Log(LOGDEBUG,
+                "WAYLAND-OUTPUT-ENCODING observed outputGlobal={} outputGeneration={} "
+                "queryGeneration={} icc={} transferNamed={} transfer={} transferPower={} "
+                "powerTimes10000={} primariesNamed={} primaries={} luminances={} "
+                "minTimes10000={} maxNits={} referenceNits={}",
+                current->outputGlobalName, outputLifetimeGeneration, queryGeneration,
+                facts->icc, facts->namedTransfer, facts->transfer, facts->powerTransfer,
+                facts->powerTimes10000, facts->namedPrimaries, facts->primaries,
+                facts->hasLuminances, facts->minLuminanceTimes10000,
+                facts->maxLuminance, facts->referenceLuminance);
+    };
   };
 
   m_outputImageDescription.on_failed() =
-      [this, outputLifetimeGeneration, queryGeneration = *queryGeneration](
+      [this, observerLifetime, outputLifetimeGeneration, queryGeneration = *queryGeneration](
           wayland::image_description_v1_cause, const std::string& message)
   {
+    if (observerLifetime.expired())
+      return;
     if (!m_currentOutputCapabilityQueryState->MarkFailed(
             outputLifetimeGeneration, queryGeneration))
       return;
@@ -1528,6 +1709,7 @@ bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t
                                   const WaylandCurrentOutputCapabilityLifetimeResult& outputLifetime)
   {
     const uint64_t outputLifetimeGeneration = outputLifetime.generation;
+    m_outputImageDescriptionInfo = {};
     m_outputImageDescription = {};
     m_output = m_colorManager.get_output(output);
     if (!m_output)
@@ -1537,8 +1719,11 @@ bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t
       return false;
     }
 
-    m_output.on_image_description_changed() = [this, outputLifetimeGeneration]
+    const std::weak_ptr<int> observerLifetime = m_outputObservationLifetime;
+    m_output.on_image_description_changed() = [this, observerLifetime, outputLifetimeGeneration]
     {
+      if (observerLifetime.expired())
+        return;
       if (!m_currentOutputCapabilityQueryState->IsCurrentOutputLifetime(
               outputLifetimeGeneration))
         return;
@@ -1577,6 +1762,7 @@ bool CColorManager::UnsetOutput(uint32_t outputGlobalName)
   if (!m_currentOutputCapabilityQueryState->ClearOutput(outputGlobalName))
     return false;
 
+  m_outputImageDescriptionInfo = {};
   m_outputImageDescription = {};
   m_output = {};
   CLog::Log(LOGDEBUG,
@@ -1591,6 +1777,12 @@ WaylandCurrentOutputCapabilityQuerySnapshot
 CColorManager::GetCurrentOutputCapabilityQuerySnapshot() const
 {
   return m_currentOutputCapabilityQueryState->GetSnapshot();
+}
+
+std::optional<WaylandCurrentOutputImageDescriptionObservation>
+CColorManager::GetCurrentOutputImageDescriptionObservation() const
+{
+  return m_currentOutputCapabilityQueryState->GetCompletedObservation();
 }
 
 void CColorManager::SetSurface(const wayland::surface_t& surface,

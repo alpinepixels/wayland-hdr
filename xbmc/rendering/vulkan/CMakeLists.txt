@@ -159,7 +159,7 @@ list(APPEND SOURCES VulkanSdrWaylandPresentationCoordinator.cpp)
 list(APPEND SOURCES VulkanCompletedVideoTargetPublication.cpp)
 list(APPEND SOURCES VulkanLibplaceboProducerBundle.cpp)
 list(APPEND HEADERS VulkanCompletedVideoTarget.h VulkanCompletedVideoTargetPublication.h
-                    VulkanLibplaceboProducerBundle.h)
+                    VulkanLibplaceboProducerBundle.h VulkanRuntimeVideoGraphProvider.h)
 
 core_add_library(rendering_vulkan)
 
