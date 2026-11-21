@@ -69,6 +69,11 @@ public:
            m_state == VulkanWaylandPresentationStatus::CONTAINED ||
            m_waitingForPresentRelease;
   }
+  //! True only after a contained request has given back everything it owned: its presentation
+  //! copy completed, its PQ source lease retired and its acquired swapchain image was released
+  //! to the WSI. The executor is then an inert terminal record; its graph owner must drop it so a
+  //! later publication can be presented. A failed image release keeps this false (fail-closed).
+  [[nodiscard]] bool HasReleasedOwnership() const noexcept { return m_ownershipReleased; }
   //! Revoke an unsubmitted request; acquired WSI state remains owned until exact release.
   [[nodiscard]] VulkanWaylandPresentationStatus CancelAcquireRequest() noexcept;
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
@@ -115,6 +120,7 @@ private:
   uint64_t m_pendingAcquireTimeout{};
   bool m_acquireWaitReported{};
   bool m_permitCancellationNotified{};
+  bool m_ownershipReleased{};
 };
 
 [[nodiscard]] bool IsVulkanPqPresentationCompatible(

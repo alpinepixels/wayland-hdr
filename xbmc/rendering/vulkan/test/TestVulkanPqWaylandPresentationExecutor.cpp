@@ -48,7 +48,9 @@ uint32_t g_releaseAcquiredImageCalls{};
 struct PermitProbe
 {
   bool valid{true};
+  bool issueAccepted{true};
   uint32_t cancellations{};
+  uint32_t issueAttempts{};
 };
 
 bool ValidatePermit(void* context, const KODI::VIDEO::VideoPresentationPermit&) noexcept
@@ -61,9 +63,11 @@ void CancelPermit(void* context, const KODI::VIDEO::VideoPresentationPermit&) no
   ++static_cast<PermitProbe*>(context)->cancellations;
 }
 
-bool BeginPermitIssue(void*, const KODI::VIDEO::VideoPresentationPermit&) noexcept
+bool BeginPermitIssue(void* context, const KODI::VIDEO::VideoPresentationPermit&) noexcept
 {
-  return true;
+  auto* probe = static_cast<PermitProbe*>(context);
+  ++probe->issueAttempts;
+  return probe->issueAccepted;
 }
 
 void FinishPermitIssue(void*, const KODI::VIDEO::VideoPresentationPermit&,
@@ -676,6 +680,119 @@ TEST(VulkanPqWaylandPresentationExecutorTest,
   EXPECT_EQ(g_releaseAcquiredImageCalls, 1U)
       << "duplicate owner reconciliation cannot release the acquired image twice";
   EXPECT_FALSE(outputPool.HasOutstandingOwnership());
+}
+
+TEST(VulkanPqWaylandPresentationExecutorTest,
+     PermitRevokedAtIssueReleasesTheCopiedImageAndEndsOwnershipOnlyAfterCopyCompletion)
+{
+  // A seek can revoke the exact permit between the presentation copy submit and
+  // vkQueuePresentKHR. The acquired image then holds a completed-but-unpresented copy. The
+  // executor must give that image back to the WSI once the copy completes and then report that
+  // it owns nothing, so its graph can drop it. Before this, the executor stayed forever and every
+  // later PQ presentation (and runtime quiescence at stop) waited on it.
+  TEST::DrawFixtureState state;
+  TEST::g_state = &state;
+  struct StateReset
+  {
+    ~StateReset() { TEST::g_state = nullptr; }
+  } resetState;
+  g_acquireCalls = 0;
+  g_acquireFenceStatusCalls = 0;
+  g_releaseAcquiredImageCalls = 0;
+  g_submitWaitCounts.clear();
+  g_copyCount = 0;
+  g_acquireFenceStatus = VK_SUCCESS;
+
+  VulkanQueueAuthority queues(TEST::Identity(), {{{2, 0}, TEST::Queue}});
+  VulkanCompletionAuthority completion(TEST::Device, queues, TEST::Identity(), {2, 0},
+                                       UINT64_MAX, TEST::CompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  auto commandApi = TEST::CommandApi();
+  commandApi.queueSubmit = CaptureQueueSubmit;
+  VulkanCommandPool commands(TEST::Device, queues, TEST::Identity(), {2, 0}, 2, commandApi);
+  ASSERT_EQ(commands.Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  auto image = CreateVulkanOwnedImage(TEST::ImageApi(), Physical, TEST::Device,
+                                      {TEST::Identity(), PqFormat, {640, 360},
+                                       VULKAN_OUTPUT_TARGET_REQUIRED_USAGE});
+  ASSERT_NE(image.image, nullptr);
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+      std::move(image.image), commands, completion, TEST::Identity(),
+      VulkanOffscreenNativeApi{CaptureBarriers}));
+  VulkanOutputTargetPool outputPool(std::move(targets), completion, TEST::Identity(), {640, 360},
+                                    PqFormat, 12);
+  ASSERT_TRUE(outputPool.IsValid());
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(outputPool.Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  VulkanCompletionToken sourceCompletion;
+  state.counter = 0;
+  ASSERT_EQ(completion.IssueMarker(sourceCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(lease.MarkSubmitted(sourceCompletion), VulkanOutputTargetPoolStatus::PENDING);
+  state.counter = sourceCompletion.timelineValue;
+  ASSERT_EQ(outputPool.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+  ASSERT_TRUE(lease.CommitCompletedReadLayout(VK_IMAGE_LAYOUT_UNDEFINED,
+                                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+
+  VulkanCompletedPqOutput completed;
+  completed.view = lease.View();
+  completed.lease = std::move(lease);
+  completed.source = {2, 0, 1, 3, 4, TEST::Identity()};
+  completed.executionContext = TEST::Identity();
+  const auto candidate = KODI::VIDEO::AllocateOutputOwnerInstanceIdentity();
+  ASSERT_TRUE(candidate);
+  completed.candidate = *candidate;
+  completed.runtimeGeneration = 1;
+  completed.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  completed.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  completed.range = KODI::VIDEO::OutputColorRange::FULL;
+  completed.alpha = VulkanPqOutputAlphaContract::OPAQUE;
+  completed.signalEnvelope = {0.0F, 1.0F, 0.0F, 10000.0F,
+                              completed.view.handle.targetGeneration};
+  completed.outputTransformGeneration = 15;
+  completed.completion = sourceCompletion;
+  auto [permit, ticket] = MakePermitFor(completed);
+  ASSERT_TRUE(ticket.IsValid());
+  ASSERT_TRUE(permit.IsValid());
+  ASSERT_TRUE(completed.IsValid());
+
+  auto swapchain = MakeSwapchain(true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  PermitProbe permitProbe;
+  permitProbe.issueAccepted = false; // the render manager revokes the permit at issue
+  const KODI::VIDEO::VideoPresentationPermitCallbacks callbacks{
+      &permitProbe, BeginPermitIssue, FinishPermitIssue, ValidatePermit, CancelPermit};
+  VulkanPqWaylandPresentationExecutor executor(
+      std::move(completed), PqRealization(), swapchain, lifecycle, commands, completion, queues,
+      {2, 0}, TEST::Identity(), *candidate, 1, {CaptureBarriers, CaptureCopy}, permit, callbacks);
+
+  EXPECT_EQ(executor.Execute(0, 12345), VulkanWaylandPresentationStatus::AUTHORIZATION_REJECTED);
+  EXPECT_EQ(permitProbe.issueAttempts, 1U);
+  EXPECT_EQ(g_copyCount, 1U) << "the copy was already submitted when issue was refused";
+  EXPECT_EQ(executor.State(), VulkanWaylandPresentationStatus::CONTAINED);
+  EXPECT_TRUE(executor.IsPending()) << "a contained copy is reconciled by its owner";
+  EXPECT_FALSE(executor.HasReleasedOwnership());
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::SUBMITTED);
+  EXPECT_EQ(g_releaseAcquiredImageCalls, 0U);
+
+  // The copy has not completed: the image and source stay owned.
+  EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::CONTAINED);
+  EXPECT_FALSE(executor.HasReleasedOwnership());
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::SUBMITTED);
+  EXPECT_EQ(g_releaseAcquiredImageCalls, 0U);
+  EXPECT_TRUE(outputPool.HasOutstandingOwnership());
+
+  // The exact copy completes: the image goes back to the WSI and ownership ends.
+  state.counter = executor.CompletionToken().timelineValue;
+  EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::COMPLETION_FAILED);
+  EXPECT_TRUE(executor.HasReleasedOwnership());
+  EXPECT_FALSE(executor.IsPending());
+  EXPECT_EQ(g_releaseAcquiredImageCalls, 1U);
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::FREE);
+  EXPECT_FALSE(outputPool.HasOutstandingOwnership());
+
+  EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::COMPLETION_FAILED);
+  EXPECT_EQ(g_releaseAcquiredImageCalls, 1U) << "the image is released exactly once";
+  EXPECT_EQ(g_copyCount, 1U) << "a revoked frame is never presented or copied again";
 }
 
 TEST(VulkanPqWaylandPresentationExecutorTest, PqPathRejectsSdrSwapchainContract)

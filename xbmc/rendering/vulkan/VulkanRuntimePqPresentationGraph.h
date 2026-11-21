@@ -117,6 +117,9 @@ public:
   }
 
 private:
+  //! Drop an executor that has already returned its acquired image and source lease.
+  //! Returns true when an inert executor was retired.
+  bool ReleaseInertExecutor() noexcept;
   struct ReadyOutputDiagnosticState
   {
     int reason{-1};

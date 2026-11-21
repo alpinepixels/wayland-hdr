@@ -728,10 +728,18 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile()
   m_output.reset();
   if (m_state == VulkanWaylandPresentationStatus::CONTAINED)
   {
-    static_cast<void>(m_lifecycle->CompleteSubmission(*m_swapchain, m_acquired));
+    // The copy into the acquired image completed but the image was never presented (for example
+    // its permit was revoked at issue by a seek). Give the image back to the WSI. Only an exact
+    // release ends this executor's ownership; a failed release keeps the image owned.
+    const auto released = m_lifecycle->CompleteSubmission(*m_swapchain, m_acquired);
     m_token = {};
     m_recording = {};
     m_state = VulkanWaylandPresentationStatus::COMPLETION_FAILED;
+    if (released == VulkanWaylandFrameStatus::SUCCESS)
+    {
+      m_acquired = {};
+      m_ownershipReleased = true;
+    }
     return m_state;
   }
   m_token = {};

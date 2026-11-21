@@ -413,6 +413,12 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
     return VulkanRuntimePqPresentationGraphStatus::TARGET_NOT_READY;
   }
 
+  // A contained request that has released its image and source owns nothing more. Retire it
+  // here so this invocation can present the current publication instead of re-driving a dead
+  // request (which otherwise keeps HasOutstandingOwnership() true forever and stops all PQ
+  // presentation, including the runtime's quiescence at stop/shutdown).
+  ReleaseInertExecutor();
+
   if (!m_executor)
   {
     const auto& published = m_output->Publication().Current();
@@ -539,6 +545,8 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
 {
   if (!m_executor)
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+  if (ReleaseInertExecutor())
+    return VulkanRuntimePqPresentationGraphStatus::FAILED;
   if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
   {
     m_executor.reset();
@@ -604,7 +612,16 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
     m_executor.reset();
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
   }
+  static_cast<void>(ReleaseInertExecutor());
   return VulkanRuntimePqPresentationGraphStatus::FAILED;
+}
+
+bool VulkanRuntimePqPresentationGraph::ReleaseInertExecutor() noexcept
+{
+  if (!m_executor || !m_executor->HasReleasedOwnership())
+    return false;
+  m_executor.reset();
+  return true;
 }
 
 bool VulkanRuntimePqPresentationGraph::HasOutstandingOwnership() const noexcept
