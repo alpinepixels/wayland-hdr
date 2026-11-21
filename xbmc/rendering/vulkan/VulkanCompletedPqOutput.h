@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanCompletedSdrOutput.h"
+#include "VulkanCompletedVideoTarget.h"
 #include "VulkanOutputNumericalPolicy.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
@@ -37,6 +38,20 @@ struct VulkanCompletedPqOutput
   uint64_t publicationGeneration{};
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
+  // Retained with the exact PQ output transaction. Not a PRESENTED acknowledgement.
+  std::optional<VulkanCompletedVideoTargetPublicationKey> videoPublicationKey{};
+  std::optional<bool> qualifiedRpuRenderInputAttached{};
+
+  [[nodiscard]] bool HasConsistentVideoEvidence() const noexcept
+  {
+    return (!qualifiedRpuRenderInputAttached || (videoSourceIdentity && workTicket)) &&
+           (!videoPublicationKey ||
+            (videoPublicationKey->IsValid() && videoSourceIdentity && workTicket &&
+             videoPublicationKey->source == *videoSourceIdentity &&
+             videoPublicationKey->workTicket == workTicket &&
+             videoPublicationKey->fieldOutputOperation == fieldOutputOperation &&
+             videoPublicationKey->executionContext == executionContext));
+  }
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -52,6 +67,7 @@ struct VulkanCompletedPqOutput
             range == KODI::VIDEO::OutputColorRange::LIMITED) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            (!guiContentIdentity || guiContentIdentity->IsValid()) &&
+           HasConsistentVideoEvidence() &&
            (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
                             workTicket->source == *videoSourceIdentity)) &&
            (!fieldOutputOperation ||

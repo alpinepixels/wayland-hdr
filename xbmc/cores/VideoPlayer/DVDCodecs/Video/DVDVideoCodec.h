@@ -10,6 +10,7 @@
 
 #include "cores/VideoPlayer/VideoLifecycleTransitionReason.h"
 #include "cores/VideoPlayer/VideoExecutionScanState.h"
+#include "cores/VideoPlayer/VideoDecoderRoute.h"
 
 #include "DVDResource.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
@@ -63,6 +64,9 @@ public:
   [[nodiscard]] KODI::VIDEO::QualifiedVideoSource GetQualifiedSource() const;
 
   CVideoBuffer *videoBuffer = nullptr;
+  // Set when this primary picture is actually produced, not when a decode route
+  // is requested or negotiated. Copied with retained FEL primaries.
+  KODI::VIDEO::VideoDecoderRoute decoderRoute{KODI::VIDEO::VideoDecoderRoute::UNKNOWN};
   // Opaque, retained FFmpeg Vulkan frame. Renderer consumption is a later slice.
   std::shared_ptr<KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture>
       vulkanDecodedPicture;

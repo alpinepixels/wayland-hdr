@@ -165,7 +165,8 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
       !sourceIdentityMatch ||
       !sourceLayoutValid || !sourceFormatValid || !modeValid || !outputContractValid ||
       !extentMatch || !targetFormatValid || !transformValid || !descriptorValid ||
-      !generationsValid || !workTicketValid || !fieldOperationValid || !sourceAuthorityMatch ||
+      !generationsValid || !workTicketValid || !fieldOperationValid ||
+      !request.HasConsistentVideoEvidence() || !sourceAuthorityMatch ||
       !outputAuthorityMatch || !pipelineMatch ||
       m_outputLease.IsValid() || m_completed)
   {
@@ -178,6 +179,7 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
         : !outputContractValid ? 12 : !extentMatch ? 13 : !targetFormatValid ? 14
         : !transformValid ? 15 : !descriptorValid ? 16 : !generationsValid ? 17
         : !workTicketValid ? 23 : !fieldOperationValid ? 24
+        : !request.HasConsistentVideoEvidence() ? 25
         : !sourceAuthorityMatch ? 18 : !outputAuthorityMatch ? 19 : !pipelineMatch ? 20
         : m_outputLease.IsValid() ? 21 : 22;
     if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() &&
@@ -490,7 +492,9 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Reconcile() noexcept
                                  m_request.outputTransformGeneration, m_token,
                                  m_request.workTicket, 0,
                                  m_request.guiContentIdentity,
-                                 m_request.fieldOutputOperation};
+                                 m_request.fieldOutputOperation,
+                                 m_request.videoPublicationKey,
+                                 m_request.qualifiedRpuRenderInputAttached};
   if (m_request.pendingSourceRead.IsValid())
   {
     if (!m_request.pendingSourceRead.ReleaseCompleted())

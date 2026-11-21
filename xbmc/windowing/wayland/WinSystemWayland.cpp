@@ -58,6 +58,9 @@
 #include "platform/linux/TimeUtils.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -73,6 +76,29 @@ using namespace std::chrono_literals;
 
 namespace
 {
+// O3B.1 is opt-in, rate-limited diagnostic observation only. It never affects
+// output authorization, scheduling, playback, or the current Media Info model.
+[[nodiscard]] bool MediaInfoO3B1SampleDue() noexcept
+{
+  static const bool enabled = [] {
+    const char* value = std::getenv("KODI_MEDIAINFO_O3B1");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  if (!enabled)
+    return false;
+  using Clock = std::chrono::steady_clock;
+  static std::atomic<std::int64_t> nextLogNs{0};
+  static std::atomic<unsigned> count{0};
+  const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       Clock::now().time_since_epoch()).count();
+  auto next = nextLogNs.load(std::memory_order_relaxed);
+  if (now < next ||
+      !nextLogNs.compare_exchange_strong(next, now + 5000000000LL,
+                                         std::memory_order_relaxed))
+    return false;
+  return count.fetch_add(1, std::memory_order_relaxed) < 24;
+}
+
 
 RESOLUTION FindMatchingCustomResolution(CSizeInt size, float refreshRate)
 {
@@ -1318,6 +1344,20 @@ std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
 CWinSystemWayland::GetVideoRealizedOutputObservation() const
 {
   const auto active = GetActiveOutputSnapshot();
+  if (MediaInfoO3B1SampleDue())
+    CLog::Log(LOGINFO,
+              "MEDIAINFO-O3B1 owner snapshot={} valid={} encoding={} "
+              "lifetime={} binding={} imageGen={} auth={}:{}:{}",
+              active.has_value(), active && active->IsValid(),
+              active && active->committedEncoding
+                  ? static_cast<int>(*active->committedEncoding) : -1,
+              active ? active->identity.outputLifetimeGeneration : 0,
+              active ? active->identity.bindingGeneration : 0,
+              active && active->identity.imageDescription
+                  ? active->identity.imageDescription->imageDescriptionMailboxRequestGeneration : 0,
+              active ? active->identity.authorization.identity.epoch : 0,
+              active ? active->identity.authorization.identity.sequence : 0,
+              active ? active->identity.authorization.identity.timelineGeneration : 0);
   if (!active || !active->IsValid())
     return std::nullopt;
 
@@ -1330,6 +1370,19 @@ CWinSystemWayland::GetVideoRealizedOutputObservation() const
           ? active->identity.imageDescription->imageDescriptionMailboxRequestGeneration
           : 0;
   observation.authorization = active->identity.authorization;
+  // Copy only the encoding proven by the active physical-output coordinator.
+  // RenderManager still rejects non-current frame/target authorizations.
+  observation.encoding = active->committedEncoding;
+  if (active->identity.IsSdrUnset() && active->committedEncoding ==
+          KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      active->sdrPhysicalCompletion && active->sdrPhysicalCompletion->IsValid())
+  {
+    const auto& proof = *active->sdrPhysicalCompletion;
+    observation.sdrPhysicalCompletion = KODI::VIDEO::VideoRealizedSdrPhysicalCompletion{
+        proof.ticketId, proof.surfaceMailboxRequestGeneration, proof.surfaceLifetimeToken,
+        proof.outputLifetimeGeneration, proof.bindingGeneration, proof.surface, proof.drawable,
+        proof.presentedTarget};
+  }
 
   return observation;
 }

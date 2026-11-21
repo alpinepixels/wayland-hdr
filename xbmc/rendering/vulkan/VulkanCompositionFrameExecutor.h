@@ -89,6 +89,8 @@ struct VulkanCompletedCompositionTarget
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
   std::optional<VulkanCompletedVideoTargetPublicationKey> videoPublicationKey{};
+  // Exact video render-input observation, not a physical-presentation acknowledgement.
+  std::optional<bool> qualifiedRpuRenderInputAttached{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -99,6 +101,7 @@ struct VulkanCompletedCompositionTarget
            producerDependency.Token() == producerCompletion &&
            producerCompletion.executionContext == executionContext &&
            signalEnvelope.IsAssociatedWith(view.identity.targetGeneration) &&
+           (!qualifiedRpuRenderInputAttached || (videoSourceIdentity && workTicket)) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
                             workTicket->source == *videoSourceIdentity)) &&
@@ -135,6 +138,8 @@ struct VulkanPendingCompositionTarget
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
   std::optional<VulkanCompletedVideoTargetPublicationKey> videoPublicationKey{};
+  // Exact video render-input observation, not a physical-presentation acknowledgement.
+  std::optional<bool> qualifiedRpuRenderInputAttached{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -144,6 +149,7 @@ struct VulkanPendingCompositionTarget
            producerDependency.IsValid() && producerDependency.Token() == producerCompletion &&
            producerCompletion.executionContext == executionContext &&
            signalEnvelope.IsAssociatedWith(view.identity.targetGeneration) &&
+           (!qualifiedRpuRenderInputAttached || (videoSourceIdentity && workTicket)) &&
            (videoSourceIdentity
                 ? videoSourceIdentity->IsPresentationAdmissible() && workTicket &&
                       workTicket->IsValid() && workTicket->source == *videoSourceIdentity
@@ -273,6 +279,7 @@ private:
   void ReleasePreIssue() noexcept;
   void ContainIssued() noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetView VideoReadView() const noexcept;
+  [[nodiscard]] std::optional<bool> QualifiedRpuInputForCurrentVideoRead() const noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus MarkVideoReadPending(
       const VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus ContainVideoRead() noexcept;
@@ -308,6 +315,8 @@ private:
   VulkanGuiTargetSlotIdentity m_guiIdentity;
   std::optional<VulkanGuiCurrentContentIdentity> m_guiContentIdentity;
   std::optional<VulkanCompositionAdmissionReject> m_lastAdmissionReject;
+  // Captured from the validated video read before it becomes GPU-pending.
+  std::optional<bool> m_submittedQualifiedRpuRenderInputAttached{};
   uint32_t m_recordCount{};
   uint32_t m_submissionCount{};
   uint32_t m_markerAttachmentCount{};

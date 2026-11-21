@@ -849,6 +849,44 @@ TEST(TestWaylandImageDescriptionPreparation,
 }
 
 TEST(TestWaylandImageDescriptionPreparation,
+     ActiveHdrEncodingRequiresMatchingCommittedPhysicalPreparation)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+
+  auto preparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  const auto resourceGeneration = preparation->GetSnapshot().preparedResourceGeneration;
+  const auto qualification = Qualification(resourceGeneration);
+  const auto command = HdrCommand(qualification.authorization, 31, 7);
+  const KODI::VIDEO::OutputImageDescriptionPreparationCommand physical{
+      command.authorization, command.policy.desiredOutput,
+      {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+       OutputColorRange::FULL, {}},
+      command.mailboxGeneration, command.qualificationGeneration, 1,
+      KODI::VIDEO::OutputImageDescriptionPreparationQualificationMode::DIRECT_OUTPUT_SIGNAL,
+      0, 1};
+  ASSERT_TRUE(physical.IsValid());
+  ASSERT_TRUE(coordinator.RecordReadyPhysicalPreparation(physical, resourceGeneration));
+
+  const auto lease = Reserve(coordinator, qualification);
+  auto transfer = preparation->TransferReadyForPromotion(preparation->GetSnapshot());
+  ASSERT_TRUE(transfer.IsTransferred());
+  ASSERT_EQ(coordinator.PublishProvisional(lease, *transfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  ASSERT_EQ(coordinator.CommitPromotion(ActiveSnapshot(qualification), qualification,
+                                        WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+
+  const auto active = coordinator.GetSnapshot();
+  ASSERT_TRUE(active && active->committedEncoding);
+  EXPECT_EQ(*active->committedEncoding, OutputSurfaceEncoding::PQ);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
      AuthoritativeCommitInstallsPhysicalAndLogicalStateBeforeRetiringPreviousLkg)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
@@ -885,6 +923,9 @@ TEST(TestWaylandImageDescriptionPreparation,
   ASSERT_TRUE(coordinator.GetSnapshot());
   EXPECT_EQ(coordinator.GetSnapshot()->identity.GetPreparedResourceGeneration(),
             secondQualification.preparedResourceGeneration);
+  // Synthetic promotions without a recorded physical description must not
+  // manufacture the output encoding from the active HDR state alone.
+  EXPECT_FALSE(coordinator.GetSnapshot()->committedEncoding.has_value());
   const auto oldLkgCleanup = coordinator.GetCleanupObservation(0);
   ASSERT_TRUE(oldLkgCleanup);
   EXPECT_EQ(oldLkgCleanup->preparedResourceGeneration,
@@ -1425,6 +1466,33 @@ TEST(TestWaylandImageDescriptionPreparation,
   EXPECT_TRUE(active->identity.IsSdrUnset());
   EXPECT_EQ(active->identity.surfaceMailboxRequestGeneration,
             desired.surfaceMailboxRequestGeneration);
+  ASSERT_TRUE(active->sdrPhysicalCompletion);
+  EXPECT_TRUE(active->sdrPhysicalCompletion->IsValid());
+  EXPECT_EQ(active->sdrPhysicalCompletion->ticketId, evidence.ticketId);
+  EXPECT_EQ(active->sdrPhysicalCompletion->surface, desired.surfaceIdentity);
+  EXPECT_EQ(active->sdrPhysicalCompletion->drawable, desired.drawable);
+  ASSERT_TRUE(active->sdrPhysicalCompletion->presentedTarget);
+  EXPECT_EQ(active->sdrPhysicalCompletion->presentedTarget->targetGeneration,
+            binding.targetGeneration);
+  ASSERT_TRUE(active->committedEncoding);
+  EXPECT_EQ(*active->committedEncoding, KODI::VIDEO::OutputSurfaceEncoding::SDR);
+}
+
+TEST(TestWaylandImageDescriptionPreparation, O3B5LogicalOnlySdrNeverHasPhysicalProof)
+{
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+  const auto desired = SdrQualification();
+  const WaylandAuthoritativeActiveOutputSnapshot logical{
+      MakeWaylandAuthoritativeSdrUnsetOutputIdentity(desired),
+      WaylandAuthoritativeActiveOutputState::SDR_UNSET_ACTIVE};
+  ASSERT_TRUE(coordinator.QualifySdrUnsetCandidate(desired));
+  ASSERT_EQ(coordinator.CommitSdrUnsetLogicalModel(
+                logical, desired, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS),
+            WaylandActiveOutputCommitStatus::INSTALLED);
+  const auto active = coordinator.GetSnapshot();
+  ASSERT_TRUE(active && active->IsValid());
+  EXPECT_FALSE(active->sdrPhysicalCompletion);
+  EXPECT_FALSE(active->committedEncoding);
 }
 
 TEST(TestWaylandImageDescriptionPreparation,

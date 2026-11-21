@@ -1843,6 +1843,10 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
       {
         m_hwFailedCount = 0;
+        // Only a completed hardware picture supplies decoder-route evidence.
+        pVideoPicture->decoderRoute = m_pHardware->Name() == "vaapi"
+                                          ? KODI::VIDEO::VideoDecoderRoute::VAAPI
+                                          : KODI::VIDEO::VideoDecoderRoute::OTHER_HARDWARE;
         return FinalizePictureForOutput(pVideoPicture);
       }
       else
@@ -1932,6 +1936,10 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
         if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
         {
           m_hwFailedCount = 0;
+          // Only a completed hardware picture supplies decoder-route evidence.
+          pVideoPicture->decoderRoute = m_pHardware->Name() == "vaapi"
+                                            ? KODI::VIDEO::VideoDecoderRoute::VAAPI
+                                            : KODI::VIDEO::VideoDecoderRoute::OTHER_HARDWARE;
           return FinalizePictureForOutput(pVideoPicture);
         }
         else
@@ -2125,6 +2133,10 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
       {
         m_hwFailedCount = 0;
+        // Only a completed hardware picture supplies decoder-route evidence.
+        pVideoPicture->decoderRoute = m_pHardware->Name() == "vaapi"
+                                          ? KODI::VIDEO::VideoDecoderRoute::VAAPI
+                                          : KODI::VIDEO::VideoDecoderRoute::OTHER_HARDWARE;
         return FinalizePictureForOutput(pVideoPicture);
       }
       else
@@ -2198,6 +2210,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
 
 bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
 {
+  pVideoPicture->decoderRoute = KODI::VIDEO::VideoDecoderRoute::UNKNOWN;
   pVideoPicture->vulkanDecodedPicture.reset();
   if (!GetPictureCommon(pVideoPicture))
     return false;
@@ -2233,6 +2246,8 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
                 m_hints.codec);
       return false;
     }
+    // Record success only after the opaque Vulkan frame was retained.
+    pVideoPicture->decoderRoute = KODI::VIDEO::VideoDecoderRoute::VULKAN_VIDEO;
 
     if (m_vulkanDecodeSession)
     {
@@ -2268,16 +2283,28 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
     pVideoPicture->videoBuffer->Release();
   pVideoPicture->videoBuffer = nullptr;
 
+  // SetRef() moves m_pFrame into the buffer and resets the source AVFrame.
+  // Retain its completed format for per-picture software decoder provenance.
+  const AVPixelFormat completedFrameFormat = static_cast<AVPixelFormat>(m_pFrame->format);
   CVideoBufferFFmpeg* buffer = dynamic_cast<CVideoBufferFFmpeg*>(m_videoBufferPool->Get());
   buffer->SetRef(m_pFrame);
   pVideoPicture->videoBuffer = buffer;
 
-  if (m_pFrame->format != AV_PIX_FMT_VULKAN && m_postProc && m_processInfo.GetVideoSettings().m_PostProcess)
+  if (completedFrameFormat != AV_PIX_FMT_VULKAN && m_postProc && m_processInfo.GetVideoSettings().m_PostProcess)
   {
     m_postProc->SetType(
         CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoPPFFmpegPostProc,
         false);
     m_postProc->Process(pVideoPicture);
+  }
+
+  if (pVideoPicture->decoderRoute == KODI::VIDEO::VideoDecoderRoute::UNKNOWN)
+  {
+    // A plain CPU FFmpeg frame is a software-decoded primary. Opaque and
+    // unrecognised hardware formats deliberately remain UNKNOWN.
+    const AVPixFmtDescriptor* format = av_pix_fmt_desc_get(completedFrameFormat);
+    if (format && (format->flags & AV_PIX_FMT_FLAG_HWACCEL) == 0)
+      pVideoPicture->decoderRoute = KODI::VIDEO::VideoDecoderRoute::SOFTWARE;
   }
 
   return true;

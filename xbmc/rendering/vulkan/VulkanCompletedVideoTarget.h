@@ -42,6 +42,9 @@ struct VulkanCompletedVideoTarget
   // Monotonic identity for this retained publication entry. It is deliberately
   // per-entry: publishing FIELD1 must not invalidate a still-retained FIELD0.
   uint64_t publicationIdentity{};
+  // Qualified libplacebo render-input observation; not physical presentation.
+  // nullopt means the producer had no trustworthy execution observation.
+  std::optional<bool> qualifiedRpuRenderInputAttached{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -281,6 +284,9 @@ struct VulkanCompletedVideoTargetView
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
   uint64_t publicationIdentity{};
+  // Qualified libplacebo render-input observation; not physical presentation.
+  // nullopt means the producer had no trustworthy execution observation.
+  std::optional<bool> qualifiedRpuRenderInputAttached{};
 
   [[nodiscard]] bool IsStructurallyValid() const noexcept
   {
@@ -317,6 +323,7 @@ struct VulkanCompletedVideoTargetView
           target.consumerLayout, target.executionContext, target.source, target.targetGeneration,
           target.imageGeneration, target.usage, target.color, target.referenceWhiteIsSdr,
           target.alphaOpaque, target.signalEnvelope, target.signalEnvelopePolicy,
-          target.workTicket, target.fieldOutputOperation, target.publicationIdentity};
+          target.workTicket, target.fieldOutputOperation, target.publicationIdentity,
+          target.qualifiedRpuRenderInputAttached};
 }
 } // namespace KODI::RENDERING::VULKAN

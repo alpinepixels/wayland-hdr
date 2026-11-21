@@ -322,7 +322,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
                                        candidate.workTicket,
                                        candidate.work.fieldRealization.outputOperation,
                                        candidate.work,
-                                       0};
+                                       0,
+                                       candidate.qualifiedRpuRenderInputAttached};
   if (!completed.IsStructurallyValid())
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
   if (m_nextPublicationIdentity == std::numeric_limits<uint64_t>::max())
@@ -445,7 +446,8 @@ VulkanCompletedVideoTargetPublicationStatus VulkanCompletedVideoTargetPublicatio
                                        candidate.workTicket,
                                        candidate.work.fieldRealization.outputOperation,
                                        candidate.work,
-                                       0};
+                                       0,
+                                       candidate.qualifiedRpuRenderInputAttached};
   if (!completed.IsStructurallyValid())
     return VulkanCompletedVideoTargetPublicationStatus::INVALID_CANDIDATE;
   if (m_nextPublicationIdentity == std::numeric_limits<uint64_t>::max())
@@ -969,7 +971,8 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
                                       candidate.workTicket,
                                       candidate.work.fieldRealization.outputOperation,
                                       candidate.work,
-                                      0};
+                                      0,
+                                      candidate.qualifiedRpuRenderInputAttached};
   if (!prepared.IsStructurallyValid())
   {
     static_cast<void>(targetLease.Cancel());

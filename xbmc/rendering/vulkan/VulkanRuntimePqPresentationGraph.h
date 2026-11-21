@@ -3,6 +3,7 @@
 #include "VulkanRuntimePqOutputGraph.h"
 #include "VulkanRuntimeWaylandTarget.h"
 #include "VulkanPqWaylandPresentationExecutor.h"
+#include "VulkanPqPresentationRpuEvidence.h"
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -86,6 +87,17 @@ public:
     return m_executor && m_executor->State() == VulkanWaylandPresentationStatus::PENDING
                ? m_executor->CompletedSource()
                : nullptr;
+  }
+  //! Exact immutable render-input evidence for an accepted native submission only.
+  //! This accessor does not claim compositor PRESENTED or update Media Info.
+  [[nodiscard]] std::optional<VulkanPqPresentationRpuEvidence>
+  SubmittedRpuEvidence() const noexcept
+  {
+    const auto* output = SubmittedOutput();
+    const auto& permit = ActivePermit();
+    return output && permit && permit->IsValid()
+               ? MakeVulkanPqPresentationRpuEvidence(*output, permit->feedbackId)
+               : std::nullopt;
   }
   [[nodiscard]] const VulkanCompletionToken* PendingCopyCompletionToken() const noexcept
   {

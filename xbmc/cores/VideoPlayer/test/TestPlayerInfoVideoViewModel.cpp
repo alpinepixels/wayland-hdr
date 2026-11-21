@@ -95,6 +95,154 @@ TEST(TestPlayerInfoVideoViewModel, InvalidSnapshotIsEmpty)
   EXPECT_TRUE(view.technical.empty());
 }
 
+TEST(TestPlayerInfoVideoViewModel, O2NativeVulkanIsExactPicturePipeline)
+{
+  auto presentation = CurrentPresentation();
+  presentation.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+  presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+  SetRendererExecution(presentation, std::nullopt);
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* pipeline = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  ASSERT_NE(pipeline, nullptr);
+  EXPECT_EQ(pipeline->value, "Vulkan / Vulkan Video");
+  const auto* processing = FindRow(view.normalOutput, PlayerInfoVideoField::PROCESSING);
+  ASSERT_NE(processing, nullptr);
+  EXPECT_EQ(processing->value, "libplacebo");
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::DECODE), nullptr);
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::RENDERER), nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, O2StandaloneOpenGLVAAPIAndSoftwareAreNotImports)
+{
+  auto presentation = CurrentPresentation();
+  presentation.decoderRoute = VideoDecoderRoute::VAAPI;
+  presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+  presentation.rendererCapabilities.selectedRendererId = "standalone-libplacebo";
+  SetRendererExecution(presentation, std::nullopt);
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* pipeline = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  ASSERT_NE(pipeline, nullptr);
+  EXPECT_EQ(pipeline->value, "OpenGL / VAAPI");
+
+  // Even if the imported texture is VAAPI, a SOFTWARE decoder remains SOFTWARE.
+  presentation.decoderRoute = VideoDecoderRoute::SOFTWARE;
+  presentation.importedRepresentation = ImportedRepresentation();
+  const auto software = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* softwarePipeline = FindRow(software.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  ASSERT_NE(softwarePipeline, nullptr);
+  EXPECT_EQ(softwarePipeline->value, "OpenGL / Software");
+}
+
+TEST(TestPlayerInfoVideoViewModel, O2MismatchedRendererOrUnknownDecoderIsNotReported)
+{
+  auto presentation = CurrentPresentation();
+  presentation.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+  presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+  SetRendererExecution(presentation, std::nullopt);
+
+  auto stale = presentation;
+  stale.rendererCapabilities.rendererExecutionGeneration = 8;
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{stale}).normalOutput,
+                    PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{stale}).normalOutput,
+                    PlayerInfoVideoField::PROCESSING), nullptr);
+
+  auto unknownRoute = presentation;
+  unknownRoute.decoderRoute = VideoDecoderRoute::UNKNOWN;
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{unknownRoute}).normalOutput,
+                    PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+
+  auto missing = presentation;
+  missing.rendererCapabilities.selectedRendererId.reset();
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{missing}).normalOutput,
+                    PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+
+  auto unknownFactory = presentation;
+  unknownFactory.rendererCapabilities.selectedRendererId = "not-a-qualified-renderer";
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{unknownFactory}).normalOutput,
+                    PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+
+  auto nonCurrent = presentation;
+  nonCurrent.current = false;
+  EXPECT_TRUE(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{nonCurrent}).normalOutput.empty());
+}
+
+TEST(TestPlayerInfoVideoViewModel, O2D2SdrWithoutFrameWitnessReportsIndependentFacts)
+{
+  auto presentation = CurrentPresentation();
+  presentation.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+  presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+  presentation.workTicket.reset();
+  presentation.rendererExecution.reset();
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* pipeline = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  const auto* processing = FindRow(view.normalOutput, PlayerInfoVideoField::PROCESSING);
+
+  ASSERT_NE(pipeline, nullptr);
+  ASSERT_NE(processing, nullptr);
+  EXPECT_EQ(pipeline->value, "Vulkan Video (picture) • Vulkan (configured)");
+  EXPECT_EQ(processing->value, "libplacebo (configured)");
+}
+
+TEST(TestPlayerInfoVideoViewModel, O2D2IncompleteConfigurationFailsClosed)
+{
+  auto presentation = CurrentPresentation();
+  presentation.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+  presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+  presentation.workTicket.reset();
+  presentation.rendererExecution.reset();
+
+  auto missingId = presentation;
+  missingId.rendererCapabilities.selectedRendererId.reset();
+  auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{missingId});
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::PROCESSING), nullptr);
+
+  auto missingGeneration = presentation;
+  missingGeneration.rendererCapabilities.rendererExecutionGeneration = 0;
+  view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{missingGeneration});
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::PROCESSING), nullptr);
+
+  auto unknownDecoder = presentation;
+  unknownDecoder.decoderRoute = VideoDecoderRoute::UNKNOWN;
+  view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{unknownDecoder});
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+  EXPECT_NE(FindRow(view.normalOutput, PlayerInfoVideoField::PROCESSING), nullptr);
+
+  auto unknownFactory = presentation;
+  unknownFactory.rendererCapabilities.selectedRendererId = "unqualified";
+  view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{unknownFactory});
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+  EXPECT_EQ(FindRow(view.normalOutput, PlayerInfoVideoField::PROCESSING), nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, O2D2MismatchedExecutionCannotUseConfigurationFallback)
+{
+  auto presentation = CurrentPresentation();
+  presentation.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+  presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+  SetRendererExecution(presentation, std::nullopt);
+
+  const auto exact = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* pipeline = FindRow(exact.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  ASSERT_NE(pipeline, nullptr);
+  EXPECT_EQ(pipeline->value, "Vulkan / Vulkan Video");
+
+  // An existing but mismatched frame result must not be relabelled as
+  // configuration-only evidence.
+  presentation.rendererCapabilities.rendererExecutionGeneration = 8;
+  const auto stale = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  EXPECT_EQ(FindRow(stale.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+  EXPECT_EQ(FindRow(stale.normalOutput, PlayerInfoVideoField::PROCESSING), nullptr);
+}
+
 TEST(TestPlayerInfoVideoViewModel, SdrSourceHasNoHdrSections)
 {
   auto presentation = CurrentPresentation();
@@ -393,7 +541,9 @@ TEST(TestPlayerInfoVideoViewModel, ToneAndPeakPolicyDoNotClaimExecution)
   active.colorPolicy.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
   active.colorPolicy.peakDetectionEligible = true;
   const auto activeView = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{active});
-  EXPECT_EQ(FindRow(activeView.normalOutput, PlayerInfoVideoField::TONE_MAPPING), nullptr);
+  const auto* activeTone = FindRow(activeView.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
+  ASSERT_NE(activeTone, nullptr);
+  EXPECT_EQ(activeTone->state, PlayerInfoVideoValueState::UNVERIFIED);
   EXPECT_EQ(FindTechnicalRow(activeView, PlayerInfoVideoSection::VIDEO_PROCESSING,
                              PlayerInfoVideoField::TONE_MAPPING),
             nullptr);
@@ -421,7 +571,9 @@ TEST(TestPlayerInfoVideoViewModel, ToneAndPeakPolicyDoNotClaimExecution)
 
   const auto unknownView =
       BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{CurrentPresentation()});
-  EXPECT_EQ(FindRow(unknownView.normalOutput, PlayerInfoVideoField::TONE_MAPPING), nullptr);
+  const auto* unknownTone = FindRow(unknownView.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
+  ASSERT_NE(unknownTone, nullptr);
+  EXPECT_EQ(unknownTone->state, PlayerInfoVideoValueState::UNVERIFIED);
 }
 
 TEST(TestPlayerInfoVideoViewModel, ResolvedChromaLocationIsPublishedInTechnicalSource)
@@ -646,7 +798,7 @@ TEST(TestPlayerInfoVideoViewModel, NormalCodecUsesStandardDesignationMappings)
             "future-codec future-profile");
 }
 
-TEST(TestPlayerInfoVideoViewModel, NormalSourceOrdersStructureAfterFormat)
+TEST(TestPlayerInfoVideoViewModel, NormalSourceOrdersMetadataAfterFormat)
 {
   auto presentation = CurrentPresentation();
   presentation.source.color.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_7;
@@ -669,11 +821,13 @@ TEST(TestPlayerInfoVideoViewModel, NormalSourceOrdersStructureAfterFormat)
 
   ASSERT_GE(view.normalSource.size(), 3U);
   EXPECT_EQ(view.normalSource[0].field, PlayerInfoVideoField::FORMAT);
-  EXPECT_EQ(view.normalSource[1].field, PlayerInfoVideoField::STRUCTURE);
-  EXPECT_EQ(view.normalSource[1].value, "BL + EL + RPU");
+  EXPECT_EQ(view.normalSource[1].field, PlayerInfoVideoField::METADATA);
+  EXPECT_EQ(view.normalSource[1].value, "RPU • HDR static metadata");
   EXPECT_EQ(view.normalSource[2].field, PlayerInfoVideoField::CODEC);
-  EXPECT_EQ(FindRow(view.normalSource, PlayerInfoVideoField::METADATA)->value,
-            "RPU • HDR static metadata");
+  const auto* structure = FindTechnicalRow(view, PlayerInfoVideoSection::HDR,
+                                           PlayerInfoVideoField::STRUCTURE);
+  ASSERT_NE(structure, nullptr);
+  EXPECT_EQ(structure->value, "BL + EL (FEL) + RPU");
 }
 
 TEST(TestPlayerInfoVideoViewModel, DisplayAndPlaybackRemainAbsentWithoutAuthority)
@@ -705,4 +859,97 @@ TEST(TestPlayerInfoVideoViewModel, OrderingAndResolutionAreStable)
   EXPECT_EQ(first.normalSource[1].field, PlayerInfoVideoField::CODEC);
   for (std::size_t index = 0; index < first.technical.size(); ++index)
     EXPECT_EQ(first.technical[index].section, second.technical[index].section);
+}
+
+TEST(TestPlayerInfoVideoViewModel, E3RpuExecutionIsUnknownWithoutExactPresentedTicket)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.dolbyVision.emplace();
+  presentation.realizedOutput = RealizedOutput(OutputSurfaceEncoding::PQ);
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* row = FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                                     PlayerInfoVideoField::RPU_PROCESSING);
+  ASSERT_NE(row, nullptr);
+  EXPECT_EQ(row->value, "Unknown");
+}
+
+TEST(TestPlayerInfoVideoViewModel, E3UncorrelatedRpuDoesNotClaimAttachment)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.dolbyVision.emplace();
+  presentation.realizedOutput = RealizedOutput(OutputSurfaceEncoding::PQ);
+  VideoPresentedRpuExecutionObservation witness;
+  witness.source = {8, 9, 10};
+  presentation.realizedOutput->presentedRpuExecution = witness;
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* row = FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                                     PlayerInfoVideoField::RPU_PROCESSING);
+  ASSERT_NE(row, nullptr);
+  EXPECT_EQ(row->value, "Unknown");
+}
+
+// E5: a physically presented witness is latched to its playback timeline, not
+// invalidated whenever the video scheduler moves to the next picture.
+TEST(TestPlayerInfoVideoViewModel, E5PresentedRpuSurvivesSchedulerAdvance)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.dolbyVision.emplace();
+  presentation.realizedOutput = RealizedOutput(OutputSurfaceEncoding::PQ);
+  VideoPresentedRpuExecutionObservation witnessed;
+  witnessed.source = presentation.identity;
+  witnessed.workTicket.identity = {1, 1};
+  witnessed.workTicket.source = witnessed.source;
+  witnessed.workTicket.handle = presentation.handle;
+  witnessed.workTicket.timelineGeneration = witnessed.source.timelineGeneration;
+  witnessed.workTicket.schedulerLifecycleGeneration = 1;
+  witnessed.workTicket.rendererLifecycleGeneration = 1;
+  witnessed.workTicket.rendererExecutionGeneration = 1;
+  witnessed.workTicket.runtimeOwnerIdentity = 1;
+  witnessed.workTicket.runtimeGeneration = 1;
+  witnessed.workTicket.executionContextGeneration = 1;
+  witnessed.workTicket.presentationTargetGeneration = 1;
+  witnessed.workTicket.presentationTargetIdentity = {
+      {1}, {1},
+      {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+       OutputColorTransfer::PQ, OutputColorRange::FULL, OutputEncoding::PQ_BT2020},
+      {PresentationTargetComponentModel::RGB,
+       PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN}};
+  witnessed.workTicket.outputPolicyAuthorityIdentity = 1;
+  witnessed.workTicket.outputPolicyGeneration = 1;
+  witnessed.workTicket.rendererPolicyGeneration = 1;
+  witnessed.workTicket.displayPolicyGeneration = 1;
+  witnessed.workTicket.settingsPolicyGeneration = 1;
+  ASSERT_TRUE(witnessed.IsValid());
+  witnessed.qualifiedRpuRenderInputAttached = true;
+  presentation.realizedOutput->presentedRpuExecution = witnessed;
+
+  auto value = [](const VideoPresentationInfo& info) {
+    const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{info});
+    const auto* row = FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                                       PlayerInfoVideoField::RPU_PROCESSING);
+    return row ? row->value : std::string{};
+  };
+  EXPECT_EQ(value(presentation), "Verified");
+  ++presentation.identity.sequence;
+  EXPECT_EQ(value(presentation), "Verified");
+  presentation.realizedOutput->presentedRpuExecution->qualifiedRpuRenderInputAttached = false;
+  EXPECT_EQ(value(presentation), "Not applied");
+  presentation.realizedOutput->presentedRpuExecution->qualifiedRpuRenderInputAttached.reset();
+  EXPECT_EQ(value(presentation), "Unknown");
+}
+
+TEST(TestPlayerInfoVideoViewModel, E5PresentedRpuInvalidatesOnSessionAndOutputChange)
+{
+  auto output = RealizedOutput(OutputSurfaceEncoding::PQ);
+  VideoPresentedRpuExecutionObservation witnessed;
+  witnessed.source = {8, 9, 10};
+  // Invalid witness never becomes a reportable positive, even within a timeline.
+  witnessed.qualifiedRpuRenderInputAttached = true;
+  output.presentedRpuExecution = witnessed;
+  EXPECT_FALSE(ExactPresentedRpuInputForMediaInfo(output, {8, 9, 11}, std::nullopt));
+  output.encoding = OutputSurfaceEncoding::SDR;
+  EXPECT_FALSE(ExactPresentedRpuInputForMediaInfo(output, {8, 9, 11}, std::nullopt));
+  output.status = VideoRealizedOutputStatus::UNKNOWN;
+  EXPECT_FALSE(ExactPresentedRpuInputForMediaInfo(output, {8, 9, 11}, std::nullopt));
 }

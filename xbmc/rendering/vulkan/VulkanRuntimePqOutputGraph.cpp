@@ -444,7 +444,9 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecuteCompositi
   VulkanPqOutputRequest request{std::move(source.lease), source.view, source.signalEnvelope,
                                transform, outputTransformGeneration, descriptor->Binding(),
                                source.videoSourceIdentity, source.workTicket, {},
-                               source.guiContentIdentity, source.fieldOutputOperation};
+                               source.guiContentIdentity, source.fieldOutputOperation,
+                               source.videoPublicationKey,
+                               source.qualifiedRpuRenderInputAttached};
   KODI::UTILS::FlightVideoSpan executorSpan{
       KODI::UTILS::FlightVideoStage::PQ_EXECUTOR_EXECUTE, traceIdentity};
   const auto status = m_executor->Execute(std::move(request));
@@ -590,7 +592,9 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
                                 outputTransformGeneration, descriptor->Binding(),
                                 source.videoSourceIdentity, source.workTicket,
                                 std::move(readLease), source.guiContentIdentity,
-                                source.fieldOutputOperation};
+                                source.fieldOutputOperation,
+                                source.videoPublicationKey,
+                                source.qualifiedRpuRenderInputAttached};
   const auto status = m_executor->Execute(std::move(request));
   m_lastPendingExecutorStatus = status;
   if (status != VulkanPqOutputExecutorStatus::SUCCESS)

@@ -35,6 +35,7 @@ enum class PlayerInfoVideoField
   STRUCTURE,
   METADATA,
   DECODE,
+  VIDEO_PIPELINE,
   CONTAINER,
   PROFILE,
   LEVEL,
@@ -76,6 +77,8 @@ enum class PlayerInfoVideoField
   TARGET_TRANSFER,
   TARGET_PRIMARIES,
   VIDEO_OUTPUT,
+  FEL_VERIFICATION,
+  RPU_PROCESSING,
 };
 
 enum class PlayerInfoVideoValueState
@@ -85,6 +88,7 @@ enum class PlayerInfoVideoValueState
   ACTIVE,
   DISABLED,
   NOT_REQUIRED,
+  UNVERIFIED,
 };
 
 struct PlayerInfoVideoRow

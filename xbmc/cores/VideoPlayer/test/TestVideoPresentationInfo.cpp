@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoPresentationInfo.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoSettingsCapabilities.h"
 
 #include <gtest/gtest.h>
@@ -38,6 +39,52 @@ CurrentOutputAuthorizationCommand MakeObservationCommand()
   return command;
 }
 } // unnamed namespace
+
+TEST(TestVideoPresentationInfo, DecoderProvenanceDefaultsUnknown)
+{
+  VideoPicture picture;
+  VideoPresentationInfo presentation;
+  EXPECT_EQ(picture.decoderRoute, VideoDecoderRoute::UNKNOWN);
+  EXPECT_EQ(presentation.decoderRoute, VideoDecoderRoute::UNKNOWN);
+}
+
+TEST(TestVideoPresentationInfo, DecoderProvenanceSurvivesDelayedPictureCopies)
+{
+  // PendingPrimaryContributorQueue retains and releases primary pictures
+  // through the same CopyRef method. A decoder reopen may occur in between.
+  VideoPicture decoded;
+  decoded.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  VideoPicture pending;
+  pending.CopyRef(decoded);
+  decoded.Reset();
+  decoded.decoderRoute = VideoDecoderRoute::SOFTWARE;
+
+  VideoPicture released;
+  released.CopyRef(pending);
+  EXPECT_EQ(released.decoderRoute, VideoDecoderRoute::VULKAN_VIDEO);
+  EXPECT_EQ(decoded.decoderRoute, VideoDecoderRoute::SOFTWARE);
+  pending.Reset();
+  EXPECT_EQ(pending.decoderRoute, VideoDecoderRoute::UNKNOWN);
+  EXPECT_EQ(released.decoderRoute, VideoDecoderRoute::VULKAN_VIDEO);
+}
+
+TEST(TestVideoPresentationInfo, DecoderProvenanceCopiesAndResetsWithoutResourceOwnership)
+{
+  VideoPicture original;
+  original.decoderRoute = VideoDecoderRoute::VAAPI;
+  VideoPicture params;
+  params.SetParams(original);
+  EXPECT_EQ(params.decoderRoute, VideoDecoderRoute::VAAPI);
+  params.ResetFrameMetadata();
+  EXPECT_EQ(params.decoderRoute, VideoDecoderRoute::UNKNOWN);
+
+  VideoPresentationInfo snapshot;
+  snapshot.decoderRoute = original.decoderRoute;
+  const VideoPresentationInfo retained = snapshot;
+  EXPECT_EQ(retained.decoderRoute, VideoDecoderRoute::VAAPI);
+  snapshot.decoderRoute = VideoDecoderRoute::OTHER_HARDWARE;
+  EXPECT_EQ(retained.decoderRoute, VideoDecoderRoute::VAAPI);
+}
 
 TEST(TestVideoPresentationInfo, DefaultApplicabilityIsConservative)
 {
@@ -146,6 +193,248 @@ TEST(TestVideoPresentationInfo, RealizedOutputRetainsCompleteActiveAuthorization
   EXPECT_EQ(observation.authorization.rendererGeneration, 11U);
   EXPECT_EQ(observation.authorization.displayGeneration, 13U);
   EXPECT_EQ(observation.authorization.settingsGeneration, 17U);
+}
+
+// Pure O3B.3 reporting predicate regressions. These never exercise the
+// presentation authorizer or qualify pixels merely because an output is active.
+namespace
+{
+PresentationTargetUseCorrelation PhysicalOutputTarget(uint64_t surface = 1,
+                                                     uint64_t drawable = 3,
+                                                     uint64_t generation = 4)
+{
+  const auto identity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{surface},
+      KODI::WINDOWING::PresentationDrawableGeneration{drawable},
+      {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+       OutputColorRange::FULL, OutputEncoding::PQ_BT2020},
+      {PresentationTargetComponentModel::RGB,
+       PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
+  return {{generation}, *identity};
+}
+
+struct MediaInfoPhysicalFixture
+{
+  PresentationTargetUseCorrelation active{PhysicalOutputTarget()};
+  VideoPictureIdentity picture{2, 107, 3};
+  OutputPresentationAuthorization command{
+      OutputAuthorizationOwner::PRESENTATION, {2, 2, 3}, {1, 7}, 11, 13, 17, active};
+  VideoRealizedOutputObservation physical;
+
+  MediaInfoPhysicalFixture()
+  {
+    physical.status = VideoRealizedOutputStatus::ACTIVE;
+    physical.encoding = OutputSurfaceEncoding::PQ;
+    physical.outputLifetimeGeneration = 1;
+    physical.bindingGeneration = 1;
+    physical.imageDescriptionGeneration = 1;
+    physical.authorization = command;
+  }
+
+  bool Accepts() const
+  {
+    return IsActivePhysicalOutputEncodingForMediaInfo(physical, command, active, picture,
+                                                     11, 13, 17);
+  }
+};
+} // namespace
+
+TEST(TestVideoPresentationInfo, O3B3ActivePhysicalEncodingOutlivesActivationPicture)
+{
+  const MediaInfoPhysicalFixture fixture;
+  ASSERT_TRUE(fixture.active.IsValid());
+  ASSERT_TRUE(fixture.command.IsValid());
+  // No current-picture targetUse is passed or reconstructed by this predicate.
+  EXPECT_TRUE(fixture.Accepts());
+}
+
+TEST(TestVideoPresentationInfo, O3B3StaleOrRetiredTargetCannotReportEncoding)
+{
+  MediaInfoPhysicalFixture fixture;
+  fixture.active = PhysicalOutputTarget(1, 3, 5);
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.active = PhysicalOutputTarget(1, 3, 4);
+  EXPECT_TRUE(fixture.Accepts());
+  fixture.active = PhysicalOutputTarget(2, 3, 4);
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.active = PhysicalOutputTarget(1, 4, 4);
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.active = PhysicalOutputTarget();
+  EXPECT_TRUE(fixture.Accepts());
+  fixture.active = {};
+  EXPECT_FALSE(fixture.Accepts());
+}
+
+TEST(TestVideoPresentationInfo, O3B3RequiresCommittedPhysicalLifetimeAndEncoding)
+{
+  MediaInfoPhysicalFixture fixture;
+  fixture.physical.status = VideoRealizedOutputStatus::UNCORRELATED;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.physical.status = VideoRealizedOutputStatus::ACTIVE;
+  fixture.physical.encoding.reset();
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.physical.encoding = OutputSurfaceEncoding::SDR;
+  EXPECT_FALSE(fixture.Accepts()); // Active target is still PQ.
+  fixture.physical.encoding = OutputSurfaceEncoding::PQ;
+  fixture.physical.imageDescriptionGeneration = 0;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.physical.imageDescriptionGeneration = 1;
+  fixture.physical.outputLifetimeGeneration = 0;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.physical.outputLifetimeGeneration = 1;
+  fixture.physical.bindingGeneration = 0;
+  EXPECT_FALSE(fixture.Accepts());
+}
+
+TEST(TestVideoPresentationInfo, O3B3OldPlaybackAndPolicyGenerationsFailClosed)
+{
+  MediaInfoPhysicalFixture fixture;
+  fixture.picture = {3, 107, 3};
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.picture = {2, 107, 4};
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.picture = {2, 1, 3};
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.picture = {2, 107, 3};
+  fixture.command.settingsGeneration++;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.command.settingsGeneration--;
+  fixture.physical.authorization.displayGeneration++;
+  EXPECT_FALSE(fixture.Accepts());
+}
+
+TEST(TestVideoPresentationInfo, O3B3MissingCommandTargetCannotClaimEncoding)
+{
+  MediaInfoPhysicalFixture fixture;
+  fixture.command.targetUse.reset();
+  EXPECT_FALSE(fixture.Accepts());
+  fixture.command.targetUse = fixture.active;
+  fixture.physical.authorization.targetUse.reset();
+  EXPECT_FALSE(fixture.Accepts());
+}
+
+namespace
+{
+PresentationTargetUseCorrelation PhysicalSdrTarget(uint64_t surface = 601,
+                                                   uint64_t drawable = 701,
+                                                   uint64_t generation = 905)
+{
+  const auto identity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{surface},
+      KODI::WINDOWING::PresentationDrawableGeneration{drawable},
+      {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+       OutputColorRange::FULL, OutputEncoding::SDR_BT709},
+      {PresentationTargetComponentModel::RGB,
+       PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN});
+  return {{generation}, *identity};
+}
+
+struct MediaInfoSdrFixture
+{
+  PresentationTargetUseCorrelation active{PhysicalSdrTarget()};
+  VideoPictureIdentity picture{1, 107, 3};
+  OutputPresentationAuthorization command{
+      OutputAuthorizationOwner::PRESENTATION, {1, 2, 3}, {1, 4}, 5, 6, 7, std::nullopt};
+  VideoRealizedOutputObservation physical;
+
+  MediaInfoSdrFixture()
+  {
+    physical.status = VideoRealizedOutputStatus::ACTIVE;
+    physical.encoding = OutputSurfaceEncoding::SDR;
+    physical.outputLifetimeGeneration = 401;
+    physical.bindingGeneration = 501;
+    physical.authorization = command;
+    physical.sdrPhysicalCompletion = VideoRealizedSdrPhysicalCompletion{
+        901, 101, 301, 401, 501, active.targetIdentity.surface,
+        active.targetIdentity.drawable, active};
+  }
+
+  bool Accepts() const
+  {
+    return IsActivePhysicalSdrOutputForMediaInfo(physical, command, active, picture, 5, 6, 7);
+  }
+};
+} // namespace
+
+TEST(TestVideoPresentationInfo, O3B5CompletedSdrIsReportableWithoutActivationTargetUse)
+{
+  MediaInfoSdrFixture fixture;
+  ASSERT_FALSE(fixture.command.targetUse);
+  ASSERT_FALSE(fixture.physical.authorization.targetUse);
+  EXPECT_TRUE(fixture.Accepts());
+}
+
+TEST(TestVideoPresentationInfo, O3B5SdrRequiresPhysicalCompletionAndPresentedTarget)
+{
+  MediaInfoSdrFixture fixture;
+  fixture.physical.sdrPhysicalCompletion.reset();
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.physical.sdrPhysicalCompletion->ticketId = 0;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.physical.sdrPhysicalCompletion->presentedTarget.reset();
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.physical.sdrPhysicalCompletion->presentedTarget = PhysicalSdrTarget(601, 701, 906);
+  EXPECT_FALSE(fixture.Accepts());
+}
+
+TEST(TestVideoPresentationInfo, O3B5SdrRejectsTargetAndLifetimeReplacement)
+{
+  MediaInfoSdrFixture fixture;
+  fixture.active = PhysicalSdrTarget(602);
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.active = PhysicalSdrTarget(601, 702);
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.active = PhysicalSdrTarget(601, 701, 906);
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.physical.outputLifetimeGeneration++;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.physical.bindingGeneration++;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.physical.imageDescriptionGeneration = 1;
+  EXPECT_FALSE(fixture.Accepts());
+}
+
+TEST(TestVideoPresentationInfo, O3B5SdrRejectsOldPlaybackAndPolicy)
+{
+  MediaInfoSdrFixture fixture;
+  fixture.picture.epoch++;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.picture.timelineGeneration++;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.picture.sequence = 1;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.command.rendererGeneration++;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.physical.authorization.settingsGeneration++;
+  EXPECT_FALSE(fixture.Accepts());
+}
+
+TEST(TestVideoPresentationInfo, O3B5SdrDoesNotInferSdrFromSourceOrDesiredPolicy)
+{
+  MediaInfoSdrFixture fixture;
+  fixture.physical.encoding = OutputSurfaceEncoding::PQ;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.physical.status = VideoRealizedOutputStatus::UNCORRELATED;
+  EXPECT_FALSE(fixture.Accepts());
+  fixture = MediaInfoSdrFixture{};
+  fixture.command.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  fixture.physical.authorization.owner = OutputAuthorizationOwner::SYSTEM_NEUTRAL;
+  EXPECT_FALSE(fixture.Accepts());
 }
 
 TEST(TestVideoPresentationInfo, ImportedRepresentationPreservesExactNeutralFacts)

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "VideoColorPolicy.h"
+#include "VideoDecoderRoute.h"
 #include "VideoPresentationGeometry.h"
 #include "VideoExecutionScanState.h"
 #include "ImportedVideoRepresentation.h"
@@ -62,6 +63,10 @@ struct RendererPresentationCapabilities
   // semantic generation held inside colorCapabilities.
   uint64_t rendererExecutionGeneration{0};
   std::optional<int> activeRenderMethod;
+  // Exact factory ID of the successfully configured renderer for this execution
+  // lifetime. This is not the requested renderer setting or graphics API.
+  // It remains absent for PreInit, failed and stale configuration transactions.
+  std::optional<std::string> selectedRendererId;
   // Colour capability authority is published independently by the colour
   // policy snapshot owner and is joined only when its generation matches the
   // exact current frame.
@@ -138,6 +143,9 @@ struct VideoPresentationInfo
   std::optional<VideoFieldExecutionSample> selectedFieldSample;
   std::optional<VideoPresentationPermit> presentationPermit{};
   uint64_t sourcePacketSequence{0};
+  // Provenance of this exact current primary picture; independent of the
+  // latest codec state and of the graphics renderer's selected factory ID.
+  VideoDecoderRoute decoderRoute{VideoDecoderRoute::UNKNOWN};
   // Player-owned exact snapshot of the streams which can be selected.
   std::optional<unsigned int> selectableVideoStreamCount;
 

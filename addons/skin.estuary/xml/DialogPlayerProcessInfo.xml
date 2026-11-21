@@ -22,21 +22,21 @@
 			</control>
 			<control type="group">
 				<left>50</left>
-				<top>-204</top>
+				<top>-218</top>
 				<width>885</width>
-				<height>266</height>
+				<height>282</height>
 				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5552)</visible>
 				<control type="label">
 					<width>885</width>
 					<height>42</height>
-					<label>$LOCALIZE[16047]</label>
+					<label>$LOCALIZE[39239]</label>
 					<font>font14</font>
 					<textcolor>button_focus</textcolor>
 				</control>
 				<control type="list" id="5561">
 					<top>42</top>
 					<width>885</width>
-					<height>224</height>
+					<height>240</height>
 					<orientation>vertical</orientation>
 					<itemlayout width="885" height="32">
 						<control type="label">
@@ -51,6 +51,8 @@
 							<height>32</height>
 							<align>right</align>
 							<label>$INFO[ListItem.Label2]</label>
+							<scroll>true</scroll>
+							<scrollspeed>40</scrollspeed>
 							<font>font14</font>
 						</control>
 					</itemlayout>
@@ -67,6 +69,8 @@
 							<height>32</height>
 							<align>right</align>
 							<label>$INFO[ListItem.Label2]</label>
+							<scroll>true</scroll>
+							<scrollspeed>40</scrollspeed>
 							<font>font14</font>
 						</control>
 					</focusedlayout>
@@ -74,9 +78,9 @@
 			</control>
 			<control type="group">
 				<left>985</left>
-				<top>-204</top>
+				<top>-218</top>
 				<width>885</width>
-				<height>266</height>
+				<height>282</height>
 				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5552)</visible>
 				<control type="label">
 					<width>885</width>
@@ -88,7 +92,7 @@
 				<control type="list" id="5562">
 					<top>42</top>
 					<width>885</width>
-					<height>224</height>
+					<height>240</height>
 					<orientation>vertical</orientation>
 					<itemlayout width="885" height="32">
 						<control type="label">
@@ -103,6 +107,8 @@
 							<height>32</height>
 							<align>right</align>
 							<label>$INFO[ListItem.Label2]</label>
+							<scroll>true</scroll>
+							<scrollspeed>40</scrollspeed>
 							<font>font14</font>
 						</control>
 					</itemlayout>
@@ -119,6 +125,8 @@
 							<height>32</height>
 							<align>right</align>
 							<label>$INFO[ListItem.Label2]</label>
+							<scroll>true</scroll>
+							<scrollspeed>40</scrollspeed>
 							<font>font14</font>
 						</control>
 					</focusedlayout>
@@ -133,7 +141,7 @@
 				<control type="label">
 					<width>885</width>
 					<height>42</height>
-					<label>$LOCALIZE[16047]</label>
+					<label>$LOCALIZE[39239]</label>
 					<font>font14</font>
 					<textcolor>button_focus</textcolor>
 				</control>
@@ -155,6 +163,8 @@
 							<height>32</height>
 							<align>right</align>
 							<label>$INFO[ListItem.Label2]</label>
+							<scroll>true</scroll>
+							<scrollspeed>40</scrollspeed>
 							<font>font14</font>
 						</control>
 					</itemlayout>
@@ -171,6 +181,8 @@
 							<height>32</height>
 							<align>right</align>
 							<label>$INFO[ListItem.Label2]</label>
+							<scroll>true</scroll>
+							<scrollspeed>40</scrollspeed>
 							<font>font14</font>
 						</control>
 					</focusedlayout>
@@ -207,6 +219,8 @@
 							<height>32</height>
 							<align>right</align>
 							<label>$INFO[ListItem.Label2]</label>
+							<scroll>true</scroll>
+							<scrollspeed>40</scrollspeed>
 							<font>font14</font>
 						</control>
 					</itemlayout>
@@ -223,6 +237,8 @@
 							<height>32</height>
 							<align>right</align>
 							<label>$INFO[ListItem.Label2]</label>
+							<scroll>true</scroll>
+							<scrollspeed>40</scrollspeed>
 							<font>font14</font>
 						</control>
 					</focusedlayout>
@@ -486,6 +502,8 @@
 						<width>675</width>
 						<height>20</height>
 						<label>$INFO[ListItem.Label2]</label>
+						<scroll>true</scroll>
+						<scrollspeed>40</scrollspeed>
 						<font>font_technical</font>
 						<textcolor>white</textcolor>
 						<shadowcolor>black</shadowcolor>
@@ -516,6 +534,8 @@
 						<width>675</width>
 						<height>20</height>
 						<label>$INFO[ListItem.Label2]</label>
+						<scroll>true</scroll>
+						<scrollspeed>40</scrollspeed>
 						<font>font_technical</font>
 						<textcolor>white</textcolor>
 						<shadowcolor>black</shadowcolor>

@@ -178,6 +178,7 @@ struct VulkanCompletedVideoTargetCandidate
   KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity signalEnvelopePolicy;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
+  std::optional<bool> qualifiedRpuRenderInputAttached{};
 };
 
 /*! Producer-side semantic CURRENT publication over an isolated-pool target. */

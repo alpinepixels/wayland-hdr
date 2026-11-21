@@ -7,6 +7,7 @@
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
 #include "rendering/vulkan/VulkanPqSurfaceActivation.h"
+#include "rendering/vulkan/VulkanPqPresentationRpuFeedbackJoin.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "windowing/wayland/PresentationFeedbackTiming.h"
 #include "windowing/wayland/WinSystemWayland.h"
@@ -89,6 +90,8 @@ public:
   ~CWinSystemWaylandVulkan() noexcept override;
 
   bool MessagePump() override;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
+  GetVideoRealizedOutputObservation() const override;
   //! Source-verified Gamescope report + exact owned Vulkan surface; read-only.
   //! Stage 2D must still independently revalidate before swapchain/presentation actions.
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanGamescopePqAuthorityDecision
@@ -626,6 +629,12 @@ private:
   //! Owner thread: the release delay computed by the latest latch-window hold.
   int64_t m_latchWindowReleaseDelayNs{0};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
+  // Owner-thread-only evidence; not a second output or presentation owner.
+  // The owner writes on its presentation thread; Media Info may read on another.
+  mutable std::mutex m_pqRpuObservationMutex;
+  KODI::RENDERING::VULKAN::VulkanPqPresentationRpuFeedbackJoin m_pqRpuFeedbackJoin;
+  std::optional<KODI::RENDERING::VULKAN::VulkanPqPresentationRpuFeedbackJoin::Presented>
+      m_lastPresentedPqRpuEvidence;
   KODI::CSignalRegistration m_nativePresentationFeedbackRegistration;
   std::vector<uint64_t> m_lastSuccessorGateDiagnostic;
   const char* m_lastOutputResolveFailureReason{};

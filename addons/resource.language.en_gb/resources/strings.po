@@ -25147,7 +25147,7 @@ msgstr ""
 
 # Player Info technical video section
 msgctxt "#39243"
-msgid "Video processing"
+msgid "Output video processing"
 msgstr ""
 
 # Player Info technical video section
@@ -25340,6 +25340,76 @@ msgctxt "#39281"
 msgid "Metadata"
 msgstr ""
 
+# Player Info normal presentation row: FEL verification
+msgctxt "#39282"
+msgid "FEL verification"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39283"
+msgid "Pending…"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39284"
+msgid "Unavailable • capture invalidated"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39285"
+msgid "P7 frame presented • FEL unverified"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39286"
+msgid "P7 frame discarded • FEL unverified"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39287"
+msgid "Submitted • presentation unverified"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39288"
+msgid "Inputs bound • presentation unverified"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39289"
+msgid "Partial • presentation unverified"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39290"
+msgid "Waiting for capture authority"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39291"
+msgid "Unavailable • playback changed"
+msgstr ""
+
+# Player Info normal presentation state
+msgctxt "#39292"
+msgid "Unverified"
+msgstr ""
+
+# Player Info FEL verification status
+msgctxt "#39293"
+msgid "FEL path presented • pixels unverified"
+msgstr ""
+
+# Player Info normal presentation row: video pipeline
+msgctxt "#39294"
+msgid "Video pipeline"
+msgstr ""
+
+# Player Info exact PQ render-input evidence, distinct from source metadata
+msgctxt "#39295"
+msgid "RPU processing"
+msgstr ""
+
 # Player Info normal presentation row: decode
 msgctxt "#39218"
 msgid "Decode"
@@ -25440,7 +25510,7 @@ msgctxt "#39238"
 msgid "Not required"
 msgstr ""
 
-#empty strings from id 39282 to 39899
+#empty strings from id 39295 to 39899
 
 #. List formatting: pattern used to join a list of exactly two items, e.g. "A and B"
 #. STR_LIST_AND_TWO

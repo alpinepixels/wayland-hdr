@@ -1,4 +1,5 @@
 #include "VulkanNativeRuntimeTestSupport.h"
+#include "rendering/vulkan/VulkanPqPresentationRpuFeedbackJoin.h"
 #include <utility>
 #include <optional>
 #include <cstdio>
@@ -38,6 +39,202 @@ std::vector<uint8_t> MakeHdr10PlusT35Payload(uint8_t applicationVersion)
   return payload;
 }
 } // namespace
+
+// Value-only output contract: a render-input witness is not presentation proof.
+TEST(VulkanPqOutputEvidenceTest, UnknownEvidenceIsAllowedWithoutAFrame)
+{
+  VulkanPqOutputRequest request;
+  EXPECT_TRUE(request.HasConsistentVideoEvidence());
+  VulkanCompletedPqOutput output;
+  EXPECT_TRUE(output.HasConsistentVideoEvidence());
+}
+
+TEST(VulkanPqOutputEvidenceTest, BothKnownEvidenceValuesRequireVideoAuthority)
+{
+  VulkanPqOutputRequest request;
+  VulkanCompletedPqOutput output;
+  for (bool value : {false, true})
+  {
+    request.qualifiedRpuRenderInputAttached = value;
+    output.qualifiedRpuRenderInputAttached = value;
+    EXPECT_FALSE(request.HasConsistentVideoEvidence());
+    EXPECT_FALSE(output.HasConsistentVideoEvidence());
+  }
+  request.qualifiedRpuRenderInputAttached.reset();
+  output.qualifiedRpuRenderInputAttached.reset();
+  EXPECT_TRUE(request.HasConsistentVideoEvidence());
+  EXPECT_TRUE(output.HasConsistentVideoEvidence());
+}
+
+TEST(VulkanPqOutputEvidenceTest, InvalidPublicationIdentityCannotBeJoined)
+{
+  VulkanPqOutputRequest request;
+  request.videoPublicationKey.emplace();
+  EXPECT_FALSE(request.HasConsistentVideoEvidence());
+  VulkanCompletedPqOutput output;
+  output.videoPublicationKey.emplace();
+  EXPECT_FALSE(output.HasConsistentVideoEvidence());
+}
+
+// E2: fail closed until the existing compositor feedback and permit join succeeds.
+TEST(VulkanPqPresentationRpuEvidenceTest, UnknownOrRejectedPresentationCannotQualifyEvidence)
+{
+  VulkanPqPresentationRpuEvidence evidence;
+  EXPECT_FALSE(evidence.IsValid());
+  EXPECT_FALSE(evidence.ResolvePresented(1, {}, 1, true, true).has_value());
+  VulkanCompletedPqOutput output;
+  EXPECT_FALSE(MakeVulkanPqPresentationRpuEvidence(output, 7).has_value());
+}
+
+TEST(VulkanPqPresentationRpuEvidenceTest, FeedbackIsNotAFrameIdentity)
+{
+  VulkanPqPresentationRpuEvidence evidence;
+  evidence.feedbackId = 7;
+  evidence.outputPublicationGeneration = 13;
+  // A feedback ID and publication generation cannot substitute for exact output authority.
+  EXPECT_FALSE(evidence.ResolvePresented(7, {}, 13, true, true).has_value());
+  EXPECT_FALSE(evidence.ResolvePresented(8, {}, 13, true, true).has_value());
+  EXPECT_FALSE(evidence.ResolvePresented(7, {}, 13, false, true).has_value());
+  EXPECT_FALSE(evidence.ResolvePresented(7, {}, 13, true, false).has_value());
+}
+
+// E2b is fail-closed at the callback boundary. These tests check rejection
+// without manufacturing a valid PQ output or bypassing permit authority.
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, RejectsUnqualifiedSubmission)
+{
+  VulkanPqPresentationRpuFeedbackJoin join;
+  VulkanPqPresentationRpuEvidence witness;
+  EXPECT_FALSE(join.RecordSubmitted(witness, 1));
+  EXPECT_FALSE(join.RecordSubmitted(witness, 0));
+  EXPECT_EQ(join.PendingCount(), 0u);
+  EXPECT_FALSE(join.Consume(1, 1, true, true));
+}
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, UnrelatedFeedbackCannotCreateObservation)
+{
+  VulkanPqPresentationRpuFeedbackJoin join;
+  EXPECT_FALSE(join.Consume(777, 1, true, true));
+  EXPECT_FALSE(join.Consume(777, 0, false, false));
+  join.Reset();
+  EXPECT_EQ(join.PendingCount(), 0u);
+}
+
+// E4: Exercise the successful correlation path with a complete authority-bearing
+// value record, as well as duplicate, stale and terminal feedback. No GPU involved.
+namespace
+{
+VulkanPqPresentationRpuEvidence E4ValidRpuEvidence(std::optional<bool> witness = true)
+{
+  using namespace KODI::VIDEO;
+  VulkanPqPresentationRpuEvidence evidence;
+  evidence.feedbackId = 711;
+  evidence.executionContext = {
+      KODI::RENDERING::GraphicsBackendType::VULKAN,
+      KODI::RENDERING::GraphicsPhysicalDeviceIdentity{13}, 7};
+  evidence.outputHandle = {1, 0, 1, 1, 1, evidence.executionContext};
+  evidence.outputPublicationGeneration = 9;
+  evidence.candidate = OutputOwnerInstanceIdentity{31};
+  evidence.runtimeGeneration = 1;
+  evidence.source = {7, 44, 2};
+  evidence.workTicket.identity = {1, 1};
+  evidence.workTicket.source = evidence.source;
+  evidence.workTicket.handle = {1, 1};
+  evidence.workTicket.timelineGeneration = evidence.source.timelineGeneration;
+  evidence.workTicket.schedulerLifecycleGeneration = 1;
+  evidence.workTicket.rendererLifecycleGeneration = 1;
+  evidence.workTicket.rendererExecutionGeneration = 1;
+  evidence.workTicket.runtimeOwnerIdentity = 1;
+  evidence.workTicket.runtimeGeneration = 1;
+  evidence.workTicket.executionContextGeneration = evidence.executionContext.contextGeneration;
+  evidence.workTicket.presentationTargetGeneration = 1;
+  evidence.workTicket.presentationTargetIdentity = {
+      {1}, {1},
+      {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+       OutputColorTransfer::PQ, OutputColorRange::FULL, OutputEncoding::PQ_BT2020},
+      {PresentationTargetComponentModel::RGB,
+       PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN}};
+  evidence.workTicket.outputPolicyAuthorityIdentity = 1;
+  evidence.workTicket.outputPolicyGeneration = 1;
+  evidence.workTicket.rendererPolicyGeneration = 1;
+  evidence.workTicket.displayPolicyGeneration = 1;
+  evidence.workTicket.settingsPolicyGeneration = 1;
+  evidence.qualifiedRpuRenderInputAttached = witness;
+  return evidence;
+}
+} // namespace
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, E4AcceptedFeedbackPreservesTriStateEvidence)
+{
+  for (const auto witness : {std::optional<bool>{true}, std::optional<bool>{false},
+                             std::optional<bool>{}})
+  {
+    VulkanPqPresentationRpuFeedbackJoin join;
+    const auto evidence = E4ValidRpuEvidence(witness);
+    ASSERT_TRUE(evidence.IsValid());
+    ASSERT_TRUE(join.RecordSubmitted(evidence, 81));
+    const auto presented = join.Consume(evidence.feedbackId, 81, true, true);
+    ASSERT_TRUE(presented);
+    EXPECT_EQ(presented->evidence.qualifiedRpuRenderInputAttached, witness);
+    EXPECT_EQ(presented->evidence.workTicket, evidence.workTicket);
+    EXPECT_EQ(presented->evidence.outputHandle, evidence.outputHandle);
+    EXPECT_EQ(join.PendingCount(), 0u);
+    EXPECT_FALSE(join.Consume(evidence.feedbackId, 81, true, true));
+  }
+}
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, E4WrongSurfaceConsumesTerminalFeedbackWithoutPromotion)
+{
+  VulkanPqPresentationRpuFeedbackJoin join;
+  const auto evidence = E4ValidRpuEvidence();
+  ASSERT_TRUE(evidence.IsValid());
+  ASSERT_TRUE(join.RecordSubmitted(evidence, 81));
+  EXPECT_FALSE(join.Consume(evidence.feedbackId, 82, true, true));
+  EXPECT_EQ(join.PendingCount(), 0u);
+  EXPECT_FALSE(join.Consume(evidence.feedbackId, 81, true, true));
+}
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, E4RejectedPermitAndDiscardCannotPromote)
+{
+  for (bool permit : {false, true})
+  {
+    VulkanPqPresentationRpuFeedbackJoin join;
+    const auto evidence = E4ValidRpuEvidence();
+    ASSERT_TRUE(join.RecordSubmitted(evidence, 81));
+    EXPECT_FALSE(join.Consume(evidence.feedbackId, 81, permit, false));
+    EXPECT_EQ(join.PendingCount(), 0u);
+  }
+  VulkanPqPresentationRpuFeedbackJoin join;
+  const auto evidence = E4ValidRpuEvidence();
+  ASSERT_TRUE(join.RecordSubmitted(evidence, 81));
+  EXPECT_FALSE(join.Consume(evidence.feedbackId, 81, false, true));
+}
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, E4DuplicateSubmissionAndResetInvalidatePending)
+{
+  VulkanPqPresentationRpuFeedbackJoin join;
+  const auto evidence = E4ValidRpuEvidence();
+  ASSERT_TRUE(join.RecordSubmitted(evidence, 81));
+  EXPECT_FALSE(join.RecordSubmitted(evidence, 81));
+  EXPECT_EQ(join.PendingCount(), 1u);
+  join.Reset();
+  EXPECT_EQ(join.PendingCount(), 0u);
+  EXPECT_FALSE(join.Consume(evidence.feedbackId, 81, true, true));
+}
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, E4MismatchedOutputCannotResolve)
+{
+  const auto evidence = E4ValidRpuEvidence();
+  ASSERT_TRUE(evidence.IsValid());
+  auto wrongOutput = evidence.outputHandle;
+  ++wrongOutput.imageGeneration;
+  EXPECT_FALSE(evidence.ResolvePresented(evidence.feedbackId, wrongOutput,
+                                        evidence.outputPublicationGeneration, true, true));
+  EXPECT_FALSE(evidence.ResolvePresented(evidence.feedbackId, evidence.outputHandle,
+                                        evidence.outputPublicationGeneration + 1, true, true));
+  EXPECT_FALSE(evidence.ResolvePresented(evidence.feedbackId + 1, evidence.outputHandle,
+                                        evidence.outputPublicationGeneration, true, true));
+}
 
 TEST_F(VulkanNativeRuntimeBuilderTest, RecipeCorrelationIsPublishedOnTheExactCandidate)
 {

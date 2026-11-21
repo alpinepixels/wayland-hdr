@@ -820,6 +820,27 @@ std::unique_ptr<CWinSystemBase> CWinSystemWaylandVulkan::CreateWinSystem()
   return std::make_unique<CWinSystemWaylandVulkan>();
 }
 
+std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
+CWinSystemWaylandVulkan::GetVideoRealizedOutputObservation() const
+{
+  auto observation = CWinSystemWayland::GetVideoRealizedOutputObservation();
+  if (!observation || !observation->IsActive() ||
+      observation->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    return observation;
+
+  const auto surface = GetPresentationSurfaceIdentity();
+  std::lock_guard evidenceLock(m_pqRpuObservationMutex);
+  if (surface && surface->IsValid() && m_lastPresentedPqRpuEvidence &&
+      m_lastPresentedPqRpuEvidence->surfaceGeneration == surface->generation &&
+      m_lastPresentedPqRpuEvidence->evidence.IsValid())
+  {
+    const auto& evidence = m_lastPresentedPqRpuEvidence->evidence;
+    observation->presentedRpuExecution = KODI::VIDEO::VideoPresentedRpuExecutionObservation{
+        evidence.source, evidence.workTicket, evidence.qualifiedRpuRenderInputAttached};
+  }
+  return observation;
+}
+
 CWinSystemWaylandVulkan::~CWinSystemWaylandVulkan() noexcept
 {
 #if defined(HAVE_LIBVA)
@@ -829,6 +850,11 @@ CWinSystemWaylandVulkan::~CWinSystemWaylandVulkan() noexcept
   // Unregister synchronizes with an in-flight signal invocation before the callback inbox and
   // runtime controller begin destruction.
   m_nativePresentationFeedbackRegistration.Unregister();
+  m_pqRpuFeedbackJoin.Reset();
+  {
+    std::lock_guard evidenceLock(m_pqRpuObservationMutex);
+    m_lastPresentedPqRpuEvidence.reset();
+  }
   {
     std::lock_guard lock(m_firstPresentationFeedbackMutex);
     m_pendingNativePresentationFeedback.clear();
@@ -983,6 +1009,11 @@ bool CWinSystemWaylandVulkan::InitWindowSystem()
     return false;
   if (m_runtimeController)
     m_runtimeController->ResetShutdownForNewWindowSystem();
+  m_pqRpuFeedbackJoin.Reset();
+  {
+    std::lock_guard evidenceLock(m_pqRpuObservationMutex);
+    m_lastPresentedPqRpuEvidence.reset();
+  }
   m_finalShutdownRequested = false;
   m_finalWindowDestructionPrepared = false;
   m_lastRuntimeShutdownProgress.reset();
@@ -1193,6 +1224,15 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
       const bool permitFeedbackMatched =
           m_renderManager && m_renderManager->ObserveVideoPresentationFeedback(
                                  feedback.feedbackId, permitOutcome(feedback.result));
+      const auto pqWitness = m_pqRpuFeedbackJoin.Consume(
+          feedback.feedbackId, feedback.surfaceIdentityAtSubmission.generation,
+          permitFeedbackMatched,
+          feedback.result == NativePresentationFeedback::Result::PRESENTED);
+      if (pqWitness)
+      {
+        std::lock_guard evidenceLock(m_pqRpuObservationMutex);
+        m_lastPresentedPqRpuEvidence = *pqWitness;
+      }
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
           permitFeedbackMatched ? KODI::UTILS::FlightEvent::COMPLETE
@@ -1249,6 +1289,15 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
         accepted && m_renderManager &&
         m_renderManager->ObserveVideoPresentationFeedback(feedback.feedbackId,
                                                           permitOutcome(feedback.result));
+    const auto pqWitness = m_pqRpuFeedbackJoin.Consume(
+        feedback.feedbackId, feedback.surfaceIdentityAtSubmission.generation,
+        permitFeedbackMatched,
+        feedback.result == NativePresentationFeedback::Result::PRESENTED);
+    if (pqWitness)
+    {
+      std::lock_guard evidenceLock(m_pqRpuObservationMutex);
+      m_lastPresentedPqRpuEvidence = *pqWitness;
+    }
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
         accepted ? KODI::UTILS::FlightEvent::COMPLETE : KODI::UTILS::FlightEvent::REJECT,
@@ -6071,6 +6120,17 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
              static_cast<uint64_t>(runtime->WaylandTarget() &&
                                    runtime->WaylandTarget()->Target().IsReady())});
       }
+      // Snapshot the already-submitted PQ output before the presentation executor
+      // can retire its lease. Feedback remains the only physical-presentation evidence.
+      if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+          presentationFeedbackId != 0 && runtime->PqPresentationGraph())
+      {
+        const auto witness = runtime->PqPresentationGraph()->SubmittedRpuEvidence();
+        const auto surface = GetPresentationSurfaceIdentity();
+        if (witness && surface && surface->IsValid() &&
+            witness->feedbackId == presentationFeedbackId)
+          static_cast<void>(m_pqRpuFeedbackJoin.RecordSubmitted(*witness, surface->generation));
+      }
       if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::FAILED &&
           videoPermit && m_renderManager)
         static_cast<void>(m_renderManager->CancelVideoPresentationPermit(*videoPermit));
@@ -10530,6 +10590,11 @@ bool CWinSystemWaylandVulkan::DestroyWindowSystem()
     return false;
   if (!m_finalWindowDestructionPrepared && !PrepareWindowSystemDestruction())
     return false;
+  m_pqRpuFeedbackJoin.Reset();
+  {
+    std::lock_guard evidenceLock(m_pqRpuObservationMutex);
+    m_lastPresentedPqRpuEvidence.reset();
+  }
   UnregisterOutputEnvironmentSettingsCallback();
   return CWinSystemWayland::DestroyWindowSystem();
 }

@@ -35,6 +35,7 @@ void VideoPicture::Reset()
 
 void VideoPicture::ResetFrameMetadata()
 {
+  decoderRoute = KODI::VIDEO::VideoDecoderRoute::UNKNOWN;
   identity.Reset();
   sourceContributorIdentity.Reset();
   sourcePacketSequence = 0;
