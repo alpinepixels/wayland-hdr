@@ -116,6 +116,66 @@ else
     "$IN_GAMESCOPE" "${RENDERER:-build-default-gl}" "$MODE" >&2
 fi
 
+if [[ -n "${KODI_EXIT_STATUS_FILE:-}" ]]; then
+  kodi_pid_file=${KODI_PID_FILE:-}
+  "$KODI_BIN" "$@" &
+  kodi_pid=$!
+  if [[ -n "$kodi_pid_file" ]]; then
+    printf '%s\n' "$kodi_pid" > "$kodi_pid_file"
+  fi
+  if [[ -n "${KODI_PID_START_TIME_FILE:-}" ]]; then
+    pid_start_time=not-recorded
+    if [[ -r "/proc/$kodi_pid/stat" ]]; then
+      pid_stat=$(</proc/"$kodi_pid"/stat)
+      pid_stat="${pid_stat##*) }"
+      read -r -a pid_stat_fields <<< "$pid_stat"
+      pid_start_time=${pid_stat_fields[19]:-not-recorded}
+    fi
+    pid_start_tmp="${KODI_PID_START_TIME_FILE}.tmp.$$"
+    printf '%s\n' "$pid_start_time" > "$pid_start_tmp"
+    mv -f -- "$pid_start_tmp" "$KODI_PID_START_TIME_FILE"
+  fi
+
+  forward_kodi_signal()
+  {
+    local signal="$1"
+    if kill -0 "$kodi_pid" 2>/dev/null; then
+      kill -s "$signal" "$kodi_pid" 2>/dev/null || true
+    fi
+  }
+  trap 'forward_kodi_signal HUP' HUP
+  trap 'forward_kodi_signal INT' INT
+  trap 'forward_kodi_signal TERM' TERM
+
+  while true; do
+    if wait "$kodi_pid"; then
+      status=0
+    else
+      status=$?
+    fi
+    # Bash may return from wait when this supervisor receives a signal even while Kodi is still
+    # running. Keep waiting until the child itself has exited so the recorded status belongs to
+    # Kodi rather than to an interrupted wait.
+    if ! kill -0 "$kodi_pid" 2>/dev/null; then
+      break
+    fi
+  done
+
+  trap - HUP INT TERM
+  if [[ -n "${KODI_EXIT_TIMESTAMP_FILE:-}" ]]; then
+    timestamp_tmp="${KODI_EXIT_TIMESTAMP_FILE}.tmp.$$"
+    printf '%s\n' "$EPOCHREALTIME" > "$timestamp_tmp"
+    mv -f -- "$timestamp_tmp" "$KODI_EXIT_TIMESTAMP_FILE"
+  fi
+  status_tmp="${KODI_EXIT_STATUS_FILE}.tmp.$$"
+  printf '%s\n' "$status" > "$status_tmp"
+  mv -f -- "$status_tmp" "$KODI_EXIT_STATUS_FILE"
+  if [[ -n "${KODI_STATUS_NOTIFY_FIFO:-}" ]]; then
+    printf 'kodi-status-recorded\n' > "$KODI_STATUS_NOTIFY_FIFO"
+  fi
+  exit "$status"
+fi
+
 if "$KODI_BIN" "$@"; then
   exit 0
 else

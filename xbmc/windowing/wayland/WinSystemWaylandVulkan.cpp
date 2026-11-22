@@ -8598,18 +8598,57 @@ void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement() noexcept
     return;
   }
 
-  // Native SDR VIDEO_GUI over a committed PQ surface (HDR -> SDR live switch). The SDR source's
+  // SDR VIDEO_GUI after a physically active PQ output (HDR -> SDR live switch). The SDR source's
   // first pictures are refused by the active PQ runtime, so AddVideoPicture() cannot be relied on
   // to emit the native SDR preparation request before this changed application request reaches
   // runtime replacement. Publish it here, on the same owner pass and before
   // ConsumeVideoOutputPreparationRequest(), from the exact publication and application request,
   // so the successor gate sees an SDR preparation intent instead of a non-stageable change.
-  const auto surface = GetPresentationSurfaceIdentity();
+  // Physical PQ can be established either by a Wayland image description or by a compositor WSI
+  // transport such as Gamescope. Therefore the proof is the common active presentation target
+  // together with its exact committed runtime, not the presence of a Kodi-owned description.
   if (publication.requirement == KODI::WINDOWING::RuntimeContentRequirement::SDR &&
       currentRequest && currentRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
       currentRequest->participants == KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
-      m_renderManager && surface && m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(*surface))
+      m_renderManager)
   {
+    const auto presentation = GetPresentationTargetAuthority().Snapshot();
+    if (!presentation.active || presentation.active->identity.output.surfaceEncoding !=
+                                    KODI::VIDEO::OutputSurfaceEncoding::PQ)
+      return;
+
+    const auto nativeSnapshot = GetNativeSurfaceSnapshotForRuntime();
+    const auto* activeRuntime =
+        m_runtimeController ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                                  presentation.active->generation, presentation.active->identity)
+                            : nullptr;
+    const auto activeOutputPolicy = activeRuntime ? activeRuntime->OutputPolicy() : std::nullopt;
+    const auto* activeWaylandTarget = activeRuntime ? activeRuntime->WaylandTarget() : nullptr;
+    const auto activeWaylandIdentity =
+        activeWaylandTarget ? activeWaylandTarget->Target().Identity()
+                            : KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity{};
+    const bool exactActivePqPresentation =
+        nativeSnapshot && nativeSnapshot->geometry.drawableGeneration &&
+        presentation.active->identity.output.primaries ==
+            KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+        presentation.active->identity.output.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+        presentation.active->identity.output.targetEncoding ==
+            KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+        presentation.active->identity.surface == nativeSnapshot->surfaceIdentity &&
+        presentation.active->identity.drawable == *nativeSnapshot->geometry.drawableGeneration &&
+        activeRuntime && activeOutputPolicy &&
+        activeRuntime->OutputPresentationTargetGeneration() ==
+            presentation.active->generation.value &&
+        activeRuntime->OutputPresentationTargetIdentity() == presentation.active->identity &&
+        activeOutputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+        activeOutputPolicy->outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+        activeWaylandTarget && activeWaylandTarget->Target().IsReady() &&
+        activeWaylandIdentity.IsValid() &&
+        activeWaylandIdentity.surface == presentation.active->identity.surface &&
+        activeWaylandIdentity.drawable == presentation.active->identity.drawable;
+    if (!exactActivePqPresentation)
+      return;
+
     const auto snapshots = GetVideoColorPolicyAuthority().GetPublished();
     if (!snapshots || !snapshots->HasValidGenerations() ||
         snapshots->display.generation != publication.displayPolicyGeneration ||

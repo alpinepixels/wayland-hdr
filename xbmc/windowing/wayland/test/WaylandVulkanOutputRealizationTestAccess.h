@@ -654,6 +654,11 @@ public:
     return system.m_pqSurfaceActivation;
   }
 
+  static void ClearPqSurfaceDescriptionForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.m_pqSurfaceActivation = {};
+  }
+
   static std::optional<
       KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::FirstPresentationOutcome>
   FirstPresentationOutcome(const CWinSystemWaylandVulkan& system)
