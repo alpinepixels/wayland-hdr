@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TOOL_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+KODI_BUILD_DIR=${KODI_BUILD_DIR:-/home/dana/kodi-wayland-hdr-build}
+GAMESCOPE=${GAMESCOPE_BIN:-/home/dana/build/gamescope-stock-3.17.0-test/src/gamescope}
+KODI_BIN=${KODI_BIN:-$KODI_BUILD_DIR/kodi.bin}
+KODI_LAUNCHER="$TOOL_DIR/run-kodi.sh"
+PATCH_SHA="$(sha256sum "$TOOL_DIR/gamescope-3.17.0-native-wayland-hdr-wsi.patch" | awk '{print $1}')"
+PATCH_ID="${PATCH_SHA:0:12}"
+WSI_PREFIX="$KODI_BUILD_DIR/gamescope-wsi-native-wayland-3.17.0-$PATCH_ID/app"
+DESKTOP_DIR=${QUALIFICATION_LOG_DIR:-/home/dana/Desktop}
+STAMP="$(date +%Y%m%d-%H%M%S)"
+PREFIX="$DESKTOP_DIR/kodi-native-wayland-frog-$STAMP"
+GAMESCOPE_LOG="$PREFIX-gamescope.log"
+KODI_LOG="$PREFIX-kodi.log"
+KODI_STATUS="$PREFIX-kodi-exit.txt"
+SUMMARY="$PREFIX-summary.txt"
+
+fail() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+[[ -x "$GAMESCOPE" ]] || fail "stock Gamescope binary not found: $GAMESCOPE"
+[[ -x "$KODI_BIN" ]] || fail "Kodi binary not found: $KODI_BIN"
+[[ -x "$KODI_LAUNCHER" ]] || fail "Kodi WSI launcher is not executable: $KODI_LAUNCHER"
+[[ -d "$KODI_BUILD_DIR" ]] || fail "Kodi build directory is missing"
+[[ -d "$WSI_PREFIX" ]] ||
+  fail "private WSI layer has not been built and staged"
+[[ -d "$DESKTOP_DIR" ]] || fail "qualification log directory is missing: $DESKTOP_DIR"
+if pgrep -x kodi.bin >/dev/null 2>&1 || pgrep -x kodi >/dev/null 2>&1; then
+  fail "a Kodi process is already running; close it before starting this qualification"
+fi
+
+cd "$KODI_BUILD_DIR"
+export KODI_BUILD_DIR KODI_BIN
+export KODI_GAMESCOPE_WSI=auto
+
+cat <<EOF
+Starting Kodi inside stock Gamescope 3.17.0.
+Play the Sony HDR10 sample manually, then stop playback and exit Kodi normally.
+Gamescope log: $GAMESCOPE_LOG
+Kodi log:      $KODI_LOG
+Kodi status:   $KODI_STATUS
+EOF
+
+if env -u DISPLAY DISABLE_GAMESCOPE_WSI=1 "$GAMESCOPE" \
+  --backend wayland \
+  --expose-wayland \
+  --hdr-enabled \
+  -f \
+  -W 3840 -H 2160 \
+  -w 3840 -h 2160 \
+  -r 144 \
+  -- \
+  bash -c '
+    launcher=$1
+    kodi_log=$2
+    kodi_status=$3
+    if env -u DISPLAY "$launcher" --windowing=wayland-vulkan \
+      --renderer=vulkan --decode=vulkan >>"$kodi_log" 2>&1; then
+      kodi_rc=0
+    else
+      kodi_rc=$?
+    fi
+    printf "%s\n" "$kodi_rc" >"$kodi_status"
+    exit "$kodi_rc"
+  ' _ "$KODI_LAUNCHER" "$KODI_LOG" "$KODI_STATUS" \
+  > "$GAMESCOPE_LOG" 2>&1
+then
+  GAMESCOPE_RC=0
+else
+  GAMESCOPE_RC=$?
+fi
+
+if [[ -f "$KODI_STATUS" ]]; then
+  KODI_RC="$(cat "$KODI_STATUS")"
+else
+  KODI_RC=not-recorded
+fi
+
+{
+  printf 'Physical HDR qualification: NOT TESTED by the launcher itself\n'
+  printf 'Gamescope exit status: %s\n' "$GAMESCOPE_RC"
+  printf 'Kodi child exit status: %s\n' "$KODI_RC"
+  printf 'Gamescope binary: %s\n' "$GAMESCOPE"
+  printf 'Kodi binary: %s\n' "$KODI_BIN"
+  sha256sum "$GAMESCOPE" "$KODI_BIN"
+  printf 'Gamescope log: %s\nKodi log: %s\n' "$GAMESCOPE_LOG" "$KODI_LOG"
+} > "$SUMMARY"
+
+cat "$SUMMARY"
+printf 'Summary: %s\n' "$SUMMARY"
+
+if [[ "$KODI_RC" != 0 && "$KODI_RC" != not-recorded ]]; then
+  exit "$KODI_RC"
+fi
+exit "$GAMESCOPE_RC"

@@ -1,0 +1,242 @@
+--- a/layer/VkLayer_FROG_gamescope_wsi.cpp
++++ b/layer/VkLayer_FROG_gamescope_wsi.cpp
+@@ -7,0 +8 @@
++#include "WSISurfaceFormatAppend.hpp"
+@@ -9,0 +11 @@
++#include "gamescope-control-client-protocol.h"
+@@ -462,0 +465,41 @@
++  // Gamescope's control protocol reports HDR capability for the active connector.
++  // Keep listener state stable across moves of GamescopeWaylandObjects.  An
++  // unavailable protocol or missing initial display info must fail closed.
++  struct GamescopeNativeHDRState {
++    gamescope_control *proxy = nullptr;
++    std::atomic<bool> displayInfoFeature{false};
++    std::atomic<int> supported{-1}; // -1 unknown; 0 unavailable; 1 available
++
++    ~GamescopeNativeHDRState() {
++      if (proxy)
++        gamescope_control_destroy(proxy);
++    }
++    bool allowsHDR() const {
++      return supported.load(std::memory_order_acquire) == 1;
++    }
++  };
++
++  static constexpr gamescope_control_listener s_nativeHDRControlListener = {
++    .feature_support = [](void *data, gamescope_control *, uint32_t feature,
++                          uint32_t version, uint32_t) {
++      if (feature != GAMESCOPE_CONTROL_FEATURE_DISPLAY_INFO)
++        return;
++      auto *state = static_cast<GamescopeNativeHDRState *>(data);
++      state->displayInfoFeature.store(version != 0, std::memory_order_release);
++      if (version == 0)
++        state->supported.store(0, std::memory_order_release);
++    },
++    .active_display_info = [](void *data, gamescope_control *, const char *,
++                              const char *, const char *, uint32_t flags, wl_array *) {
++      auto *state = static_cast<GamescopeNativeHDRState *>(data);
++      const bool supported = state->displayInfoFeature.load(std::memory_order_acquire) &&
++                             (flags & GAMESCOPE_CONTROL_DISPLAY_FLAG_SUPPORTS_HDR);
++      const int previous = state->supported.exchange(supported ? 1 : 0, std::memory_order_acq_rel);
++      if (previous != int(supported))
++        fprintf(stderr, "[Gamescope WSI] Native Wayland HDR capability: %s (gamescope_control)\n",
++                supported ? "supported" : "unavailable");
++    },
++    .screenshot_taken = [](void *, gamescope_control *, const char *) {},
++    .app_performance_stats = [](void *, gamescope_control *, uint32_t, uint32_t, uint32_t) {},
++  };
++
+@@ -501,0 +545 @@
++    std::shared_ptr<GamescopeNativeHDRState> nativeHDRState;
+@@ -540,0 +585,10 @@
++      } else if (interface == "gamescope_control"sv && version >= 2) {
++        // A full queue roundtrip in get() receives feature_support and the
++        // initial active_display_info before surface-format enumeration.
++        auto state = std::make_shared<GamescopeNativeHDRState>();
++        state->proxy = reinterpret_cast<gamescope_control *>(
++          wl_registry_bind(registry, name, &gamescope_control_interface,
++                           std::min(version, uint32_t(gamescope_control_interface.version))));
++        if (state->proxy &&
++            gamescope_control_add_listener(state->proxy, &s_nativeHDRControlListener, state.get()) == 0)
++          objects->nativeHDRState = std::move(state);
+@@ -596 +650,15 @@
+-      return hdrOutput && hdrAllowed;
++      // XWayland retains its GAMESCOPE_HDR_OUTPUT_FEEDBACK X11 authority.
++      // Native Wayland consumes the active connector's control-protocol state.
++      const bool outputCapable = isNativeSurface
++        ? (waylandObjects.nativeHDRState && waylandObjects.nativeHDRState->allowsHDR())
++        : hdrOutput;
++      return outputCapable && hdrAllowed;
++    }
++
++    bool refreshNativeHDR() {
++      if (!isNativeSurface)
++        return true;
++      // Consume notifications without waiting for a new frame or swapchain.
++      // The shared queue is also dispatched in the existing present path.
++      return waylandPumpEvents(display, waylandObjects.queue.get(),
++                               waylandObjects.queue.get()) >= 0;
+@@ -1102 +1170 @@
+-        .hdrOutput       = false, // XXXX FIXME FIXME FIXME //hdrOutput,
++        .hdrOutput       = false, // Native Wayland uses live gamescope_control feedback.
+@@ -1116,4 +1184,4 @@
+-    static constexpr std::array<VkSurfaceFormat2KHR, 3> s_ExtraHDRSurfaceFormat2s = {{
+-      { .surfaceFormat = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, } },
+-      { .surfaceFormat = { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, } },
+-      { .surfaceFormat = { VK_FORMAT_R16G16B16A16_SFLOAT,      VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, } },
++    static constexpr std::array<VkSurfaceFormatKHR, 3> s_ExtraHDRSurfaceFormats = {{
++      { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT },
++      { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT },
++      { VK_FORMAT_R16G16B16A16_SFLOAT,      VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT },
+@@ -1121,7 +1188,0 @@
+-
+-    static constexpr auto s_ExtraHDRSurfaceFormats = []() {
+-      std::array<VkSurfaceFormatKHR, s_ExtraHDRSurfaceFormat2s.size()> array;
+-      for (size_t i = 0; i < s_ExtraHDRSurfaceFormat2s.size(); i++)
+-        array[i] = s_ExtraHDRSurfaceFormat2s[i].surfaceFormat;
+-      return array;
+-    }();
+@@ -1137,0 +1199,2 @@
++      if (!gamescopeSurface->refreshNativeHDR())
++        return VK_ERROR_SURFACE_LOST_KHR;
+@@ -1148,2 +1211,5 @@
+-      return vkroots::append(
+-        std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormatsKHR, &pDispatch),
++      return AppendSurfaceFormats(
++        [&](uint32_t* count, VkSurfaceFormatKHR* formats) {
++          return pDispatch.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, selectedSurface,
++                                                              count, formats);
++        },
+@@ -1152,3 +1218 @@
+-        pSurfaceFormats,
+-        physicalDevice,
+-        selectedSurface);
++        pSurfaceFormats);
+@@ -1165,0 +1230,2 @@
++      if (!gamescopeSurface->refreshNativeHDR())
++        return VK_ERROR_SURFACE_LOST_KHR;
+@@ -1177,3 +1243,6 @@
+-      return vkroots::append(
+-        std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormats2KHR, &pDispatch),
+-        s_ExtraHDRSurfaceFormat2s,
++      return AppendSurfaceFormats(
++        [&](uint32_t* count, VkSurfaceFormat2KHR* formats) {
++          return pDispatch.GetPhysicalDeviceSurfaceFormats2KHR(physicalDevice, &surfaceInfo,
++                                                               count, formats);
++        },
++        s_ExtraHDRSurfaceFormats,
+@@ -1181,3 +1250 @@
+-        pSurfaceFormats,
+-        physicalDevice,
+-        &surfaceInfo);
++        pSurfaceFormats);
+@@ -1479 +1546,4 @@
+-      fprintf(stderr, "  server hdr output enabled:     %s\n", surface->hdrOutput ? "true" : "false");
++      const bool hdrAvailable = surface->isNativeSurface
++        ? (surface->waylandObjects.nativeHDRState && surface->waylandObjects.nativeHDRState->allowsHDR())
++        : surface->hdrOutput;
++      fprintf(stderr, "  server hdr output enabled:     %s\n", hdrAvailable ? "true" : "false");
+@@ -1542 +1612 @@
+-      // Only the colorspaces we expose in s_ExtraHDRSurfaceFormat2s count as
++      // Only the colorspaces we expose in s_ExtraHDRSurfaceFormats count as
+@@ -1545,0 +1616,6 @@
++      if (gamescopeSurface->isNativeSurface) {
++        if (!gamescopeSurface->refreshNativeHDR())
++          return VK_ERROR_SURFACE_LOST_KHR;
++        if (hdrColorspace && !gamescopeSurface->shouldExposeHDR())
++          return VK_ERROR_INITIALIZATION_FAILED;
++      }
+@@ -1753,0 +1830,9 @@
++        if (gamescopeSwapchain->isWayland && gamescopeSwapchain->isHdrColorspace) {
++          auto *surface = gamescopeSurfaces.find(gamescopeSwapchain->surface);
++          if (!surface || !surface->refreshNativeHDR())
++            return VK_ERROR_SURFACE_LOST_KHR;
++          if (!surface->shouldExposeHDR()) {
++            *gamescopeSwapchain->retired = true;
++            return VK_ERROR_OUT_OF_DATE_KHR;
++          }
++        }
+@@ -1915,0 +2001,9 @@
++        }
++        if (swapchain->isWayland && swapchain->isHdrColorspace) {
++          auto *surface = gamescopeSurfaces.find(swapchain->surface);
++          if (!surface || !surface->shouldExposeHDR()) {
++            *swapchain->retired = true;
++            if (CanSplit(presentInfo))
++              return PresentSwapchains(pDispatch, queue, pPresentInfo);
++            return PresentWithoutImage(pDispatch, queue, pPresentInfo, VK_ERROR_OUT_OF_DATE_KHR);
++          }
+@@ -2149,0 +2244,5 @@
++        if (gamescopeSwapchain->isWayland && gamescopeSwapchain->isHdrColorspace) {
++          auto *surface = gamescopeSurfaces.find(gamescopeSwapchain->surface);
++          if (!surface || !surface->refreshNativeHDR() || !surface->shouldExposeHDR())
++            continue;
++        }
+--- /dev/null
++++ b/layer/WSISurfaceFormatAppend.hpp
+@@ -0,0 +1,65 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstddef>
++#include <limits>
++
++// The Vulkan caller supplies a capacity on input and expects the number of
++// entries actually written on output. vkroots::append() does not update that
++// count on its successful fill path. Preserve the caller-owned sType/pNext
++// members of VkSurfaceFormat2KHR when appending synthesized formats.
++namespace GamescopeWSILayer {
++
++  inline void WriteExtraSurfaceFormat(VkSurfaceFormatKHR& destination,
++                                      const VkSurfaceFormatKHR& format) {
++    destination = format;
++  }
++
++  inline void WriteExtraSurfaceFormat(VkSurfaceFormat2KHR& destination,
++                                      const VkSurfaceFormatKHR& format) {
++    destination.surfaceFormat = format;
++  }
++
++  template <typename Output, std::size_t N, typename Query>
++  VkResult AppendSurfaceFormats(Query&& query,
++                                const std::array<VkSurfaceFormatKHR, N>& extraFormats,
++                                uint32_t* pCount, Output* pFormats) {
++    uint32_t baseCount = 0;
++    VkResult result = query(&baseCount, nullptr);
++    if (result != VK_SUCCESS)
++      return result;
++
++    if (baseCount > std::numeric_limits<uint32_t>::max() - N)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++    if (!pFormats) {
++      *pCount = baseCount + uint32_t(N);
++      return VK_SUCCESS;
++    }
++
++    const uint32_t capacity = *pCount;
++    uint32_t baseWritten = std::min(baseCount, capacity);
++    if (baseWritten != 0) {
++      result = query(&baseWritten, pFormats);
++      if (result != VK_SUCCESS && result != VK_INCOMPLETE)
++        return result;
++    }
++
++    // Never append over an incomplete underlying enumeration. A changing
++    // driver format list requires a new query, not synthesized trailing data.
++    if (result == VK_INCOMPLETE || baseWritten < baseCount) {
++      *pCount = baseWritten;
++      return VK_INCOMPLETE;
++    }
++
++    const uint32_t appended = std::min(uint32_t(N), capacity - baseWritten);
++    for (uint32_t i = 0; i < appended; ++i)
++      WriteExtraSurfaceFormat(pFormats[baseWritten + i], extraFormats[i]);
++
++    *pCount = baseWritten + appended;
++    return appended == N ? VK_SUCCESS : VK_INCOMPLETE;
++  }
++
++} // namespace GamescopeWSILayer

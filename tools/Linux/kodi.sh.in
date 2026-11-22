@@ -50,10 +50,21 @@ do
 done
 
 KODI_BINARY=${APP_BINARY}
+KODI_LAUNCHER=${KODI_BINARY}
 
 if [ ! -x ${KODI_BINARY} ]; then
     echo "Error: ${KODI_BINARY} not found"
     exit 2
+fi
+
+# The optional FROG selector is installed only with a qualified app-local WSI
+# stage. Keep the Kodi binary as the crash-report and debugger target.
+GAMESCOPE_WSI_LAUNCHER="$LIBDIR/${bin_name}/gamescope-wsi/run-kodi.sh"
+if [ -x "$GAMESCOPE_WSI_LAUNCHER" ]; then
+    KODI_LAUNCHER="$GAMESCOPE_WSI_LAUNCHER"
+    export KODI_BIN="$KODI_BINARY"
+    export KODI_BUILD_DIR="$LIBDIR/${bin_name}"
+    export KODI_GAMESCOPE_WSI_PREFIX="$LIBDIR/${bin_name}/gamescope-wsi/app"
 fi
 
 APPORT_CORE="/var/crash/$(echo -n ${KODI_BINARY}|tr / _).$(id -u).crash"
@@ -211,7 +222,7 @@ while [ $(( $LOOP )) = "1" ]
 do
   [ -f "${APPORT_CORE}" ] && rm -f "${APPORT_CORE}"
   LOOP=0
-  ${KODI_BINARY} ${ENV_ARGS} $SAVED_ARGS &
+  ${KODI_LAUNCHER} ${ENV_ARGS} $SAVED_ARGS &
   CHILD=$!
   wait "${CHILD}"
   RET=$?

@@ -11,6 +11,23 @@ set(APP_LIB_DIR ${libdir}/${APP_NAME_LC})
 set(APP_DATA_DIR ${datarootdir}/${APP_NAME_LC})
 set(APP_INCLUDE_DIR ${includedir}/${APP_NAME_LC})
 
+# Build-time FROG staging is optional, but if present the installed launcher
+# and WSI must travel together under Kodi's private application directory.
+set(KODI_GAMESCOPE_WSI_PATCH
+    "${CMAKE_SOURCE_DIR}/tools/wayland/gamescope-wsi/gamescope-3.17.0-native-wayland-hdr-wsi.patch")
+if(EXISTS "${KODI_GAMESCOPE_WSI_PATCH}")
+  file(SHA256 "${KODI_GAMESCOPE_WSI_PATCH}" KODI_GAMESCOPE_WSI_PATCH_SHA)
+  string(SUBSTRING "${KODI_GAMESCOPE_WSI_PATCH_SHA}" 0 12 KODI_GAMESCOPE_WSI_PATCH_ID)
+  set(KODI_GAMESCOPE_WSI_APP_PREFIX
+      "${CMAKE_BINARY_DIR}/gamescope-wsi-native-wayland-3.17.0-${KODI_GAMESCOPE_WSI_PATCH_ID}/app")
+  set(KODI_GAMESCOPE_WSI_INSTALL_ROOT "${libdir}/${APP_NAME_LC}/gamescope-wsi")
+  configure_file(
+    "${CMAKE_SOURCE_DIR}/tools/wayland/gamescope-wsi/install-wsi.cmake.in"
+    "${CMAKE_BINARY_DIR}/scripts/install-kodi-gamescope-wsi.cmake" @ONLY)
+  install(SCRIPT "${CMAKE_BINARY_DIR}/scripts/install-kodi-gamescope-wsi.cmake"
+          COMPONENT kodi-bin)
+endif()
+
 # Set XBMC_STANDALONE_SH_PULSE so we can insert PulseAudio block into kodi-standalone
 if(EXISTS ${CMAKE_SOURCE_DIR}/tools/Linux/kodi-standalone.sh.pulse)
   if(ENABLE_PULSEAUDIO AND TARGET ${APP_NAME_LC}::PulseAudio)
