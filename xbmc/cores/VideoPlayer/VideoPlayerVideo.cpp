@@ -367,8 +367,20 @@ void CVideoPlayerVideo::Process()
   m_rewindStalled = false;
   m_outputSate = OUTPUT_NORMAL;
 
+  const auto retainedPictureAwaitingOutput = [this]()
+  {
+    return ShouldPrioritizeRetainedPicture(
+        m_picture.videoBuffer != nullptr,
+        m_outputSate == OUTPUT_AGAIN || m_outputSate == OUTPUT_RUNTIME_PENDING ||
+            m_outputSate == OUTPUT_RUNTIME_PREPARATION_PENDING);
+  };
+
   while (!m_bStop)
   {
+    // A priority message may be serviced while a retained picture is waiting for an
+    // output/runtime transition. Re-establish priority-only intake from the retained
+    // picture state on every loop turn so a normal demux packet cannot replace it.
+    onlyPrioMsgs = onlyPrioMsgs || retainedPictureAwaitingOutput();
     auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::duration<double, std::micro>(m_stalled ? frametime : frametime * 10));
     int iPriority = 0;
@@ -402,9 +414,7 @@ void CVideoPlayerVideo::Process()
     }
     else if (ret == MSGQ_TIMEOUT)
     {
-      if ((m_outputSate == OUTPUT_AGAIN || m_outputSate == OUTPUT_RUNTIME_PENDING ||
-           m_outputSate == OUTPUT_RUNTIME_PREPARATION_PENDING) &&
-          m_picture.videoBuffer)
+      if (retainedPictureAwaitingOutput())
       {
         m_outputSate = OutputPicture(&m_picture);
         if (m_outputSate == OUTPUT_AGAIN || m_outputSate == OUTPUT_RUNTIME_PENDING ||
@@ -443,7 +453,15 @@ void CVideoPlayerVideo::Process()
           m_pVideoCodec->SetCodecControl(DVD_CODEC_CTRL_DRAIN);
           if (!ProcessDecoderOutput(frametime, pts))
             break;
+          if (retainedPictureAwaitingOutput())
+          {
+            onlyPrioMsgs = true;
+            break;
+          }
         }
+
+        if (retainedPictureAwaitingOutput())
+          continue;
 
         CLog::Log(LOGDEBUG, "CVideoPlayerVideo - Stillframe detected, switching to forced {:f} fps",
                   m_fFrameRate);
@@ -603,6 +621,8 @@ void CVideoPlayerVideo::Process()
 
         if (!cont)
           break;
+        if (retainedPictureAwaitingOutput())
+          break; // A stream change below cancels this old-stream picture explicitly.
       }
 
       OpenStream(msg->m_hints, std::move(msg->m_codec), DecoderGenerationReason::STREAM_CHANGE);
@@ -613,17 +633,28 @@ void CVideoPlayerVideo::Process()
         m_picture.videoBuffer->Release();
         m_picture.videoBuffer = nullptr;
       }
+      m_outputSate = OUTPUT_NORMAL;
       m_pendingVideoStartTimestamp.reset();
       m_unpublishedRuntimePreparationRetries = 0;
     }
     else if (pMsg->IsType(CDVDMsg::VIDEO_DRAIN))
     {
+      bool deferredDrain = false;
       while (!m_bStop && m_pVideoCodec)
       {
         m_pVideoCodec->SetCodecControl(DVD_CODEC_CTRL_DRAIN);
         if (!ProcessDecoderOutput(frametime, pts))
           break;
+        if (retainedPictureAwaitingOutput())
+        {
+          deferredDrain = true;
+          break;
+        }
       }
+      // Drain is a normal-queue operation. Requeue it behind the retained picture so the
+      // picture can retry first and the remaining decoder output is drained afterward.
+      if (deferredDrain)
+        SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::VIDEO_DRAIN), 0);
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_PAUSE))
     {

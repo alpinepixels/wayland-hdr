@@ -13081,16 +13081,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             exactPendingVideoGuiRequest && exactQueuedPreparation && applicationRequestStillCurrent &&
             qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
             executionIdentity && *executionIdentity == submittingFrame.identity;
-        // The application request only becomes VIDEO_GUI when the window-system owner consumes
-        // the content-requirement publication that OutputPicture() issued for this exact
-        // picture immediately before this submission. Until that owner pass no VIDEO_GUI
-        // request exists for a preparation request to be bound to, so neither classifier above
-        // can hold and the first pictures of a stream would be dropped for a handoff that is
-        // already in flight. Retain the picture on the identity that owns this window: the
-        // exact publication for this picture and these generations, while the sampled
-        // application request is still GUI_ONLY. This grants no execution or presentation
-        // authority; the retry re-enters normal admission, where the exact queued-preparation
-        // classifier takes over once the owner has published the VIDEO_GUI request.
+        // The application policy can still describe the predecessor content while the window
+        // system owner has not consumed this picture's exact source requirement. This occurs
+        // during video-output replacement as well as GUI-only startup: for example, an HDR
+        // VIDEO_GUI request can remain current while the first SDR picture publishes its
+        // requirement. Retain only that exact picture/publication and generation tuple while
+        // the sampled request is still current and the policy content has not caught up. This
+        // grants no execution or presentation authority; the retry re-enters normal admission
+        // after the owner advances the output request.
         // m_lastRuntimeContentRequirementPublication is guarded by m_rendererLifecycleMutex,
         // which this scope holds. Do not query the window-system mailbox here: its owner takes
         // its mailbox mutex before m_rendererLifecycleMutex.
@@ -13113,8 +13111,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                 submittingFrame.colorPolicy.settingsGeneration;
         const bool applicationRequestAwaitsContentRequirement =
             currentApplicationRequest && currentApplicationRequest->IsValid() &&
-            currentApplicationRequest->participants ==
-                KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY;
+            contentRequirementPublication && applicationRequestStillCurrent &&
+            applicationPolicy &&
+            applicationPolicy->GetContentRequirement() !=
+                contentRequirementPublication->requirement;
         const bool contentRequirementPending =
             !qualifiedExecutionRejected && signalSubmission ==
                 KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED &&
@@ -13124,9 +13124,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                 submittingFrame.colorPolicy.desiredOutput.mode)
                 .has_value() &&
             KODI::VIDEO::IsVideoColorOutputStateValid(
-                submittingFrame.colorPolicy.desiredOutput) &&
-            qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
-            executionIdentity && *executionIdentity == submittingFrame.identity;
+                submittingFrame.colorPolicy.desiredOutput);
         if (contentRequirementPending)
         {
           CLog::LogF(LOGDEBUG,

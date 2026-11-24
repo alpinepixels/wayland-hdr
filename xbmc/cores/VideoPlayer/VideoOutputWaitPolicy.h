@@ -14,3 +14,9 @@ constexpr bool ShouldRetryVideoOutput(
   // renderer submission. Every other result retains the decoded candidate.
   return result != CRenderManager::BufferWaitResult::AVAILABLE;
 }
+
+constexpr bool ShouldPrioritizeRetainedPicture(bool hasRetainedPicture,
+                                               bool outputRetryPending) noexcept
+{
+  return hasRetainedPicture && outputRetryPending;
+}

@@ -455,7 +455,7 @@ VulkanVideoRenderer::SubmitColorOutputSignalForRuntimeRequest(
         return ColorOutputSignalSubmissionStatus::MATCHING_RUNTIME_PENDING;
       }
       KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
           "VULKAN-VIDEO EXECUTION_ROUTE result=UNAVAILABLE outputEncoding={} outputMode={} "
           "activePublished={} activeMatches={} activeExecutable={} activeBlock={} activeOwner={} "
           "activeRuntime={} candidatePublished={} candidateMatches={} candidateExecutable={} "
@@ -488,8 +488,9 @@ VulkanVideoRenderer::SubmitColorOutputSignalForRuntimeRequest(
     failure = "EXECUTION_AUTHORITY_STALE";
   if (failure)
   {
+    const auto logLevel = std::string_view{failure} == "RUNTIME_UNAVAILABLE" ? LOGDEBUG : LOGWARNING;
     KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGWARNING,
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, logLevel,
         "VULKAN-VIDEO OUTPUT_SIGNAL_ACK result=REJECTED reason={} encoding={} mode={} "
         "runtimeGeneration={} rendererExecutionGeneration={} physicalActivation=UNCHANGED",
         failure, static_cast<int>(output.encoding), static_cast<int>(output.mode),

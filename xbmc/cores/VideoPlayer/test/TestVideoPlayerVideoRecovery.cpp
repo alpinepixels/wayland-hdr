@@ -106,6 +106,14 @@ TEST(TestVideoPlayerVideoRecovery, NonAvailableBufferResultsRetainPicture)
       CRenderManager::BufferWaitResult::ADMISSION_CLOSED));
 }
 
+TEST(TestVideoPlayerVideoRecovery, RetainedOutputPictureKeepsPriorityQueueMode)
+{
+  EXPECT_TRUE(ShouldPrioritizeRetainedPicture(true, true));
+  EXPECT_FALSE(ShouldPrioritizeRetainedPicture(false, true));
+  EXPECT_FALSE(ShouldPrioritizeRetainedPicture(true, false));
+  EXPECT_FALSE(ShouldPrioritizeRetainedPicture(false, false));
+}
+
 TEST(TestVideoPlayerVideoRecovery, StartupReopenWithoutBoundaryContinuesConvergence)
 {
   EXPECT_FALSE(ShouldWaitForDecoderRecoveryBoundary(false, true));

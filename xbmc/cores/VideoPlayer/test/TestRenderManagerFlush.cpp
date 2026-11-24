@@ -8872,6 +8872,126 @@ TEST(TestRenderManagerColorTransport, QualifiedSignalRejectionStopsBeforeBackend
 }
 
 TEST(TestRenderManagerColorTransport,
+     ExactContentPublicationRetainsPictureWhilePredecessorVideoRequestIsCurrent)
+{
+  auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
+      CApplicationPresentationPolicy>();
+  ASSERT_TRUE(applicationPolicy);
+  const auto previousGuiMode = applicationPolicy->GetGuiOutputMode();
+  const auto previousContent = applicationPolicy->GetContentRequirement();
+  struct RestoreApplicationPresentationPolicy
+  {
+    std::shared_ptr<CApplicationPresentationPolicy> policy;
+    GuiOutputMode guiMode;
+    KODI::WINDOWING::RuntimeContentRequirement content;
+    ~RestoreApplicationPresentationPolicy()
+    {
+      (void)policy->SetGuiOutputMode(guiMode,
+                                     KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED);
+      (void)policy->SetContentRequirement(content);
+    }
+  } restore{applicationPolicy, previousGuiMode, previousContent};
+
+  // The previous stream requested HDR video. The next SDR source must be able to
+  // retain its exact first picture while the Wayland owner consumes its content
+  // requirement and publishes the matching SDR successor request.
+  (void)applicationPolicy->SetGuiOutputMode(
+      GuiOutputMode::SDR, KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED);
+  (void)applicationPolicy->SetContentRequirement(
+      KODI::WINDOWING::RuntimeContentRequirement::HDR);
+  const auto predecessorRequest = applicationPolicy->CurrentRequest();
+  ASSERT_TRUE(predecessorRequest);
+  EXPECT_EQ(predecessorRequest->participants,
+            KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI);
+  EXPECT_EQ(predecessorRequest->domain, KODI::WINDOWING::RuntimeOutputDomain::HDR);
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(6);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.colorOutputStatus = KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  VideoPicture picture;
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.identity = {8, 731, 6};
+  picture.sourceColorState =
+      CTestRenderManagerFlushAccess::SourceState(KODI::VIDEO::VideoSourceClassification::SDR);
+  picture.sourceColorState.encoding = {
+      AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  policy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  policy.safeFallbackExecution = KODI::VIDEO::SafeFallbackExecution::NONE;
+  policy.processing = {};
+  policy.processing.path = KODI::VIDEO::ProcessingPath::DIRECT;
+  policy.desiredOutput = {};
+  policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  policy.desiredOutput.outputSignal.decision =
+      KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
+
+  manager.UpdateSourceLifetimeEpoch(picture.identity.epoch, "TEST_PENDING_SDR_CONTENT");
+  manager.PublishQualifiedRuntimeContentRequirement(picture, policy);
+  ASSERT_EQ(winSystem.contentRequirementPublications.size(), 1U);
+  EXPECT_EQ(winSystem.contentRequirementPublications.front().sourceEpoch,
+            picture.identity.epoch);
+  EXPECT_EQ(winSystem.contentRequirementPublications.front().sourceSequence,
+            picture.identity.sequence);
+  EXPECT_EQ(applicationPolicy->CurrentRequest(), predecessorRequest);
+  EXPECT_EQ(applicationPolicy->GetContentRequirement(),
+            KODI::WINDOWING::RuntimeContentRequirement::HDR);
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation);
+  volatile std::atomic_bool stop{false};
+  const auto pending = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+  EXPECT_EQ(pending.result,
+            CRenderManager::PictureSubmissionResult::RUNTIME_PREPARATION_PENDING);
+  EXPECT_EQ(renderer.submissionCalls, 0);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+  EXPECT_EQ(picture.identity.epoch, 8U);
+  EXPECT_EQ(picture.identity.sequence, 731U);
+  EXPECT_EQ(picture.identity.timelineGeneration, 6U);
+
+  // The owner consumes the exact content requirement and publishes its successor application
+  // request independently of the retained picture. The next admission must leave the
+  // prepublication hold and enter the existing exact-runtime-pending retry path.
+  const auto ownerUpdate = applicationPolicy->SetContentRequirement(
+      winSystem.contentRequirementPublications.front().requirement);
+  ASSERT_TRUE(ownerUpdate.changed);
+  const auto successorRequest = applicationPolicy->CurrentRequest();
+  ASSERT_TRUE(successorRequest);
+  ASSERT_NE(successorRequest, predecessorRequest);
+  ASSERT_EQ(successorRequest->participants,
+            KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI);
+  ASSERT_EQ(successorRequest->domain,
+            KODI::WINDOWING::RuntimeOutputDomain::SDR);
+  renderer.colorOutputStatus =
+      KODI::VIDEO::ColorOutputSignalSubmissionStatus::MATCHING_RUNTIME_PENDING;
+  const auto successorReservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(successorReservation);
+  const auto runtimePending = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *successorReservation, policy);
+  EXPECT_EQ(runtimePending.result,
+            CRenderManager::PictureSubmissionResult::RUNTIME_TRANSITION_PENDING);
+  EXPECT_EQ(renderer.submissionCalls, 0);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport,
      QualifiedPqPreparationPrecedesAcknowledgementAndRejectsStaleTimeline)
 {
   auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
