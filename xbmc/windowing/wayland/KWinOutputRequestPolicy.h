@@ -14,6 +14,7 @@ struct KWinPolicyMode
   std::int32_t width{};
   std::int32_t height{};
   std::int32_t refreshMilliHz{};
+  std::uint64_t nativeModeIdentity{};
 };
 
 struct KWinPolicyModeCatalogue
@@ -24,6 +25,10 @@ struct KWinPolicyModeCatalogue
   std::uint64_t completedGeneration{};
   bool complete{};
   std::vector<KWinPolicyMode> modes;
+  std::uint64_t catalogueGeneration{};
+  std::uint64_t presentationSurfaceGeneration{};
+  std::uint32_t waylandOutputGlobal{};
+  std::uint64_t currentModeIdentity{};
 };
 
 struct KWinOutputRequest
@@ -38,6 +43,9 @@ struct KWinOutputRequest
   std::string expectedEdidDigest;
   std::uint64_t expectedDeviceGeneration{};
   std::uint64_t expectedPublicationGeneration{};
+  std::uint64_t expectedCatalogueGeneration{};
+  std::uint64_t expectedPresentationSurfaceGeneration{};
+  std::uint32_t expectedWaylandOutputGlobal{};
 };
 
 enum class KWinOutputRequestDecision
@@ -88,7 +96,9 @@ public:
     if (observation.status != KWinOutputObservationStatus::CURRENT ||
         !observation.device ||
         observation.publicationGeneration == 0 ||
-        observation.selectedOutputGeneration == 0)
+        observation.selectedOutputGeneration == 0 ||
+        (request.changeMode && (observation.presentationSurfaceGeneration == 0 ||
+                                observation.waylandOutputGlobal == 0)))
       return reject(D::NOT_READY, "no qualified current observation");
 
     const auto& device = *observation.device;
@@ -104,7 +114,9 @@ public:
         request.expectedDeviceLifetime == 0 ||
         request.expectedSelectedGeneration == 0 ||
         request.expectedDeviceGeneration == 0 ||
-        request.expectedPublicationGeneration == 0)
+        request.expectedPublicationGeneration == 0 ||
+        (request.changeMode && (request.expectedPresentationSurfaceGeneration == 0 ||
+                                request.expectedWaylandOutputGlobal == 0)))
       return reject(D::NOT_READY, "request identity not established");
 
     if (request.expectedDeviceGeneration !=
@@ -118,12 +130,16 @@ public:
         request.expectedEdidDigest != device.edidDigest ||
         request.expectedDeviceLifetime != device.deviceLifetime ||
         request.expectedSelectedGeneration !=
-            observation.selectedOutputGeneration)
+            observation.selectedOutputGeneration ||
+        (request.changeMode &&
+         (request.expectedPresentationSurfaceGeneration !=
+              observation.presentationSurfaceGeneration ||
+          request.expectedWaylandOutputGlobal != observation.waylandOutputGlobal)))
       return reject(D::IDENTITY_MISMATCH,
                     "selected physical-output identity changed");
 
-    const KWinPolicyMode current{
-        device.width, device.height, device.refreshMilliHz};
+    const KWinPolicyMode current{device.width, device.height, device.refreshMilliHz,
+                                 device.currentModeIdentity};
 
     const auto same = [](const KWinPolicyMode& a,
                          const KWinPolicyMode& b) {
@@ -138,8 +154,21 @@ public:
          request.targetMode.refreshMilliHz <= 0))
       return reject(D::UNSUPPORTED, "invalid target mode");
 
-    const bool modeChange =
-        request.changeMode && !same(current, request.targetMode);
+    if (request.changeMode && request.targetMode.nativeModeIdentity == 0)
+      return reject(D::NOT_READY, "exact native mode identity missing");
+
+    const bool modeChange = request.changeMode &&
+                            (!same(current, request.targetMode) ||
+                             current.nativeModeIdentity != request.targetMode.nativeModeIdentity);
+
+    if (request.changeMode &&
+        (request.expectedCatalogueGeneration == 0 || !catalogue.complete ||
+         catalogue.catalogueGeneration != request.expectedCatalogueGeneration ||
+         catalogue.presentationSurfaceGeneration != observation.presentationSurfaceGeneration ||
+         catalogue.waylandOutputGlobal != observation.waylandOutputGlobal ||
+         catalogue.deviceLifetime != device.deviceLifetime))
+      return reject(D::NOT_READY,
+                    "qualified physical mode catalogue changed");
 
     const bool hdrChange =
         request.changeHdr && device.hdrEnabled != request.targetHdr;
@@ -154,8 +183,7 @@ public:
 
     if (modeChange)
     {
-      if (!catalogue.complete ||
-          catalogue.completedGeneration == 0 ||
+      if (catalogue.completedGeneration == 0 ||
           catalogue.deviceLifetime == 0)
         return reject(D::NOT_READY,
                       "completed mode catalogue unavailable");
@@ -171,7 +199,8 @@ public:
 
       for (const auto& mode : catalogue.modes)
       {
-        if (same(mode, request.targetMode))
+        if (mode.nativeModeIdentity == request.targetMode.nativeModeIdentity &&
+            same(mode, request.targetMode))
           ++matches;
       }
 

@@ -31,6 +31,9 @@ public:
     return m_lifecycle.Active();
   }
 
+  [[nodiscard]] bool TimedOut() const { return m_lifecycle.TimedOut(); }
+  [[nodiscard]] bool Superseded() const { return m_lifecycle.Superseded(); }
+
   [[nodiscard]] bool Begin(
       std::uint64_t token,
       const KWinTransactionOutput& baseline,
@@ -47,6 +50,16 @@ public:
   [[nodiscard]] bool MarkSubmitted(std::uint64_t token)
   {
     return m_lifecycle.Submitted(token);
+  }
+
+  [[nodiscard]] bool MarkTimedOut(std::uint64_t token)
+  {
+    return m_lifecycle.MarkTimedOut(token);
+  }
+
+  [[nodiscard]] bool MarkSuperseded(std::uint64_t token)
+  {
+    return m_lifecycle.MarkSuperseded(token);
   }
 
   // Returns true only when the observation verifies completion.
@@ -71,7 +84,7 @@ public:
     // lifetime. This can cancel a replaced physical device.
     if (phase == KWinTransactionPhase::ACKED)
     {
-      const bool verified = m_lifecycle.Observe(token, observation);
+      const bool verified = m_lifecycle.Observe(token, observation, true);
       if (verified)
         m_latest = observation;
 
@@ -80,7 +93,7 @@ public:
 
     // In SUBMITTED, inspect identity first, including replacement.
     // Observe() is deliberately unable to verify pre-ACK.
-    (void)m_lifecycle.Observe(token, observation);
+    (void)m_lifecycle.Observe(token, observation, false);
 
     if (!m_lifecycle.Active())
     {
@@ -117,7 +130,7 @@ public:
     // A device publication may precede the compositor callback.
     // Reconcile the latest completed physical evidence here.
     if (m_latest)
-      (void)m_lifecycle.Observe(token, *m_latest);
+      (void)m_lifecycle.Observe(token, *m_latest, false);
 
     return true;
   }
@@ -133,7 +146,12 @@ public:
 
   [[nodiscard]] bool OnAuthorityLost(std::uint64_t token)
   {
-    if (!m_lifecycle.Cancel(token))
+    if (m_lifecycle.Phase() == KWinTransactionPhase::PREPARED)
+    {
+      if (!m_lifecycle.Cancel(token))
+        return false;
+    }
+    else if (!m_lifecycle.MarkSuperseded(token))
       return false;
 
     m_latest.reset();

@@ -24,7 +24,9 @@ int main()
   alternate.completedGeneration = 2;
   current = resolver.Resolve(selected, {alternate});
   assert(current.status == KWinOutputObservationStatus::MODE_MISMATCH);
-  assert(!current.device);
+  assert(current.device);
+  assert(current.device->completedGeneration == 2);
+  assert(current.device->refreshMilliHz == 119880);
 
   selected.refreshMilliHz = 119880;
   selected.selectedOutputGeneration = 13;

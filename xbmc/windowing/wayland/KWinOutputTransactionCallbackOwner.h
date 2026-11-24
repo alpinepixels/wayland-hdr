@@ -73,6 +73,24 @@ public:
            state->reconciler.MarkSubmitted(token);
   }
 
+  [[nodiscard]] bool MarkTimedOut(std::uint64_t token)
+  {
+    auto state = AcquireState();
+    if (!state)
+      return false;
+    std::lock_guard lock(state->mutex);
+    return !state->stopped && state->reconciler.MarkTimedOut(token);
+  }
+
+  [[nodiscard]] bool MarkSuperseded(std::uint64_t token)
+  {
+    auto state = AcquireState();
+    if (!state)
+      return false;
+    std::lock_guard lock(state->mutex);
+    return !state->stopped && state->reconciler.MarkSuperseded(token);
+  }
+
   // Callback closures hold weak state, never this or a native proxy.
   // A callback is usable only by the transaction that created it.
   [[nodiscard]] Callbacks MakeCallbacks(std::uint64_t token) const
@@ -140,6 +158,24 @@ public:
 
     std::lock_guard lock(state->mutex);
     return state->reconciler.Phase();
+  }
+
+  [[nodiscard]] bool TimedOut() const
+  {
+    auto state = AcquireState();
+    if (!state)
+      return false;
+    std::lock_guard lock(state->mutex);
+    return state->reconciler.TimedOut();
+  }
+
+  [[nodiscard]] bool Superseded() const
+  {
+    auto state = AcquireState();
+    if (!state)
+      return false;
+    std::lock_guard lock(state->mutex);
+    return state->reconciler.Superseded();
   }
 
   void Stop()

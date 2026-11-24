@@ -61,13 +61,17 @@
 #include "platform/linux/TimeUtils.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <sys/stat.h>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 
 using namespace KODI::WINDOWING;
 using namespace KODI::WINDOWING::WAYLAND;
@@ -316,21 +320,15 @@ bool CWinSystemWayland::DestroyWindowSystem()
   {
     const bool hadConfiguration =
         m_kwinNativeConfigurationOwner->HasConfiguration();
+    const auto phase = m_kwinNativeConfigurationOwner->Phase();
 
     m_kwinNativeConfigurationOwner->Stop();
     m_kwinNativeConfigurationOwner.reset();
 
-    if (m_kwinConfigLifetimeProbeAttempted)
-    {
-      CLog::Log(LOGINFO,
-                "KWOUTPUT-CONFIG-LIFETIME result=RELEASED "
-                "hadConfiguration={} submitted=false",
-                hadConfiguration);
-    }
-
-    CLog::Log(LOGINFO,
+    CLog::Log(LOGDEBUG,
               "KWOUTPUT-NATIVE-OWNER lifecycle=STOPPED "
-              "configuration=false submitted=false");
+              "hadConfiguration={} terminalPhase={}",
+              hadConfiguration, static_cast<int>(phase));
   }
 
   if (m_kwinOutputObserver)
@@ -1872,6 +1870,562 @@ CWinSystemWayland::Sizes CWinSystemWayland::CalculateSizes(CSizeInt size,
   }
 
   return result;
+}
+
+void CWinSystemWayland::ProgressKWinNativeModeTransactions(
+    const KWinSelectedOutputObservation& observation,
+    const std::vector<KWinOutputDeviceEvidence>& completedDevices)
+{
+  if (!KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE")) ||
+      !m_kwinNativeConfigurationOwner || !m_kwinOutputObserver ||
+      !m_kwinManagementObserver)
+    return;
+
+  using Phase = KWinTransactionPhase;
+  using RequestStatus = KWinManualModeRequestStatus;
+  const auto now = std::chrono::steady_clock::now();
+
+  // The request file is a small, user-owned, atomic-replacement interface for
+  // explicit qualification only. No request file or gate means no actuation.
+  if (m_kwinNextRequestPoll == std::chrono::steady_clock::time_point{} ||
+      now >= m_kwinNextRequestPoll)
+  {
+    m_kwinNextRequestPoll = now + std::chrono::milliseconds{500};
+    const char* runtimeDirectory = getenv("XDG_RUNTIME_DIR");
+    if (runtimeDirectory && runtimeDirectory[0] == '/')
+    {
+      const std::string path = std::string(runtimeDirectory) + "/kodi-kwin-mode-request";
+      const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      if (fd >= 0)
+      {
+        struct stat fileStatus
+        {
+        };
+        const bool validFile = fstat(fd, &fileStatus) == 0 && S_ISREG(fileStatus.st_mode) &&
+                               fileStatus.st_uid == geteuid() &&
+                               (fileStatus.st_mode & 0077) == 0 && fileStatus.st_size > 0 &&
+                               fileStatus.st_size <= 256;
+        char buffer[257]{};
+        ssize_t count = -1;
+        if (validFile)
+        {
+          do
+          {
+            count = read(fd, buffer, sizeof(buffer));
+          } while (count < 0 && errno == EINTR);
+        }
+        close(fd);
+
+        const auto request = validFile && count > 0 && count <= 256
+                                 ? ParseKWinManualModeRequest(
+                                       std::string_view(buffer, static_cast<std::size_t>(count)))
+                                 : std::nullopt;
+        if (!request)
+        {
+          const std::string diagnostic = validFile ? "INVALID_REQUEST_FILE_CONTENT"
+                                                   : "INVALID_REQUEST_FILE_METADATA";
+          if (diagnostic != m_kwinLastRequestDiagnostic)
+          {
+            m_kwinLastRequestDiagnostic = diagnostic;
+            CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=REJECTED reason={}", diagnostic);
+          }
+        }
+        else if (KWinRequestSequenceIsNew(*request, m_kwinLastManualRequestSequence))
+        {
+          if (m_kwinPendingManualRequest)
+          {
+            CLog::Log(LOGDEBUG,
+                      "KWOUTPUT-MODE-REQUEST state=SUPERSEDED requestSequence={} "
+                      "byRequestSequence={}",
+                      m_kwinPendingManualRequest->requestSequence, request->requestSequence);
+          }
+          m_kwinLastManualRequestSequence = request->requestSequence;
+          m_kwinPendingManualRequest = *request;
+          m_kwinLastRequestDiagnostic.clear();
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-REQUEST state=QUEUED requestSequence={} surface={} "
+                    "outputGlobal={} catalogue={} device={} edid={} deviceLifetime={} "
+                    "nativeMode={} target={}x{}@{}mHz",
+                    request->requestSequence, request->presentationSurfaceGeneration,
+                    request->waylandOutputGlobal, request->catalogueGeneration,
+                    request->uuid, request->edidDigest, request->deviceLifetime,
+                    request->nativeModeIdentity, request->width, request->height,
+                    request->refreshMilliHz);
+        }
+        else if (request->requestSequence < m_kwinLastManualRequestSequence)
+        {
+          const auto diagnostic = "NON_MONOTONIC_SEQUENCE:" +
+                                  std::to_string(request->requestSequence);
+          if (diagnostic != m_kwinLastRequestDiagnostic)
+          {
+            m_kwinLastRequestDiagnostic = diagnostic;
+            CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=REJECTED reason={}", diagnostic);
+          }
+        }
+      }
+      else if (errno != ENOENT)
+      {
+        const auto diagnostic = "REQUEST_FILE_OPEN_FAILED:" + std::to_string(errno);
+        if (diagnostic != m_kwinLastRequestDiagnostic)
+        {
+          m_kwinLastRequestDiagnostic = diagnostic;
+          CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=REJECTED reason={}", diagnostic);
+        }
+      }
+    }
+  }
+
+  // Reject a queued request as soon as its physical surface/output authority
+  // is known to have changed. Temporary lack of a completed snapshot waits.
+  if (m_kwinPendingManualRequest)
+  {
+    const auto& request = *m_kwinPendingManualRequest;
+    if (!m_presentationSurfaceIdentity ||
+        m_presentationSurfaceIdentity->generation !=
+            request.presentationSurfaceGeneration ||
+        (observation.waylandOutputGlobal != 0 &&
+         observation.waylandOutputGlobal != request.waylandOutputGlobal))
+    {
+      CLog::Log(LOGDEBUG,
+                "KWOUTPUT-MODE-REQUEST state=REJECTED reason=STALE_SURFACE_OUTPUT_AUTHORITY "
+                "requestSequence={} surface={} observedSurface={} outputGlobal={} observedOutput={} "
+                "device={} edid={} deviceLifetime={} catalogue={} nativeMode={} "
+                "target={}x{}@{}mHz",
+                request.requestSequence, request.presentationSurfaceGeneration,
+                m_presentationSurfaceIdentity ? m_presentationSurfaceIdentity->generation : 0,
+                request.waylandOutputGlobal, observation.waylandOutputGlobal,
+                request.uuid, request.edidDigest, request.deviceLifetime,
+                request.catalogueGeneration, request.nativeModeIdentity,
+                request.width, request.height, request.refreshMilliHz);
+      m_kwinPendingManualRequest.reset();
+    }
+    else if (const auto& catalogue = m_kwinPhysicalModeCataloguePublisher.Get(); catalogue &&
+             (catalogue->presentationSurfaceGeneration !=
+                  request.presentationSurfaceGeneration ||
+              catalogue->waylandOutputGlobal != request.waylandOutputGlobal ||
+              catalogue->catalogueGeneration != request.catalogueGeneration ||
+              catalogue->uuid != request.uuid ||
+              catalogue->edidDigest != request.edidDigest ||
+              catalogue->deviceLifetime != request.deviceLifetime))
+    {
+      CLog::Log(LOGDEBUG,
+                "KWOUTPUT-MODE-REQUEST state=REJECTED reason=STALE_CATALOGUE_AUTHORITY "
+                "requestSequence={} requestCatalogue={} currentCatalogue={} "
+                "requestDevice={} currentDevice={} requestUuid={} currentUuid={} "
+                "requestEdid={} currentEdid={}",
+                request.requestSequence, request.catalogueGeneration,
+                catalogue->catalogueGeneration, request.deviceLifetime,
+                catalogue->deviceLifetime, request.uuid, catalogue->uuid,
+                request.edidDigest, catalogue->edidDigest);
+      m_kwinPendingManualRequest.reset();
+    }
+  }
+
+  auto& owner = *m_kwinNativeConfigurationOwner;
+  if (m_kwinTransactionBaseline && m_kwinTransactionToken != 0)
+  {
+    const auto phaseBefore = owner.Phase();
+    const bool active = phaseBefore == Phase::SUBMITTED || phaseBefore == Phase::ACKED;
+
+    if (active && !owner.Superseded())
+    {
+      const auto& baseline = *m_kwinTransactionBaseline;
+      const auto& currentCatalogue = m_kwinPhysicalModeCataloguePublisher.Get();
+      const bool changedSurface =
+          !m_presentationSurfaceIdentity ||
+          m_presentationSurfaceIdentity->generation !=
+              baseline.presentationSurfaceGeneration;
+      const bool changedOutput = observation.waylandOutputGlobal != 0 &&
+                                 observation.waylandOutputGlobal !=
+                                     baseline.waylandOutputGlobal;
+      const bool changedCatalogue =
+          !currentCatalogue ||
+          currentCatalogue->catalogueGeneration != baseline.catalogueGeneration ||
+          currentCatalogue->deviceLifetime != baseline.identity.deviceLifetime ||
+          currentCatalogue->uuid != baseline.identity.uuid ||
+          currentCatalogue->edidDigest != baseline.identity.edidDigest;
+      const bool newerRequestSupersedes =
+          m_kwinPendingManualRequest &&
+          (m_kwinPendingManualRequest->nativeModeIdentity !=
+               (m_kwinTransactionIntent
+                    ? m_kwinTransactionIntent->targetNativeModeIdentity
+                    : 0) ||
+           m_kwinPendingManualRequest->presentationSurfaceGeneration !=
+               baseline.presentationSurfaceGeneration ||
+           m_kwinPendingManualRequest->waylandOutputGlobal != baseline.waylandOutputGlobal);
+      if (changedSurface || changedOutput || changedCatalogue || newerRequestSupersedes)
+      {
+        if (owner.MarkSuperseded(m_kwinTransactionToken))
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-TXN state=SUPERSEDED transaction={} "
+                    "surfaceChanged={} outputChanged={} catalogueChanged={} "
+                    "newerRequest={} stillReconciling=true",
+                    m_kwinTransactionToken,
+                    changedSurface, changedOutput, changedCatalogue,
+                    m_kwinPendingManualRequest.has_value());
+      }
+    }
+
+    if (active)
+    {
+      const auto& baseline = *m_kwinTransactionBaseline;
+      const KWinOutputDeviceEvidence* exactDevice = nullptr;
+      std::size_t exactMatches = 0;
+      for (const auto& device : completedDevices)
+      {
+        if (device.uuid == baseline.identity.uuid &&
+            device.edidDigest == baseline.identity.edidDigest &&
+            device.deviceLifetime == baseline.identity.deviceLifetime)
+        {
+          ++exactMatches;
+          exactDevice = &device;
+        }
+      }
+
+      if (exactMatches == 1 && exactDevice && exactDevice->complete &&
+          exactDevice->completedGeneration > m_kwinTransactionLastDeviceGeneration)
+      {
+        KWinTransactionOutput physical = baseline;
+        physical.deviceGeneration = exactDevice->completedGeneration;
+        // The device-completion generation is the per-output freshness witness;
+        // global selected-output publication can stop changing during reassociation.
+        physical.publicationGeneration = exactDevice->completedGeneration;
+        physical.width = exactDevice->width;
+        physical.height = exactDevice->height;
+        physical.refreshMilliHz = exactDevice->refreshMilliHz;
+        physical.hdr = exactDevice->hdrEnabled;
+        physical.currentModeIdentity = exactDevice->currentModeIdentity;
+        m_kwinTransactionLastDeviceGeneration = exactDevice->completedGeneration;
+        const bool verified = owner.Observe(m_kwinTransactionToken, physical);
+        CLog::Log(LOGDEBUG,
+                  "KWOUTPUT-MODE-TXN state=PHYSICAL_OBSERVATION transaction={} "
+                  "verified={} phase={} uuid={} edid={} deviceLifetime={} deviceGeneration={} "
+                  "surface={} outputGlobal={} catalogue={} mode={}x{}@{}mHz "
+                  "currentModeIdentity={} targetModeIdentity={} timedOut={} superseded={}",
+                  m_kwinTransactionToken, verified, static_cast<int>(owner.Phase()),
+                  physical.identity.uuid, physical.identity.edidDigest,
+                  physical.identity.deviceLifetime, physical.deviceGeneration,
+                  physical.presentationSurfaceGeneration, physical.waylandOutputGlobal,
+                  physical.catalogueGeneration, physical.width, physical.height,
+                  physical.refreshMilliHz, physical.currentModeIdentity,
+                  m_kwinTransactionIntent ?
+                      m_kwinTransactionIntent->targetNativeModeIdentity : 0,
+                  owner.TimedOut(), owner.Superseded());
+      }
+
+      if ((owner.Phase() == Phase::SUBMITTED || owner.Phase() == Phase::ACKED) &&
+          !owner.TimedOut() && now - m_kwinTransactionStarted >=
+                                    std::chrono::seconds{20})
+      {
+        if (owner.MarkTimedOut(m_kwinTransactionToken))
+        {
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-TXN state=TIMED_OUT_UNRESOLVED transaction={} "
+                    "phase={} retainConfiguration=true pendingRequest={}",
+                    m_kwinTransactionToken, static_cast<int>(owner.Phase()),
+                    m_kwinPendingManualRequest.has_value());
+        }
+      }
+    }
+
+    const auto phaseAfter = owner.Phase();
+    if (phaseAfter != m_kwinTransactionLastReportedPhase)
+    {
+      CLog::Log(LOGDEBUG,
+                "KWOUTPUT-MODE-TXN state=PHASE transaction={} from={} to={} "
+                "timedOut={} superseded={} failureReason={}",
+                m_kwinTransactionToken,
+                static_cast<int>(m_kwinTransactionLastReportedPhase),
+                static_cast<int>(phaseAfter), owner.TimedOut(), owner.Superseded(),
+                owner.FailureReason());
+      m_kwinTransactionLastReportedPhase = phaseAfter;
+    }
+
+    if (phaseAfter == Phase::VERIFIED || phaseAfter == Phase::FAILED ||
+        phaseAfter == Phase::CANCELLED)
+    {
+      const bool released = owner.ReleaseConfiguration();
+      CLog::Log(released ? LOGDEBUG : LOGERROR,
+                "KWOUTPUT-MODE-TXN state=TERMINAL transaction={} phase={} "
+                "configurationReleased={}",
+                m_kwinTransactionToken, static_cast<int>(phaseAfter), released);
+      if (released)
+      {
+        m_kwinTransactionBaseline.reset();
+        m_kwinTransactionIntent.reset();
+        m_kwinTransactionToken = 0;
+        m_kwinTransactionLastDeviceGeneration = 0;
+        m_kwinTransactionStarted = {};
+        m_kwinTransactionLastReportedPhase = Phase::IDLE;
+      }
+    }
+  }
+
+  // Only one native mutation may remain unresolved. A superseding request is
+  // retained as the newest desired transaction and is revalidated when the old
+  // compositor request reaches a real terminal outcome.
+  if (m_kwinTransactionBaseline || !m_kwinPendingManualRequest)
+    return;
+
+  const auto& manualRequest = *m_kwinPendingManualRequest;
+  const auto& catalogue = m_kwinPhysicalModeCataloguePublisher.Get();
+  if (!catalogue || observation.status != KWinOutputObservationStatus::CURRENT ||
+      !observation.device)
+  {
+    const auto diagnostic = "WAITING_FOR_CURRENT_OBSERVATION:" +
+                            std::to_string(manualRequest.requestSequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+
+  const auto inventory = m_kwinOutputObserver->CompleteInventory();
+  if (!inventory)
+  {
+    const auto diagnostic = "WAITING_FOR_COMPLETE_DEVICE_INVENTORY:" +
+                            std::to_string(manualRequest.requestSequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+
+  const KWinQualifiedPhysicalMode* targetMode = nullptr;
+  const auto manualStatus = ValidateKWinManualModeRequest(
+      manualRequest, true, *catalogue, *inventory, targetMode);
+  if (manualStatus != RequestStatus::ACCEPT || !targetMode)
+  {
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} reason={} "
+              "surface={} outputGlobal={} catalogue={} deviceLifetime={} nativeMode={}",
+              manualRequest.requestSequence, static_cast<int>(manualStatus),
+              manualRequest.presentationSurfaceGeneration, manualRequest.waylandOutputGlobal,
+              manualRequest.catalogueGeneration, manualRequest.deviceLifetime,
+              manualRequest.nativeModeIdentity);
+    m_kwinPendingManualRequest.reset();
+    return;
+  }
+
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  const bool presentationCurrent =
+      presentation.active && !presentation.preparing && !presentation.retiring &&
+      m_presentationSurfaceIdentity && m_presentationGeometry.drawableGeneration &&
+      presentation.active->identity.surface == *m_presentationSurfaceIdentity &&
+      presentation.active->identity.drawable == *m_presentationGeometry.drawableGeneration;
+  if (!presentationCurrent)
+  {
+    const auto diagnostic = "WAITING_FOR_CURRENT_PRESENTATION:" +
+                            std::to_string(manualRequest.requestSequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+
+  const auto& device = *observation.device;
+  KWinOutputRequest request;
+  request.expectedUuid = device.uuid;
+  request.expectedEdidDigest = device.edidDigest;
+  request.expectedDeviceLifetime = device.deviceLifetime;
+  request.expectedSelectedGeneration = observation.selectedOutputGeneration;
+  request.expectedDeviceGeneration = device.completedGeneration;
+  request.expectedPublicationGeneration = observation.publicationGeneration;
+  request.expectedCatalogueGeneration = catalogue->catalogueGeneration;
+  request.expectedPresentationSurfaceGeneration =
+      catalogue->presentationSurfaceGeneration;
+  request.expectedWaylandOutputGlobal = catalogue->waylandOutputGlobal;
+  request.changeMode = true;
+  request.changeHdr = false;
+  request.targetMode = {targetMode->width, targetMode->height,
+                        targetMode->refreshMilliHz, targetMode->nativeModeIdentity};
+
+  const auto proposal = ResolveKWinObservedRequest(
+      observation, *catalogue, request, false, false);
+  if (proposal.decision != KWinOutputRequestDecision::PROPOSED)
+  {
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} "
+              "reason=POLICY decision={} detail={}",
+              manualRequest.requestSequence, static_cast<int>(proposal.decision),
+              proposal.reason ? proposal.reason : "unknown");
+    m_kwinPendingManualRequest.reset();
+    return;
+  }
+
+  const auto nativeResult = m_kwinOutputObserver->ValidateNative(observation, request, proposal);
+  if (nativeResult != KWinNativeValidation::ACCEPT)
+  {
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} "
+              "reason=NATIVE_REVALIDATION result={} nativeModeIdentity={}",
+              manualRequest.requestSequence, static_cast<int>(nativeResult),
+              request.targetMode.nativeModeIdentity);
+    m_kwinPendingManualRequest.reset();
+    return;
+  }
+
+  // The caller's monotonic request sequence is also the immutable transaction
+  // identity. It is carried through native callback ownership and all logs.
+  const std::uint64_t token = manualRequest.requestSequence;
+
+  KWinTransactionOutput baseline;
+  baseline.identity = {device.uuid, device.edidDigest, device.deviceLifetime};
+  baseline.deviceGeneration = device.completedGeneration;
+  baseline.publicationGeneration = device.completedGeneration;
+  baseline.catalogueGeneration = catalogue->catalogueGeneration;
+  baseline.presentationSurfaceGeneration = catalogue->presentationSurfaceGeneration;
+  baseline.waylandOutputGlobal = catalogue->waylandOutputGlobal;
+  baseline.currentModeIdentity = device.currentModeIdentity;
+  baseline.width = device.width;
+  baseline.height = device.height;
+  baseline.refreshMilliHz = device.refreshMilliHz;
+  baseline.hdr = device.hdrEnabled;
+
+  KWinTransactionIntent intent;
+  intent.changeMode = true;
+  intent.width = targetMode->width;
+  intent.height = targetMode->height;
+  intent.refreshMilliHz = targetMode->refreshMilliHz;
+  intent.changeHdr = false;
+  intent.hdr = baseline.hdr;
+  intent.targetNativeModeIdentity = targetMode->nativeModeIdentity;
+
+  auto configuration = m_kwinManagementObserver->CreateConfiguration();
+  if (!configuration)
+  {
+    const auto diagnostic = "WAITING_FOR_NATIVE_CONFIGURATION:" +
+                            std::to_string(manualRequest.requestSequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+
+  const bool prepared = owner.Begin(token, baseline, intent);
+  bool adopted = false;
+  if (prepared)
+    adopted = owner.Adopt(token, std::move(*configuration));
+  if (!adopted)
+  {
+    if (prepared)
+      (void)owner.CancelPrepared(token);
+    const bool released = owner.ReleaseConfiguration();
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-TXN state=REJECTED requestSequence={} transaction={} "
+              "reason=PREPARATION_FAILED prepared={} adopted={} released={}",
+              manualRequest.requestSequence, token, prepared, adopted, released);
+    m_kwinPendingManualRequest.reset();
+    return;
+  }
+
+  // Configuration creation is deliberately separated from native selection.
+  // Re-read every authority that can change before entering the observer's
+  // locked native-proxy callback; a catalogue generation is not a lease.
+  const auto& finalCatalogue = m_kwinPhysicalModeCataloguePublisher.Get();
+  const auto finalInventory = m_kwinOutputObserver->CompleteInventory();
+  const KWinQualifiedPhysicalMode* finalTargetMode = nullptr;
+  const auto finalAuthority =
+      finalCatalogue && finalInventory && m_presentationSurfaceIdentity &&
+              m_presentationSurfaceIdentity->generation ==
+                  manualRequest.presentationSurfaceGeneration &&
+              observation.status == KWinOutputObservationStatus::CURRENT &&
+              observation.waylandOutputGlobal == manualRequest.waylandOutputGlobal
+          ? ValidateKWinManualModeRequest(manualRequest, true, *finalCatalogue,
+                                          *finalInventory, finalTargetMode)
+          : RequestStatus::STALE_AUTHORITY;
+  const bool sameTargetFacts = finalTargetMode && targetMode &&
+                               finalTargetMode->nativeModeIdentity ==
+                                   targetMode->nativeModeIdentity &&
+                               finalTargetMode->width == targetMode->width &&
+                               finalTargetMode->height == targetMode->height &&
+                               finalTargetMode->refreshMilliHz == targetMode->refreshMilliHz;
+  const auto finalProposal =
+      finalAuthority == RequestStatus::ACCEPT && sameTargetFacts && finalCatalogue
+          ? ResolveKWinObservedRequest(observation, *finalCatalogue, request, false, false)
+          : KWinOutputRequestResult{};
+  const auto finalNativeValidation =
+      finalProposal.decision == KWinOutputRequestDecision::PROPOSED
+          ? m_kwinOutputObserver->ValidateNative(observation, request, finalProposal)
+          : KWinNativeValidation::NOT_READY;
+  if (finalAuthority != RequestStatus::ACCEPT || !sameTargetFacts ||
+      finalProposal.decision != KWinOutputRequestDecision::PROPOSED ||
+      finalNativeValidation != KWinNativeValidation::ACCEPT)
+  {
+    const bool cancelled = owner.CancelPrepared(token);
+    const bool released = owner.ReleaseConfiguration();
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-TXN state=REJECTED requestSequence={} transaction={} "
+              "reason=FINAL_AUTHORITY_REVALIDATION manualStatus={} sameTargetFacts={} "
+              "policyDecision={} nativeValidation={} cancelled={} released={} "
+              "device={} edid={} surface={} outputGlobal={} catalogue={} nativeMode={}",
+              manualRequest.requestSequence, token, static_cast<int>(finalAuthority),
+              sameTargetFacts, static_cast<int>(finalProposal.decision),
+              static_cast<int>(finalNativeValidation), cancelled, released,
+              manualRequest.uuid, manualRequest.edidDigest,
+              manualRequest.presentationSurfaceGeneration,
+              manualRequest.waylandOutputGlobal, manualRequest.catalogueGeneration,
+              manualRequest.nativeModeIdentity);
+    m_kwinPendingManualRequest.reset();
+    return;
+  }
+
+  bool callbackInvoked = false;
+  bool nativeModeValid = false;
+  KWinNativeSubmitResult submitResult = KWinNativeSubmitResult::REJECTED;
+  const auto executionResult = m_kwinOutputObserver->WithValidatedNative(
+      observation, request, finalProposal,
+      [&](const wayland::kde_output_device_v2_t& nativeDevice,
+          const wayland::kde_output_device_mode_v2_t* nativeMode) {
+        callbackInvoked = true;
+        nativeModeValid = nativeMode && static_cast<bool>(*nativeMode);
+        if (nativeDevice && nativeModeValid)
+          submitResult = owner.SubmitMode(token, nativeDevice, *nativeMode);
+      });
+
+  if (executionResult != KWinNativeValidation::ACCEPT ||
+      submitResult == KWinNativeSubmitResult::REJECTED)
+  {
+    if (owner.Phase() == Phase::PREPARED)
+      (void)owner.CancelPrepared(token);
+    const bool released = owner.ReleaseConfiguration();
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-TXN state=REJECTED requestSequence={} transaction={} "
+              "reason=SUBMIT_BOUNDARY executionResult={} callbackInvoked={} "
+              "nativeModeValid={} released={}",
+              manualRequest.requestSequence, token, static_cast<int>(executionResult),
+              callbackInvoked, nativeModeValid, released);
+    m_kwinPendingManualRequest.reset();
+    return;
+  }
+
+  m_kwinTransactionBaseline = baseline;
+  m_kwinTransactionIntent = intent;
+  m_kwinTransactionToken = token;
+  m_kwinTransactionLastDeviceGeneration = baseline.deviceGeneration;
+  m_kwinTransactionStarted = std::chrono::steady_clock::now();
+  m_kwinTransactionLastReportedPhase = owner.Phase();
+  m_kwinPendingManualRequest.reset();
+  CLog::Log(LOGDEBUG,
+            "KWOUTPUT-MODE-TXN state={} transaction={} requestSequence={} owner={} "
+            "surface={} outputGlobal={} catalogue={} deviceLifetime={} "
+            "targetModeIdentity={} target={}x{}@{}mHz callbackInvoked={} nativeModeValid={}",
+            submitResult == KWinNativeSubmitResult::SUBMITTED ? "SUBMITTED"
+                                                             : "ISSUE_UNCERTAIN",
+            token, manualRequest.requestSequence,
+            static_cast<int>(owner.Phase()), baseline.presentationSurfaceGeneration,
+            baseline.waylandOutputGlobal, baseline.catalogueGeneration,
+            baseline.identity.deviceLifetime, intent.targetNativeModeIdentity,
+            intent.width, intent.height, intent.refreshMilliHz,
+            callbackInvoked, nativeModeValid);
 }
 
 std::optional<CSizeInt> CWinSystemWayland::FullscreenOutputExtent()
@@ -3577,532 +4131,7 @@ bool CWinSystemWayland::MessagePump()
       }
     }
 
-    // J6E5C: transaction-scoped physical reconciliation.
-    // Do not relax the selected-output resolver's MODE_MISMATCH policy.
-    // A pending transaction can observe completed KDE device evidence
-    // while Kodi's normal display snapshot is converging.
-    if (m_kwinTransactionBaseline && m_kwinNativeConfigurationOwner)
-    {
-      constexpr std::uint64_t transactionToken = 2;
-      const auto& baseline = *m_kwinTransactionBaseline;
-      const auto phaseBefore = m_kwinNativeConfigurationOwner->Phase();
-
-      if ((phaseBefore == KWinTransactionPhase::SUBMITTED ||
-           phaseBefore == KWinTransactionPhase::ACKED) &&
-          selected.authoritative &&
-          selected.connectorName == m_kwinTransactionConnector)
-      {
-        const KWinOutputDeviceEvidence* candidate = nullptr;
-        unsigned int matches = 0;
-
-        // Select by the original connector, never by device order.
-        // A replacement of that connector is passed to J4, which
-        // compares its UUID, EDID digest and device lifetime.
-        for (const auto& completed : completedKWinDevices)
-        {
-          if (completed.connectorName != m_kwinTransactionConnector)
-            continue;
-
-          ++matches;
-          candidate = &completed;
-        }
-
-        if (matches == 1 && candidate &&
-            candidate->complete &&
-            candidate->completedGeneration != 0 &&
-            !candidate->uuid.empty() &&
-            !candidate->edidDigest.empty() &&
-            candidate->deviceLifetime != 0 &&
-            candidate->width > 0 &&
-            candidate->height > 0 &&
-            candidate->refreshMilliHz > 0 &&
-            candidate->completedGeneration >
-                m_kwinTransactionLastDeviceGeneration &&
-            observed.publicationGeneration >
-                baseline.publicationGeneration)
-        {
-          KWinTransactionOutput physical;
-          physical.identity = {
-              candidate->uuid,
-              candidate->edidDigest,
-              candidate->deviceLifetime};
-          physical.deviceGeneration = candidate->completedGeneration;
-          physical.publicationGeneration =
-              observed.publicationGeneration;
-          physical.width = candidate->width;
-          physical.height = candidate->height;
-          physical.refreshMilliHz = candidate->refreshMilliHz;
-          physical.hdr = candidate->hdrEnabled;
-
-          // Mark this completed generation consumed, regardless
-          // of whether the compositor has acknowledged yet.
-          m_kwinTransactionLastDeviceGeneration =
-              physical.deviceGeneration;
-
-          const bool verified =
-              m_kwinNativeConfigurationOwner->Observe(
-                  transactionToken, physical);
-
-          CLog::Log(
-              LOGINFO,
-              "KWOUTPUT-J6E-RECONCILE "
-              "verified={} phase={} "
-              "deviceGeneration={} publication={} "
-              "mode={}x{}@{}mHz hdr={} "
-              "status={} identityMatch={}",
-              verified,
-              static_cast<int>(
-                  m_kwinNativeConfigurationOwner->Phase()),
-              physical.deviceGeneration,
-              physical.publicationGeneration,
-              physical.width,
-              physical.height,
-              physical.refreshMilliHz,
-              physical.hdr,
-              static_cast<int>(observed.status),
-              physical.identity.uuid == baseline.identity.uuid &&
-                  physical.identity.edidDigest ==
-                      baseline.identity.edidDigest &&
-                  physical.identity.deviceLifetime ==
-                      baseline.identity.deviceLifetime);
-        }
-      }
-
-      // The native applied/failed callbacks update J4's phase.
-      // The owner consumes and reports that value on the normal
-      // Wayland message-pump sequence.
-      const auto phaseAfter = m_kwinNativeConfigurationOwner->Phase();
-
-      if (phaseAfter != m_kwinTransactionLastReportedPhase)
-      {
-        CLog::Log(
-            LOGINFO,
-            "KWOUTPUT-J6E-PHASE from={} to={} "
-            "publication={} deviceGeneration={} reason={}",
-            static_cast<int>(m_kwinTransactionLastReportedPhase),
-            static_cast<int>(phaseAfter),
-            observed.publicationGeneration,
-            m_kwinTransactionLastDeviceGeneration,
-            m_kwinNativeConfigurationOwner->FailureReason());
-
-        m_kwinTransactionLastReportedPhase = phaseAfter;
-      }
-    }
-
-    // J5B9: opt-in REAL KWin configuration lifetime experiment.
-    // No output property requests, no apply(), no mode change.
-    const char* configProbeOptIn =
-        getenv("KODI_W3_KWIN_CONFIG_LIFETIME_PROBE");
-
-    if (configProbeOptIn && configProbeOptIn[0] == '1' &&
-        configProbeOptIn[1] == '\0' &&
-        m_kwinNativeConfigurationOwner &&
-        m_kwinManagementObserver &&
-        !m_kwinConfigLifetimeProbeAttempted &&
-        observed.status == KWinOutputObservationStatus::CURRENT &&
-        observed.device && observed.publicationGeneration != 0)
-    {
-      auto configuration =
-          m_kwinManagementObserver->CreateUnappliedConfigurationProbe();
-
-      // A missing management binding is not a terminal attempt.
-      // Retry when KWin has published its global.
-      if (configuration)
-      {
-        m_kwinConfigLifetimeProbeAttempted = true;
-
-        const auto& device = *observed.device;
-
-        KWinTransactionOutput baseline;
-        baseline.identity = {
-            device.uuid, device.edidDigest, device.deviceLifetime};
-        baseline.deviceGeneration = device.completedGeneration;
-        baseline.publicationGeneration =
-            observed.publicationGeneration;
-        baseline.width = device.width;
-        baseline.height = device.height;
-        baseline.refreshMilliHz = device.refreshMilliHz;
-        baseline.hdr = device.hdrEnabled;
-
-        // Value-only placeholder intent to exercise the existing
-        // callback owner. Nothing is ever submitted.
-        KWinTransactionIntent intent;
-        intent.changeHdr = true;
-        intent.hdr = !baseline.hdr;
-
-        const bool prepared =
-            m_kwinNativeConfigurationOwner->Begin(
-                1, baseline, intent);
-
-        bool adopted = false;
-        if (prepared)
-        {
-          adopted = m_kwinNativeConfigurationOwner->Adopt(
-              1, std::move(*configuration));
-        }
-
-        CLog::Log(LOGINFO,
-                  "KWOUTPUT-CONFIG-LIFETIME result={} "
-                  "prepared={} adopted={} submitted=false "
-                  "deviceLifetime={} publicationGeneration={}",
-                  adopted ? "CREATED" : "REJECTED",
-                  prepared, adopted, baseline.identity.deviceLifetime,
-                  baseline.publicationGeneration);
-      }
-    }
-
-
-    // W3-C3-B2-I4E: non-actuating physical native-proxy qualification.
-    // A proposed mode is test data only. No configuration is created.
-    const char* nativeProbeOptIn = getenv("KODI_W3_KWIN_NATIVE_PROBE");
-
-    // J6E5F4: an actuating native output transaction must not
-    // interrupt an unresolved first physical Vulkan presentation.
-    // This is an admission gate, not a synthetic presentation ACK.
-    // Do not consume the once-per-publication probe generation
-    // until the exact existing presentation target is ACTIVE.
-    const char* appliedModeFlightOptIn =
-        getenv("KODI_W3_KWIN_TRANSACTION_SUBMIT");
-    const bool appliedModeFlightRequested =
-        appliedModeFlightOptIn &&
-        std::string_view(appliedModeFlightOptIn) ==
-            "4096x2160@60000";
-
-    const auto presentationBeforeKWin =
-        GetPresentationTargetAuthority().Snapshot();
-
-    const bool initialPhysicalPresentationCurrent =
-        presentationBeforeKWin.active &&
-        !presentationBeforeKWin.preparing &&
-        !presentationBeforeKWin.retiring &&
-        m_presentationSurfaceIdentity &&
-        m_presentationGeometry.drawableGeneration &&
-        presentationBeforeKWin.active->identity.surface ==
-            *m_presentationSurfaceIdentity &&
-        presentationBeforeKWin.active->identity.drawable ==
-            *m_presentationGeometry.drawableGeneration;
-
-    if (nativeProbeOptIn && nativeProbeOptIn[0] == '1' &&
-        nativeProbeOptIn[1] == '\0' &&
-        (!appliedModeFlightRequested ||
-         initialPhysicalPresentationCurrent) &&
-        observed.status == KWinOutputObservationStatus::CURRENT &&
-        observed.device && observed.publicationGeneration != 0 &&
-        observed.publicationGeneration != m_lastKWinNativeProbeGeneration)
-    {
-      m_lastKWinNativeProbeGeneration = observed.publicationGeneration;
-      const auto& device = *observed.device;
-
-      if (!device.modeCatalogueComplete)
-      {
-        CLog::Log(LOGINFO,
-                  "KWOUTPUT-NATIVE-PROBE result=SKIPPED reason=CATALOGUE_INCOMPLETE "
-                  "connector={} publication={}",
-                  device.connectorName, observed.publicationGeneration);
-      }
-      else
-      {
-        KWinPolicyMode target{};
-        bool found = false;
-
-        // Select only an alternate mode advertised exactly once.
-        // Never choose a different output or an ambiguous mode.
-        for (const auto& mode : device.availableModes)
-        {
-          if (mode.width == device.width &&
-              mode.height == device.height &&
-              mode.refreshMilliHz == device.refreshMilliHz)
-            continue;
-
-          unsigned int matches = 0;
-          for (const auto& other : device.availableModes)
-          {
-            if (mode.width == other.width &&
-                mode.height == other.height &&
-                mode.refreshMilliHz == other.refreshMilliHz)
-              ++matches;
-          }
-
-          // J6E4E: exact, uniquely advertised qualification target.
-          // Never substitute a different mode for an applied flight.
-          if (matches == 1 &&
-              mode.width == 4096 &&
-              mode.height == 2160 &&
-              mode.refreshMilliHz == 60000)
-          {
-            target = {mode.width, mode.height, mode.refreshMilliHz};
-            found = true;
-            break;
-          }
-        }
-
-        if (!found)
-        {
-          CLog::Log(LOGINFO,
-                    "KWOUTPUT-NATIVE-PROBE result=SKIPPED reason=NO_UNIQUE_ALTERNATE_MODE "
-                    "connector={} publication={}",
-                    device.connectorName, observed.publicationGeneration);
-        }
-        else
-        {
-          KWinOutputRequest request;
-          request.expectedUuid = device.uuid;
-          request.expectedEdidDigest = device.edidDigest;
-          request.expectedDeviceLifetime = device.deviceLifetime;
-          request.expectedDeviceGeneration = device.completedGeneration;
-          request.expectedSelectedGeneration = observed.selectedOutputGeneration;
-          request.expectedPublicationGeneration = observed.publicationGeneration;
-          request.changeMode = true;
-          request.targetMode = target;
-
-          const auto proposal = ResolveKWinObservedRequest(
-              observed, request, false, false);
-
-          const auto nativeResult = m_kwinOutputObserver->ValidateNative(
-              observed, request, proposal);
-
-          // J6E4C: prepare a REAL mode-intent transaction, but do not
-          // marshal a mode request or submit it to KWin.
-          //
-          // Separate from the J5B9 configuration-lifetime experiment.
-          // A future stage will submit only after native revalidation
-          // and independent timed restoration have been qualified.
-          const char* transactionPrepareOptIn =
-              getenv("KODI_W3_KWIN_TRANSACTION_PREPARE");
-
-          const char* lifetimeProbeGuard =
-              getenv("KODI_W3_KWIN_CONFIG_LIFETIME_PROBE");
-
-          const bool conflictingLifetimeProbe =
-              lifetimeProbeGuard && lifetimeProbeGuard[0] == '1' &&
-              lifetimeProbeGuard[1] == '\0';
-
-          if (transactionPrepareOptIn &&
-              transactionPrepareOptIn[0] == '1' &&
-              transactionPrepareOptIn[1] == '\0' &&
-              !conflictingLifetimeProbe &&
-              !m_kwinTransactionPrepareAttempted &&
-              !m_kwinConfigLifetimeProbeAttempted &&
-              m_kwinManagementObserver &&
-              m_kwinNativeConfigurationOwner &&
-              proposal.decision == KWinOutputRequestDecision::PROPOSED &&
-              nativeResult == KWinNativeValidation::ACCEPT)
-          {
-            // One attempt per window-system lifetime.
-            // A failure cannot silently retry with a changed output.
-            m_kwinTransactionPrepareAttempted = true;
-
-            KWinTransactionOutput baseline;
-            baseline.identity = {
-                device.uuid,
-                device.edidDigest,
-                device.deviceLifetime};
-            baseline.deviceGeneration = device.completedGeneration;
-            baseline.publicationGeneration =
-                observed.publicationGeneration;
-            baseline.width = device.width;
-            baseline.height = device.height;
-            baseline.refreshMilliHz = device.refreshMilliHz;
-            baseline.hdr = device.hdrEnabled;
-
-            KWinTransactionIntent intent;
-            intent.changeMode = true;
-            intent.width = target.width;
-            intent.height = target.height;
-            intent.refreshMilliHz = target.refreshMilliHz;
-            intent.changeHdr = false;
-            intent.hdr = baseline.hdr;
-
-            // This is a fresh native object, not the J5B9 probe.
-            auto configuration =
-                m_kwinManagementObserver->CreateUnappliedConfigurationProbe();
-
-            bool prepared = false;
-            bool adopted = false;
-
-            if (configuration)
-            {
-              constexpr std::uint64_t transactionToken = 2;
-
-              prepared = m_kwinNativeConfigurationOwner->Begin(
-                  transactionToken, baseline, intent);
-
-              if (prepared)
-              {
-                adopted = m_kwinNativeConfigurationOwner->Adopt(
-                    transactionToken, std::move(*configuration));
-              }
-            }
-
-            if (adopted)
-            {
-              m_kwinTransactionBaseline = baseline;
-              m_kwinTransactionConnector = device.connectorName;
-              m_kwinTransactionLastDeviceGeneration =
-                  baseline.deviceGeneration;
-              m_kwinTransactionLastReportedPhase =
-                  KWinTransactionPhase::PREPARED;
-            }
-
-            CLog::Log(LOGINFO,
-                      "KWOUTPUT-J6E-PREPARE result={} "
-                      "prepared={} adopted={} "
-                      "target={}x{}@{}mHz "
-                      "baseline={}x{}@{}mHz hdr={} "
-                      "deviceLifetime={} publication={} "
-                      "submitted=false applyIssued=false",
-                      adopted ? "ADOPTED" : "REJECTED",
-                      prepared, adopted,
-                      intent.width, intent.height,
-                      intent.refreshMilliHz,
-                      baseline.width, baseline.height,
-                      baseline.refreshMilliHz, baseline.hdr,
-                      baseline.identity.deviceLifetime,
-                      baseline.publicationGeneration);
-
-            // J6E5B: physically qualified native proxy selection,
-            // followed by one token-bound native mode submission.
-            //
-            // No request is issued unless the exact flight opt-in
-            // is present. The external launcher must arm independent
-            // recovery before enabling this opt-in.
-            const char* submitOptIn =
-                getenv("KODI_W3_KWIN_TRANSACTION_SUBMIT");
-
-            const bool submitEnabled =
-                submitOptIn &&
-                std::string_view(submitOptIn) ==
-                    "4096x2160@60000";
-
-            if (submitEnabled)
-            {
-              constexpr std::uint64_t transactionToken = 2;
-
-              bool callbackInvoked = false;
-              bool nativeModeValid = false;
-              bool submitted = false;
-
-              KWinNativeValidation executionResult =
-                  nativeResult;
-
-              // Every necessary property must have been admitted
-              // before requesting live native proxies.
-              if (adopted &&
-                  m_kwinNativeConfigurationOwner->Phase() ==
-                      KWinTransactionPhase::PREPARED &&
-                  request.changeMode &&
-                  request.targetMode.width == 4096 &&
-                  request.targetMode.height == 2160 &&
-                  request.targetMode.refreshMilliHz == 60000 &&
-                  !request.changeHdr)
-              {
-                executionResult =
-                    m_kwinOutputObserver->WithValidatedNative(
-                        observed, request, proposal,
-                        [&](const wayland::kde_output_device_v2_t&
-                                nativeDevice,
-                            const wayland::kde_output_device_mode_v2_t*
-                                nativeMode)
-                        {
-                          callbackInvoked = true;
-                          nativeModeValid =
-                              nativeMode &&
-                              static_cast<bool>(*nativeMode);
-
-                          if (nativeDevice && nativeModeValid)
-                          {
-                            submitted =
-                                m_kwinNativeConfigurationOwner->SubmitMode(
-                                    transactionToken,
-                                    nativeDevice,
-                                    *nativeMode);
-                          }
-                        });
-              }
-
-              CLog::Log(
-                  LOGINFO,
-                  "KWOUTPUT-J6E-SUBMIT result={} "
-                  "invoked={} modeValid={} "
-                  "submitted={} target=4096x2160@60000mHz "
-                  "phase={} token={} publication={} "
-                  "deviceLifetime={}",
-                  submitted &&
-                          executionResult ==
-                              KWinNativeValidation::ACCEPT
-                      ? "SUBMITTED"
-                      : "REJECTED",
-                  callbackInvoked, nativeModeValid, submitted,
-                  static_cast<int>(
-                      m_kwinNativeConfigurationOwner->Phase()),
-                  transactionToken,
-                  observed.publicationGeneration,
-                  device.deviceLifetime);
-            }
-
-          }
-
-
-          // W3-C3-B2-J6D: physically execute the protected native
-          // selection boundary. The callback only inspects validity.
-          // No configuration object or output request is involved.
-          const char* nativeExecOptIn =
-              getenv("KODI_W3_KWIN_NATIVE_EXEC_PROBE");
-
-          if (nativeExecOptIn && nativeExecOptIn[0] == '1' &&
-              nativeExecOptIn[1] == '\0')
-          {
-            bool callbackInvoked = false;
-            bool nativeDeviceValid = false;
-            bool nativeModeValid = false;
-
-            const auto executionResult =
-                m_kwinOutputObserver->WithValidatedNative(
-                    observed, request, proposal,
-                    [&](const wayland::kde_output_device_v2_t& nativeDevice,
-                        const wayland::kde_output_device_mode_v2_t* nativeMode)
-                    {
-                      callbackInvoked = true;
-                      nativeDeviceValid = static_cast<bool>(nativeDevice);
-                      nativeModeValid =
-                          nativeMode && static_cast<bool>(*nativeMode);
-                    });
-
-            CLog::Log(LOGINFO,
-                      "KWOUTPUT-NATIVE-EXEC result={} "
-                      "validationMatch={} invoked={} "
-                      "deviceValid={} modeValid={} "
-                      "publication={} deviceLifetime={} "
-                      "submitted=false",
-                      executionResult == KWinNativeValidation::ACCEPT
-                          ? "ACCEPT" : "REJECT",
-                      executionResult == nativeResult,
-                      callbackInvoked, nativeDeviceValid, nativeModeValid,
-                      observed.publicationGeneration,
-                      device.deviceLifetime);
-          }
-
-          CLog::Log(LOGINFO,
-                    "KWOUTPUT-NATIVE-PROBE connector={} uuid={} "
-                    "publication={} selectedGeneration={} "
-                    "deviceLifetime={} deviceGeneration={} "
-                    "target={}x{}@{}mHz policy={} native={} "
-                    "accepted={} submitted=false",
-                    device.connectorName, device.uuid,
-                    observed.publicationGeneration,
-                    observed.selectedOutputGeneration,
-                    device.deviceLifetime,
-                    device.completedGeneration,
-                    target.width,
-                    target.height,
-                    target.refreshMilliHz,
-                    static_cast<int>(proposal.decision),
-                    static_cast<int>(nativeResult),
-                    proposal.decision == KWinOutputRequestDecision::PROPOSED &&
-                        nativeResult == KWinNativeValidation::ACCEPT);
-        }
-      }
-    }
+    ProgressKWinNativeModeTransactions(observed, completedKWinDevices);
 
     if (!m_kwinInitialSelectionDiagnosticLogged)
     {

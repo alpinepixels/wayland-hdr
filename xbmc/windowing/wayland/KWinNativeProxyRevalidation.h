@@ -54,11 +54,24 @@ enum class KWinNativeValidation
       (!proposal.changeMode && !proposal.changeHdr))
     return R::POLICY_MISMATCH;
 
+  if (proposal.changeMode &&
+      (request.targetMode.nativeModeIdentity == 0 ||
+       proposal.mode.nativeModeIdentity != request.targetMode.nativeModeIdentity ||
+       proposal.mode.width != request.targetMode.width ||
+       proposal.mode.height != request.targetMode.height ||
+       proposal.mode.refreshMilliHz != request.targetMode.refreshMilliHz))
+    return R::IDENTITY_MISMATCH;
+
   if (observation.status != KWinOutputObservationStatus::CURRENT ||
       !observation.device || observation.publicationGeneration == 0 ||
       observation.selectedOutputGeneration == 0 ||
-      observation.presentationSurfaceGeneration == 0 ||
-      observation.waylandOutputGlobal == 0)
+      (proposal.changeMode &&
+       (observation.presentationSurfaceGeneration == 0 ||
+        observation.waylandOutputGlobal == 0 ||
+        request.expectedPresentationSurfaceGeneration !=
+            observation.presentationSurfaceGeneration ||
+        request.expectedWaylandOutputGlobal != observation.waylandOutputGlobal ||
+        request.expectedCatalogueGeneration == 0)))
     return R::NOT_READY;
 
   const auto& expected = *observation.device;
@@ -99,8 +112,8 @@ enum class KWinNativeValidation
            a.refreshMilliHz == b.refreshMilliHz;
   };
 
-  const KWinPolicyMode observedMode{
-      expected.width, expected.height, expected.refreshMilliHz};
+  const KWinPolicyMode observedMode{expected.width, expected.height, expected.refreshMilliHz,
+                                    expected.currentModeIdentity};
   const KWinPolicyMode actualMode{
       actual.width, actual.height, actual.refreshMilliHz};
 
@@ -115,7 +128,7 @@ enum class KWinNativeValidation
   if (proposal.changeMode &&
       (!request.changeMode ||
        !same(proposal.mode, request.targetMode) ||
-       same(proposal.mode, observedMode)))
+       proposal.mode.nativeModeIdentity == expected.currentModeIdentity))
     return R::POLICY_MISMATCH;
 
   if (!proposal.changeMode &&
@@ -254,6 +267,7 @@ enum class KWinNativeValidation
     for (const auto& mode : native.modes)
     {
       if (!mode.removed && mode.proxyValid &&
+          mode.nativeModeIdentity == request.targetMode.nativeModeIdentity &&
           same(mode.mode, proposal.mode))
         ++matches;
     }

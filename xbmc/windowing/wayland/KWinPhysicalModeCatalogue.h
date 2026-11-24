@@ -39,6 +39,8 @@ struct KWinQualifiedPhysicalModeCatalogue
   std::string connectorName;
   std::string uuid;
   std::string edidDigest;
+  bool replicationSourceKnown{};
+  std::string replicationSourceUuid;
   std::vector<KWinQualifiedPhysicalMode> modes;
 };
 
@@ -55,7 +57,9 @@ enum class KWinPhysicalModeCatalogueUpdate
 [[nodiscard]] inline std::optional<KWinQualifiedPhysicalModeCatalogue>
 BuildKWinQualifiedPhysicalModeCatalogue(const KWinSelectedOutputObservation& observation)
 {
-  if (observation.status != KWinOutputObservationStatus::CURRENT || !observation.device ||
+  if ((observation.status != KWinOutputObservationStatus::CURRENT &&
+       observation.status != KWinOutputObservationStatus::MODE_MISMATCH) ||
+      !observation.device ||
       observation.publicationGeneration == 0 || observation.selectedOutputGeneration == 0 ||
       observation.presentationSurfaceGeneration == 0 || observation.waylandOutputGlobal == 0)
     return std::nullopt;
@@ -79,6 +83,8 @@ BuildKWinQualifiedPhysicalModeCatalogue(const KWinSelectedOutputObservation& obs
   result.connectorName = device.connectorName;
   result.uuid = device.uuid;
   result.edidDigest = device.edidDigest;
+  result.replicationSourceKnown = device.replicationSourceKnown;
+  result.replicationSourceUuid = device.replicationSourceUuid;
 
   std::vector<std::uint64_t> identities;
   identities.reserve(device.availableModes.size());
@@ -163,10 +169,27 @@ private:
   static bool SameCataloguePayload(const KWinQualifiedPhysicalModeCatalogue& a,
                                    const KWinQualifiedPhysicalModeCatalogue& b)
   {
-    return a.presentationSurfaceGeneration == b.presentationSurfaceGeneration &&
-           a.waylandOutputGlobal == b.waylandOutputGlobal && a.deviceLifetime == b.deviceLifetime &&
-           a.currentModeIdentity == b.currentModeIdentity && a.connectorName == b.connectorName &&
-           a.uuid == b.uuid && a.edidDigest == b.edidDigest && a.modes == b.modes;
+    if (a.presentationSurfaceGeneration != b.presentationSurfaceGeneration ||
+        a.waylandOutputGlobal != b.waylandOutputGlobal ||
+        a.deviceLifetime != b.deviceLifetime || a.connectorName != b.connectorName ||
+        a.uuid != b.uuid || a.edidDigest != b.edidDigest ||
+        a.replicationSourceKnown != b.replicationSourceKnown ||
+        a.replicationSourceUuid != b.replicationSourceUuid || a.modes.size() != b.modes.size())
+      return false;
+
+    // Catalogue identity describes the exact output association and supported
+    // native mode inventory. Current mode and observation generations are
+    // refreshed independently, so a successful mode transaction does not make
+    // every other exact mode request stale.
+    for (std::size_t i = 0; i < a.modes.size(); ++i)
+    {
+      const auto& left = a.modes[i];
+      const auto& right = b.modes[i];
+      if (left.nativeModeIdentity != right.nativeModeIdentity || left.width != right.width ||
+          left.height != right.height || left.refreshMilliHz != right.refreshMilliHz)
+        return false;
+    }
+    return true;
   }
 
   std::uint64_t m_nextGeneration{};

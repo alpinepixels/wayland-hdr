@@ -50,6 +50,8 @@ class CKWinOutputDeviceObserver
     std::string edid;
     std::uint32_t hdr{};
     bool hasHdr{};
+    std::string replicationSourceUuid;
+    bool hasReplicationSource{};
     bool removed{};
     std::uintptr_t currentMode{};
     bool modeIdentityExhausted{};
@@ -178,6 +180,35 @@ public:
       (void)id;
       if (!device->removed && device->published.complete)
         result.push_back(device->published);
+    }
+    return result;
+  }
+
+  // Mode actuation requires proving there is no unknown mirror relationship
+  // on any connected output. Unlike Completed(), this fails unless the whole
+  // live registry inventory is complete in one observer-lock snapshot.
+  [[nodiscard]] std::optional<std::vector<KWinOutputDeviceEvidence>>
+  CompleteInventory() const
+  {
+    std::shared_ptr<State> state;
+    {
+      std::lock_guard lock(m_control);
+      state = m_state;
+    }
+    if (!state)
+      return std::nullopt;
+    std::lock_guard lock(state->mutex);
+    if (state->stopped || state->ambiguousRegistry || !state->registered)
+      return std::nullopt;
+
+    std::vector<KWinOutputDeviceEvidence> result;
+    result.reserve(state->devices.size());
+    for (const auto& [id, device] : state->devices)
+    {
+      (void)id;
+      if (!device || device->removed || !device->published.complete)
+        return std::nullopt;
+      result.push_back(device->published);
     }
     return result;
   }
@@ -368,7 +399,8 @@ public:
             !mode->hasSize || !mode->hasRefresh)
           continue;
 
-        if (mode->width == request.targetMode.width &&
+        if (mode->nativeIdentity == request.targetMode.nativeModeIdentity &&
+            mode->width == request.targetMode.width &&
             mode->height == request.targetMode.height &&
             mode->refresh == request.targetMode.refreshMilliHz)
         {
@@ -504,6 +536,12 @@ private:
     device->proxy.on_high_dynamic_range() = [weak, weakDevice](std::uint32_t hdr) {
       Update(weak, weakDevice, [&](Device& d){d.hdr = hdr; d.hasHdr = hdr <= 1;});
     };
+    device->proxy.on_replication_source() = [weak, weakDevice](std::string sourceUuid) {
+      Update(weak, weakDevice, [&](Device& d) {
+        d.replicationSourceUuid = std::move(sourceUuid);
+        d.hasReplicationSource = true;
+      });
+    };
     device->proxy.on_mode() = [weak, weakDevice](wayland::kde_output_device_mode_v2_t mode) {
       if (auto s = weak.lock())
       {
@@ -586,6 +624,8 @@ private:
           d->published.availableModes = std::move(catalogue.modes);
           d->published.modeCatalogueComplete = catalogue.complete;
           d->published.currentModeIdentity = catalogue.currentModeIdentity;
+          d->published.replicationSourceKnown = d->hasReplicationSource;
+          d->published.replicationSourceUuid = d->replicationSourceUuid;
           ++s->completedEvents;
           s->lastDoneResult = "COMPLETE";
         }

@@ -38,6 +38,10 @@ struct KWinOutputDeviceEvidence
   std::vector<KWinOutputModeEvidence> availableModes{};
   bool modeCatalogueComplete{false};
   std::uint64_t currentModeIdentity{};
+  // KWin replication (mirror) relationship. Unknown replication state is
+  // still usable for read-only discovery, but cannot authorize a mode change.
+  bool replicationSourceKnown{};
+  std::string replicationSourceUuid{};
 };
 
 // Independent canonical selection projection. Do not use KDE device order to
@@ -118,7 +122,12 @@ public:
       else if (candidate->width != selected.width ||
                candidate->height != selected.height ||
                candidate->refreshMilliHz != selected.refreshMilliHz)
+      {
         next.status = KWinOutputObservationStatus::MODE_MISMATCH;
+        // Preserve the completed physical device snapshot for inventory and
+        // transaction reconciliation. Policy submission still requires CURRENT.
+        next.device = *candidate;
+      }
       else
       {
         next.status = KWinOutputObservationStatus::CURRENT;
@@ -157,7 +166,9 @@ private:
       return true;
     if (a->modeCatalogueComplete != b->modeCatalogueComplete ||
         a->availableModes.size() != b->availableModes.size() ||
-        a->currentModeIdentity != b->currentModeIdentity)
+        a->currentModeIdentity != b->currentModeIdentity ||
+        a->replicationSourceKnown != b->replicationSourceKnown ||
+        a->replicationSourceUuid != b->replicationSourceUuid)
       return false;
 
     for (std::size_t i = 0; i < a->availableModes.size(); ++i)

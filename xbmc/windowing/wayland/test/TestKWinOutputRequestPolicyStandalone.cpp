@@ -24,17 +24,21 @@ int main()
   observation.status = KWinOutputObservationStatus::CURRENT;
   observation.selectedOutputGeneration = 4;
   observation.publicationGeneration = 5;
+  observation.presentationSurfaceGeneration = 7;
+  observation.waylandOutputGlobal = 42;
   observation.device = KWinOutputDeviceEvidence{
       "HDMI-A-1", "uuid-1", "edid-1",
       3840, 2160, 144000, true, 3, 5, true};
+  observation.device->currentModeIdentity = 1;
 
   KWinPolicyModeCatalogue catalogue{
       "uuid-1", "edid-1", 3, 5, true,
-      {{3840,2160,144000},
-       {3840,2160,120000},
-       {3840,2160,119880},
-       {3840,2160,24000},
-       {3840,2160,23976}}};
+      {{3840,2160,144000,1},
+       {3840,2160,120000,2},
+       {3840,2160,119880,3},
+       {3840,2160,24000,4},
+       {3840,2160,23976,5}},
+      9, 7, 42, 1};
 
   KWinOutputRequest request;
   request.expectedUuid = "uuid-1";
@@ -43,6 +47,9 @@ int main()
   request.expectedEdidDigest = "edid-1";
   request.expectedDeviceGeneration = 5;
   request.expectedPublicationGeneration = 5;
+  request.expectedPresentationSurfaceGeneration = 7;
+  request.expectedWaylandOutputGlobal = 42;
+  request.expectedCatalogueGeneration = 9;
 
   const auto resolve = [&]() {
     return CKWinOutputRequestPolicy::Resolve(
@@ -52,33 +59,33 @@ int main()
   check(resolve().decision == D::NO_CHANGE_REQUIRED);
 
   request.changeMode = true;
-  request.targetMode = {3840,2160,23976};
+  request.targetMode = {3840,2160,23976,5};
   check(resolve().decision == D::PROPOSED);
   check(resolve().changeMode);
   check(!resolve().changeHdr);
   check(resolve().mode.refreshMilliHz == 23976);
 
-  request.targetMode = {3840,2160,24000};
+  request.targetMode = {3840,2160,24000,4};
   check(resolve().decision == D::PROPOSED);
   check(resolve().mode.refreshMilliHz == 24000);
 
-  request.targetMode = {3840,2160,119880};
+  request.targetMode = {3840,2160,119880,3};
   check(resolve().decision == D::PROPOSED);
 
-  request.targetMode = {3840,2160,120000};
+  request.targetMode = {3840,2160,120000,2};
   check(resolve().decision == D::PROPOSED);
 
-  request.targetMode = {3840,2160,23975};
+  request.targetMode = {3840,2160,23975,55};
   check(resolve().decision == D::UNSUPPORTED);
 
-  request.targetMode = {3840,2160,0};
+  request.targetMode = {3840,2160,0,5};
   check(resolve().decision == D::UNSUPPORTED);
 
-  request.targetMode = {1920,1080,23976};
+  request.targetMode = {1920,1080,23976,5};
   check(resolve().decision == D::UNSUPPORTED);
 
-  request.targetMode = {3840,2160,23976};
-  catalogue.modes.push_back({3840,2160,23976});
+  request.targetMode = {3840,2160,23976,5};
+  catalogue.modes.push_back({3840,2160,23976,5});
   check(resolve().decision == D::AMBIGUOUS_MODE);
   catalogue.modes.pop_back();
 
@@ -171,7 +178,7 @@ int main()
   check(observation.selectedOutputGeneration == 4);
 
   request.changeMode = true;
-  request.targetMode = {3840,2160,23976};
+  request.targetMode = {3840,2160,23976,5};
   check(resolve().decision == D::NOT_READY);
 
   catalogue.completedGeneration = 6;

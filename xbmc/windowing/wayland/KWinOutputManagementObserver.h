@@ -88,12 +88,12 @@ public:
   }
 
 
-  // J5B9: create an unapplied configuration for lifetime qualification.
-  // This does not configure any output or call apply().
-  // Caller must execute on the Wayland owner/dispatch sequence.
+  // Creates a fresh native configuration object for one already-qualified
+  // request. It does not configure an output or call apply(). Caller must
+  // execute on the Wayland owner/dispatch sequence.
   [[nodiscard]]
   std::optional<wayland::kde_output_configuration_v2_t>
-  CreateUnappliedConfigurationProbe()
+  CreateConfiguration()
   {
     std::shared_ptr<State> state;
     {

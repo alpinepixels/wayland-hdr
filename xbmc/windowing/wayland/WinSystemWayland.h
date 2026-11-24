@@ -16,6 +16,7 @@
 #include "Connection.h"
 #include "DisplayOutputAuthority.h"
 #include "KWinOutputDeviceObserver.h"
+#include "KWinManualModeRequest.h"
 #include "KWinOutputManagementObserver.h"
 #include "KWinPhysicalModeCatalogue.h"
 #include "Output.h"
@@ -480,6 +481,9 @@ private:
 
   void RequestFrameCallback();
   void InvalidateFrameCallback(uint64_t reason, bool wakeApplicationOwner = true);
+  void ProgressKWinNativeModeTransactions(
+      const KWinSelectedOutputObservation& observation,
+      const std::vector<KWinOutputDeviceEvidence>& completedDevices);
 
   // IInputHandler
   void OnEnter(InputType type) override;
@@ -684,13 +688,17 @@ private:
   std::unique_ptr<CKWinOutputDeviceObserver> m_kwinOutputObserver;
   std::unique_ptr<CKWinOutputManagementObserver> m_kwinManagementObserver;
   std::unique_ptr<KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner> m_kwinNativeConfigurationOwner;
-  bool m_kwinConfigLifetimeProbeAttempted{false};
-  bool m_kwinTransactionPrepareAttempted{false};
-  // J6E5C: value-only transaction baseline. No proxy references.
+  std::uint64_t m_kwinLastManualRequestSequence{};
+  std::optional<KWinManualModeRequest> m_kwinPendingManualRequest;
   std::optional<KODI::WINDOWING::WAYLAND::KWinTransactionOutput>
       m_kwinTransactionBaseline;
-  std::string m_kwinTransactionConnector;
+  std::optional<KODI::WINDOWING::WAYLAND::KWinTransactionIntent>
+      m_kwinTransactionIntent;
+  std::uint64_t m_kwinTransactionToken{};
   std::uint64_t m_kwinTransactionLastDeviceGeneration{};
+  std::chrono::steady_clock::time_point m_kwinTransactionStarted{};
+  std::chrono::steady_clock::time_point m_kwinNextRequestPoll{};
+  std::string m_kwinLastRequestDiagnostic;
   KODI::WINDOWING::WAYLAND::KWinTransactionPhase
       m_kwinTransactionLastReportedPhase{
           KODI::WINDOWING::WAYLAND::KWinTransactionPhase::IDLE};
@@ -700,7 +708,6 @@ private:
   std::vector<KWinModeResolutionRecord> m_kwinModeResolutionCatalogue;
   std::string m_lastKWinModeCatalogueDiagnostic;
   std::uint64_t m_lastKWinObservationLoggedGeneration{};
-  std::uint64_t m_lastKWinNativeProbeGeneration{};
   bool m_kwinInitialSelectionDiagnosticLogged{false};
   std::string m_lastKWinBoundaryDiagnostic;
   std::uint64_t m_nextDisplayOutputGeneration{0};

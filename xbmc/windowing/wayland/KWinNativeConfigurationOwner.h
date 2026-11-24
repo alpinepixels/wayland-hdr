@@ -16,6 +16,13 @@
 namespace KODI::WINDOWING::WAYLAND
 {
 
+enum class KWinNativeSubmitResult
+{
+  REJECTED,
+  SUBMITTED,
+  UNCERTAIN
+};
+
 // Native configuration ownership, without configuration creation,
 // output-property requests or apply().
 //
@@ -66,6 +73,7 @@ public:
       return false;
 
     m_token = token;
+    m_applyIssued = false;
 
     {
       std::lock_guard lock(m_reasonState->mutex);
@@ -129,7 +137,7 @@ public:
   // lock remains held. Never retain either reference.
   //
   // This method is not called by the J6E1 runtime.
-  [[nodiscard]] bool SubmitMode(
+  [[nodiscard]] KWinNativeSubmitResult SubmitMode(
       std::uint64_t token,
       const wayland::kde_output_device_v2_t& device,
       const wayland::kde_output_device_mode_v2_t& mode)
@@ -140,7 +148,7 @@ public:
         token == 0 || token != m_token ||
         m_applyIssued ||
         m_callbacks.Phase() != KWinTransactionPhase::PREPARED)
-      return false;
+      return KWinNativeSubmitResult::REJECTED;
 
     // A property request alone does not apply a configuration.
     // Do not transition to SUBMITTED until the mode request
@@ -152,11 +160,11 @@ public:
     catch (...)
     {
       (void)m_callbacks.Cancel(token);
-      return false;
+      return KWinNativeSubmitResult::REJECTED;
     }
 
     if (!m_callbacks.MarkSubmitted(token))
-      return false;
+      return KWinNativeSubmitResult::REJECTED;
 
     // Record one-shot admission before marshalling apply().
     // KWin's applied callback must observe SUBMITTED.
@@ -168,13 +176,33 @@ public:
     }
     catch (...)
     {
-      (void)m_callbacks.Cancel(token);
-      return false;
+      // apply() may have marshalled before reporting an error. Preserve the
+      // unresolved transaction and its callback/configuration ownership until
+      // KWin acknowledgement or exact physical observation resolves it.
+      return KWinNativeSubmitResult::UNCERTAIN;
     }
 
     // This is a submitted request, not KWin acknowledgement
     // and not independently verified physical output.
-    return true;
+    return KWinNativeSubmitResult::SUBMITTED;
+  }
+
+  [[nodiscard]] bool CancelPrepared(std::uint64_t token)
+  {
+    if (!OnOwnerThread() || m_stopped || token != m_token || m_applyIssued ||
+        m_callbacks.Phase() != KWinTransactionPhase::PREPARED)
+      return false;
+    return m_callbacks.Cancel(token);
+  }
+
+  [[nodiscard]] bool MarkTimedOut(std::uint64_t token)
+  {
+    return OnOwnerThread() && !m_stopped && m_callbacks.MarkTimedOut(token);
+  }
+
+  [[nodiscard]] bool MarkSuperseded(std::uint64_t token)
+  {
+    return OnOwnerThread() && !m_stopped && m_callbacks.MarkSuperseded(token);
   }
 
   [[nodiscard]] bool HasConfiguration() const
@@ -188,6 +216,10 @@ public:
   {
     return m_callbacks.Phase();
   }
+
+  [[nodiscard]] std::uint64_t Token() const { return m_token; }
+  [[nodiscard]] bool TimedOut() const { return m_callbacks.TimedOut(); }
+  [[nodiscard]] bool Superseded() const { return m_callbacks.Superseded(); }
 
   // Only completed, independently observed output values
   // are passed into the J4 reconciler.
