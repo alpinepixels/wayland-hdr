@@ -8,7 +8,7 @@ using namespace KODI::WINDOWING::WAYLAND;
 int main()
 {
   CKWinOutputObservationResolver resolver;
-  KWinSelectedOutputEvidence selected{"HDMI-A-1", 3840, 2160, 144000, 12, true};
+  KWinSelectedOutputEvidence selected{"HDMI-A-1", 3840, 2160, 144000, 12, true, 4, 42};
   KWinOutputDeviceEvidence device{"HDMI-A-1", "uuid-1", "edid-1", 3840, 2160,
                                   144000, true, 5, 1, true};
   auto current = resolver.Resolve(selected, {device});

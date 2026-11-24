@@ -34,6 +34,7 @@ class CKWinOutputDeviceObserver
     std::int32_t width{};
     std::int32_t height{};
     std::int32_t refresh{};
+    std::uint64_t nativeIdentity{};
     bool hasSize{};
     bool hasRefresh{};
     bool removed{};
@@ -43,6 +44,7 @@ class CKWinOutputDeviceObserver
     wayland::kde_output_device_v2_t proxy;
     std::uint64_t lifetime{};
     std::uint64_t completedGeneration{};
+    std::uint64_t nextModeIdentity{};
     std::string connector;
     std::string uuid;
     std::string edid;
@@ -50,6 +52,7 @@ class CKWinOutputDeviceObserver
     bool hasHdr{};
     bool removed{};
     std::uintptr_t currentMode{};
+    bool modeIdentityExhausted{};
     std::map<std::uintptr_t, std::shared_ptr<Mode>> modes;
     KWinOutputDeviceEvidence published;
   };
@@ -75,7 +78,8 @@ public:
   CKWinOutputDeviceObserver(const CKWinOutputDeviceObserver&) = delete;
   CKWinOutputDeviceObserver& operator=(const CKWinOutputDeviceObserver&) = delete;
 
-  // Must be invoked before CRegistry::Bind(), only when opt-in is enabled.
+  // Must be invoked before CRegistry::Bind(). CRegistry::Request is optional
+  // when the compositor does not advertise this read-only KDE interface.
   void Register(CRegistry& registry)
   {
     auto state = std::make_shared<State>();
@@ -247,7 +251,8 @@ public:
            static_cast<bool>(mode->proxy),
            mode->removed,
            mode->hasSize,
-           mode->hasRefresh});
+           mode->hasRefresh,
+           mode->nativeIdentity});
     }
 
     // Both the native snapshot construction and validation occur
@@ -336,7 +341,8 @@ public:
            static_cast<bool>(mode->proxy),
            mode->removed,
            mode->hasSize,
-           mode->hasRefresh});
+           mode->hasRefresh,
+           mode->nativeIdentity});
     }
 
     const auto result = ValidateKWinNativeView(
@@ -418,6 +424,10 @@ private:
       return found->second;
     auto mode = std::make_shared<Mode>();
     mode->proxy = std::move(proxy);
+    if (device->nextModeIdentity == std::numeric_limits<std::uint64_t>::max())
+      device->modeIdentityExhausted = true;
+    else
+      mode->nativeIdentity = ++device->nextModeIdentity;
     device->modes.emplace(key, mode);
     std::weak_ptr<Device> weakDevice = device;
     std::weak_ptr<Mode> weakMode = mode;
@@ -561,19 +571,21 @@ private:
 
           for (const auto& [key, mode] : d->modes)
           {
-            (void)key;
             observedModes.push_back(
                 {mode->width, mode->height, mode->refresh,
-                 mode->hasSize, mode->hasRefresh, mode->removed});
+                 mode->hasSize, mode->hasRefresh, mode->removed,
+                 mode->nativeIdentity, key == d->currentMode});
           }
 
           auto catalogue = BuildKWinModeCatalogue(observedModes);
+          catalogue.complete = catalogue.complete && !d->modeIdentityExhausted;
 
           d->published = {d->connector, d->uuid, KWinSha256(bytes),
                           it->second->width, it->second->height, it->second->refresh,
                           d->hdr != 0, d->lifetime, d->completedGeneration, true};
           d->published.availableModes = std::move(catalogue.modes);
           d->published.modeCatalogueComplete = catalogue.complete;
+          d->published.currentModeIdentity = catalogue.currentModeIdentity;
           ++s->completedEvents;
           s->lastDoneResult = "COMPLETE";
         }

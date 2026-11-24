@@ -17,6 +17,7 @@
 #include "Connection.h"
 #include "GamescopeHdrControl.h"
 #include "DisplayOutputSnapshot.h"
+#include "windowing/PhysicalDisplayModeProjection.h"
 #include "OSScreenSaverIdleInhibitUnstableV1.h"
 #include "OptionalsReg.h"
 #include "Registry.h"
@@ -184,16 +185,12 @@ bool CWinSystemWayland::InitWindowSystem()
                                          std::bind(&CWinSystemWayland::OnOutputAdded, this, _1, _2),
                                          std::bind(&CWinSystemWayland::OnOutputRemoved, this, _1));
 
-  // W3-C2C-2D: optional KDE device observation only. No configuration requests,
-  // no policy influence and no replacement of wl_surface.enter output authority.
-  const char* kwinObservationOptIn = getenv("KODI_W3_KWIN_OUTPUT_OBSERVE");
-  if (kwinObservationOptIn && kwinObservationOptIn[0] == '1' &&
-      kwinObservationOptIn[1] == '\0')
-  {
-    m_kwinOutputObserver = std::make_unique<CKWinOutputDeviceObserver>();
-    m_kwinOutputObserver->Register(*m_registry);
-    CLog::Log(LOGINFO, "KWOUTPUT-BOUNDARY optIn=ENABLED registration=REQUESTED");
-  }
+  // Capability-driven, read-only KWin output discovery. CRegistry::Request is
+  // optional when the compositor does not advertise the protocol. This does
+  // not bind output-management configuration or submit a display change.
+  m_kwinOutputObserver = std::make_unique<CKWinOutputDeviceObserver>();
+  m_kwinOutputObserver->Register(*m_registry);
+  CLog::Log(LOGDEBUG, "KWOUTPUT-CATALOGUE discovery=REQUESTED mode=READ_ONLY");
 
   // W3-C3-B2-H2: optional read-only management-global observation.
   const char* managementOptIn = getenv("KODI_W3_KWIN_MANAGEMENT_OBSERVE");
@@ -209,8 +206,16 @@ bool CWinSystemWayland::InitWindowSystem()
   // W3-C3-B2-J5B7: native-holder lifecycle only.
   // No configuration is created and no display request is sent.
   const char* nativeOwnerOptIn = getenv("KODI_W3_KWIN_NATIVE_OWNER");
+  // Keep the pre-existing experimental native-owner opt-in combination intact
+  // even though read-only mode discovery no longer depends on that environment
+  // variable. This prevents observation from enabling an actuator path.
+  const char* nativeOwnerObservationOptIn = getenv("KODI_W3_KWIN_OUTPUT_OBSERVE");
+  const bool nativeOwnerObservationEnabled =
+      nativeOwnerObservationOptIn && nativeOwnerObservationOptIn[0] == '1' &&
+      nativeOwnerObservationOptIn[1] == '\0';
   if (nativeOwnerOptIn && nativeOwnerOptIn[0] == '1' &&
       nativeOwnerOptIn[1] == '\0' &&
+      nativeOwnerObservationEnabled &&
       m_kwinOutputObserver && m_kwinManagementObserver)
   {
     m_kwinNativeConfigurationOwner =
@@ -732,6 +737,8 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   m_surfaceOutputs.clear();
   m_displayOutputSnapshot.reset();
   m_displayOutputAuthorityState = DisplayOutputAuthorityState::UNAVAILABLE;
+  if (m_kwinPhysicalModeCataloguePublisher.Invalidate())
+    m_kwinModeResolutionCatalogue.clear();
   m_surfaceSubmissions.clear();
   m_seatRegistry.reset();
 }
@@ -3446,21 +3453,25 @@ bool CWinSystemWayland::MessagePump()
   // ProcessRuntimeWaylandState then services recovery only after that delivery has unwound.
   ProcessRuntimeWaylandState();
 
-  // W3-C2C-2D: consume completed KDE evidence without touching existing
-  // colour, surface, refresh, output authority or presentation machinery.
+  // Consume completed KWin evidence against the exact current surface/output
+  // association. This is read-only and does not affect the existing resolution
+  // whitelist or physical mode configuration path.
   if (m_kwinOutputObserver)
   {
     const std::string diagnostic = m_kwinOutputObserver->DiagnosticSnapshot();
     if (diagnostic != m_lastKWinBoundaryDiagnostic)
     {
       m_lastKWinBoundaryDiagnostic = diagnostic;
-      CLog::Log(LOGINFO, "KWOUTPUT-BOUNDARY {}", diagnostic);
+      CLog::Log(LOGDEBUG, "KWOUTPUT-BOUNDARY {}", diagnostic);
     }
     KWinSelectedOutputEvidence selected;
+    std::shared_ptr<COutput> selectedWaylandOutput;
     if (m_displayOutputAuthorityState == DisplayOutputAuthorityState::AUTHORITATIVE &&
         m_displayOutputSnapshot && m_displayOutputSnapshot->generation &&
+        m_displayOutputSnapshot->generation->IsValid() &&
         m_displayOutputSnapshot->currentMode &&
-        m_displayOutputSnapshot->identity.backendId)
+        m_displayOutputSnapshot->identity.backendId && m_presentationSurfaceIdentity &&
+        m_presentationSurfaceIdentity->IsValid())
     {
       std::shared_ptr<COutput> output;
       {
@@ -3473,14 +3484,98 @@ bool CWinSystemWayland::MessagePump()
           *m_displayOutputSnapshot->identity.backendId ==
               std::to_string(output->GetGlobalName()))
       {
-        const auto& mode = *m_displayOutputSnapshot->currentMode;
-        selected = {output->GetName(), mode.pixelExtent.Width(), mode.pixelExtent.Height(),
-                    mode.refreshMilliHz, m_displayOutputSnapshot->generation->value, true};
+        bool registeredOutputMatches = false;
+        {
+          std::unique_lock lock(m_outputsMutex);
+          const auto found = m_outputs.find(output->GetGlobalName());
+          registeredOutputMatches = found != m_outputs.end() && found->second == output;
+        }
+        if (registeredOutputMatches)
+        {
+          const auto& mode = *m_displayOutputSnapshot->currentMode;
+          const auto global = output->GetGlobalName();
+          selected = {output->GetName(), mode.pixelExtent.Width(), mode.pixelExtent.Height(),
+                      mode.refreshMilliHz, m_displayOutputSnapshot->generation->value, true,
+                      m_presentationSurfaceIdentity->generation, global};
+          selectedWaylandOutput = std::move(output);
+        }
       }
     }
     const auto completedKWinDevices = m_kwinOutputObserver->Completed();
     const auto& observed =
         m_kwinObservationResolver.Resolve(selected, completedKWinDevices);
+
+    const auto catalogueUpdate = m_kwinPhysicalModeCataloguePublisher.Update(observed);
+    if (catalogueUpdate == KWinPhysicalModeCatalogueUpdate::PUBLISHED ||
+        catalogueUpdate == KWinPhysicalModeCatalogueUpdate::REPLACED)
+    {
+      m_kwinModeResolutionCatalogue.clear();
+      const auto& catalogue = *m_kwinPhysicalModeCataloguePublisher.Get();
+      const auto currentMode = std::find_if(
+          catalogue.modes.begin(), catalogue.modes.end(),
+          [](const auto& mode) { return mode.current; });
+      m_kwinModeResolutionCatalogue.reserve(catalogue.modes.size());
+      for (const auto& mode : catalogue.modes)
+      {
+        // This is a compatibility projection only. The exact mHz and native
+        // mode identity remain alongside RESOLUTION_INFO, and these entries
+        // are never inserted into CDisplaySettings or used for native selection.
+        const auto projection = ProjectPhysicalDisplayMode(
+            PhysicalDisplayMode{{mode.width, mode.height}, mode.refreshMilliHz,
+                                mode.current, false});
+        RESOLUTION_INFO resolution;
+        UpdateDesktopResolution(resolution, catalogue.connectorName,
+                                projection.pixelExtent.Width(),
+                                projection.pixelExtent.Height(),
+                                projection.refreshRate, 0);
+        m_kwinModeResolutionCatalogue.push_back(
+            {catalogue.deviceLifetime, mode.nativeModeIdentity,
+             mode.refreshMilliHz, mode.current, std::move(resolution)});
+        CLog::Log(LOGDEBUG,
+                  "KWOUTPUT-CATALOGUE-MODE generation={} deviceLifetime={} nativeMode={} "
+                  "physical={}x{}@{}mHz current={}",
+                  catalogue.catalogueGeneration, catalogue.deviceLifetime,
+                  mode.nativeModeIdentity, mode.width, mode.height,
+                  mode.refreshMilliHz, mode.current);
+      }
+      m_lastKWinModeCatalogueDiagnostic =
+          std::to_string(catalogue.catalogueGeneration) + ":PUBLISHED:" +
+          std::to_string(catalogue.deviceLifetime) + ":" +
+          std::to_string(catalogue.waylandOutputGlobal);
+      CLog::Log(LOGDEBUG,
+                "KWOUTPUT-CATALOGUE state=PUBLISHED generation={} surface={} outputGlobal={} "
+                "connector={} deviceLifetime={} deviceGeneration={} modes={} currentMode={} "
+                "physicalMode={}x{}@{}mHz surfaceLogical={}x{} bufferExtent={}x{}",
+                catalogue.catalogueGeneration, catalogue.presentationSurfaceGeneration,
+                catalogue.waylandOutputGlobal, catalogue.connectorName,
+                catalogue.deviceLifetime, catalogue.deviceCompletedGeneration,
+                catalogue.modes.size(), catalogue.currentModeIdentity,
+                currentMode == catalogue.modes.end() ? 0 : currentMode->width,
+                currentMode == catalogue.modes.end() ? 0 : currentMode->height,
+                currentMode == catalogue.modes.end() ? 0 : currentMode->refreshMilliHz,
+                selectedWaylandOutput ? m_surfaceSize.Width() : 0,
+                selectedWaylandOutput ? m_surfaceSize.Height() : 0,
+                selectedWaylandOutput ? m_bufferSize.Width() : 0,
+                selectedWaylandOutput ? m_bufferSize.Height() : 0);
+    }
+    else if (catalogueUpdate == KWinPhysicalModeCatalogueUpdate::INVALIDATED ||
+             catalogueUpdate == KWinPhysicalModeCatalogueUpdate::GENERATION_EXHAUSTED)
+    {
+      m_kwinModeResolutionCatalogue.clear();
+      const auto reason = catalogueUpdate ==
+                                  KWinPhysicalModeCatalogueUpdate::GENERATION_EXHAUSTED
+                              ? "GENERATION_EXHAUSTED"
+                              : "AUTHORITY_OR_MODE_EVIDENCE_LOST";
+      const auto diagnostic = std::string(reason) + ":" +
+                              std::to_string(observed.selectedOutputGeneration) + ":" +
+                              std::to_string(observed.waylandOutputGlobal);
+      if (diagnostic != m_lastKWinModeCatalogueDiagnostic)
+      {
+        m_lastKWinModeCatalogueDiagnostic = diagnostic;
+        CLog::Log(LOGDEBUG, "KWOUTPUT-CATALOGUE state=INVALIDATED reason={} outputGlobal={}",
+                  reason, observed.waylandOutputGlobal);
+      }
+    }
 
     // J6E5C: transaction-scoped physical reconciliation.
     // Do not relax the selected-output resolver's MODE_MISMATCH policy.

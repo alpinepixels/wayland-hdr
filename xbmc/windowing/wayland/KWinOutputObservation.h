@@ -17,6 +17,9 @@ struct KWinOutputModeEvidence
   std::int32_t width{};
   std::int32_t height{};
   std::int32_t refreshMilliHz{};
+  // Observer-assigned identity of this exact native mode proxy, scoped to
+  // deviceLifetime. It is not a Kodi resolution index or a numeric mode key.
+  std::uint64_t nativeModeIdentity{};
 };
 
 // Value-only snapshot. No Wayland proxies escape the observer.
@@ -34,6 +37,7 @@ struct KWinOutputDeviceEvidence
   bool complete{};
   std::vector<KWinOutputModeEvidence> availableModes{};
   bool modeCatalogueComplete{false};
+  std::uint64_t currentModeIdentity{};
 };
 
 // Independent canonical selection projection. Do not use KDE device order to
@@ -46,6 +50,8 @@ struct KWinSelectedOutputEvidence
   std::int32_t refreshMilliHz{};
   std::uint64_t selectedOutputGeneration{};
   bool authoritative{};
+  std::uint64_t presentationSurfaceGeneration{};
+  std::uint32_t waylandOutputGlobal{};
 };
 
 enum class KWinOutputObservationStatus
@@ -63,6 +69,8 @@ struct KWinSelectedOutputObservation
   std::optional<KWinOutputDeviceEvidence> device;
   std::uint64_t publicationGeneration{};
   std::uint64_t selectedOutputGeneration{};
+  std::uint64_t presentationSurfaceGeneration{};
+  std::uint32_t waylandOutputGlobal{};
 };
 
 // A pure, fail-closed resolver, not an HDR qualification or output controller.
@@ -76,9 +84,13 @@ public:
   {
     KWinSelectedOutputObservation next;
     next.selectedOutputGeneration = selected.selectedOutputGeneration;
+    next.presentationSurfaceGeneration = selected.presentationSurfaceGeneration;
+    next.waylandOutputGlobal = selected.waylandOutputGlobal;
 
     if (selected.authoritative && !selected.connectorName.empty() &&
-        selected.selectedOutputGeneration != 0)
+        selected.selectedOutputGeneration != 0 &&
+        selected.presentationSurfaceGeneration != 0 &&
+        selected.waylandOutputGlobal != 0)
     {
       const KWinOutputDeviceEvidence* candidate = nullptr;
       bool multiple = false;
@@ -144,7 +156,8 @@ private:
     if (!a)
       return true;
     if (a->modeCatalogueComplete != b->modeCatalogueComplete ||
-        a->availableModes.size() != b->availableModes.size())
+        a->availableModes.size() != b->availableModes.size() ||
+        a->currentModeIdentity != b->currentModeIdentity)
       return false;
 
     for (std::size_t i = 0; i < a->availableModes.size(); ++i)
@@ -153,7 +166,8 @@ private:
       const auto& right = b->availableModes[i];
 
       if (left.width != right.width || left.height != right.height ||
-          left.refreshMilliHz != right.refreshMilliHz)
+          left.refreshMilliHz != right.refreshMilliHz ||
+          left.nativeModeIdentity != right.nativeModeIdentity)
         return false;
     }
 
@@ -168,6 +182,8 @@ private:
   {
     return a.status == b.status &&
            a.selectedOutputGeneration == b.selectedOutputGeneration &&
+           a.presentationSurfaceGeneration == b.presentationSurfaceGeneration &&
+           a.waylandOutputGlobal == b.waylandOutputGlobal &&
            SameDevice(a.device, b.device);
   }
   KWinSelectedOutputObservation m_current;

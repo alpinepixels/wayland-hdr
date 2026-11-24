@@ -19,9 +19,9 @@ int main()
   };
 
   const std::vector<KWinObservedModeState> modes{
-      {3840, 2160, 144000, true, true, false},
-      {3840, 2160, 23976, true, true, false},
-      {3840, 2160, 24000, true, true, false}};
+      {3840, 2160, 144000, true, true, false, 1, true},
+      {3840, 2160, 23976, true, true, false, 2, false},
+      {3840, 2160, 24000, true, true, false, 3, false}};
 
   auto result = BuildKWinModeCatalogue(modes);
   check(result.complete);
@@ -61,12 +61,23 @@ int main()
   check(!result.complete);
 
   // Preserve duplicate mode descriptions so the request policy
-  // can explicitly reject ambiguous matches.
+  // can explicitly reject ambiguous numeric matches. Each still has an exact
+  // native mode identity within this device lifetime.
   incomplete = modes;
   incomplete.push_back(modes[1]);
+  incomplete.back().nativeModeIdentity = 4;
   result = BuildKWinModeCatalogue(incomplete);
   check(result.complete);
   check(result.modes.size() == 4);
+
+  incomplete.back().nativeModeIdentity = modes[1].nativeModeIdentity;
+  result = BuildKWinModeCatalogue(incomplete);
+  check(!result.complete);
+
+  incomplete = modes;
+  incomplete[0].current = false;
+  result = BuildKWinModeCatalogue(incomplete);
+  check(!result.complete);
 
   // Older aggregate initializers remain valid.
   KWinOutputDeviceEvidence evidence{

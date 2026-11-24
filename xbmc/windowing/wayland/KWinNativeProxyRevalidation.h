@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace KODI::WINDOWING::WAYLAND
@@ -18,6 +19,7 @@ struct KWinNativeModeView
   bool removed{};
   bool hasSize{};
   bool hasRefresh{};
+  std::uint64_t nativeModeIdentity{};
 };
 
 struct KWinNativeDeviceView
@@ -54,7 +56,9 @@ enum class KWinNativeValidation
 
   if (observation.status != KWinOutputObservationStatus::CURRENT ||
       !observation.device || observation.publicationGeneration == 0 ||
-      observation.selectedOutputGeneration == 0)
+      observation.selectedOutputGeneration == 0 ||
+      observation.presentationSurfaceGeneration == 0 ||
+      observation.waylandOutputGlobal == 0)
     return R::NOT_READY;
 
   const auto& expected = *observation.device;
@@ -73,7 +77,8 @@ enum class KWinNativeValidation
     return R::STALE;
 
   if (actual.completedGeneration != expected.completedGeneration ||
-      actual.deviceLifetime != expected.deviceLifetime)
+      actual.deviceLifetime != expected.deviceLifetime ||
+      actual.currentModeIdentity != expected.currentModeIdentity)
     return R::STALE;
 
   if (request.expectedUuid.empty() ||
@@ -148,7 +153,8 @@ enum class KWinNativeValidation
     const auto& b = expected.availableModes[i];
 
     if (a.width != b.width || a.height != b.height ||
-        a.refreshMilliHz != b.refreshMilliHz)
+        a.refreshMilliHz != b.refreshMilliHz ||
+        a.nativeModeIdentity != b.nativeModeIdentity)
       return R::STALE;
   }
 
@@ -161,17 +167,26 @@ enum class KWinNativeValidation
       return R::NOT_READY;
 
     std::vector<KWinPolicyMode> live;
+    std::vector<std::pair<KWinPolicyMode, std::uint64_t>> liveWithIdentity;
+    std::vector<std::pair<KWinPolicyMode, std::uint64_t>> expectedWithIdentity;
+    std::vector<std::uint64_t> nativeModeIdentities;
     for (const auto& mode : native.modes)
     {
       if (mode.removed)
         continue;
 
       if (!mode.proxyValid || !mode.hasSize || !mode.hasRefresh ||
+          mode.nativeModeIdentity == 0 ||
           mode.mode.width <= 0 || mode.mode.height <= 0 ||
           mode.mode.refreshMilliHz <= 0)
         return R::NOT_READY;
 
       live.push_back(mode.mode);
+      if (std::find(nativeModeIdentities.begin(), nativeModeIdentities.end(),
+                    mode.nativeModeIdentity) != nativeModeIdentities.end())
+        return R::NOT_READY;
+      nativeModeIdentities.push_back(mode.nativeModeIdentity);
+      liveWithIdentity.emplace_back(mode.mode, mode.nativeModeIdentity);
     }
 
     if (live.size() != expected.availableModes.size() ||
@@ -190,6 +205,15 @@ enum class KWinNativeValidation
     const auto sortModes = [&](std::vector<KWinPolicyMode>& modes) {
       std::sort(modes.begin(), modes.end(), less);
     };
+    const auto lessWithIdentity = [](const auto& a, const auto& b) {
+      if (a.first.width != b.first.width)
+        return a.first.width < b.first.width;
+      if (a.first.height != b.first.height)
+        return a.first.height < b.first.height;
+      if (a.first.refreshMilliHz != b.first.refreshMilliHz)
+        return a.first.refreshMilliHz < b.first.refreshMilliHz;
+      return a.second < b.second;
+    };
 
     std::vector<KWinPolicyMode> expectedModes;
     std::vector<KWinPolicyMode> actualModes;
@@ -197,8 +221,13 @@ enum class KWinNativeValidation
     actualModes.reserve(actual.availableModes.size());
 
     for (const auto& mode : expected.availableModes)
+    {
       expectedModes.push_back(
           {mode.width, mode.height, mode.refreshMilliHz});
+      expectedWithIdentity.emplace_back(
+          KWinPolicyMode{mode.width, mode.height, mode.refreshMilliHz},
+          mode.nativeModeIdentity);
+    }
 
     for (const auto& mode : actual.availableModes)
       actualModes.push_back(
@@ -208,10 +237,15 @@ enum class KWinNativeValidation
     sortModes(expectedModes);
     sortModes(actualModes);
 
+    std::sort(liveWithIdentity.begin(), liveWithIdentity.end(), lessWithIdentity);
+    std::sort(expectedWithIdentity.begin(), expectedWithIdentity.end(), lessWithIdentity);
+
     for (std::size_t i = 0; i < live.size(); ++i)
     {
       if (!same(live[i], expectedModes[i]) ||
-          !same(live[i], actualModes[i]))
+          !same(live[i], actualModes[i]) ||
+          !same(liveWithIdentity[i].first, expectedWithIdentity[i].first) ||
+          liveWithIdentity[i].second != expectedWithIdentity[i].second)
         return R::STALE;
     }
 

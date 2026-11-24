@@ -2,6 +2,7 @@
 
 #include "KWinOutputObservation.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -16,12 +17,15 @@ struct KWinObservedModeState
   bool hasSize{};
   bool hasRefresh{};
   bool removed{};
+  std::uint64_t nativeModeIdentity{};
+  bool current{};
 };
 
 struct KWinModeCatalogueSnapshot
 {
   std::vector<KWinOutputModeEvidence> modes;
   bool complete{};
+  std::uint64_t currentModeIdentity{};
 };
 
 // Pure snapshot builder. Any active mode without a complete fixed
@@ -32,6 +36,8 @@ struct KWinModeCatalogueSnapshot
 {
   KWinModeCatalogueSnapshot result;
   result.complete = true;
+  std::size_t currentModes = 0;
+  std::vector<std::uint64_t> nativeModeIdentities;
 
   for (const auto& mode : observed)
   {
@@ -40,18 +46,35 @@ struct KWinModeCatalogueSnapshot
 
     if (!mode.hasSize || !mode.hasRefresh ||
         mode.width <= 0 || mode.height <= 0 ||
-        mode.refreshMilliHz <= 0)
+        mode.refreshMilliHz <= 0 || mode.nativeModeIdentity == 0)
     {
       result.complete = false;
       continue;
     }
 
+    if (std::find(nativeModeIdentities.begin(), nativeModeIdentities.end(),
+                  mode.nativeModeIdentity) != nativeModeIdentities.end())
+    {
+      result.complete = false;
+      continue;
+    }
+    nativeModeIdentities.push_back(mode.nativeModeIdentity);
+
+    if (mode.current)
+    {
+      ++currentModes;
+      result.currentModeIdentity = mode.nativeModeIdentity;
+    }
+
     result.modes.push_back(
-        {mode.width, mode.height, mode.refreshMilliHz});
+        {mode.width, mode.height, mode.refreshMilliHz, mode.nativeModeIdentity});
   }
 
-  if (result.modes.empty())
+  if (result.modes.empty() || currentModes != 1)
     result.complete = false;
+
+  if (currentModes != 1)
+    result.currentModeIdentity = 0;
 
   return result;
 }

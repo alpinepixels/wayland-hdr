@@ -17,6 +17,7 @@
 #include "DisplayOutputAuthority.h"
 #include "KWinOutputDeviceObserver.h"
 #include "KWinOutputManagementObserver.h"
+#include "KWinPhysicalModeCatalogue.h"
 #include "Output.h"
 #include "Seat.h"
 #include "SeatInputProcessing.h"
@@ -30,6 +31,7 @@
 #include "utils/ActorProtocol.h"
 #include "windowing/WinSystem.h"
 #include "windowing/DisplayOutput.h"
+#include "windowing/Resolution.h"
 #include "windowing/DisplayPresentationTransition.h"
 #include "WaylandNativeSurfaceSnapshot.h"
 
@@ -465,6 +467,15 @@ protected:
   virtual std::unique_ptr<CSeat> CreateSeat(std::uint32_t name, wayland::seat_t& seat);
 
 private:
+  struct KWinModeResolutionRecord
+  {
+    std::uint64_t deviceLifetime{};
+    std::uint64_t nativeModeIdentity{};
+    std::int32_t refreshMilliHz{};
+    bool current{};
+    RESOLUTION_INFO resolution;
+  };
+
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
 
   void RequestFrameCallback();
@@ -685,6 +696,9 @@ private:
           KODI::WINDOWING::WAYLAND::KWinTransactionPhase::IDLE};
   std::string m_lastKWinManagementDiagnostic;
   CKWinOutputObservationResolver m_kwinObservationResolver;
+  CKWinPhysicalModeCataloguePublisher m_kwinPhysicalModeCataloguePublisher;
+  std::vector<KWinModeResolutionRecord> m_kwinModeResolutionCatalogue;
+  std::string m_lastKWinModeCatalogueDiagnostic;
   std::uint64_t m_lastKWinObservationLoggedGeneration{};
   std::uint64_t m_lastKWinNativeProbeGeneration{};
   bool m_kwinInitialSelectionDiagnosticLogged{false};
