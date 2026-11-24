@@ -391,7 +391,7 @@
 					<width>1820</width>
 					<height>50</height>
 					<aligny>bottom</aligny>
-					<label>$INFO[System.CpuUsage,[COLOR button_focus]$LOCALIZE[31609]:[/COLOR] ]</label>
+					<label>$INFO[System.CpuUsageTotal,[COLOR button_focus]$LOCALIZE[31609]:[/COLOR] ]</label>
 					<font>font14</font>
 					<shadowcolor>black</shadowcolor>
 					<visible>System.SupportsCPUUsage</visible>

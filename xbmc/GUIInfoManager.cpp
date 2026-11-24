@@ -1732,6 +1732,15 @@ constexpr std::array<InfoMap, 10> weather = {{
 ///     @return The the cpu usage for each individual cpu core.
 ///     <p>
 ///   }
+///   \table_row3{   <b>`System.CpuUsageTotal`</b>,
+///                  \anchor System_CpuUsageTotal
+///                  _string_,
+///     @return The platform CPU usage percentage as a single value.
+///     <p>
+///     Returns aggregate system CPU usage on platforms providing it.
+///     Returns Not available when CPU usage is unsupported.
+///     <p>
+///   }
 ///   \table_row3{   <b>`System.GPUTemperature`</b>,
 ///                  \anchor System_GPUTemperature
 ///                  _string_,
@@ -2057,7 +2066,7 @@ constexpr std::array<InfoMap, 10> weather = {{
 ///     <p>
 ///   }
 // clang-format off
-constexpr std::array<InfoMap, 77> system_labels = {{
+constexpr std::array<InfoMap, 78> system_labels = {{
     {"hasnetwork",              SYSTEM_ETHERNET_LINK_ACTIVE},
     {"hasmediadvd",             SYSTEM_MEDIA_DVD},
     {"hasmediaaudiocd",         SYSTEM_MEDIA_AUDIO_CD},
@@ -2082,6 +2091,7 @@ constexpr std::array<InfoMap, 77> system_labels = {{
     {"dpmsactive",              SYSTEM_DPMS_ACTIVE},
     {"cputemperature",          SYSTEM_CPU_TEMPERATURE}, // labels from here
     {"cpuusage",                SYSTEM_CPU_USAGE},
+    {"cpuusagetotal",           SYSTEM_CPU_USAGE_TOTAL},
     {"gputemperature",          SYSTEM_GPU_TEMPERATURE},
     {"fanspeed",                SYSTEM_FAN_SPEED},
     {"freespace",               SYSTEM_FREE_SPACE},

@@ -81,6 +81,13 @@ std::string CSystemGUIInfo::GetSystemHeatInfo(int info) const
     case SYSTEM_FAN_SPEED:
       text = StringUtils::Format("{}%", m_fanSpeed * 2);
       break;
+    case SYSTEM_CPU_USAGE_TOTAL:
+      if (CServiceBroker::GetCPUInfo()->SupportsCPUUsage())
+        text = StringUtils::Format("{}%", CServiceBroker::GetCPUInfo()->GetUsedPercentage());
+      else
+        text = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
+            10005); // Not available
+      break;
     case SYSTEM_CPU_USAGE:
       if (CServiceBroker::GetCPUInfo()->SupportsCPUUsage())
 #if defined(TARGET_DARWIN) || defined(TARGET_WINDOWS)
@@ -150,6 +157,7 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
     case SYSTEM_GPU_TEMPERATURE:
     case SYSTEM_FAN_SPEED:
     case SYSTEM_CPU_USAGE:
+    case SYSTEM_CPU_USAGE_TOTAL:
       value = GetSystemHeatInfo(info.GetInfo());
       return true;
     case SYSTEM_VIDEO_ENCODER_INFO:
@@ -408,6 +416,11 @@ bool CSystemGUIInfo::GetInt(int& value,
       g_sysinfo.GetHddSpaceInfo(value, info.GetInfo(), true);
       return true;
     }
+    case SYSTEM_CPU_USAGE_TOTAL:
+      if (!CServiceBroker::GetCPUInfo()->SupportsCPUUsage())
+        return false;
+      value = CServiceBroker::GetCPUInfo()->GetUsedPercentage();
+      return true;
     case SYSTEM_CPU_USAGE:
       value = CServiceBroker::GetCPUInfo()->GetUsedPercentage();
       return true;
