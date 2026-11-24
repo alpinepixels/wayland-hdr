@@ -2420,7 +2420,7 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
             "targetModeIdentity={} target={}x{}@{}mHz callbackInvoked={} nativeModeValid={}",
             submitResult == KWinNativeSubmitResult::SUBMITTED ? "SUBMITTED"
                                                              : "ISSUE_UNCERTAIN",
-            token, manualRequest.requestSequence,
+            token, token,
             static_cast<int>(owner.Phase()), baseline.presentationSurfaceGeneration,
             baseline.waylandOutputGlobal, baseline.catalogueGeneration,
             baseline.identity.deviceLifetime, intent.targetNativeModeIdentity,
