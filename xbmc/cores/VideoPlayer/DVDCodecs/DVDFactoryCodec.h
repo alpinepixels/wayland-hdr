@@ -10,6 +10,7 @@
 
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
+#include "cores/VideoPlayer/VideoSelectionPolicy.h"
 
 #include <functional>
 #include <map>
@@ -29,6 +30,56 @@ class CDemuxStreamVideo;
 class CDVDStreamInfo;
 class CDVDCodecOption;
 class CDVDCodecOptions;
+class CWinSystemBase;
+
+enum class VideoCodecCreationUse
+{
+  INSPECTION,
+  PLAYBACK,
+};
+
+enum class VideoCodecFactoryRoute
+{
+  EXISTING_PLATFORM_ROUTE,
+  INTEGRATED_WAYLAND,
+  ACTIVE_WINDOW_SYSTEM_UNAVAILABLE,
+};
+
+//! Route from the actual active window-system owner, not the requested/saved renderer preference.
+[[nodiscard]] VideoCodecFactoryRoute ResolveVideoCodecFactoryRoute(
+    VideoCodecCreationUse use, CWinSystemBase* activeWindowSystem);
+
+//! Validate that the committed Wayland session still names the active window system/backend.
+[[nodiscard]] bool IsGraphicsSessionConsistentWithWindowSystem(
+    CWinSystemBase& activeWindowSystem,
+    const KODI::RENDERING::GraphicsSessionIdentity& session);
+
+struct PlaybackDecoderFactoryPlan
+{
+  bool accepted{false};
+  bool sessionValid{false};
+  RenderBackend renderer{RenderBackend::UNKNOWN};
+  StartupDecodeOverride requested{StartupDecodeOverride::AUTO};
+  StartupDecodeOverride effective{StartupDecodeOverride::AUTO};
+  KODI::VIDEO::SELECTION::PreferenceSource preferenceSource{
+      KODI::VIDEO::SELECTION::PreferenceSource::DEFAULT};
+  KODI::VIDEO::SELECTION::RejectionReason rejection{
+      KODI::VIDEO::SELECTION::RejectionReason::GRAPHICS_SESSION_NOT_COMMITTED};
+  std::optional<KODI::RENDERING::GraphicsSessionIdentity> graphicsSession;
+  std::vector<StartupDecodeOverride> orderedBackends;
+};
+
+//! The integrated priority model is restricted to the committed Linux Wayland renderer session.
+[[nodiscard]] bool IsIntegratedWaylandPlaybackSession(
+    const KODI::RENDERING::GraphicsSessionIdentity& session) noexcept;
+
+[[nodiscard]] PlaybackDecoderFactoryPlan ResolvePlaybackDecoderFactoryPlan(
+    const KODI::RENDERING::CGraphicsSessionAuthority* graphicsAuthority,
+    StartupDecodeOverride requested,
+    bool commandLineOverridePresent,
+    bool codecRequiresSoftware,
+    KODI::VIDEO::SELECTION::PreferenceSource preferenceSource =
+        KODI::VIDEO::SELECTION::PreferenceSource::DEFAULT);
 
 using CreateHWVideoCodec =
     std::function<std::unique_ptr<CDVDVideoCodec>(CProcessInfo& processInfo)>;
@@ -41,7 +92,9 @@ class CDVDFactoryCodec
 {
 public:
   static std::unique_ptr<CDVDVideoCodec> CreateVideoCodec(CDVDStreamInfo& hint,
-                                                          CProcessInfo& processInfo);
+                                                          CProcessInfo& processInfo,
+                                                          VideoCodecCreationUse use =
+                                                              VideoCodecCreationUse::INSPECTION);
 
   static IHardwareDecoder* CreateVideoCodecHWAccel(const std::string& id,
                                                    CDVDStreamInfo& hint,

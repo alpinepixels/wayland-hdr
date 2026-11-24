@@ -33,6 +33,8 @@ set(SOURCES AudioSinkAE.cpp
             VideoPresentationGeometry.cpp
             VideoSourceCodedFormat.cpp
             VideoSettingsCapabilities.cpp
+            VideoSelectionPolicy.cpp
+            VideoDecoderCapabilityQualification.cpp
             VideoOutputContractBuilder.cpp
             PresentationTargetOutputProjection.cpp
             PresentationTargetFormatAlphaRequirements.cpp
@@ -94,6 +96,8 @@ set(HEADERS AudioSinkAE.h
             VideoPresentationGeometry.h
             VideoSourceCodedFormat.h
             VideoSettingsCapabilities.h
+            VideoSelectionPolicy.h
+            VideoDecoderCapabilityQualification.h
             VideoOutputContractBuilder.h
             VideoOutputCoordinator.h
             VideoOutputPreparationCollector.h

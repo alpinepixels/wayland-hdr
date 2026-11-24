@@ -5,6 +5,7 @@
 #include "VulkanRuntimeFoundation.h"
 #include "VulkanRuntimeVideoGraphProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboResourcePreparationOwner.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
 #if defined(HAVE_LIBVA)
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
@@ -170,6 +171,7 @@ public:
   struct ProducerStateFacts
   {
     bool producerTransactionActive{};
+    bool outstandingPreparationResource{};
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingWorkTicket;
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> preparedCandidateTicket;
     KODI::UTILS::FlightVideoWorkIdentity flightIdentity;
@@ -209,6 +211,18 @@ public:
   Create(const VulkanRuntimeVideoGraphInput& input);
 
   [[nodiscard]] OperationClaimStatus TryAcquireOperationClaim(OperationClaim& claim) noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationEvidence
+  PrepareResourceForQualification(
+      OperationClaim& claim,
+      std::shared_ptr<const VideoPicture> picture,
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationIdentity& identity);
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus CommitPreparedResource(
+      OperationClaim& claim,
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationIdentity& identity) noexcept;
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus RetirePreparedResource(
+      OperationClaim& claim);
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus
+  CloseAndRetirePreparedResource();
   [[nodiscard]] ProducerStateObservation ObserveProducerState() const noexcept;
   [[nodiscard]] ProducerStateObservation ObserveProducerStateOwned(
       const OperationClaim& claim) const noexcept;
@@ -524,6 +538,7 @@ private:
       m_softwareImporter(std::move(softwareImporter)),
       m_vaapiImporter(std::move(vaapiImporter)),
       m_vulkanImporter(std::move(vulkanImporter)),
+      m_preparationOwner(runtimeGeneration),
 #if defined(HAVE_LIBVA)
       m_vaapiExporter(std::move(vaapiExporter)),
 #endif
@@ -561,6 +576,7 @@ private:
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_softwareImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vaapiImporter;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter> m_vulkanImporter;
+  KODI::VIDEO::LIBPLACEBO::CLibplaceboResourcePreparationOwner m_preparationOwner;
 #if defined(HAVE_LIBVA)
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::IVaapiDmaBufExportAdapter> m_vaapiExporter;
 #endif

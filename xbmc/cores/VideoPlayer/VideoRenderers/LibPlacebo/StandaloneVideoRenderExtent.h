@@ -6,12 +6,14 @@
 #pragma once
 
 #include "LibplaceboRenderTarget.h"
+#include "cores/VideoPlayer/PresentationTargetRealization.h"
 #include "utils/Geometry.h"
 
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -76,12 +78,14 @@ struct StandaloneTargetSynchronizationRequest
   uint32_t backbufferPixelWidth{};
   uint32_t backbufferPixelHeight{};
   GraphicsExecutionContextIdentity executionContext;
+  bool presentationTargetRetirementRequested{};
 };
 
 enum class StandaloneTargetSynchronizationRequirement
 {
   NONE,
   VIDEO_EXTENT_REPLACEMENT,
+  PRESENTATION_TARGET_REPLACEMENT,
   EXECUTION_CONTEXT_REPLACEMENT,
   INVALID,
 };
@@ -102,6 +106,13 @@ ResolveStandaloneTargetSynchronization(const LibplaceboRenderTargetDescriptor& c
   if (current.identity.executionContext != request.executionContext)
     return StandaloneTargetSynchronizationRequirement::EXECUTION_CONTEXT_REPLACEMENT;
 
+  // A retiring render target cannot be reused for the successor presentation
+  // target, even when its raster dimensions remain unchanged. Its replacement
+  // is admitted through the same exact completion and retirement path as an
+  // extent change.
+  if (request.presentationTargetRetirementRequested)
+    return StandaloneTargetSynchronizationRequirement::PRESENTATION_TARGET_REPLACEMENT;
+
   if (current.width != request.videoRenderExtent.width ||
       current.height != request.videoRenderExtent.height)
   {
@@ -109,5 +120,45 @@ ResolveStandaloneTargetSynchronization(const LibplaceboRenderTargetDescriptor& c
   }
 
   return StandaloneTargetSynchronizationRequirement::NONE;
+}
+
+[[nodiscard]] inline PresentationTargetRealizationRetirementObservation
+BuildTerminalStandaloneTargetRetirementObservation(
+    const PresentationTargetRealizationBinding& binding,
+    const std::vector<KODI::RENDERING::GraphicsRenderTargetIdentity>& retiredResources)
+{
+  PresentationTargetRealizationRetirementObservation observation{
+      binding.targetGeneration, binding.targetIdentity, {}};
+  if (!binding.IsStructurallyValid())
+    return observation;
+
+  for (const auto& identity : retiredResources)
+  {
+    if (!identity.IsValid())
+      return {binding.targetGeneration, binding.targetIdentity, {}};
+
+    auto retiredBinding = binding;
+    retiredBinding.realizationIdentity = identity;
+    observation.realizations.push_back(
+        {retiredBinding, PresentationTargetRealizationLifecycle::TERMINAL, false});
+  }
+  return observation;
+}
+
+[[nodiscard]] inline bool CanResumeStandaloneTargetAdmission(
+    const PresentationTargetRealizationBinding& retiredBinding,
+    const PresentationTargetRealizationRetirementObservation& retirement,
+    const PresentationTargetRealizationBinding& successorBinding,
+    const KODI::RENDERING::GraphicsRenderTargetIdentity& currentTargetIdentity,
+    bool targetActive)
+{
+  return retiredBinding.IsStructurallyValid() && successorBinding.IsStructurallyValid() &&
+         (retiredBinding.targetGeneration != successorBinding.targetGeneration ||
+          retiredBinding.targetIdentity != successorBinding.targetIdentity) &&
+         retirement.targetGeneration == retiredBinding.targetGeneration &&
+         retirement.targetIdentity == retiredBinding.targetIdentity &&
+         QualifyPresentationTargetRealizationRetirement(retirement) && targetActive &&
+         currentTargetIdentity.IsValid() &&
+         successorBinding.realizationIdentity == currentTargetIdentity;
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

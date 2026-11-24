@@ -1,0 +1,25 @@
+#!/bin/sh
+
+# Build-tree launcher for the exact executable that was compiled in this CMake build.
+# Kodi returns 65 for TMSG_RESTARTAPP; repeat only that application-restart exit.
+KODI_BINARY="@CMAKE_BINARY_DIR@/kodi.bin"
+
+if [ ! -x "$KODI_BINARY" ]; then
+    echo "Error: $KODI_BINARY not found or not executable" >&2
+    exit 2
+fi
+
+# Keep development runs separate from the normal Kodi profile unless the caller has explicitly
+# selected a different data directory. Other environment (including dependency paths) is inherited.
+KODI_DATA=${KODI_DATA:-"${HOME:-/tmp}/.kodi-c4-isolated"}
+KODI_TEMP=${KODI_TEMP:-"${KODI_DATA}/temp"}
+export KODI_DATA KODI_TEMP
+
+while :
+do
+    "$KODI_BINARY" "$@"
+    RESULT=$?
+    if [ "$RESULT" -ne 65 ]; then
+        exit "$RESULT"
+    fi
+done

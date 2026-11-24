@@ -14,7 +14,6 @@
 #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererDMAOpenGL.h"
 #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererFBO.h"
 #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererOpenGL.h"
-#include "cores/VideoPlayer/VideoRenderers/LinuxRendererGL.h"
 #ifdef HAVE_LIBPLACEBO
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
 #endif
@@ -162,7 +161,6 @@ bool CWinSystemWaylandEGLContextGL::InitWindowSystem()
     return false;
   }
 
-  CLinuxRendererGL::Register();
 #ifdef HAVE_LIBPLACEBO
   CRendererLibplacebo::Register();
 #endif
@@ -177,7 +175,7 @@ bool CWinSystemWaylandEGLContextGL::InitWindowSystem()
   WAYLAND::VAAPIRegisterRenderGL(m_vaapiProxy.get(), general, deepColor);
   if (general)
   {
-    WAYLAND::VAAPIRegister(m_vaapiProxy.get(), deepColor);
+    WAYLAND::VAAPIRegisterIntegrated(m_vaapiProxy.get(), deepColor);
   }
 
   CBufferObjectFactory::ClearBufferObjects();

@@ -249,7 +249,7 @@ bool GpuStageFenceDiagnosticsEnabled()
 LibplaceboFrameImportResult ImportSoftwarePlanes(
     CSoftwareFrameImporter& importer,
     const LibplaceboUploadApi& api,
-    const PresentationResourceLease& resource,
+    const LibplaceboResourceIdentity& resource,
     const GraphicsExecutionContextIdentity& executionContext,
     const LibplaceboBackendSnapshot& backend,
     const KODI::VIDEO::VideoSourceLayout& layout,
@@ -265,10 +265,12 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
                stage, OperationStatusName(status), static_cast<int>(status), reason, plane);
   };
   const auto logEnhancementFailure = [&](const char* predicate, int plane) {
-    if (resource.role != PresentationResourceRole::ENHANCEMENT_LAYER)
+    if (!resource.IsPresentation() ||
+        resource.presentation.role != PresentationResourceRole::ENHANCEMENT_LAYER)
       return;
 
-    const auto identity = resource.auxiliaryIdentity.value_or(PresentationResourceLeaseIdentity{});
+    const auto identity = resource.presentation.auxiliaryIdentity.value_or(
+        PresentationResourceLeaseIdentity{});
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                "STAGE5-FEL enhancement upload rejected predicate={} lease={}:{} format={} "
                "extent={}x{} planes={} sampleDepth={} storageDepth={} bitShift={} plane={} "

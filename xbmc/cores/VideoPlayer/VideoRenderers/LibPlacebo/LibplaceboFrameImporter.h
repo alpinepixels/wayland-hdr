@@ -8,6 +8,7 @@
 #include "LibplaceboBackend.h"
 #include "LibplaceboImportedResource.h"
 #include "LibplaceboOperation.h"
+#include "LibplaceboResourceIdentity.h"
 #include "ProducerReadinessEvidence.h"
 
 #include <optional>
@@ -56,7 +57,7 @@ ResolveLibplaceboPrimaryFrameRoute(KODI::VIDEO::VideoSourceLayoutKind layoutKind
 struct LibplaceboFrameImportRequest
 {
   const VideoPicture* picture{};
-  PresentationResourceLease resource;
+  LibplaceboResourceIdentity resource;
   GraphicsExecutionContextIdentity expectedExecutionContext;
   LibplaceboBackendSnapshot backend;
   std::optional<ProducerReadinessEvidence> readiness;
@@ -65,7 +66,10 @@ struct LibplaceboFrameImportRequest
   {
     return picture != nullptr && resource.IsStructurallyValid() &&
            expectedExecutionContext.IsValid() && backend.IsReady() &&
-           expectedExecutionContext == backend.executionContext;
+           expectedExecutionContext == backend.executionContext &&
+           (!resource.preparation ||
+            (resource.preparation->executionContext == expectedExecutionContext &&
+             resource.preparation->executionDomain == backend.executionDomain));
   }
 };
 
@@ -92,6 +96,7 @@ struct LibplaceboSecondaryContributorImportRequest
   [[nodiscard]] bool IsStructurallyValid() const
   {
     return contributor != nullptr && resource.IsStructurallyValid() &&
+           resource.IsStructurallyValid() &&
            resource.role == PresentationResourceRole::ENHANCEMENT_LAYER &&
            expectedExecutionContext.IsValid() && backend.IsReady() &&
            expectedExecutionContext == backend.executionContext;
@@ -100,9 +105,10 @@ struct LibplaceboSecondaryContributorImportRequest
 
 /*!\brief Backend-neutral source importer admission boundary.
  *
- * No concrete importer exists yet. Import() establishes the S03 result
- * contract without manufacturing pl_tex, backend texture or external memory
- * in this architecture slice.
+ * CanImport() performs source/context admission checks. Import() is the
+ * authoritative resource operation and may allocate/import/upload GPU state;
+ * callers that use it for provisional qualification must retain the result
+ * under the renderer owner until commit or explicit importer retirement.
  */
 class ILibplaceboFrameImporter
 {

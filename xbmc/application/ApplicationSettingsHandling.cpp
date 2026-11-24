@@ -14,21 +14,30 @@
 #include "addons/AddonManager.h"
 #include "addons/addoninfo/AddonType.h"
 #include "addons/gui/GUIDialogAddonSettings.h"
-#include "application/ApplicationComponents.h"
 #include "application/AppParams.h"
+#include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
 #include "application/ApplicationPresentationPolicy.h"
 #include "application/ApplicationSkinHandling.h"
 #include "application/ApplicationVolumeHandling.h"
+#include "application/ApplicationRendererSelection.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
+#include "dialogs/GUIDialogOK.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "settings/SettingConditions.h"
 #include "settings/lib/Setting.h"
 #include "settings/lib/SettingsManager.h"
+#include "resources/ResourcesComponent.h"
+#include "resources/LocalizeStrings.h"
 #include "windowing/WinSystem.h"
+#include "rendering/GraphicsSessionAuthority.h"
+#include "messaging/ApplicationMessenger.h"
+#include "messaging/helpers/DialogHelper.h"
+#include "utils/StringUtils.h"
 
 #if defined(TARGET_DARWIN_OSX)
 #include "utils/StringUtils.h"
@@ -36,6 +45,85 @@
 
 namespace
 {
+std::string Localize(int id)
+{
+  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id);
+}
+
+std::string RendererPreferenceLabel(std::string_view preference)
+{
+  if (preference == "auto" || preference.empty())
+    return Localize(40901);
+  if (preference == "vulkan")
+    return Localize(40902);
+  if (preference == "gl")
+    return Localize(40903);
+  return std::string(preference);
+}
+
+void HandleRendererPreferenceUpdate(std::string_view savedRendererPreference)
+{
+  if (!IsIntegratedWaylandRenderingSession())
+    return;
+
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+  const auto authority = CServiceBroker::GetGraphicsSessionAuthority();
+  const auto session = authority ? authority->Snapshot() : std::nullopt;
+  const auto appParams = CServiceBroker::GetAppParams();
+  if (!settings || !authority || !session || !authority->IsCurrent(*session) || !appParams)
+    return;
+
+  const auto action = ResolveRendererPreferenceChangeAction(
+      savedRendererPreference, settings->GetString("videoplayer.decoderbackend"),
+      session->Backend(), appParams->GetRendererCommandLineOverride());
+  if (action == RendererPreferenceChangeAction::NONE)
+    return;
+
+  if (!settings->Save())
+  {
+    KODI::MESSAGING::HELPERS::ShowOKDialogText(
+        CVariant{Localize(40920)}, CVariant{Localize(40927)});
+    return;
+  }
+
+  const auto commandLineOverride = appParams->GetRendererCommandLineOverride();
+  if (action == RendererPreferenceChangeAction::EXPLAIN_COMMAND_LINE_OVERRIDE)
+  {
+    const std::string overrideName = commandLineOverride
+                                        ? RendererPreferenceLabel(
+                                              *commandLineOverride == StartupRendererOverride::VULKAN
+                                                  ? "vulkan"
+                                                  : *commandLineOverride == StartupRendererOverride::GL
+                                                        ? "gl"
+                                                        : "auto")
+                                        : std::string{};
+    KODI::MESSAGING::HELPERS::ShowOKDialogText(
+        CVariant{Localize(40920)},
+        CVariant{StringUtils::Format(Localize(40924),
+                                     RendererPreferenceLabel(savedRendererPreference),
+                                     overrideName)});
+    return;
+  }
+
+  if (action == RendererPreferenceChangeAction::REQUIRE_DECODER_RESOLUTION)
+  {
+    KODI::MESSAGING::HELPERS::ShowOKDialogText(
+        CVariant{Localize(40920)},
+        CVariant{StringUtils::Format(Localize(40925),
+                                     RendererPreferenceLabel(savedRendererPreference))});
+    return;
+  }
+
+  const std::string message = StringUtils::Format(
+      Localize(40921), RendererPreferenceLabel(savedRendererPreference));
+  const auto response = KODI::MESSAGING::HELPERS::ShowYesNoDialogText(
+      CVariant{Localize(40920)}, CVariant{message}, CVariant{Localize(40922)},
+      CVariant{Localize(40923)});
+  if (response == KODI::MESSAGING::HELPERS::DialogResponse::CHOICE_YES)
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RESTARTAPP);
+}
+
 bool IsPlaying(const std::string& condition,
                const std::string& value,
                const SettingConstPtr& setting)
@@ -80,6 +168,7 @@ void CApplicationSettingsHandling::RegisterSettings()
                                        CSettings::SETTING_AUDIOCDS_SETTINGS,
                                        CSettings::SETTING_VIDEOSCREEN_GUICALIBRATION,
                                        CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE,
+                                       CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND,
                                        CSettings::SETTING_VIDEOSCREEN_TESTPATTERN,
                                        CSettings::SETTING_VIDEOPLAYER_USEMEDIACODEC,
                                        CSettings::SETTING_VIDEOPLAYER_USEMEDIACODECSURFACE,
@@ -89,6 +178,8 @@ void CApplicationSettingsHandling::RegisterSettings()
                                        CSettings::SETTING_SOURCE_MUSIC,
                                        CSettings::SETTING_SOURCE_PICTURES,
                                        CSettings::SETTING_VIDEOSCREEN_FAKEFULLSCREEN,
+                                       CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND_ACTIVE,
+                                       CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND_RESTART,
                                        CSettings::SETTING_VIDEOLIBRARY_FLATTENVERSIONS});
 
   auto& components = CServiceBroker::GetAppComponents();
@@ -142,7 +233,10 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
 
   const std::string& settingId = setting->GetId();
 
-  if (settingId == CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE)
+  if (settingId == CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND)
+    HandleRendererPreferenceUpdate(
+        std::static_pointer_cast<const CSettingString>(setting)->GetValue());
+  else if (settingId == CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE)
     ApplyGuiOutputModePreference();
   else if (settingId == CSettings::SETTING_VIDEOSCREEN_FAKEFULLSCREEN)
   {
@@ -170,7 +264,8 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
   }
 }
 
-bool CApplicationSettingsHandling::ApplyGuiOutputModePreference()
+bool CApplicationSettingsHandling::ApplyGuiOutputModePreference(bool normalizeSavedPreference,
+                                                                bool candidateNeedsAdoption)
 {
   const auto winSystem = CServiceBroker::GetWinSystem();
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
@@ -182,26 +277,26 @@ bool CApplicationSettingsHandling::ApplyGuiOutputModePreference()
   const int stored = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE);
   const auto override = CServiceBroker::GetAppParams()->GetGuiOverride();
   const bool forced = override != StartupGuiOverride::UNSPECIFIED;
-  const auto savedMode = stored == static_cast<int>(GuiOutputMode::HDR) ? GuiOutputMode::HDR
-                                                                        : GuiOutputMode::SDR;
+  const auto savedMode =
+      stored == static_cast<int>(GuiOutputMode::HDR) ? GuiOutputMode::HDR : GuiOutputMode::SDR;
   const auto mode = CApplicationPresentationPolicy::ResolveStartupPreference(override, savedMode);
   const auto capability = winSystem->GetHDRGuiOutputCapability();
   if (forced && mode == GuiOutputMode::HDR &&
       capability == KODI::WINDOWING::HDRGuiOutputCapability::UNSUPPORTED)
   {
-    CLog::Log(LOGERROR,
-              "GUI-OUTPUT requested=HDR forced=true result=UNSUPPORTED capabilityAuthoritative=true");
+    CLog::Log(
+        LOGERROR,
+        "GUI-OUTPUT requested=HDR forced=true result=UNSUPPORTED capabilityAuthoritative=true");
     return false;
   }
   const auto update = policy->SetGuiOutputMode(mode, capability);
-  if (!forced && stored != static_cast<int>(update.normalizedGuiMode))
+  if (!forced && normalizeSavedPreference && stored != static_cast<int>(update.normalizedGuiMode))
     settings->SetInt(CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE,
                      static_cast<int>(update.normalizedGuiMode));
-  if (update.changed)
+  if (ShouldDispatchGuiOutputRequest(update.changed, candidateNeedsAdoption))
     winSystem->OnRuntimeOutputRequestChanged(update.request);
 
-  if (mode == GuiOutputMode::HDR &&
-      capability == KODI::WINDOWING::HDRGuiOutputCapability::UNKNOWN)
+  if (mode == GuiOutputMode::HDR && capability == KODI::WINDOWING::HDRGuiOutputCapability::UNKNOWN)
   {
     CLog::Log(LOGINFO, "GUI-OUTPUT requested=HDR forced={} state=PREFERENCE_PUBLISHED", forced);
     CLog::Log(LOGINFO, "GUI-OUTPUT requested=HDR forced={} state=PENDING_CAPABILITY", forced);
@@ -209,9 +304,8 @@ bool CApplicationSettingsHandling::ApplyGuiOutputModePreference()
   }
 
   const char* requested = forced ? (mode == GuiOutputMode::HDR ? "HDR" : "SDR") : "SAVED";
-  const char* resolved = update.request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR
-                             ? "PQ"
-                             : "SDR";
+  const char* resolved =
+      update.request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR ? "PQ" : "SDR";
   CLog::Log(LOGINFO, "GUI-OUTPUT requested={} forced={} resolved={} result=ACCEPTED generation={}",
             requested, forced, resolved, update.request.generation);
   return true;
@@ -228,7 +322,41 @@ void CApplicationSettingsHandling::OnSettingAction(const std::shared_ptr<const C
     return;
 
   const std::string& settingId = setting->GetId();
-  if (settingId == CSettings::SETTING_LOOKANDFEEL_SKINSETTINGS)
+  if (settingId == CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND_RESTART)
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    HandleRendererPreferenceUpdate(
+        settings->GetString(CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND));
+  }
+  else if (settingId == CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND_ACTIVE)
+  {
+    const auto authority = CServiceBroker::GetGraphicsSessionAuthority();
+    const auto session = authority ? authority->Snapshot() : std::nullopt;
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    const auto localize = [](int id)
+    { return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id); };
+    std::string active = "Unknown";
+    if (session && authority->IsCurrent(*session))
+    {
+      if (session->Backend() == RenderBackend::VULKAN)
+        active = localize(40902);
+      else if (session->Backend() == RenderBackend::OPENGL)
+        active = localize(40903);
+    }
+
+    const auto requestedValue = settings->GetString(CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND);
+    std::string requested = requestedValue;
+    if (requestedValue == "auto")
+      requested = localize(40901);
+    else if (requestedValue == "vulkan")
+      requested = localize(40902);
+    else if (requestedValue == "gl")
+      requested = localize(40903);
+
+    const auto message = StringUtils::Format(localize(40910), active, requested);
+    CGUIDialogOK::ShowAndGetInput(CVariant{localize(40908)}, CVariant{message});
+  }
+  else if (settingId == CSettings::SETTING_LOOKANDFEEL_SKINSETTINGS)
     CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_SKIN_SETTINGS);
   else if (settingId == CSettings::SETTING_AUDIOCDS_SETTINGS)
   {

@@ -4,12 +4,41 @@
  */
 
 #include "application/ApplicationPresentationPolicy.h"
+#include "cores/VideoPlayer/VideoOutputShadow.h"
+
+#include <memory>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 using KODI::WINDOWING::RuntimeContentRequirement;
 using KODI::WINDOWING::RuntimeOutputDomain;
 using KODI::WINDOWING::RuntimeOutputParticipants;
+
+namespace
+{
+KODI::VIDEO::CurrentOutputAuthorizationCommand SystemNeutralCommand(uint64_t mailbox,
+                                                                     uint64_t qualification)
+{
+  using namespace KODI::VIDEO;
+  CurrentOutputAuthorizationCommand command;
+  command.authorization = {OutputAuthorizationOwner::SYSTEM_NEUTRAL,
+                           {},
+                           RenderFrameHandle::ReservedPresentation(),
+                           1,
+                           1,
+                           1,
+                           std::nullopt};
+  command.policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  command.policy.desiredOutput.mode = VideoOutputMode::SDR;
+  command.policy.rendererGeneration = 1;
+  command.policy.displayGeneration = 1;
+  command.policy.settingsGeneration = 1;
+  command.mailboxGeneration = mailbox;
+  command.qualificationGeneration = qualification;
+  return command;
+}
+} // namespace
 
 TEST(TestApplicationPresentationPolicy, ResolvesGuiAndContentPreferences)
 {
@@ -138,4 +167,76 @@ TEST(TestApplicationPresentationPolicy, VideoRemovalReResolvesPersistentGuiPrefe
   EXPECT_EQ(stoppedWithHdrGui.request.domain, RuntimeOutputDomain::HDR);
   EXPECT_EQ(stoppedWithHdrGui.request.participants, RuntimeOutputParticipants::GUI_ONLY);
   EXPECT_EQ(hdrVideoWithGuiHdr.request.generation + 1, stoppedWithHdrGui.request.generation);
+}
+
+TEST(TestApplicationPresentationPolicy, ReplacementRendererAdoptsSameSdrAndHdrRequest)
+{
+  struct Candidate
+  {
+    std::vector<KODI::WINDOWING::RuntimeOutputRequest> received;
+
+    void Adopt(const KODI::WINDOWING::RuntimeOutputRequest& request)
+    {
+      received.push_back(request);
+    }
+  } vulkan, openGl;
+
+  for (const auto mode : {GuiOutputMode::SDR, GuiOutputMode::HDR})
+  {
+    CApplicationPresentationPolicy policy;
+    const auto initial = policy.SetGuiOutputMode(
+        mode, KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED);
+    ASSERT_TRUE(initial.changed);
+    ASSERT_TRUE(ShouldDispatchGuiOutputRequest(initial.changed, false));
+    vulkan.Adopt(initial.request);
+
+    // The Vulkan candidate fails and is retired; the replacement receives the current request
+    // from the same application authority even though that request itself did not change.
+    const auto replacement = policy.SetGuiOutputMode(
+        mode, KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED);
+    EXPECT_FALSE(replacement.changed);
+    EXPECT_EQ(replacement.request.generation, initial.request.generation);
+    ASSERT_TRUE(ShouldDispatchGuiOutputRequest(replacement.changed, true));
+    openGl.Adopt(replacement.request);
+    EXPECT_EQ(vulkan.received.back(), initial.request);
+    EXPECT_EQ(openGl.received.back(), initial.request);
+    EXPECT_EQ(policy.CurrentRequest(), initial.request);
+    EXPECT_FALSE(ShouldDispatchGuiOutputRequest(replacement.changed, false));
+  }
+}
+
+TEST(TestApplicationPresentationPolicy, FailedCandidateLedgerIsCancelledAndReplaced)
+{
+  using namespace KODI::VIDEO;
+  using LedgerResult = SystemNeutralOutputCompletionLedgerResult;
+
+  auto retiredLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  const auto retiredCommand = SystemNeutralCommand(1, 1);
+  ASSERT_TRUE(retiredCommand.IsTransportValid());
+  ASSERT_EQ(retiredLedger->Prepare(retiredCommand), LedgerResult::PREPARED);
+  ASSERT_EQ(retiredLedger->Accept(retiredCommand), LedgerResult::ACCEPTED);
+  std::weak_ptr<SystemNeutralOutputCompletionLedger> retiredLedgerWeak = retiredLedger;
+  const auto queuedCompletion = [retiredLedgerWeak](const CurrentOutputAuthorizationCommand& command)
+  {
+    if (const auto ledger = retiredLedgerWeak.lock())
+      return ledger->Complete(command, true);
+    return LedgerResult::STALE;
+  };
+
+  retiredLedger->CancelPending();
+  EXPECT_EQ(queuedCompletion(retiredCommand), LedgerResult::STALE);
+
+  auto replacementLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  EXPECT_NE(replacementLedger, retiredLedger);
+  const auto replacementCommand = SystemNeutralCommand(2, 1);
+  ASSERT_TRUE(replacementCommand.IsTransportValid());
+  ASSERT_EQ(replacementLedger->Prepare(replacementCommand), LedgerResult::PREPARED);
+  ASSERT_EQ(replacementLedger->Accept(replacementCommand), LedgerResult::ACCEPTED);
+
+  // The stale callback still names only the retired ledger and cannot complete the successor.
+  EXPECT_EQ(queuedCompletion(retiredCommand), LedgerResult::STALE);
+  EXPECT_EQ(replacementLedger->Complete(replacementCommand, true), LedgerResult::COMPLETED_SUCCESS);
+  retiredLedger.reset();
+  EXPECT_TRUE(retiredLedgerWeak.expired());
+  EXPECT_EQ(queuedCompletion(retiredCommand), LedgerResult::STALE);
 }

@@ -12,6 +12,7 @@
 #include "application/Application.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "profiles/ProfileManager.h"
+#include "rendering/GraphicsSessionAuthority.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/SettingsComponent.h"
 #include "utils/log.h"
@@ -251,6 +252,34 @@ CRenderSystemBase* CServiceBroker::GetRenderSystem()
     return g_serviceBroker.m_pWinSystem->GetRenderSystem();
 
   return nullptr;
+}
+
+bool CServiceBroker::RegisterGraphicsSessionAuthority(
+    std::shared_ptr<KODI::RENDERING::CGraphicsSessionAuthority> authority)
+{
+  if (!authority)
+    return false;
+
+  std::lock_guard lock(g_serviceBroker.m_graphicsSessionAuthorityMutex);
+  if (g_serviceBroker.m_graphicsSessionAuthority)
+    return false;
+  g_serviceBroker.m_graphicsSessionAuthority = std::move(authority);
+  return true;
+}
+
+void CServiceBroker::UnregisterGraphicsSessionAuthority(
+    const KODI::RENDERING::CGraphicsSessionAuthority* authority)
+{
+  std::lock_guard lock(g_serviceBroker.m_graphicsSessionAuthorityMutex);
+  if (g_serviceBroker.m_graphicsSessionAuthority.get() == authority)
+    g_serviceBroker.m_graphicsSessionAuthority.reset();
+}
+
+std::shared_ptr<const KODI::RENDERING::CGraphicsSessionAuthority>
+CServiceBroker::GetGraphicsSessionAuthority()
+{
+  std::lock_guard lock(g_serviceBroker.m_graphicsSessionAuthorityMutex);
+  return g_serviceBroker.m_graphicsSessionAuthority;
 }
 
 CPowerManager& CServiceBroker::GetPowerManager()

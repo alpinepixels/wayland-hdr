@@ -23,7 +23,7 @@ struct VulkanLibplaceboFrameImportRequest
       KODI::RENDERING::VULKAN::DECODE::VulkanDecodedPicture>
       picture;
 
-  PresentationResourceLease resource;
+  LibplaceboResourceIdentity resource;
   GraphicsExecutionContextIdentity expectedExecutionContext;
   LibplaceboBackendSnapshot backend;
   LibplaceboBackendExecutionLease executionLease;
@@ -39,7 +39,10 @@ struct VulkanLibplaceboFrameImportRequest
            executionLease.executionContext ==
                expectedExecutionContext &&
            executionLease.executionDomain ==
-               backend.executionDomain;
+               backend.executionDomain &&
+           (!resource.preparation ||
+            (resource.preparation->executionContext == expectedExecutionContext &&
+             resource.preparation->executionDomain == backend.executionDomain));
   }
 };
 

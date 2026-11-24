@@ -1922,6 +1922,9 @@ bool VulkanRuntimeBundle::DetachVideoGraph() noexcept
       return false;
   }
   graph->SetAcceptingNewWork(false);
+  if (graph->CloseAndRetirePreparedResource() !=
+      KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+    return false;
   if (m_frameCoordinator && m_frameCoordinator->HasPendingVideoGraphAttachment())
   {
     if (!m_frameCoordinator->CancelPendingVideoGraph(*graph) || graph->HasOutstandingOwnership())
@@ -2664,6 +2667,15 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   input.realizationGeneration = m_realizationGeneration;
   input.videoExpected = m_videoFrameExpected;
   input.videoFrame = m_presentedVideoFrame;
+  // A correlated candidate's T is immutable. Do not admit a later picture and replace the
+  // first composed output while the exact T output is still in flight. Existing accepted GPU
+  // work and its leases continue to reconcile normally; only NEW composition admission is
+  // suppressed. Unlike the previous v4 gate, this never compares two moving publications.
+  if (mode == NativeFrameProgressMode::CANDIDATE_EXECUTION &&
+      !CanAdmitCandidateVideoSourceAfterSealing(
+          m_sealedFirstCandidateCompositionSource,
+          input.videoFrame ? std::optional{input.videoFrame->source} : std::nullopt))
+    input.videoFrame.reset();
   if (mode == NativeFrameProgressMode::CANDIDATE_EXECUTION && m_realizationGeneration == 0)
     input.realizationGeneration = OutputRealizationGenerationForExecution();
   input.compositionMode = !m_videoFrameExpected ? VulkanCompositionMode::GUI_ONLY
@@ -3822,6 +3834,25 @@ VulkanRuntimeBundle::ProgressGuiOnlyCompositionAfterPqTake(
   return status;
 }
 
+bool VulkanRuntimeBundle::CanSealFirstCandidateCompositionSource(
+    const VideoPictureIdentity& source) const noexcept
+{
+  return m_state == VulkanRuntimeState::PREPARING && source.IsPresentationAdmissible() &&
+         m_native.video && m_frameCoordinator &&
+         m_frameCoordinator->HasAcceptedVideoCompositionSource(source) &&
+         (!m_sealedFirstCandidateCompositionSource ||
+          *m_sealedFirstCandidateCompositionSource == source);
+}
+
+bool VulkanRuntimeBundle::SealFirstCandidateCompositionSource(
+    const VideoPictureIdentity& source) noexcept
+{
+  if (!CanSealFirstCandidateCompositionSource(source))
+    return false;
+  m_sealedFirstCandidateCompositionSource = source;
+  return true;
+}
+
 void VulkanRuntimeBundle::ProgressCandidateVideoExecution() noexcept
 {
   ProgressNativeFrameWork(NativeFrameProgressMode::CANDIDATE_EXECUTION,
@@ -4682,6 +4713,10 @@ bool VulkanRuntimeBundle::BeginRetire() noexcept
 {
   if (m_activationPrepared || m_state == VulkanRuntimeState::RETIRING ||
       m_state == VulkanRuntimeState::TERMINAL)
+    return false;
+  if (m_native.video &&
+      m_native.video->CloseAndRetirePreparedResource() !=
+          KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
     return false;
   // Generation-local resources may retire after this runtime's latched quiesce proof. The
   // Foundation/device remains separately guarded by its own live command-pool quiescence.

@@ -38,6 +38,7 @@
 #include "rendering/capture/CaptureBlit.h"
 #include "rendering/capture/CaptureMetadata.h"
 #include "rendering/capture/CaptureService.h"
+#include "rendering/GraphicsSessionAuthority.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "settings/AdvancedSettings.h"
@@ -418,7 +419,8 @@ bool HasSameStableOutputAuthority(
     // this frame supplies a comparable preparation or a real invalidation.
     return true;
   }
-  return HasSameNonGuiOutputAdapterPreparation(*active.preparation, *candidate.preparation);
+  return HasSameNonGuiOutputAdapterPreparation(*active.preparation, *candidate.preparation) ||
+         KODI::VIDEO::IsCandidateMetadataResourceOnlyFrameAdvance(active, candidate);
 }
 
 void RecordRendererComparisonRenderBoundary(
@@ -533,6 +535,11 @@ bool RequiresStableOutputAuthorityUpdate(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& active,
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& candidate)
 {
+  // The exact candidate metadata resource remains bound to the pending output.
+  // Do not publish an "equivalent" command that silently swaps its owner to the
+  // newer frame's unrelated resource generation.
+  if (KODI::VIDEO::IsCandidateMetadataResourceOnlyFrameAdvance(active, candidate))
+    return false;
   if (active.preparation.has_value() != candidate.preparation.has_value())
     return candidate.preparation.has_value();
   if (!active.preparation)
@@ -1328,6 +1335,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.colorPolicy = current.colorPolicy;
   info.qualifiedResources = current.qualifiedResources;
   info.importedRepresentation = current.importedRepresentation;
+  info.rendererGraphExecution = current.rendererGraphExecution;
   info.rendererExecution = current.rendererExecution;
   info.targetUse = current.targetUse;
 
@@ -1594,13 +1602,19 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
         resultExact &&
         info.rendererExecution->rendererExecutionGeneration == generation;
 
+    const bool graphResultExact =
+        info.rendererGraphExecution &&
+        info.rendererGraphExecution->Matches(info.identity, info.handle, generation) &&
+        selectedId && *selectedId == "vulkan-native";
+
     const bool knownFactory =
         selectedId && (*selectedId == "vulkan-native" ||
                        *selectedId == "standalone-libplacebo");
 
     const bool rendererAuthority =
         generation != 0 && selectedId.has_value() &&
-        (ticketGenerationMatch || resultGenerationMatch);
+        (graphResultExact ||
+         (resultGenerationMatch && info.rendererExecution->HasImportedRepresentation()));
 
     CLog::Log(
         LOGINFO,
@@ -1608,7 +1622,8 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
         "publishedGen={} liveGen={} joinedGen={} selectedId='{}' "
         "knownFactory={} ticket={} ticketGen={} ticketExact={} "
         "ticketGenMatch={} result={} resultGen={} resultExact={} "
-        "resultGenMatch={} rendererAuthority={}",
+        "resultGenMatch={} graphResult={} graphResultExact={} graphRuntime={} "
+        "graphContext={} graphDevice={} rendererAuthority={}",
         info.identity.epoch, info.identity.sequence,
         info.identity.timelineGeneration,
         static_cast<int>(info.decoderRoute),
@@ -1626,6 +1641,11 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
         info.rendererExecution ? info.rendererExecution->rendererExecutionGeneration : 0,
         resultExact,
         resultGenerationMatch,
+        info.rendererGraphExecution.has_value(),
+        graphResultExact,
+        info.rendererGraphExecution ? info.rendererGraphExecution->runtimeGeneration : 0,
+        info.rendererGraphExecution ? info.rendererGraphExecution->executionContextGeneration : 0,
+        info.rendererGraphExecution ? info.rendererGraphExecution->deviceIdentity : 0,
         rendererAuthority);
   }
 
@@ -4335,10 +4355,42 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       }
     }
 
+    // Qualify the ACTIVE adapter before sealing a candidate's frame-local T.
+    // The collector can discover a material OUTPUT_ADAPTER_CHANGE in this same
+    // post-render batch. That revocation invalidates work tickets and replaces
+    // the shadow transition, so publishing candidate T first can permanently
+    // bind a candidate to an already-obsolete authorization/correlation.
+    //
+    // Do not attempt to reinterpret or carry the old frame proof across the
+    // change. The subsequent render/collector pass must acquire an exact new
+    // candidate frame authorization after revocation fanout completes.
+    if (anyAccepted)
+      revocation = TryPromoteOutputAdapterPreparationLocked();
+    if (revocation && targetSnapshot.IsValid())
+    {
+      if (const auto scope = m_outputPreparationAuthority.CandidateScope())
+      {
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::RENDER_MANAGER,
+            KODI::UTILS::FlightEvent::DEFER, 0, 1,
+            {renderedFrame.identity.epoch, renderedFrame.identity.sequence,
+             renderedFrame.identity.timelineGeneration, scope->runtimeCandidateOwner.value,
+             scope->presentationGeneration.value, collectorQualificationGeneration});
+        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+            "R1-CANDIDATE-T-PUBLISH result=DEFERRED reason=OUTPUT_ADAPTER_REQUALIFICATION "
+            "owner={} target={} frame={}:{}:{} qualification={}",
+            scope->runtimeCandidateOwner.value, scope->presentationGeneration.value,
+            renderedFrame.identity.epoch, renderedFrame.identity.sequence,
+            renderedFrame.identity.timelineGeneration, collectorQualificationGeneration);
+      }
+    }
+
     // The active collector remains bound to the ACTIVE physical output. A
     // separately scoped candidate receives only the exact target published
-    // for its preparation intent and PREPARING PTA target.
-    if (targetSnapshot.IsValid())
+    // for its preparation intent and PREPARING PTA target. A material adapter
+    // change in this batch makes that pre-change frame proof unusable.
+    if (targetSnapshot.IsValid() && !revocation)
     {
       const auto candidateScope = m_outputPreparationAuthority.CandidateScope();
       const auto& frameAuthorization =
@@ -4390,9 +4442,18 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       const bool targetMatchesDomain = candidateDomain &&
                                       targetSnapshot.facts.encoding ==
                                           candidateDomain->targetEncoding;
+      // The candidate compositor, not the renderer producer, chooses the first VIDEO_GUI
+      // source it can actually process. Sealing T on an earlier rendered frame caused the
+      // owner-7..16 replacement loop: T=N while the first accepted composition was N+2.
+      // Wait for exact admission before the one-shot immutable T publication. The candidate
+      // execution route runs independently while HELD_FOR_CORRELATION, so this does not wait
+      // for physical presentation or introduce a circular dependency.
+      const bool candidateCompositionAdmitted =
+          frameAuthorizationValid && winSystem &&
+          winSystem->IsOutputPreparationCandidateFrameCompositionAdmitted(*frameAuthorization);
       const bool candidateTargetJoinReady = candidateCurrent && frameCurrent && intentCurrent &&
                                             rendererCurrent && environmentCurrent && desiredDomain &&
-                                            targetMatchesDomain;
+                                            targetMatchesDomain && candidateCompositionAdmitted;
       if (candidateScope)
       {
         const char* reason = !winSystem                 ? "NO_WINDOW_SYSTEM"
@@ -4406,6 +4467,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
                              : !environmentCurrent       ? "OUTPUT_ENVIRONMENT_MISMATCH"
                              : !desiredDomain            ? "CANDIDATE_DOMAIN_MISMATCH"
                              : !targetMatchesDomain      ? "TARGET_DOMAIN_MISMATCH"
+                             : !candidateCompositionAdmitted ? "CANDIDATE_COMPOSITION_PENDING"
                                                         : "CANDIDATE_T_JOIN_READY";
         const std::string diagnosticKey =
             std::to_string(candidateScope->runtimeCandidateOwner.value) + ":" +
@@ -4417,7 +4479,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
           m_lastCandidateOutputJoinDiagnostic = diagnosticKey;
           KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
               KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
-              candidateTargetJoinReady ? LOGDEBUG : LOGWARNING,
+              candidateTargetJoinReady || (candidateCurrent && !candidateCompositionAdmitted)
+                  ? LOGDEBUG : LOGWARNING,
               "R1-CANDIDATE-T-JOIN result={} reason={} owner={} runtime={} target={} "
               "scopeSource={}:{}:{} frame={}:{}:{} handle={} frameAuthPresent={} "
               "frameAuthValid={} exactFrame={} candidateCurrent={} frameCurrent={} "
@@ -4530,8 +4593,6 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       }
     }
 
-    if (anyAccepted)
-      revocation = TryPromoteOutputAdapterPreparationLocked();
     const uint64_t updatedGuiPreparedResourceGeneration =
         m_outputAdapterPreparation ? m_outputAdapterPreparation->gui.preparedResourceGeneration : 0;
     // The producer batch can materially advance the exact output-adapter
@@ -11318,23 +11379,44 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
     query = candidate.outputEnvironment.displayQuery;
   }
 
-  const int renderMethod = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
-      CSettings::SETTING_VIDEOPLAYER_RENDERMETHOD);
-  switch (renderMethod)
+  const auto graphicsAuthority = CServiceBroker::GetGraphicsSessionAuthority();
+  const auto graphicsSession = graphicsAuthority ? graphicsAuthority->Snapshot() : std::nullopt;
+  const std::string activeWindowSystem = winSystem ? winSystem->GetName() : std::string{};
+  const bool integratedLibplaceboSession =
+      graphicsSession && graphicsSession->IsActive() && graphicsAuthority->IsCurrent(*graphicsSession) &&
+      graphicsSession->WindowSystem() == activeWindowSystem &&
+      (activeWindowSystem == "wayland" || activeWindowSystem == "wayland-vulkan");
+
+  KODI::VIDEO::RendererPreference requestedRendererPreference;
+  if (integratedLibplaceboSession)
   {
-    case RENDER_METHOD_GLSL:
-    case RENDER_METHOD_SOFTWARE:
-      candidate.settings.rendererPreference = KODI::VIDEO::RendererPreference::DIRECT;
-      break;
-    case RENDER_METHOD_LIBPLACEBO:
-    case RENDER_METHOD_STANDALONE_LIBPLACEBO:
-      candidate.settings.rendererPreference = KODI::VIDEO::RendererPreference::COLOR_PROCESSOR;
-      break;
-    case RENDER_METHOD_AUTO:
-    default:
-      candidate.settings.rendererPreference = KODI::VIDEO::RendererPreference::AUTO;
-      break;
+    requestedRendererPreference = KODI::VIDEO::RendererPreference::AUTO;
   }
+  else
+  {
+    const int renderMethod = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+        CSettings::SETTING_VIDEOPLAYER_RENDERMETHOD);
+    switch (renderMethod)
+    {
+      case RENDER_METHOD_GLSL:
+      case RENDER_METHOD_SOFTWARE:
+        requestedRendererPreference = KODI::VIDEO::RendererPreference::DIRECT;
+        break;
+      case RENDER_METHOD_LIBPLACEBO:
+      case RENDER_METHOD_STANDALONE_LIBPLACEBO:
+        requestedRendererPreference = KODI::VIDEO::RendererPreference::COLOR_PROCESSOR;
+        break;
+      case RENDER_METHOD_AUTO:
+      default:
+        requestedRendererPreference = KODI::VIDEO::RendererPreference::AUTO;
+        break;
+    }
+  }
+  // The committed Vulkan/OpenGL Wayland session uses its libplacebo renderer. Historical
+  // render-method values are retained for other platforms but cannot override that contract.
+  candidate.settings.rendererPreference =
+      KODI::VIDEO::ResolveRendererPreferenceForIntegratedLibplaceboSession(
+          integratedLibplaceboSession, requestedRendererPreference);
 
   const CVideoSettings videoSettings =
       m_playerPort ? m_playerPort->GetVideoSettings() : CVideoSettings{};
@@ -13405,6 +13487,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   // Preserve that exact authority when the accepted submission becomes QUEUED; otherwise the
   // completed Vulkan target carries a ticket that the scheduler-current frame has lost.
   queuedFrame.workTicket = submittingFrame.workTicket;
+  if (submission.graphExecution &&
+      submission.graphExecution->Matches(submittingFrame.identity, submittingFrame.handle,
+                                         qualifiedExecution
+                                             ? qualifiedExecution->RendererExecutionGeneration()
+                                             : 0))
+  {
+    queuedFrame.rendererGraphExecution = submission.graphExecution;
+  }
   queuedFrame.candidateFrameExecutionAuthorization = candidateFrameExecutionAuthorization;
 
   if (TransitionSlot(queuedFrame, RenderSlotState::SUBMITTING, RenderSlotState::QUEUED,

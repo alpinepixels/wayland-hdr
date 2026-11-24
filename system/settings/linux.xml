@@ -2,7 +2,26 @@
 <settings version="1">
   <section id="player">
     <category id="videoplayer">
-      <group id="3">
+      <group id="6">
+        <setting id="videoplayer.decoderbackend" type="string" label="40904" help="40911"
+                 before="videoscreen.rendererbackend.restart">
+          <requirement>
+            <and>
+              <condition>HAVE_WAYLAND</condition>
+              <condition>HAVE_LIBPLACEBO</condition>
+            </and>
+          </requirement>
+          <level>2</level>
+          <default>auto</default>
+          <constraints>
+            <options>integrateddecoderpreferences</options>
+          </constraints>
+          <dependencies>
+            <dependency type="visible" on="property" name="integratedwaylandrendering">true</dependency>
+            <dependency type="update" setting="videoscreen.rendererbackend" />
+          </dependencies>
+          <control type="list" format="string" />
+        </setting>
         <setting id="videoplayer.usevdpau" type="boolean" label="13425" help="36155">
           <requirement>HAVE_LIBVDPAU</requirement>
           <visible>false</visible>
@@ -63,12 +82,16 @@
           <visible>false</visible>
           <level>2</level>
           <default>true</default>
+          <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
+          </dependencies>
           <control type="toggle" />
         </setting>
         <setting id="videoplayer.usevaapimpeg2" type="boolean" parent="videoplayer.usevaapi" label="13447" help="13448">
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>
@@ -81,6 +104,7 @@
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>
@@ -93,6 +117,7 @@
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>
@@ -105,6 +130,7 @@
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>
@@ -117,6 +143,7 @@
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>
@@ -129,6 +156,7 @@
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>
@@ -141,6 +169,7 @@
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>
@@ -153,6 +182,7 @@
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>
@@ -165,6 +195,7 @@
           <requirement>HAVE_LIBVA</requirement>
           <visible>false</visible>
           <dependencies>
+            <dependency type="visible" on="property" name="notintegratedwaylandrendering">true</dependency>
             <dependency type="enable">
               <condition setting="videoplayer.usevaapi" operator="is">true</condition>
             </dependency>

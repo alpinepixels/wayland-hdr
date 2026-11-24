@@ -391,6 +391,19 @@ TEST(TestVideoColorPolicyTransport, UnknownSourceUsesOnlyExplicitNonEquivalentSa
             ColorPolicyTransportStatus::INVALID_OUTPUT_EQUIVALENCE);
 }
 
+TEST(TestVideoColorPolicy, IntegratedLibplaceboIgnoresLegacyRenderMethodPreference)
+{
+  for (const auto legacyPreference : {RendererPreference::AUTO, RendererPreference::DIRECT,
+                                      RendererPreference::NATIVE_PLATFORM,
+                                      RendererPreference::COLOR_PROCESSOR})
+  {
+    EXPECT_EQ(ResolveRendererPreferenceForIntegratedLibplaceboSession(true, legacyPreference),
+              RendererPreference::COLOR_PROCESSOR);
+    EXPECT_EQ(ResolveRendererPreferenceForIntegratedLibplaceboSession(false, legacyPreference),
+              legacyPreference);
+  }
+}
+
 TEST(TestVideoColorPolicyTransport, QualifiedAndFallbackRoutesAreExplicit)
 {
   const auto source = Source(VideoSourceClassification::HDR10_PLUS);

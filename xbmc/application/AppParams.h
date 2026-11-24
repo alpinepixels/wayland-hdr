@@ -11,6 +11,7 @@
 #include "commons/ilog.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -83,9 +84,25 @@ public:
   void SetGlInterface(const std::string& glInterface) { m_glInterface = glInterface; }
 
   StartupRendererOverride GetRendererOverride() const { return m_rendererOverride; }
-  void SetRendererOverride(StartupRendererOverride value) { m_rendererOverride = value; }
+  void SetRendererOverride(StartupRendererOverride value)
+  {
+    m_rendererOverride = value;
+    m_rendererCommandLineOverride = value;
+  }
+  std::optional<StartupRendererOverride> GetRendererCommandLineOverride() const
+  {
+    return m_rendererCommandLineOverride;
+  }
   StartupDecodeOverride GetDecodeOverride() const { return m_decodeOverride; }
-  void SetDecodeOverride(StartupDecodeOverride value) { m_decodeOverride = value; }
+  void SetDecodeOverride(StartupDecodeOverride value)
+  {
+    m_decodeOverride = value;
+    m_decodeCommandLineOverride = value;
+  }
+  std::optional<StartupDecodeOverride> GetDecodeCommandLineOverride() const
+  {
+    return m_decodeCommandLineOverride;
+  }
   StartupGuiOverride GetGuiOverride() const { return m_guiOverride; }
   void SetGuiOverride(StartupGuiOverride value) { m_guiOverride = value; }
 
@@ -123,7 +140,9 @@ private:
   std::string m_audioBackend;
   std::string m_glInterface;
   StartupRendererOverride m_rendererOverride{StartupRendererOverride::AUTO};
+  std::optional<StartupRendererOverride> m_rendererCommandLineOverride;
   StartupDecodeOverride m_decodeOverride{StartupDecodeOverride::AUTO};
+  std::optional<StartupDecodeOverride> m_decodeCommandLineOverride;
   StartupGuiOverride m_guiOverride{StartupGuiOverride::UNSPECIFIED};
 
   std::unique_ptr<CFileItemList> m_playlist;

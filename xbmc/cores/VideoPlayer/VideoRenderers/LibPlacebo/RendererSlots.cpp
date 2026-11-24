@@ -200,13 +200,34 @@ RendererSlotImportStatus CLibplaceboRendererSlots::AttachImportedResource(
     ILibplaceboFrameImporter& importer,
     const LibplaceboBackendSnapshot& backend)
 {
-  // A candidate may only be destroyed here through the same exact backend
-  // context that created it. A stale backend leaves the candidate with its
-  // caller for explicit containment; this method never uses a replacement GPU.
+  const auto status = TryAttachImportedResource(handle, resource, context, imported, importer, backend);
+  if (status == RendererSlotImportStatus::ACCEPTED)
+    return status;
+
+  // Keep ownership with the caller if the exact importer cannot yet retire the candidate.
+  // Provisional handoff callers use TryAttachImportedResource directly and return rejected
+  // candidates to their graph owner for retryable retirement.
+  if (!backend.IsReady() || imported.executionContext != backend.executionContext)
+    return status;
+  if (imported.HasValidPlanes() &&
+      importer.Retire(imported, backend) != LibplaceboOperationStatus::SUCCESS)
+    return RendererSlotImportStatus::BACKEND_ERROR;
+  return status;
+}
+
+RendererSlotImportStatus CLibplaceboRendererSlots::TryAttachImportedResource(
+    const RendererSlotHandle& handle,
+    const PresentationResourceLease& resource,
+    const GraphicsExecutionContextIdentity& context,
+    LibplaceboImportedResourceBundle& imported,
+    ILibplaceboFrameImporter& importer,
+    const LibplaceboBackendSnapshot& backend)
+{
+  // This method never retires a candidate. On every rejection it stays with the caller for exact
+  // owner-controlled containment, rather than being destroyed or handed to a replacement GPU.
   if (!backend.IsReady() || imported.executionContext != backend.executionContext)
     return RendererSlotImportStatus::STALE_CONTEXT;
   const auto retirementImporterKind = importer.Kind();
-  auto candidate = std::make_unique<LibplaceboImportedResourceBundle>(std::move(imported));
   RendererSlotImportStatus rejection = RendererSlotImportStatus::ACCEPTED;
   {
     std::lock_guard lock(m_mutex);
@@ -220,8 +241,8 @@ RendererSlotImportStatus CLibplaceboRendererSlots::AttachImportedResource(
         rejection = RendererSlotImportStatus::STALE_CONTEXT;
       else if (record->state != RendererSlotLifecycleState::OCCUPIED)
         rejection = RendererSlotImportStatus::INVALID_STATE;
-      else if (!candidate->IsStructurallyValid() || !candidate->HasValidPlanes() ||
-               candidate->resource != resource || candidate->executionContext != context)
+      else if (!imported.IsStructurallyValid() || !imported.HasValidPlanes() ||
+               imported.resource != resource || imported.executionContext != context)
         rejection = RendererSlotImportStatus::INVALID_IMPORTED_RESOURCE;
       else
       {
@@ -232,18 +253,22 @@ RendererSlotImportStatus CLibplaceboRendererSlots::AttachImportedResource(
           rejection = RendererSlotImportStatus::INVALID_STATE;
         else
         {
-          it->retirementImporterKind = retirementImporterKind;
-          it->imported = std::move(candidate);
-          it->state = RendererResourceLifecycleState::IMPORTED;
+          try
+          {
+            auto candidate =
+                std::make_unique<LibplaceboImportedResourceBundle>(std::move(imported));
+            it->retirementImporterKind = retirementImporterKind;
+            it->imported = std::move(candidate);
+            it->state = RendererResourceLifecycleState::IMPORTED;
+          }
+          catch (...)
+          {
+            rejection = RendererSlotImportStatus::BACKEND_ERROR;
+          }
         }
       }
     }
   }
-
-  if (rejection == RendererSlotImportStatus::ACCEPTED)
-    return rejection;
-  if (importer.Retire(*candidate, backend) != LibplaceboOperationStatus::SUCCESS)
-    return RendererSlotImportStatus::BACKEND_ERROR;
   return rejection;
 }
 

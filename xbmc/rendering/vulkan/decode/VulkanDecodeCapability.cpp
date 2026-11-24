@@ -1,6 +1,12 @@
 #include "VulkanDecodeCapability.h"
 
 #include <algorithm>
+#include <optional>
+
+extern "C"
+{
+#include <libavutil/pixdesc.h>
+}
 
 namespace KODI::RENDERING::VULKAN::DECODE
 {
@@ -24,6 +30,72 @@ constexpr CodecInfo CODECS[]{{VulkanVideoCodec::H264, VK_VIDEO_CODEC_OPERATION_D
 bool HasExtension(const std::vector<std::string>& extensions, const char* name)
 {
   return std::find(extensions.begin(), extensions.end(), name) != extensions.end();
+}
+
+struct H264ProfileMapping
+{
+  bool known{};
+  bool representable{};
+  StdVideoH264ProfileIdc profile{STD_VIDEO_H264_PROFILE_IDC_INVALID};
+};
+
+H264ProfileMapping MapH264Profile(int profile) noexcept
+{
+  switch (profile)
+  {
+    case AV_PROFILE_H264_BASELINE:
+    case AV_PROFILE_H264_CONSTRAINED_BASELINE:
+      return {true, true, STD_VIDEO_H264_PROFILE_IDC_BASELINE};
+    case AV_PROFILE_H264_MAIN:
+      return {true, true, STD_VIDEO_H264_PROFILE_IDC_MAIN};
+    case AV_PROFILE_H264_HIGH:
+      return {true, true, STD_VIDEO_H264_PROFILE_IDC_HIGH};
+    case AV_PROFILE_H264_HIGH_444_PREDICTIVE:
+      return {true, true, STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE};
+    case AV_PROFILE_H264_HIGH_10:
+    case AV_PROFILE_H264_HIGH_10_INTRA:
+    case AV_PROFILE_H264_EXTENDED:
+    case AV_PROFILE_H264_HIGH_422:
+    case AV_PROFILE_H264_HIGH_422_INTRA:
+    case AV_PROFILE_H264_STEREO_HIGH:
+    case AV_PROFILE_H264_HIGH_444:
+    case AV_PROFILE_H264_HIGH_444_INTRA:
+    case AV_PROFILE_H264_CAVLC_444:
+      // These FFmpeg profiles do not map to a Vulkan Video H.264 profile ID. In particular,
+      // profile_idc 110 (High 10) is not representable by VkVideoDecodeH264ProfileInfoKHR.
+      return {true, false, STD_VIDEO_H264_PROFILE_IDC_INVALID};
+    default:
+      return {false, false, STD_VIDEO_H264_PROFILE_IDC_INVALID};
+  }
+}
+
+std::optional<VkVideoChromaSubsamplingFlagsKHR> GetChromaSubsampling(
+    const AVPixFmtDescriptor& descriptor) noexcept
+{
+  if (descriptor.nb_components == 1)
+    return VK_VIDEO_CHROMA_SUBSAMPLING_MONOCHROME_BIT_KHR;
+  if (descriptor.log2_chroma_w == 1 && descriptor.log2_chroma_h == 1)
+    return VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
+  if (descriptor.log2_chroma_w == 1 && descriptor.log2_chroma_h == 0)
+    return VK_VIDEO_CHROMA_SUBSAMPLING_422_BIT_KHR;
+  if (descriptor.log2_chroma_w == 0 && descriptor.log2_chroma_h == 0)
+    return VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+  return std::nullopt;
+}
+
+std::optional<VkVideoComponentBitDepthFlagsKHR> GetBitDepth(int bitDepth) noexcept
+{
+  switch (bitDepth)
+  {
+    case 8:
+      return VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+    case 10:
+      return VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+    case 12:
+      return VK_VIDEO_COMPONENT_BIT_DEPTH_12_BIT_KHR;
+    default:
+      return std::nullopt;
+  }
 }
 } // namespace
 
@@ -107,6 +179,106 @@ VulkanDecodeEligibility ResolveVulkanDecodeEligibility(VulkanVideoCodec codec,
   if (!capability.IsSupported())
     return {VulkanDecodeEligibilityStatus::BACKEND_CAPABILITY_UNAVAILABLE, capability};
   return {VulkanDecodeEligibilityStatus::ELIGIBLE, capability};
+}
+
+VulkanH264ProfileCapability ResolveVulkanH264ProfileCapability(
+    const VulkanH264StreamRequirements& requirements, const VulkanDecodeBackend& backend) noexcept
+{
+  const auto mapped = MapH264Profile(requirements.profile);
+  if (!mapped.known)
+    return {VulkanH264ProfileStatus::UNKNOWN_PROFILE};
+  if (!mapped.representable)
+    return {VulkanH264ProfileStatus::UNSUPPORTED_PROFILE};
+
+  if (requirements.softwarePixelFormat == AV_PIX_FMT_NONE)
+    return {VulkanH264ProfileStatus::UNKNOWN_STREAM_FORMAT};
+  const AVPixFmtDescriptor* format = av_pix_fmt_desc_get(requirements.softwarePixelFormat);
+  if (!format ||
+      (format->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)) != 0)
+    return {VulkanH264ProfileStatus::UNKNOWN_STREAM_FORMAT};
+
+  const int bitDepth =
+      requirements.bitsPerRawSample > 0 ? requirements.bitsPerRawSample : format->comp[0].depth;
+  if (bitDepth != format->comp[0].depth)
+    return {VulkanH264ProfileStatus::STREAM_FORMAT_UNSUPPORTED, bitDepth};
+  const auto vkBitDepth = GetBitDepth(bitDepth);
+  const auto chroma = GetChromaSubsampling(*format);
+  if (!vkBitDepth || !chroma)
+    return {VulkanH264ProfileStatus::STREAM_FORMAT_UNSUPPORTED, bitDepth};
+  if (requirements.codedWidth == 0 || requirements.codedHeight == 0)
+    return {VulkanH264ProfileStatus::UNKNOWN_STREAM_EXTENT, bitDepth, *chroma};
+  if (backend.instance == VK_NULL_HANDLE || backend.physicalDevice == VK_NULL_HANDLE ||
+      !backend.getInstanceProcAddr)
+    return {VulkanH264ProfileStatus::PROFILE_QUERY_UNAVAILABLE, bitDepth, *chroma};
+
+  const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
+      backend.getInstanceProcAddr(backend.instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
+  if (!query)
+    return {VulkanH264ProfileStatus::PROFILE_QUERY_UNAVAILABLE, bitDepth, *chroma};
+
+  VkVideoDecodeH264ProfileInfoKHR h264Profile{};
+  h264Profile.sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR;
+  h264Profile.stdProfileIdc = mapped.profile;
+  h264Profile.pictureLayout =
+      requirements.interlaced
+          ? VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_INTERLACED_INTERLEAVED_LINES_BIT_KHR
+          : VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR;
+  VkVideoProfileInfoKHR profile{};
+  profile.sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR;
+  profile.pNext = &h264Profile;
+  profile.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+  profile.chromaSubsampling = *chroma;
+  profile.lumaBitDepth = *vkBitDepth;
+  profile.chromaBitDepth = *vkBitDepth;
+
+  VkVideoDecodeH264CapabilitiesKHR h264Capabilities{};
+  h264Capabilities.sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR;
+  VkVideoCapabilitiesKHR capabilities{};
+  capabilities.sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
+  capabilities.pNext = &h264Capabilities;
+  const VkResult result = query(backend.physicalDevice, &profile, &capabilities);
+  if (result == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR ||
+      result == VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR ||
+      result == VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR)
+    return {VulkanH264ProfileStatus::DEVICE_PROFILE_UNSUPPORTED, bitDepth, *chroma};
+  if (result != VK_SUCCESS)
+    return {VulkanH264ProfileStatus::PROFILE_QUERY_FAILED, bitDepth, *chroma};
+
+  if (requirements.codedWidth < capabilities.minCodedExtent.width ||
+      requirements.codedHeight < capabilities.minCodedExtent.height ||
+      requirements.codedWidth > capabilities.maxCodedExtent.width ||
+      requirements.codedHeight > capabilities.maxCodedExtent.height)
+    return {VulkanH264ProfileStatus::CODED_EXTENT_UNSUPPORTED, bitDepth, *chroma};
+
+  return {VulkanH264ProfileStatus::QUALIFIED, bitDepth, *chroma};
+}
+
+const char* VulkanH264ProfileStatusName(VulkanH264ProfileStatus status) noexcept
+{
+  switch (status)
+  {
+    case VulkanH264ProfileStatus::QUALIFIED:
+      return "QUALIFIED";
+    case VulkanH264ProfileStatus::UNSUPPORTED_PROFILE:
+      return "UNSUPPORTED_PROFILE";
+    case VulkanH264ProfileStatus::UNKNOWN_PROFILE:
+      return "UNKNOWN_PROFILE";
+    case VulkanH264ProfileStatus::UNKNOWN_STREAM_FORMAT:
+      return "UNKNOWN_STREAM_FORMAT";
+    case VulkanH264ProfileStatus::UNKNOWN_STREAM_EXTENT:
+      return "UNKNOWN_STREAM_EXTENT";
+    case VulkanH264ProfileStatus::STREAM_FORMAT_UNSUPPORTED:
+      return "STREAM_FORMAT_UNSUPPORTED";
+    case VulkanH264ProfileStatus::PROFILE_QUERY_UNAVAILABLE:
+      return "PROFILE_QUERY_UNAVAILABLE";
+    case VulkanH264ProfileStatus::DEVICE_PROFILE_UNSUPPORTED:
+      return "DEVICE_PROFILE_UNSUPPORTED";
+    case VulkanH264ProfileStatus::CODED_EXTENT_UNSUPPORTED:
+      return "CODED_EXTENT_UNSUPPORTED";
+    case VulkanH264ProfileStatus::PROFILE_QUERY_FAILED:
+      return "PROFILE_QUERY_FAILED";
+  }
+  return "UNKNOWN_STATUS";
 }
 
 bool ShouldSelectVulkanFormat(const AVPixelFormat* formats, bool eligible) noexcept

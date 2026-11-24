@@ -235,6 +235,8 @@ public:
       const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope) const override;
   [[nodiscard]] bool IsOutputPreparationCandidateFrameCurrent(
       const KODI::VIDEO::CandidateFrameExecutionAuthorization& authorization) const override;
+  [[nodiscard]] bool IsOutputPreparationCandidateFrameCompositionAdmitted(
+      const KODI::VIDEO::CandidateFrameExecutionAuthorization& authorization) const override;
 
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* RuntimeBundle() const noexcept
   {
@@ -269,6 +271,9 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override;
+  [[nodiscard]] bool IsSealedCandidateVideoOutputOvertaken(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;
   [[nodiscard]] bool CancelFailedVideoOutputPreparation(
       const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent) noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::CandidatePublicationReadiness PrepareCandidatePublication(

@@ -40,6 +40,16 @@ enum class VulkanRuntimeFrameCoordinatorStatus
   return renderManagerConfigured || playerPlayingVideo;
 }
 
+// A candidate which has sealed its first compositor-admitted picture cannot admit a
+// different picture until physical presentation takes over. This is an input-admission
+// predicate only; pending GPU work and output publications retain their exact owners.
+[[nodiscard]] inline bool CanAdmitCandidateVideoSourceAfterSealing(
+    const std::optional<VideoPictureIdentity>& sealed,
+    const std::optional<VideoPictureIdentity>& proposed) noexcept
+{
+  return !sealed || !proposed || *sealed == *proposed;
+}
+
 enum class VulkanRuntimeVideoGraphAttachDisposition
 {
   IMMEDIATE_ACTIVE,
@@ -400,6 +410,20 @@ public:
   {
     return m_lastAcceptedCompositionMode;
   }
+  //! Candidate T must refer to a picture actually accepted by this composition owner,
+  //! not just a newer renderer result that the candidate has not (and may never) compose.
+  //! This is a read-only admission proof, not a completed-output or presentation permit.
+  [[nodiscard]] bool HasAcceptedVideoCompositionSource(const VideoPictureIdentity& source) const noexcept
+  {
+    return source.IsPresentationAdmissible() && m_input.videoFrame &&
+           m_input.videoFrame->source == source &&
+           (m_lastAcceptedCompositionMode == VulkanCompositionMode::VIDEO_GUI ||
+            m_lastAcceptedCompositionMode == VulkanCompositionMode::VIDEO_ONLY) &&
+           m_state != VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED &&
+           m_state != VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED &&
+           m_state != VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
+  }
+
   //! Diagnostic-only view of the exact input currently owned by this coordinator transaction.
   [[nodiscard]] VulkanCompositionMode InputCompositionModeForDiagnostics() const noexcept
   {

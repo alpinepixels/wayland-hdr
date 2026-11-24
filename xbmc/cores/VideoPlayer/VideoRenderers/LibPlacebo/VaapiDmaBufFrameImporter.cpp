@@ -203,7 +203,7 @@ VaapiDmaBufExportResult
 CVaapiDmaBufExportAdapter::Export(
     CVideoBuffer& buffer,
     const VideoSourceLayout& layout,
-    const PresentationResourceLease& resource)
+    const LibplaceboResourceIdentity& resource)
 {
   auto* picture =
       dynamic_cast<VAAPI::CVaapiRenderPicture*>(

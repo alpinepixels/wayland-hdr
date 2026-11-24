@@ -29,7 +29,7 @@ namespace KODI::VIDEO::LIBPLACEBO
 struct LibplaceboDmaBufImportRequest
 {
   const ExternalImageDescriptor* descriptor{};
-  PresentationResourceLease resource;
+  LibplaceboResourceIdentity resource;
   GraphicsExecutionContextIdentity expectedExecutionContext;
   LibplaceboBackendSnapshot backend;
   LibplaceboBackendExecutionLease executionLease;

@@ -21,10 +21,10 @@
 #include "utils/Stopwatch.h"
 #include "windowing/Resolution.h"
 
-#include <optional>
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,40 +48,45 @@ class SystemNeutralOutputCompletionLedger;
 
 namespace ADDON
 {
-  class CSkinInfo;
-  class IAddon;
-  typedef std::shared_ptr<IAddon> AddonPtr;
-  class CAddonInfo;
-}
+class CSkinInfo;
+class IAddon;
+typedef std::shared_ptr<IAddon> AddonPtr;
+class CAddonInfo;
+} // namespace ADDON
 
 namespace ANNOUNCEMENT
 {
-  class CAnnouncementManager;
+class CAnnouncementManager;
 }
 
 namespace MEDIA_DETECT
 {
-  class CAutorun;
+class CAutorun;
 }
 
 namespace KODI::PLAYLIST
 {
-  class CPlayList;
+class CPlayList;
 }
 
 namespace ActiveAE
 {
-  class CActiveAE;
+class CActiveAE;
 }
 
 namespace KODI::VIDEO
 {
-  class CVideoInfoScanner;
+class CVideoInfoScanner;
+}
+
+namespace KODI::RENDERING
+{
+class CGraphicsSessionAuthority;
 }
 
 namespace MUSIC_INFO
 {
-  class CMusicInfoScanner;
+class CMusicInfoScanner;
 }
 
 class CApplication : public IWindowManagerCallback,
@@ -94,7 +99,6 @@ class CApplication : public IWindowManagerCallback,
   friend class CApplicationMessageHandling;
 
 public:
-
   // If playback time of current item is greater than this value, ACTION_PREV_ITEM will seek to start
   // of currently playing item, otherwise it will seek to start of the previous item in playlist
   static const unsigned int ACTION_PREV_ITEM_THRESHOLD = 3; // seconds;
@@ -115,7 +119,7 @@ public:
   bool IsStopping() const { return m_bStop; }
 
   bool CreateGUI();
-  bool InitWindow(RESOLUTION res = RES_INVALID);
+  bool InitWindow(RESOLUTION res = RES_INVALID, bool rendererCandidate = false);
 
   bool Stop(int exitCode);
   const std::string& CurrentFile();
@@ -125,7 +129,7 @@ public:
   bool OnMessage(CGUIMessage& message) override;
   std::string GetCurrentPlayer();
 
-  int  GetMessageMask() override;
+  int GetMessageMask() override;
   void OnApplicationMessage(KODI::MESSAGING::ThreadMessage* pMsg) override;
 
   bool PlayMedia(CFileItem& item, const std::string& player, KODI::PLAYLIST::Id playlistId);
@@ -140,7 +144,7 @@ public:
   void CheckDelayedPlayerRestart();
   bool IsPlayingFullScreenVideo() const;
   bool IsFullScreen();
-  bool OnAction(const CAction &action);
+  bool OnAction(const CAction& action);
   void CloseNetworkShares();
 
   void ConfigureAndEnableAddons();
@@ -165,7 +169,7 @@ public:
   float GetCachePercentage() const;
 
   void SeekPercentage(float percent);
-  void SeekTime( double dTime = 0.0 );
+  void SeekTime(double dTime = 0.0);
 
   void UpdateLibraries();
 
@@ -185,7 +189,7 @@ public:
 
   bool GetRenderGUI() const override;
 
-  bool SetLanguage(const std::string &strLanguage);
+  bool SetLanguage(const std::string& strLanguage);
   bool LoadLanguage(bool reload);
 
   void SetLoggingIn(bool switchingProfiles);
@@ -215,6 +219,7 @@ protected:
   std::unique_ptr<CWinSystemBase> m_pWinSystem;
   std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger>
       m_systemNeutralOutputCompletionLedger;
+  std::shared_ptr<KODI::RENDERING::CGraphicsSessionAuthority> m_graphicsSessionAuthority;
   std::unique_ptr<ActiveAE::CActiveAE> m_pActiveAE;
   std::shared_ptr<CApplicationMessageHandling> m_pMsgHandling;
 
@@ -273,20 +278,26 @@ private:
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();
+  void RetireGraphicsSessionAuthority();
   void PrintStartupLog();
   void ResetCurrentItem();
 
-  mutable CCriticalSection m_critSection; /*!< critical section for all changes to this class, except for changes to triggers */
+  mutable CCriticalSection
+      m_critSection; /*!< critical section for all changes to this class, except for changes to triggers */
 
-  CCriticalSection m_frameMoveGuard;              /*!< critical section for synchronizing GUI actions from inside and outside (python) */
-  std::atomic_uint m_WaitingExternalCalls;        /*!< counts threads which are waiting to be processed in FrameMove */
-  unsigned int m_ProcessedExternalCalls = 0;      /*!< counts calls which are processed during one "door open" cycle in FrameMove */
-  unsigned int m_ProcessedExternalDecay = 0;      /*!< counts to close door after a few frames of no python activity */
+  CCriticalSection
+      m_frameMoveGuard; /*!< critical section for synchronizing GUI actions from inside and outside (python) */
+  std::atomic_uint
+      m_WaitingExternalCalls; /*!< counts threads which are waiting to be processed in FrameMove */
+  unsigned int m_ProcessedExternalCalls =
+      0; /*!< counts calls which are processed during one "door open" cycle in FrameMove */
+  unsigned int m_ProcessedExternalDecay =
+      0; /*!< counts to close door after a few frames of no python activity */
   int m_ExitCode{EXITCODE_QUIT};
   std::shared_ptr<CFileItem> m_itemCurrentFile; //!< Currently playing file
   CEvent m_playerEvent;
   bool m_deferredStartupVideoPlayback{};
 };
 
-XBMC_GLOBAL_REF(CApplication,g_application);
+XBMC_GLOBAL_REF(CApplication, g_application);
 #define g_application XBMC_GLOBAL_USE(CApplication)

@@ -15,6 +15,8 @@
 #include "PendingPrimaryContributorQueue.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
+#include "cores/VideoPlayer/VideoSelectionPolicy.h"
+#include "rendering/GraphicsSessionAuthority.h"
 
 #include <cstddef>
 #include <memory>
@@ -34,6 +36,7 @@ extern "C"
 
 class CVideoBufferPoolFFmpeg;
 struct VulkanDecodeSession;
+class CDVDVideoCodecFFmpegTestAccess;
 
 class CDVDVideoCodecFFmpeg : public CDVDVideoCodec, public ICallbackHWAccel
 {
@@ -54,6 +57,13 @@ public:
 
   explicit CDVDVideoCodecFFmpeg(CProcessInfo &processInfo);
   ~CDVDVideoCodecFFmpeg() override;
+  [[nodiscard]] bool SetPlaybackDecoderSelection(
+      std::shared_ptr<const KODI::RENDERING::CGraphicsSessionAuthority> authority,
+      const KODI::RENDERING::GraphicsSessionIdentity& session,
+      StartupDecodeOverride requested,
+      StartupDecodeOverride effective,
+      KODI::VIDEO::SELECTION::PreferenceSource preferenceSource,
+      std::vector<StartupDecodeOverride> orderedBackends);
   [[nodiscard]] static bool ShouldForcePackedP7SoftwarePrimary(
       const CDVDStreamInfo& hints,
       bool diagnosticEnabled) noexcept;
@@ -119,6 +129,9 @@ protected:
   void Dispose();
   CDVDVideoCodec::VCReturn HandleHwFatal();
   static enum AVPixelFormat GetFormat(struct AVCodecContext * avctx, const AVPixelFormat * fmt);
+  [[nodiscard]] virtual std::vector<std::string> GetHardwareAccelIdsForFormat() const;
+  [[nodiscard]] virtual IHardwareDecoder* CreateHardwareAccelForFormat(const std::string& id,
+                                                                       AVPixelFormat fmt);
 
   int  FilterOpen(const std::string& filters, bool scale);
   void FilterClose();
@@ -126,6 +139,7 @@ protected:
   void SetFilters();
   void UpdateName();
   bool SetPictureParams(VideoPicture* pVideoPicture);
+  [[nodiscard]] StartupDecodeOverride GetPlaybackDecodePreference() const;
 
   bool HasHardware() { return m_pHardware != nullptr; }
   void SetHardware(IHardwareDecoder *hardware);
@@ -151,6 +165,16 @@ protected:
 
   std::unique_ptr<VulkanDecodeSession> m_vulkanDecodeSession;
   bool m_disableVulkanForOpen{false};
+  bool m_integratedPlaybackSelection{false};
+  std::shared_ptr<const KODI::RENDERING::CGraphicsSessionAuthority> m_graphicsSessionAuthority;
+  std::optional<KODI::RENDERING::GraphicsSessionIdentity> m_graphicsSession;
+  StartupDecodeOverride m_requestedPlaybackDecodePreference{StartupDecodeOverride::AUTO};
+  StartupDecodeOverride m_playbackDecodePreference{StartupDecodeOverride::AUTO};
+  KODI::VIDEO::SELECTION::PreferenceSource m_decodePreferenceSource{
+      KODI::VIDEO::SELECTION::PreferenceSource::DEFAULT};
+  std::vector<StartupDecodeOverride> m_decoderBackendOrder;
+  std::optional<StartupDecodeOverride> m_selectedDecoderBackend;
+  AVPixelFormat m_selectedDecoderPixelFormat{AV_PIX_FMT_NONE};
 
   std::string m_filters;
   std::string m_filters_next;
@@ -204,4 +228,40 @@ protected:
       VALID
     } m_state;
   } m_dropCtrl;
+
+  friend class CDVDVideoCodecFFmpegTestAccess;
+};
+
+//! Narrow test access that invokes the actual FFmpeg callback with a controlled context/owner.
+//! This does not provide a production route to fabricate a Vulkan decode session.
+class CDVDVideoCodecFFmpegTestAccess
+{
+public:
+  enum class DecoderStateForTesting
+  {
+    NONE,
+    SW_SINGLE,
+    HW_SINGLE,
+    HW_FAILED,
+    SW_MULTI
+  };
+
+  [[nodiscard]] static AVPixelFormat GetFormat(AVCodecContext* avctx,
+                                               const AVPixelFormat* formats);
+  static void SetVulkanDecodeSessionEligible(CDVDVideoCodecFFmpeg& codec, bool eligible);
+  static void SetHints(CDVDVideoCodecFFmpeg& codec, const CDVDStreamInfo& hints);
+  static void SetPackedFelContributorReady(CDVDVideoCodecFFmpeg& codec, bool ready);
+  [[nodiscard]] static bool AllocateOwnedCodecContext(CDVDVideoCodecFFmpeg& codec,
+                                                       const AVCodec* decoder);
+  static void InstallCallback(AVCodecContext* avctx, CDVDVideoCodecFFmpeg& codec);
+  [[nodiscard]] static std::optional<StartupDecodeOverride> SelectedBackend(
+      const CDVDVideoCodecFFmpeg& codec);
+  [[nodiscard]] static AVPixelFormat SelectedPixelFormat(const CDVDVideoCodecFFmpeg& codec);
+  [[nodiscard]] static bool HasVulkanDecodeSession(const CDVDVideoCodecFFmpeg& codec);
+  [[nodiscard]] static bool VulkanDecodeSessionSelected(const CDVDVideoCodecFFmpeg& codec);
+  static void SetDecoderState(CDVDVideoCodecFFmpeg& codec, DecoderStateForTesting state);
+  [[nodiscard]] static DecoderStateForTesting GetDecoderState(
+      const CDVDVideoCodecFFmpeg& codec);
+  [[nodiscard]] static int PrepareReceive(CDVDVideoCodecFFmpeg& codec, AVCodecID codecId);
+  [[nodiscard]] static CDVDVideoCodec::VCReturn Receive(CDVDVideoCodecFFmpeg& codec);
 };

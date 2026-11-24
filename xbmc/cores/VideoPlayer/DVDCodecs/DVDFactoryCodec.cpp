@@ -26,12 +26,18 @@
 #include "addons/AddonProvider.h"
 #include "ServiceBroker.h"
 #include "application/AppParams.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
+#include "settings/lib/Setting.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
+#include "windowing/WinSystem.h"
 
 #include <mutex>
+#include <cstdlib>
 #include <utility>
+#include <string_view>
 
 //------------------------------------------------------------------------------
 // Video
@@ -44,8 +50,90 @@ std::map<std::string, CreateHWAccel> CDVDFactoryCodec::m_hwAccels;
 
 CCriticalSection videoCodecSection, audioCodecSection;
 
+bool IsIntegratedWaylandPlaybackSession(
+    const KODI::RENDERING::GraphicsSessionIdentity& session) noexcept
+{
+  return session.WindowSystem() == "wayland" || session.WindowSystem() == "wayland-vulkan";
+}
+
+VideoCodecFactoryRoute ResolveVideoCodecFactoryRoute(
+    VideoCodecCreationUse use, CWinSystemBase* activeWindowSystem)
+{
+  if (use == VideoCodecCreationUse::INSPECTION)
+    return VideoCodecFactoryRoute::EXISTING_PLATFORM_ROUTE;
+
+  if (!activeWindowSystem)
+    return VideoCodecFactoryRoute::ACTIVE_WINDOW_SYSTEM_UNAVAILABLE;
+
+  const auto windowSystemName = activeWindowSystem->GetName();
+  return windowSystemName == "wayland" || windowSystemName == "wayland-vulkan"
+             ? VideoCodecFactoryRoute::INTEGRATED_WAYLAND
+             : VideoCodecFactoryRoute::EXISTING_PLATFORM_ROUTE;
+}
+
+bool IsGraphicsSessionConsistentWithWindowSystem(
+    CWinSystemBase& activeWindowSystem,
+    const KODI::RENDERING::GraphicsSessionIdentity& session)
+{
+  const auto windowSystemName = activeWindowSystem.GetName();
+  if (session.WindowSystem() != windowSystemName)
+    return false;
+
+  if (windowSystemName == "wayland")
+    return session.Backend() == RenderBackend::OPENGL;
+  if (windowSystemName == "wayland-vulkan")
+    return session.Backend() == RenderBackend::VULKAN;
+  return false;
+}
+
+PlaybackDecoderFactoryPlan ResolvePlaybackDecoderFactoryPlan(
+    const KODI::RENDERING::CGraphicsSessionAuthority* graphicsAuthority,
+    StartupDecodeOverride requested,
+    bool commandLineOverridePresent,
+    bool codecRequiresSoftware,
+    KODI::VIDEO::SELECTION::PreferenceSource preferenceSource)
+{
+  using namespace KODI::VIDEO::SELECTION;
+  PlaybackDecoderFactoryPlan plan;
+  plan.requested = requested;
+  plan.effective = requested;
+  plan.preferenceSource = commandLineOverridePresent ? PreferenceSource::COMMAND_LINE
+                                                     : preferenceSource;
+
+  if (!graphicsAuthority)
+    return plan;
+
+  plan.graphicsSession = graphicsAuthority->Snapshot();
+  if (!plan.graphicsSession)
+    return plan;
+  plan.renderer = plan.graphicsSession->Backend();
+  if (!plan.graphicsSession->IsActive() || !graphicsAuthority->IsCurrent(*plan.graphicsSession))
+  {
+    plan.rejection = RejectionReason::GRAPHICS_SESSION_STALE;
+    return plan;
+  }
+  plan.sessionValid = true;
+
+  if (codecRequiresSoftware && requested == StartupDecodeOverride::AUTO)
+  {
+    plan.effective = StartupDecodeOverride::SOFTWARE;
+    plan.preferenceSource = PreferenceSource::STREAM_CONSTRAINT;
+  }
+
+  const auto order = ResolveDecoderBackendAttemptOrder(plan.renderer, plan.effective);
+  plan.rejection = order.rejection;
+  if (!order.requestValid || !order.requestCompatible || order.orderedBackends.empty())
+    return plan;
+
+  plan.orderedBackends = order.orderedBackends;
+  plan.rejection = RejectionReason::NONE;
+  plan.accepted = true;
+  return plan;
+}
+
 std::unique_ptr<CDVDVideoCodec> CDVDFactoryCodec::CreateVideoCodec(CDVDStreamInfo& hint,
-                                                                   CProcessInfo& processInfo)
+                                                                   CProcessInfo& processInfo,
+                                                                   VideoCodecCreationUse use)
 {
   std::unique_lock lock(videoCodecSection);
 
@@ -81,6 +169,104 @@ std::unique_ptr<CDVDVideoCodec> CDVDFactoryCodec::CreateVideoCodec(CDVDStreamInf
     }
     return nullptr;
   }
+
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO)
+  // C2 commits exactly one graphics backend before playback. Keep the platform hardware-codec
+  // registry out of this integrated path: in particular, drm_prime registration order cannot
+  // preempt C1's Vulkan Video -> VAAPI -> software decoder order. Non-playback consumers retain
+  // their established factory path and do not require graphics-session authority.
+  const auto route = ResolveVideoCodecFactoryRoute(use, CServiceBroker::GetWinSystem());
+  if (route == VideoCodecFactoryRoute::ACTIVE_WINDOW_SYSTEM_UNAVAILABLE)
+  {
+    CLog::Log(LOGERROR,
+              "VIDEO-DECODE factory=PLAYBACK result=REJECTED reason=ACTIVE_WINDOW_SYSTEM_UNAVAILABLE");
+    return nullptr;
+  }
+  const auto graphicsAuthority = CServiceBroker::GetGraphicsSessionAuthority();
+  if (route == VideoCodecFactoryRoute::INTEGRATED_WAYLAND)
+  {
+    const auto commandLineOverride =
+        appParams ? appParams->GetDecodeCommandLineOverride() : std::nullopt;
+    std::optional<std::string_view> savedDecoderPreference;
+    if (!commandLineOverride)
+    {
+      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+      const auto setting = std::static_pointer_cast<CSettingString>(
+          settings->GetSetting(CSettings::SETTING_VIDEOPLAYER_DECODERBACKEND));
+      if (setting && !setting->IsDefault())
+        savedDecoderPreference = setting->GetValue();
+    }
+    const auto effectiveDecodePreference =
+        KODI::VIDEO::SELECTION::ResolveStartupDecoderPreference(commandLineOverride,
+                                                               savedDecoderPreference);
+    if (!effectiveDecodePreference.valid)
+    {
+      CLog::Log(LOGERROR,
+                "VIDEO-DECODE preference=result=REJECTED source=SAVED reason=INVALID_VALUE");
+      return nullptr;
+    }
+
+    const bool diagnosticP7SoftwarePrimary =
+        CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(
+            hint, std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr);
+    const auto committedSession = graphicsAuthority ? graphicsAuthority->Snapshot() : std::nullopt;
+    if (!committedSession || !CServiceBroker::GetWinSystem() ||
+        !IsGraphicsSessionConsistentWithWindowSystem(*CServiceBroker::GetWinSystem(),
+                                                     *committedSession))
+    {
+      CLog::Log(LOGERROR,
+                "VIDEO-DECODE factory=PLAYBACK result=REJECTED reason=GRAPHICS_SESSION_PLATFORM_MISMATCH");
+      return nullptr;
+    }
+    const auto plan = ResolvePlaybackDecoderFactoryPlan(
+        graphicsAuthority.get(), effectiveDecodePreference.value,
+        commandLineOverride.has_value(),
+        (hint.codecOptions & CODEC_FORCE_SOFTWARE) != 0 || diagnosticP7SoftwarePrimary,
+        effectiveDecodePreference.source);
+    if (!plan.accepted)
+    {
+      CLog::Log(LOGERROR,
+                "VIDEO-DECODE factory=PLAYBACK result=REJECTED renderer={} requested={} "
+                "effective={} reason={}",
+                static_cast<int>(plan.renderer), static_cast<int>(plan.requested),
+                static_cast<int>(plan.effective),
+                KODI::VIDEO::SELECTION::RejectionReasonName(plan.rejection));
+      return nullptr;
+    }
+
+    auto ffmpegCodec = std::make_unique<CDVDVideoCodecFFmpeg>(processInfo);
+    if (!ffmpegCodec->SetPlaybackDecoderSelection(
+            graphicsAuthority, *plan.graphicsSession, plan.requested, plan.effective,
+            plan.preferenceSource, plan.orderedBackends))
+    {
+      CLog::Log(LOGERROR,
+                "VIDEO-DECODE factory=PLAYBACK result=REJECTED renderer={} reason={}",
+                static_cast<int>(plan.renderer),
+                KODI::VIDEO::SELECTION::RejectionReasonName(
+                    KODI::VIDEO::SELECTION::RejectionReason::GRAPHICS_SESSION_STALE));
+      return nullptr;
+    }
+
+    pCodec = std::move(ffmpegCodec);
+    if (pCodec->Open(hint, options))
+    {
+      CLog::Log(LOGINFO,
+                "VIDEO-DECODE factory=FFMPEG renderer={} requested={} preferenceSource={} "
+                "effective={} candidateOrderCount={} codec={} profile={}",
+                static_cast<int>(plan.renderer), static_cast<int>(plan.requested),
+                static_cast<int>(plan.preferenceSource), static_cast<int>(plan.effective),
+                plan.orderedBackends.size(), hint.codec, hint.profile);
+      return pCodec;
+    }
+    CLog::Log(LOGDEBUG,
+              "VIDEO-DECODE factory=FFMPEG renderer={} result=OPEN_FAILED codec={} "
+              "fallback=NO_ALTERNATE_FACTORY_ROUTE",
+              static_cast<int>(plan.renderer), hint.codec);
+    return nullptr;
+  }
+#else
+  static_cast<void>(use);
+#endif
 
   // platform specific video decoders
   if (!forcedDecode && !(hint.codecOptions & CODEC_FORCE_SOFTWARE))

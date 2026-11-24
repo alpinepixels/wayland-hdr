@@ -8,6 +8,7 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboIsolatedTargetPool.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderExecutor.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboResourcePreparationOwner.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFELCapability.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboCompletionProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
@@ -183,7 +184,8 @@ public:
       uint32_t width,
       uint32_t height,
       uint64_t runtimeGeneration = 0,
-      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* secondaryImporter = nullptr);
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* secondaryImporter = nullptr,
+      KODI::VIDEO::LIBPLACEBO::CLibplaceboResourcePreparationOwner* preparationOwner = nullptr);
 
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* Target() const noexcept;
 

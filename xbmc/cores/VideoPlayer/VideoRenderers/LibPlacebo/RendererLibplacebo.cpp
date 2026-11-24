@@ -286,6 +286,8 @@ std::optional<KODI::VIDEO::VideoImportedRepresentation> ToImportedRepresentation
     case Kind::EXTERNAL_IMAGE:
       kind = ImportedKind::EXTERNAL_IMAGE;
       break;
+    case Kind::VULKAN_FRAME:
+      return std::nullopt;
     case Kind::UNKNOWN:
       break;
   }
@@ -364,6 +366,12 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CLibplaceboRendererSlots> slots;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> target;
   std::optional<KODI::VIDEO::PresentationTargetRealizationBinding> realizationBinding;
+  std::optional<KODI::VIDEO::PresentationTargetRealizationBinding>
+      retiringRealizationBinding;
+  std::optional<KODI::VIDEO::PresentationTargetRealizationRetirementObservation>
+      retiredRealizationObservation;
+  std::vector<KODI::RENDERING::GraphicsRenderTargetIdentity>
+      retiringPoolResourceIdentities;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool> isolatedTargets;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner> stablePresentation;
   KODI::VIDEO::VideoRenderTargetPreparationProducerOwner outputPreparationRenderTargetProducer;
@@ -372,6 +380,8 @@ struct CRendererLibplacebo::StandaloneGraph
   KODI::VIDEO::LIBPLACEBO::PresentationTransactionFactory presentationTransactions;
   std::unique_ptr<CLibplaceboPresentationCoordinator> presentationCoordinator;
   std::unique_ptr<CLibplaceboPresentationLayoutOwner> presentationLayoutOwner;
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboResourcePreparationOwner>
+      preparationOwner;
   std::optional<LibplaceboRenderSurfaceIdentity> renderSurface;
   // Sticky only for an exceptional physical target-set replacement failure.
   // Ordinary outstanding GPU/presenter work returns RETRY_LATER instead.
@@ -404,12 +414,31 @@ struct CRendererLibplacebo::StandaloneGraph
     {
       return;
     }
-    if (!realizationBinding || realizationBinding->targetGeneration != binding.targetGeneration ||
-        realizationBinding->targetIdentity != binding.targetIdentity)
+    if ((!realizationBinding || realizationBinding->targetGeneration != binding.targetGeneration ||
+         realizationBinding->targetIdentity != binding.targetIdentity) &&
+        !presentationTargetRetirementRequested)
     {
       presentationTargetRetirementRequested = false;
     }
     realizationBinding = binding;
+    ResumeAdmissionForQualifiedSuccessor();
+  }
+
+  void ResumeAdmissionForQualifiedSuccessor()
+  {
+    if (!retiringRealizationBinding || !retiredRealizationObservation ||
+        !realizationBinding || !target ||
+        !KODI::VIDEO::LIBPLACEBO::CanResumeStandaloneTargetAdmission(
+            *retiringRealizationBinding, *retiredRealizationObservation, *realizationBinding,
+            target->Descriptor().identity,
+            target->Lifecycle() ==
+                KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetLifecycle::ACTIVE))
+    {
+      return;
+    }
+
+    presentationTargetRetirementRequested = false;
+    admissionClosed = false;
   }
 
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
@@ -422,6 +451,23 @@ struct CRendererLibplacebo::StandaloneGraph
       return Result::INVALID_REQUEST;
     if (!realizationBinding)
       return Result::STALE_TARGET;
+    if (retiringRealizationBinding)
+    {
+      if (retiringRealizationBinding->targetGeneration == targetGeneration &&
+          retiringRealizationBinding->targetIdentity == targetIdentity)
+      {
+        return Result::ALREADY_REQUESTED;
+      }
+      if (!retiredRealizationObservation ||
+          !KODI::VIDEO::QualifyPresentationTargetRealizationRetirement(
+              *retiredRealizationObservation))
+      {
+        return Result::STALE_TARGET;
+      }
+      retiringRealizationBinding.reset();
+      retiredRealizationObservation.reset();
+      retiringPoolResourceIdentities.clear();
+    }
     if (realizationBinding->targetGeneration != targetGeneration ||
         realizationBinding->targetIdentity != targetIdentity)
     {
@@ -430,10 +476,20 @@ struct CRendererLibplacebo::StandaloneGraph
     if (presentationTargetRetirementRequested)
       return Result::ALREADY_REQUESTED;
 
+    retiringRealizationBinding = realizationBinding;
+    retiredRealizationObservation.reset();
+    retiringPoolResourceIdentities.clear();
     presentationTargetRetirementRequested = true;
     admissionClosed = true;
     if (isolatedTargets)
+    {
       isolatedTargets->RequestReleaseAll();
+      for (const auto& observation : isolatedTargets->ObserveRealizations(*realizationBinding))
+      {
+        if (observation.IsStructurallyValid())
+          retiringPoolResourceIdentities.push_back(observation.binding.realizationIdentity);
+      }
+    }
     if (target)
       static_cast<void>(target->RequestRetirement());
     return Result::REQUESTED;
@@ -502,15 +558,27 @@ struct CRendererLibplacebo::StandaloneGraph
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationRetirementObservation
   ObservePresentationTargetRealizationRetirement() const
   {
-    if (!realizationBinding)
+    const auto& observationBinding = retiringRealizationBinding
+                                         ? retiringRealizationBinding
+                                         : realizationBinding;
+    if (!observationBinding)
       return {};
 
+    if (retiredRealizationObservation)
+      return *retiredRealizationObservation;
+
     KODI::VIDEO::PresentationTargetRealizationRetirementObservation observation{
-        realizationBinding->targetGeneration, realizationBinding->targetIdentity, {}};
-    observation.realizations.push_back(ObservePresentationTargetRealization());
+        observationBinding->targetGeneration, observationBinding->targetIdentity, {}};
+    if (target && target->Descriptor().identity == observationBinding->realizationIdentity)
+    {
+      auto realization = ObservePresentationTargetRealization();
+      realization.binding = *observationBinding;
+      realization.current = !retiringRealizationBinding && realization.current;
+      observation.realizations.push_back(std::move(realization));
+    }
     if (isolatedTargets)
     {
-      auto poolObservations = isolatedTargets->ObserveRealizations(*realizationBinding);
+      auto poolObservations = isolatedTargets->ObserveRealizations(*observationBinding);
       observation.realizations.insert(observation.realizations.end(), poolObservations.begin(),
                                       poolObservations.end());
     }
@@ -595,6 +663,15 @@ struct CRendererLibplacebo::StandaloneGraph
     admissionClosed = true;
     if (!lease.IsValid() || lease.Generation() != contextGeneration)
       return OpenGLContextRetirementDisposition::STALE;
+
+    if (preparationOwner)
+    {
+      preparationOwner->Close();
+      if (preparationOwner->Retire() !=
+          KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+        return OpenGLContextRetirementDisposition::PENDING_PHYSICAL_COMPLETION;
+      preparationOwner.reset();
+    }
 
     if (backend != nullptr)
     {
@@ -1271,7 +1348,11 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
       videoRenderExtent,
       windowSurface.pixelWidth,
       windowSurface.pixelHeight,
-      backend.executionContext};
+      backend.executionContext,
+      graph.target->Lifecycle() ==
+          KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetLifecycle::RETIRING ||
+          graph.target->Lifecycle() ==
+              KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetLifecycle::TERMINAL};
   const auto requirement = ResolveStandaloneTargetSynchronization(currentDescriptor, request);
 
   if (requirement == StandaloneTargetSynchronizationRequirement::INVALID)
@@ -1350,6 +1431,7 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
 
   const uint32_t oldWidth = currentDescriptor.width;
   const uint32_t oldHeight = currentDescriptor.height;
+  const auto oldTargetIdentity = currentDescriptor.identity;
   const uint64_t oldTargetGeneration = currentDescriptor.identity.targetGeneration;
   const uint64_t newTargetGeneration =
       replacement.target->Descriptor().identity.targetGeneration;
@@ -1403,9 +1485,42 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
     return StandaloneTargetExtentSyncStatus::FAILED;
   }
 
+  if (graph.retiringRealizationBinding)
+  {
+    if (graph.retiringRealizationBinding->realizationIdentity == oldTargetIdentity)
+    {
+      std::vector<KODI::RENDERING::GraphicsRenderTargetIdentity> retiredResources{
+          oldTargetIdentity};
+      retiredResources.insert(retiredResources.end(),
+                              graph.retiringPoolResourceIdentities.begin(),
+                              graph.retiringPoolResourceIdentities.end());
+      graph.retiredRealizationObservation =
+          KODI::VIDEO::LIBPLACEBO::BuildTerminalStandaloneTargetRetirementObservation(
+              *graph.retiringRealizationBinding, retiredResources);
+    }
+    else
+    {
+      // The exact binding did not identify this target. Keep the graph closed
+      // and leave retirement evidence unavailable; identity mismatch is not
+      // terminality.
+      graph.retiredRealizationObservation.reset();
+    }
+  }
+
   // The old seed has now been explicitly retired. Move ownership to the exact
   // physical successor; source/crop/destination semantics are unchanged.
   graph.target = std::move(replacement.target);
+
+  if (graph.retiringRealizationBinding && graph.realizationBinding &&
+      (graph.realizationBinding->targetGeneration !=
+           graph.retiringRealizationBinding->targetGeneration ||
+       graph.realizationBinding->targetIdentity !=
+           graph.retiringRealizationBinding->targetIdentity) &&
+      graph.realizationBinding->realizationIdentity == oldTargetIdentity)
+  {
+    graph.realizationBinding->realizationIdentity = graph.target->Descriptor().identity;
+  }
+  graph.ResumeAdmissionForQualifiedSuccessor();
 
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
@@ -1476,8 +1591,12 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
               staged->primary, backend.executionContext);
     }
 
-    const auto admission = importer != nullptr
+    const bool preparedResource = graph.preparationOwner &&
+                                  graph.preparationOwner->HasPreparationFor(stagedIdentity);
+    const auto admission = importer != nullptr && !preparedResource
                                ? importer->CanImport(importRequest)
+                           : importer != nullptr
+                               ? KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED
                                : KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::
                                      UNSUPPORTED_SOURCE;
 
@@ -1492,6 +1611,22 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
             RendererRealizationRouteKind routeKind,
             RendererRealizationResourceRole resourceRole)
         {
+          if (graph.preparationOwner &&
+              graph.preparationOwner->HasPreparationFor(stagedIdentity))
+          {
+            const auto preparationRetirement = graph.preparationOwner->Retire();
+            if (preparationRetirement !=
+                KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+            {
+              KODI_VULKAN_DIAGNOSTIC_LOGF(
+                  LOGERROR,
+                  "STANDALONE-LIBPLACEBO provisional resource retirement remains pending "
+                  "picture={}:{}:{} status={}",
+                  stagedIdentity.epoch, stagedIdentity.sequence,
+                  stagedIdentity.timelineGeneration, static_cast<int>(preparationRetirement));
+            }
+          }
+
           // No GPU render work was issued. Remove the decoder CopyRef so this
           // picture cannot be re-imported every RenderUpdate(), then revoke this
           // renderer-local generation. Physical terminal release remains owned by
@@ -1577,7 +1712,56 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           RendererRealizationResourceRole::PRIMARY);
     }
 
-    auto imported = importer->Import(importRequest);
+    std::optional<KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportResult> importedResult;
+    std::optional<KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationIdentity>
+        preparedIdentity;
+    if (preparedResource)
+    {
+      if (!graph.preparationOwner->IsCommittedFor(stagedIdentity) ||
+          !graph.preparationOwner->Identity())
+      {
+        return retirePreGpuFailure(
+            RendererFrameRealizationFailureReason::IMPORT_FAILED,
+            RendererRouteFailureReason::INTERNAL_ERROR, selectedRoute,
+            RendererRealizationResourceRole::PRIMARY);
+      }
+      preparedIdentity = *graph.preparationOwner->Identity();
+      auto handoff = graph.preparationOwner->TransferToPresentation(
+          *preparedIdentity, stagedIdentity, staged->primary);
+      if (handoff.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS ||
+          !handoff.handoff)
+      {
+        return retirePreGpuFailure(
+            RendererFrameRealizationFailureReason::IMPORT_FAILED,
+            ClassifyLibplaceboRouteFailure(handoff.status), selectedRoute,
+            RendererRealizationResourceRole::PRIMARY);
+      }
+      if (handoff.handoff->imported.importer != importer->Kind())
+      {
+        const auto restore = graph.preparationOwner->RestoreRejectedHandoff(
+            *preparedIdentity, stagedIdentity, staged->primary, handoff.handoff->imported);
+        const auto retirement = restore ==
+                                        KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
+                                    ? graph.preparationOwner->Retire()
+                                    : restore;
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            retirement == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
+                ? LOGDEBUG
+                : LOGERROR,
+            "STANDALONE-LIBPLACEBO rejected provisional importer kind; retirementStatus={}",
+            static_cast<int>(retirement));
+        return retirePreGpuFailure(
+            RendererFrameRealizationFailureReason::IMPORT_FAILED,
+            RendererRouteFailureReason::INTERNAL_ERROR, selectedRoute,
+            RendererRealizationResourceRole::PRIMARY);
+      }
+      importedResult.emplace();
+      importedResult->status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS;
+      importedResult->imported.emplace(std::move(handoff.handoff->imported));
+    }
+    else
+      importedResult.emplace(importer->Import(importRequest));
+    auto& imported = *importedResult;
 
 
     if (imported.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS ||
@@ -1611,17 +1795,25 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
 
       // The candidate was never published to RendererSlots. Retire it through
       // the exact importer/backend pair that created it.
-      const auto containment =
-          importer->Retire(*imported.imported, backend);
+      const auto containment = preparedIdentity
+                                   ? graph.preparationOwner->RestoreRejectedHandoff(
+                                         *preparedIdentity, stagedIdentity, staged->primary,
+                                         *imported.imported)
+                                   : KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS;
+      const auto retired = preparedIdentity && containment ==
+                                                    KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
+                               ? graph.preparationOwner->Retire()
+                           : preparedIdentity ? containment
+                                              : importer->Retire(*imported.imported, backend);
 
-      if (containment !=
+      if (retired !=
           KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
       {
         KODI_VULKAN_DIAGNOSTIC_LOGF(
             LOGERROR,
             "STANDALONE-LIBPLACEBO unpublished import containment failed "
             "handle={} status={}",
-            handle.ToString(), static_cast<int>(containment));
+            handle.ToString(), static_cast<int>(retired));
       }
 
       return retirePreGpuFailure(
@@ -1634,7 +1826,16 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     const auto importedRepresentation = ToImportedRepresentation(*imported.imported);
     if (!importedRepresentation)
     {
-      const auto containment = importer->Retire(*imported.imported, backend);
+      const auto restore = preparedIdentity
+                               ? graph.preparationOwner->RestoreRejectedHandoff(
+                                     *preparedIdentity, stagedIdentity, staged->primary,
+                                     *imported.imported)
+                               : KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS;
+      const auto containment = preparedIdentity && restore ==
+                                                       KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
+                                   ? graph.preparationOwner->Retire()
+                               : preparedIdentity ? restore
+                                                  : importer->Retire(*imported.imported, backend);
       KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
                  "STANDALONE-LIBPLACEBO imported representation qualification failed "
                  "handle={} containmentStatus={}",
@@ -1678,14 +1879,33 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
         imported.imported->executionContext ==
         backend.executionContext;
 
-    const auto attachStatus =
-        graph.slots->AttachImportedResource(
-            slot,
-            staged->primary,
-            backend.executionContext,
-            *imported.imported,
-            *importer,
-            backend);
+    const auto attachStatus = preparedIdentity
+                                  ? graph.slots->TryAttachImportedResource(
+                                        slot, staged->primary, backend.executionContext,
+                                        *imported.imported, *importer, backend)
+                                  : graph.slots->AttachImportedResource(
+                                        slot, staged->primary, backend.executionContext,
+                                        *imported.imported, *importer, backend);
+
+    if (attachStatus ==
+            KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::ACCEPTED &&
+        preparedIdentity)
+    {
+      const auto handoffAccepted =
+          graph.preparationOwner->ConfirmPresentationHandoff(*preparedIdentity);
+      if (handoffAccepted !=
+          KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            LOGERROR,
+            "STANDALONE-LIBPLACEBO presentation handoff confirmation failed status={}",
+            static_cast<int>(handoffAccepted));
+        return retirePreGpuFailure(
+            RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
+            RendererRouteFailureReason::INTERNAL_ERROR, selectedRoute,
+            RendererRealizationResourceRole::PRIMARY);
+      }
+    }
 
 
     if (attachStatus !=
@@ -1703,14 +1923,16 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           candidateResourceMatches,
           candidateContextMatches);
 
-      // Ordinary AttachImportedResource rejection retires the candidate
-      // itself. A stale-context pre-check deliberately cannot do so; contain
-      // any still-owned candidate through the exact importer if necessary.
-      if (imported.imported->HasValidPlanes())
+      // A provisional handoff retains graph ownership until the presentation slot accepts it.
+      // Return it to the exact preparation transaction before attempting retirement.
+      if (preparedIdentity)
       {
-        const auto containment =
-            importer->Retire(*imported.imported, backend);
-
+        const auto restore = graph.preparationOwner->RestoreRejectedHandoff(
+            *preparedIdentity, stagedIdentity, staged->primary, *imported.imported);
+        const auto containment = restore ==
+                                         KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
+                                     ? graph.preparationOwner->Retire()
+                                     : restore;
         if (containment !=
             KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
         {
@@ -2422,10 +2644,80 @@ RendererExecutionBindStatus CRendererLibplacebo::PromotePreparedGraph(uint64_t g
   if (!m_graph->IsExactCurrent())
     return RendererExecutionBindStatus::STALE_CONTEXT;
 
+  if (!m_graph->preparationOwner)
+  {
+    try
+    {
+      m_graph->preparationOwner =
+          std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboResourcePreparationOwner>(generation);
+    }
+    catch (...)
+    {
+      return RendererExecutionBindStatus::CONTAINED;
+    }
+  }
+
   m_graph->executionQualified = true;
   m_graph->admissionClosed = false;
   m_lifecycle = StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED;
   return RendererExecutionBindStatus::ACCEPTED;
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationEvidence
+CRendererLibplacebo::PrepareResourceForQualification(
+    std::shared_ptr<const VideoPicture> picture,
+    const KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationIdentity& identity)
+{
+  using namespace KODI::VIDEO::LIBPLACEBO;
+  LibplaceboResourcePreparationEvidence result;
+  result.identity = identity;
+  if (!m_graph || !m_graph->preparationOwner || !m_graph->backend ||
+      m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
+      !m_graph->IsExactCurrent() || identity.graphGeneration != m_boundRendererExecutionGeneration)
+  {
+    result.status = LibplaceboOperationStatus::STALE_CONTEXT;
+    return result;
+  }
+
+  const auto backend = m_graph->backend->Snapshot();
+  if (!picture || identity.executionContext != backend.executionContext ||
+      identity.executionDomain != backend.executionDomain)
+  {
+    result.status = LibplaceboOperationStatus::INVALID_REQUEST;
+    return result;
+  }
+  const auto route = ResolveLibplaceboPrimaryFrameRoute(
+      picture->sourceColorState.layout.kind, picture->vulkanDecodedPicture != nullptr);
+  ILibplaceboFrameImporter* importer = nullptr;
+  if (route == LibplaceboFrameImporterKind::SOFTWARE)
+    importer = m_graph->softwareImporter.get();
+  else if (route == LibplaceboFrameImporterKind::VAAPI)
+    importer = m_graph->vaapiImporter.get();
+  if (!importer)
+  {
+    result.status = LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+    return result;
+  }
+  return m_graph->preparationOwner->Prepare(*m_graph->backend, *importer, std::move(picture),
+                                             identity);
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus CRendererLibplacebo::CommitPreparedResource(
+    const KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationIdentity& identity)
+{
+  if (!m_graph || !m_graph->preparationOwner || !m_graph->IsExactCurrent() ||
+      identity.graphGeneration != m_boundRendererExecutionGeneration)
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_CONTEXT;
+  return m_graph->preparationOwner->Commit(identity);
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus CRendererLibplacebo::RetirePreparedResource()
+{
+  if (!m_graph || !m_graph->preparationOwner)
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS;
+  if (!m_graph->IsExactCurrent())
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_CONTEXT;
+  return m_graph->preparationOwner->Retire();
 }
 
 bool CRendererLibplacebo::Configure(const VideoPicture& picture,
@@ -2775,8 +3067,15 @@ CRendererLibplacebo::GetPresentationTargetRealizationObservation() const
   KODI::VIDEO::PresentationTargetRealizationParticipantObservation result;
   result.participation =
       KODI::VIDEO::PresentationTargetRealizationParticipation::PARTICIPATING;
-  result.realization = m_graph->ObservePresentationTargetRealization();
-  result.retirement = m_graph->ObservePresentationTargetRealizationRetirement();
+  // A fresh graph has no target binding yet. Publishing its default-constructed
+  // observation as an engaged optional makes authorization classify it as a
+  // stale realization instead of permitting exact-target bootstrap. Keep
+  // genuinely bound (including stale or unready) observations observable.
+  if (m_graph->realizationBinding)
+  {
+    result.realization = m_graph->ObservePresentationTargetRealization();
+    result.retirement = m_graph->ObservePresentationTargetRealizationRetirement();
+  }
   result.realizationIdentity = m_graph->ObserveCurrentPresentationTargetRealizationIdentity();
   return result;
 }

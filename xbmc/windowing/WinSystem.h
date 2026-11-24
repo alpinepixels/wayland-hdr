@@ -274,6 +274,15 @@ public:
     return false;
   }
 
+  //! Independent producer/consumer handshake for candidate T. The renderer's frame proof
+  //! is insufficient until the candidate compositor has actually admitted the SAME source.
+  //! Only Vulkan VIDEO_GUI/VIDEO_ONLY candidates implement this; fail closed elsewhere.
+  [[nodiscard]] virtual bool IsOutputPreparationCandidateFrameCompositionAdmitted(
+      const KODI::VIDEO::CandidateFrameExecutionAuthorization& authorization) const
+  {
+    return false;
+  }
+
   //! Backend validation for an exact non-video application output candidate.
   //! The common transition service owns correlation; this hook only proves
   //! that the candidate resources still match their canonical backend owners.

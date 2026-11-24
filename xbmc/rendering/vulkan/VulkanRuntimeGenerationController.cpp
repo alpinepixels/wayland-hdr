@@ -1423,7 +1423,14 @@ bool VulkanRuntimeGenerationController::ArmStagedCandidateForPresentation(
       !m_stagedSuccessor->candidate->RealizationKey() ||
       *m_stagedSuccessor->realizationKey != *m_stagedSuccessor->candidate->RealizationKey() ||
       !SnapshotMatchesRuntime(*latest, *m_stagedSuccessor->candidate) ||
+      !m_stagedSuccessor->candidate->CanSealFirstCandidateCompositionSource(
+          authorization.identity) ||
       !m_stagedSuccessor->candidate->SetOutputTransitionProvenance(correlation))
+    return false;
+  // Both operations execute on the runtime owner thread. The prior pure readiness check
+  // guarantees sealing the same admitted source cannot fail after provenance is recorded.
+  if (!m_stagedSuccessor->candidate->SealFirstCandidateCompositionSource(
+          authorization.identity))
     return false;
 
   // Correlation publication is part of this exact candidate binding, not a desired-recipe
@@ -3651,6 +3658,33 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                : staged.candidate->HasCompletedVideoSdrOutputForPresentation());
       if (staged.preparationIntent && !stagedVideoOutputReady)
         return VulkanRuntimeGenerationProgress::CURRENT;
+
+      // Candidate T becomes immutable once correlated. If its exact completed output
+      // was overwritten by a later picture on the SAME timeline, retrying T is STALE
+      // forever, even though the decoded pictures and output graph keep progressing.
+      // Do not replace T in place or use the latest picture as a surrogate witness.
+      // Before any physical plan/predecessor quiescence, revoke the exact unpresented
+      // candidate and let the normal resource-retirement gate establish a new owner.
+      if (staged.preparationIntent && stagedVideoOutputReady &&
+          staged.presentationArm == VulkanRuntimePresentationArmState::ARMED &&
+          staged.presentationCorrelation && !staged.outputPlanPreflightComplete &&
+          !staged.executionHandedOff &&
+          !staged.candidate->PresentationCommitEntered() &&
+          m_host.IsSealedCandidateVideoOutputOvertaken(
+              *staged.candidate, *staged.presentationCorrelation))
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGINFO,
+            "R1-CANDIDATE-T-SUPERSESSION action=REVOKE_UNPRESENTED_CANDIDATE "
+            "owner={} runtime={} correlation={}:{} predecessorRetained=true",
+            staged.candidate->OwnerInstanceIdentity().value, staged.candidate->Generation(),
+            staged.presentationCorrelation->coordinatorLifetimeIdentity.value,
+            staged.presentationCorrelation->transitionGeneration);
+        RevokeStagedSuccessor("SEALED_VIDEO_OUTPUT_OVERTAKEN");
+        if (!ProgressStagedSuccessorRetirement())
+          return VulkanRuntimeGenerationProgress::WAITING;
+        return VulkanRuntimeGenerationProgress::CURRENT;
+      }
 
       const auto eligibility = m_host.PresentationEligibility(*staged.candidate);
       const bool qualifiedGuiOnlyActivation =

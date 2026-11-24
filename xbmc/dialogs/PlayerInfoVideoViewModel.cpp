@@ -300,15 +300,19 @@ bool HasExactRendererAuthority(const VideoPresentationInfo& presentation)
   if (generation == 0 || !capabilities.selectedRendererId)
     return false;
 
-  // A current work ticket or renderer result must identify this exact renderer
-  // execution lifetime. Never join a current decoder to a future renderer.
-  const bool matchingTicket = presentation.workTicket &&
-                              presentation.workTicket->rendererExecutionGeneration == generation;
+  // A work ticket authorizes output work; it is not evidence that the renderer
+  // graph accepted or processed this frame.
+  const bool matchingGraphExecution =
+      presentation.rendererGraphExecution &&
+      presentation.rendererGraphExecution->Matches(presentation.identity, presentation.handle,
+                                                   generation) &&
+      *presentation.rendererCapabilities.selectedRendererId == "vulkan-native";
   const bool matchingResult = presentation.rendererExecution &&
+                              presentation.rendererExecution->HasImportedRepresentation() &&
                               presentation.rendererExecution->rendererExecutionGeneration == generation &&
                               presentation.rendererExecution->identity == presentation.identity &&
                               presentation.rendererExecution->handle == presentation.handle;
-  return matchingTicket || matchingResult;
+  return matchingGraphExecution || matchingResult;
 }
 
 // Configuration is a separate observation from exact-frame execution.
@@ -320,7 +324,7 @@ bool HasConfiguredRendererWithoutFrameWitness(const VideoPresentationInfo& prese
   return capabilities.rendererExecutionGeneration != 0 &&
          capabilities.selectedRendererId.has_value() &&
          !GraphicsBackend(*capabilities.selectedRendererId).empty() &&
-         !presentation.workTicket && !presentation.rendererExecution;
+         !presentation.rendererGraphExecution && !presentation.rendererExecution;
 }
 
 std::string VideoPipeline(const VideoPresentationInfo& presentation)
@@ -338,8 +342,9 @@ std::string VideoPipeline(const VideoPresentationInfo& presentation)
   if (exact)
     return graphics + " / " + decoder;
 
-  // These are two separate observations, not an end-to-end execution claim.
-  return decoder + " (picture) • " + graphics + " (configured)";
+  // Keep the renderer/decoder presentation concise, but distinguish a renderer
+  // configuration from an exact current-frame graph/import observation.
+  return graphics + " / " + decoder + " · configured";
 }
 
 std::string ProcessingEngine(const VideoPresentationInfo& presentation)
@@ -354,7 +359,7 @@ std::string ProcessingEngine(const VideoPresentationInfo& presentation)
     return {};
 
   // Engine identity does not establish which processing operations ran.
-  return exact ? "libplacebo" : "libplacebo (configured)";
+  return exact ? "libplacebo" : "libplacebo · configured";
 }
 
 std::string Scaling(VideoScaleRelationship relationship)

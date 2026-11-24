@@ -98,6 +98,12 @@ void VAAPIRegister(CVaapiProxy* winSystem, bool deepColor)
   VAAPI::CDecoder::Register(winSystem, deepColor);
 }
 
+void VAAPIRegisterIntegrated(CVaapiProxy* winSystem, bool deepColor)
+{
+  VAAPI::CDecoder::Register(winSystem, deepColor,
+                            VAAPI::DecoderSelectionPath::INTEGRATED_WAYLAND_PLAYBACK);
+}
+
 #if defined(HAS_GL)
 void VAAPIRegisterRenderGL(CVaapiProxy* winSystem, bool& general, bool& deepColor)
 {
@@ -148,6 +154,11 @@ void VaapiProxyConfig(CVaapiProxy* proxy, void* dpy, void* eglDpy)
 }
 
 void VAAPIRegister(CVaapiProxy* winSystem, bool deepColor)
+{
+
+}
+
+void VAAPIRegisterIntegrated(CVaapiProxy* winSystem, bool deepColor)
 {
 
 }

@@ -158,6 +158,9 @@ struct VideoPresentationInfo
   VideoColorPolicyResult colorPolicy;
   QualifiedVideoResourceSet qualifiedResources;
   std::optional<VideoImportedRepresentationObservation> importedRepresentation;
+  // Exact current-frame graph submission evidence, independent of colour
+  // output authorization. This does not mean the frame was physically shown.
+  std::optional<RendererGraphExecutionObservation> rendererGraphExecution;
   // Exact value evidence accepted for this PRESENT_CURRENT frame. It is
   // absent until the renderer result passes the existing identity, handle,
   // and renderer-lifetime checks.

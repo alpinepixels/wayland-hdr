@@ -41,6 +41,8 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoRuntimeQualification.cpp
             TestVideoScaleRelationship.cpp
             TestVideoSettingsCapabilities.cpp
+            TestVideoSelectionPolicy.cpp
+            TestVideoDecoderCapabilityQualification.cpp
             TestQualifiedLayeredSourceInputs.cpp
             TestRenderFactory.cpp
             TestRenderManagerFlush.cpp
@@ -78,6 +80,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestVideoPlayer.cpp
             TestVideoPlayerAudioTimelineAdmission.cpp
             TestVideoDecodeOverride.cpp
+            TestDecoderSelectionIntegration.cpp
             TestVideoPlayerVideoRecovery.cpp)
 
 if(TARGET ${APP_NAME_LC}::LibPlacebo)
@@ -97,6 +100,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       TestLibplaceboRenderExecutor.cpp
                       TestLibplaceboRendererCapability.cpp
                       TestLibplaceboResourceQualification.cpp
+                      TestLibplaceboResourcePreparationTransaction.cpp
                       TestLibplaceboRenderExecution.cpp
                       TestLibplaceboStaticColorExecution.cpp
                       TestLibplaceboRendererSlots.cpp

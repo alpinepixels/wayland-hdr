@@ -1050,6 +1050,7 @@ protected:
     KODI::VIDEO::VideoColorPolicyResult colorPolicy;
     KODI::VIDEO::QualifiedVideoResourceSet qualifiedResources;
     std::optional<KODI::VIDEO::VideoImportedRepresentationObservation> importedRepresentation;
+    std::optional<RendererGraphExecutionObservation> rendererGraphExecution;
     std::optional<RendererFrameRealizationResult> rendererExecution;
     std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> targetUse;
     std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization>

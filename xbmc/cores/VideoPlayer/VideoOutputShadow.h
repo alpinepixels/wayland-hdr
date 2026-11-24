@@ -204,6 +204,53 @@ struct CurrentOutputAuthorizationCommand
          HasSameQualifiedPhysicalOutput(left.policy.desiredOutput, right.policy.desiredOutput);
 }
 
+// Preserve an already-authorized candidate-owned image description when the next
+// picture comes from the same stream/output lifetime but reports a *different*
+// metadata resource.  The new picture does not inherit or replace that resource:
+// the sealed candidate retains its original exact owner/metadata binding until
+// the coordinator physically promotes or cancels it.  Resource changes outside
+// that narrow window still require ordinary output replacement.
+[[nodiscard]] inline bool IsCandidateMetadataResourceOnlyFrameAdvance(
+    const CurrentOutputAuthorizationCommand& stable,
+    const CurrentOutputAuthorizationCommand& next)
+{
+  if (!stable.candidatePreparationScope || !stable.candidateFrameAuthorization ||
+      !stable.preparation || !next.preparation ||
+      stable.authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      next.authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      !stable.candidatePreparationScope->runtimeCandidateOwner.IsValid() ||
+      stable.candidatePreparationScope->runtimeGeneration == 0 ||
+      stable.candidatePreparationScope->imageDescriptionResourceGeneration == 0 ||
+      stable.preparation->metadata.kind != OutputMetadataPreparationKind::PREPARED_RESOURCE ||
+      next.preparation->metadata.kind != OutputMetadataPreparationKind::PREPARED_RESOURCE ||
+      stable.preparation->metadata.preparedResourceGeneration !=
+          stable.candidatePreparationScope->imageDescriptionResourceGeneration ||
+      next.preparation->metadata.preparedResourceGeneration == 0 ||
+      next.preparation->metadata.preparedResourceGeneration ==
+          stable.preparation->metadata.preparedResourceGeneration ||
+      stable.authorization.identity.epoch != next.authorization.identity.epoch ||
+      stable.authorization.identity.timelineGeneration !=
+          next.authorization.identity.timelineGeneration ||
+      next.authorization.identity.sequence <= stable.authorization.identity.sequence ||
+      !HasSameQualifiedOutputPolicyContract(stable.policy, next.policy))
+    return false;
+
+  // A newly qualified *different* candidate always takes the normal replacement
+  // path.  A frame without candidate evidence cannot supersede an exact staged
+  // metadata owner simply by carrying an unrelated producer generation.
+  if (next.candidatePreparationScope &&
+      *next.candidatePreparationScope != *stable.candidatePreparationScope)
+    return false;
+
+  // Compare every other stable surface, metadata, render-target and GUI fact,
+  // excluding only the frame-local target generation (already excluded by the
+  // stable-environment predicate).  Never rewrite the real command or scope.
+  auto comparable = *next.preparation;
+  comparable.metadata.preparedResourceGeneration =
+      stable.preparation->metadata.preparedResourceGeneration;
+  return HasSameOutputAdapterEnvironment(*stable.preparation, comparable);
+}
+
 // A one-shot bridge from an exact renderer draw to the next physical present.
 // It carries the already-issued output command; it does not create a second
 // output or frame authority.

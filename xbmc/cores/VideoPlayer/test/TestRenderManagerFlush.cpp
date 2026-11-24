@@ -24,6 +24,8 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
 #include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
+#include "dialogs/GUIDialogPlayerProcessInfo.h"
+#include "FileItemList.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
 #include "rendering/vulkan/test/VulkanNativeGraphTestFixture.h"
@@ -491,7 +493,9 @@ public:
       operationCondition.notify_all();
       operationCondition.wait(lock, [this] { return !blockSubmission || allowSubmissionReturn; });
     }
-    return {m_status, m_disposition};
+    RendererSubmissionResult result{m_status, m_disposition};
+    result.graphExecution = graphExecutionObservation;
+    return result;
   }
   void SetCurrentSourceLifetimeAuthority(
       const VideoSourceLifetimeIdentity& lifetime) noexcept override
@@ -799,11 +803,28 @@ public:
   std::vector<RenderFrameHandle> releasedHandles;
   std::vector<RetirementNotification> retirementNotifications;
   std::vector<std::string>* callOrder{};
+  std::optional<RendererGraphExecutionObservation> graphExecutionObservation;
 
 private:
   RendererSubmissionStatus m_status;
   RendererSubmissionCapacity m_capacity;
   const RendererSubmissionDisposition m_disposition;
+};
+
+class RenderManagerMediaInfoIntegrationTestAccess
+{
+public:
+  static void RefreshAndBindVideoOutput(CGUIDialogPlayerProcessInfo& dialog,
+                                        KODI::VIDEO::VideoPresentationInfo presentation)
+  {
+    dialog.RefreshVideoState(std::move(presentation));
+    dialog.BindVideoOutput();
+  }
+
+  static const CFileItemList& VideoOutput(const CGUIDialogPlayerProcessInfo& dialog)
+  {
+    return *dialog.m_videoOutputItems;
+  }
 };
 
 
@@ -5669,6 +5690,51 @@ TEST(TestRenderManagerPresentationTargetRetirementEvidence,
 }
 
 TEST(TestRenderManagerPresentationTargetRetirementEvidence,
+     LiveSuccessorRetainsExactTerminalEvidenceForHdrSdrPredecessor)
+{
+  using namespace KODI::VIDEO;
+  PresentationTargetRetirementTestContext context;
+  auto& manager = context.manager;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  auto predecessorIdentity = CTestRenderManagerFlushAccess::Target();
+  predecessorIdentity.output = {OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                                OutputColorTransfer::PQ, OutputColorRange::FULL,
+                                OutputEncoding::PQ_BT2020};
+  const auto generation = CTestRenderManagerFlushAccess::RetireTarget(manager,
+                                                                       predecessorIdentity);
+  auto successorIdentity = predecessorIdentity;
+  successorIdentity.drawable = KODI::WINDOWING::PresentationDrawableGeneration{20};
+  successorIdentity.output = {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                              OutputColorTransfer::SDR, OutputColorRange::FULL,
+                              OutputEncoding::SDR_BT709};
+  const auto predecessorBinding = TargetRealizationBinding(generation, predecessorIdentity);
+  const auto successorBinding =
+      TargetRealizationBinding({generation.value + 1}, successorIdentity);
+
+  renderer.presentationTargetBinding = successorBinding;
+  renderer.presentationTargetParticipantObservation =
+      TargetParticipant(successorBinding, PresentationTargetRealizationLifecycle::READY, false);
+  renderer.presentationTargetParticipantObservation.retirement =
+      PresentationTargetRealizationRetirementObservation{
+          generation, predecessorIdentity,
+          {{predecessorBinding, PresentationTargetRealizationLifecycle::TERMINAL, false}}};
+
+  const auto rendererGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  CTestRenderManagerFlushAccess::AddTargetRealizationProvenance(
+      manager, {generation, predecessorIdentity, rendererGeneration});
+
+  const auto evidence =
+      manager.ObservePresentationTargetRetirementEvidence(generation, predecessorIdentity);
+  ASSERT_TRUE(evidence);
+  EXPECT_EQ(evidence->realization, PresentationTargetRetirementEvidenceState::COMPLETE);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerPresentationTargetRetirementEvidence,
      DisplacedTerminalityCompletesWhenLiveSuccessorNeverRealizedTarget)
 {
   PresentationTargetRetirementTestContext context;
@@ -8278,6 +8344,90 @@ TEST(TestRenderManagerColorTransport, DirectHdr10UsesOrdinarySubmissionRegardles
   EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
   EXPECT_FALSE(renderer.submittedColorRequest.has_value());
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerMediaInfo, SdrVulkanGraphEvidenceReachesBoundDialogRowsWithoutOutputTicket)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  struct RendererDetachGuard
+  {
+    CRenderManager& manager;
+    ~RendererDetachGuard()
+    {
+      (void)CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+    }
+  } rendererDetach{manager};
+
+  const uint64_t rendererGeneration =
+      CTestRenderManagerFlushAccess::RendererExecutionGeneration(manager);
+  ASSERT_NE(rendererGeneration, 0U);
+  RendererPresentationCapabilities capabilities;
+  capabilities.rendererExecutionGeneration = rendererGeneration;
+  capabilities.selectedRendererId = "vulkan-native";
+  CTestRenderManagerFlushAccess::PublishRendererCapabilities(manager, capabilities);
+
+  VideoPicture picture;
+  picture.identity = {1, 4011, 1};
+  picture.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  picture.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState = MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.sourceColorState = CTestRenderManagerFlushAccess::SourceState(
+      VideoSourceClassification::SDR);
+  picture.sourceColorState.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                       VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  ASSERT_TRUE(picture.sourceColorState.IsStructurallyValid());
+
+  auto policy = manager.ResolveColorPolicy(picture);
+  policy.disposition = PolicyDisposition::SUPPORTED;
+  policy.execution = ColorExecutionDisposition::DIRECT;
+  policy.processing = {ProcessingPath::DIRECT};
+  policy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  policy.desiredOutput.mode = VideoOutputMode::SDR;
+  policy.reason = PolicyReason::NONE;
+
+  const auto reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation);
+  renderer.graphExecutionObservation = RendererGraphExecutionObservation{
+      picture.identity, reservation->handle, rendererGeneration, 4, 9, 17};
+
+  volatile std::atomic_bool stop{false};
+  const auto outcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+  ASSERT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+
+  const auto queued = CTestRenderManagerFlushAccess::Queued(manager, reservation->handle);
+  ASSERT_TRUE(queued);
+  EXPECT_FALSE(queued->workTicket);
+  ASSERT_TRUE(queued->rendererGraphExecution);
+  EXPECT_TRUE(queued->rendererGraphExecution->Matches(picture.identity, reservation->handle,
+                                                      rendererGeneration));
+  CTestRenderManagerFlushAccess::SetCurrent(manager, *queued);
+
+  const auto presentation = manager.GetVideoPresentationInfo();
+  ASSERT_TRUE(presentation.IsCurrent());
+  ASSERT_FALSE(presentation.workTicket);
+  ASSERT_TRUE(presentation.rendererGraphExecution);
+  ASSERT_EQ(presentation.decoderRoute, VideoDecoderRoute::VULKAN_VIDEO);
+
+  CGUIDialogPlayerProcessInfo dialog;
+  RenderManagerMediaInfoIntegrationTestAccess::RefreshAndBindVideoOutput(dialog, presentation);
+  const auto& rows = RenderManagerMediaInfoIntegrationTestAccess::VideoOutput(dialog);
+  std::vector<std::string> values;
+  for (int index = 0; index < rows.Size(); ++index)
+    values.emplace_back(rows.Get(index)->GetLabel2());
+  EXPECT_NE(std::ranges::find(values, "Vulkan / Vulkan Video"), values.end());
+  EXPECT_NE(std::ranges::find(values, "libplacebo"), values.end());
 }
 
 TEST(TestRenderManagerColorTransport, UnknownProgressiveSourceUsesOrdinaryFallbackSubmission)

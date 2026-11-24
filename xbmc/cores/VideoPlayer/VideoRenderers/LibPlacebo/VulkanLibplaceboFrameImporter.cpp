@@ -95,7 +95,7 @@ void LogVd5ImportBegin(
     pl_vulkan libplaceboVulkan,
     bool executionLeaseValid,
     const char* status,
-    const PresentationResourceLease& resource)
+    const LibplaceboResourceIdentity& resource)
 {
   const AVFrame* frame = picture.Frame();
   const auto* frames = frame && frame->hw_frames_ctx && frame->hw_frames_ctx->data
@@ -121,7 +121,9 @@ void LogVd5ImportBegin(
                                    : "NOT_AV_PIX_FMT_VULKAN",
       swFormat ? swFormat : "unknown", instanceMatch, physicalDeviceMatch, deviceMatch,
       executionLeaseValid ? "valid" : "invalid", exactExecutionContext,
-      resource.primaryHandle ? resource.primaryHandle->ToString() : "none");
+      resource.presentation.primaryHandle
+          ? resource.presentation.primaryHandle->ToString()
+          : "none");
 }
 
 std::optional<LibplaceboImportedResourceLayout>
@@ -456,7 +458,9 @@ CVulkanLibplaceboFrameImporter::Import(
       "VD5-IMPORT-MAP map=pl_map_avframe_ex status={} planeCount={} mappedFrame={} handle={}",
       mapSucceeded ? "success" : "failure", mapSucceeded ? mapped->num_planes : 0,
       mapSucceeded ? "present" : "absent",
-      request.resource.primaryHandle ? request.resource.primaryHandle->ToString() : "none");
+      request.resource.presentation.primaryHandle
+          ? request.resource.presentation.primaryHandle->ToString()
+          : "none");
   if (!mapSucceeded)
   {
     return {
@@ -492,7 +496,9 @@ CVulkanLibplaceboFrameImporter::Import(
         "VD5-IMPORT-MAP status=failure reason=invalid_mapped_plane_layout planeCount={} "
         "mappedFrame=present handle={}",
         mapped->num_planes,
-        request.resource.primaryHandle ? request.resource.primaryHandle->ToString() : "none");
+        request.resource.presentation.primaryHandle
+            ? request.resource.presentation.primaryHandle->ToString()
+            : "none");
     return failMapped(
         LibplaceboOperationStatus::BACKEND_ERROR);
   }
@@ -593,10 +599,10 @@ CVulkanLibplaceboFrameImporter::Retire(
       m_gpu,
       imported.mappedFrame.get());
 
-  if (imported.resource.primaryHandle)
+  if (imported.resource.presentation.primaryHandle)
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGINFO, "VD5-UNMAP handle={} count=1 terminal=true",
-        imported.resource.primaryHandle->ToString());
+        imported.resource.presentation.primaryHandle->ToString());
 
   imported.mappedFrame.reset();
 

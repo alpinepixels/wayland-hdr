@@ -364,14 +364,57 @@ struct RendererExecutionBindResult
   }
 };
 
+// Owner-produced evidence that the exact frame was accepted by a configured
+// renderer graph. This records graph execution submission only; it does not
+// claim GPU completion, compositor presentation, or physical output.
+struct RendererGraphExecutionObservation
+{
+  VideoPictureIdentity identity;
+  RenderFrameHandle handle;
+  uint64_t rendererExecutionGeneration{};
+  uint64_t runtimeGeneration{};
+  uint64_t executionContextGeneration{};
+  uint64_t deviceIdentity{};
+
+  [[nodiscard]] bool IsStructurallyValid() const noexcept
+  {
+    return identity.IsPresentationAdmissible() && handle.HasGeneration() &&
+           rendererExecutionGeneration != 0 && runtimeGeneration != 0 &&
+           executionContextGeneration != 0 && deviceIdentity != 0;
+  }
+
+  [[nodiscard]] bool Matches(const VideoPictureIdentity& expectedIdentity,
+                             const RenderFrameHandle& expectedHandle,
+                             uint64_t expectedRendererGeneration) const noexcept
+  {
+    return IsStructurallyValid() && identity == expectedIdentity && handle == expectedHandle &&
+           rendererExecutionGeneration == expectedRendererGeneration;
+  }
+};
+
 struct RendererSubmissionResult
 {
+  RendererSubmissionResult() = default;
+  RendererSubmissionResult(
+      RendererSubmissionStatus submissionStatus,
+      RendererSubmissionDisposition submissionDisposition,
+      std::optional<RendererGraphExecutionObservation> graphExecutionObservation = std::nullopt)
+    : status(submissionStatus),
+      disposition(submissionDisposition),
+      graphExecution(std::move(graphExecutionObservation))
+  {
+  }
+
   RendererSubmissionStatus status{RendererSubmissionStatus::BACKEND_ERROR};
 
   // Conservative by default: an incompletely initialized result must never
   // authorize the caller to free a lifetime the backend may still retain.
   RendererSubmissionDisposition disposition{
       RendererSubmissionDisposition::BACKEND_RETAINED};
+
+  // Optional exact graph-submission evidence. Only a renderer owner that
+  // completed its graph submission may populate this field.
+  std::optional<RendererGraphExecutionObservation> graphExecution;
 };
 
 enum class RendererFrameRealizationStatus

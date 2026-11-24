@@ -45,6 +45,11 @@ class CPlayListPlayer;
 
 namespace KODI
 {
+namespace RENDERING
+{
+class CGraphicsSessionAuthority;
+}
+
 namespace MESSAGING
 {
 class CApplicationMessenger;
@@ -208,6 +213,15 @@ public:
   static CWinSystemBase* GetWinSystem();
   static CRenderSystemBase* GetRenderSystem();
 
+  //! Session authority is returned by shared ownership so non-GUI readers never retain raw
+  //! window-system or render-system pointers. The authority invalidates copies before teardown.
+  static bool RegisterGraphicsSessionAuthority(
+      std::shared_ptr<KODI::RENDERING::CGraphicsSessionAuthority> authority);
+  static void UnregisterGraphicsSessionAuthority(
+      const KODI::RENDERING::CGraphicsSessionAuthority* authority);
+  static std::shared_ptr<const KODI::RENDERING::CGraphicsSessionAuthority>
+  GetGraphicsSessionAuthority();
+
   static IAE* GetActiveAE();
   static void RegisterAE(IAE* ae);
   static void UnregisterAE();
@@ -267,6 +281,8 @@ private:
   CGUIComponent* m_pGUI = nullptr;
   std::unique_ptr<CResourcesComponent> m_pResourcesComponent;
   CWinSystemBase* m_pWinSystem = nullptr;
+  mutable std::mutex m_graphicsSessionAuthorityMutex;
+  std::shared_ptr<KODI::RENDERING::CGraphicsSessionAuthority> m_graphicsSessionAuthority;
   mutable std::recursive_mutex m_activeAEMutex;
   IAE* m_pActiveAE = nullptr;
   mutable std::mutex m_appPortMutex;

@@ -34,6 +34,7 @@ uint64_t g_timelineLimit{UINT64_MAX};
 bool g_features{true};
 bool g_split{};
 uint32_t g_selectedApiVersion{VK_API_VERSION_1_3};
+VkPhysicalDeviceType g_physicalDeviceType{VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU};
 VkPhysicalDeviceVulkan13Features g_enabledDynamic{};
 VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR g_enabledSwapchainMaintenance{};
 VkResult g_waitIdleResult{VK_SUCCESS};
@@ -143,6 +144,7 @@ VKAPI_ATTR void VKAPI_CALL Features(VkPhysicalDevice, VkPhysicalDeviceFeatures2*
 }
 VKAPI_ATTR void VKAPI_CALL Properties(VkPhysicalDevice, VkPhysicalDeviceProperties2* properties)
 {
+  properties->properties.deviceType = g_physicalDeviceType;
   auto* timeline =
       reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreProperties*>(properties->pNext);
   timeline->maxTimelineSemaphoreValueDifference = g_timelineLimit;
@@ -239,6 +241,7 @@ protected:
     g_features = true;
     g_split = false;
     g_selectedApiVersion = VK_API_VERSION_1_3;
+    g_physicalDeviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     g_enabledDynamic = {};
     g_enabledSwapchainMaintenance = {};
     g_queueInfoCount = 0;
@@ -249,6 +252,15 @@ protected:
     g_waitIdleCalls = 0;
   }
 };
+
+TEST_F(VulkanDeviceTest, RetainsAuthoritativePhysicalDeviceType)
+{
+  g_physicalDeviceType = VK_PHYSICAL_DEVICE_TYPE_CPU;
+  auto result = CreateVulkanDevice(Api(), Selected(), reinterpret_cast<wl_display*>(0x44),
+                                   Identity(), reinterpret_cast<VkInstance>(0x55));
+  ASSERT_TRUE(result.device);
+  EXPECT_EQ(result.device->PhysicalDeviceType(), VK_PHYSICAL_DEVICE_TYPE_CPU);
+}
 
 TEST_F(VulkanDeviceTest, DiscoversVideoOperationAndCreatesSeparateUsableQueue)
 {

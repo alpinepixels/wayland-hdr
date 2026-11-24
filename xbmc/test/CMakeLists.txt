@@ -1,4 +1,6 @@
 set(SOURCES TestAppParamParser.cpp
+            TestGraphicsSessionAuthority.cpp
+            TestApplicationRendererStartup.cpp
             TestApplicationPresentationPolicy.cpp
             TestAutoSwitch.cpp
             TestDisplayPresentationTransition.cpp

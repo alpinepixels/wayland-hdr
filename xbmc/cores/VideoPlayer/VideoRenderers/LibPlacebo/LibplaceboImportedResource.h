@@ -9,6 +9,7 @@
 
 #include "ExternalImageDescriptor.h"
 #include "GraphicsExecutionContext.h"
+#include "LibplaceboResourceIdentity.h"
 #include "PresentationResources.h"
 #include "cores/VideoPlayer/VideoColorState.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
@@ -486,7 +487,7 @@ class LibplaceboImportedResourceBundle
 {
 public:
   LibplaceboImportedResourceBundle() = default;
-  LibplaceboImportedResourceBundle(PresentationResourceLease resource,
+  LibplaceboImportedResourceBundle(LibplaceboResourceIdentity resource,
                                    GraphicsExecutionContextIdentity executionContext,
                                    LibplaceboFrameImporterKind importer,
                                    std::vector<LibplaceboImportedImageDescriptor> images,
@@ -514,7 +515,7 @@ public:
   LibplaceboImportedResourceBundle& operator=(LibplaceboImportedResourceBundle&&) noexcept = delete;
   ~LibplaceboImportedResourceBundle() = default;
 
-  PresentationResourceLease resource;
+  LibplaceboResourceIdentity resource;
   GraphicsExecutionContextIdentity executionContext;
   LibplaceboFrameImporterKind importer{LibplaceboFrameImporterKind::UNKNOWN};
   std::vector<LibplaceboImportedImageDescriptor> images;
@@ -549,6 +550,11 @@ public:
   {
     if (!resource.IsStructurallyValid() || !executionContext.IsValid() ||
         importer == LibplaceboFrameImporterKind::UNKNOWN)
+      return false;
+
+    if (resource.preparation &&
+        (resource.preparation->executionContext != executionContext ||
+         !resource.preparation->IsValid()))
       return false;
 
     if (externalLayout && !externalLayout->IsStructurallyValid(images.size()))

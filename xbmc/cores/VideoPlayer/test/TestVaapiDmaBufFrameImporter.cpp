@@ -410,7 +410,7 @@ public:
   VaapiDmaBufExportResult Export(
       CVideoBuffer&,
       const VideoSourceLayout&,
-      const PresentationResourceLease& resource) override
+      const LibplaceboResourceIdentity& resource) override
   {
     exported = true;
 

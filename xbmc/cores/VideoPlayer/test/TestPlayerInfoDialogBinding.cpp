@@ -32,6 +32,12 @@ public:
     dialog.m_videoRefresh.viewModel.normalOutput = std::move(output);
   }
 
+  static void RefreshVideo(CGUIDialogPlayerProcessInfo& dialog,
+                           KODI::VIDEO::VideoPresentationInfo presentation)
+  {
+    dialog.RefreshVideoState(std::move(presentation));
+  }
+
   static void SetAudio(CGUIDialogPlayerProcessInfo& dialog,
                        std::vector<PlayerInfoAudioRow> source,
                        std::vector<PlayerInfoAudioRow> output)
@@ -133,6 +139,49 @@ TEST(TestPlayerInfoDialogBinding, VideoRowsPreserveOrderAndValues)
             (std::vector<std::string>{"hevc", "3840×2160"}));
   EXPECT_EQ(Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog)),
             (std::vector<std::string>{"libplacebo"}));
+}
+
+TEST(TestPlayerInfoDialogBinding, ConfiguredVideoRouteBindsConciseConsistentProviderValues)
+{
+  auto makePresentation = [](KODI::VIDEO::VideoSourceClassification classification)
+  {
+    KODI::VIDEO::VideoPresentationInfo presentation;
+    presentation.valid = true;
+    presentation.current = true;
+    presentation.identity = {1, 2, 3};
+    presentation.handle = {1, 4};
+    presentation.source.color.classification = classification;
+    presentation.decoderRoute = KODI::VIDEO::VideoDecoderRoute::VULKAN_VIDEO;
+    presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+    presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+    return presentation;
+  };
+
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::RefreshVideo(
+      dialog, makePresentation(KODI::VIDEO::VideoSourceClassification::HDR10));
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  const auto hdrValues = Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog));
+  ASSERT_GE(hdrValues.size(), 2U);
+  EXPECT_EQ(hdrValues[0], "Vulkan / Vulkan Video · configured");
+  EXPECT_EQ(hdrValues[1], "libplacebo · configured");
+
+  PlayerInfoDialogBindingTestAccess::RefreshVideo(
+      dialog, makePresentation(KODI::VIDEO::VideoSourceClassification::SDR));
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  const auto sdrValues = Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog));
+  ASSERT_GE(sdrValues.size(), 2U);
+  EXPECT_EQ(sdrValues[0], hdrValues[0]);
+  EXPECT_EQ(sdrValues[1], hdrValues[1]);
+  EXPECT_LE(sdrValues[0].size(), 40U);
+
+  PlayerInfoDialogBindingTestAccess::RefreshVideo(
+      dialog, makePresentation(KODI::VIDEO::VideoSourceClassification::HDR10));
+  PlayerInfoDialogBindingTestAccess::BindVideo(dialog);
+  const auto nextHdrValues = Values(PlayerInfoDialogBindingTestAccess::VideoOutput(dialog));
+  ASSERT_GE(nextHdrValues.size(), 2U);
+  EXPECT_EQ(nextHdrValues[0], hdrValues[0]);
+  EXPECT_EQ(nextHdrValues[1], hdrValues[1]);
 }
 
 TEST(TestPlayerInfoDialogBinding, AudioRowsPreserveOrderAndValues)

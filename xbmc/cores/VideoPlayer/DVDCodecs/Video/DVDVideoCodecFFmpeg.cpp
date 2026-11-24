@@ -15,6 +15,7 @@
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDStreamInfo.h"
 #include "VideoDecodeOverride.h"
+#include "VaapiSettingsPolicy.h"
 #include "cores/VideoPlayer/FelVideoCapture.h"
 #include "VideoColorStateFFmpeg.h"
 #ifdef HAVE_LIBPOSTPROC
@@ -48,6 +49,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <tuple>
 
 extern "C"
 {
@@ -103,6 +105,10 @@ struct VulkanDecodeSession
   bool selected{};
   bool selectedFormatLogged{};
   std::string lastVd5SourceConfiguration;
+  // Controlled evidence injection for GetFormat integration tests. Production sessions leave
+  // this unset and query the Vulkan device retained by lease.
+  std::optional<KODI::RENDERING::VULKAN::DECODE::VulkanH264ProfileStatus>
+      h264ProfileStatusForTesting;
 };
 
 namespace
@@ -453,13 +459,15 @@ void CDVDVideoCodecFFmpeg::CDropControl::Process(int64_t pts, bool drop)
 enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
                                                    const AVPixelFormat* fmt)
 {
-  const auto appParams = CServiceBroker::GetAppParams();
-  const auto decodeOverride = appParams ? appParams->GetDecodeOverride()
-                                        : StartupDecodeOverride::AUTO;
-  const bool forcedHardwareDecode =
-      KODI::VIDEO::DECODE::RequiresExactHardwareCandidate(decodeOverride);
   ICallbackHWAccel* cb = static_cast<ICallbackHWAccel*>(avctx->opaque);
   CDVDVideoCodecFFmpeg* ctx = dynamic_cast<CDVDVideoCodecFFmpeg*>(cb);
+  const auto appParams = CServiceBroker::GetAppParams();
+  const auto decodeOverride =
+      ctx && ctx->m_integratedPlaybackSelection
+          ? ctx->m_playbackDecodePreference
+          : (appParams ? appParams->GetDecodeOverride() : StartupDecodeOverride::AUTO);
+  const bool forcedHardwareDecode =
+      KODI::VIDEO::DECODE::RequiresExactHardwareCandidate(decodeOverride);
 
   const auto defaultGetFormatWithoutVulkan = [avctx, fmt]()
   {
@@ -511,6 +519,370 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
   const char* pixFmtName = av_get_pix_fmt_name(*fmt);
 
   ctx->m_processInfo.SetVideoDimensions(avctx->coded_width, avctx->coded_height);
+
+  // Integrated playback uses C1's renderer-bound provisional resolver over the formats
+  // FFmpeg actually offered. The returned order is independent of this array's order. This
+  // admission attempt does not certify renderer import compatibility; the existing per-picture
+  // renderer importer remains authoritative.
+  if (ctx->m_integratedPlaybackSelection)
+  {
+    if (!ctx->m_graphicsSessionAuthority || !ctx->m_graphicsSession ||
+        !ctx->m_graphicsSessionAuthority->IsCurrent(*ctx->m_graphicsSession))
+    {
+      CLog::Log(LOGERROR,
+                "VIDEO-DECODE renderer-session result=REJECTED reason=GRAPHICS_SESSION_STALE "
+                "codec={}",
+                avctx->codec_id);
+      retireVulkanSession();
+      return AV_PIX_FMT_NONE;
+    }
+
+    const auto containsFormat = [fmt](AVPixelFormat wanted)
+    {
+      for (auto offered = fmt; *offered != AV_PIX_FMT_NONE; ++offered)
+        if (*offered == wanted)
+          return true;
+      return false;
+    };
+    const auto decoderName = [](StartupDecodeOverride backend)
+    {
+      switch (backend)
+      {
+        case StartupDecodeOverride::AUTO: return "AUTO";
+        case StartupDecodeOverride::VULKAN: return "VULKAN_VIDEO";
+        case StartupDecodeOverride::VAAPI: return "VAAPI";
+        case StartupDecodeOverride::SOFTWARE: return "SOFTWARE";
+      }
+      return "INVALID";
+    };
+
+    if (ctx->m_selectedDecoderBackend)
+    {
+      if (containsFormat(ctx->m_selectedDecoderPixelFormat))
+        return ctx->m_selectedDecoderPixelFormat;
+      CLog::Log(LOGERROR,
+                "VIDEO-DECODE renegotiation result=REJECTED reason=SELECTED_FORMAT_CHANGED "
+                "selected={} codec={}",
+                decoderName(*ctx->m_selectedDecoderBackend), avctx->codec_id);
+      return AV_PIX_FMT_NONE;
+    }
+
+    const auto hwaccels = ctx->GetHardwareAccelIdsForFormat();
+    // The dedicated registration path omits legacy saved-setting gates. The platform route and
+    // committed session have already admitted this integrated-only callback.
+    constexpr const char* integratedVaapiAccelId = "vaapi-integrated";
+    const bool vaapiRegistered =
+        std::find(hwaccels.begin(), hwaccels.end(), integratedVaapiAccelId) != hwaccels.end();
+    const bool vaapiOffered = containsFormat(AV_PIX_FMT_VAAPI);
+    std::vector<AVPixelFormat> softwareFormats;
+    for (auto offered = fmt; *offered != AV_PIX_FMT_NONE; ++offered)
+    {
+      const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(*offered);
+      if (descriptor && (descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL) == 0)
+        softwareFormats.emplace_back(*offered);
+    }
+    const bool softwareOffered = !softwareFormats.empty();
+    const bool vulkanOffered = containsFormat(AV_PIX_FMT_VULKAN);
+    const bool vulkanReady =
+        ctx->m_graphicsSession->Backend() == RenderBackend::VULKAN &&
+                             ctx->m_vulkanDecodeSession &&
+                             ctx->m_vulkanDecodeSession->eligible;
+    bool vulkanStreamRequirementsQualified = vulkanOffered;
+    if (avctx->codec_id == AV_CODEC_ID_H264 && vulkanReady && vulkanOffered &&
+        (ctx->m_playbackDecodePreference == StartupDecodeOverride::AUTO ||
+         ctx->m_playbackDecodePreference == StartupDecodeOverride::VULKAN))
+    {
+      using KODI::RENDERING::VULKAN::DECODE::VulkanDecodeBackend;
+      using KODI::RENDERING::VULKAN::DECODE::VulkanH264ProfileStatus;
+      using KODI::RENDERING::VULKAN::DECODE::VulkanH264StreamRequirements;
+
+      AVPixelFormat streamSoftwareFormat = avctx->sw_pix_fmt;
+      const AVPixFmtDescriptor* streamFormatDescriptor =
+          streamSoftwareFormat == AV_PIX_FMT_NONE ? nullptr
+                                                  : av_pix_fmt_desc_get(streamSoftwareFormat);
+      if (!streamFormatDescriptor || (streamFormatDescriptor->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0)
+      {
+        // The offered-format array is not a ranking source. If FFmpeg has not published sw_pix_fmt
+        // yet, accept a representative only when every software format has the same depth/chroma
+        // layout; otherwise the stream facts are ambiguous and Vulkan fails closed.
+        std::optional<std::tuple<int, uint8_t, uint8_t, uint8_t>> layout;
+        AVPixelFormat representative = AV_PIX_FMT_NONE;
+        bool ambiguousLayout = false;
+        for (const auto candidate : softwareFormats)
+        {
+          const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(candidate);
+          if (!descriptor || (descriptor->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_RGB |
+                                                   AV_PIX_FMT_FLAG_PAL)) != 0)
+            continue;
+          const auto candidateLayout =
+              std::make_tuple(descriptor->comp[0].depth, descriptor->nb_components,
+                              descriptor->log2_chroma_w, descriptor->log2_chroma_h);
+          if (!layout)
+          {
+            layout = candidateLayout;
+            representative = candidate;
+          }
+          else if (*layout != candidateLayout)
+            ambiguousLayout = true;
+          else if (candidate < representative)
+            representative = candidate;
+        }
+        streamSoftwareFormat = ambiguousLayout ? AV_PIX_FMT_NONE : representative;
+      }
+
+      const int streamProfile =
+          avctx->profile != AV_PROFILE_UNKNOWN ? avctx->profile : ctx->m_hints.profile;
+      VulkanH264StreamRequirements requirements{
+          streamProfile,
+          streamSoftwareFormat,
+          avctx->bits_per_raw_sample > 0 ? avctx->bits_per_raw_sample
+                                         : static_cast<int>(ctx->m_hints.bitdepth),
+          static_cast<uint32_t>(avctx->coded_width > 0 ? avctx->coded_width : ctx->m_hints.width),
+          static_cast<uint32_t>(avctx->coded_height > 0 ? avctx->coded_height
+                                                        : ctx->m_hints.height),
+          ctx->m_hints.interlaced};
+      VulkanDecodeBackend backend;
+      if (vulkanReady && ctx->m_vulkanDecodeSession->lease)
+        backend = KODI::RENDERING::VULKAN::DECODE::VulkanDecodeBridge::DescribeBackend(
+            *ctx->m_vulkanDecodeSession->lease);
+      auto profileCapability = KODI::RENDERING::VULKAN::DECODE::ResolveVulkanH264ProfileCapability(
+          requirements, backend);
+      // The test override replaces only the unavailable device-query result. Stream profile,
+      // pixel layout and extent validation still run through the production qualification code;
+      // unsupported profiles such as High 10 cannot be overridden.
+      if (profileCapability.status == VulkanH264ProfileStatus::PROFILE_QUERY_UNAVAILABLE &&
+          ctx->m_vulkanDecodeSession && ctx->m_vulkanDecodeSession->h264ProfileStatusForTesting)
+        profileCapability.status = *ctx->m_vulkanDecodeSession->h264ProfileStatusForTesting;
+      vulkanStreamRequirementsQualified =
+          vulkanStreamRequirementsQualified && profileCapability.IsQualified();
+      CLog::Log(
+          LOGDEBUG,
+          "VIDEO-DECODE candidate=VULKAN_VIDEO profileQualification={} profile={} "
+          "bitDepth={} chroma={} size={}x{}",
+          KODI::RENDERING::VULKAN::DECODE::VulkanH264ProfileStatusName(profileCapability.status),
+          streamProfile, profileCapability.bitDepth, profileCapability.chromaSubsampling,
+          requirements.codedWidth, requirements.codedHeight);
+    }
+    using KODI::VIDEO::SELECTION::CapabilityState;
+    const auto qualifiedOr = [](bool qualified, CapabilityState failure)
+    { return qualified ? CapabilityState::QUALIFIED : failure; };
+    const bool staticColourMetadataRequired =
+        ctx->m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+        ctx->m_hints.masteringMetadata || ctx->m_hints.contentLightMetadata ||
+        avctx->color_trc == AVCOL_TRC_SMPTE2084;
+    const bool dynamicHdrMetadataRequired = ctx->m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS;
+    const bool dolbyVisionRpuRequired = ctx->m_hints.dovi.rpu_present_flag != 0 ||
+                                       ctx->m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
+    const auto dolbyVisionFelFacts = KODI::VIDEO::DECODE::ClassifyFfmpegDolbyVisionFelFacts(
+        ctx->m_hints.codec == AV_CODEC_ID_HEVC && ctx->m_hints.dovi.dv_profile == 7,
+        ctx->m_hints.dovi.el_present_flag != 0, ctx->m_hints.dovi.rpu_present_flag != 0,
+        ctx->m_hints.containerAssociation.has_value(),
+        IsPrimaryOnlyDecodeIntent(ctx->m_hints));
+    const bool interlacedProcessingRequired = ctx->m_hints.interlaced;
+    // GetPictureCommon owns the existing AVFrame metadata extraction. This records that shared
+    // consumer path separately from decoder availability; it does not claim that metadata is
+    // present on every future frame or that resource import has been qualified. Mandatory FEL
+    // preparation is kept as an explicit pending primary-decoder state until picture metadata
+    // establishes whether FEL residual processing is mandatory. The mutable packed-contributor
+    // production flag is deliberately not used as capability evidence here.
+    const auto processingFacts = KODI::VIDEO::DECODE::MakeFfmpegProcessingFacts(
+        staticColourMetadataRequired, dynamicHdrMetadataRequired, dolbyVisionRpuRequired,
+        dolbyVisionFelFacts, interlacedProcessingRequired, true, true);
+    const std::vector<KODI::VIDEO::DECODE::FfmpegBackendFormatEvidence> evidence{
+        {StartupDecodeOverride::VULKAN,
+         CapabilityState::QUALIFIED,
+         qualifiedOr(vulkanReady, CapabilityState::UNAVAILABLE),
+         qualifiedOr(vulkanStreamRequirementsQualified,
+                     CapabilityState::STREAM_REQUIREMENTS_UNSUPPORTED),
+         processingFacts},
+        {StartupDecodeOverride::VAAPI,
+         qualifiedOr(vaapiRegistered, CapabilityState::UNAVAILABLE),
+         qualifiedOr(vaapiRegistered && vaapiOffered, CapabilityState::UNAVAILABLE),
+         qualifiedOr(vaapiOffered, CapabilityState::STREAM_REQUIREMENTS_UNSUPPORTED),
+         processingFacts},
+        {StartupDecodeOverride::SOFTWARE,
+         qualifiedOr(avctx->codec != nullptr, CapabilityState::UNAVAILABLE),
+         qualifiedOr(softwareOffered, CapabilityState::UNAVAILABLE),
+         qualifiedOr(softwareOffered, CapabilityState::STREAM_REQUIREMENTS_UNSUPPORTED),
+         processingFacts},
+    };
+    const auto selection = KODI::VIDEO::DECODE::ResolveFfmpegDecoderAttemptOrder(
+        *ctx->m_graphicsSessionAuthority, ctx->m_playbackDecodePreference, evidence);
+    if (!selection.IsCurrent(*ctx->m_graphicsSessionAuthority) ||
+        selection.renderer != ctx->m_graphicsSession->Backend())
+    {
+      CLog::Log(LOGERROR,
+                "VIDEO-DECODE renderer-session result=REJECTED reason={} codec={}",
+                KODI::VIDEO::SELECTION::RejectionReasonName(selection.requestRejection),
+                avctx->codec_id);
+      retireVulkanSession();
+      return AV_PIX_FMT_NONE;
+    }
+
+    for (const auto& decision : selection.decisions)
+      CLog::Log(LOGDEBUG,
+                "VIDEO-DECODE candidate={} provisionalEligible={} processingPending={} "
+                "reason={} renderer={} codec={}",
+                decoderName(decision.backend),
+                decision.eligibility ==
+                    KODI::VIDEO::SELECTION::DecoderPreparationEligibility::PROVISIONAL_ELIGIBLE,
+                decision.mandatoryProcessingEvidencePending,
+                KODI::VIDEO::SELECTION::RejectionReasonName(decision.reason),
+                static_cast<int>(selection.renderer), avctx->codec_id);
+
+    for (const auto candidate : selection.orderedProvisionalCandidates)
+    {
+      if (std::find(ctx->m_decoderBackendOrder.begin(), ctx->m_decoderBackendOrder.end(),
+                    candidate) == ctx->m_decoderBackendOrder.end())
+      {
+        CLog::Log(LOGERROR,
+                  "VIDEO-DECODE candidate={} result=REJECTED reason=FACTORY_ORDER_MISMATCH "
+                  "codec={}",
+                  decoderName(candidate), avctx->codec_id);
+        retireVulkanSession();
+        return AV_PIX_FMT_NONE;
+      }
+    }
+
+    auto lastAttemptRejection = selection.requestRejection;
+    const auto tryCandidate = [&](StartupDecodeOverride candidate)
+        -> std::optional<AVPixelFormat>
+    {
+      if (!ctx->m_graphicsSessionAuthority || !ctx->m_graphicsSession ||
+          !ctx->m_graphicsSessionAuthority->IsCurrent(*ctx->m_graphicsSession))
+      {
+        lastAttemptRejection = KODI::VIDEO::SELECTION::RejectionReason::GRAPHICS_SESSION_STALE;
+        return std::nullopt;
+      }
+
+      if (candidate == StartupDecodeOverride::VULKAN)
+      {
+        if (!vulkanReady || !vulkanOffered)
+        {
+          lastAttemptRejection = vulkanOffered
+                                     ? KODI::VIDEO::SELECTION::RejectionReason::BACKEND_UNAVAILABLE
+                                     : KODI::VIDEO::SELECTION::RejectionReason::STREAM_REQUIREMENTS_UNSUPPORTED;
+          return std::nullopt;
+        }
+        auto& session = *ctx->m_vulkanDecodeSession;
+        session.selected = true;
+        if (!session.selectedFormatLogged)
+        {
+          CLog::Log(LOGINFO,
+                    "VIDEO-DECODE requested={} effective={} preferenceSource={} renderer=VULKAN "
+                    "formatSelected=VULKAN_VIDEO codec={} profile={}",
+                    decoderName(ctx->m_requestedPlaybackDecodePreference),
+                    decoderName(ctx->m_playbackDecodePreference),
+                    static_cast<int>(ctx->m_decodePreferenceSource), avctx->codec_id,
+                    avctx->profile);
+          session.selectedFormatLogged = true;
+        }
+        ctx->m_selectedDecoderBackend = candidate;
+        ctx->m_selectedDecoderPixelFormat = AV_PIX_FMT_VULKAN;
+        ctx->m_processInfo.SetVideoPixelFormat("vulkan");
+        ctx->m_processInfo.SetSwDeinterlacingMethods();
+        return AV_PIX_FMT_VULKAN;
+      }
+
+      if (candidate == StartupDecodeOverride::VAAPI)
+      {
+        if (!vaapiOffered || !vaapiRegistered)
+        {
+          lastAttemptRejection = vaapiOffered
+                                     ? KODI::VIDEO::SELECTION::RejectionReason::BACKEND_UNAVAILABLE
+                                     : KODI::VIDEO::SELECTION::RejectionReason::STREAM_REQUIREMENTS_UNSUPPORTED;
+          return std::nullopt;
+        }
+        IHardwareDecoder* decoder =
+            ctx->CreateHardwareAccelForFormat(integratedVaapiAccelId, AV_PIX_FMT_VAAPI);
+        if (!decoder)
+        {
+          lastAttemptRejection = KODI::VIDEO::SELECTION::RejectionReason::BACKEND_UNAVAILABLE;
+          CLog::Log(LOGDEBUG,
+                    "VIDEO-DECODE candidate=VAAPI outcome=REJECTED reason=DECODER_UNAVAILABLE "
+                    "codec={}",
+                    avctx->codec_id);
+          return std::nullopt;
+        }
+        if (!decoder->Open(avctx, ctx->m_pCodecContext, AV_PIX_FMT_VAAPI))
+        {
+          decoder->Release();
+          lastAttemptRejection = KODI::VIDEO::SELECTION::RejectionReason::QUALIFICATION_FAILED;
+          CLog::Log(LOGDEBUG,
+                    "VIDEO-DECODE candidate=VAAPI outcome=REJECTED "
+                    "reason=INITIALIZATION_FAILED codec={}",
+                    avctx->codec_id);
+          return std::nullopt;
+        }
+        retireVulkanSession();
+        ctx->SetHardware(decoder);
+        ctx->m_selectedDecoderBackend = candidate;
+        ctx->m_selectedDecoderPixelFormat = AV_PIX_FMT_VAAPI;
+        ctx->m_processInfo.SetVideoPixelFormat("vaapi");
+        CLog::Log(LOGINFO,
+                  "VIDEO-DECODE requested={} effective={} preferenceSource={} renderer={} "
+                  "formatSelected=VAAPI codec={} profile={}",
+                  decoderName(ctx->m_requestedPlaybackDecodePreference),
+                  decoderName(ctx->m_playbackDecodePreference),
+                  static_cast<int>(ctx->m_decodePreferenceSource),
+                  static_cast<int>(selection.renderer), avctx->codec_id, avctx->profile);
+        return AV_PIX_FMT_VAAPI;
+      }
+
+      if (candidate == StartupDecodeOverride::SOFTWARE && softwareOffered)
+      {
+        softwareFormats.emplace_back(AV_PIX_FMT_NONE);
+        const AVPixelFormat softwareFormat =
+            avcodec_default_get_format(avctx, softwareFormats.data());
+        if (softwareFormat == AV_PIX_FMT_NONE)
+        {
+          lastAttemptRejection = KODI::VIDEO::SELECTION::RejectionReason::STREAM_REQUIREMENTS_UNSUPPORTED;
+          return std::nullopt;
+        }
+        retireVulkanSession();
+        // Software has been selected successfully. Preserve an existing
+        // multithreaded software state, and turn the initial provisional
+        // hardware attempt into the established single-threaded software
+        // state. STATE_HW_FAILED is reserved for an actual hardware failure;
+        // GetPicture() uses it to request a decoder reopen.
+        if (ctx->m_decoderState == STATE_HW_SINGLE)
+          ctx->m_decoderState = STATE_SW_SINGLE;
+        ctx->m_selectedDecoderBackend = candidate;
+        ctx->m_selectedDecoderPixelFormat = softwareFormat;
+        const char* softwareName = av_get_pix_fmt_name(softwareFormat);
+        ctx->m_processInfo.SetVideoPixelFormat(softwareName ? softwareName : "");
+        ctx->m_processInfo.SetSwDeinterlacingMethods();
+        CLog::Log(LOGINFO,
+                  "VIDEO-DECODE requested={} effective={} preferenceSource={} renderer={} "
+                  "formatSelected=SOFTWARE format={} codec={} profile={}",
+                  decoderName(ctx->m_requestedPlaybackDecodePreference),
+                  decoderName(ctx->m_playbackDecodePreference),
+                  static_cast<int>(ctx->m_decodePreferenceSource),
+                  static_cast<int>(selection.renderer), softwareName ? softwareName : "unknown",
+                  avctx->codec_id, avctx->profile);
+        return softwareFormat;
+      }
+      lastAttemptRejection = KODI::VIDEO::SELECTION::RejectionReason::INVALID_BACKEND;
+      return std::nullopt;
+    };
+    const auto attempt = KODI::VIDEO::DECODE::TryDecoderCandidatesInPolicyOrder<AVPixelFormat>(
+        selection.orderedProvisionalCandidates, tryCandidate);
+    if (attempt)
+      return attempt->result;
+
+    ctx->m_processInfo.SetVideoPixelFormat("");
+    ctx->m_decoderState = STATE_HW_FAILED;
+    retireVulkanSession();
+    CLog::Log(ctx->m_playbackDecodePreference == StartupDecodeOverride::AUTO ? LOGDEBUG : LOGERROR,
+              "VIDEO-DECODE requested={} effective={} preferenceSource={} renderer={} "
+              "result=UNAVAILABLE reason={} codec={} profile={}",
+              decoderName(ctx->m_requestedPlaybackDecodePreference),
+              decoderName(ctx->m_playbackDecodePreference),
+              static_cast<int>(ctx->m_decodePreferenceSource), static_cast<int>(selection.renderer),
+              KODI::VIDEO::SELECTION::RejectionReasonName(lastAttemptRejection), avctx->codec_id,
+              avctx->profile);
+    return AV_PIX_FMT_NONE;
+  }
 
   const bool vulkanEligible = ctx->m_decoderState == STATE_HW_SINGLE &&
                               ctx->m_vulkanDecodeSession && ctx->m_vulkanDecodeSession->eligible;
@@ -673,6 +1045,172 @@ CDVDVideoCodecFFmpeg::CDVDVideoCodecFFmpeg(CProcessInfo& processInfo)
   m_decoderState = STATE_NONE;
 }
 
+bool CDVDVideoCodecFFmpeg::SetPlaybackDecoderSelection(
+    std::shared_ptr<const KODI::RENDERING::CGraphicsSessionAuthority> authority,
+    const KODI::RENDERING::GraphicsSessionIdentity& session,
+    StartupDecodeOverride requested,
+    StartupDecodeOverride effective,
+    KODI::VIDEO::SELECTION::PreferenceSource preferenceSource,
+    std::vector<StartupDecodeOverride> orderedBackends)
+{
+  if (!authority || !authority->IsCurrent(session))
+    return false;
+
+  const auto expected = KODI::VIDEO::SELECTION::ResolveDecoderBackendAttemptOrder(
+      session.Backend(), effective);
+  if (!expected.requestValid || !expected.requestCompatible ||
+      expected.orderedBackends != orderedBackends)
+    return false;
+
+  m_graphicsSessionAuthority = std::move(authority);
+  m_graphicsSession = session;
+  m_requestedPlaybackDecodePreference = requested;
+  m_playbackDecodePreference = effective;
+  m_decodePreferenceSource = preferenceSource;
+  m_decoderBackendOrder = std::move(orderedBackends);
+  m_integratedPlaybackSelection = true;
+  return true;
+}
+
+std::vector<std::string> CDVDVideoCodecFFmpeg::GetHardwareAccelIdsForFormat() const
+{
+  const auto selectionPath = m_integratedPlaybackSelection
+                                 ? VAAPI::DecoderSelectionPath::INTEGRATED_WAYLAND_PLAYBACK
+                                 : VAAPI::DecoderSelectionPath::INTEGRATED_WAYLAND_INSPECTION;
+  return VAAPI::FilterHardwareAccelIdsForSelectionPath(CDVDFactoryCodec::GetHWAccels(),
+                                                       selectionPath);
+}
+
+IHardwareDecoder* CDVDVideoCodecFFmpeg::CreateHardwareAccelForFormat(const std::string& id,
+                                                                     AVPixelFormat fmt)
+{
+  return CDVDFactoryCodec::CreateVideoCodecHWAccel(id, m_hints, m_processInfo, fmt);
+}
+
+AVPixelFormat CDVDVideoCodecFFmpegTestAccess::GetFormat(AVCodecContext* avctx,
+                                                        const AVPixelFormat* formats)
+{
+  return CDVDVideoCodecFFmpeg::GetFormat(avctx, formats);
+}
+
+void CDVDVideoCodecFFmpegTestAccess::SetVulkanDecodeSessionEligible(
+    CDVDVideoCodecFFmpeg& codec, bool eligible)
+{
+  if (!eligible)
+  {
+    codec.m_vulkanDecodeSession.reset();
+    return;
+  }
+  codec.m_vulkanDecodeSession = std::make_unique<VulkanDecodeSession>();
+  codec.m_vulkanDecodeSession->eligible = true;
+  codec.m_vulkanDecodeSession->h264ProfileStatusForTesting =
+      KODI::RENDERING::VULKAN::DECODE::VulkanH264ProfileStatus::QUALIFIED;
+}
+
+void CDVDVideoCodecFFmpegTestAccess::SetHints(CDVDVideoCodecFFmpeg& codec,
+                                             const CDVDStreamInfo& hints)
+{
+  codec.m_hints = hints;
+}
+
+void CDVDVideoCodecFFmpegTestAccess::SetPackedFelContributorReady(
+    CDVDVideoCodecFFmpeg& codec, bool ready)
+{
+  codec.m_secondaryContributorProductionEnabled = ready;
+}
+
+bool CDVDVideoCodecFFmpegTestAccess::AllocateOwnedCodecContext(CDVDVideoCodecFFmpeg& codec,
+                                                               const AVCodec* decoder)
+{
+  codec.m_pCodecContext = avcodec_alloc_context3(decoder);
+  return codec.m_pCodecContext != nullptr;
+}
+
+void CDVDVideoCodecFFmpegTestAccess::InstallCallback(AVCodecContext* avctx,
+                                                    CDVDVideoCodecFFmpeg& codec)
+{
+  avctx->opaque = static_cast<ICallbackHWAccel*>(&codec);
+  avctx->get_format = CDVDVideoCodecFFmpeg::GetFormat;
+}
+
+std::optional<StartupDecodeOverride> CDVDVideoCodecFFmpegTestAccess::SelectedBackend(
+    const CDVDVideoCodecFFmpeg& codec)
+{
+  return codec.m_selectedDecoderBackend;
+}
+
+AVPixelFormat CDVDVideoCodecFFmpegTestAccess::SelectedPixelFormat(
+    const CDVDVideoCodecFFmpeg& codec)
+{
+  return codec.m_selectedDecoderPixelFormat;
+}
+
+void CDVDVideoCodecFFmpegTestAccess::SetDecoderState(
+    CDVDVideoCodecFFmpeg& codec, DecoderStateForTesting state)
+{
+  switch (state)
+  {
+    case DecoderStateForTesting::NONE: codec.m_decoderState = STATE_NONE; break;
+    case DecoderStateForTesting::SW_SINGLE: codec.m_decoderState = STATE_SW_SINGLE; break;
+    case DecoderStateForTesting::HW_SINGLE: codec.m_decoderState = STATE_HW_SINGLE; break;
+    case DecoderStateForTesting::HW_FAILED: codec.m_decoderState = STATE_HW_FAILED; break;
+    case DecoderStateForTesting::SW_MULTI: codec.m_decoderState = STATE_SW_MULTI; break;
+  }
+}
+
+CDVDVideoCodecFFmpegTestAccess::DecoderStateForTesting
+CDVDVideoCodecFFmpegTestAccess::GetDecoderState(const CDVDVideoCodecFFmpeg& codec)
+{
+  switch (codec.m_decoderState)
+  {
+    case STATE_NONE: return DecoderStateForTesting::NONE;
+    case STATE_SW_SINGLE: return DecoderStateForTesting::SW_SINGLE;
+    case STATE_HW_SINGLE: return DecoderStateForTesting::HW_SINGLE;
+    case STATE_HW_FAILED: return DecoderStateForTesting::HW_FAILED;
+    case STATE_SW_MULTI: return DecoderStateForTesting::SW_MULTI;
+  }
+  return DecoderStateForTesting::NONE;
+}
+
+int CDVDVideoCodecFFmpegTestAccess::PrepareReceive(CDVDVideoCodecFFmpeg& codec, AVCodecID codecId)
+{
+  if (!codec.m_pCodecContext)
+    return AVERROR(EINVAL);
+  if (!codec.m_pDecodedFrame)
+    codec.m_pDecodedFrame = av_frame_alloc();
+  if (!codec.m_pDecodedFrame)
+    return AVERROR(ENOMEM);
+  const AVCodec* decoder = avcodec_find_decoder(codecId);
+  if (!decoder)
+    return AVERROR_DECODER_NOT_FOUND;
+  codec.m_pCodecContext->codec_id = codecId;
+  codec.m_pCodecContext->width = 1920;
+  codec.m_pCodecContext->height = 1080;
+  const int status = avcodec_open2(codec.m_pCodecContext, decoder, nullptr);
+  if (status < 0)
+    return status;
+  codec.m_startedInput = true;
+  return 0;
+}
+
+CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpegTestAccess::Receive(CDVDVideoCodecFFmpeg& codec)
+{
+  VideoPicture picture;
+  return codec.GetPicture(&picture);
+}
+
+bool CDVDVideoCodecFFmpegTestAccess::HasVulkanDecodeSession(
+    const CDVDVideoCodecFFmpeg& codec)
+{
+  return static_cast<bool>(codec.m_vulkanDecodeSession);
+}
+
+bool CDVDVideoCodecFFmpegTestAccess::VulkanDecodeSessionSelected(
+    const CDVDVideoCodecFFmpeg& codec)
+{
+  return codec.m_vulkanDecodeSession && codec.m_vulkanDecodeSession->selected;
+}
+
 CDVDVideoCodecFFmpeg::~CDVDVideoCodecFFmpeg()
 {
   Dispose();
@@ -717,6 +1255,8 @@ CDVDVideoCodecFFmpeg::ResolvePackedP7SecondaryProductionDecision(
 bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
 {
   const bool disableVulkanForThisOpen = std::exchange(m_disableVulkanForOpen, false);
+  m_selectedDecoderBackend.reset();
+  m_selectedDecoderPixelFormat = AV_PIX_FMT_NONE;
   m_vulkanDecodeSession.reset();
   if (hints.cryptoSession)
   {
@@ -727,8 +1267,29 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
   m_hints = hints;
   m_options = options;
   const auto appParams = CServiceBroker::GetAppParams();
-  const auto decodeOverride = appParams ? appParams->GetDecodeOverride()
-                                        : StartupDecodeOverride::AUTO;
+  const auto decodeOverride = m_integratedPlaybackSelection
+                                  ? m_playbackDecodePreference
+                                  : (appParams ? appParams->GetDecodeOverride()
+                                               : StartupDecodeOverride::AUTO);
+  if (m_integratedPlaybackSelection &&
+      (!m_graphicsSessionAuthority || !m_graphicsSession ||
+       !m_graphicsSessionAuthority->IsCurrent(*m_graphicsSession)))
+  {
+    CLog::Log(LOGERROR,
+              "VIDEO-DECODE open=result=REJECTED reason=GRAPHICS_SESSION_STALE codec={}",
+              hints.codec);
+    return false;
+  }
+  if (m_integratedPlaybackSelection &&
+      m_graphicsSession->Backend() == RenderBackend::OPENGL &&
+      decodeOverride == StartupDecodeOverride::VULKAN)
+  {
+    CLog::Log(LOGERROR,
+              "VIDEO-DECODE open=result=REJECTED renderer=OPENGL decoder=VULKAN_VIDEO "
+              "reason=RENDERER_DECODER_INCOMPATIBLE codec={}",
+              hints.codec);
+    return false;
+  }
   m_secondaryContributorProductionEnabled = false;
   const bool primaryOnly = IsPrimaryOnlyDecodeIntent(hints);
   m_diagnosticP7SoftwarePrimary = ShouldForcePackedP7SoftwarePrimary(
@@ -807,6 +1368,12 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
 #endif
 
   // setup threading model
+  // A directly selected HEVC software decoder has no hardware attempt to fail,
+  // so it cannot reach the normal STATE_HW_FAILED -> STATE_SW_MULTI reopen path.
+  // Configure the existing software-thread budget before avcodec_open2() instead.
+  // Keep codec-enforced software and other codecs on their established route;
+  // this correction only covers explicit HEVC software selection.
+  int requestedSoftwareThreads = 0;
   if (KODI::VIDEO::DECODE::RequiresExactHardwareCandidate(decodeOverride))
     m_decoderState = STATE_HW_SINGLE;
   else if (!forceSoftware)
@@ -824,6 +1391,14 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
       CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg - open frame threaded with {} threads",
                 num_threads);
     }
+  }
+  else if (decodeOverride == StartupDecodeOverride::SOFTWARE &&
+           hints.codec == AV_CODEC_ID_HEVC && !codecRequiresSoftware)
+  {
+    requestedSoftwareThreads = CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
+    requestedSoftwareThreads = std::clamp(requestedSoftwareThreads, 1, 16);
+    m_pCodecContext->thread_count = requestedSoftwareThreads;
+    m_decoderState = STATE_SW_MULTI;
   }
   else
     m_decoderState = STATE_SW_SINGLE;
@@ -862,6 +1437,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
   }
 
   if (!forceSoftware && KODI::VIDEO::DECODE::AllowsVulkanCandidate(decodeOverride) &&
+      (!m_integratedPlaybackSelection ||
+       m_graphicsSession->Backend() == RenderBackend::VULKAN) &&
       !disableVulkanForThisOpen && m_decoderState == STATE_HW_SINGLE)
   {
     using namespace KODI::RENDERING::VULKAN;
@@ -981,7 +1558,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
         Dispose();
         return false;
       }
-      CLog::Log(LOGWARNING,
+      CLog::Log(LOGDEBUG,
                 "VulkanDecode codec={} decoder open failed with Vulkan hwdevice; retrying existing "
                 "fallback path",
                 hints.codec);
@@ -993,6 +1570,13 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
     avcodec_free_context(&m_pCodecContext);
     return false;
   }
+
+  if (requestedSoftwareThreads > 0)
+    CLog::Log(LOGINFO,
+              "VIDEO-DECODE software-threading codec=HEVC configuredThreads={} "
+              "ffmpegThreadCount={} activeThreadType={} decoderState=SW_MULTI",
+              requestedSoftwareThreads, m_pCodecContext->thread_count,
+              m_pCodecContext->active_thread_type);
 
   m_pFrame = av_frame_alloc();
   if (!m_pFrame)
@@ -1095,6 +1679,15 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
     }
   }
   return true;
+}
+
+StartupDecodeOverride CDVDVideoCodecFFmpeg::GetPlaybackDecodePreference() const
+{
+  if (m_integratedPlaybackSelection)
+    return m_playbackDecodePreference;
+
+  const auto appParams = CServiceBroker::GetAppParams();
+  return appParams ? appParams->GetDecodeOverride() : StartupDecodeOverride::AUTO;
 }
 
 void CDVDVideoCodecFFmpeg::Dispose()
@@ -1904,9 +2497,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
 
   if (m_decoderState == STATE_HW_FAILED && !m_pHardware)
   {
-    const auto appParams = CServiceBroker::GetAppParams();
-    const auto decodeOverride = appParams ? appParams->GetDecodeOverride()
-                                          : StartupDecodeOverride::AUTO;
+    const auto decodeOverride = GetPlaybackDecodePreference();
     if (KODI::VIDEO::DECODE::ResolveHardwareNegotiationFailure(decodeOverride) ==
         KODI::VIDEO::DECODE::HardwareNegotiationFailureAction::TERMINAL)
     {
@@ -1985,8 +2576,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     CLog::Log(LOGERROR, "{} - avcodec_receive_frame returned failure", __FUNCTION__);
     if (m_vulkanDecodeSession && m_vulkanDecodeSession->selected)
     {
-      const auto appParams = CServiceBroker::GetAppParams();
-      if (appParams && appParams->GetDecodeOverride() == StartupDecodeOverride::VULKAN)
+      if (GetPlaybackDecodePreference() == StartupDecodeOverride::VULKAN)
       {
         CLog::Log(LOGERROR,
                   "VIDEO-DECODE requested=VULKAN forced=true result=FAILED reason=DECODED_FRAME_RECEIVE_FAILED codec={}",
@@ -2009,8 +2599,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
           m_vulkanDecodeSession->selected, static_cast<AVPixelFormat>(m_pDecodedFrame->format)) ==
           KODI::RENDERING::VULKAN::DECODE::VulkanDecodedFrameAction::REOPEN_WITH_FALLBACK)
   {
-    const auto appParams = CServiceBroker::GetAppParams();
-    if (appParams && appParams->GetDecodeOverride() == StartupDecodeOverride::VULKAN)
+    if (GetPlaybackDecodePreference() == StartupDecodeOverride::VULKAN)
     {
       CLog::Log(LOGERROR,
                 "VIDEO-DECODE requested=VULKAN forced=true result=FAILED reason=WRONG_DECODED_FORMAT codec={} format={}",
@@ -2725,9 +3314,7 @@ bool CDVDVideoCodecFFmpeg::RequestLowerResourceDecodeRoute() noexcept
   // CVideoPlayerVideo remains the sole owner of recovery replay,
   // decoder reopen, decoder-generation transition and presentation
   // recovery.
-  const auto appParams = CServiceBroker::GetAppParams();
-  if (appParams && KODI::VIDEO::DECODE::RequiresExactHardwareCandidate(
-                       appParams->GetDecodeOverride()))
+  if (KODI::VIDEO::DECODE::RequiresExactHardwareCandidate(GetPlaybackDecodePreference()))
     return false;
 
   if (m_decoderState == STATE_HW_FAILED)

@@ -39,7 +39,7 @@ public:
       const CVideoBuffer* buffer, const VideoSourceLayout& layout) const override;
   [[nodiscard]] VaapiDmaBufExportResult Export(CVideoBuffer& buffer,
                                                const VideoSourceLayout& layout,
-                                               const PresentationResourceLease& resource = {}) override;
+                                               const LibplaceboResourceIdentity& resource = {}) override;
 
 private:
   [[nodiscard]] uint64_t NextExportSequence();

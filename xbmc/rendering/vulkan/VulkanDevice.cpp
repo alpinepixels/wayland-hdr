@@ -116,9 +116,10 @@ void VulkanTerminalDeviceTeardownAuthority::Consume() noexcept
   m_result = VK_NOT_READY;
 }
 
-VulkanEnabledFeatureChain::VulkanEnabledFeatureChain(bool swapchainMaintenance1Enabled,
-                                                     VkVideoCodecOperationFlagsKHR videoCodecOperations,
-                                                     bool synchronization2Enabled) noexcept
+VulkanEnabledFeatureChain::VulkanEnabledFeatureChain(
+    bool swapchainMaintenance1Enabled,
+    VkVideoCodecOperationFlagsKHR videoCodecOperations,
+    bool synchronization2Enabled) noexcept
 {
   features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -157,7 +158,8 @@ VulkanDevice::VulkanDevice(VkInstance instance,
                            std::shared_ptr<const VulkanEnabledFeatureChain> enabledFeatures,
                            std::vector<VulkanDeviceQueueFamily> queueFamilies,
                            float timestampPeriod,
-                           uint32_t maxImageDimension2D) noexcept
+                           uint32_t maxImageDimension2D,
+                           VkPhysicalDeviceType physicalDeviceType) noexcept
   : m_instance(instance),
     m_physicalDevice(physicalDevice),
     m_device(device),
@@ -179,16 +181,15 @@ VulkanDevice::VulkanDevice(VkInstance instance,
                 queue = graphicsQueue;
               else if (index == 0 && family.familyIndex == presentFamily)
                 queue = presentQueue;
-              bindings.push_back(
-                  {{family.familyIndex, index}, queue, family.timestampValidBits});
+              bindings.push_back({{family.familyIndex, index}, queue, family.timestampValidBits});
             }
           if (bindings.empty())
           {
             bindings.push_back({{graphicsFamily, 0}, graphicsQueue});
             bindings.push_back({{presentFamily, 0}, presentQueue});
           }
-          return std::make_unique<VulkanQueueAuthority>(
-              identity, std::move(bindings), timestampPeriod);
+          return std::make_unique<VulkanQueueAuthority>(identity, std::move(bindings),
+                                                        timestampPeriod);
         }()),
     m_enabledExtensions(std::move(enabledExtensions)),
     m_enabledFeatures(enabledFeatures ? std::move(enabledFeatures)
@@ -196,6 +197,7 @@ VulkanDevice::VulkanDevice(VkInstance instance,
     m_queueFamilies(std::move(queueFamilies)),
     m_timelineSemaphoreMaxValueDifference(timelineSemaphoreMaxValueDifference),
     m_maxImageDimension2D(maxImageDimension2D),
+    m_physicalDeviceType(physicalDeviceType),
     m_apiVersion(apiVersion),
     m_dynamicRenderingCommands(dynamicRenderingCommands),
     m_waitIdle(waitIdle)
@@ -220,9 +222,8 @@ VulkanDevice::VulkanDevice(VkInstance instance,
   // vkReleaseSwapchainImagesKHR has its own entry point and is not a prerequisite for
   // present-fence tracking; target creation separately checks that procedure.
   m_capabilities.swapchainImageRelease = m_capabilities.swapchainMaintenance1;
-  m_capabilities.hdrMetadata =
-      std::find(m_enabledExtensions.begin(), m_enabledExtensions.end(), HdrMetadata) !=
-      m_enabledExtensions.end();
+  m_capabilities.hdrMetadata = std::find(m_enabledExtensions.begin(), m_enabledExtensions.end(),
+                                         HdrMetadata) != m_enabledExtensions.end();
 }
 
 VulkanDevice::~VulkanDevice()
@@ -247,6 +248,7 @@ VulkanDevice::VulkanDevice(VulkanDevice&& other) noexcept
     m_capabilities(other.m_capabilities),
     m_timelineSemaphoreMaxValueDifference(other.m_timelineSemaphoreMaxValueDifference),
     m_maxImageDimension2D(other.m_maxImageDimension2D),
+    m_physicalDeviceType(other.m_physicalDeviceType),
     m_apiVersion(other.m_apiVersion),
     m_dynamicRenderingCommands(other.m_dynamicRenderingCommands),
     m_waitIdle(other.m_waitIdle)
@@ -282,6 +284,7 @@ VulkanDevice& VulkanDevice::operator=(VulkanDevice&& other) noexcept
     m_capabilities = other.m_capabilities;
     m_timelineSemaphoreMaxValueDifference = other.m_timelineSemaphoreMaxValueDifference;
     m_maxImageDimension2D = other.m_maxImageDimension2D;
+    m_physicalDeviceType = other.m_physicalDeviceType;
     m_dynamicRenderingCommands = other.m_dynamicRenderingCommands;
     m_waitIdle = other.m_waitIdle;
     other.m_instance = VK_NULL_HANDLE;
@@ -640,7 +643,8 @@ VulkanDeviceResult CreateVulkanDevice(const VulkanDeviceNativeApi& api,
       timelineProperties.maxTimelineSemaphoreValueDifference, dynamicRenderingCommands,
       selected.apiVersion, api.waitIdle, std::move(enabledFeatureChain),
       std::move(createdQueueFamilies), deviceProperties.properties.limits.timestampPeriod,
-      deviceProperties.properties.limits.maxImageDimension2D);
+      deviceProperties.properties.limits.maxImageDimension2D,
+      deviceProperties.properties.deviceType);
   result.status = queues.status == VulkanQueueSelectionStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       ? VulkanDeviceStatus::SUCCESS_COMBINED_GRAPHICS_PRESENT
                       : VulkanDeviceStatus::SUCCESS_SPLIT_GRAPHICS_PRESENT;

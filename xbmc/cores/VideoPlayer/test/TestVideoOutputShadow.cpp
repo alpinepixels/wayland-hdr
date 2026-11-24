@@ -3316,6 +3316,85 @@ TEST(TestVideoOutputShadow, OwnerTerminalEventsSurviveCoordinatorInvalidation)
   }
 }
 
+TEST(TestVideoOutputShadow, UnarmedCandidateRetiresByCreationCorrelationAfterInvalidation)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  VideoOutputShadowObserver observer;
+  ASSERT_EQ(mailbox.Publish(NativeSdrCommand()), CurrentOutputMailboxResult::PUBLISHED);
+  const auto command = mailbox.Take();
+  ASSERT_TRUE(command);
+  const auto observed = observer.Observe(*command, mailbox.QualificationGeneration());
+  ASSERT_TRUE(observed.correlation);
+  ASSERT_EQ(observer.ReportMetadataOwnerReady(*observed.correlation, std::nullopt),
+            OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE);
+  ASSERT_EQ(observer.ReportGuiOwnerReady(*observed.correlation, std::nullopt),
+            OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET);
+
+  const OutputOwnerInstanceIdentity candidateOwner{3002};
+  ASSERT_EQ(observer.RegisterRuntimeOutputOwnersCandidate(*observed.correlation, candidateOwner),
+            OutputOwnerBindingStatus::BOUND);
+  const auto unarmed = observer.OwnerBindingsFor(*observed.correlation);
+  const auto candidateBinding = [&](OutputResourceKind kind)
+      -> std::optional<OutputOwnerResourceBinding>
+  {
+    const auto it = std::find_if(unarmed.begin(), unarmed.end(), [&](const auto& binding)
+    {
+      return binding.kind == kind && binding.ownerInstanceIdentity == candidateOwner &&
+             binding.requirement.HasToken();
+    });
+    return it == unarmed.end() ? std::nullopt : std::optional{*it};
+  };
+  const auto surface = candidateBinding(OutputResourceKind::SURFACE);
+  const auto target = candidateBinding(OutputResourceKind::RUNTIME_OUTPUT_TARGET);
+  ASSERT_TRUE(surface);
+  ASSERT_TRUE(target);
+  for (const auto& binding : {*surface, *target})
+  {
+    EXPECT_FALSE(binding.currentOwner.IsValid()) << "candidate was never armed";
+    EXPECT_EQ(binding.correlation, observed.correlation);
+    EXPECT_EQ(binding.creationOwnerInstanceIdentity, candidateOwner);
+    EXPECT_EQ(binding.ownerInstanceIdentity, candidateOwner);
+  }
+
+  // Revoke the pending coordinator without ever activating or promoting the candidate.
+  ASSERT_EQ(mailbox.Invalidate(), CurrentOutputMailboxResult::INVALIDATED);
+  const auto invalidation = mailbox.Take();
+  ASSERT_TRUE(invalidation);
+  EXPECT_EQ(observer.Observe(*invalidation, mailbox.QualificationGeneration()).classification,
+            VideoOutputShadowClassification::STALE_INVALIDATION);
+  EXPECT_FALSE(observer.Coordinator().GetPending());
+  EXPECT_FALSE(observer.Coordinator().GetActive());
+
+  for (const auto& binding : {*surface, *target})
+  {
+    const auto retiring = observer.OwnerBindingsFor(*observed.correlation);
+    const auto exact = std::find_if(retiring.begin(), retiring.end(), [&](const auto& entry)
+    {
+      return entry.kind == binding.kind && entry.requirement.token == binding.requirement.token;
+    });
+    ASSERT_NE(exact, retiring.end());
+    EXPECT_EQ(exact->lifecycle, OutputOwnerBindingLifecycle::RETIRING);
+
+    // The immutable creation correlation and exact token remain usable after invalidation.
+    const auto completed = observer.CompleteOwnerResourceRetirement(
+        observed.correlation->transitionGeneration, binding.kind, *binding.requirement.token,
+        OutputResourceCompletion::TERMINAL_SUCCESS);
+    EXPECT_EQ(completed.status,
+              OutputOwnerRetirementStatus::TERMINAL_AFTER_COORDINATOR_INVALIDATION);
+    EXPECT_EQ(observer.CompleteOwnerResourceRetirement(
+                  observed.correlation->transitionGeneration, binding.kind,
+                  *binding.requirement.token, OutputResourceCompletion::TERMINAL_SUCCESS).status,
+              OutputOwnerRetirementStatus::STALE)
+        << "exact retirement must be idempotent";
+  }
+  const auto terminal = observer.OwnerBindingsFor(*observed.correlation);
+  for (const auto& binding : terminal)
+  {
+    if (binding.ownerInstanceIdentity == candidateOwner && binding.requirement.HasToken())
+      EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::TERMINAL);
+  }
+}
+
 TEST(TestVideoOutputShadow, BaselineOwnerTerminalEventsSurviveCoordinatorInvalidation)
 {
   CurrentOutputAuthorizationMailbox mailbox;
@@ -3699,4 +3778,55 @@ TEST(TestVideoOutputShadow, AbandonedGuiOwnerRejectsDuplicateCandidateToken)
             OutputOwnerBindingLifecycle::PENDING);
   EXPECT_EQ(VideoOutputShadowTestAccess::BindingLifecycle(observer, 1),
             OutputOwnerBindingLifecycle::PENDING);
+}
+
+// C4-R3: a candidate already carries an immutable physical metadata owner.
+// A newer frame with the same semantic output must not overwrite that owner
+// merely because the producer's resource-generation number differs.
+TEST(TestVideoOutputShadow, CandidateOwnedMetadataFrameAdvanceRetainsExactOwner)
+{
+  using namespace KODI::VIDEO;
+  CurrentOutputAuthorizationCommand stable;
+  stable.authorization.owner = OutputAuthorizationOwner::PRESENTATION;
+  stable.authorization.identity = {12, 3, 17};
+  stable.candidatePreparationScope.emplace();
+  stable.candidateFrameAuthorization.emplace();
+  stable.candidatePreparationScope->runtimeCandidateOwner.value = 7;
+  stable.candidatePreparationScope->runtimeGeneration = 1;
+  stable.candidatePreparationScope->imageDescriptionResourceGeneration = 1;
+  stable.preparation.emplace();
+  stable.preparation->metadata.kind = OutputMetadataPreparationKind::PREPARED_RESOURCE;
+  stable.preparation->metadata.preparedResourceGeneration = 1;
+
+  auto next = stable;
+  next.authorization.identity.sequence = 4;
+  next.candidatePreparationScope.reset();
+  next.preparation->target.generation++;
+  next.preparation->metadata.preparedResourceGeneration = 4;
+  EXPECT_TRUE(IsCandidateMetadataResourceOnlyFrameAdvance(stable, next));
+  EXPECT_EQ(stable.preparation->metadata.preparedResourceGeneration, 1U);
+  EXPECT_EQ(next.preparation->metadata.preparedResourceGeneration, 4U);
+
+  auto changedMetadata = next;
+  changedMetadata.preparation->metadata.primaries = OutputColorPrimaries::BT709;
+  if (changedMetadata.preparation->metadata.primaries == stable.preparation->metadata.primaries)
+    changedMetadata.preparation->metadata.primaries = OutputColorPrimaries::BT2020;
+  EXPECT_FALSE(IsCandidateMetadataResourceOnlyFrameAdvance(stable, changedMetadata));
+
+  auto newTimeline = next;
+  ++newTimeline.authorization.identity.timelineGeneration;
+  EXPECT_FALSE(IsCandidateMetadataResourceOnlyFrameAdvance(stable, newTimeline));
+
+  auto newOwner = next;
+  newOwner.candidatePreparationScope = stable.candidatePreparationScope;
+  ++newOwner.candidatePreparationScope->runtimeCandidateOwner.value;
+  EXPECT_FALSE(IsCandidateMetadataResourceOnlyFrameAdvance(stable, newOwner));
+
+  auto unowned = stable;
+  unowned.candidatePreparationScope.reset();
+  EXPECT_FALSE(IsCandidateMetadataResourceOnlyFrameAdvance(unowned, next));
+
+  auto changedTarget = next;
+  changedTarget.preparation->target.allocationWidth++;
+  EXPECT_FALSE(IsCandidateMetadataResourceOnlyFrameAdvance(stable, changedTarget));
 }

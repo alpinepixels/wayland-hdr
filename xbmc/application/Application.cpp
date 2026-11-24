@@ -167,6 +167,11 @@
 #include "utils/RefreshPassBudget.h"
 #include "windowing/WinSystem.h"
 #include "windowing/WindowSystemFactory.h"
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO)
+#include "rendering/gl/RenderSystemGL.h"
+#include "rendering/vulkan/VulkanDevice.h"
+#include "windowing/wayland/WinSystemWaylandVulkan.h"
+#endif
 #if defined(TARGET_ANDROID)
 #include "platform/android/activity/XBMCApp.h"
 #endif
@@ -189,9 +194,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string_view>
 
@@ -258,6 +265,7 @@ CApplication::CApplication(void)
 
 CApplication::~CApplication(void)
 {
+  RetireGraphicsSessionAuthority();
   if (m_systemNeutralOutputCompletionLedger)
     m_systemNeutralOutputCompletionLedger->CancelPending();
   DeregisterComponent(typeid(CApplicationStackHelper));
@@ -267,6 +275,17 @@ CApplication::~CApplication(void)
   DeregisterComponent(typeid(CApplicationPlayer));
   DeregisterComponent(typeid(CApplicationPresentationPolicy));
   DeregisterComponent(typeid(CApplicationActionListeners));
+}
+
+void CApplication::RetireGraphicsSessionAuthority()
+{
+  if (!m_graphicsSessionAuthority)
+    return;
+
+  // Invalidate copied session identities before render-system/window-system teardown.
+  m_graphicsSessionAuthority->Retire();
+  CServiceBroker::UnregisterGraphicsSessionAuthority(m_graphicsSessionAuthority.get());
+  m_graphicsSessionAuthority.reset();
 }
 
 extern "C" void __stdcall init_emu_environ();
@@ -431,19 +450,58 @@ bool CApplication::CreateGUI()
   const auto appPower = GetComponent<CApplicationPowerHandling>();
   appPower->SetRenderGUI(true);
 
-  auto windowSystems = KODI::WINDOWING::CWindowSystemFactory::GetWindowSystems();
-
   const std::string& windowing = CServiceBroker::GetAppParams()->GetWindowing();
   const auto appParams = CServiceBroker::GetAppParams();
-  const auto rendererOverride = appParams->GetRendererOverride();
+  auto rendererOverride = appParams->GetRendererOverride();
   const auto decodeOverride = appParams->GetDecodeOverride();
   const auto guiOverride = appParams->GetGuiOverride();
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  std::string rendererPreferenceSource =
+      appParams->GetRendererCommandLineOverride() ? "COMMAND_LINE" : "DEFAULT";
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO)
+  {
+    const auto commandLinePreference = appParams->GetRendererCommandLineOverride();
+    std::optional<std::string_view> savedPreference;
+    const auto savedSetting = std::static_pointer_cast<CSettingString>(
+        settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND));
+    if (!commandLinePreference && savedSetting && !savedSetting->IsDefault())
+      savedPreference = savedSetting->GetValue();
+
+    const auto effective = ResolveStartupRendererPreference(commandLinePreference, savedPreference);
+    if (!effective.valid)
+    {
+      CLog::Log(LOGFATAL, "RENDERER-SELECTION effective preference is invalid source={} value={}",
+                effective.source == KODI::VIDEO::SELECTION::PreferenceSource::COMMAND_LINE
+                    ? "COMMAND_LINE"
+                    : "SAVED",
+                savedPreference.value_or("<invalid CLI value>"));
+      return false;
+    }
+    rendererOverride = effective.value;
+    switch (effective.source)
+    {
+      case KODI::VIDEO::SELECTION::PreferenceSource::COMMAND_LINE:
+        rendererPreferenceSource = "COMMAND_LINE";
+        break;
+      case KODI::VIDEO::SELECTION::PreferenceSource::SAVED:
+        rendererPreferenceSource = "SAVED";
+        break;
+      case KODI::VIDEO::SELECTION::PreferenceSource::DEFAULT:
+        rendererPreferenceSource = "DEFAULT";
+        break;
+      case KODI::VIDEO::SELECTION::PreferenceSource::STREAM_CONSTRAINT:
+        rendererPreferenceSource = "STREAM_CONSTRAINT";
+        break;
+    }
+  }
+#endif
+  bool sav_res = false;
   const auto rendererName = [](StartupRendererOverride value) -> const char*
   {
     switch (value)
     {
       case StartupRendererOverride::GL:
-        return "GL";
+        return "OPENGL";
       case StartupRendererOverride::VULKAN:
         return "VULKAN";
       default:
@@ -467,9 +525,534 @@ bool CApplication::CreateGUI()
   const char* guiName = guiOverride == StartupGuiOverride::SDR   ? "SDR"
                         : guiOverride == StartupGuiOverride::HDR ? "HDR"
                                                                  : "SAVED";
-  CLog::Log(LOGINFO, "STARTUP-OVERRIDE renderer={} decode={} gui={}",
-            rendererName(rendererOverride), decodeName(decodeOverride), guiName);
+  CLog::Log(LOGINFO, "STARTUP-OVERRIDE renderer={} rendererSource={} decode={} gui={}",
+            rendererName(rendererOverride), rendererPreferenceSource, decodeName(decodeOverride),
+            guiName);
 
+  const auto actualRenderer = [](CWinSystemBase* winSystem)
+  {
+    auto* renderSystem = winSystem ? winSystem->GetRenderSystem() : nullptr;
+    return renderSystem ? renderSystem->GetRenderBackend() : RenderBackend::UNKNOWN;
+  };
+  const auto backendName = [](RenderBackend backend)
+  {
+    switch (backend)
+    {
+      case RenderBackend::OPENGL:
+        return "OPENGL";
+      case RenderBackend::VULKAN:
+        return "VULKAN";
+      case RenderBackend::UNKNOWN:
+        return "UNKNOWN";
+    }
+    return "UNKNOWN";
+  };
+
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO)
+  using KODI::VIDEO::SELECTION::CapabilityState;
+  using KODI::VIDEO::SELECTION::RejectionReason;
+  const auto rejectionName = [](RejectionReason reason)
+  {
+    switch (reason)
+    {
+      case RejectionReason::NONE:
+        return "NONE";
+      case RejectionReason::UNKNOWN_QUALIFICATION:
+        return "UNKNOWN_QUALIFICATION";
+      case RejectionReason::BACKEND_NOT_COMPILED:
+        return "BACKEND_NOT_COMPILED";
+      case RejectionReason::BACKEND_UNAVAILABLE:
+        return "BACKEND_UNAVAILABLE";
+      case RejectionReason::QUALIFICATION_FAILED:
+        return "QUALIFICATION_FAILED";
+      case RejectionReason::BACKEND_IDENTITY_MISMATCH:
+        return "BACKEND_IDENTITY_MISMATCH";
+      case RejectionReason::SOFTWARE_RENDERING_ONLY:
+        return "SOFTWARE_RENDERING_ONLY";
+      case RejectionReason::RENDERER_DECODER_INCOMPATIBLE:
+        return "RENDERER_DECODER_INCOMPATIBLE";
+      case RejectionReason::STREAM_REQUIREMENTS_UNSUPPORTED:
+        return "STREAM_REQUIREMENTS_UNSUPPORTED";
+      case RejectionReason::RESOURCE_INCOMPATIBLE:
+        return "RESOURCE_INCOMPATIBLE";
+      case RejectionReason::PROCESSING_REQUIREMENTS_UNSUPPORTED:
+        return "PROCESSING_REQUIREMENTS_UNSUPPORTED";
+      case RejectionReason::TEMPORARY_RESOURCE_UNAVAILABLE:
+        return "TEMPORARY_RESOURCE_UNAVAILABLE";
+      case RejectionReason::DUPLICATE_CAPABILITY:
+        return "DUPLICATE_CAPABILITY";
+      case RejectionReason::INVALID_BACKEND:
+        return "INVALID_BACKEND";
+      case RejectionReason::INVALID_PREFERENCE:
+        return "INVALID_PREFERENCE";
+      case RejectionReason::RENDERER_NOT_RESOLVED:
+        return "RENDERER_NOT_RESOLVED";
+      case RejectionReason::GRAPHICS_SESSION_NOT_COMMITTED:
+        return "GRAPHICS_SESSION_NOT_COMMITTED";
+      case RejectionReason::GRAPHICS_SESSION_STALE:
+        return "GRAPHICS_SESSION_STALE";
+      case RejectionReason::NOT_REQUESTED:
+        return "NOT_REQUESTED";
+    }
+    return "UNKNOWN_QUALIFICATION";
+  };
+  const auto capabilityName = [](CapabilityState state)
+  {
+    switch (state)
+    {
+      case CapabilityState::UNKNOWN:
+        return "UNKNOWN";
+      case CapabilityState::NOT_REQUIRED:
+        return "NOT_REQUIRED";
+      case CapabilityState::SHARED_PATH_AVAILABLE:
+        return "SHARED_PATH_AVAILABLE";
+      case CapabilityState::PROVISIONAL_PRIMARY_PROCESSING_PENDING:
+        return "PROVISIONAL_PRIMARY_PROCESSING_PENDING";
+      case CapabilityState::NOT_COMPILED:
+        return "NOT_COMPILED";
+      case CapabilityState::UNAVAILABLE:
+        return "UNAVAILABLE";
+      case CapabilityState::UNQUALIFIED:
+        return "UNQUALIFIED";
+      case CapabilityState::BACKEND_IDENTITY_MISMATCH:
+        return "BACKEND_IDENTITY_MISMATCH";
+      case CapabilityState::SOFTWARE_IMPLEMENTATION:
+        return "SOFTWARE_IMPLEMENTATION";
+      case CapabilityState::RENDERER_INCOMPATIBLE:
+        return "RENDERER_INCOMPATIBLE";
+      case CapabilityState::STREAM_REQUIREMENTS_UNSUPPORTED:
+        return "STREAM_REQUIREMENTS_UNSUPPORTED";
+      case CapabilityState::RESOURCE_INCOMPATIBLE:
+        return "RESOURCE_INCOMPATIBLE";
+      case CapabilityState::PROCESSING_REQUIREMENTS_UNSUPPORTED:
+        return "PROCESSING_REQUIREMENTS_UNSUPPORTED";
+      case CapabilityState::TEMPORARILY_UNAVAILABLE:
+        return "TEMPORARILY_UNAVAILABLE";
+      case CapabilityState::QUALIFIED:
+        return "QUALIFIED";
+    }
+    return "UNKNOWN";
+  };
+
+  auto availableSystems = KODI::WINDOWING::CWindowSystemFactory::GetWindowSystems();
+  const std::vector<std::string> systemNames(availableSystems.begin(), availableSystems.end());
+  const auto windowSystemEnvironment = StartupWindowSystemEnvironment{
+      []
+      {
+        const char* display = std::getenv("WAYLAND_DISPLAY");
+        return display && *display != '\0';
+      }(),
+      []
+      {
+        const char* display = std::getenv("DISPLAY");
+        return display && *display != '\0';
+      }()};
+  const auto windowingSelection = ResolveStartupWindowSystems(
+      systemNames, windowSystemEnvironment, windowing);
+  const auto windowSystemRouteName = [](StartupWindowSystemRoute route)
+  {
+    switch (route)
+    {
+      case StartupWindowSystemRoute::WAYLAND:
+        return "WAYLAND";
+      case StartupWindowSystemRoute::X11:
+        return "X11";
+      case StartupWindowSystemRoute::GBM:
+        return "GBM";
+      case StartupWindowSystemRoute::UNKNOWN:
+        return "UNKNOWN";
+    }
+    return "UNKNOWN";
+  };
+  const auto windowSystemRejectionName = [](StartupWindowSystemRejection rejection)
+  {
+    switch (rejection)
+    {
+      case StartupWindowSystemRejection::NONE:
+        return "NONE";
+      case StartupWindowSystemRejection::FACTORY_UNAVAILABLE:
+        return "FACTORY_UNAVAILABLE";
+      case StartupWindowSystemRejection::SESSION_INCOMPATIBLE:
+        return "SESSION_INCOMPATIBLE";
+      case StartupWindowSystemRejection::UNSUPPORTED_WINDOW_SYSTEM:
+        return "UNSUPPORTED_WINDOW_SYSTEM";
+      case StartupWindowSystemRejection::NO_SUITABLE_WINDOW_SYSTEM:
+        return "NO_SUITABLE_WINDOW_SYSTEM";
+    }
+    return "UNSUPPORTED_WINDOW_SYSTEM";
+  };
+  if (!windowingSelection.IsUsable())
+  {
+    CLog::Log(LOGFATAL,
+              "WINDOWING-SELECTION route={} requested={} result=REJECTED reason={} "
+              "waylandAvailable={} x11Available={}",
+              windowSystemRouteName(windowingSelection.route),
+              windowing.empty() ? "AUTO" : windowing,
+              windowSystemRejectionName(windowingSelection.rejection),
+              windowSystemEnvironment.waylandDisplayAvailable,
+              windowSystemEnvironment.x11DisplayAvailable);
+    return false;
+  }
+  for (const auto& name : windowingSelection.eligibleWindowSystems)
+    CLog::Log(LOGINFO, "WINDOWING-SELECTION route={} requested={} candidate={} result=ELIGIBLE",
+              windowSystemRouteName(windowingSelection.route),
+              windowing.empty() ? "AUTO" : windowing, name);
+  if (!windowing.empty() && rendererOverride != StartupRendererOverride::AUTO)
+  {
+    const auto compatible = ResolveRendererWindowSystem(
+        rendererOverride, windowingSelection.eligibleWindowSystems, windowing);
+    if (!compatible.windowing)
+    {
+      CLog::Log(LOGFATAL,
+                "RENDERER-SELECTION requested={} source={} result=WINDOWING_CONFLICT reason={}",
+                rendererName(rendererOverride), rendererPreferenceSource, compatible.error);
+      return false;
+    }
+  }
+  const auto acceptsBackend = [](RenderBackend backend, CWinSystemBase& candidate)
+  {
+    auto* renderSystem = candidate.GetRenderSystem();
+    if (!renderSystem || renderSystem->GetRenderBackend() != backend)
+      return false;
+    // GLES has a distinct RenderSystem class but shares the historical OPENGL enum. The new
+    // preference is specifically desktop OpenGL/libplacebo.
+    return backend != RenderBackend::OPENGL || dynamic_cast<CRenderSystemGL*>(renderSystem);
+  };
+  std::vector<RendererStartupCandidate> candidates;
+  for (const auto& name : windowingSelection.eligibleWindowSystems)
+  {
+    for (const auto backend : {RenderBackend::VULKAN, RenderBackend::OPENGL})
+    {
+      auto candidate = KODI::WINDOWING::CWindowSystemFactory::CreateWindowSystem(
+          name, [backend, &acceptsBackend](CWinSystemBase& system)
+          { return acceptsBackend(backend, system); });
+      if (candidate)
+        candidates.push_back({name, backend});
+    }
+  }
+  for (const auto& candidate : candidates)
+    CLog::Log(LOGINFO,
+              "RENDERER-SELECTION candidate={} backend={} qualification=PROVISIONAL "
+              "reason=QUALIFICATION_PENDING",
+              candidate.windowingSystem, backendName(candidate.backend));
+
+  struct CandidateLifecycle
+  {
+    bool registered{false};
+    bool windowSystemInitializationAttempted{false};
+    bool windowCreationAttempted{false};
+    bool renderInitializationMayHaveStarted{false};
+    bool completionLedgerAttached{false};
+  } lifecycle;
+  std::string currentCandidate;
+  bool candidateSaveResolution = false;
+  const auto requestedResolution =
+      static_cast<RESOLUTION>(CDisplaySettings::GetInstance().GetDisplayResolution());
+
+  const auto configureCandidate = [&]()
+  {
+    bool saveResolution = false;
+    CDisplaySettings::GetInstance().SetCurrentResolution(requestedResolution);
+    CLog::Log(LOGINFO, "Checking resolution {}",
+              CDisplaySettings::GetInstance().GetCurrentResolution());
+    if (!CServiceBroker::GetWinSystem()->GetGfxContext().IsValidResolution(
+            CDisplaySettings::GetInstance().GetCurrentResolution()))
+    {
+      CLog::Log(LOGINFO, "Setting safe mode {}", RES_DESKTOP);
+      CDisplaySettings::GetInstance().SetCurrentResolution(RES_DESKTOP);
+      saveResolution = true;
+    }
+    CServiceBroker::GetWinSystem()->SetWindowResolution(
+        settings->GetInt(CSettings::SETTING_WINDOW_WIDTH),
+        settings->GetInt(CSettings::SETTING_WINDOW_HEIGHT));
+    if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_startFullScreen &&
+        CDisplaySettings::GetInstance().GetCurrentResolution() == RES_WINDOW)
+    {
+      CDisplaySettings::GetInstance().SetCurrentResolution(RES_DESKTOP);
+      saveResolution = true;
+    }
+    if (!CServiceBroker::GetWinSystem()->GetGfxContext().IsValidResolution(
+            CDisplaySettings::GetInstance().GetCurrentResolution()))
+    {
+      CLog::Log(LOGERROR,
+                "The screen resolution requested is not valid, resetting to a valid mode");
+      CDisplaySettings::GetInstance().SetCurrentResolution(RES_DESKTOP);
+      saveResolution = true;
+    }
+    return saveResolution;
+  };
+
+  const auto probe = [&](const RendererStartupCandidate& candidate)
+  {
+    currentCandidate = candidate.windowingSystem;
+    lifecycle = {};
+    CLog::Log(LOGINFO, "RENDERER-STARTUP candidate={} backend={} attempt=INITIALIZE",
+              candidate.windowingSystem, backendName(candidate.backend));
+    m_pWinSystem = KODI::WINDOWING::CWindowSystemFactory::CreateWindowSystem(
+        candidate.windowingSystem, [&candidate, &acceptsBackend](CWinSystemBase& system)
+        { return acceptsBackend(candidate.backend, system); });
+    if (!m_pWinSystem)
+    {
+      CLog::Log(LOGINFO,
+                "RENDERER-STARTUP candidate={} backend={} outcome=REJECTED "
+                "reason=WINDOW_SYSTEM_UNAVAILABLE",
+                candidate.windowingSystem, backendName(candidate.backend));
+      return RendererStartupProbeResult{CapabilityState::UNAVAILABLE, false, false};
+    }
+
+    CServiceBroker::RegisterWinSystem(m_pWinSystem.get());
+    lifecycle.registered = true;
+    lifecycle.windowSystemInitializationAttempted = true;
+    if (!m_pWinSystem->InitWindowSystem())
+    {
+      CLog::Log(LOGINFO,
+                "RENDERER-STARTUP candidate={} backend={} outcome=REJECTED "
+                "reason=WINDOW_SYSTEM_INITIALIZATION_FAILED",
+                candidate.windowingSystem, backendName(candidate.backend));
+      return RendererStartupProbeResult{CapabilityState::UNAVAILABLE, true, false};
+    }
+
+    // Keep the request available to Vulkan runtime construction, but defer saved-setting
+    // normalization until the selected candidate is known.
+    if (!ApplyGuiOutputModePreference(false, true))
+    {
+      CLog::Log(LOGERROR,
+                "RENDERER-STARTUP candidate={} outcome=TERMINAL_FAILURE "
+                "reason=GUI_OUTPUT_PREFERENCE_REJECTED",
+                candidate.windowingSystem);
+      return RendererStartupProbeResult{CapabilityState::UNAVAILABLE, true, true};
+    }
+    m_pWinSystem->SetSystemNeutralOutputCompletionLedger(m_systemNeutralOutputCompletionLedger);
+    lifecycle.completionLedgerAttached = true;
+
+    candidateSaveResolution = configureCandidate();
+    lifecycle.windowCreationAttempted = true;
+    lifecycle.renderInitializationMayHaveStarted = true;
+    if (!InitWindow(RES_INVALID, true))
+    {
+      CLog::Log(LOGINFO,
+                "RENDERER-STARTUP candidate={} backend={} outcome=REJECTED "
+                "reason=WINDOW_OR_RENDER_INITIALIZATION_FAILED",
+                candidate.windowingSystem, backendName(candidate.backend));
+      return RendererStartupProbeResult{CapabilityState::UNAVAILABLE, true, false};
+    }
+
+    auto* renderSystem = CServiceBroker::GetRenderSystem();
+    if (!renderSystem || renderSystem->GetRenderBackend() != candidate.backend)
+    {
+      CLog::Log(
+          LOGERROR,
+          "RENDERER-STARTUP candidate={} requestedBackend={} actualBackend={} "
+          "outcome=REJECTED reason=AUTHORITATIVE_BACKEND_MISMATCH",
+          candidate.windowingSystem, backendName(candidate.backend),
+          backendName(renderSystem ? renderSystem->GetRenderBackend() : RenderBackend::UNKNOWN));
+      return RendererStartupProbeResult{CapabilityState::BACKEND_IDENTITY_MISMATCH, true, false};
+    }
+
+    CapabilityState state = CapabilityState::UNKNOWN;
+    if (candidate.backend == RenderBackend::VULKAN)
+    {
+      auto* waylandVulkan =
+          dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan*>(m_pWinSystem.get());
+      auto* runtime = waylandVulkan ? waylandVulkan->RuntimeBundle() : nullptr;
+      const auto* foundation = runtime ? runtime->Foundation() : nullptr;
+      if (runtime && runtime->IsActive() && foundation && foundation->HasDevice())
+      {
+        switch (foundation->Device().PhysicalDeviceType())
+        {
+          case VK_PHYSICAL_DEVICE_TYPE_CPU:
+            state = CapabilityState::SOFTWARE_IMPLEMENTATION;
+            break;
+          case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+          case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+            state = CapabilityState::QUALIFIED;
+            break;
+          case VK_PHYSICAL_DEVICE_TYPE_OTHER:
+          case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+          default:
+            state = CapabilityState::UNQUALIFIED;
+            break;
+        }
+      }
+    }
+    else if (auto* gl = dynamic_cast<CRenderSystemGL*>(renderSystem))
+    {
+      state =
+          gl->GetRenderRenderer().empty() ? CapabilityState::UNKNOWN : CapabilityState::QUALIFIED;
+    }
+
+    CLog::Log(state == CapabilityState::QUALIFIED ? LOGINFO : LOGDEBUG,
+              "RENDERER-STARTUP candidate={} backend={} outcome={} qualification={}",
+              candidate.windowingSystem, backendName(candidate.backend),
+              state == CapabilityState::QUALIFIED ? "INITIALIZED" : "REJECTED",
+              capabilityName(state));
+    return RendererStartupProbeResult{state, state != CapabilityState::QUALIFIED, false};
+  };
+
+  const auto retire = [&](const RendererStartupCandidate& candidate)
+  {
+    if (!m_pWinSystem)
+      return true;
+    std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger> replacementLedger;
+    if (lifecycle.completionLedgerAttached)
+    {
+      try
+      {
+        // CancelPending() is terminal for this application-scoped ledger. Allocate its successor
+        // before revoking the old candidate so a successful retirement can hand a fresh ledger
+        // to the next renderer instance.
+        replacementLedger =
+            std::make_shared<KODI::VIDEO::SystemNeutralOutputCompletionLedger>();
+      }
+      catch (const std::bad_alloc&)
+      {
+        CLog::Log(LOGERROR,
+                  "RENDERER-STARTUP retirement failed candidate={} stage=LEDGER_REPLACEMENT",
+                  candidate.windowingSystem);
+        return false;
+      }
+    }
+    auto* const winSystem = m_pWinSystem.get();
+    auto* const renderSystem = winSystem->GetRenderSystem();
+    if (lifecycle.renderInitializationMayHaveStarted && renderSystem &&
+        !renderSystem->DestroyRenderSystem())
+    {
+      CLog::Log(LOGERROR, "RENDERER-STARTUP retirement failed candidate={} stage=RENDER_SYSTEM",
+                candidate.windowingSystem);
+      return false;
+    }
+    if (lifecycle.windowSystemInitializationAttempted &&
+        !winSystem->PrepareWindowSystemDestruction())
+    {
+      CLog::Log(LOGERROR, "RENDERER-STARTUP retirement failed candidate={} stage=PREPARE",
+                candidate.windowingSystem);
+      return false;
+    }
+    if (lifecycle.completionLedgerAttached)
+    {
+      if (m_systemNeutralOutputCompletionLedger)
+        m_systemNeutralOutputCompletionLedger->CancelPending();
+      winSystem->SetSystemNeutralOutputCompletionLedger({});
+      lifecycle.completionLedgerAttached = false;
+    }
+    if (lifecycle.windowCreationAttempted && !winSystem->DestroyWindow())
+    {
+      CLog::Log(LOGERROR, "RENDERER-STARTUP retirement failed candidate={} stage=WINDOW",
+                candidate.windowingSystem);
+      return false;
+    }
+    if (lifecycle.windowSystemInitializationAttempted && !winSystem->DestroyWindowSystem())
+    {
+      CLog::Log(LOGERROR, "RENDERER-STARTUP retirement failed candidate={} stage=WINDOW_SYSTEM",
+                candidate.windowingSystem);
+      return false;
+    }
+    if (replacementLedger)
+      m_systemNeutralOutputCompletionLedger = std::move(replacementLedger);
+    if (lifecycle.registered)
+      CServiceBroker::UnregisterWinSystem();
+    m_pWinSystem.reset();
+    lifecycle = {};
+    CLog::Log(LOGINFO, "RENDERER-STARTUP candidate={} retirement=COMPLETE",
+              candidate.windowingSystem);
+    return true;
+  };
+
+  const auto startup =
+      RunRendererStartupSelection(rendererOverride, std::move(candidates), probe, retire);
+  if (startup.status != RendererStartupExecutionStatus::SELECTED || !startup.activeBackend)
+  {
+    const auto reason = rejectionName(startup.selection.requestRejection);
+    if (startup.status == RendererStartupExecutionStatus::RETIREMENT_FAILED)
+      CLog::Log(LOGFATAL,
+                "RENDERER-SELECTION requested={} source={} result=RETIREMENT_FAILED candidate={}",
+                rendererName(rendererOverride), rendererPreferenceSource, currentCandidate);
+    else if (startup.status == RendererStartupExecutionStatus::TERMINAL_FAILURE)
+      CLog::Log(LOGFATAL,
+                "RENDERER-SELECTION requested={} source={} result=TERMINAL_FAILURE candidate={}",
+                rendererName(rendererOverride), rendererPreferenceSource, currentCandidate);
+    else
+      CLog::Log(LOGFATAL, "RENDERER-SELECTION requested={} source={} result=UNSATISFIED reason={}",
+                rendererName(rendererOverride), rendererPreferenceSource, reason);
+    return false;
+  }
+
+  const RenderBackend actual = actualRenderer(m_pWinSystem.get());
+  if (actual != *startup.activeBackend || currentCandidate != startup.activeWindowingSystem)
+  {
+    CLog::Log(LOGERROR,
+              "RENDERER-SELECTION commit rejected plannedBackend={} actualBackend={} "
+              "plannedWindowing={} activeCandidate={} actualWindowingName={} "
+              "reason=AUTHORITATIVE_IDENTITY_MISMATCH",
+              backendName(*startup.activeBackend), backendName(actual),
+              startup.activeWindowingSystem, currentCandidate, m_pWinSystem->GetName());
+    static_cast<void>(retire({startup.activeWindowingSystem, *startup.activeBackend}));
+    return false;
+  }
+  if (!ApplyGuiOutputModePreference(true))
+  {
+    CLog::Log(LOGFATAL,
+              "RENDERER-SELECTION selected={} but final GUI output preference was rejected",
+              backendName(actual));
+    static_cast<void>(retire({startup.activeWindowingSystem, *startup.activeBackend}));
+    return false;
+  }
+
+  auto graphicsSessionAuthority =
+      std::make_shared<KODI::RENDERING::CGraphicsSessionAuthority>();
+  const auto graphicsSessionCommit = CommitGraphicsSessionFromStartup(
+      *graphicsSessionAuthority, startup, actual, currentCandidate, m_pWinSystem->GetName());
+  if (graphicsSessionCommit != GraphicsSessionStartupCommitStatus::COMMITTED)
+  {
+    graphicsSessionAuthority->Retire();
+    CLog::Log(LOGFATAL,
+              "GRAPHICS-SESSION commit rejected status={} backend={} candidate={} actualName={}",
+              static_cast<int>(graphicsSessionCommit), backendName(actual), currentCandidate,
+              m_pWinSystem->GetName());
+    static_cast<void>(retire({startup.activeWindowingSystem, *startup.activeBackend}));
+    return false;
+  }
+  if (!CServiceBroker::RegisterGraphicsSessionAuthority(graphicsSessionAuthority))
+  {
+    graphicsSessionAuthority->Retire();
+    CLog::Log(LOGFATAL,
+              "GRAPHICS-SESSION publication rejected backend={} candidate={} "
+              "reason=AUTHORITY_ALREADY_REGISTERED",
+              backendName(actual), currentCandidate);
+    static_cast<void>(retire({startup.activeWindowingSystem, *startup.activeBackend}));
+    return false;
+  }
+  m_graphicsSessionAuthority = std::move(graphicsSessionAuthority);
+  CLog::Log(LOGINFO,
+            "GRAPHICS-SESSION committed backend={} windowSystem={} "
+            "executionContext=DEFERRED rendererGraph=NOT_CONFIGURED",
+            backendName(actual), m_pWinSystem->GetName());
+  sav_res = candidateSaveResolution;
+
+  for (const auto& decision : startup.selection.decisions)
+    CLog::Log(LOGINFO, "RENDERER-SELECTION decision backend={} eligible={} reason={}",
+              backendName(decision.backend), decision.eligible, rejectionName(decision.reason));
+  if (rendererOverride == StartupRendererOverride::AUTO && actual == RenderBackend::OPENGL)
+  {
+    RejectionReason fallbackReason = startup.selection.requestRejection;
+    const auto vulkanDecision = std::find_if(
+        startup.selection.decisions.begin(), startup.selection.decisions.end(),
+        [](const auto& decision) { return decision.backend == RenderBackend::VULKAN; });
+    if (vulkanDecision != startup.selection.decisions.end())
+      fallbackReason = vulkanDecision->reason;
+    CLog::Log(LOGINFO,
+              "RENDERER-SELECTION fallback requested={} selected={} reason={} candidate={}",
+              rendererName(rendererOverride), backendName(actual), rejectionName(fallbackReason),
+              startup.activeWindowingSystem);
+  }
+  CLog::Log(LOGINFO,
+            "RENDERER-SELECTION requested={} source={} result=ACTIVE backend={} "
+            "windowing={} windowSystemName={} "
+            "identitySource=GetRenderSystem-after-full-initialization",
+            rendererName(rendererOverride), rendererPreferenceSource, backendName(actual),
+            startup.activeWindowingSystem, m_pWinSystem->GetName());
+#else
+  auto windowSystems = KODI::WINDOWING::CWindowSystemFactory::GetWindowSystems();
   if (rendererOverride != StartupRendererOverride::AUTO)
   {
     const std::vector<std::string> available(windowSystems.begin(), windowSystems.end());
@@ -491,25 +1074,6 @@ bool CApplication::CreateGUI()
     return false;
   }
 
-  const auto actualRenderer = [](CWinSystemBase* winSystem)
-  {
-    auto* renderSystem = winSystem ? winSystem->GetRenderSystem() : nullptr;
-    return renderSystem ? renderSystem->GetRenderBackend() : RenderBackend::UNKNOWN;
-  };
-  const auto backendName = [](RenderBackend backend)
-  {
-    switch (backend)
-    {
-      case RenderBackend::OPENGL:
-        return "GL";
-      case RenderBackend::VULKAN:
-        return "VULKAN";
-      case RenderBackend::UNKNOWN:
-        return "UNKNOWN";
-    }
-    return "UNKNOWN";
-  };
-
   if (rendererOverride != StartupRendererOverride::AUTO)
   {
     const auto preInitValidation = ValidateRendererBackend(
@@ -521,12 +1085,6 @@ bool CApplication::CreateGUI()
                 rendererName(rendererOverride));
       return false;
     }
-    const auto selection = ResolveRendererWindowSystem(
-        rendererOverride, std::vector<std::string>(windowSystems.begin(), windowSystems.end()),
-        windowing);
-    CLog::Log(LOGINFO,
-              "RENDERER-SELECTION requested={} forced=true state=PENDING_VALIDATION windowing={}",
-              rendererName(rendererOverride), selection.windowing.value_or("unavailable"));
   }
 
   for (auto& windowSystem : windowSystems)
@@ -534,25 +1092,9 @@ bool CApplication::CreateGUI()
     CLog::Log(LOGDEBUG, "CApplication::{} - trying to init {} windowing system", __FUNCTION__,
               windowSystem);
     m_pWinSystem = KODI::WINDOWING::CWindowSystemFactory::CreateWindowSystem(windowSystem);
-
     if (!m_pWinSystem)
-    {
-      if (rendererOverride != StartupRendererOverride::AUTO)
-      {
-        CLog::Log(LOGFATAL,
-                  "RENDERER-SELECTION requested={} forced=true result=WINDOW_SYSTEM_UNAVAILABLE "
-                  "windowing={}",
-                  rendererName(rendererOverride), windowSystem);
-        return false;
-      }
       continue;
-    }
-
-    if (!windowing.empty() && windowing != windowSystem)
-      continue;
-
     CServiceBroker::RegisterWinSystem(m_pWinSystem.get());
-
     if (!m_pWinSystem->InitWindowSystem())
     {
       CLog::Log(LOGDEBUG, "CApplication::{} - unable to init {} windowing system", __FUNCTION__,
@@ -570,16 +1112,6 @@ bool CApplication::CreateGUI()
       }
       continue;
     }
-
-    if (rendererOverride == StartupRendererOverride::AUTO)
-    {
-      CLog::Log(LOGINFO, "CApplication::{} - using the {} windowing system", __FUNCTION__,
-                windowSystem);
-      CLog::Log(LOGINFO, "RENDERER-SELECTION requested=AUTO forced=false selected={}",
-                backendName(actualRenderer(m_pWinSystem.get())));
-      break;
-    }
-
     CLog::Log(LOGINFO, "CApplication::{} - using the {} windowing system", __FUNCTION__,
               windowSystem);
     break;
@@ -591,17 +1123,13 @@ bool CApplication::CreateGUI()
     CServiceBroker::UnregisterWinSystem();
     return false;
   }
-
   if (!ApplyGuiOutputModePreference())
   {
     CLog::Log(LOGFATAL, "GUI-OUTPUT startup preference could not be applied");
     return false;
   }
-
   m_pWinSystem->SetSystemNeutralOutputCompletionLedger(m_systemNeutralOutputCompletionLedger);
 
-  // Retrieve the matching resolution based on GUI settings
-  bool sav_res = false;
   CDisplaySettings::GetInstance().SetCurrentResolution(
       CDisplaySettings::GetInstance().GetDisplayResolution());
   CLog::Log(LOGINFO, "Checking resolution {}",
@@ -610,60 +1138,41 @@ bool CApplication::CreateGUI()
           CDisplaySettings::GetInstance().GetCurrentResolution()))
   {
     CLog::Log(LOGINFO, "Setting safe mode {}", RES_DESKTOP);
-    // defer saving resolution after window was created
     CDisplaySettings::GetInstance().SetCurrentResolution(RES_DESKTOP);
     sav_res = true;
   }
-
-  // update the window resolution
-  const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   CServiceBroker::GetWinSystem()->SetWindowResolution(
       settings->GetInt(CSettings::SETTING_WINDOW_WIDTH),
       settings->GetInt(CSettings::SETTING_WINDOW_HEIGHT));
-
   if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_startFullScreen &&
       CDisplaySettings::GetInstance().GetCurrentResolution() == RES_WINDOW)
   {
-    // defer saving resolution after window was created
     CDisplaySettings::GetInstance().SetCurrentResolution(RES_DESKTOP);
     sav_res = true;
   }
-
   if (!CServiceBroker::GetWinSystem()->GetGfxContext().IsValidResolution(
           CDisplaySettings::GetInstance().GetCurrentResolution()))
   {
-    // Oh uh - doesn't look good for starting in their wanted screenmode
     CLog::Log(LOGERROR, "The screen resolution requested is not valid, resetting to a valid mode");
     CDisplaySettings::GetInstance().SetCurrentResolution(RES_DESKTOP);
     sav_res = true;
   }
   if (!InitWindow())
-  {
     return false;
-  }
-
   if (rendererOverride != StartupRendererOverride::AUTO)
   {
-    const RenderBackend actual = actualRenderer(m_pWinSystem.get());
     const auto validation = ValidateRendererBackend(
-        rendererOverride, actual, RendererBackendIdentityPhase::RENDER_SYSTEM_INITIALIZED);
+        rendererOverride, actualRenderer(m_pWinSystem.get()),
+        RendererBackendIdentityPhase::RENDER_SYSTEM_INITIALIZED);
     if (validation != RendererBackendValidation::ACCEPTED)
     {
-      const char* result = validation == RendererBackendValidation::BACKEND_TYPE_MISMATCH
-                               ? "BACKEND_TYPE_MISMATCH"
-                               : "IDENTITY_UNAVAILABLE";
       CLog::Log(LOGFATAL,
-                "RENDERER-SELECTION requested={} forced=true selected={} result={} "
-                "source=GetRenderSystem-after-InitRenderSystem windowing={}",
-                rendererName(rendererOverride), backendName(actual), result,
-                m_pWinSystem->GetName());
+                "RENDERER-SELECTION requested={} forced=true result=BACKEND_IDENTITY_REJECTED",
+                rendererName(rendererOverride));
       return false;
     }
-    CLog::Log(LOGINFO,
-              "RENDERER-SELECTION requested={} forced=true selected={} result=ACCEPTED "
-              "source=GetRenderSystem-after-InitRenderSystem windowing={}",
-              rendererName(rendererOverride), backendName(actual), m_pWinSystem->GetName());
   }
+#endif
 
   // Set default screen saver mode
   auto screensaverModeSetting = std::static_pointer_cast<CSettingString>(
@@ -700,7 +1209,7 @@ bool CApplication::CreateGUI()
   return true;
 }
 
-bool CApplication::InitWindow(RESOLUTION res)
+bool CApplication::InitWindow(RESOLUTION res, bool rendererCandidate)
 {
   if (res == RES_INVALID)
     res = CDisplaySettings::GetInstance().GetCurrentResolution();
@@ -710,13 +1219,15 @@ bool CApplication::InitWindow(RESOLUTION res)
           CSysInfo::GetAppName(), bFullScreen,
           CDisplaySettings::GetInstance().GetResolutionInfo(res)))
   {
-    CLog::Log(LOGFATAL, "CApplication::Create: Unable to create window");
+    CLog::Log(rendererCandidate ? LOGDEBUG : LOGFATAL,
+              "CApplication::Create: Unable to create window");
     return false;
   }
 
   if (!CServiceBroker::GetRenderSystem()->InitRenderSystem())
   {
-    CLog::Log(LOGFATAL, "CApplication::Create: Unable to init rendering system");
+    CLog::Log(rendererCandidate ? LOGDEBUG : LOGFATAL,
+              "CApplication::Create: Unable to init rendering system");
     return false;
   }
   // set GUI res and force the clear of the screen
@@ -2537,6 +3048,9 @@ bool CApplication::Cleanup()
     const auto appPower = GetComponent<CApplicationPowerHandling>();
     appPower->m_globalScreensaverInhibitor.Release();
     appPower->m_screensaverInhibitor.Release();
+
+    // Revoke the running-session identity before dependent graphics resources are retired.
+    RetireGraphicsSessionAuthority();
 
     // GUI windows own graphics resources. Complete their destruction,
     // including windows queued for deferred deletion, before tearing down

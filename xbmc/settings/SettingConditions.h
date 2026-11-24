@@ -13,6 +13,9 @@
 #include <set>
 #include <string>
 
+//! Shared platform and session-authority check for the integrated Linux/Wayland renderer path.
+[[nodiscard]] bool IsIntegratedWaylandRenderingSession();
+
 class CProfile;
 class CProfileManager;
 

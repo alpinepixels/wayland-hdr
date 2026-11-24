@@ -8,6 +8,9 @@
 
 #include "RenderFactory.h"
 
+#include "ServiceBroker.h"
+#include "rendering/GraphicsSessionAuthority.h"
+
 #include <mutex>
 
 
@@ -17,6 +20,42 @@ namespace
 {
 constexpr std::string_view DEFAULT_RENDERER_ID{"default"};
 constexpr std::string_view STANDALONE_LIBPLACEBO_RENDERER_ID{"standalone-libplacebo"};
+constexpr std::string_view NATIVE_VULKAN_RENDERER_ID{"vulkan-native"};
+
+std::optional<std::string_view> CommittedRendererId()
+{
+  const auto authority = CServiceBroker::GetGraphicsSessionAuthority();
+  if (!authority)
+    return std::nullopt;
+
+  const auto session = authority->Snapshot();
+  if (!session || !session->IsActive() || !authority->IsCurrent(*session))
+    return std::string_view{};
+
+  switch (session->Backend())
+  {
+    case RenderBackend::OPENGL:
+      return STANDALONE_LIBPLACEBO_RENDERER_ID;
+    case RenderBackend::VULKAN:
+      return NATIVE_VULKAN_RENDERER_ID;
+    case RenderBackend::UNKNOWN:
+      return std::string_view{};
+  }
+  return std::string_view{};
+}
+
+bool HasUsableCreationContext(std::string_view rendererId,
+                              const RendererCreationContext& context)
+{
+  if (rendererId == NATIVE_VULKAN_RENDERER_ID)
+  {
+    return context.vulkanVideoGraph && context.vulkanVideoRuntimeValid &&
+           context.vulkanVideoRuntimeValid->load(std::memory_order_acquire);
+  }
+
+  return rendererId == STANDALONE_LIBPLACEBO_RENDERER_ID && !context.vulkanVideoGraph &&
+         !context.vulkanVideoRuntimeValid && !context.vulkanRuntimeExecutionAuthority;
+}
 } // unnamed namespace
 
 CCriticalSection renderSection;
@@ -98,6 +137,10 @@ std::string_view VIDEOPLAYER::ToString(RendererFactorySelectionOrigin origin)
 
 CBaseRenderer* CRendererFactory::CreateRenderer(const std::string& id, CVideoBuffer* buffer)
 {
+  const auto committed = CommittedRendererId();
+  if (committed && (*committed == std::string_view{} || id != *committed))
+    return nullptr;
+
   std::unique_lock lock(renderSection);
 
   auto it = m_renderers.find(id);
@@ -113,6 +156,11 @@ CBaseRenderer* CRendererFactory::CreateRenderer(const std::string& id,
                                                 CVideoBuffer* buffer,
                                                 const RendererCreationContext& context)
 {
+  const auto committed = CommittedRendererId();
+  if (committed && (*committed == std::string_view{} || id != *committed ||
+                    !HasUsableCreationContext(*committed, context)))
+    return nullptr;
+
   std::unique_lock lock(renderSection);
   if (const auto it = m_contextRenderers.find(id); it != m_contextRenderers.end())
     return it->second(buffer, context);
@@ -128,6 +176,19 @@ CBaseRenderer* CRendererFactory::CreateRenderer(
 {
   if (selectedRendererId)
     selectedRendererId->clear();
+
+  if (const auto committed = CommittedRendererId())
+  {
+    // The Vulkan renderer requires its exact runtime graph context. This overload carries none,
+    // so fail closed instead of choosing OpenGL or a legacy default renderer.
+    if (*committed != STANDALONE_LIBPLACEBO_RENDERER_ID)
+      return nullptr;
+    const std::string rendererId{*committed};
+    CBaseRenderer* renderer = CreateRenderer(rendererId, buffer);
+    if (renderer && selectedRendererId)
+      *selectedRendererId = rendererId;
+    return renderer;
+  }
 
   if (selection.selection == RendererFactorySelection::STANDALONE_LIBPLACEBO)
   {
@@ -192,6 +253,20 @@ CBaseRenderer* CRendererFactory::CreateRenderer(
 {
   if (selectedRendererId)
     selectedRendererId->clear();
+
+  // Once the application has committed its graphics session, renderer factory registration
+  // order and historical render-method settings no longer choose the video renderer. The
+  // actual graphics backend owns the exact libplacebo implementation for this session.
+  if (const auto committed = CommittedRendererId())
+  {
+    if (*committed == std::string_view{} || !HasUsableCreationContext(*committed, context))
+      return nullptr;
+    const std::string rendererId{*committed};
+    CBaseRenderer* renderer = CreateRenderer(rendererId, buffer, context);
+    if (renderer && selectedRendererId)
+      *selectedRendererId = rendererId;
+    return renderer;
+  }
 
   if (context.vulkanVideoGraph)
   {

@@ -1,4 +1,5 @@
 #include "../VulkanNativeOutputPolicy.h"
+#include "../VulkanRuntimeFrameCoordinator.h"
 #include "VulkanNativeRuntimeTestUtilities.h"
 #include "VulkanNativeGraphTestFixture.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
@@ -7,6 +8,31 @@
 #include <gtest/gtest.h>
 
 using namespace KODI::RENDERING::VULKAN;
+
+TEST(VulkanNativeOutputPolicyTest, SealedCandidateCompositionCannotAdmitAnotherFrame)
+{
+  const VideoPictureIdentity sealed{12, 12, 17};
+  EXPECT_TRUE(CanAdmitCandidateVideoSourceAfterSealing(std::nullopt, sealed));
+  EXPECT_TRUE(CanAdmitCandidateVideoSourceAfterSealing(sealed, sealed));
+  EXPECT_TRUE(CanAdmitCandidateVideoSourceAfterSealing(sealed, std::nullopt));
+  EXPECT_FALSE(CanAdmitCandidateVideoSourceAfterSealing(sealed, VideoPictureIdentity{12, 13, 17}));
+  EXPECT_FALSE(CanAdmitCandidateVideoSourceAfterSealing(sealed, VideoPictureIdentity{13, 12, 17}));
+  EXPECT_FALSE(CanAdmitCandidateVideoSourceAfterSealing(sealed, VideoPictureIdentity{12, 12, 18}));
+}
+
+TEST(VulkanNativeOutputPolicyTest, SealedVideoFrameCanOnlyBeOvertakenOnSameTimeline)
+{
+  const VideoPictureIdentity sealed{12, 5, 17};
+  EXPECT_FALSE(IsSealedCandidateVideoFrameOvertaken(sealed, sealed));
+  EXPECT_FALSE(IsSealedCandidateVideoFrameOvertaken(sealed, VideoPictureIdentity{12, 4, 17}));
+  EXPECT_TRUE(IsSealedCandidateVideoFrameOvertaken(sealed, VideoPictureIdentity{12, 7, 17}));
+  // Epoch and timeline changes are not evidence that this particular T was overtaken;
+  // they require their own existing reset/requalification path.
+  EXPECT_FALSE(IsSealedCandidateVideoFrameOvertaken(sealed, VideoPictureIdentity{13, 7, 17}));
+  EXPECT_FALSE(IsSealedCandidateVideoFrameOvertaken(sealed, VideoPictureIdentity{12, 7, 18}));
+  EXPECT_FALSE(IsSealedCandidateVideoFrameOvertaken(VideoPictureIdentity{}, sealed));
+  EXPECT_FALSE(IsSealedCandidateVideoFrameOvertaken(sealed, VideoPictureIdentity{}));
+}
 
 TEST(VulkanNativeOutputPolicyTest, DefaultsToSystemNeutralSdr)
 {
@@ -425,6 +451,23 @@ TEST(VulkanNativeOutputPolicyTest,
   const VulkanVideoOutputCandidatePreparation candidate{
       scope, preparation, correlation, frameAuthorization, intent.sourceIdentity};
   ASSERT_TRUE(candidate.IsValid());
+
+  // C4-R3 physical flight: a newer scope and a completed output can both be
+  // individually valid while the composed picture differs from the frame
+  // authorized for that candidate. Pre-quiescence admission must use the full
+  // sealed tuple validator, not only the independent authority/owner checks.
+  auto divergentComposition = candidate;
+  ++divergentComposition.scope.sourceIdentity.sequence;
+  divergentComposition.composedVideoSourceIdentity.sequence += 2;
+  ASSERT_TRUE(divergentComposition.scope.IsValid());
+  ASSERT_TRUE(divergentComposition.frameAuthorization->IsValid());
+  EXPECT_FALSE(divergentComposition.IsValid());
+  auto sameComposition = divergentComposition;
+  sameComposition.composedVideoSourceIdentity =
+      sameComposition.frameAuthorization->frameIdentity;
+  EXPECT_TRUE(sameComposition.IsValid())
+      << "a newer candidate scope may still qualify an exact earlier composed frame";
+
   const VulkanVideoOutputActivationAuthority authority{intent, candidate};
   EXPECT_TRUE(authority.IsValid());
 

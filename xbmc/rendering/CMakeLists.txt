@@ -1,7 +1,9 @@
-set(SOURCES RenderSystem.cpp)
+set(SOURCES RenderSystem.cpp
+            GraphicsSessionAuthority.cpp)
 
 set(HEADERS RenderSystem.h
-            RenderSystemTypes.h)
+            RenderSystemTypes.h
+            GraphicsSessionAuthority.h)
 
 if(TARGET ${APP_NAME_LC}::OpenGl OR TARGET ${APP_NAME_LC}::OpenGLES)
   list(APPEND SOURCES GLExtensions.cpp

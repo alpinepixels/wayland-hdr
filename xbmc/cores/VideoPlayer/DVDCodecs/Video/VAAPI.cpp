@@ -699,9 +699,10 @@ std::string CCapabilities::ToString() const
   return out;
 }
 
-CDecoder::CDecoder(CProcessInfo& processInfo) :
+CDecoder::CDecoder(CProcessInfo& processInfo, DecoderSelectionPath selectionPath) :
   m_vaapiOutput(*this, &m_inMsgEvent),
-  m_processInfo(processInfo)
+  m_processInfo(processInfo),
+  m_selectionPath(selectionPath)
 {
   m_vaapiConfig.videoSurfaces = &m_videoSurfaces;
 
@@ -710,6 +711,8 @@ CDecoder::CDecoder(CProcessInfo& processInfo) :
   m_vaapiConfig.context = 0;
   m_vaapiConfig.configId = VA_INVALID_ID;
   m_vaapiConfig.processInfo = &m_processInfo;
+  m_vaapiConfig.integratedPlaybackSelection =
+      m_selectionPath == DecoderSelectionPath::INTEGRATED_WAYLAND_PLAYBACK;
   m_getBufferError = 0;
 }
 
@@ -723,41 +726,49 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
   if (!m_capFormats.Supports(AV_PIX_FMT_NV12))
     return false;
 
-  // check if user wants to decode this format with VAAPI
-  std::map<AVCodecID, std::string> settings_map = {
-      {AV_CODEC_ID_H263, SETTING_VIDEOPLAYER_USEVAAPIMPEG4},
-      {AV_CODEC_ID_MPEG4, SETTING_VIDEOPLAYER_USEVAAPIMPEG4},
-      {AV_CODEC_ID_WMV3, SETTING_VIDEOPLAYER_USEVAAPIVC1},
-      {AV_CODEC_ID_VC1, SETTING_VIDEOPLAYER_USEVAAPIVC1},
-      {AV_CODEC_ID_MPEG2VIDEO, SETTING_VIDEOPLAYER_USEVAAPIMPEG2},
-      {AV_CODEC_ID_VP8, SETTING_VIDEOPLAYER_USEVAAPIVP8},
-      {AV_CODEC_ID_VP9, SETTING_VIDEOPLAYER_USEVAAPIVP9},
-      {AV_CODEC_ID_HEVC, SETTING_VIDEOPLAYER_USEVAAPIHEVC},
-      {AV_CODEC_ID_AV1, SETTING_VIDEOPLAYER_USEVAAPIAV1},
-      {AV_CODEC_ID_H264, SETTING_VIDEOPLAYER_USEVAAPIAVC},
-  };
-
-  auto entry = settings_map.find(avctx->codec_id);
-  if (entry != settings_map.end())
+  // The integrated Wayland factory enters through CreateIntegrated after C4 has selected VAAPI
+  // from the committed renderer's policy order. Saved legacy toggles and setting visibility must
+  // not veto that explicit candidate; the VA profile/device/format checks below remain active.
+  if (UsesLegacyDecoderPreferences(m_selectionPath))
   {
-    auto settingsComponent = CServiceBroker::GetSettingsComponent();
-    if (!settingsComponent)
-      return false;
+    // check if user wants to decode this format with VAAPI
+    const std::map<AVCodecID, std::string> settings_map = {
+        {AV_CODEC_ID_H263, SETTING_VIDEOPLAYER_USEVAAPIMPEG4},
+        {AV_CODEC_ID_MPEG4, SETTING_VIDEOPLAYER_USEVAAPIMPEG4},
+        {AV_CODEC_ID_WMV3, SETTING_VIDEOPLAYER_USEVAAPIVC1},
+        {AV_CODEC_ID_VC1, SETTING_VIDEOPLAYER_USEVAAPIVC1},
+        {AV_CODEC_ID_MPEG2VIDEO, SETTING_VIDEOPLAYER_USEVAAPIMPEG2},
+        {AV_CODEC_ID_VP8, SETTING_VIDEOPLAYER_USEVAAPIVP8},
+        {AV_CODEC_ID_VP9, SETTING_VIDEOPLAYER_USEVAAPIVP9},
+        {AV_CODEC_ID_HEVC, SETTING_VIDEOPLAYER_USEVAAPIHEVC},
+        {AV_CODEC_ID_AV1, SETTING_VIDEOPLAYER_USEVAAPIAV1},
+        {AV_CODEC_ID_H264, SETTING_VIDEOPLAYER_USEVAAPIAVC},
+    };
 
-    auto settings = settingsComponent->GetSettings();
-    if (!settings)
-      return false;
-
-    auto setting = settings->GetSetting(entry->second);
-    if (!setting)
+    const auto entry = settings_map.find(avctx->codec_id);
+    if (entry != settings_map.end())
     {
-      CLog::Log(LOGERROR, "Failed to load setting for: {}", entry->second);
-      return false;
-    }
+      auto settingsComponent = CServiceBroker::GetSettingsComponent();
+      if (!settingsComponent)
+        return false;
 
-    bool enabled = settings->GetBool(entry->second) && setting->IsVisible();
-    if (!enabled)
-      return false;
+      auto settings = settingsComponent->GetSettings();
+      if (!settings)
+        return false;
+
+      auto setting = settings->GetSetting(entry->second);
+      if (!setting)
+      {
+        CLog::Log(LOGERROR, "Failed to load setting for: {}", entry->second);
+        return false;
+      }
+
+      const bool settingVisible =
+          m_selectionPath == DecoderSelectionPath::LEGACY_PLATFORM ? setting->IsVisible() : true;
+      if (!IsAllowedByLegacyPreferences(m_selectionPath, true,
+                                        settings->GetBool(entry->second), settingVisible))
+        return false;
+    }
   }
 
   CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI - open decoder");
@@ -1632,53 +1643,90 @@ void CDecoder::ReturnRenderPicture(CVaapiRenderPicture *renderPic)
   m_vaapiOutput.m_dataPort.SendOutMessage(COutputDataProtocol::RETURNPIC, &renderPic, sizeof(renderPic));
 }
 
-IHardwareDecoder* CDecoder::Create(CDVDStreamInfo &hint, CProcessInfo &processInfo, AVPixelFormat fmt)
+IHardwareDecoder* CDecoder::Create(CDVDStreamInfo& /*hint*/,
+                                   CProcessInfo& processInfo,
+                                   AVPixelFormat fmt)
 {
-  // https://github.com/FFmpeg/FFmpeg/blob/56450a0ee4fdda160f4039fc2ae33edfd27765c9/doc/APIchanges#L18-L26
-  if (fmt == AV_PIX_FMT_VAAPI &&
-      CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(SETTING_VIDEOPLAYER_USEVAAPI))
-    return new VAAPI::CDecoder(processInfo);
+  return CreateWithSelectionPath(processInfo, fmt, DecoderSelectionPath::LEGACY_PLATFORM);
+}
+
+IHardwareDecoder* CDecoder::CreateIntegrated(CDVDStreamInfo& /*hint*/,
+                                             CProcessInfo& processInfo,
+                                             AVPixelFormat fmt)
+{
+  if (fmt == AV_PIX_FMT_VAAPI)
+    return new VAAPI::CDecoder(processInfo, DecoderSelectionPath::INTEGRATED_WAYLAND_PLAYBACK);
 
   return nullptr;
 }
 
-void CDecoder::Register(IVaapiWinSystem* winSystem, bool /*deepColor*/)
+IHardwareDecoder* CDecoder::CreateInspection(CDVDStreamInfo& /*hint*/,
+                                             CProcessInfo& processInfo,
+                                             AVPixelFormat fmt)
+{
+  return CreateWithSelectionPath(processInfo, fmt,
+                                 DecoderSelectionPath::INTEGRATED_WAYLAND_INSPECTION);
+}
+
+IHardwareDecoder* CDecoder::CreateWithSelectionPath(CProcessInfo& processInfo,
+                                                    AVPixelFormat fmt,
+                                                    DecoderSelectionPath selectionPath)
+{
+  if (fmt != AV_PIX_FMT_VAAPI)
+    return nullptr;
+
+  if (selectionPath != DecoderSelectionPath::INTEGRATED_WAYLAND_PLAYBACK)
+  {
+    const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+    const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+    if (!settings || !settings->GetBool(SETTING_VIDEOPLAYER_USEVAAPI))
+      return nullptr;
+  }
+
+  return new VAAPI::CDecoder(processInfo, selectionPath);
+}
+
+void CDecoder::Register(IVaapiWinSystem* winSystem,
+                        bool /*deepColor*/,
+                        DecoderSelectionPath selectionPath)
 {
   m_pWinSystem = winSystem;
+
+  auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+  const bool showLegacySettings = ShouldExposeLegacySettings(selectionPath);
+  if (settings)
+  {
+    constexpr std::array<const char*, 10> vaapiSettings = {
+        SETTING_VIDEOPLAYER_USEVAAPI,     SETTING_VIDEOPLAYER_USEVAAPIMPEG4,
+        SETTING_VIDEOPLAYER_USEVAAPIVC1,  SETTING_VIDEOPLAYER_USEVAAPIMPEG2,
+        SETTING_VIDEOPLAYER_USEVAAPIVP8,  SETTING_VIDEOPLAYER_USEVAAPIVP9,
+        SETTING_VIDEOPLAYER_USEVAAPIHEVC, SETTING_VIDEOPLAYER_PREFERVAAPIRENDER,
+        SETTING_VIDEOPLAYER_USEVAAPIAV1,  SETTING_VIDEOPLAYER_USEVAAPIAVC};
+    for (const auto id : vaapiSettings)
+    {
+      if (auto setting = settings->GetSetting(id))
+        setting->SetVisible(showLegacySettings);
+    }
+  }
 
   CVaapiConfig config;
   if (!CVAAPIContext::EnsureContext(&config.context, nullptr))
     return;
 
-  CDVDFactoryCodec::RegisterHWAccel("vaapi", CDecoder::Create);
-  config.context->Release(nullptr);
-
-  auto settingsComponent = CServiceBroker::GetSettingsComponent();
-  if (!settingsComponent)
-    return;
-
-  auto settings = settingsComponent->GetSettings();
-  if (!settings)
-    return;
-
-  constexpr std::array<const char*, 10> vaapiSettings = {
-      SETTING_VIDEOPLAYER_USEVAAPI,     SETTING_VIDEOPLAYER_USEVAAPIMPEG4,
-      SETTING_VIDEOPLAYER_USEVAAPIVC1,  SETTING_VIDEOPLAYER_USEVAAPIMPEG2,
-      SETTING_VIDEOPLAYER_USEVAAPIVP8,  SETTING_VIDEOPLAYER_USEVAAPIVP9,
-      SETTING_VIDEOPLAYER_USEVAAPIHEVC, SETTING_VIDEOPLAYER_PREFERVAAPIRENDER,
-      SETTING_VIDEOPLAYER_USEVAAPIAV1,  SETTING_VIDEOPLAYER_USEVAAPIAVC};
-
-  for (const auto vaapiSetting : vaapiSettings)
+  if (showLegacySettings)
   {
-    auto setting = settings->GetSetting(vaapiSetting);
-    if (!setting)
-    {
-      CLog::Log(LOGERROR, "Failed to load setting for: {}", vaapiSetting);
-      continue;
-    }
-
-    setting->SetVisible(true);
+    CDVDFactoryCodec::RegisterHWAccel("vaapi", CDecoder::Create);
   }
+  else
+  {
+    // Playback uses the dedicated C4 registration and ignores historical VAAPI toggles.
+    // Stream inspection retains the old saved-setting contract without allowing the generic
+    // registration to enter the integrated playback candidate order.
+    CDVDFactoryCodec::RegisterHWAccel("vaapi-integrated", CDecoder::CreateIntegrated);
+    CDVDFactoryCodec::RegisterHWAccel("vaapi", CDecoder::CreateInspection);
+  }
+  config.context->Release(nullptr);
 }
 
 bool CDecoder::RegisterVulkan(IVaapiWinSystem* winSystem)
@@ -1722,7 +1770,8 @@ bool CDecoder::RegisterVulkan(IVaapiWinSystem* winSystem)
   }
 
   m_capFormats = formats;
-  Register(winSystem, formats.Supports(AV_PIX_FMT_P010));
+  Register(winSystem, formats.Supports(AV_PIX_FMT_P010),
+           DecoderSelectionPath::INTEGRATED_WAYLAND_PLAYBACK);
   CLog::Log(LOGDEBUG,
             "VAAPI Vulkan decoder registered device={} decoderOutputAndDmaBufFormats={}; "
             "live Vulkan format/modifier import remains per-frame qualified",
@@ -2630,8 +2679,10 @@ void COutput::InitCycle()
     }
     if (!m_pp)
     {
-      const bool preferVaapiRender = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-          SETTING_VIDEOPLAYER_PREFERVAAPIRENDER);
+      const bool preferVaapiRender =
+          m_config.integratedPlaybackSelection ||
+          CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+              SETTING_VIDEOPLAYER_PREFERVAAPIRENDER);
 
       m_config.stats->SetVpp(false);
       if (!preferVaapiRender)

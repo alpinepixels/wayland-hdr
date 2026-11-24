@@ -19,6 +19,13 @@ enum class GuiOutputMode
   HDR = 1,
 };
 
+//! An unchanged application request still needs dispatch to a newly created renderer instance.
+[[nodiscard]] constexpr bool ShouldDispatchGuiOutputRequest(bool policyChanged,
+                                                            bool candidateNeedsAdoption) noexcept
+{
+  return policyChanged || candidateNeedsAdoption;
+}
+
 //! Application-lifetime resolver for user GUI preference plus current content requirements.
 //! It publishes intent only; it owns no runtime or physical presentation state.
 class CApplicationPresentationPolicy final : public IApplicationComponent

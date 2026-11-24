@@ -1980,7 +1980,17 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
                      "owner=runtime_graph",
              picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
              handle.ToString());
-  return {RendererSubmissionStatus::ACCEPTED, RendererSubmissionDisposition::BACKEND_RETAINED};
+  RendererSubmissionResult accepted{RendererSubmissionStatus::ACCEPTED,
+                                    RendererSubmissionDisposition::BACKEND_RETAINED};
+  const auto& executionContext = graph->ExecutionContext();
+  accepted.graphExecution = RendererGraphExecutionObservation{
+      picture.identity,
+      handle,
+      execution.RendererExecutionGeneration(),
+      graph->RuntimeGeneration(),
+      executionContext.contextGeneration,
+      executionContext.physicalDevice.value};
+  return accepted;
 }
 
 void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,

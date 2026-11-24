@@ -11,6 +11,7 @@
 #include "rendering/GraphicsPhysicalDeviceIdentity.h"
 
 #include "DVDVideoCodec.h"
+#include "VaapiSettingsPolicy.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoSettings.h"
 #include "threads/CriticalSection.h"
@@ -198,6 +199,9 @@ struct CVaapiConfig
   VAConfigAttrib attrib;
   CProcessInfo* processInfo;
   int bitDepth;
+  // Integrated Wayland playback follows the committed C4 decoder selection, not the legacy
+  // Prefer VAAPI render-method setting.
+  bool integratedPlaybackSelection{false};
   // VA fourcc requested for the surface pool. Carried through to processed
   // pictures so the renderer can pick its sampling path per-fourcc without
   // re-inspecting the surface.
@@ -578,7 +582,8 @@ class CDecoder
 
 public:
 
-  explicit CDecoder(CProcessInfo& processInfo);
+  explicit CDecoder(CProcessInfo& processInfo,
+                    DecoderSelectionPath selectionPath = DecoderSelectionPath::LEGACY_PLATFORM);
   ~CDecoder() override;
 
   bool Open (AVCodecContext* avctx, AVCodecContext* mainctx, const enum AVPixelFormat) override;
@@ -606,7 +611,19 @@ public:
   static int FFGetBuffer(AVCodecContext *avctx, AVFrame *pic, int flags);
 
   static IHardwareDecoder* Create(CDVDStreamInfo &hint, CProcessInfo &processInfo, AVPixelFormat fmt);
-  static void Register(IVaapiWinSystem *winSystem, bool deepColor);
+  static IHardwareDecoder* CreateIntegrated(CDVDStreamInfo& hint,
+                                            CProcessInfo& processInfo,
+                                            AVPixelFormat fmt);
+  //! Legacy-settings path for non-presentation stream inspection on an integrated Wayland session.
+  static IHardwareDecoder* CreateInspection(CDVDStreamInfo& hint,
+                                            CProcessInfo& processInfo,
+                                            AVPixelFormat fmt);
+  static void Register(IVaapiWinSystem* winSystem,
+                       bool deepColor,
+                       DecoderSelectionPath selectionPath = DecoderSelectionPath::LEGACY_PLATFORM);
+  static IHardwareDecoder* CreateWithSelectionPath(CProcessInfo& processInfo,
+                                                   AVPixelFormat fmt,
+                                                   DecoderSelectionPath selectionPath);
   //! Register the decoder only after the exact native VA display qualifies NV12 export.
   static bool RegisterVulkan(IVaapiWinSystem* winSystem);
   static void Unregister(IVaapiWinSystem* winSystem) noexcept;
@@ -649,6 +666,7 @@ protected:
   int m_codecControl;
   unsigned int m_outputWaitTimeouts{0};
   CProcessInfo& m_processInfo;
+  DecoderSelectionPath m_selectionPath{DecoderSelectionPath::LEGACY_PLATFORM};
 
   static CCapabilities m_capFormats;
 

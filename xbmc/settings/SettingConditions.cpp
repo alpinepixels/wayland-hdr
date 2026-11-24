@@ -15,6 +15,7 @@
 #include "addons/Skin.h"
 #include "addons/addoninfo/AddonType.h"
 #include "application/AppParams.h"
+#include "application/ApplicationRendererSelection.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h"
 #if defined(HAS_WEB_SERVER)
 #include "network/WebServer.h"
@@ -22,10 +23,19 @@
 #include "peripherals/Peripherals.h"
 #include "profiles/ProfileManager.h"
 #include "settings/SettingAddon.h"
+#include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "settings/lib/Setting.h"
 #include "utils/FontUtils.h"
 #include "utils/StringUtils.h"
 #include "windowing/WinSystem.h"
+#include "rendering/GraphicsSessionAuthority.h"
+
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO) && defined(HAS_GL)
+#include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
+#endif
+
+#include <optional>
 
 namespace
 {
@@ -51,6 +61,66 @@ bool AddonHasSettings(const std::string& condition,
     return ((ADDON::CSkinInfo*)addon.get())->HasSkinFile("SkinSettings.xml");
 
   return addon->CanHaveAddonOrInstanceSettings();
+}
+
+bool IsIntegratedWaylandRendering(const std::string& /*condition*/,
+                                  const std::string& /*value*/,
+                                  const SettingConstPtr& /*setting*/)
+{
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO)
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  const auto authority = CServiceBroker::GetGraphicsSessionAuthority();
+  const auto session = authority ? authority->Snapshot() : std::nullopt;
+  if (!winSystem || !session || !authority->IsCurrent(*session) ||
+      session->WindowSystem() != winSystem->GetName())
+    return false;
+
+  const auto name = winSystem->GetName();
+  if (name == "wayland-vulkan")
+    return session->Backend() == RenderBackend::VULKAN;
+  if (name == "wayland")
+  {
+#if defined(HAS_GL)
+    return session->Backend() == RenderBackend::OPENGL &&
+           dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWaylandEGLContextGL*>(winSystem) !=
+               nullptr;
+#else
+    // Wayland GLES still uses the legacy renderer/settings path.
+    return false;
+#endif
+  }
+  return false;
+#else
+  return false;
+#endif
+}
+
+bool IsNotIntegratedWaylandRendering(const std::string& condition,
+                                     const std::string& value,
+                                     const SettingConstPtr& setting)
+{
+  return !IsIntegratedWaylandRendering(condition, value, setting);
+}
+
+bool GraphicsRendererRestartRequired(const std::string& /*condition*/,
+                                     const std::string& /*value*/,
+                                     const SettingConstPtr& setting)
+{
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO)
+  const auto rendererSetting = std::dynamic_pointer_cast<const CSettingString>(setting);
+  const auto authority = CServiceBroker::GetGraphicsSessionAuthority();
+  const auto appParams = CServiceBroker::GetAppParams();
+  if (!rendererSetting || !authority || !appParams)
+    return false;
+
+  const auto session = authority->Snapshot();
+  return session && authority->IsCurrent(*session) &&
+         IsRendererPreferencePendingRestart(
+             rendererSetting->GetValue(), session->Backend(),
+             appParams->GetRendererCommandLineOverride());
+#else
+  return false;
+#endif
 }
 
 bool CheckMasterLock(const std::string& /*condition*/,
@@ -349,6 +419,11 @@ bool LessThanOrEqual(const std::string& /*condition*/,
 }
 }; // anonymous namespace
 
+bool IsIntegratedWaylandRenderingSession()
+{
+  return IsIntegratedWaylandRendering({}, {}, nullptr);
+}
+
 const CProfileManager* CSettingConditions::m_profileManager = nullptr;
 CSettingConditions::SimpleConditions CSettingConditions::m_simpleConditions;
 CSettingConditions::ComplexConditions CSettingConditions::m_complexConditions;
@@ -371,6 +446,9 @@ void CSettingConditions::Initialize()
 #endif
 #ifdef HAVE_WAYLAND
   m_simpleConditions.emplace("have_wayland");
+#endif
+#ifdef HAVE_LIBPLACEBO
+  m_simpleConditions.emplace("have_libplacebo");
 #endif
 #ifdef HAVE_GBM
   m_simpleConditions.emplace("have_gbm");
@@ -461,6 +539,11 @@ void CSettingConditions::Initialize()
   // add complex conditions
 
   m_complexConditions.try_emplace("addonhassettings", AddonHasSettings);
+  m_complexConditions.try_emplace("integratedwaylandrendering", IsIntegratedWaylandRendering);
+  m_complexConditions.try_emplace("notintegratedwaylandrendering",
+                                  IsNotIntegratedWaylandRendering);
+  m_complexConditions.try_emplace("graphicsrendererrestartrequired",
+                                  GraphicsRendererRestartRequired);
   m_complexConditions.try_emplace("checkmasterlock", CheckMasterLock);
   m_complexConditions.try_emplace("hasperipherals", HasPeripherals);
   m_complexConditions.try_emplace("hasperipherallibraries", HasPeripheralLibraries);

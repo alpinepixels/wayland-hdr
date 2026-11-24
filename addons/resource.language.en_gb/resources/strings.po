@@ -25559,6 +25559,123 @@ msgctxt "#39911"
 msgid "{0}, or {1}"
 msgstr ""
 
+# Renderer and decoder selection settings
+msgctxt "#40919"
+msgid "Video engine"
+msgstr ""
+
+msgctxt "#40900"
+msgid "Graphics renderer"
+msgstr ""
+
+msgctxt "#40901"
+msgid "Auto"
+msgstr ""
+
+msgctxt "#40902"
+msgid "Vulkan (libplacebo)"
+msgstr ""
+
+msgctxt "#40903"
+msgid "OpenGL (libplacebo)"
+msgstr ""
+
+msgctxt "#40904"
+msgid "Decoder"
+msgstr ""
+
+msgctxt "#40905"
+msgid "Vulkan Video"
+msgstr ""
+
+msgctxt "#40906"
+msgid "VAAPI"
+msgstr ""
+
+msgctxt "#40907"
+msgid "Software"
+msgstr ""
+
+msgctxt "#40908"
+msgid "Active graphics renderer"
+msgstr ""
+
+msgctxt "#40909"
+msgid "Restart required to apply graphics renderer preference"
+msgstr ""
+
+msgctxt "#40910"
+msgid "The active renderer is {0}. The saved renderer preference is {1}. A renderer change does not affect this session and requires a full Kodi restart. A command-line override takes precedence."
+msgstr ""
+
+msgctxt "#40911"
+msgid "Decoder choices are checked against the active graphics renderer. A saved renderer preference is for the next startup and applies only after a full Kodi restart. Auto selects a compatible decoder; explicit choices are not substituted."
+msgstr ""
+
+msgctxt "#40912"
+msgid "Requires Vulkan graphics renderer"
+msgstr ""
+
+msgctxt "#40913"
+msgid "Unavailable saved choice is retained. Select a supported decoder; Kodi will not silently replace this preference."
+msgstr ""
+
+msgctxt "#40914"
+msgid "Saved renderer preference is invalid. Choose Auto, Vulkan (libplacebo), or OpenGL (libplacebo)."
+msgstr ""
+
+msgctxt "#40915"
+msgid "Active backend is fixed until Kodi restarts. Auto can fall back only during startup."
+msgstr ""
+
+msgctxt "#40916"
+msgid "Legacy empty preference (Auto)"
+msgstr ""
+
+msgctxt "#40917"
+msgid "Invalid saved preference: {0}"
+msgstr ""
+
+msgctxt "#40918"
+msgid "Requires Vulkan renderer; Auto may start with OpenGL"
+msgstr ""
+
+msgctxt "#40920"
+msgid "Restart Kodi?"
+msgstr ""
+
+msgctxt "#40921"
+msgid "You've changed the graphics renderer to {0}.\n\nKodi must restart for this change to take effect.\n\nWould you like to restart Kodi now?"
+msgstr ""
+
+msgctxt "#40922"
+msgid "Later"
+msgstr ""
+
+msgctxt "#40923"
+msgid "Restart now"
+msgstr ""
+
+msgctxt "#40924"
+msgid "The saved graphics renderer preference is {0}, but this Kodi session is controlled by --renderer={1}. Restarting with the same command-line override will not apply the saved preference."
+msgstr ""
+
+msgctxt "#40925"
+msgid "The requested graphics renderer is {0}, but the saved decoder preference is Vulkan Video. Vulkan Video requires both the active and next graphics session to use Vulkan. Choose Auto, VAAPI, or Software before restarting."
+msgstr ""
+
+msgctxt "#40926"
+msgid "Vulkan Video requires an active Vulkan graphics session. Restart with Vulkan selected before choosing it."
+msgstr ""
+
+msgctxt "#40927"
+msgid "Kodi could not save the renderer preference, so it will not restart. Check that the settings file is writable."
+msgstr ""
+
+msgctxt "#40928"
+msgid "This renderer preference conflicts with the saved Vulkan Video decoder. Choose Auto, VAAPI, or Software first."
+msgstr ""
+
 # 39912 to 39949 are reserved for language formatting
 
 #empty strings from id 39950 to 39999

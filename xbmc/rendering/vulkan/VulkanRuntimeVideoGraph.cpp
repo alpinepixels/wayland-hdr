@@ -159,6 +159,69 @@ VulkanRuntimeVideoGraph::TryAcquireOperationClaim(OperationClaim& claim) noexcep
   return OperationClaimStatus::ACQUIRED;
 }
 
+KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationEvidence
+VulkanRuntimeVideoGraph::PrepareResourceForQualification(
+    OperationClaim& claim,
+    std::shared_ptr<const VideoPicture> picture,
+    const KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationIdentity& identity)
+{
+  using namespace KODI::VIDEO::LIBPLACEBO;
+  LibplaceboResourcePreparationEvidence result;
+  result.identity = identity;
+  if (!claim.IsFor(*this) || !m_producer || !m_runtimeValid ||
+      !m_runtimeValid->load(std::memory_order_acquire) || !m_acceptingNewWork.load(
+          std::memory_order_acquire) || AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
+  {
+    result.status = LibplaceboOperationStatus::RETRY_LATER;
+    return result;
+  }
+  const auto backend = m_producer->Backend().Snapshot();
+  if (!picture || !backend.IsReady() || identity.executionContext != m_identity ||
+      identity.executionDomain != backend.executionDomain ||
+      identity.graphGeneration != m_runtimeGeneration)
+  {
+    result.status = LibplaceboOperationStatus::STALE_CONTEXT;
+    return result;
+  }
+  auto* importer = ImporterFor(*picture);
+  if (!importer)
+  {
+    result.status = LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+    return result;
+  }
+  return m_preparationOwner.Prepare(m_producer->Backend(), *importer, std::move(picture), identity);
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus
+VulkanRuntimeVideoGraph::CommitPreparedResource(
+    OperationClaim& claim,
+    const KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationIdentity& identity) noexcept
+{
+  if (!claim.IsFor(*this) || identity.executionContext != m_identity ||
+      identity.graphGeneration != m_runtimeGeneration || !m_runtimeValid ||
+      !m_runtimeValid->load(std::memory_order_acquire))
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_CONTEXT;
+  return m_preparationOwner.Commit(identity);
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus
+VulkanRuntimeVideoGraph::RetirePreparedResource(OperationClaim& claim)
+{
+  if (!claim.IsFor(*this))
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::CPU_BUSY;
+  return m_preparationOwner.Retire();
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus
+VulkanRuntimeVideoGraph::CloseAndRetirePreparedResource()
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::CPU_BUSY;
+  m_preparationOwner.Close();
+  return m_preparationOwner.Retire();
+}
+
 VulkanRuntimeVideoGraph::ProducerStateObservation
 VulkanRuntimeVideoGraph::ObserveProducerState() const noexcept
 {
@@ -176,6 +239,7 @@ VulkanRuntimeVideoGraph::ObserveProducerStateOwned(const OperationClaim& claim) 
     return {};
   ProducerStateFacts facts;
   facts.producerTransactionActive = m_producer && m_producer->HasActiveTransaction();
+  facts.outstandingPreparationResource = m_preparationOwner.HasOutstandingResource();
   if (m_producer)
   {
     facts.pendingWorkTicket = m_producer->PendingWorkTicket();
@@ -229,7 +293,8 @@ bool VulkanRuntimeVideoGraph::HasOutstandingOwnership() const noexcept
   if (observation.status != OperationClaimStatus::ACQUIRED || !observation.facts)
     return true;
   return observation.facts->producerTransactionActive || observation.facts->pendingSubmission ||
-         observation.facts->pendingBobOperation || observation.facts->outstandingReadOwnership;
+         observation.facts->pendingBobOperation || observation.facts->outstandingReadOwnership ||
+         observation.facts->outstandingPreparationResource;
 }
 
 bool VulkanRuntimeVideoGraph::HasOutstandingPublicationOwnership() const noexcept
@@ -855,7 +920,8 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
   KODI::UTILS::FlightVideoSpan producerSpan{
       KODI::UTILS::FlightVideoStage::PRODUCER_EXECUTE_PRODUCTION, traceIdentity};
   auto result = m_producer->ExecuteProduction(picture, execution, field, color, *importer, width,
-                                              height, m_runtimeGeneration, m_softwareImporter.get());
+                                              height, m_runtimeGeneration, m_softwareImporter.get(),
+                                              &m_preparationOwner);
   producerSpan.SetResult(static_cast<uint16_t>(result.status));
   producerSpan.Finish();
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)

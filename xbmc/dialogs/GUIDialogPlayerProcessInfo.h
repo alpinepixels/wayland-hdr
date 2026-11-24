@@ -23,6 +23,7 @@ class CFileItemList;
 class PlayerInfoAudioRefreshStateTestAccess;
 class PlayerInfoDialogBindingTestAccess;
 class PlayerInfoVideoRefreshStateTestAccess;
+class RenderManagerMediaInfoIntegrationTestAccess;
 
 class CGUIDialogPlayerProcessInfo : public CGUIDialog
 {
@@ -79,4 +80,5 @@ private:
   friend class PlayerInfoAudioRefreshStateTestAccess;
   friend class PlayerInfoDialogBindingTestAccess;
   friend class PlayerInfoVideoRefreshStateTestAccess;
+  friend class RenderManagerMediaInfoIntegrationTestAccess;
 };

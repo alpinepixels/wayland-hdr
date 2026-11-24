@@ -444,7 +444,8 @@ TEST_F(SoftwareFrameImporterTest, EnhancementImportOwnsExactContributorUntilReti
   auto result = importer.ImportSecondary(request);
   ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_TRUE(result.imported);
-  EXPECT_EQ(result.imported->resource.role, PresentationResourceRole::ENHANCEMENT_LAYER);
+  EXPECT_EQ(result.imported->resource.presentation.role,
+            PresentationResourceRole::ENHANCEMENT_LAYER);
   EXPECT_TRUE(result.imported->HasImportedSourceLifetime());
   EXPECT_TRUE(result.imported->HasValidPlanes());
 
@@ -466,7 +467,8 @@ TEST_F(SoftwareFrameImporterTest, EnhancementYuv420p10leUsesThree16BitLsbAligned
 
   ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_TRUE(result.imported);
-  EXPECT_EQ(result.imported->resource.role, PresentationResourceRole::ENHANCEMENT_LAYER);
+  EXPECT_EQ(result.imported->resource.presentation.role,
+            PresentationResourceRole::ENHANCEMENT_LAYER);
   EXPECT_EQ(result.imported->layout.sampleDepth, 10);
   EXPECT_EQ(result.imported->layout.storageDepth, 16);
   EXPECT_EQ(result.imported->layout.bitShift, 0);
@@ -498,7 +500,7 @@ TEST_F(SoftwareFrameImporterTest, PrimaryYuv420p10leUsesThree16BitLsbAlignedPlan
 
   ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
   ASSERT_TRUE(result.imported);
-  EXPECT_EQ(result.imported->resource.role, PresentationResourceRole::PRIMARY);
+  EXPECT_EQ(result.imported->resource.presentation.role, PresentationResourceRole::PRIMARY);
   EXPECT_EQ(result.imported->layout.sampleDepth, 10);
   EXPECT_EQ(result.imported->layout.storageDepth, 16);
   EXPECT_EQ(result.imported->layout.bitShift, 0);

@@ -5,6 +5,8 @@
 
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
+#include "ServiceBroker.h"
+#include "rendering/GraphicsSessionAuthority.h"
 
 #include <memory>
 #include <atomic>
@@ -87,6 +89,7 @@ CBaseRenderer* CreateContextRenderer(CVideoBuffer*,
 CBaseRenderer* CreateNativeContextRenderer(
     CVideoBuffer*, const VIDEOPLAYER::RendererCreationContext& context)
 {
+  g_attempts.emplace_back("vulkan-native");
   g_seenContext = &context;
   return new CFactoryRenderer(true);
 }
@@ -156,6 +159,97 @@ TEST(RendererFactoryContextTest, NativeContextWinsExplicitStandaloneSelection)
   ASSERT_NE(g_seenContext, nullptr);
   EXPECT_EQ(g_seenContext->vulkanVideoGraph, sentinel);
   EXPECT_EQ(g_seenContext->vulkanVideoRuntimeValid, token);
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+}
+
+TEST(RendererFactorySessionAuthority, OpenGLSessionUsesOnlyStandaloneLibplacebo)
+{
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+  g_attempts.clear();
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateDefault);
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo", CreateStandalone);
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("aaa-third-renderer", CreateThird);
+
+  auto authority = std::make_shared<KODI::RENDERING::CGraphicsSessionAuthority>();
+  ASSERT_EQ(authority->Commit(RenderBackend::OPENGL, "wayland"),
+            KODI::RENDERING::GraphicsSessionCommitStatus::COMMITTED);
+  ASSERT_TRUE(CServiceBroker::RegisterGraphicsSessionAuthority(authority));
+
+  const auto legacySelection = VIDEOPLAYER::ResolveRendererFactorySelection(false);
+  std::string selected;
+  std::unique_ptr<CBaseRenderer> renderer{VIDEOPLAYER::CRendererFactory::CreateRenderer(
+      legacySelection, nullptr, VIDEOPLAYER::RendererCreationContext{}, &selected)};
+  ASSERT_NE(renderer, nullptr);
+  EXPECT_EQ(selected, "standalone-libplacebo");
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"standalone-libplacebo"});
+  EXPECT_EQ(VIDEOPLAYER::CRendererFactory::CreateRenderer("default", nullptr), nullptr);
+
+  CServiceBroker::UnregisterGraphicsSessionAuthority(authority.get());
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+}
+
+TEST(RendererFactorySessionAuthority, OpenGLSessionDoesNotFallBackToLegacyDefault)
+{
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+  g_attempts.clear();
+  g_standaloneConstructs = false;
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateDefault);
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo", CreateStandalone);
+
+  auto authority = std::make_shared<KODI::RENDERING::CGraphicsSessionAuthority>();
+  ASSERT_EQ(authority->Commit(RenderBackend::OPENGL, "wayland"),
+            KODI::RENDERING::GraphicsSessionCommitStatus::COMMITTED);
+  ASSERT_TRUE(CServiceBroker::RegisterGraphicsSessionAuthority(authority));
+
+  const auto selection = VIDEOPLAYER::ResolveRendererFactorySelection(false);
+  std::string selected;
+  std::unique_ptr<CBaseRenderer> renderer{VIDEOPLAYER::CRendererFactory::CreateRenderer(
+      selection, nullptr, VIDEOPLAYER::RendererCreationContext{}, &selected)};
+  EXPECT_EQ(renderer, nullptr);
+  EXPECT_TRUE(selected.empty());
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"standalone-libplacebo"});
+
+  CServiceBroker::UnregisterGraphicsSessionAuthority(authority.get());
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+}
+
+TEST(RendererFactorySessionAuthority, VulkanSessionHasNoLegacyOrOpenGLFallback)
+{
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+  g_attempts.clear();
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateDefault);
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo", CreateStandalone);
+  VIDEOPLAYER::CRendererFactory::RegisterRendererWithContext("vulkan-native",
+                                                            CreateNativeContextRenderer);
+
+  auto authority = std::make_shared<KODI::RENDERING::CGraphicsSessionAuthority>();
+  ASSERT_EQ(authority->Commit(RenderBackend::VULKAN, "wayland-vulkan"),
+            KODI::RENDERING::GraphicsSessionCommitStatus::COMMITTED);
+  ASSERT_TRUE(CServiceBroker::RegisterGraphicsSessionAuthority(authority));
+
+  auto token = std::make_shared<std::atomic_bool>(true);
+  auto* sentinel = reinterpret_cast<KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph*>(
+      static_cast<uintptr_t>(3));
+  VIDEOPLAYER::RendererCreationContext context{sentinel, token};
+  const auto explicitOpenGl = VIDEOPLAYER::ResolveRendererFactorySelection(
+      RENDER_METHOD_STANDALONE_LIBPLACEBO, false);
+  std::string selected;
+  std::unique_ptr<CBaseRenderer> renderer{VIDEOPLAYER::CRendererFactory::CreateRenderer(
+      explicitOpenGl, nullptr, context, &selected)};
+  ASSERT_NE(renderer, nullptr);
+  EXPECT_EQ(selected, "vulkan-native");
+  EXPECT_EQ(g_seenContext->vulkanVideoGraph, sentinel);
+  EXPECT_EQ(g_attempts, std::vector<std::string>{"vulkan-native"});
+
+  VIDEOPLAYER::CRendererFactory::ClearRenderer();
+  g_attempts.clear();
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("default", CreateDefault);
+  VIDEOPLAYER::CRendererFactory::RegisterRenderer("standalone-libplacebo", CreateStandalone);
+  EXPECT_EQ(VIDEOPLAYER::CRendererFactory::CreateRenderer(explicitOpenGl, nullptr, context),
+            nullptr);
+  EXPECT_TRUE(g_attempts.empty());
+
+  CServiceBroker::UnregisterGraphicsSessionAuthority(authority.get());
   VIDEOPLAYER::CRendererFactory::ClearRenderer();
 }
 

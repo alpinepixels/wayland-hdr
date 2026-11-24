@@ -481,7 +481,7 @@ public:
                                    const LibplaceboBackendSnapshot&) override
   {
     ++g_state->sourceRetireCalls;
-    lastRetiredResource = imported.resource;
+    lastRetiredResource = imported.resource.presentation;
     lastRetiredImporterKind = imported.importer;
     imported.planes.clear();
     imported.images.clear();

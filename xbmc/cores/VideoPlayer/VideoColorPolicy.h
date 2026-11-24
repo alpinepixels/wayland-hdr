@@ -214,6 +214,14 @@ enum class RendererPreference
   NATIVE_PLATFORM,
 };
 
+//! Integrated Wayland libplacebo owns the renderer preference; legacy render-method settings are
+//! preserved for other platforms and cannot alter the committed integrated renderer path.
+[[nodiscard]] constexpr RendererPreference ResolveRendererPreferenceForIntegratedLibplaceboSession(
+    bool integratedWaylandSession, RendererPreference legacyPreference) noexcept
+{
+  return integratedWaylandSession ? RendererPreference::COLOR_PROCESSOR : legacyPreference;
+}
+
 enum class HdrOutputPreference
 {
   AUTO,

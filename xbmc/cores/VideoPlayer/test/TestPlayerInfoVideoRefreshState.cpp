@@ -99,3 +99,31 @@ TEST(TestPlayerInfoVideoRefreshState, SuccessivePresentationsReplaceTogether)
   ASSERT_NE(codec, nullptr);
   EXPECT_EQ(codec->value, "AV1");
 }
+
+TEST(TestPlayerInfoVideoRefreshState, RendererDecoderDescriptionDoesNotSurvivePlaybackChange)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  auto first = CurrentPresentation(2, "hevc");
+  first.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  first.rendererCapabilities.rendererExecutionGeneration = 7;
+  first.rendererCapabilities.selectedRendererId = "vulkan-native";
+  PlayerInfoVideoRefreshStateTestAccess::Refresh(dialog, first);
+
+  const auto& firstView = PlayerInfoVideoRefreshStateTestAccess::ViewModel(dialog);
+  const auto* firstPipeline = FindRow(firstView.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  ASSERT_NE(firstPipeline, nullptr);
+  EXPECT_EQ(firstPipeline->value, "Vulkan / Vulkan Video · configured");
+
+  PlayerInfoVideoRefreshStateTestAccess::Refresh(dialog, {});
+  EXPECT_TRUE(PlayerInfoVideoRefreshStateTestAccess::ViewModel(dialog).normalOutput.empty());
+
+  auto next = CurrentPresentation(3, "hevc");
+  next.decoderRoute = VideoDecoderRoute::SOFTWARE;
+  next.rendererCapabilities.rendererExecutionGeneration = 8;
+  next.rendererCapabilities.selectedRendererId = "standalone-libplacebo";
+  PlayerInfoVideoRefreshStateTestAccess::Refresh(dialog, next);
+  const auto& nextView = PlayerInfoVideoRefreshStateTestAccess::ViewModel(dialog);
+  const auto* nextPipeline = FindRow(nextView.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  ASSERT_NE(nextPipeline, nullptr);
+  EXPECT_EQ(nextPipeline->value, "OpenGL / Software · configured");
+}

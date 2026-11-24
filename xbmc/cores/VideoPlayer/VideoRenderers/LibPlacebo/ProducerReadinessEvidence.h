@@ -8,7 +8,7 @@
 #include "ExternalImageDeviceDomain.h"
 #include "ExternalImageExportIdentity.h"
 #include "GraphicsExecutionContext.h"
-#include "PresentationResources.h"
+#include "LibplaceboResourceIdentity.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -33,7 +33,7 @@ enum class ProducerReadinessValidation
 struct ProducerReadinessEvidence
 {
   ProducerReadinessKind kind{ProducerReadinessKind::PRODUCER_SYNCHRONIZED};
-  PresentationResourceLease resource;
+  LibplaceboResourceIdentity resource;
   ExternalImageExportIdentity externalResource;
   ExternalImageDeviceDomainIdentity producerDevice;
   GraphicsExecutionContextIdentity executionContext;
@@ -49,7 +49,7 @@ struct ProducerReadinessEvidence
   }
 
   [[nodiscard]] static ProducerReadinessEvidence ProducerSynchronized(
-      const PresentationResourceLease& resource,
+      const LibplaceboResourceIdentity& resource,
       const ExternalImageDeviceDomainIdentity& producerDevice,
       const ExternalImageExportIdentity& externalResource)
   {
@@ -58,7 +58,7 @@ struct ProducerReadinessEvidence
   }
 
   [[nodiscard]] static ProducerReadinessEvidence ContextOrdered(
-      const PresentationResourceLease& resource,
+      const LibplaceboResourceIdentity& resource,
       const GraphicsExecutionContextIdentity& executionContext)
   {
     return {ProducerReadinessKind::CONTEXT_ORDERED, resource, {}, executionContext.physicalDevice,
@@ -68,7 +68,7 @@ struct ProducerReadinessEvidence
 
 [[nodiscard]] inline ProducerReadinessValidation ValidateProducerReadiness(
     const ProducerReadinessEvidence* evidence,
-    const PresentationResourceLease& resource,
+    const LibplaceboResourceIdentity& resource,
     const ExternalImageDeviceDomainIdentity& consumerDevice,
     const GraphicsExecutionContextIdentity& consumerContext,
     const ExternalImageExportIdentity& externalResource = {})
@@ -77,7 +77,7 @@ struct ProducerReadinessEvidence
     return ProducerReadinessValidation::MISSING_EVIDENCE;
   if (!evidence->IsStructurallyValid())
     return ProducerReadinessValidation::INVALID_EVIDENCE;
-  if (evidence->resource != resource)
+  if (!(evidence->resource == resource))
     return ProducerReadinessValidation::RESOURCE_MISMATCH;
   if (evidence->producerDevice != consumerDevice)
     return ProducerReadinessValidation::DEVICE_MISMATCH;

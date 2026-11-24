@@ -52,7 +52,7 @@ public:
       const CVideoBuffer* buffer, const VideoSourceLayout& layout) const = 0;
   [[nodiscard]] virtual VaapiDmaBufExportResult Export(CVideoBuffer& buffer,
                                                        const VideoSourceLayout& layout,
-                                                       const PresentationResourceLease& resource) = 0;
+                                                       const LibplaceboResourceIdentity& resource) = 0;
 };
 
 /*!

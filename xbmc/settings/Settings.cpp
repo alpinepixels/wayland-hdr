@@ -14,15 +14,20 @@
 #include "addons/AddonSystemSettings.h"
 #include "addons/Skin.h"
 #include "application/AppParams.h"
+#include "application/ApplicationRendererSelection.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+#include "cores/VideoPlayer/VideoSelectionPolicy.h"
 #include "filesystem/File.h"
 #include "guilib/GUIFontManager.h"
 #include "guilib/StereoscopicsManager.h"
 #include "input/keyboard/KeyboardLayoutManager.h"
 #include "network/WakeOnAccess.h"
 #include "network/upnp/UPnPSettings.h"
+#include "rendering/GraphicsSessionAuthority.h"
 
 #include <mutex>
+#include <algorithm>
+#include <optional>
 #if defined(TARGET_DARWIN_TVOS)
 #include "platform/darwin/tvos/TVOSSettingsHandler.h"
 #endif // defined(TARGET_DARWIN_TVOS)
@@ -34,6 +39,8 @@
 #include "ServiceBroker.h"
 #include "powermanagement/PowerTypes.h"
 #include "profiles/ProfileManager.h"
+#include "resources/ResourcesComponent.h"
+#include "resources/LocalizeStrings.h"
 #include "settings/DisplaySettings.h"
 #include "settings/MediaSettings.h"
 #include "settings/MediaSourceSettings.h"
@@ -43,7 +50,9 @@
 #include "settings/SettingsComponent.h"
 #include "settings/SkinSettings.h"
 #include "settings/SubtitlesSettings.h"
+#include "settings/VideoEngineSettingsOptions.h"
 #include "settings/lib/SettingsManager.h"
+#include "settings/lib/Setting.h"
 #include "utils/CharsetConverter.h"
 #include "utils/RssManager.h"
 #include "utils/StringUtils.h"
@@ -54,6 +63,115 @@
 #include "view/ViewStateSettings.h"
 
 #define SETTINGS_XML_FOLDER "special://xbmc/system/settings/"
+
+namespace
+{
+std::string SettingLabel(int id)
+{
+  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id);
+}
+
+void FillGraphicsRendererPreferences(const std::shared_ptr<const CSetting>& /*setting*/,
+                                     StringSettingOptions& list,
+                                     std::string& current)
+{
+  const auto authority = CServiceBroker::GetGraphicsSessionAuthority();
+  const auto session = authority ? authority->Snapshot() : std::nullopt;
+  const bool sessionCurrent = session && session->IsActive() && authority->IsCurrent(*session);
+  const auto activeRenderer = sessionCurrent ? session->Backend() : RenderBackend::UNKNOWN;
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const std::string decoderPreference = settings->GetString("videoplayer.decoderbackend");
+  const auto appParams = CServiceBroker::GetAppParams();
+  const auto commandLineOverride =
+      appParams ? appParams->GetRendererCommandLineOverride() : std::nullopt;
+
+  const auto addPreference = [&](int labelId, std::string_view value)
+  {
+    const auto effective = ResolveStartupRendererPreference(commandLineOverride, value);
+    const bool decoderCompatible =
+        decoderPreference != "vulkan" ||
+        (sessionCurrent && effective.valid &&
+         IsDecoderPreferenceCompatibleWithRendererConfiguration(
+             StartupDecodeOverride::VULKAN, activeRenderer, effective.value));
+    if (decoderCompatible)
+      list.emplace_back(SettingLabel(labelId), std::string(value));
+    else
+    {
+      const std::string reason = !sessionCurrent || activeRenderer != RenderBackend::VULKAN
+                                     ? SettingLabel(40926)
+                                     : SettingLabel(40928);
+      list.push_back(StringSettingOption{SettingLabel(labelId), reason, std::string(value), {}});
+    }
+  };
+
+  addPreference(40901, "auto");
+  addPreference(40902, "vulkan");
+  addPreference(40903, "gl");
+
+  if (current.empty())
+    list.push_back(StringSettingOption{SettingLabel(40901), SettingLabel(40916), current, {}});
+  else if (current != "auto" && current != "gl" && current != "vulkan")
+    list.push_back(StringSettingOption{StringUtils::Format(SettingLabel(40917), current),
+                                       SettingLabel(40914), current, {}});
+}
+
+} // namespace
+
+StringSettingOptions KODI::SETTINGS::BuildIntegratedDecoderPreferenceOptions(
+    RenderBackend activeBackend,
+    const EffectiveStartupRendererPreference& nextRenderer,
+    bool haveVaapi,
+    const IntegratedDecoderOptionLabels& labels)
+{
+  StringSettingOptions options;
+  options.emplace_back(labels.automatic, "auto");
+  if (nextRenderer.valid && IsDecoderPreferenceCompatibleWithRendererConfiguration(
+                                StartupDecodeOverride::VULKAN, activeBackend,
+                                nextRenderer.value))
+    options.emplace_back(labels.vulkanVideo, "vulkan");
+
+  if (haveVaapi)
+    options.emplace_back(labels.vaapi, "vaapi");
+
+  options.emplace_back(labels.software, "software");
+  return options;
+}
+
+namespace
+{
+void FillIntegratedDecoderPreferences(const std::shared_ptr<const CSetting>& /*setting*/,
+                                      StringSettingOptions& list,
+                                      std::string& /*current*/)
+{
+  // The committed backend is immutable for this process. Resolve the next-start preference
+  // independently, with an explicit CLI value taking precedence over the saved value.
+  const auto authority = CServiceBroker::GetGraphicsSessionAuthority();
+  const auto session = authority ? authority->Snapshot() : std::nullopt;
+  const bool sessionCurrent = session && session->IsActive() && authority->IsCurrent(*session);
+  const auto activeRenderer = sessionCurrent ? session->Backend() : RenderBackend::UNKNOWN;
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const auto rendererSetting = std::dynamic_pointer_cast<const CSettingString>(
+      settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND));
+  const auto appParams = CServiceBroker::GetAppParams();
+  const auto commandLineOverride =
+      appParams ? appParams->GetRendererCommandLineOverride() : std::nullopt;
+  const std::optional<std::string_view> savedRendererPreference =
+      rendererSetting ? std::optional<std::string_view>{rendererSetting->GetValue()} : std::nullopt;
+  const auto nextRenderer =
+      ResolveStartupRendererPreference(commandLineOverride, savedRendererPreference);
+
+#ifdef HAVE_LIBVA
+  constexpr bool haveVaapi = true;
+#else
+  constexpr bool haveVaapi = false;
+#endif
+
+  const KODI::SETTINGS::IntegratedDecoderOptionLabels labels{
+      SettingLabel(40901), SettingLabel(40905), SettingLabel(40906), SettingLabel(40907)};
+  list = KODI::SETTINGS::BuildIntegratedDecoderPreferenceOptions(
+      activeRenderer, nextRenderer, haveVaapi, labels);
+}
+} // namespace
 
 using namespace KODI;
 using namespace XFILE;
@@ -414,6 +532,10 @@ void CSettings::InitializeOptionFillers()
                              StringSettingOptions& list, std::string& current)
       { CLangInfo::SettingOptionsTemperatureUnitsFiller(setting, list, current, g_langInfo); });
   GetSettingsManager()->RegisterSettingOptionsFiller("rendermethods", CBaseRenderer::SettingOptionsRenderMethodsFiller);
+  GetSettingsManager()->RegisterSettingOptionsFiller("graphicsrendererpreferences",
+                                                       FillGraphicsRendererPreferences);
+  GetSettingsManager()->RegisterSettingOptionsFiller("integrateddecoderpreferences",
+                                                       FillIntegratedDecoderPreferences);
   GetSettingsManager()->RegisterSettingOptionsFiller("modes", CDisplaySettings::SettingOptionsModesFiller);
   GetSettingsManager()->RegisterSettingOptionsFiller("resolutions", CDisplaySettings::SettingOptionsResolutionsFiller);
   GetSettingsManager()->RegisterSettingOptionsFiller("screens", CDisplaySettings::SettingOptionsDispModeFiller);

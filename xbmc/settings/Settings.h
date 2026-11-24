@@ -25,8 +25,10 @@ class TiXmlNode;
  setting types.
  \sa CSettingsManager
  */
-class CSettings : public CSettingsBase, public CSettingCreator, public CSettingControlCreator
-                , private ISubSettings
+class CSettings : public CSettingsBase,
+                  public CSettingCreator,
+                  public CSettingControlCreator,
+                  private ISubSettings
 {
 public:
   static constexpr auto SETTING_LOOKANDFEEL_SKIN = "lookandfeel.skin";
@@ -120,6 +122,7 @@ public:
   static constexpr auto SETTING_VIDEOPLAYER_QUITSTEREOMODEONSTOP =
       "videoplayer.quitstereomodeonstop";
   static constexpr auto SETTING_VIDEOPLAYER_RENDERMETHOD = "videoplayer.rendermethod";
+  static constexpr auto SETTING_VIDEOPLAYER_DECODERBACKEND = "videoplayer.decoderbackend";
   static constexpr auto SETTING_VIDEOPLAYER_HQSCALERS = "videoplayer.hqscalers";
   static constexpr auto SETTING_VIDEOPLAYER_HQSCALERPRECISION = "videoplayer.hqscalerprecision";
   static constexpr auto SETTING_VIDEOPLAYER_USESUPERRESOLUTION = "videoplayer.usesuperresolution";
@@ -398,6 +401,11 @@ public:
       "videoscreen.usesystemsdrpeakluminance";
   static constexpr auto SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE = "videoscreen.guipeakluminance";
   static constexpr auto SETTING_VIDEOSCREEN_GUIOUTPUTMODE = "videoscreen.guioutputmode";
+  static constexpr auto SETTING_VIDEOSCREEN_RENDERERBACKEND = "videoscreen.rendererbackend";
+  static constexpr auto SETTING_VIDEOSCREEN_RENDERERBACKEND_ACTIVE =
+      "videoscreen.rendererbackend.active";
+  static constexpr auto SETTING_VIDEOSCREEN_RENDERERBACKEND_RESTART =
+      "videoscreen.rendererbackend.restart";
   static constexpr auto SETTING_VIDEOSCREEN_DITHER = "videoscreen.dither";
   static constexpr auto SETTING_VIDEOSCREEN_DITHERDEPTH = "videoscreen.ditherdepth";
   static constexpr auto SETTING_AUDIOOUTPUT_AUDIODEVICE = "audiooutput.audiodevice";
@@ -433,7 +441,8 @@ public:
   static constexpr auto SETTING_INPUT_RUMBLENOTIFY = "input.rumblenotify";
   static constexpr auto SETTING_INPUT_TESTRUMBLE = "input.testrumble";
   static constexpr auto SETTING_INPUT_CONTROLLERPOWEROFF = "input.controllerpoweroff";
-  static constexpr auto SETTING_INPUT_SIRIREMOTEIDLETIMERENABLED = "input.siriremoteidletimerenabled";
+  static constexpr auto SETTING_INPUT_SIRIREMOTEIDLETIMERENABLED =
+      "input.siriremoteidletimerenabled";
   static constexpr auto SETTING_INPUT_SIRIREMOTEIDLETIME = "input.siriremoteidletime";
   static constexpr auto SETTING_INPUT_SIRIREMOTEHORIZONTALSENSITIVITY =
       "input.siriremotehorizontalsensitivity";
@@ -560,7 +569,7 @@ public:
    \param file Path to an XML file containing setting values
    \return True if the setting values were successfully loaded, false otherwise
    */
-  bool Load(const std::string &file);
+  bool Load(const std::string& file);
   /*!
   \brief Loads setting values from the given XML element.
 
@@ -575,7 +584,7 @@ public:
    \param hide Whether to hide the loaded settings or not
    \return True if the setting values were successfully loaded, false otherwise
    */
-  bool LoadHidden(const TiXmlElement *root) { return CSettingsBase::LoadHiddenValuesFromXml(root); }
+  bool LoadHidden(const TiXmlElement* root) { return CSettingsBase::LoadHiddenValuesFromXml(root); }
 
   /*!
    \brief Saves the setting values to the given (XML) file.
@@ -642,7 +651,7 @@ private:
   // implementation of ISubSettings
   bool Load(const TiXmlNode* settings) override;
 
-  bool Initialize(const std::string &file);
+  bool Initialize(const std::string& file);
   bool Reset();
 
   std::set<ISubSettings*> m_subSettings;

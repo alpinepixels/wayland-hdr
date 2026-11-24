@@ -318,6 +318,15 @@ public:
       LibplaceboImportedResourceBundle& imported,
       ILibplaceboFrameImporter& importer,
       const LibplaceboBackendSnapshot& backend);
+  //! Attach without retiring on rejection. The caller retains the candidate and its retirement
+  //! authority, which is required while a provisional preparation is being handed off.
+  [[nodiscard]] RendererSlotImportStatus TryAttachImportedResource(
+      const RendererSlotHandle& handle,
+      const PresentationResourceLease& resource,
+      const GraphicsExecutionContextIdentity& context,
+      LibplaceboImportedResourceBundle& imported,
+      ILibplaceboFrameImporter& importer,
+      const LibplaceboBackendSnapshot& backend);
   [[nodiscard]] RendererSlotStageStatus StageSubmission(
       const RendererSlotHandle& handle,
       const PresentationResourceLease& resource,

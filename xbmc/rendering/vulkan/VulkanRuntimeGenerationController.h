@@ -263,6 +263,20 @@ struct VulkanVideoOutputCandidatePreparation
   }
 };
 
+//! A sealed T cannot be silently advanced to a newer completed source. A strictly newer
+//! completed picture on the same epoch/timeline is evidence that the *current* completed
+//! output can no longer satisfy T; the owner must retire/recreate the candidate instead.
+//! This comparison alone carries no retirement or presentation authority.
+[[nodiscard]] inline bool IsSealedCandidateVideoFrameOvertaken(
+    const ::VideoPictureIdentity& authorized,
+    const ::VideoPictureIdentity& completed) noexcept
+{
+  return authorized.IsPresentationAdmissible() && completed.IsPresentationAdmissible() &&
+         authorized.epoch == completed.epoch &&
+         authorized.timelineGeneration == completed.timelineGeneration &&
+         completed.sequence > authorized.sequence;
+}
+
 //! Immutable source/request/output provenance for one VIDEO_GUI physical activation attempt.
 struct VulkanVideoOutputActivationAuthority
 {
@@ -349,7 +363,7 @@ class VulkanRuntimeGenerationHost
 public:
   //! Exact owner-thread state that can make a coordinator activation plan newly admissible.
   //! It is a retry key over existing authorities, not a second generation/authority.
-  using OutputActivationProgressIdentity = std::array<uint64_t, 14>;
+  using OutputActivationProgressIdentity = std::array<uint64_t, 18>;
   struct HostActivationTicket
   {
     uint64_t value{};
@@ -456,6 +470,18 @@ public:
   {
     return CandidateBuildReadiness::READY;
   }
+  //! Read-only proof that the CURRENT completed VIDEO_GUI output has advanced beyond the
+  //! candidate's immutable, correlated T on the same timeline. The host must check the
+  //! candidate runtime, target, output environment and current coordinator correlation.
+  //! False includes insufficient evidence and a still-fulfillable exact T. The controller
+  //! alone owns revocation and resource retirement; this query must not mutate them.
+  [[nodiscard]] virtual bool IsSealedCandidateVideoOutputOvertaken(
+      const VulkanRuntimeBundle&,
+      KODI::VIDEO::OutputTransitionCorrelation) noexcept
+  {
+    return false;
+  }
+
   //! Retire only the exact PREPARING target owned by a failed candidate intent. A false result
   //! means an existing activation owner still prevents cancellation and must be rechecked later.
   [[nodiscard]] virtual bool CancelFailedVideoOutputPreparation(

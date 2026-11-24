@@ -620,7 +620,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     uint32_t width,
     uint32_t height,
     uint64_t runtimeGeneration,
-    ILibplaceboFrameImporter* secondaryImporter)
+    ILibplaceboFrameImporter* secondaryImporter,
+    CLibplaceboResourcePreparationOwner* preparationOwner)
 {
   const auto* const ticket = execution.contributors.presentationWorkTicket
                                  ? &*execution.contributors.presentationWorkTicket
@@ -939,7 +940,11 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
           resources.primary, snapshot.executionContext);
     KODI::UTILS::FlightVideoSpan importAdmissionSpan{
         KODI::UTILS::FlightVideoStage::IMPORT_ADMISSION, traceIdentity};
-    const auto admission = importer.CanImport(importRequest);
+    const bool hasPreparedResource = preparationOwner &&
+                                     preparationOwner->HasPreparationFor(picture.identity);
+    const auto admission = hasPreparedResource
+                               ? LibplaceboFrameImportAdmission::ACCEPTED
+                               : importer.CanImport(importRequest);
     importAdmissionSpan.SetResult(static_cast<uint16_t>(admission));
     importAdmissionSpan.Finish();
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
@@ -953,7 +958,46 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     }
     KODI::UTILS::FlightVideoSpan importSpan{
         KODI::UTILS::FlightVideoStage::DECODED_FRAME_IMPORT, traceIdentity};
-    auto imported = importer.Import(importRequest);
+    std::optional<LibplaceboFrameImportResult> importedResult;
+    std::optional<LibplaceboResourcePreparationIdentity> preparedIdentity;
+    if (hasPreparedResource)
+    {
+      if (!preparationOwner->IsCommittedFor(picture.identity) ||
+          preparationOwner->PreparedImporterKind() != importer.Kind() ||
+          !preparationOwner->Identity())
+      {
+        static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+        return invalid(LibplaceboOperationStatus::INVALID_REQUEST);
+      }
+      preparedIdentity = *preparationOwner->Identity();
+      auto handoff = preparationOwner->TransferToPresentation(
+          *preparedIdentity, picture.identity, resources.primary);
+      if (handoff.status != LibplaceboOperationStatus::SUCCESS || !handoff.handoff)
+      {
+        static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+        return invalid(handoff.status);
+      }
+      if (handoff.handoff->imported.importer != importer.Kind())
+      {
+        const auto restore = preparationOwner->RestoreRejectedHandoff(
+            *preparedIdentity, picture.identity, resources.primary, handoff.handoff->imported);
+        const auto retirement = restore == LibplaceboOperationStatus::SUCCESS
+                                    ? preparationOwner->Retire()
+                                    : restore;
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            retirement == LibplaceboOperationStatus::SUCCESS ? LOGDEBUG : LOGERROR,
+            "VULKAN-VIDEO rejected provisional importer kind retirementStatus={}",
+            static_cast<int>(retirement));
+        static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+        return invalid(LibplaceboOperationStatus::INVALID_REQUEST);
+      }
+      importedResult.emplace();
+      importedResult->status = LibplaceboOperationStatus::SUCCESS;
+      importedResult->imported.emplace(std::move(handoff.handoff->imported));
+    }
+    else
+      importedResult.emplace(importer.Import(importRequest));
+    auto& imported = *importedResult;
     importSpan.SetResult(static_cast<uint16_t>(imported.status));
     importSpan.Finish();
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
@@ -968,9 +1012,15 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
 
     KODI::UTILS::FlightVideoSpan attachSpan{
         KODI::UTILS::FlightVideoStage::IMPORTED_RESOURCE_ATTACH, traceIdentity};
-    const auto attachStatus = m_slots->AttachImportedResource(
-        staged.handle, resources.primary, snapshot.executionContext, *imported.imported, importer,
-        snapshot);
+    const auto attachStatus = preparedIdentity
+                                  ? m_slots->TryAttachImportedResource(
+                                        staged.handle, resources.primary,
+                                        snapshot.executionContext, *imported.imported, importer,
+                                        snapshot)
+                                  : m_slots->AttachImportedResource(
+                                        staged.handle, resources.primary,
+                                        snapshot.executionContext, *imported.imported, importer,
+                                        snapshot);
     attachSpan.SetResult(static_cast<uint16_t>(attachStatus));
     attachSpan.Finish();
     if (picture.vulkanDecodedPicture)
@@ -980,11 +1030,35 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
           attachStatus == RendererSlotImportStatus::ACCEPTED ? "success" : "failure",
           picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
           staged.handle.index, staged.handle.generation);
+    if (attachStatus == RendererSlotImportStatus::ACCEPTED && preparedIdentity)
+    {
+      const auto accepted = preparationOwner->ConfirmPresentationHandoff(*preparedIdentity);
+      if (accepted != LibplaceboOperationStatus::SUCCESS)
+      {
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            LOGERROR, "VULKAN-VIDEO presentation handoff confirmation failed status={}",
+            static_cast<int>(accepted));
+        static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
+        return invalid(accepted);
+      }
+    }
     if (attachStatus != RendererSlotImportStatus::ACCEPTED)
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
                  "VULKAN-VIDEO-SUBMIT stage=ATTACH_IMPORTED_RESOURCE status={}({})",
                  ImportStatusName(attachStatus), static_cast<int>(attachStatus));
+      if (preparedIdentity)
+      {
+        const auto restore = preparationOwner->RestoreRejectedHandoff(
+            *preparedIdentity, picture.identity, resources.primary, *imported.imported);
+        const auto retirement = restore == LibplaceboOperationStatus::SUCCESS
+                                    ? preparationOwner->Retire()
+                                    : restore;
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            retirement == LibplaceboOperationStatus::SUCCESS ? LOGDEBUG : LOGERROR,
+            "VULKAN-VIDEO rejected provisional handoff retirementStatus={}",
+            static_cast<int>(retirement));
+      }
       static_cast<void>(m_slots->Retire(staged.handle, snapshot.executionContext));
       return invalid(LibplaceboOperationStatus::STALE_RESOURCE);
     }

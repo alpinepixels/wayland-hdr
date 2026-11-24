@@ -24,6 +24,9 @@ class CWindowSystemFactory
 {
 public:
   static std::unique_ptr<CWinSystemBase> CreateWindowSystem(const std::string& name);
+  //! Create a matching registration whose constructed instance satisfies accept.
+  static std::unique_ptr<CWinSystemBase> CreateWindowSystem(
+      const std::string& name, const std::function<bool(CWinSystemBase&)>& accept);
   static std::list<std::string> GetWindowSystems();
   static void RegisterWindowSystem(
       const std::function<std::unique_ptr<CWinSystemBase>()>& createFunction,

@@ -26,11 +26,20 @@ std::list<std::string> CWindowSystemFactory::GetWindowSystems()
 
 std::unique_ptr<CWinSystemBase> CWindowSystemFactory::CreateWindowSystem(const std::string& name)
 {
-  auto windowSystem =
-      std::find_if(m_windowSystems.begin(), m_windowSystems.end(),
-                   [&name](auto& windowSystem) { return windowSystem.first == name; });
-  if (windowSystem != m_windowSystems.end())
-    return windowSystem->second();
+  return CreateWindowSystem(name, [](CWinSystemBase&) { return true; });
+}
+
+std::unique_ptr<CWinSystemBase> CWindowSystemFactory::CreateWindowSystem(
+    const std::string& name, const std::function<bool(CWinSystemBase&)>& accept)
+{
+  for (const auto& registration : m_windowSystems)
+  {
+    if (registration.first != name)
+      continue;
+    auto windowSystem = registration.second();
+    if (windowSystem && accept(*windowSystem))
+      return windowSystem;
+  }
 
   return nullptr;
 }

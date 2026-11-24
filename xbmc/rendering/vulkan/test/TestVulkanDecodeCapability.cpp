@@ -12,6 +12,7 @@ extern "C"
 }
 
 #include <algorithm>
+#include <cstring>
 
 #include <gtest/gtest.h>
 
@@ -21,6 +22,12 @@ namespace
 {
 int g_frameLockCount{};
 int g_frameUnlockCount{};
+VkResult g_videoCapabilityResult{VK_SUCCESS};
+int g_videoCapabilityQueryCount{};
+StdVideoH264ProfileIdc g_queriedH264Profile{STD_VIDEO_H264_PROFILE_IDC_INVALID};
+VkVideoChromaSubsamplingFlagsKHR g_queriedChroma{};
+VkVideoComponentBitDepthFlagsKHR g_queriedBitDepth{};
+VkVideoDecodeH264PictureLayoutFlagBitsKHR g_queriedPictureLayout{};
 
 void LockFrame(AVHWFramesContext*, AVVkFrame*)
 {
@@ -105,6 +112,43 @@ VulkanDecodeBackend Backend()
 VulkanQueueFamilyDescriptor Family(uint32_t index, VkVideoCodecOperationFlagsKHR codecs)
 {
   return {index, 8, 1, VK_QUEUE_VIDEO_DECODE_BIT_KHR, codecs, false};
+}
+
+VkResult VKAPI_CALL MockGetVideoCapabilities(VkPhysicalDevice,
+                                             const VkVideoProfileInfoKHR* profile,
+                                             VkVideoCapabilitiesKHR* capabilities)
+{
+  ++g_videoCapabilityQueryCount;
+  g_queriedChroma = profile->chromaSubsampling;
+  g_queriedBitDepth = profile->lumaBitDepth;
+  const auto* h264 = static_cast<const VkVideoDecodeH264ProfileInfoKHR*>(profile->pNext);
+  if (h264)
+  {
+    g_queriedH264Profile = h264->stdProfileIdc;
+    g_queriedPictureLayout = h264->pictureLayout;
+  }
+  if (g_videoCapabilityResult == VK_SUCCESS)
+  {
+    capabilities->minCodedExtent = {16, 16};
+    capabilities->maxCodedExtent = {4096, 2160};
+  }
+  return g_videoCapabilityResult;
+}
+
+PFN_vkVoidFunction VKAPI_CALL MockGetInstanceProcAddr(VkInstance, const char* name)
+{
+  if (std::strcmp(name, "vkGetPhysicalDeviceVideoCapabilitiesKHR") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(&MockGetVideoCapabilities);
+  return nullptr;
+}
+
+VulkanDecodeBackend BackendWithVideoProfileQuery()
+{
+  auto backend = Backend();
+  backend.instance = reinterpret_cast<VkInstance>(uintptr_t{1});
+  backend.physicalDevice = reinterpret_cast<VkPhysicalDevice>(uintptr_t{2});
+  backend.getInstanceProcAddr = MockGetInstanceProcAddr;
+  return backend;
 }
 } // namespace
 
@@ -351,6 +395,81 @@ TEST(VulkanDecodeCapability, EligibilityRequiresHwConfigAndCodecOperation)
   EXPECT_TRUE(ResolveVulkanDecodeEligibility(VulkanVideoCodec::H264, true, backend).IsEligible());
   EXPECT_EQ(ResolveVulkanDecodeEligibility(VulkanVideoCodec::HEVC, true, backend).status,
             VulkanDecodeEligibilityStatus::BACKEND_CAPABILITY_UNAVAILABLE);
+}
+
+TEST(VulkanDecodeCapability, H264HighProfileQueriesActualProfileDepthChromaAndExtent)
+{
+  g_videoCapabilityResult = VK_SUCCESS;
+  g_videoCapabilityQueryCount = 0;
+  VulkanH264StreamRequirements requirements{
+      AV_PROFILE_H264_HIGH, AV_PIX_FMT_YUV420P, 8, 1920, 1080, false};
+  const auto result =
+      ResolveVulkanH264ProfileCapability(requirements, BackendWithVideoProfileQuery());
+  EXPECT_TRUE(result.IsQualified());
+  EXPECT_EQ(result.bitDepth, 8);
+  EXPECT_EQ(result.chromaSubsampling, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR);
+  EXPECT_EQ(g_videoCapabilityQueryCount, 1);
+  EXPECT_EQ(g_queriedH264Profile, STD_VIDEO_H264_PROFILE_IDC_HIGH);
+  EXPECT_EQ(g_queriedChroma, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR);
+  EXPECT_EQ(g_queriedBitDepth, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR);
+  EXPECT_EQ(g_queriedPictureLayout, VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR);
+}
+
+TEST(VulkanDecodeCapability, H264HighTenIsRejectedBeforeDeviceProfileQuery)
+{
+  g_videoCapabilityQueryCount = 0;
+  VulkanH264StreamRequirements requirements{
+      AV_PROFILE_H264_HIGH_10, AV_PIX_FMT_YUV420P10LE, 10, 1920, 1080, false};
+  const auto result =
+      ResolveVulkanH264ProfileCapability(requirements, BackendWithVideoProfileQuery());
+  EXPECT_EQ(result.status, VulkanH264ProfileStatus::UNSUPPORTED_PROFILE);
+  EXPECT_FALSE(result.IsQualified());
+  EXPECT_EQ(g_videoCapabilityQueryCount, 0);
+}
+
+TEST(VulkanDecodeCapability, DeviceCanRejectProfileDepthAndChromaCombination)
+{
+  g_videoCapabilityResult = VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+  g_videoCapabilityQueryCount = 0;
+  VulkanH264StreamRequirements requirements{
+      AV_PROFILE_H264_HIGH, AV_PIX_FMT_YUV420P10LE, 10, 1280, 720, true};
+  const auto result =
+      ResolveVulkanH264ProfileCapability(requirements, BackendWithVideoProfileQuery());
+  EXPECT_EQ(result.status, VulkanH264ProfileStatus::DEVICE_PROFILE_UNSUPPORTED);
+  EXPECT_EQ(g_videoCapabilityQueryCount, 1);
+  EXPECT_EQ(g_queriedBitDepth, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
+  EXPECT_EQ(g_queriedChroma, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR);
+  EXPECT_EQ(g_queriedPictureLayout,
+            VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_INTERLACED_INTERLEAVED_LINES_BIT_KHR);
+  g_videoCapabilityResult = VK_SUCCESS;
+}
+
+TEST(VulkanDecodeCapability, H264ProfileQualificationFailsClosedForUnknownOrInvalidFacts)
+{
+  auto backend = BackendWithVideoProfileQuery();
+  VulkanH264StreamRequirements requirements{
+      AV_PROFILE_UNKNOWN, AV_PIX_FMT_YUV420P, 8, 1920, 1080, false};
+  EXPECT_EQ(ResolveVulkanH264ProfileCapability(requirements, backend).status,
+            VulkanH264ProfileStatus::UNKNOWN_PROFILE);
+
+  requirements.profile = AV_PROFILE_H264_HIGH;
+  requirements.softwarePixelFormat = AV_PIX_FMT_NONE;
+  EXPECT_EQ(ResolveVulkanH264ProfileCapability(requirements, backend).status,
+            VulkanH264ProfileStatus::UNKNOWN_STREAM_FORMAT);
+
+  requirements.softwarePixelFormat = AV_PIX_FMT_YUV420P;
+  requirements.bitsPerRawSample = 10;
+  EXPECT_EQ(ResolveVulkanH264ProfileCapability(requirements, backend).status,
+            VulkanH264ProfileStatus::STREAM_FORMAT_UNSUPPORTED);
+
+  requirements.bitsPerRawSample = 8;
+  requirements.codedWidth = 0;
+  EXPECT_EQ(ResolveVulkanH264ProfileCapability(requirements, backend).status,
+            VulkanH264ProfileStatus::UNKNOWN_STREAM_EXTENT);
+
+  requirements.codedWidth = 5000;
+  const auto extent = ResolveVulkanH264ProfileCapability(requirements, backend);
+  EXPECT_EQ(extent.status, VulkanH264ProfileStatus::CODED_EXTENT_UNSUPPORTED);
 }
 
 TEST(VulkanDecodeCapability, VulkanFormatSelectionIsExplicitAndPreservesFallbackCandidates)

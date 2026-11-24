@@ -405,6 +405,13 @@ public:
       return VulkanRuntimePresentationEligibility::BLOCKED;
     return VulkanRuntimePresentationEligibility::NOT_PREPARED;
   }
+  //! After candidate T is sealed, permit only that exact admitted first picture to
+  //! enter new candidate compositions. Pending GPU work may still reconcile; normal ACTIVE
+  //! execution is unaffected. This does not retain or fabricate a presentation resource.
+  [[nodiscard]] bool SealFirstCandidateCompositionSource(
+      const VideoPictureIdentity& source) noexcept;
+  [[nodiscard]] bool CanSealFirstCandidateCompositionSource(
+      const VideoPictureIdentity& source) const noexcept;
   [[nodiscard]] bool PrepareActivation() noexcept;
   void CommitPreparedActivation() noexcept;
   void CancelPreparedActivation() noexcept;
@@ -1217,6 +1224,7 @@ private:
   std::optional<KODI::VIDEO::PresentationTargetIdentity> m_supersededTargetIdentity;
   uint64_t m_supersededGuiPoolGeneration{};
   bool m_candidateVideoExecutionReady{};
+  std::optional<VideoPictureIdentity> m_sealedFirstCandidateCompositionSource;
   bool m_outputOwnerBindingsPublished{};
   uint64_t m_pendingPresentationGeneration{};
   VulkanWaylandPresentationNativeApi m_pendingPresentationApi{};

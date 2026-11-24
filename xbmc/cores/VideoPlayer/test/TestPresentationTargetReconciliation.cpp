@@ -317,6 +317,67 @@ TEST(TestPresentationTargetReconciliation, MissingOrWrongRealizationRejectsUse)
             PresentationTargetUseQualification::STALE_REALIZATION);
 }
 
+TEST(TestPresentationTargetReconciliation, UnboundSuccessorRequiresBootstrapNotStaleUse)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Target(5, 21);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = coordinator.Snapshot().preparing->generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  // The replacement renderer participates in target ownership, but its graph
+  // has no realization binding yet. Absence must remain an empty optional.
+  auto successor = ReadyParticipant(generation, identity);
+  successor.realization.reset();
+  successor.retirement.reset();
+  const auto unbound = QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt,
+                                                    successor, 5);
+  EXPECT_EQ(unbound, PresentationTargetUseQualification::REALIZATION_UNKNOWN);
+  EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(unbound));
+
+  // An *engaged* default-constructed observation is not equivalent to absent
+  // evidence: it must fail closed and must never acquire bootstrap authority.
+  successor.realization.emplace();
+  const auto fabricated = QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt,
+                                                       successor, 5);
+  EXPECT_EQ(fabricated, PresentationTargetUseQualification::STALE_REALIZATION);
+  EXPECT_FALSE(IsPresentationTargetUseBootstrapRecoverable(fabricated));
+}
+
+TEST(TestPresentationTargetReconciliation, ReplacementBindingStaysGenerationExact)
+{
+  PresentationTargetCoordinator coordinator;
+  const auto identity = Target(5, 21);
+  ASSERT_EQ(coordinator.ReconcileCandidate(Available(identity)),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto generation = coordinator.Snapshot().preparing->generation;
+  ASSERT_EQ(coordinator.Activate(generation), PresentationTargetCoordinatorResult::ACCEPTED);
+
+  auto successor = ReadyParticipant(generation, identity);
+  EXPECT_EQ(QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt, successor, 5),
+            PresentationTargetUseQualification::AUTHORIZED);
+
+  successor.realization->lifecycle = PresentationTargetRealizationLifecycle::PREPARING;
+  const auto preparing = QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt,
+                                                      successor, 5);
+  EXPECT_EQ(preparing, PresentationTargetUseQualification::REALIZATION_NOT_READY);
+  EXPECT_TRUE(IsPresentationTargetUseBootstrapRecoverable(preparing));
+
+  successor.realization->lifecycle = PresentationTargetRealizationLifecycle::READY;
+  successor.realization->binding.targetGeneration =
+      PresentationTargetGeneration{generation.value + 1};
+  const auto stale = QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt,
+                                                  successor, 5);
+  EXPECT_EQ(stale, PresentationTargetUseQualification::STALE_REALIZATION);
+  EXPECT_FALSE(IsPresentationTargetUseBootstrapRecoverable(stale));
+
+  successor = ReadyParticipant(generation, identity);
+  successor.rendererExecutionGeneration = 6;
+  EXPECT_EQ(QualifyPresentationTargetUse(coordinator.Snapshot(), std::nullopt, successor, 5),
+            PresentationTargetUseQualification::STALE_RENDERER);
+}
+
 TEST(TestPresentationTargetReconciliation, NonparticipantUsesLegacyCompatibility)
 {
   PresentationTargetRealizationParticipantObservation participant;

@@ -76,12 +76,13 @@ VideoRealizedOutputObservation RealizedOutput(OutputSurfaceEncoding encoding)
 void SetRendererExecution(VideoPresentationInfo& presentation,
                           std::optional<VideoRenderTargetFormat> processingTarget)
 {
-  RendererFrameRealizationResult execution;
-  execution.identity = presentation.identity;
-  execution.handle = presentation.handle;
-  execution.rendererExecutionGeneration = 7;
+  auto imported = ImportedRepresentation();
+  imported.identity = presentation.identity;
+  imported.handle = presentation.handle;
+  imported.rendererExecutionGeneration = 7;
+  auto execution = RendererFrameRealizationResult::ImportedRepresentationPublished(imported);
   execution.processingTarget = processingTarget;
-  presentation.rendererExecution = execution;
+  presentation.rendererExecution = std::move(execution);
 }
 } // unnamed namespace
 
@@ -184,8 +185,200 @@ TEST(TestPlayerInfoVideoViewModel, O2D2SdrWithoutFrameWitnessReportsIndependentF
 
   ASSERT_NE(pipeline, nullptr);
   ASSERT_NE(processing, nullptr);
-  EXPECT_EQ(pipeline->value, "Vulkan Video (picture) • Vulkan (configured)");
-  EXPECT_EQ(processing->value, "libplacebo (configured)");
+  EXPECT_EQ(pipeline->value, "Vulkan / Vulkan Video · configured");
+  EXPECT_EQ(processing->value, "libplacebo · configured");
+}
+
+TEST(TestPlayerInfoVideoViewModel, VulkanGraphSubmissionIsExactWithoutColourOutputTicket)
+{
+  auto presentation = CurrentPresentation();
+  presentation.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+  presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+  presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+  presentation.rendererGraphExecution = RendererGraphExecutionObservation{
+      presentation.identity, presentation.handle, 7, 11, 12, 13};
+
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* pipeline = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  const auto* processing = FindRow(view.normalOutput, PlayerInfoVideoField::PROCESSING);
+  ASSERT_NE(pipeline, nullptr);
+  ASSERT_NE(processing, nullptr);
+  EXPECT_EQ(pipeline->value, "Vulkan / Vulkan Video");
+  EXPECT_EQ(processing->value, "libplacebo");
+
+  auto stale = presentation;
+  stale.rendererGraphExecution->identity.sequence++;
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{stale}).normalOutput,
+                    PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+
+  auto wrongOwner = presentation;
+  wrongOwner.rendererCapabilities.selectedRendererId = "standalone-libplacebo";
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{wrongOwner}).normalOutput,
+                    PlayerInfoVideoField::VIDEO_PIPELINE), nullptr);
+}
+
+TEST(TestPlayerInfoVideoViewModel, VulkanGraphEvidenceDoesNotDependOnHdrOutputActivation)
+{
+  auto makePresentation = [](VideoSourceClassification classification)
+  {
+    auto presentation = CurrentPresentation();
+    presentation.source.color.classification = classification;
+    presentation.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+    presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+    presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+    presentation.rendererGraphExecution = RendererGraphExecutionObservation{
+        presentation.identity, presentation.handle, 7, 11, 12, 13};
+    presentation.workTicket.reset();
+    return presentation;
+  };
+
+  const auto hdr = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{
+      makePresentation(VideoSourceClassification::HDR10)});
+  const auto sdr = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{
+      makePresentation(VideoSourceClassification::SDR)});
+
+  const auto* hdrPipeline = FindRow(hdr.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  const auto* sdrPipeline = FindRow(sdr.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  const auto* hdrProcessing = FindRow(hdr.normalOutput, PlayerInfoVideoField::PROCESSING);
+  const auto* sdrProcessing = FindRow(sdr.normalOutput, PlayerInfoVideoField::PROCESSING);
+  ASSERT_NE(hdrPipeline, nullptr);
+  ASSERT_NE(sdrPipeline, nullptr);
+  ASSERT_NE(hdrProcessing, nullptr);
+  ASSERT_NE(sdrProcessing, nullptr);
+  EXPECT_EQ(hdrPipeline->value, "Vulkan / Vulkan Video");
+  EXPECT_EQ(sdrPipeline->value, hdrPipeline->value);
+  EXPECT_EQ(hdrProcessing->value, "libplacebo");
+  EXPECT_EQ(sdrProcessing->value, hdrProcessing->value);
+}
+
+TEST(TestPlayerInfoVideoViewModel, RendererDecoderRouteFormattingIsColourIndependent)
+{
+  auto makePresentation = [](VideoSourceClassification classification,
+                             bool exactRendererWitness)
+  {
+    auto presentation = CurrentPresentation();
+    presentation.source.color.classification = classification;
+    presentation.decoderRoute = VideoDecoderRoute::VULKAN_VIDEO;
+    presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+    presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+    if (exactRendererWitness)
+      SetRendererExecution(presentation, std::nullopt);
+    return presentation;
+  };
+
+  for (const bool exactRendererWitness : {false, true})
+  {
+    const auto hdr = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{
+        makePresentation(VideoSourceClassification::HDR10, exactRendererWitness)});
+    const auto sdr = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{
+        makePresentation(VideoSourceClassification::SDR, exactRendererWitness)});
+
+    const auto* hdrPipeline = FindRow(hdr.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+    const auto* sdrPipeline = FindRow(sdr.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+    const auto* hdrProcessing = FindRow(hdr.normalOutput, PlayerInfoVideoField::PROCESSING);
+    const auto* sdrProcessing = FindRow(sdr.normalOutput, PlayerInfoVideoField::PROCESSING);
+    ASSERT_NE(hdrPipeline, nullptr);
+    ASSERT_NE(sdrPipeline, nullptr);
+    ASSERT_NE(hdrProcessing, nullptr);
+    ASSERT_NE(sdrProcessing, nullptr);
+    EXPECT_EQ(hdrPipeline->value, sdrPipeline->value);
+    EXPECT_EQ(hdrProcessing->value, sdrProcessing->value);
+    EXPECT_EQ(hdrPipeline->value,
+              exactRendererWitness ? "Vulkan / Vulkan Video"
+                                   : "Vulkan / Vulkan Video · configured");
+    EXPECT_EQ(hdrProcessing->value,
+              exactRendererWitness ? "libplacebo" : "libplacebo · configured");
+  }
+}
+
+TEST(TestPlayerInfoVideoViewModel, IntegratedRendererAndDecoderRoutesUseRuntimeEvidence)
+{
+  struct RouteCase
+  {
+    const char* rendererId;
+    VideoDecoderRoute decoder;
+    const char* expected;
+  };
+  const RouteCase routes[] = {
+      {"vulkan-native", VideoDecoderRoute::VULKAN_VIDEO, "Vulkan / Vulkan Video"},
+      {"vulkan-native", VideoDecoderRoute::VAAPI, "Vulkan / VAAPI"},
+      {"vulkan-native", VideoDecoderRoute::SOFTWARE, "Vulkan / Software"},
+      {"standalone-libplacebo", VideoDecoderRoute::VAAPI, "OpenGL / VAAPI"},
+      {"standalone-libplacebo", VideoDecoderRoute::SOFTWARE, "OpenGL / Software"},
+  };
+
+  for (const auto& route : routes)
+  {
+    auto presentation = CurrentPresentation();
+    presentation.decoderRoute = route.decoder;
+    presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+    presentation.rendererCapabilities.selectedRendererId = route.rendererId;
+    SetRendererExecution(presentation, std::nullopt);
+
+    const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+    const auto* pipeline = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+    ASSERT_NE(pipeline, nullptr);
+    EXPECT_EQ(pipeline->value, route.expected);
+  }
+}
+
+TEST(TestPlayerInfoVideoViewModel, ColourOutputToneMappingAndScalingRemainIndependent)
+{
+  auto makePresentation = [](VideoSourceClassification classification,
+                             OutputSurfaceEncoding output,
+                             VideoScaleRelationship scale)
+  {
+    auto presentation = CurrentPresentation();
+    presentation.source.color.classification = classification;
+    presentation.decoderRoute = VideoDecoderRoute::VAAPI;
+    presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+    presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+    SetRendererExecution(presentation, std::nullopt);
+    presentation.realizedOutput = RealizedOutput(output);
+    presentation.scale.relationship = scale;
+    return presentation;
+  };
+
+  auto sdr = makePresentation(VideoSourceClassification::SDR, OutputSurfaceEncoding::SDR,
+                              VideoScaleRelationship::UPSCALE);
+  sdr.colorPolicy.disposition = PolicyDisposition::SUPPORTED;
+  sdr.colorPolicy.execution = ColorExecutionDisposition::DIRECT;
+  sdr.colorPolicy.desiredOutput.mode = VideoOutputMode::SDR;
+  const auto sdrView = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{sdr});
+
+  const auto hdrView = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{makePresentation(
+      VideoSourceClassification::HDR10, OutputSurfaceEncoding::PQ,
+      VideoScaleRelationship::ONE_TO_ONE)});
+
+  const auto* sdrPipeline = FindRow(sdrView.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  const auto* hdrPipeline = FindRow(hdrView.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
+  const auto* sdrProcessing = FindRow(sdrView.normalOutput, PlayerInfoVideoField::PROCESSING);
+  const auto* hdrProcessing = FindRow(hdrView.normalOutput, PlayerInfoVideoField::PROCESSING);
+  ASSERT_NE(sdrPipeline, nullptr);
+  ASSERT_NE(hdrPipeline, nullptr);
+  ASSERT_NE(sdrProcessing, nullptr);
+  ASSERT_NE(hdrProcessing, nullptr);
+  EXPECT_EQ(sdrPipeline->value, hdrPipeline->value);
+  EXPECT_EQ(sdrProcessing->value, hdrProcessing->value);
+
+  const auto* sdrTone = FindRow(sdrView.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
+  const auto* hdrTone = FindRow(hdrView.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
+  const auto* sdrOutput = FindRow(sdrView.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT);
+  const auto* hdrOutput = FindRow(hdrView.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT);
+  const auto* sdrScaling = FindRow(sdrView.normalOutput, PlayerInfoVideoField::SCALING);
+  const auto* hdrScaling = FindRow(hdrView.normalOutput, PlayerInfoVideoField::SCALING);
+  ASSERT_NE(sdrTone, nullptr);
+  ASSERT_NE(hdrTone, nullptr);
+  ASSERT_NE(sdrOutput, nullptr);
+  ASSERT_NE(hdrOutput, nullptr);
+  ASSERT_NE(sdrScaling, nullptr);
+  ASSERT_NE(hdrScaling, nullptr);
+  EXPECT_EQ(sdrTone->state, PlayerInfoVideoValueState::NOT_REQUIRED);
+  EXPECT_EQ(hdrTone->state, PlayerInfoVideoValueState::UNVERIFIED);
+  EXPECT_EQ(sdrOutput->value, "SDR • BT.709");
+  EXPECT_EQ(hdrOutput->value, "PQ • BT.2020");
+  EXPECT_EQ(sdrScaling->value, "Upscale");
+  EXPECT_EQ(hdrScaling->value, "1:1");
 }
 
 TEST(TestPlayerInfoVideoViewModel, O2D2IncompleteConfigurationFailsClosed)
