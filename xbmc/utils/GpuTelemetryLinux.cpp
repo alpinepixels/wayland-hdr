@@ -11,14 +11,19 @@
 #include "utils/StringUtils.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <charconv>
 #include <cmath>
-#include <cctype>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <system_error>
 #include <tuple>
 #include <vector>
+
+#include <dlfcn.h>
+#include <unistd.h>
 
 namespace KODI::UTILS
 {
@@ -36,6 +41,11 @@ struct Attribute
   AttributeStatus status{AttributeStatus::UNSUPPORTED};
   std::string value;
 };
+
+bool IsMissing(const std::error_code& error) noexcept
+{
+  return error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory;
+}
 
 Attribute ReadAttribute(const std::filesystem::path& path)
 {
@@ -124,9 +134,8 @@ GpuMeasurement<uint64_t> HexId(const std::filesystem::path& path)
 
 std::string Lower(std::string value)
 {
-  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   return value;
 }
 
@@ -163,6 +172,174 @@ GpuMeasurement<uint64_t> Frequency(const std::filesystem::path& path)
   return GpuMeasurement<uint64_t>::Available(*hertz);
 }
 
+GpuMeasurement<uint64_t> FrequencyMHz(const std::filesystem::path& path)
+{
+  const auto attribute = ReadAttribute(path);
+  if (attribute.status != AttributeStatus::AVAILABLE)
+    return Missing<uint64_t>(attribute);
+  const auto megahertz = ParseUnsigned(attribute.value);
+  if (!megahertz || *megahertz > 10'000'000ULL)
+    return GpuMeasurement<uint64_t>::TemporarilyUnavailable();
+  return GpuMeasurement<uint64_t>::Available(*megahertz * 1'000'000ULL);
+}
+
+GpuMeasurement<uint64_t> IntelGraphicsFrequency(const std::filesystem::path& device,
+                                                std::string_view driver)
+{
+  std::vector<uint64_t> values;
+  bool unreadable = false;
+  bool missing = false;
+  std::error_code error;
+  const auto readOne = [&](const std::filesystem::path& path)
+  {
+    const auto value = FrequencyMHz(path);
+    if (value.IsAvailable())
+      values.push_back(*value.value);
+    else
+    {
+      unreadable |= value.state == GpuMeasurementState::TEMPORARILY_UNAVAILABLE;
+      missing |= value.state == GpuMeasurementState::UNSUPPORTED;
+    }
+  };
+
+  if (driver == "i915")
+  {
+    const auto gtRoot = device / "gt";
+    std::filesystem::directory_iterator it(gtRoot, error), end;
+    for (; !error && it != end; it.increment(error))
+    {
+      const auto name = it->path().filename().string();
+      if (name.starts_with("gt") && it->is_directory(error) && !error)
+        readOne(it->path() / "rps_act_freq_mhz");
+    }
+  }
+  else
+  {
+    const auto sysfsDirectories = [&](const std::filesystem::path& parent, std::string_view prefix)
+    {
+      std::vector<std::filesystem::path> directories;
+      std::error_code directoryError;
+      std::filesystem::directory_iterator it(parent, directoryError), end;
+      for (; !directoryError && it != end; it.increment(directoryError))
+      {
+        const auto name = it->path().filename().string();
+        if (name.starts_with(prefix) && it->is_directory(directoryError) && !directoryError)
+          directories.emplace_back(it->path());
+      }
+      if (directoryError && !IsMissing(directoryError))
+        unreadable = true;
+      return directories;
+    };
+    const auto tiles = sysfsDirectories(device, "tile");
+    for (const auto& tile : tiles)
+    {
+      const auto gts = sysfsDirectories(tile, "gt");
+      if (gts.empty())
+        unreadable = true;
+      for (const auto& gt : gts)
+        readOne(gt / "freq0/act_freq");
+    }
+  }
+
+  if (values.empty())
+    return unreadable || (error && !IsMissing(error))
+               ? GpuMeasurement<uint64_t>::TemporarilyUnavailable()
+               : GpuMeasurement<uint64_t>::Unsupported();
+  if (unreadable || missing || !std::all_of(values.begin(), values.end(),
+                                 [&values](uint64_t value) { return value == values.front(); }))
+    return GpuMeasurement<uint64_t>::TemporarilyUnavailable();
+  return GpuMeasurement<uint64_t>::Available(values.front());
+}
+
+GpuMeasurement<double> IntelTemperature(const std::filesystem::path& device,
+                                        std::string_view driver)
+{
+  const auto hwmon = device / "hwmon";
+  bool found = false;
+  bool unreadable = false;
+  std::error_code error;
+  std::filesystem::directory_iterator it(hwmon, error), end;
+  for (; !error && it != end; it.increment(error))
+  {
+    if (!it->is_directory(error) || error)
+      continue;
+    const auto name = ReadAttribute(it->path() / "name");
+    if (name.status != AttributeStatus::AVAILABLE || Lower(name.value) != driver)
+      continue;
+    if (driver == "i915")
+    {
+      // The documented i915 ABI defines temp1_input as GPU package temperature.
+      const auto sensor = ReadAttribute(it->path() / "temp1_input");
+      auto measurement = Temperature(it->path() / "temp1_input");
+      if (measurement.IsAvailable())
+        return measurement;
+      found |= sensor.status == AttributeStatus::AVAILABLE;
+      unreadable |= sensor.status == AttributeStatus::TEMPORARILY_UNAVAILABLE ||
+                    measurement.state == GpuMeasurementState::TEMPORARILY_UNAVAILABLE;
+      continue;
+    }
+
+    std::error_code channelError;
+    std::filesystem::directory_iterator channel(it->path(), channelError), channelEnd;
+    for (; !channelError && channel != channelEnd; channel.increment(channelError))
+    {
+      const auto filename = channel->path().filename().string();
+      if (!filename.starts_with("temp") || !filename.ends_with("_label"))
+        continue;
+      const auto label = ReadAttribute(channel->path());
+      const auto normalized = Lower(label.value);
+      if (label.status != AttributeStatus::AVAILABLE ||
+          (normalized != "gpu package" && normalized != "package" && normalized != "gpu"))
+        continue;
+      found = true;
+      const auto stem = filename.substr(0, filename.size() - std::string{"_label"}.size());
+      const auto inputPath = it->path() / (stem + "_input");
+      const auto sensor = ReadAttribute(inputPath);
+      auto measurement = Temperature(inputPath);
+      if (measurement.IsAvailable())
+        return measurement;
+      found |= sensor.status == AttributeStatus::AVAILABLE;
+      unreadable |= sensor.status == AttributeStatus::TEMPORARILY_UNAVAILABLE ||
+                    measurement.state == GpuMeasurementState::TEMPORARILY_UNAVAILABLE;
+    }
+  }
+  return found || unreadable || (error && !IsMissing(error))
+             ? GpuMeasurement<double>::TemporarilyUnavailable()
+             : GpuMeasurement<double>::Unsupported();
+}
+
+GpuMeasurement<uint64_t> IntelEnergy(const std::filesystem::path& device, std::string_view driver)
+{
+  bool unreadable = false;
+  const auto hwmon = device / "hwmon";
+  std::error_code error;
+  std::filesystem::directory_iterator it(hwmon, error), end;
+  for (; !error && it != end; it.increment(error))
+  {
+    if (!it->is_directory(error) || error)
+      continue;
+    const auto name = ReadAttribute(it->path() / "name");
+    if (name.status != AttributeStatus::AVAILABLE || Lower(name.value) != driver)
+      continue;
+    const auto attribute = ReadAttribute(it->path() / "energy1_input");
+    const auto value = Bytes(attribute);
+    if (value.IsAvailable())
+      return value;
+    unreadable |= attribute.status == AttributeStatus::TEMPORARILY_UNAVAILABLE;
+  }
+  if (unreadable || (error && !IsMissing(error)))
+    return GpuMeasurement<uint64_t>::TemporarilyUnavailable();
+  return GpuMeasurement<uint64_t>::Unsupported();
+}
+
+GpuMeasurement<std::string> DeviceName(const std::filesystem::path& device);
+
+GpuMeasurement<std::string> IntelDeviceName(const std::filesystem::path& device)
+{
+  // Several kernels expose a firmware product name; PCI IDs alone are not a model name.
+  return DeviceName(device);
+}
+
 struct HwmonChannel
 {
   std::filesystem::path directory;
@@ -183,9 +360,8 @@ std::vector<HwmonChannel> HwmonChannels(const std::filesystem::path& device)
     if (name.status == AttributeStatus::AVAILABLE && Lower(name.value) == "amdgpu")
       channels.push_back({it->path(), name.value});
   }
-  std::sort(channels.begin(), channels.end(), [](const auto& a, const auto& b) {
-    return a.directory.native() < b.directory.native();
-  });
+  std::sort(channels.begin(), channels.end(), [](const auto& a, const auto& b)
+            { return a.directory.native() < b.directory.native(); });
   return channels;
 }
 
@@ -282,9 +458,8 @@ GpuMeasurement<std::string> DeviceName(const std::filesystem::path& device)
   if (attribute.status != AttributeStatus::AVAILABLE)
     return Missing<std::string>(attribute);
   if (attribute.value.size() > 256 ||
-      std::any_of(attribute.value.begin(), attribute.value.end(), [](unsigned char c) {
-        return c < 0x20 || c == 0x7f;
-      }))
+      std::any_of(attribute.value.begin(), attribute.value.end(),
+                  [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
   {
     return GpuMeasurement<std::string>::TemporarilyUnavailable();
   }
@@ -307,8 +482,8 @@ std::optional<LinuxDrmDevice> LinuxDrmDeviceResolver::Resolve(
   const auto major = static_cast<uint32_t>(encodedMajor - 1);
   const auto minor = static_cast<uint32_t>(encodedMinor - 1);
   std::error_code error;
-  const auto node = m_sysfsRoot / "dev/char" /
-                    (std::to_string(major) + ":" + std::to_string(minor));
+  const auto node =
+      m_sysfsRoot / "dev/char" / (std::to_string(major) + ":" + std::to_string(minor));
   const auto target = std::filesystem::canonical(node / "device", error);
   if (error || !std::filesystem::is_directory(target, error) || error)
     return std::nullopt;
@@ -332,9 +507,12 @@ std::optional<LinuxDrmDevice> LinuxDrmDeviceResolver::Resolve(
   if (relativePath.empty() || *relativePath.begin() == "..")
     return std::nullopt;
 
-  return LinuxDrmDevice{KODI::RENDERING::GraphicsPhysicalDeviceIdentity{identity.value}, target,
-                        driverPath.filename().string(), static_cast<uint32_t>(*vendor.value),
-                        static_cast<uint32_t>(*device.value), target.filename().string()};
+  return LinuxDrmDevice{KODI::RENDERING::GraphicsPhysicalDeviceIdentity{identity.value},
+                        target,
+                        driverPath.filename().string(),
+                        static_cast<uint32_t>(*vendor.value),
+                        static_cast<uint32_t>(*device.value),
+                        target.filename().string()};
 }
 
 std::optional<GpuTelemetrySnapshot> AmdGpuTelemetryProvider::Collect(
@@ -356,8 +534,7 @@ std::optional<GpuTelemetrySnapshot> AmdGpuTelemetryProvider::Collect(
 
   const auto used = Bytes(ReadAttribute(device->sysfsDevice / "mem_info_vram_used"));
   const auto total = Bytes(ReadAttribute(device->sysfsDevice / "mem_info_vram_total"));
-  if (used.IsAvailable() && total.IsAvailable() && *total.value != 0 &&
-      *used.value <= *total.value)
+  if (used.IsAvailable() && total.IsAvailable() && *total.value != 0 && *used.value <= *total.value)
   {
     snapshot.vramUsedBytes = used;
     snapshot.vramTotalBytes = total;
@@ -386,10 +563,381 @@ std::optional<GpuTelemetrySnapshot> AmdGpuTelemetryProvider::Collect(
   return snapshot;
 }
 
+std::optional<GpuTelemetrySnapshot> IntelGpuTelemetryProvider::Collect(
+    const GpuTelemetryDeviceAuthority& authority) const
+{
+  if (!authority.IsValid())
+    return std::nullopt;
+  const auto device = m_resolver.Resolve(authority.executionContext.physicalDevice);
+  if (!device || device->vendorId != 0x8086 || (device->driver != "i915" && device->driver != "xe"))
+    return std::nullopt;
+
+  GpuTelemetrySnapshot snapshot;
+  snapshot.executionContext = authority.executionContext;
+  snapshot.deviceAuthorityGeneration = authority.publicationGeneration;
+  snapshot.sampledAt = GpuTelemetrySnapshot::Clock::now();
+  snapshot.deviceName = IntelDeviceName(device->sysfsDevice);
+  snapshot.deviceGpuUtilisationPercent =
+      Percent(ReadAttribute(device->sysfsDevice / "gpu_busy_percent"));
+
+  const auto used = Bytes(ReadAttribute(device->sysfsDevice / "mem_info_vram_used"));
+  const auto total = Bytes(ReadAttribute(device->sysfsDevice / "mem_info_vram_total"));
+  snapshot.vramUsedBytes = used;
+  snapshot.vramTotalBytes = total;
+  if (used.IsAvailable() && total.IsAvailable() && *total.value != 0 && *used.value <= *total.value)
+  {
+    snapshot.vramUtilisationPercent = GpuMeasurement<double>::Available(
+        static_cast<double>(*used.value) * 100.0 / static_cast<double>(*total.value));
+  }
+  else if (used.state == GpuMeasurementState::UNSUPPORTED ||
+           total.state == GpuMeasurementState::UNSUPPORTED)
+  {
+    snapshot.vramUtilisationPercent = GpuMeasurement<double>::Unsupported();
+  }
+  else
+  {
+    snapshot.vramUtilisationPercent = GpuMeasurement<double>::TemporarilyUnavailable();
+  }
+
+  snapshot.temperatureCelsius = IntelTemperature(device->sysfsDevice, device->driver);
+  const auto energy = IntelEnergy(device->sysfsDevice, device->driver);
+  if (!energy.IsAvailable())
+  {
+    snapshot.powerWatts = energy.state == GpuMeasurementState::UNSUPPORTED
+                              ? GpuMeasurement<double>::Unsupported()
+                              : GpuMeasurement<double>::TemporarilyUnavailable();
+    std::lock_guard lock{m_energyMutex};
+    m_energyBaseline.reset();
+  }
+  else
+  {
+    std::lock_guard lock{m_energyMutex};
+    if (m_energyBaseline)
+    {
+      const auto [previousAuthority, previousEnergy, previousAt] = *m_energyBaseline;
+      if (previousAuthority == authority && *energy.value >= previousEnergy &&
+          snapshot.sampledAt > previousAt)
+      {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(snapshot.sampledAt - previousAt);
+        snapshot.powerWatts = IntelPowerFromEnergyDelta(*energy.value - previousEnergy, elapsed);
+      }
+      else
+        snapshot.powerWatts = GpuMeasurement<double>::TemporarilyUnavailable();
+    }
+    else
+      snapshot.powerWatts = GpuMeasurement<double>::TemporarilyUnavailable();
+    m_energyBaseline = std::make_tuple(authority, *energy.value, snapshot.sampledAt);
+  }
+  snapshot.graphicsClockHertz = IntelGraphicsFrequency(device->sysfsDevice, device->driver);
+  snapshot.memoryClockHertz = GpuMeasurement<uint64_t>::Unsupported();
+  return snapshot;
+}
+
+GpuMeasurement<double> IntelPowerFromEnergyDelta(uint64_t deltaMicrojoules,
+                                                 std::chrono::nanoseconds elapsed) noexcept
+{
+  if (elapsed <= std::chrono::nanoseconds::zero())
+    return GpuMeasurement<double>::TemporarilyUnavailable();
+  const long double watts = static_cast<long double>(deltaMicrojoules) * 1000.0L /
+                            static_cast<long double>(elapsed.count());
+  if (!std::isfinite(watts) || watts > 5000.0L)
+    return GpuMeasurement<double>::TemporarilyUnavailable();
+  return GpuMeasurement<double>::Available(static_cast<double>(watts));
+}
+
+struct NvidiaGpuTelemetryProvider::Impl
+{
+  using Return = int;
+  using Device = void*;
+  using Init = Return (*)();
+  using Shutdown = Return (*)();
+  using GetByPci = Return (*)(const char*, Device*);
+  using GetName = Return (*)(Device, char*, unsigned int);
+  struct Utilization
+  {
+    unsigned int gpu;
+    unsigned int memory;
+  };
+  struct Memory
+  {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+  };
+  using GetUtilization = Return (*)(Device, Utilization*);
+  using GetMemory = Return (*)(Device, Memory*);
+  using GetTemperature = Return (*)(Device, unsigned int, unsigned int*);
+  using GetPower = Return (*)(Device, unsigned int*);
+  using GetClock = Return (*)(Device, unsigned int, unsigned int*);
+  struct ProcessUtilization
+  {
+    unsigned int pid;
+    unsigned long long timestamp;
+    unsigned int sm;
+    unsigned int memory;
+    unsigned int encoder;
+    unsigned int decoder;
+  };
+  using GetProcessUtilization = Return (*)(Device,
+                                           ProcessUtilization*,
+                                           unsigned int*,
+                                           unsigned long long);
+
+  explicit Impl(std::string path) : libraryPath(std::move(path)) {}
+  ~Impl()
+  {
+    if (initialized && shutdown)
+      static_cast<void>(shutdown());
+    if (library)
+      dlclose(library);
+  }
+
+  template<typename T>
+  T Symbol(const char* name)
+  {
+    return reinterpret_cast<T>(dlsym(library, name));
+  }
+
+  bool Initialize()
+  {
+    if (attempted)
+      return initialized;
+    attempted = true;
+    library = dlopen(libraryPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+    if (!library)
+      return false;
+    init = Symbol<Init>("nvmlInit_v2");
+    if (!init)
+      init = Symbol<Init>("nvmlInit");
+    shutdown = Symbol<Shutdown>("nvmlShutdown");
+    getByPci = Symbol<GetByPci>("nvmlDeviceGetHandleByPciBusId_v2");
+    if (!getByPci)
+      getByPci = Symbol<GetByPci>("nvmlDeviceGetHandleByPciBusId");
+    if (!init || !shutdown || !getByPci)
+      return false;
+    initialized = init() == 0;
+    return initialized;
+  }
+
+  std::string libraryPath;
+  void* library{};
+  bool attempted{};
+  bool initialized{};
+  Init init{};
+  Shutdown shutdown{};
+  GetByPci getByPci{};
+  unsigned long long lastProcessTimestamp{};
+};
+
+NvidiaGpuTelemetryProvider::NvidiaGpuTelemetryProvider(std::filesystem::path sysfsRoot,
+                                                       std::string libraryPath)
+  : m_resolver(std::move(sysfsRoot)),
+    m_impl(std::make_unique<Impl>(std::move(libraryPath)))
+{
+}
+
+NvidiaGpuTelemetryProvider::~NvidiaGpuTelemetryProvider() = default;
+
+std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
+    const GpuTelemetryDeviceAuthority& authority)
+{
+  if (!authority.IsValid())
+    return std::nullopt;
+  const auto physical = m_resolver.Resolve(authority.executionContext.physicalDevice);
+  if (!physical || physical->vendorId != 0x10de || physical->driver != "nvidia" ||
+      !m_impl->Initialize())
+    return std::nullopt;
+
+  Impl::Device handle{};
+  if (m_impl->getByPci(physical->pciAddress.c_str(), &handle) != 0 || !handle)
+    return std::nullopt;
+
+  GpuTelemetrySnapshot snapshot;
+  snapshot.executionContext = authority.executionContext;
+  snapshot.deviceAuthorityGeneration = authority.publicationGeneration;
+  snapshot.sampledAt = GpuTelemetrySnapshot::Clock::now();
+  auto unavailable = [](int result)
+  {
+    return result == 3 ? GpuMeasurementState::UNSUPPORTED
+                       : GpuMeasurementState::TEMPORARILY_UNAVAILABLE;
+  };
+  auto& api = *m_impl;
+  if (auto function = api.Symbol<Impl::GetName>("nvmlDeviceGetName"))
+  {
+    std::array<char, 256> name{};
+    const int result = function(handle, name.data(), static_cast<unsigned int>(name.size()));
+    if (result == 0 && name[0] != '\0')
+      snapshot.deviceName = GpuMeasurement<std::string>::Available(name.data());
+    else
+      snapshot.deviceName = result == 3 ? GpuMeasurement<std::string>::Unsupported()
+                                        : GpuMeasurement<std::string>::TemporarilyUnavailable();
+  }
+  else
+    snapshot.deviceName = GpuMeasurement<std::string>::Unsupported();
+
+  if (auto function = api.Symbol<Impl::GetUtilization>("nvmlDeviceGetUtilizationRates"))
+  {
+    Impl::Utilization utilization{};
+    const int result = function(handle, &utilization);
+    snapshot.deviceGpuUtilisationPercent =
+        result == 0 && utilization.gpu <= 100
+            ? GpuMeasurement<double>::Available(utilization.gpu)
+            : (result == 0 ? GpuMeasurement<double>::TemporarilyUnavailable()
+                           : (unavailable(result) == GpuMeasurementState::UNSUPPORTED
+                                  ? GpuMeasurement<double>::Unsupported()
+                                  : GpuMeasurement<double>::TemporarilyUnavailable()));
+  }
+  else
+    snapshot.deviceGpuUtilisationPercent = GpuMeasurement<double>::Unsupported();
+
+  if (auto function = api.Symbol<Impl::GetMemory>("nvmlDeviceGetMemoryInfo"))
+  {
+    Impl::Memory memory{};
+    const int result = function(handle, &memory);
+    if (result == 0 && memory.total != 0 && memory.used <= memory.total)
+    {
+      snapshot.vramUsedBytes = GpuMeasurement<uint64_t>::Available(memory.used);
+      snapshot.vramTotalBytes = GpuMeasurement<uint64_t>::Available(memory.total);
+      snapshot.vramUtilisationPercent = GpuMeasurement<double>::Available(
+          static_cast<double>(memory.used) * 100.0 / static_cast<double>(memory.total));
+    }
+    else
+    {
+      const bool unsupported = result == 3;
+      snapshot.vramUsedBytes = unsupported ? GpuMeasurement<uint64_t>::Unsupported()
+                                           : GpuMeasurement<uint64_t>::TemporarilyUnavailable();
+      snapshot.vramTotalBytes = snapshot.vramUsedBytes;
+      snapshot.vramUtilisationPercent = unsupported
+                                            ? GpuMeasurement<double>::Unsupported()
+                                            : GpuMeasurement<double>::TemporarilyUnavailable();
+    }
+  }
+  else
+  {
+    snapshot.vramUsedBytes = GpuMeasurement<uint64_t>::Unsupported();
+    snapshot.vramTotalBytes = GpuMeasurement<uint64_t>::Unsupported();
+    snapshot.vramUtilisationPercent = GpuMeasurement<double>::Unsupported();
+  }
+
+  if (auto function = api.Symbol<Impl::GetTemperature>("nvmlDeviceGetTemperature"))
+  {
+    unsigned int temperature{};
+    const int result = function(handle, 0, &temperature);
+    snapshot.temperatureCelsius =
+        result == 0 && temperature <= 200
+            ? GpuMeasurement<double>::Available(temperature)
+            : (result == 3 ? GpuMeasurement<double>::Unsupported()
+                           : GpuMeasurement<double>::TemporarilyUnavailable());
+  }
+  else
+    snapshot.temperatureCelsius = GpuMeasurement<double>::Unsupported();
+
+  if (auto function = api.Symbol<Impl::GetPower>("nvmlDeviceGetPowerUsage"))
+  {
+    unsigned int milliwatts{};
+    const int result = function(handle, &milliwatts);
+    snapshot.powerWatts = result == 0 && milliwatts <= 2'000'000'000U
+                              ? GpuMeasurement<double>::Available(milliwatts / 1000.0)
+                              : (result == 3 ? GpuMeasurement<double>::Unsupported()
+                                             : GpuMeasurement<double>::TemporarilyUnavailable());
+  }
+  else
+    snapshot.powerWatts = GpuMeasurement<double>::Unsupported();
+
+  if (auto function = api.Symbol<Impl::GetClock>("nvmlDeviceGetClockInfo"))
+  {
+    unsigned int mhz{};
+    const int graphicsResult = function(handle, 0, &mhz);
+    snapshot.graphicsClockHertz =
+        graphicsResult == 0 && mhz <= 10'000'000U
+            ? GpuMeasurement<uint64_t>::Available(static_cast<uint64_t>(mhz) * 1'000'000ULL)
+            : GpuMeasurement<uint64_t>::TemporarilyUnavailable();
+    mhz = 0;
+    const int memoryResult = function(handle, 2, &mhz);
+    snapshot.memoryClockHertz =
+        memoryResult == 0 && mhz <= 10'000'000U
+            ? GpuMeasurement<uint64_t>::Available(static_cast<uint64_t>(mhz) * 1'000'000ULL)
+            : GpuMeasurement<uint64_t>::TemporarilyUnavailable();
+  }
+  else
+  {
+    snapshot.graphicsClockHertz = GpuMeasurement<uint64_t>::Unsupported();
+    snapshot.memoryClockHertz = GpuMeasurement<uint64_t>::Unsupported();
+  }
+
+  // SM utilization is not graphics-engine utilization. NVML process samples are sparse and
+  // expose decoder utilization separately; only a fresh Kodi PID decoder sample is meaningful.
+  if (auto function = api.Symbol<Impl::GetProcessUtilization>("nvmlDeviceGetProcessUtilization"))
+  {
+    std::vector<Impl::ProcessUtilization> samples(64);
+    unsigned int count = static_cast<unsigned int>(samples.size());
+    int result = function(handle, samples.data(), &count, api.lastProcessTimestamp);
+    if (result == 7 && count > samples.size() && count <= 4096)
+    {
+      samples.resize(count);
+      result = function(handle, samples.data(), &count, api.lastProcessTimestamp);
+    }
+    if (result == 0 && count <= samples.size())
+    {
+      uint64_t newest = api.lastProcessTimestamp;
+      std::optional<Impl::ProcessUtilization> newestKodiSample;
+      for (unsigned int i = 0; i < count; ++i)
+      {
+        const auto& sample = samples[i];
+        newest = std::max(newest, static_cast<uint64_t>(sample.timestamp));
+        if (sample.pid == static_cast<unsigned int>(getpid()) &&
+            sample.timestamp > api.lastProcessTimestamp && sample.decoder <= 100 &&
+            (!newestKodiSample || sample.timestamp > newestKodiSample->timestamp))
+          newestKodiSample = sample;
+      }
+      api.lastProcessTimestamp = newest;
+      snapshot.kodiVideoEngineUtilisationPercent =
+          newestKodiSample ? GpuMeasurement<double>::Available(newestKodiSample->decoder)
+                           : GpuMeasurement<double>::TemporarilyUnavailable();
+    }
+    else if (result == 3)
+      snapshot.kodiVideoEngineUtilisationPercent = GpuMeasurement<double>::Unsupported();
+    else
+      snapshot.kodiVideoEngineUtilisationPercent = GpuMeasurement<double>::TemporarilyUnavailable();
+  }
+  else
+    snapshot.kodiVideoEngineUtilisationPercent = GpuMeasurement<double>::Unsupported();
+  snapshot.kodiGraphicsUtilisationPercent = GpuMeasurement<double>::Unsupported();
+  return snapshot;
+}
+
+LinuxGpuTelemetryProvider::LinuxGpuTelemetryProvider(std::filesystem::path sysfsRoot,
+                                                     std::string nvmlLibrary)
+  : m_resolver(sysfsRoot),
+    m_amd(sysfsRoot),
+    m_intel(sysfsRoot),
+    m_nvidia(std::move(sysfsRoot), std::move(nvmlLibrary))
+{
+}
+
+std::optional<GpuTelemetrySnapshot> LinuxGpuTelemetryProvider::Collect(
+    const GpuTelemetryDeviceAuthority& authority)
+{
+  if (!authority.IsValid())
+    return std::nullopt;
+  const auto device = m_resolver.Resolve(authority.executionContext.physicalDevice);
+  if (!device)
+    return std::nullopt;
+  if (device->vendorId == 0x1002 && device->driver == "amdgpu")
+    return m_amd.Collect(authority);
+  if (device->vendorId == 0x8086 && (device->driver == "i915" || device->driver == "xe"))
+    return m_intel.Collect(authority);
+  if (device->vendorId == 0x10de && device->driver == "nvidia")
+    return m_nvidia.Collect(authority);
+  return std::nullopt;
+}
+
 std::optional<DrmClientFdInfo> ParseDrmClientFdInfo(std::string_view text)
 {
   DrmClientFdInfo result;
   std::map<std::string, uint32_t, std::less<>> capacities;
+  std::map<std::string, uint64_t, std::less<>> totals;
   bool sawDriver = false;
   bool sawPci = false;
   bool sawClient = false;
@@ -398,7 +946,7 @@ std::optional<DrmClientFdInfo> ParseDrmClientFdInfo(std::string_view text)
   {
     const auto lineEnd = text.find('\n', offset);
     auto line = text.substr(offset, lineEnd == std::string_view::npos ? text.size() - offset
-                                                                     : lineEnd - offset);
+                                                                      : lineEnd - offset);
     offset = lineEnd == std::string_view::npos ? text.size() + 1 : lineEnd + 1;
     const auto colon = line.find(':');
     if (colon == std::string_view::npos)
@@ -444,6 +992,32 @@ std::optional<DrmClientFdInfo> ParseDrmClientFdInfo(std::string_view text)
       continue;
     }
 
+    constexpr std::string_view totalCyclesPrefix{"drm-total-cycles-"};
+    if (key.starts_with(totalCyclesPrefix))
+    {
+      const std::string engine{key.substr(totalCyclesPrefix.size())};
+      const auto total = ParseUnsigned(value);
+      if (engine.empty() || !total)
+        totals[engine] = 0;
+      else
+        totals[engine] = *total;
+      continue;
+    }
+
+    constexpr std::string_view cyclesPrefix{"drm-cycles-"};
+    if (key.starts_with(cyclesPrefix))
+    {
+      const std::string engine{key.substr(cyclesPrefix.size())};
+      auto& counter = result.engines[engine];
+      counter.unit = DrmEngineCounter::Unit::CYCLES;
+      const auto cycles = ParseUnsigned(value);
+      if (engine.empty() || !cycles)
+        counter.valid = false;
+      else
+        counter.cumulativeCycles = *cycles;
+      continue;
+    }
+
     constexpr std::string_view enginePrefix{"drm-engine-"};
     if (!key.starts_with(enginePrefix))
       continue;
@@ -453,6 +1027,11 @@ std::optional<DrmClientFdInfo> ParseDrmClientFdInfo(std::string_view text)
     const auto separator = value.find_first_of(" \t");
     const auto number = value.substr(0, separator);
     auto& counter = result.engines[engine];
+    if (counter.unit == DrmEngineCounter::Unit::CYCLES)
+    {
+      counter.valid = false;
+      continue;
+    }
     if (separator == std::string_view::npos)
     {
       counter.valid = false;
@@ -474,6 +1053,14 @@ std::optional<DrmClientFdInfo> ParseDrmClientFdInfo(std::string_view text)
     return std::nullopt;
   for (auto& [engine, counter] : result.engines)
   {
+    if (counter.unit == DrmEngineCounter::Unit::CYCLES)
+    {
+      const auto total = totals.find(engine);
+      if (total == totals.end() || total->second == 0)
+        counter.valid = false;
+      else
+        counter.totalCycles = total->second;
+    }
     if (const auto capacity = capacities.find(engine); capacity != capacities.end())
     {
       if (capacity->second == 0)
@@ -500,21 +1087,27 @@ std::vector<QualifiedDrmClient> DeduplicateDrmClients(
     if (descriptor.driver != expectedDriver || descriptor.pciAddress != expectedPciAddress)
       continue;
     const Key key{descriptor.driver, expectedPhysicalDevice.value, descriptor.clientId};
-    auto [client, inserted] = clients.try_emplace(
-        key, QualifiedDrmClient{descriptor.driver, descriptor.pciAddress,
-                                expectedPhysicalDevice, descriptor.clientId, {}});
+    auto [client, inserted] = clients.try_emplace(key, QualifiedDrmClient{descriptor.driver,
+                                                                          descriptor.pciAddress,
+                                                                          expectedPhysicalDevice,
+                                                                          descriptor.clientId,
+                                                                          {}});
     for (const auto& [engine, counter] : descriptor.engines)
     {
       auto [stored, newEngine] = client->second.engines.try_emplace(engine, counter);
       if (newEngine)
         continue;
-      if (!stored->second.valid || !counter.valid || stored->second.capacity != counter.capacity)
+      if (!stored->second.valid || !counter.valid || stored->second.capacity != counter.capacity ||
+          stored->second.unit != counter.unit)
       {
         stored->second.valid = false;
         continue;
       }
       stored->second.cumulativeNanoseconds =
           std::max(stored->second.cumulativeNanoseconds, counter.cumulativeNanoseconds);
+      stored->second.cumulativeCycles =
+          std::max(stored->second.cumulativeCycles, counter.cumulativeCycles);
+      stored->second.totalCycles = std::max(stored->second.totalCycles, counter.totalCycles);
     }
   }
   std::vector<QualifiedDrmClient> result;
@@ -525,7 +1118,7 @@ std::vector<QualifiedDrmClient> DeduplicateDrmClients(
 }
 
 std::vector<QualifiedDrmClient> ReadProcessDrmClients(const LinuxDrmDevice& device,
-                                                       std::filesystem::path fdinfoDirectory)
+                                                      std::filesystem::path fdinfoDirectory)
 {
   if (!device.identity.IsValid() || device.driver.empty() || device.pciAddress.empty())
     return {};
@@ -535,9 +1128,8 @@ std::vector<QualifiedDrmClient> ReadProcessDrmClients(const LinuxDrmDevice& devi
   for (; !error && it != end; it.increment(error))
   {
     const auto filename = it->path().filename().string();
-    if (filename.empty() || !std::all_of(filename.begin(), filename.end(), [](unsigned char c) {
-          return std::isdigit(c);
-        }))
+    if (filename.empty() || !std::all_of(filename.begin(), filename.end(),
+                                         [](unsigned char c) { return std::isdigit(c); }))
       continue;
     std::ifstream input(it->path());
     if (!input)
@@ -639,7 +1231,8 @@ GpuEngineActivity LinuxDrmClientAccounting::Sample(
 
   const long double elapsedNs =
       std::chrono::duration<long double, std::nano>(sampledAt - *m_previousSampleAt).count();
-  const auto graphicsNamesFor = [](std::string_view driver) -> std::vector<std::string_view> {
+  const auto graphicsNamesFor = [](std::string_view driver) -> std::vector<std::string_view>
+  {
     if (driver == "amdgpu")
       return {"gfx"};
     if (driver == "i915")
@@ -648,8 +1241,9 @@ GpuEngineActivity LinuxDrmClientAccounting::Sample(
       return {"rcs"};
     return {};
   };
-  const auto videoNamesFor = [videoSemantics](std::string_view driver)
-      -> std::vector<std::string_view> {
+  const auto videoNamesFor =
+      [videoSemantics](std::string_view driver) -> std::vector<std::string_view>
+  {
     if (driver == "amdgpu")
     {
       if (videoSemantics == AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE)
@@ -678,8 +1272,12 @@ GpuEngineActivity LinuxDrmClientAccounting::Sample(
     bool incomplete{};
     uint32_t capacity{};
     uint64_t nanoseconds{};
+    uint64_t cycles{};
+    uint64_t totalCycles{};
+    DrmEngineCounter::Unit unit{DrmEngineCounter::Unit::NANOSECONDS};
   };
-  const auto calculate = [&](const std::vector<std::string_view>& names) {
+  const auto calculate = [&](const std::vector<std::string_view>& names)
+  {
     DeltaResult result;
     if (names.empty())
     {
@@ -692,40 +1290,77 @@ GpuEngineActivity LinuxDrmClientAccounting::Sample(
       for (const auto engine : names)
       {
         const auto currentCounter = currentClient.engines.find(engine);
-        const auto priorCounter = priorClient == previous.end()
-                                      ? std::map<std::string, DrmEngineCounter, std::less<>>::const_iterator{}
-                                      : priorClient->second.engines.find(engine);
+        const auto priorCounter =
+            priorClient == previous.end()
+                ? std::map<std::string, DrmEngineCounter, std::less<>>::const_iterator{}
+                : priorClient->second.engines.find(engine);
         const bool currentHas = currentCounter != currentClient.engines.end();
-        const bool priorHas = priorClient != previous.end() &&
-                              priorCounter != priorClient->second.engines.end();
+        const bool priorHas =
+            priorClient != previous.end() && priorCounter != priorClient->second.engines.end();
         if (!currentHas)
         {
           if (priorHas)
             result.incomplete = true;
           continue;
         }
+        const bool hadCounter = result.hasCounter;
         result.hasCounter = true;
         if (!currentCounter->second.valid || currentCounter->second.capacity == 0 || !priorHas ||
             !priorCounter->second.valid ||
             priorCounter->second.capacity != currentCounter->second.capacity ||
-            priorCounter->second.cumulativeNanoseconds >
-                currentCounter->second.cumulativeNanoseconds)
+            priorCounter->second.unit != currentCounter->second.unit)
         {
           result.incomplete = true;
           continue;
         }
+        if (hadCounter && result.unit != currentCounter->second.unit)
+        {
+          result.incomplete = true;
+          continue;
+        }
+        result.unit = currentCounter->second.unit;
         if (result.capacity != 0 && result.capacity != currentCounter->second.capacity)
         {
           result.incomplete = true;
           continue;
         }
         result.capacity = currentCounter->second.capacity;
-        const uint64_t delta = currentCounter->second.cumulativeNanoseconds -
-                               priorCounter->second.cumulativeNanoseconds;
-        if (delta > std::numeric_limits<uint64_t>::max() - result.nanoseconds)
-          result.incomplete = true;
+        if (result.unit == DrmEngineCounter::Unit::NANOSECONDS)
+        {
+          if (priorCounter->second.cumulativeNanoseconds >
+              currentCounter->second.cumulativeNanoseconds)
+          {
+            result.incomplete = true;
+            continue;
+          }
+          const uint64_t delta = currentCounter->second.cumulativeNanoseconds -
+                                 priorCounter->second.cumulativeNanoseconds;
+          if (delta > std::numeric_limits<uint64_t>::max() - result.nanoseconds)
+            result.incomplete = true;
+          else
+            result.nanoseconds += delta;
+        }
         else
-          result.nanoseconds += delta;
+        {
+          if (priorCounter->second.cumulativeCycles > currentCounter->second.cumulativeCycles ||
+              priorCounter->second.totalCycles > currentCounter->second.totalCycles ||
+              currentCounter->second.totalCycles == 0)
+          {
+            result.incomplete = true;
+            continue;
+          }
+          const uint64_t busyDelta =
+              currentCounter->second.cumulativeCycles - priorCounter->second.cumulativeCycles;
+          const uint64_t clockDelta =
+              currentCounter->second.totalCycles - priorCounter->second.totalCycles;
+          if (busyDelta > std::numeric_limits<uint64_t>::max() - result.cycles)
+            result.incomplete = true;
+          else
+          {
+            result.cycles += busyDelta;
+            result.totalCycles = std::max(result.totalCycles, clockDelta);
+          }
+        }
       }
     }
     for (const auto& [key, oldClient] : previous)
@@ -740,16 +1375,27 @@ GpuEngineActivity LinuxDrmClientAccounting::Sample(
     }
     return result;
   };
-  const auto toMeasurement = [elapsedNs](const DeltaResult& delta, bool expected) {
+  const auto toMeasurement = [elapsedNs](const DeltaResult& delta, bool expected)
+  {
     if (!expected)
       return GpuMeasurement<double>::Unsupported();
     if (delta.incomplete || !delta.hasCounter || delta.capacity == 0)
       return GpuMeasurement<double>::TemporarilyUnavailable();
-    const long double denominator = elapsedNs * static_cast<long double>(delta.capacity);
-    if (denominator <= 0 || static_cast<long double>(delta.nanoseconds) > denominator)
+    long double numerator{};
+    long double denominator{};
+    if (delta.unit == DrmEngineCounter::Unit::NANOSECONDS)
+    {
+      numerator = delta.nanoseconds;
+      denominator = elapsedNs * static_cast<long double>(delta.capacity);
+    }
+    else
+    {
+      numerator = delta.cycles;
+      denominator = static_cast<long double>(delta.totalCycles) * delta.capacity;
+    }
+    if (denominator <= 0 || numerator > denominator)
       return GpuMeasurement<double>::TemporarilyUnavailable();
-    const double percent = static_cast<double>(
-        static_cast<long double>(delta.nanoseconds) * 100.0L / denominator);
+    const double percent = static_cast<double>(numerator * 100.0L / denominator);
     if (!std::isfinite(percent) || percent < 0 || percent > 100)
       return GpuMeasurement<double>::TemporarilyUnavailable();
     return GpuMeasurement<double>::Available(percent);

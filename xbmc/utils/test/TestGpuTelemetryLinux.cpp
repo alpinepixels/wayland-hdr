@@ -9,18 +9,17 @@
 #include "utils/GpuTelemetryLinux.h"
 #include "utils/GpuTelemetryStore.h"
 
+#include <charconv>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <string>
-#include <charconv>
-
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
 
 #include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 namespace
 {
@@ -56,17 +55,17 @@ public:
     std::filesystem::create_directories(device);
     Write(device / "vendor", vendor);
     Write(device / "device", "0x747e");
-    const auto charNode = m_root / "dev/char" /
-                          (std::to_string(major) + ":" + std::to_string(minor));
+    const auto charNode =
+        m_root / "dev/char" / (std::to_string(major) + ":" + std::to_string(minor));
     std::filesystem::create_directories(charNode);
-    std::filesystem::create_directory_symlink(
-        std::filesystem::relative(device, charNode), charNode / "device");
+    std::filesystem::create_directory_symlink(std::filesystem::relative(device, charNode),
+                                              charNode / "device");
     if (!driver.empty())
     {
       const auto driverPath = m_root / "bus/pci/drivers" / std::string{driver};
       std::filesystem::create_directories(driverPath);
-      std::filesystem::create_directory_symlink(
-          std::filesystem::relative(driverPath, device), device / "driver");
+      std::filesystem::create_directory_symlink(std::filesystem::relative(driverPath, device),
+                                                device / "driver");
     }
     return device;
   }
@@ -79,9 +78,9 @@ public:
   }
 
   static void AddValidMeasurements(const std::filesystem::path& device,
-                                  std::string_view busy = "37",
-                                  std::string_view used = "8589934592",
-                                  std::string_view total = "17179869184")
+                                   std::string_view busy = "37",
+                                   std::string_view used = "8589934592",
+                                   std::string_view total = "17179869184")
   {
     Write(device / "gpu_busy_percent", busy);
     Write(device / "mem_info_vram_used", used);
@@ -126,11 +125,14 @@ DrmClientFdInfo ClientFd(std::string driver,
 {
   DrmClientFdInfo client{std::move(driver), std::move(pci), id, {}};
   if (gfx)
-    client.engines.emplace("gfx", DrmEngineCounter{*gfx, capacity, true});
+    client.engines.emplace("gfx",
+                           DrmEngineCounter{.cumulativeNanoseconds = *gfx, .capacity = capacity});
   if (dec)
-    client.engines.emplace("dec", DrmEngineCounter{*dec, capacity, true});
+    client.engines.emplace("dec",
+                           DrmEngineCounter{.cumulativeNanoseconds = *dec, .capacity = capacity});
   if (enc)
-    client.engines.emplace("enc", DrmEngineCounter{*enc, capacity, true});
+    client.engines.emplace("enc",
+                           DrmEngineCounter{.cumulativeNanoseconds = *enc, .capacity = capacity});
   return client;
 }
 
@@ -152,8 +154,8 @@ TEST(TestGpuTelemetryLinux, ResolvesExactMultiGpuIdentityAndNodeAliases)
   FakeSysfs::AddValidMeasurements(integrated, "0");
   const auto charAlias = sysfs.Root() / "dev/char/226:1";
   std::filesystem::create_directories(charAlias);
-  std::filesystem::create_directory_symlink(
-      std::filesystem::relative(dedicated, charAlias), charAlias / "device");
+  std::filesystem::create_directory_symlink(std::filesystem::relative(dedicated, charAlias),
+                                            charAlias / "device");
 
   const auto renderIdentity = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
   const auto cardIdentity = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 1);
@@ -204,7 +206,187 @@ TEST(TestGpuTelemetryLinux, CollectsQualifiedSensorsAndConvertsUnits)
   EXPECT_DOUBLE_EQ(*snapshot->powerWatts.value, 44.51);
   EXPECT_EQ(*snapshot->graphicsClockHertz.value, 2'124'000'000ULL);
   EXPECT_EQ(*snapshot->memoryClockHertz.value, 1'218'000'000ULL);
+
+  const auto routed = LinuxGpuTelemetryProvider{sysfs.Root(), "/missing/libnvidia-ml.so.1"}.Collect(
+      Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128)));
+  ASSERT_TRUE(routed);
+  EXPECT_DOUBLE_EQ(*routed->deviceGpuUtilisationPercent.value, 37.0);
+  EXPECT_DOUBLE_EQ(*routed->temperatureCelsius.value, 63.5);
 }
+
+TEST(TestGpuTelemetryLinux, SelectsIntelProviderFromExactPhysicalAuthority)
+{
+  FakeSysfs sysfs;
+  const auto dedicated = sysfs.AddDevice(226, 130, "pci0000:00/0000:03:00.0", "0x8086", "i915");
+  const auto integrated = sysfs.AddDevice(226, 131, "pci0000:00/0000:00:02.0", "0x8086", "i915");
+  FakeSysfs::Write(dedicated / "product_name", "Intel Discrete Test GPU");
+  FakeSysfs::Write(dedicated / "gpu_busy_percent", "0");
+  FakeSysfs::Write(dedicated / "mem_info_vram_used", "0");
+  FakeSysfs::Write(dedicated / "mem_info_vram_total", "4294967296");
+  FakeSysfs::Write(dedicated / "gt/gt0/rps_act_freq_mhz", "750");
+  FakeSysfs::Write(dedicated / "hwmon/hwmon5/name", "i915");
+  FakeSysfs::Write(dedicated / "hwmon/hwmon5/temp1_input", "42375");
+  FakeSysfs::Write(integrated / "gpu_busy_percent", "91");
+  const auto identity = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto snapshot =
+      LinuxGpuTelemetryProvider{sysfs.Root(), "/missing/libnvidia-ml.so.1"}.Collect(
+          Authority(identity));
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(snapshot->executionContext.physicalDevice, identity);
+  EXPECT_EQ(snapshot->deviceName.value, "Intel Discrete Test GPU");
+  ASSERT_TRUE(snapshot->deviceGpuUtilisationPercent.IsAvailable());
+  EXPECT_DOUBLE_EQ(*snapshot->deviceGpuUtilisationPercent.value, 0.0);
+  EXPECT_EQ(*snapshot->vramUsedBytes.value, 0U);
+  EXPECT_DOUBLE_EQ(*snapshot->temperatureCelsius.value, 42.375);
+  EXPECT_EQ(*snapshot->graphicsClockHertz.value, 750'000'000U);
+  EXPECT_EQ(snapshot->powerWatts.state, GpuMeasurementState::UNSUPPORTED);
+
+  const auto integratedSnapshot = IntelGpuTelemetryProvider{sysfs.Root()}.Collect(
+      Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 131)));
+  ASSERT_TRUE(integratedSnapshot);
+  ASSERT_TRUE(integratedSnapshot->deviceGpuUtilisationPercent.IsAvailable());
+  EXPECT_DOUBLE_EQ(*integratedSnapshot->deviceGpuUtilisationPercent.value, 91.0);
+  EXPECT_EQ(integratedSnapshot->vramTotalBytes.state, GpuMeasurementState::UNSUPPORTED);
+}
+
+TEST(TestGpuTelemetryLinux, ConvertsIntelEnergyToIntervalAveragePowerSafely)
+{
+  const auto power = IntelPowerFromEnergyDelta(50'000, std::chrono::seconds(1));
+  ASSERT_TRUE(power.IsAvailable());
+  EXPECT_DOUBLE_EQ(*power.value, 0.05);
+  const auto zero = IntelPowerFromEnergyDelta(0, std::chrono::seconds(1));
+  ASSERT_TRUE(zero.IsAvailable());
+  EXPECT_DOUBLE_EQ(*zero.value, 0.0);
+  EXPECT_EQ(IntelPowerFromEnergyDelta(100, std::chrono::nanoseconds::zero()).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(IntelPowerFromEnergyDelta(UINT64_MAX, std::chrono::nanoseconds(1)).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+}
+
+TEST(TestGpuTelemetryLinux, IntelEnergyBaselineRejectsSupersededDeviceAuthority)
+{
+  FakeSysfs sysfs;
+  const auto device = sysfs.AddDevice(226, 130, "pci0000:00/0000:03:00.0", "0x8086", "i915");
+  FakeSysfs::Write(device / "hwmon/hwmon4/name", "i915");
+  FakeSysfs::Write(device / "hwmon/hwmon4/energy1_input", "100000");
+  const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto firstAuthority = Authority(physical, 21);
+  IntelGpuTelemetryProvider provider{sysfs.Root()};
+  const auto first = provider.Collect(firstAuthority);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->powerWatts.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+
+  FakeSysfs::Write(device / "hwmon/hwmon4/energy1_input", "200000");
+  const auto replacementAuthority = Authority(physical, 22);
+  const auto replacement = provider.Collect(replacementAuthority);
+  ASSERT_TRUE(replacement);
+  EXPECT_EQ(replacement->powerWatts.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+}
+
+TEST(TestGpuTelemetryLinux, XeClockRequiresConsistentAllTileAndGtObservation)
+{
+  FakeSysfs sysfs;
+  const auto device = sysfs.AddDevice(226, 134, "pci0000:00/0000:03:00.0", "0x8086", "xe");
+  FakeSysfs::Write(device / "tile0/gt0/freq0/act_freq", "900");
+  FakeSysfs::Write(device / "tile1/gt0/freq0/act_freq", "850");
+  const auto authority = Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 134));
+  IntelGpuTelemetryProvider provider{sysfs.Root()};
+  auto snapshot = provider.Collect(authority);
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(snapshot->graphicsClockHertz.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+
+  FakeSysfs::Write(device / "tile1/gt0/freq0/act_freq", "900");
+  snapshot = provider.Collect(authority);
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->graphicsClockHertz.IsAvailable());
+  EXPECT_EQ(*snapshot->graphicsClockHertz.value, 900'000'000U);
+}
+
+#if defined(KODI_TEST_NVML_MOCK_LIBRARY)
+TEST(TestGpuTelemetryLinux, NvmlDynamicProviderUsesExactPciIdentityAndNativeUnits)
+{
+  FakeSysfs sysfs;
+  const auto selected = sysfs.AddDevice(226, 132, "pci0000:00/0000:03:00.0", "0x10de", "nvidia");
+  sysfs.AddDevice(226, 133, "pci0000:00/0000:04:00.0", "0x10de", "nvidia");
+  FakeSysfs::Write(selected / "product_name", "NVML should supply the model");
+  NvidiaGpuTelemetryProvider provider{sysfs.Root(), KODI_TEST_NVML_MOCK_LIBRARY};
+  const auto authority = Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 132));
+  const auto snapshot = provider.Collect(authority);
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(snapshot->executionContext.physicalDevice,
+            GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 132));
+  EXPECT_EQ(snapshot->deviceName.value, "NVIDIA Mock GPU");
+  EXPECT_DOUBLE_EQ(*snapshot->deviceGpuUtilisationPercent.value, 44.0);
+  EXPECT_EQ(*snapshot->vramUsedBytes.value, 2ULL * 1024 * 1024 * 1024);
+  EXPECT_DOUBLE_EQ(*snapshot->vramUtilisationPercent.value, 25.0);
+  EXPECT_DOUBLE_EQ(*snapshot->temperatureCelsius.value, 61.0);
+  EXPECT_DOUBLE_EQ(*snapshot->powerWatts.value, 123.45);
+  EXPECT_EQ(*snapshot->graphicsClockHertz.value, 1'777'000'000ULL);
+  EXPECT_EQ(*snapshot->memoryClockHertz.value, 1'001'000'000ULL);
+  EXPECT_EQ(snapshot->kodiGraphicsUtilisationPercent.state, GpuMeasurementState::UNSUPPORTED);
+  ASSERT_TRUE(snapshot->kodiVideoEngineUtilisationPercent.IsAvailable());
+  EXPECT_DOUBLE_EQ(*snapshot->kodiVideoEngineUtilisationPercent.value, 33.0);
+  const auto noNewSample = provider.Collect(authority);
+  ASSERT_TRUE(noNewSample);
+  EXPECT_EQ(noNewSample->kodiVideoEngineUtilisationPercent.state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+
+  const auto wrongDevice =
+      Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 133));
+  EXPECT_FALSE(provider.Collect(wrongDevice));
+}
+
+TEST(TestGpuTelemetryLinux, NvmlOptionalSymbolsAndRequiredIdentitySymbolDegradeIndependently)
+{
+  FakeSysfs sysfs;
+  const auto device = sysfs.AddDevice(226, 132, "pci0000:00/0000:03:00.0", "0x10de", "nvidia");
+  const auto authority = Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 132));
+  NvidiaGpuTelemetryProvider partial{sysfs.Root(), KODI_TEST_NVML_MOCK_PARTIAL_LIBRARY};
+  const auto snapshot = partial.Collect(authority);
+  ASSERT_TRUE(snapshot);
+  EXPECT_TRUE(snapshot->deviceGpuUtilisationPercent.IsAvailable());
+  EXPECT_TRUE(snapshot->vramUsedBytes.IsAvailable());
+  EXPECT_EQ(snapshot->temperatureCelsius.state, GpuMeasurementState::UNSUPPORTED);
+  EXPECT_EQ(snapshot->powerWatts.state, GpuMeasurementState::UNSUPPORTED);
+  EXPECT_EQ(snapshot->graphicsClockHertz.state, GpuMeasurementState::UNSUPPORTED);
+
+  NvidiaGpuTelemetryProvider noHandle{sysfs.Root(), KODI_TEST_NVML_MOCK_NO_HANDLE_LIBRARY};
+  EXPECT_FALSE(noHandle.Collect(authority));
+  NvidiaGpuTelemetryProvider absent{sysfs.Root(), "/missing/libnvidia-ml.so.1"};
+  EXPECT_FALSE(absent.Collect(authority));
+}
+
+TEST(TestGpuTelemetryLinux, NvmlInitializationDeviceLossAndPermissionFailuresAreContained)
+{
+  FakeSysfs sysfs;
+  sysfs.AddDevice(226, 132, "pci0000:00/0000:03:00.0", "0x10de", "nvidia");
+  const auto authority = Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 132));
+
+  ASSERT_EQ(setenv("KODI_TEST_NVML_INIT_FAILURE", "1", 1), 0);
+  {
+    NvidiaGpuTelemetryProvider provider{sysfs.Root(), KODI_TEST_NVML_MOCK_LIBRARY};
+    EXPECT_FALSE(provider.Collect(authority));
+  }
+  ASSERT_EQ(unsetenv("KODI_TEST_NVML_INIT_FAILURE"), 0);
+
+  ASSERT_EQ(setenv("KODI_TEST_NVML_GPU_LOST", "1", 1), 0);
+  {
+    NvidiaGpuTelemetryProvider provider{sysfs.Root(), KODI_TEST_NVML_MOCK_LIBRARY};
+    EXPECT_FALSE(provider.Collect(authority));
+  }
+  ASSERT_EQ(unsetenv("KODI_TEST_NVML_GPU_LOST"), 0);
+
+  ASSERT_EQ(setenv("KODI_TEST_NVML_POWER_PERMISSION", "1", 1), 0);
+  {
+    NvidiaGpuTelemetryProvider provider{sysfs.Root(), KODI_TEST_NVML_MOCK_LIBRARY};
+    const auto snapshot = provider.Collect(authority);
+    ASSERT_TRUE(snapshot);
+    EXPECT_TRUE(snapshot->deviceGpuUtilisationPercent.IsAvailable());
+    EXPECT_EQ(snapshot->powerWatts.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  }
+  ASSERT_EQ(unsetenv("KODI_TEST_NVML_POWER_PERMISSION"), 0);
+}
+#endif
 
 TEST(TestGpuTelemetryLinux, MalformedAndOverflowingAttributesAreUnavailableIndependently)
 {
@@ -250,8 +432,7 @@ TEST(TestGpuTelemetryLinux, VramValidationAndAuthorityGenerationAreExact)
   auto snapshot = AmdGpuTelemetryProvider{sysfs.Root()}.Collect(oldAuthority);
   ASSERT_TRUE(snapshot);
   EXPECT_EQ(snapshot->deviceAuthorityGeneration, 12U);
-  EXPECT_EQ(snapshot->vramUtilisationPercent.state,
-            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(snapshot->vramUtilisationPercent.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
 
   GpuTelemetryStore store;
   const auto current = store.PublishDeviceAuthority(oldAuthority.executionContext, 7, 13);
@@ -267,9 +448,7 @@ TEST(TestGpuTelemetryLinux, NativeHardwareProbeWhenDrmNodeIsSpecified)
 
   uint32_t deviceMajor{};
   uint32_t deviceMinor{};
-  struct stat nodeStat
-  {
-  };
+  struct stat nodeStat{};
   if (stat(nodePath, &nodeStat) == 0 && S_ISCHR(nodeStat.st_mode))
   {
     deviceMajor = static_cast<uint32_t>(major(nodeStat.st_rdev));
@@ -282,10 +461,10 @@ TEST(TestGpuTelemetryLinux, NativeHardwareProbeWhenDrmNodeIsSpecified)
     ASSERT_TRUE(std::getline(devFile, dev)) << nodePath << " is not a DRM node or sysfs DRM entry";
     const auto separator = dev.find(':');
     ASSERT_NE(separator, std::string::npos);
-    const auto [majorEnd, majorError] = std::from_chars(dev.data(), dev.data() + separator,
-                                                       deviceMajor);
-    const auto [minorEnd, minorError] = std::from_chars(dev.data() + separator + 1,
-                                                       dev.data() + dev.size(), deviceMinor);
+    const auto [majorEnd, majorError] =
+        std::from_chars(dev.data(), dev.data() + separator, deviceMajor);
+    const auto [minorEnd, minorError] =
+        std::from_chars(dev.data() + separator + 1, dev.data() + dev.size(), deviceMinor);
     ASSERT_EQ(majorError, std::errc{});
     ASSERT_EQ(minorError, std::errc{});
     ASSERT_EQ(majorEnd, dev.data() + separator);
@@ -305,9 +484,8 @@ TEST(TestGpuTelemetryLinux, NativeHardwareProbeWhenDrmNodeIsSpecified)
   ASSERT_TRUE(snapshot->vramTotalBytes.IsAvailable());
 
   std::cout << "AMD sysfs probe for " << nodePath << " (" << deviceMajor << ':' << deviceMinor
-            << "): gpu="
-            << *snapshot->deviceGpuUtilisationPercent.value << "% vram="
-            << *snapshot->vramUsedBytes.value << '/' << *snapshot->vramTotalBytes.value
+            << "): gpu=" << *snapshot->deviceGpuUtilisationPercent.value
+            << "% vram=" << *snapshot->vramUsedBytes.value << '/' << *snapshot->vramTotalBytes.value
             << " bytes temperature=";
   if (snapshot->temperatureCelsius.IsAvailable())
     std::cout << *snapshot->temperatureCelsius.value << " C";
@@ -323,14 +501,13 @@ TEST(TestGpuTelemetryLinux, NativeHardwareProbeWhenDrmNodeIsSpecified)
 
 TEST(TestGpuTelemetryLinux, ParsesFdinfoCountersUnitsAndCapacity)
 {
-  const auto parsed = ParseDrmClientFdInfo(
-      "pos: 0\n"
-      "drm-driver: amdgpu\n"
-      "drm-pdev: 0000:03:00.0\n"
-      "drm-client-id: 61\n"
-      "drm-engine-capacity-gfx: 2\n"
-      "drm-engine-gfx: 123456789 ns\n"
-      "drm-engine-enc: 0 ns\n");
+  const auto parsed = ParseDrmClientFdInfo("pos: 0\n"
+                                           "drm-driver: amdgpu\n"
+                                           "drm-pdev: 0000:03:00.0\n"
+                                           "drm-client-id: 61\n"
+                                           "drm-engine-capacity-gfx: 2\n"
+                                           "drm-engine-gfx: 123456789 ns\n"
+                                           "drm-engine-enc: 0 ns\n");
   ASSERT_TRUE(parsed);
   EXPECT_EQ(parsed->driver, "amdgpu");
   EXPECT_EQ(parsed->pciAddress, "0000:03:00.0");
@@ -341,27 +518,102 @@ TEST(TestGpuTelemetryLinux, ParsesFdinfoCountersUnitsAndCapacity)
   EXPECT_TRUE(parsed->engines.at("enc").valid);
   EXPECT_EQ(parsed->engines.at("enc").cumulativeNanoseconds, 0U);
 
-  const auto badUnit = ParseDrmClientFdInfo(
-      "drm-driver: amdgpu\ndrm-pdev: 0000:03:00.0\ndrm-client-id: 61\n"
-      "drm-engine-gfx: 4 us\n");
+  const auto badUnit =
+      ParseDrmClientFdInfo("drm-driver: amdgpu\ndrm-pdev: 0000:03:00.0\ndrm-client-id: 61\n"
+                           "drm-engine-gfx: 4 us\n");
   ASSERT_TRUE(badUnit);
   EXPECT_FALSE(badUnit->engines.at("gfx").valid);
   EXPECT_FALSE(ParseDrmClientFdInfo("drm-driver: amdgpu\ndrm-pdev: 0000:03:00.0\n"));
+}
+
+TEST(TestGpuTelemetryLinux, ParsesXeCycleCountersSeparatelyFromNanoseconds)
+{
+  const auto parsed = ParseDrmClientFdInfo("drm-driver: xe\n"
+                                           "drm-pdev: 0000:03:00.0\n"
+                                           "drm-client-id: 12\n"
+                                           "drm-engine-capacity-vcs: 2\n"
+                                           "drm-cycles-vcs: 125\n"
+                                           "drm-total-cycles-vcs: 1000\n");
+  ASSERT_TRUE(parsed);
+  const auto& counter = parsed->engines.at("vcs");
+  EXPECT_TRUE(counter.valid);
+  EXPECT_EQ(counter.unit, DrmEngineCounter::Unit::CYCLES);
+  EXPECT_EQ(counter.cumulativeCycles, 125U);
+  EXPECT_EQ(counter.totalCycles, 1000U);
+  EXPECT_EQ(counter.capacity, 2U);
+
+  const auto missingTotal = ParseDrmClientFdInfo(
+      "drm-driver: xe\ndrm-pdev: 0000:03:00.0\ndrm-client-id: 12\ndrm-cycles-vcs: 0\n");
+  ASSERT_TRUE(missingTotal);
+  EXPECT_FALSE(missingTotal->engines.at("vcs").valid);
+}
+
+TEST(TestGpuTelemetryLinux, XeVideoActivityUsesBusyCyclesGpuTimestampAndCapacity)
+{
+  const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 131);
+  const auto authority = Authority(physical, 7);
+  const auto start = GpuTelemetrySnapshot::Clock::time_point{} + std::chrono::seconds(9);
+  auto client = [&](uint64_t busy, uint64_t total, uint32_t capacity = 2)
+  {
+    DrmEngineCounter counter;
+    counter.unit = DrmEngineCounter::Unit::CYCLES;
+    counter.cumulativeCycles = busy;
+    counter.totalCycles = total;
+    counter.capacity = capacity;
+    QualifiedDrmClient result{"xe", "0000:03:00.0", physical, 24, {}};
+    result.engines.emplace("vcs", counter);
+    return result;
+  };
+
+  LinuxDrmClientAccounting accounting;
+  auto result = accounting.Sample(authority, "xe", {client(100, 10'000)},
+                                  AmdVideoEngineSemantics::UNKNOWN, start);
+  EXPECT_FALSE(result.videoUtilisationPercent.IsAvailable());
+  result = accounting.Sample(authority, "xe", {client(300, 12'000)},
+                             AmdVideoEngineSemantics::UNKNOWN, start + std::chrono::seconds(3));
+  ASSERT_TRUE(result.videoUtilisationPercent.IsAvailable());
+  EXPECT_DOUBLE_EQ(*result.videoUtilisationPercent.value, 5.0);
+
+  result = accounting.Sample(authority, "xe", {client(300, 14'000)},
+                             AmdVideoEngineSemantics::UNKNOWN, start + std::chrono::seconds(4));
+  ASSERT_TRUE(result.videoUtilisationPercent.IsAvailable());
+  EXPECT_DOUBLE_EQ(*result.videoUtilisationPercent.value, 0.0);
+  result = accounting.Sample(authority, "xe", {client(350, 16'000, 4)},
+                             AmdVideoEngineSemantics::UNKNOWN, start + std::chrono::seconds(5));
+  EXPECT_FALSE(result.videoUtilisationPercent.IsAvailable());
+}
+
+TEST(TestGpuTelemetryLinux, I915VideoEnhancementRemainsSeparateFromVideoEngine)
+{
+  const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 131);
+  const auto authority = Authority(physical, 8);
+  const auto start = GpuTelemetrySnapshot::Clock::time_point{} + std::chrono::seconds(12);
+  QualifiedDrmClient client{"i915", "0000:03:00.0", physical, 31, {}};
+  client.engines.emplace("video", DrmEngineCounter{.cumulativeNanoseconds = 100, .capacity = 2});
+  client.engines.emplace("video-enhance",
+                         DrmEngineCounter{.cumulativeNanoseconds = 100, .capacity = 1});
+  LinuxDrmClientAccounting accounting;
+  static_cast<void>(
+      accounting.Sample(authority, "i915", {client}, AmdVideoEngineSemantics::UNKNOWN, start));
+  client.engines["video"].cumulativeNanoseconds = 50'000'100;
+  client.engines["video-enhance"].cumulativeNanoseconds = 900'000'100;
+  const auto result =
+      accounting.Sample(authority, "i915", {client}, AmdVideoEngineSemantics::UNKNOWN,
+                        start + std::chrono::seconds(1));
+  ASSERT_TRUE(result.videoUtilisationPercent.IsAvailable());
+  EXPECT_DOUBLE_EQ(*result.videoUtilisationPercent.value, 2.5);
 }
 
 TEST(TestGpuTelemetryLinux, ReadsOnlyQualifiedProcessFdinfoAndDeduplicatesSharedFds)
 {
   FakeSysfs sysfs;
   const auto fdinfo = sysfs.Root() / "proc/self/fdinfo";
-  const std::string first =
-      "drm-driver: amdgpu\ndrm-pdev: 0000:03:00.0\ndrm-client-id: 5\n"
-      "drm-engine-gfx: 100 ns\n";
-  const std::string duplicate =
-      "drm-driver: amdgpu\ndrm-pdev: 0000:03:00.0\ndrm-client-id: 5\n"
-      "drm-engine-gfx: 120 ns\n";
-  const std::string otherGpu =
-      "drm-driver: amdgpu\ndrm-pdev: 0000:15:00.0\ndrm-client-id: 5\n"
-      "drm-engine-gfx: 900 ns\n";
+  const std::string first = "drm-driver: amdgpu\ndrm-pdev: 0000:03:00.0\ndrm-client-id: 5\n"
+                            "drm-engine-gfx: 100 ns\n";
+  const std::string duplicate = "drm-driver: amdgpu\ndrm-pdev: 0000:03:00.0\ndrm-client-id: 5\n"
+                                "drm-engine-gfx: 120 ns\n";
+  const std::string otherGpu = "drm-driver: amdgpu\ndrm-pdev: 0000:15:00.0\ndrm-client-id: 5\n"
+                               "drm-engine-gfx: 900 ns\n";
   FakeSysfs::Write(fdinfo / "10", first);
   FakeSysfs::Write(fdinfo / "11", duplicate);
   FakeSysfs::Write(fdinfo / "12", otherGpu);
@@ -369,7 +621,8 @@ TEST(TestGpuTelemetryLinux, ReadsOnlyQualifiedProcessFdinfoAndDeduplicatesShared
 
   const auto identity = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
   LinuxDrmDevice device{identity, sysfs.Root() / "devices/pci0000:00/0000:03:00.0",
-                        "amdgpu", 0x1002, 0x747e, "0000:03:00.0"};
+                        "amdgpu", 0x1002,
+                        0x747e,   "0000:03:00.0"};
   const auto clients = ReadProcessDrmClients(device, fdinfo);
   ASSERT_EQ(clients.size(), 1U);
   EXPECT_EQ(clients.front().clientId, 5U);
@@ -380,10 +633,8 @@ TEST(TestGpuTelemetryLinux, DeduplicatesSharedDescriptorsAndQualifiesPhysicalDev
 {
   const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
   const auto parsed = DeduplicateDrmClients(
-      {ClientFd("amdgpu", "0000:03:00.0", 41, 100),
-       ClientFd("amdgpu", "0000:03:00.0", 41, 120),
-       ClientFd("amdgpu", "0000:03:00.0", 42, 200),
-       ClientFd("amdgpu", "0000:15:00.0", 41, 900),
+      {ClientFd("amdgpu", "0000:03:00.0", 41, 100), ClientFd("amdgpu", "0000:03:00.0", 41, 120),
+       ClientFd("amdgpu", "0000:03:00.0", 42, 200), ClientFd("amdgpu", "0000:15:00.0", 41, 900),
        ClientFd("i915", "0000:03:00.0", 41, 900)},
       "amdgpu", "0000:03:00.0", physical);
   ASSERT_EQ(parsed.size(), 2U);
@@ -395,10 +646,8 @@ TEST(TestGpuTelemetryLinux, DeduplicatesSharedDescriptorsAndQualifiesPhysicalDev
 
 TEST(TestGpuTelemetryLinux, ClassifiesOnlyQualifiedAmdVideoEngineGenerations)
 {
-  EXPECT_EQ(ClassifyAmdVideoEngine(0x747e),
-            AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE);
-  EXPECT_EQ(ClassifyAmdVideoEngine(0x7550),
-            AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE);
+  EXPECT_EQ(ClassifyAmdVideoEngine(0x747e), AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE);
+  EXPECT_EQ(ClassifyAmdVideoEngine(0x7550), AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE);
   EXPECT_EQ(ClassifyAmdVideoEngine(0x67df), AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE);
   EXPECT_EQ(ClassifyAmdVideoEngine(0xffff), AmdVideoEngineSemantics::UNKNOWN);
 }
@@ -410,27 +659,26 @@ TEST(TestGpuTelemetryLinux, FirstCounterSampleAndSubsequentDeltaDistinguishZero)
   const auto start = GpuTelemetrySnapshot::Clock::time_point{} + std::chrono::seconds(2);
   LinuxDrmClientAccounting accounting;
   auto clients = std::vector{
-      Qualify(ClientFd("amdgpu", "0000:03:00.0", 1, 500'000'000, 100'000'000,
-                       200'000'000))};
+      Qualify(ClientFd("amdgpu", "0000:03:00.0", 1, 500'000'000, 100'000'000, 200'000'000))};
   auto result = accounting.Sample(authority, "amdgpu", clients,
-                                 AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE, start);
-  EXPECT_EQ(result.graphicsUtilisationPercent.state,
-            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+                                  AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE, start);
+  EXPECT_EQ(result.graphicsUtilisationPercent.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
   EXPECT_EQ(result.videoUtilisationPercent.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
 
   clients[0].engines["gfx"].cumulativeNanoseconds = 650'000'000;
   clients[0].engines["dec"].cumulativeNanoseconds = 300'000'000;
   clients[0].engines["enc"].cumulativeNanoseconds = 900'000'000;
-  result = accounting.Sample(authority, "amdgpu", clients,
-                            AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE,
-                            start + std::chrono::seconds(1));
+  result =
+      accounting.Sample(authority, "amdgpu", clients, AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE,
+                        start + std::chrono::seconds(1));
   ASSERT_TRUE(result.graphicsUtilisationPercent.IsAvailable());
   ASSERT_TRUE(result.videoUtilisationPercent.IsAvailable());
   EXPECT_DOUBLE_EQ(*result.graphicsUtilisationPercent.value, 15.0);
   EXPECT_DOUBLE_EQ(*result.videoUtilisationPercent.value, 20.0);
 
-  result = accounting.Sample(authority, "amdgpu", clients, AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE,
-                            start + std::chrono::seconds(2));
+  result =
+      accounting.Sample(authority, "amdgpu", clients, AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE,
+                        start + std::chrono::seconds(2));
   ASSERT_TRUE(result.graphicsUtilisationPercent.IsAvailable());
   EXPECT_DOUBLE_EQ(*result.graphicsUtilisationPercent.value, 0.0);
 }
@@ -444,33 +692,34 @@ TEST(TestGpuTelemetryLinux, AggregatesClientsAndNormalizesByCapacity)
   auto clients = std::vector{
       Qualify(ClientFd("amdgpu", "0000:03:00.0", 1, 100'000'000, std::nullopt, std::nullopt, 2)),
       Qualify(ClientFd("amdgpu", "0000:03:00.0", 2, 400'000'000, std::nullopt, std::nullopt, 2))};
-  static_cast<void>(accounting.Sample(authority, "amdgpu", clients,
-                                     AmdVideoEngineSemantics::UNKNOWN, start));
+  static_cast<void>(
+      accounting.Sample(authority, "amdgpu", clients, AmdVideoEngineSemantics::UNKNOWN, start));
   clients[0].engines["gfx"].cumulativeNanoseconds = 200'000'000;
   clients[1].engines["gfx"].cumulativeNanoseconds = 600'000'000;
-  const auto result = accounting.Sample(authority, "amdgpu", clients, AmdVideoEngineSemantics::UNKNOWN,
-                                        start + std::chrono::seconds(1));
+  const auto result =
+      accounting.Sample(authority, "amdgpu", clients, AmdVideoEngineSemantics::UNKNOWN,
+                        start + std::chrono::seconds(1));
   ASSERT_TRUE(result.graphicsUtilisationPercent.IsAvailable());
   EXPECT_DOUBLE_EQ(*result.graphicsUtilisationPercent.value, 15.0);
-  EXPECT_EQ(result.videoUtilisationPercent.state,
-            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(result.videoUtilisationPercent.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
 }
 
-TEST(TestGpuTelemetryLinux, CounterResetCapacityChangeClientReplacementAndAuthorityChangeResetBaseline)
+TEST(TestGpuTelemetryLinux,
+     CounterResetCapacityChangeClientReplacementAndAuthorityChangeResetBaseline)
 {
   const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128);
   auto authority = Authority(physical, 1);
   const auto start = GpuTelemetrySnapshot::Clock::time_point{} + std::chrono::seconds(4);
   LinuxDrmClientAccounting accounting;
   auto client = Qualify(ClientFd("amdgpu", "0000:03:00.0", 1, 500));
-  auto result = accounting.Sample(authority, "amdgpu", {client}, AmdVideoEngineSemantics::UNKNOWN, start);
+  auto result =
+      accounting.Sample(authority, "amdgpu", {client}, AmdVideoEngineSemantics::UNKNOWN, start);
   EXPECT_FALSE(result.graphicsUtilisationPercent.IsAvailable());
 
   client.engines["gfx"].cumulativeNanoseconds = 400;
   result = accounting.Sample(authority, "amdgpu", {client}, AmdVideoEngineSemantics::UNKNOWN,
                              start + std::chrono::seconds(1));
-  EXPECT_EQ(result.graphicsUtilisationPercent.state,
-            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(result.graphicsUtilisationPercent.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
 
   client.engines["gfx"] = {800, 2, true};
   result = accounting.Sample(authority, "amdgpu", {client}, AmdVideoEngineSemantics::UNKNOWN,
@@ -500,23 +749,22 @@ TEST(TestGpuTelemetryLinux, UnifiedVideoCounterUsesEncodeClassOnlyWhenQualified)
   LinuxDrmClientAccounting accounting;
   auto client = Qualify(ClientFd("amdgpu", "0000:03:00.0", 1, 1, 5, 5));
   static_cast<void>(accounting.Sample(authority, "amdgpu", {client},
-                                     AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE,
-                                     start));
+                                      AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE, start));
   client.engines["enc"].cumulativeNanoseconds = 500'000'005;
-  const auto unified = accounting.Sample(
-      authority, "amdgpu", {client}, AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE,
-      start + std::chrono::seconds(1));
+  const auto unified = accounting.Sample(authority, "amdgpu", {client},
+                                         AmdVideoEngineSemantics::UNIFIED_ENCODE_CLASS_ENGINE,
+                                         start + std::chrono::seconds(1));
   ASSERT_TRUE(unified.videoUtilisationPercent.IsAvailable());
   EXPECT_DOUBLE_EQ(*unified.videoUtilisationPercent.value, 50.0);
 
   LinuxDrmClientAccounting unknownAccounting;
   client.engines["enc"].cumulativeNanoseconds = 900;
   static_cast<void>(unknownAccounting.Sample(authority, "amdgpu", {client},
-                                            AmdVideoEngineSemantics::UNKNOWN, start));
+                                             AmdVideoEngineSemantics::UNKNOWN, start));
   client.engines["dec"].cumulativeNanoseconds = 400'000'005;
-  const auto unknown = unknownAccounting.Sample(authority, "amdgpu", {client},
-                                                AmdVideoEngineSemantics::UNKNOWN,
-                                                start + std::chrono::seconds(1));
+  const auto unknown =
+      unknownAccounting.Sample(authority, "amdgpu", {client}, AmdVideoEngineSemantics::UNKNOWN,
+                               start + std::chrono::seconds(1));
   ASSERT_TRUE(unknown.videoUtilisationPercent.IsAvailable());
   EXPECT_DOUBLE_EQ(*unknown.videoUtilisationPercent.value, 40.0);
 }
@@ -527,10 +775,8 @@ TEST(TestGpuTelemetryLinux, DisappearingClientSetRemainsTemporarilyUnavailable)
   const auto authority = Authority(physical);
   const auto at = GpuTelemetrySnapshot::Clock::time_point{} + std::chrono::seconds(6);
   LinuxDrmClientAccounting accounting;
-  const auto result = accounting.Sample(authority, "amdgpu", {},
-                                        AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE, at);
-  EXPECT_EQ(result.graphicsUtilisationPercent.state,
-            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
-  EXPECT_EQ(result.videoUtilisationPercent.state,
-            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  const auto result =
+      accounting.Sample(authority, "amdgpu", {}, AmdVideoEngineSemantics::LEGACY_DECODE_ENGINE, at);
+  EXPECT_EQ(result.graphicsUtilisationPercent.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(result.videoUtilisationPercent.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
 }

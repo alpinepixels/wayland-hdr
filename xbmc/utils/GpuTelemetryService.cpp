@@ -542,12 +542,15 @@ void GpuTelemetrySamplingService::Run() noexcept
 #if defined(TARGET_LINUX)
             auto device = LinuxDrmDeviceResolver{}.Resolve(
                 authority->executionContext.physicalDevice);
-            if (device && device->driver == "amdgpu")
+            if (device && (device->driver == "amdgpu" || device->driver == "i915" ||
+                           device->driver == "xe"))
             {
               const auto clients = ReadProcessDrmClients(*device);
               const auto activity = accounting.Sample(
                   *authority, device->driver, clients,
-                  ClassifyAmdVideoEngine(device->deviceId), snapshot->sampledAt);
+                  device->driver == "amdgpu" ? ClassifyAmdVideoEngine(device->deviceId)
+                                              : AmdVideoEngineSemantics::UNKNOWN,
+                  snapshot->sampledAt);
               snapshot->kodiGraphicsUtilisationPercent = activity.graphicsUtilisationPercent;
               snapshot->kodiVideoEngineUtilisationPercent = activity.videoUtilisationPercent;
             }
@@ -807,7 +810,8 @@ std::optional<GpuTelemetrySnapshot> GpuTelemetrySamplingService::CollectPlatform
     const GpuTelemetryDeviceAuthority& authority)
 {
 #if defined(TARGET_LINUX)
-  return AmdGpuTelemetryProvider{}.Collect(authority);
+  static LinuxGpuTelemetryProvider provider;
+  return provider.Collect(authority);
 #else
   static_cast<void>(authority);
   return std::nullopt;

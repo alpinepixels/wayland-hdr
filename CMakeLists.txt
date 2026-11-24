@@ -636,6 +636,22 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
 
   copy_files_from_filelist_to_buildtree(${CMAKE_SOURCE_DIR}/cmake/installdata/test-reference-data.txt NO_INSTALL)
   add_executable(${APP_NAME_LC}-test EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/xbmc/test/xbmc-test.cpp ${test_sources})
+  if(CORE_SYSTEM_NAME STREQUAL "linux")
+    # Test-only NVML ABI shims exercise the real production dlopen/dlsym path without hardware.
+    add_library(kodi-test-nvml-mock SHARED xbmc/utils/test/NvmlMockLibrary.cpp)
+    add_library(kodi-test-nvml-mock-partial SHARED xbmc/utils/test/NvmlMockLibrary.cpp)
+    add_library(kodi-test-nvml-mock-no-handle SHARED xbmc/utils/test/NvmlMockLibrary.cpp)
+    target_compile_definitions(kodi-test-nvml-mock-partial PRIVATE
+      KODI_NVML_MOCK_PARTIAL=1 KODI_NVML_MOCK_V1=1)
+    target_compile_definitions(kodi-test-nvml-mock-no-handle PRIVATE
+      KODI_NVML_MOCK_NO_HANDLE=1)
+    add_dependencies(${APP_NAME_LC}-test kodi-test-nvml-mock kodi-test-nvml-mock-partial
+      kodi-test-nvml-mock-no-handle)
+    target_compile_definitions(${APP_NAME_LC}-test PRIVATE
+      KODI_TEST_NVML_MOCK_LIBRARY="$<TARGET_FILE:kodi-test-nvml-mock>"
+      KODI_TEST_NVML_MOCK_PARTIAL_LIBRARY="$<TARGET_FILE:kodi-test-nvml-mock-partial>"
+      KODI_TEST_NVML_MOCK_NO_HANDLE_LIBRARY="$<TARGET_FILE:kodi-test-nvml-mock-no-handle>")
+  endif()
   add_external_runtime_rpath(${APP_NAME_LC}-test)
 
   add_dependencies(${APP_NAME_LC}-test LIBRARY::Gtest)
