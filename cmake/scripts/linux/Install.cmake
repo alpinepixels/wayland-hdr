@@ -23,10 +23,11 @@ endif()
 configure_file(${CMAKE_SOURCE_DIR}/tools/Linux/kodi.sh.in
                ${CORE_BUILD_DIR}/scripts/${APP_NAME_LC} @ONLY)
 configure_file(${CMAKE_SOURCE_DIR}/tools/Linux/kodi-build.sh.in
-               ${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}-build @ONLY)
-file(CHMOD ${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}-build
-     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ
-                 WORLD_EXECUTE)
+               ${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}-build
+               FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                                GROUP_READ GROUP_EXECUTE
+                                WORLD_READ WORLD_EXECUTE
+               @ONLY)
 configure_file(${CMAKE_SOURCE_DIR}/tools/Linux/kodi-standalone.sh.in
                ${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}-standalone @ONLY)
 
