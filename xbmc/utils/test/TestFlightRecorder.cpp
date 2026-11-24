@@ -336,6 +336,13 @@ TEST(TestFlightRecorder, GuiNavigationProfileKeepsOnlyTheCorrelatedCausalFamilie
   EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 49));
   EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 62));
   EXPECT_TRUE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 63));
+  EXPECT_TRUE(allows(
+      FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE,
+      static_cast<uint16_t>(FlightRendererComparisonReason::WAYLAND_FEEDBACK_PRESENTED)));
+  EXPECT_TRUE(allows(
+      FlightComponent::WAYLAND_PRESENT, FlightEvent::REJECT,
+      static_cast<uint16_t>(FlightRendererComparisonReason::WAYLAND_FEEDBACK_DISCARDED)));
+  EXPECT_FALSE(allows(FlightComponent::WAYLAND_PRESENT, FlightEvent::STATE, 364));
   EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 56));
   EXPECT_TRUE(allows(FlightComponent::COMPOSITION, FlightEvent::STATE, 57));
   EXPECT_TRUE(allows(FlightComponent::VULKAN_OUTPUT, FlightEvent::STATE, 58));

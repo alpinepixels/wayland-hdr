@@ -541,6 +541,12 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
              (event == FlightEvent::STATE &&
               (reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_WSI_SNAPSHOT) ||
                reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_NAVIGATION_WSI_OUTPUT))) ||
+             (event == FlightEvent::COMPLETE &&
+              reason == static_cast<uint16_t>(
+                            FlightRendererComparisonReason::WAYLAND_FEEDBACK_PRESENTED)) ||
+             (event == FlightEvent::REJECT &&
+              reason == static_cast<uint16_t>(
+                            FlightRendererComparisonReason::WAYLAND_FEEDBACK_DISCARDED)) ||
              (reason == 0 && (event == FlightEvent::COMPLETE || event == FlightEvent::REJECT));
     return false;
   }
