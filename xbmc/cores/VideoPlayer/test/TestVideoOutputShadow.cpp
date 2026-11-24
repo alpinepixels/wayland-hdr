@@ -2727,6 +2727,27 @@ TEST(TestVideoOutputShadow, SameContractVideoGuiGeometryCandidateRequiresCorrela
   EXPECT_EQ(observer.Coordinator().GetActive()->targetUse,
             std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
 
+  // Advancing the source frame while keeping the exact ACTIVE physical target lease does not
+  // request a new output transition. Frame identity and physical target-use identity are
+  // independent; only the latter changes for the geometry successor below.
+  auto ordinaryAdvance = NativeSdrCommand(2);
+  ordinaryAdvance.preparation->target.allocationWidth = 4096;
+  ordinaryAdvance.preparation->target.allocationHeight = 2160;
+  ordinaryAdvance.authorization.targetUse = activeTargetUse;
+  CurrentOutputAuthorizationMailbox ordinaryAdvanceMailbox;
+  ASSERT_EQ(ordinaryAdvanceMailbox.Publish(ordinaryAdvance), CurrentOutputMailboxResult::PUBLISHED);
+  const auto ordinaryAdvanceEvent = ordinaryAdvanceMailbox.Take();
+  ASSERT_TRUE(ordinaryAdvanceEvent);
+  const auto ordinaryAdvanceObservation = observer.CommitPrepared(
+      PrepareVideoOutputShadowEvent(*ordinaryAdvanceEvent),
+      ordinaryAdvanceMailbox.QualificationGeneration());
+  EXPECT_EQ(ordinaryAdvanceObservation.classification,
+            VideoOutputShadowClassification::UNCHANGED);
+  EXPECT_FALSE(ordinaryAdvanceObservation.correlation);
+  EXPECT_FALSE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().GetActive()->targetUse,
+            std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
+
   auto candidate = SdrVideoGuiCandidateCommand();
   CurrentOutputAuthorizationMailbox mailbox;
   ASSERT_EQ(mailbox.Publish(candidate), CurrentOutputMailboxResult::PUBLISHED);
@@ -2759,6 +2780,40 @@ TEST(TestVideoOutputShadow, SameContractVideoGuiGeometryCandidateRequiresCorrela
   EXPECT_EQ(observer.Coordinator().GetActive()->ownerIdentity, activeBefore->ownerIdentity);
   EXPECT_EQ(observer.Coordinator().GetActive()->targetUse,
             std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
+
+  // Once the exact candidate command owns a pending VIDEO_GUI correlation, an ordinary
+  // predecessor frame may still arrive with the old target contract. It advances the source
+  // stream, but it must not replace the candidate's output handoff or current command.
+  auto predecessorAdvance = NativeSdrCommand(3);
+  predecessorAdvance.preparation->target.allocationWidth = 3840;
+  predecessorAdvance.preparation->target.allocationHeight = 2160;
+  predecessorAdvance.authorization.targetUse = activeTargetUse;
+  CurrentOutputAuthorizationMailbox predecessorMailbox;
+  ASSERT_EQ(predecessorMailbox.Publish(predecessorAdvance),
+            CurrentOutputMailboxResult::PUBLISHED);
+  const auto predecessorEvent = predecessorMailbox.Take();
+  ASSERT_TRUE(predecessorEvent);
+  const auto predecessorObservation = observer.CommitPrepared(
+      PrepareVideoOutputShadowEvent(*predecessorEvent),
+      predecessorMailbox.QualificationGeneration());
+  EXPECT_EQ(predecessorObservation.classification, VideoOutputShadowClassification::UNCHANGED);
+  EXPECT_EQ(predecessorObservation.reason,
+            VideoOutputShadowReason::ROUTINE_PREDECESSOR_FRAME_DEFERRED);
+  EXPECT_EQ(predecessorObservation.correlation, observed.correlation);
+  EXPECT_FALSE(predecessorObservation.coordinatorRequest);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_EQ(observer.Coordinator().Correlate(
+                observer.Coordinator().GetPending()->transitionGeneration),
+            observed.correlation);
+  EXPECT_EQ(observer.Coordinator().GetPending()->authorization.targetUse,
+            candidate.authorization.targetUse);
+  EXPECT_EQ(observer.Coordinator().GetActive()->targetUse,
+            std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
+  ASSERT_TRUE(observer.CurrentCommand());
+  EXPECT_EQ(observer.CurrentCommand()->candidatePreparationScope,
+            candidate.candidatePreparationScope);
+  EXPECT_EQ(observer.CurrentCommand()->authorization.targetUse,
+            candidate.authorization.targetUse);
 
   VideoOutputPreparationAuthority preparationAuthority;
   ASSERT_TRUE(preparationAuthority.BeginCandidate(*candidate.candidatePreparationScope));

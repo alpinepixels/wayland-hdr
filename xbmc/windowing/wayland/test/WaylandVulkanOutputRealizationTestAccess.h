@@ -14,11 +14,55 @@
 #include <utility>
 #include <vector>
 
+namespace KODI::WINDOWING::WAYLAND
+{
+bool PromoteColorManagerReadyGuiParticipantAfterPresentedForTesting(
+    CColorManager& manager,
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
+}
+
 namespace KODI::WINDOWING::WAYLAND::TEST
 {
 class WaylandVulkanOutputRealizationTestAccess
 {
 public:
+  static void SetColorManagerForTesting(CWinSystemWayland& system,
+                                        std::unique_ptr<CColorManager> colorManager)
+  {
+    system.m_colorManager = std::move(colorManager);
+  }
+
+  static bool PromoteColorManagerReadyGuiParticipantAfterPresentedForTesting(
+      CWinSystemWayland& system,
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    return system.m_colorManager &&
+           KODI::WINDOWING::WAYLAND::PromoteColorManagerReadyGuiParticipantAfterPresentedForTesting(
+               *system.m_colorManager, command);
+  }
+
+  static bool CloseColorManagerForTesting(CWinSystemWayland& system)
+  {
+    if (!system.m_colorManager)
+      return true;
+
+    auto& manager = *system.m_colorManager;
+    manager.BeginOwnerAdmissionClose();
+    const auto gui = manager.GetGuiCompositeParticipantSnapshot();
+    if (gui)
+    {
+      for (const auto& retiring : gui->retiring)
+      {
+        if (manager.CompleteGuiCompositeRetirement(
+                retiring.candidate.resource,
+                KODI::VIDEO::GuiCompositeRetirementCompletion::COMPLETE) !=
+            KODI::VIDEO::GuiCompositeParticipantStatus::COMPLETE)
+          return false;
+      }
+    }
+    return manager.WaitForOwnerAdmissionQuiescence();
+  }
+
   static bool ShouldIssueSdrUnsetForTest(CWinSystemWaylandVulkan& system, bool isPqFrame)
   {
     return system.ShouldIssueVulkanSdrUnset(
@@ -318,10 +362,71 @@ public:
         std::move(clearCandidateAttachmentAuthority);
   }
 
+  static void SetApplicationCandidateWakeForTesting(
+      CWinSystemWaylandVulkan& system, std::function<void(uint64_t)> wake)
+  {
+    system.m_applicationCandidateWakeForTesting = std::move(wake);
+  }
+
+  static void NotifyApplicationCandidateWakeForTesting(CWinSystemWaylandVulkan& system,
+                                                        uint64_t transitionGeneration)
+  {
+    if (system.m_applicationCandidateWakeForTesting)
+      system.m_applicationCandidateWakeForTesting(transitionGeneration);
+  }
+
   static void SetFrameCallbackGateForTesting(CWinSystemWaylandVulkan& system,
                                              std::function<bool(uint64_t&)> gate)
   {
     system.m_prepareFrameCallbackForTesting = std::move(gate);
+  }
+
+  static bool HasCallbackIndependentFirstPresentationPermitForTesting(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_callbackIndependentFirstPresentationPermit.has_value();
+  }
+
+  static std::optional<KODI::VIDEO::PresentationTargetInstance>
+  FrameCallbackPacingTargetForTesting(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_frameCallbackPacingTargetIdentity;
+  }
+
+  static void SetFrameCallbackPacingTargetForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::optional<KODI::VIDEO::PresentationTargetInstance> target)
+  {
+    system.m_frameCallbackPacingTargetIdentity = std::move(target);
+  }
+
+  static std::optional<std::array<uint64_t, 12>>
+  LastArmedCandidateProgressFactsForTesting(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastArmedCandidateProgressFacts;
+  }
+
+  static bool HasPendingArmedCandidateWakeForTesting(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_pendingArmedCandidateOwnerWake.has_value();
+  }
+
+  static bool LastCallbackIndependentFirstPresentationValidationForTesting(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastCallbackIndependentFirstPresentationValidation;
+  }
+
+  static std::optional<std::array<uint64_t, 12>>
+  LastCallbackIndependentPresenterFactsForTesting(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastCallbackIndependentPresenterFacts;
+  }
+
+  static std::optional<std::array<uint64_t, 16>>
+  LastFirstCandidatePqReadinessFactsForTesting(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_lastFirstCandidatePqReadinessFacts;
   }
 
   static void SetMainSurfaceCommitForTesting(CWinSystemWaylandVulkan& system,
@@ -361,6 +466,13 @@ public:
       std::function<std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>()> snapshot)
   {
     system.m_prepareGuiCompositeForTesting = std::move(prepare);
+    system.m_guiCompositeSnapshotForTesting = std::move(snapshot);
+  }
+
+  static void SetGuiCompositeSnapshotObserverForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>()> snapshot)
+  {
     system.m_guiCompositeSnapshotForTesting = std::move(snapshot);
   }
 
@@ -684,6 +796,45 @@ public:
                : 0;
   }
 
+  static uint64_t DiscardedGeometryRetirementOutstandingLeases(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         DiscardedGeometryRetirementOutstandingLeases(
+                             *system.m_runtimeController)
+               : 0;
+  }
+
+  static bool HasDiscardedGeometryRetirement(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController &&
+           KODI::RENDERING::VULKAN::TEST::
+               VulkanRuntimeGenerationControllerTestAccess::HasDiscardedGeometryRetirement(
+                   *system.m_runtimeController);
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeOutstandingOwnership
+  CurrentRuntimeOutstandingOwnership(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         CurrentRuntimeOutstandingOwnership(*system.m_runtimeController)
+               : KODI::RENDERING::VULKAN::VulkanRuntimeOutstandingOwnership{};
+  }
+
+  static KODI::RENDERING::VULKAN::VulkanRuntimeCommandObservation
+  CurrentRuntimeCommandObservation(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::
+                         CurrentRuntimeCommandObservation(*system.m_runtimeController)
+               : KODI::RENDERING::VULKAN::VulkanRuntimeCommandObservation{};
+  }
+
   static bool HasClaimedFirstPresentationAuthority(const CWinSystemWaylandVulkan& system)
   {
     return system.m_claimedFirstPresentationAuthority.has_value();
@@ -706,6 +857,15 @@ public:
       const CWinSystemWaylandVulkan& system)
   {
     return system.m_pqSurfaceActivation;
+  }
+
+  static uint16_t ObservePqReadinessForTesting(
+      CWinSystemWaylandVulkan& system,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
+          FirstPresentationAuthority& authority)
+  {
+    return static_cast<uint16_t>(system.PreparePqSurfaceActivation(runtime, &authority));
   }
 
   static std::optional<
@@ -786,6 +946,16 @@ public:
                      VulkanRuntimeGenerationControllerTestAccess::LastProgressFailureReason(
                          *system.m_runtimeController)
                : "RUNTIME_CONTROLLER_MISSING";
+  }
+
+  static std::optional<KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot>
+  RuntimeControllerNativeSnapshot(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::NativeSnapshot(
+                         *system.m_runtimeController)
+               : std::nullopt;
   }
 
   static int RuntimeControllerLastProgressFailureCode(const CWinSystemWaylandVulkan& system)
@@ -939,6 +1109,25 @@ public:
   static bool EstablishOwnerThread(CWinSystemWaylandVulkan& system)
   {
     return system.CheckRuntimeOwnerThread();
+  }
+
+  static std::vector<uint64_t> RuntimeControllerLastBeginRenderDiagnostic(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController
+               ? KODI::RENDERING::VULKAN::TEST::
+                     VulkanRuntimeGenerationControllerTestAccess::LastBeginRenderDiagnostic(
+                         *system.m_runtimeController)
+               : std::vector<uint64_t>{};
+  }
+
+  static bool RuntimeControllerCanBeginUncorrelatedPqGeometryVideoFrame(
+      const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeController &&
+           KODI::RENDERING::VULKAN::TEST::
+               VulkanRuntimeGenerationControllerTestAccess::
+                   CanBeginUncorrelatedPqGeometryVideoFrame(*system.m_runtimeController);
   }
 
   static void RequestOutputEnvironmentRefresh(CWinSystemWaylandVulkan& system)
@@ -1096,6 +1285,22 @@ public:
   {
     std::unique_lock lock(system.m_videoOutputPreparationMutex);
     return system.m_pendingVideoOutputPreparation;
+  }
+
+  static std::optional<KODI::VIDEO::OutputTransitionCorrelation>
+  RuntimeRecipeOutputTransitionCorrelation(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_runtimeRecipe.outputTransitionCorrelation;
+  }
+
+  static std::optional<KODI::VIDEO::OutputTransitionCorrelation>
+  CurrentPendingOutputCorrelation(CWinSystemWaylandVulkan& system)
+  {
+    auto& service = system.GetVideoOutputTransitionService();
+    std::lock_guard lock(service.Mutex());
+    const auto& coordinator = service.Observer().Coordinator();
+    const auto& pending = coordinator.GetPending();
+    return pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
   }
 
   static void ConsumeRuntimeContentRequirementForTesting(CWinSystemWaylandVulkan& system)
@@ -1287,6 +1492,27 @@ public:
   {
     return CWinSystemWaylandVulkan::RequalifyNativeSdrVideoPreparationForDrawableSuccessor(
         intent, active, preparing);
+  }
+
+  static std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+  RequalifyPqVideoPreparationForDrawableSuccessor(
+      const CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent,
+      const KODI::VIDEO::PresentationTargetInstance& supersededPreparing,
+      const KODI::VIDEO::PresentationTargetInstance& active,
+      const KODI::VIDEO::PresentationTargetInstance& preparing,
+      const KODI::VIDEO::VideoColorPolicySnapshots& policySnapshots,
+      const KODI::RENDERING::VULKAN::VulkanNativeOutputPolicySnapshot& outputPolicy,
+      const KODI::VIDEO::OutputEnvironmentSnapshot& outputEnvironment,
+      const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest,
+      bool sourcePreparationCurrent = true,
+      bool contentRequirementCurrent = true,
+      bool allowClosedActiveUseAdmission = false) noexcept
+  {
+    return CWinSystemWaylandVulkan::RequalifyPqVideoPreparationForDrawableSuccessor(
+        intent, supersededPreparing, active, preparing, policySnapshots,
+        system.m_outputPolicyAuthority, outputPolicy, outputEnvironment, applicationRequest,
+        sourcePreparationCurrent, contentRequirementCurrent, allowClosedActiveUseAdmission);
   }
 
   static bool CanPrepareSuccessorWhileActive(

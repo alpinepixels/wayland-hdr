@@ -452,6 +452,53 @@ struct GuiCompositeParticipantSnapshot
   std::optional<GuiCompositeTargetUse> consumerUse;
 };
 
+// Equivalent physical GUI resources can serve a new exact output authorization without
+// preparing a second backend resource. Keep this predicate shared by the participant's request
+// path and callers deciding whether a REQUALIFIED request is already physically ready.
+[[nodiscard]] inline bool HasReusableGuiCompositePhysicalResource(
+    const GuiCompositeParticipantCandidate& active,
+    bool activePhysicalResourceAvailable,
+    const GuiCompositePreparationRequest& request)
+{
+  // A native runtime-owned GUI resource cannot satisfy a different
+  // drawable merely because its colour and environment contracts match.
+  // Logical frame advancement within the same drawable remains reusable.
+  const auto& activeTarget = active.request.authorization.targetUse;
+  const auto& requestedTarget = request.authorization.targetUse;
+  const bool nativeDrawableCompatible =
+      !active.resource.ownerInstanceIdentity.IsValid() ||
+      !requestedTarget ||
+      (activeTarget &&
+       activeTarget->targetIdentity.surface ==
+           requestedTarget->targetIdentity.surface &&
+       activeTarget->targetIdentity.drawable ==
+           requestedTarget->targetIdentity.drawable);
+
+  return active.IsValid() && activePhysicalResourceAvailable && request.IsValid() &&
+         nativeDrawableCompatible &&
+         active.request.authorization.rendererGeneration ==
+             request.authorization.rendererGeneration &&
+         active.request.authorization.displayGeneration ==
+             request.authorization.displayGeneration &&
+         active.request.authorization.settingsGeneration ==
+             request.authorization.settingsGeneration &&
+         active.request.environment.IsValidForDisplay(request.authorization.displayGeneration) &&
+         request.environment.IsValidForDisplay(active.request.authorization.displayGeneration) &&
+         HasSameOutputEnvironmentSnapshot(active.request.environment, request.environment) &&
+         active.request.environment.Identity() == request.environment.Identity() &&
+         HasSameGuiCompositeContract(active.request.contract, request.contract);
+}
+
+[[nodiscard]] inline bool IsExactReusableActiveGuiCompositeRequalification(
+    const GuiCompositeParticipantSnapshot& snapshot,
+    const GuiCompositePreparationRequest& request)
+{
+  return request.IsValid() && snapshot.requalifying &&
+         SameGuiCompositePreparationRequest(*snapshot.requalifying, request) && snapshot.active &&
+         HasReusableGuiCompositePhysicalResource(*snapshot.active,
+                                                 snapshot.activePhysicalResourceAvailable, request);
+}
+
 // Locking is supplied by the authoritative output transaction which hosts this
 // model. The model deliberately has no backend object, native call, timer, or
 // platform type: a backend only reports the typed preparation/retirement facts.
@@ -588,6 +635,105 @@ public:
     m_lease.reset();
     m_activePhysicalResourceAvailable = true;
     m_state = GuiCompositeParticipantState::ACTIVE;
+    return GuiCompositeParticipantStatus::COMMITTED;
+  }
+
+  // Native Vulkan owns its composition resource independently of the
+  // ColorManager image-description activation transaction.
+  // The caller must establish exact native PRESENTED authority before
+  // publishing this replacement. Qualification alone changes no state.
+  [[nodiscard]] GuiCompositeParticipantStatus AdoptPresentedNativeReplacement(
+      const GuiCompositeParticipantCandidate& successor,
+      const GuiCompositeResourceIdentity& predecessor,
+      const PresentationTargetUseCorrelation& predecessorTarget,
+      bool publish)
+  {
+    const auto& nextTarget = successor.request.authorization.targetUse;
+
+    if (!successor.IsValid() || !predecessor.IsValid() ||
+        !predecessor.ownerInstanceIdentity.IsValid() ||
+        !successor.resource.ownerInstanceIdentity.IsValid() ||
+        successor.resource.ownerInstanceIdentity ==
+            predecessor.ownerInstanceIdentity ||
+        !predecessorTarget.IsValid() || !nextTarget ||
+        !nextTarget->IsValid() ||
+        predecessorTarget.targetIdentity.surface !=
+            nextTarget->targetIdentity.surface ||
+        predecessorTarget.targetIdentity.drawable ==
+            nextTarget->targetIdentity.drawable ||
+        predecessorTarget.targetGeneration == nextTarget->targetGeneration)
+      return GuiCompositeParticipantStatus::INVALID;
+
+    // Never overwrite a separately qualified promotion lease or
+    // discard an outstanding consumer-use obligation.
+    if (m_lease || m_consumerUse)
+      return GuiCompositeParticipantStatus::STALE;
+
+    const auto ownedByTransaction = [&](const auto& record)
+    {
+      return !record || record->resource == predecessor ||
+             record->resource == successor.resource;
+    };
+
+    if (!ownedByTransaction(m_active) ||
+        !ownedByTransaction(m_ready))
+      return GuiCompositeParticipantStatus::STALE;
+
+    if (std::any_of(m_retiring.begin(), m_retiring.end(),
+                    [&](const auto& record)
+                    {
+                      return record.candidate.resource ==
+                             successor.resource;
+                    }))
+      return GuiCompositeParticipantStatus::STALE;
+
+    const auto requestCompatible = [&](const auto& request)
+    {
+      if (!request)
+        return true;
+
+      const auto matches = [&](const auto& candidate)
+      {
+        return SameGuiCompositePreparationRequest(
+                   *request, candidate.request) &&
+               request->authorization.targetUse ==
+                   candidate.request.authorization.targetUse;
+      };
+
+      if (matches(successor) ||
+          (m_active && matches(*m_active)) ||
+          (m_ready && matches(*m_ready)))
+        return true;
+
+      const auto& target = request->authorization.targetUse;
+      return target &&
+             (*target == predecessorTarget || *target == *nextTarget) &&
+             HasSameGuiCompositePhysicalPreparation(
+                 *request, successor.request);
+    };
+
+    if (!requestCompatible(m_preparing) ||
+        !requestCompatible(m_requalifying))
+      return GuiCompositeParticipantStatus::STALE;
+
+    if (!publish)
+      return GuiCompositeParticipantStatus::QUALIFIED;
+
+    // Preserve the previous physical resource for normal retirement.
+    // A READY predecessor may also carry an unresolved backend lifetime.
+    if (m_active && m_active->resource == predecessor)
+      RememberCandidateCleanup(*m_active);
+
+    if (m_ready && m_ready->resource == predecessor)
+      RememberCandidateCleanup(*m_ready);
+
+    m_active = successor;
+    m_preparing.reset();
+    m_ready.reset();
+    m_requalifying.reset();
+    m_activePhysicalResourceAvailable = true;
+    m_state = GuiCompositeParticipantState::ACTIVE;
+
     return GuiCompositeParticipantStatus::COMMITTED;
   }
 
@@ -827,19 +973,9 @@ private:
 
   [[nodiscard]] bool CanReuseActive(const GuiCompositePreparationRequest& request) const
   {
-    return m_active && m_activePhysicalResourceAvailable &&
-           m_active->request.authorization.rendererGeneration == request.authorization.rendererGeneration &&
-           m_active->request.authorization.displayGeneration ==
-               request.authorization.displayGeneration &&
-           m_active->request.authorization.settingsGeneration ==
-               request.authorization.settingsGeneration &&
-           m_active->request.environment.IsValidForDisplay(
-               request.authorization.displayGeneration) &&
-           request.environment.IsValidForDisplay(
-               m_active->request.authorization.displayGeneration) &&
-           HasSameOutputEnvironmentSnapshot(m_active->request.environment, request.environment) &&
-           m_active->request.environment.Identity() == request.environment.Identity() &&
-           HasSameGuiCompositeContract(m_active->request.contract, request.contract);
+    return m_active &&
+           HasReusableGuiCompositePhysicalResource(*m_active, m_activePhysicalResourceAvailable,
+                                                  request);
   }
 
   [[nodiscard]] GuiCompositeParticipantState StateAfterPendingRemoval() const

@@ -187,6 +187,11 @@ public:
   {
     return m_executor != nullptr;
   }
+  //! True only after the executor has acquired the exact publication read lease.
+  [[nodiscard]] bool HasSourceReadLease() const noexcept
+  {
+    return m_executor && m_executor->HasSourceReadLease();
+  }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
     m_commandOrigin = origin;

@@ -1116,6 +1116,40 @@ public:
 class VulkanRuntimeBundleTestAccess final
 {
 public:
+  static int GuiInitialContentLastWait(const VulkanRuntimeBundle& bundle) noexcept
+  {
+    return bundle.m_guiInitialContentLastWait;
+  }
+
+  static bool CandidateFirstVideoOutputRetained(const VulkanRuntimeBundle& bundle) noexcept
+  {
+    return bundle.m_candidateFirstVideoOutputRetained;
+  }
+
+  static bool CandidateFirstVideoFramePresent(const VulkanRuntimeBundle& bundle) noexcept
+  {
+    return bundle.m_candidateFirstVideoFrame.has_value();
+  }
+
+  static std::optional<::VideoPictureIdentity> CandidateFirstVideoFrameIdentity(
+      const VulkanRuntimeBundle& bundle) noexcept
+  {
+    return bundle.m_candidateFirstVideoFrame
+               ? std::optional<::VideoPictureIdentity>{bundle.m_candidateFirstVideoFrame->source}
+               : std::nullopt;
+  }
+
+  static bool CandidateSdrOutputPinValid(const VulkanRuntimeBundle& bundle) noexcept
+  {
+    return bundle.m_candidateFirstVideoSdrOutputReadLease &&
+           bundle.m_candidateFirstVideoSdrOutputReadLease->IsValid();
+  }
+
+  static bool NativeSdrOutputGraphPresent(const VulkanRuntimeBundle& bundle) noexcept
+  {
+    return bundle.m_native.output != nullptr;
+  }
+
   static void SetPresentationTargetIdentityForTest(
       VulkanRuntimeBundle& bundle,
       KODI::VIDEO::PresentationTargetIdentity identity)
@@ -2454,6 +2488,12 @@ public:
       {
         task.reconcile();
       }
+      if (task.ownerCompletionWake)
+      {
+        task.ownerCompletionWake();
+        if (m_duplicateCompletionForTesting)
+          task.ownerCompletionWake();
+      }
       m_executing = false;
       ++executed;
     }
@@ -2463,10 +2503,15 @@ public:
   [[nodiscard]] size_t PendingCount() const noexcept { return m_tasks.size(); }
   [[nodiscard]] bool IsExecuting() const noexcept { return m_executing; }
   void SetExecuting(bool executing) noexcept { m_executing = executing; }
+  void SetDuplicateCompletionForTesting(bool duplicate) noexcept
+  {
+    m_duplicateCompletionForTesting = duplicate;
+  }
 
 private:
   std::vector<Task> m_tasks;
   bool m_executing{};
+  bool m_duplicateCompletionForTesting{};
 };
 
 class CCandidateDescriptionResource final

@@ -792,6 +792,19 @@ CWinSystemWayland::GetGuiCompositeParticipantSnapshot() const
   return m_colorManager ? m_colorManager->GetGuiCompositeParticipantSnapshot() : std::nullopt;
 }
 
+KODI::VIDEO::GuiCompositeParticipantStatus
+CWinSystemWayland::AdoptPresentedNativeGuiReplacement(
+    const KODI::VIDEO::GuiCompositeParticipantCandidate& successor,
+    const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+    const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+    bool publish)
+{
+  return m_colorManager
+             ? m_colorManager->AdoptPresentedNativeGuiReplacement(
+                   successor, predecessor, predecessorTarget, publish)
+             : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
 KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::BeginGuiConsumerUse(
     const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
     const KODI::VIDEO::PresentationTargetUseCorrelation& target)

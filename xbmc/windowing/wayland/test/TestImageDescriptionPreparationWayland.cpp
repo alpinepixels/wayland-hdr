@@ -95,6 +95,8 @@ public:
       {
         task.reconcile();
       }
+      if (task.ownerCompletionWake)
+        task.ownerCompletionWake();
     }
   }
 

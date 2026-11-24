@@ -5,6 +5,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace KODI::RENDERING::VULKAN::TEST
 {
@@ -140,6 +141,18 @@ public:
     return controller.m_lastProgressFailureReason;
   }
 
+  static std::vector<uint64_t> LastBeginRenderDiagnostic(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_lastBeginRenderDiagnostic;
+  }
+
+  static bool CanBeginUncorrelatedPqGeometryVideoFrame(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.CanBeginUncorrelatedPqGeometryVideoFrame();
+  }
+
   static bool CanStageBesideActive(VulkanRuntimeGenerationController& controller)
   {
     const auto snapshot = controller.m_host.AcquireSnapshot();
@@ -165,6 +178,28 @@ public:
     return controller.m_currentRuntime.get();
   }
 
+  static std::optional<VulkanNativeRuntimeSnapshot> NativeSnapshot(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_host.AcquireSnapshot();
+  }
+
+  static VulkanRuntimeOutstandingOwnership CurrentRuntimeOutstandingOwnership(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_currentRuntime
+               ? controller.m_currentRuntime->ObserveOutstandingOwnership()
+               : VulkanRuntimeOutstandingOwnership{};
+  }
+
+  static VulkanRuntimeCommandObservation CurrentRuntimeCommandObservation(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_currentRuntime
+               ? controller.m_currentRuntime->ObserveRuntimeCommands()
+               : VulkanRuntimeCommandObservation{};
+  }
+
   static uint64_t RetainedExecutionOutstandingLeases(
       const VulkanRuntimeGenerationController& controller)
   {
@@ -179,6 +214,21 @@ public:
     return controller.m_activeExecutionRecord
                ? controller.m_activeExecutionRecord->OutstandingLeases()
                : 0;
+  }
+
+  static uint64_t DiscardedGeometryRetirementOutstandingLeases(
+      const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_discardedGeometrySuccessorRetirement &&
+                   controller.m_discardedGeometrySuccessorRetirement->executionRecord
+               ? controller.m_discardedGeometrySuccessorRetirement->executionRecord
+                     ->OutstandingLeases()
+               : 0;
+  }
+
+  static bool HasDiscardedGeometryRetirement(const VulkanRuntimeGenerationController& controller)
+  {
+    return controller.m_discardedGeometrySuccessorRetirement.has_value();
   }
 
   static bool HasActivationTransaction(const VulkanRuntimeGenerationController& controller)

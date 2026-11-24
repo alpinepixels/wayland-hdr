@@ -552,6 +552,7 @@ enum class VideoOutputShadowReason
   COORDINATOR_REJECTED,
   GENERATION_EXHAUSTED,
   STALE_CANDIDATE_PRESENTATION_TARGET,
+  ROUTINE_PREDECESSOR_FRAME_DEFERRED,
 };
 
 struct VideoOutputShadowObservation
@@ -870,6 +871,9 @@ public:
   [[nodiscard]] OutputOwnerBindingStatus CancelRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
       OutputOwnerInstanceIdentity ownerIdentity) noexcept;
+  [[nodiscard]] OutputOwnerBindingStatus CancelUnsubmittedPqVideoGuiCandidate(
+      const OutputCoordinatorActivationReservation& reservation,
+      OutputOwnerInstanceIdentity ownerIdentity) noexcept;
   [[nodiscard]] const OutputOwnerResourceBinding* MetadataOwnerBinding() const
   {
     return FindOwnerBinding(OutputResourceKind::METADATA);
@@ -1006,6 +1010,8 @@ private:
   // owner bindings and their exact qualification remain authoritative.
   std::array<uint64_t, 6> m_lastCoordinatorReadinessDiagnosticKey{};
   bool m_lastCoordinatorReadinessDiagnosticKeyValid{};
+  std::array<uint64_t, 7> m_lastRuntimeOwnerRegistrationFailureKey{};
+  bool m_lastRuntimeOwnerRegistrationFailureKeyValid{};
 };
 
 // Application-presentation-lifetime owner for the existing output transition

@@ -158,6 +158,45 @@ struct VulkanRuntimeStagedOutputRequestObservation
 //! The composed source witnesses qualification; presentation admission separately selects and
 //! seals the actual source/ticket/output in a RenderManager permit and native attempt.
 //! This carries qualification only; it is not an independent presentation or currentness authority.
+struct VulkanVideoOutputCandidateOutputIdentity
+{
+  ::VideoPictureIdentity source;
+  KODI::VIDEO::VideoPresentationWorkTicket workTicket;
+  VulkanOutputTargetHandle target;
+  uint64_t completionTimelineValue{};
+  uint64_t outputTransformGeneration{};
+  uint64_t publicationGeneration{};
+  // Zero means the encoding has no swapchain-realization dependency (PQ). For SDR this
+  // distinguishes the non-presentable pre-realization qualification image from the exact image
+  // recomposed against the candidate's realized swapchain.
+  uint64_t realizationGeneration{};
+  std::optional<KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity>
+      retentionLeaseIdentity;
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return source.IsPresentationAdmissible() && workTicket.IsValid() &&
+           workTicket.source == source && target.IsValid() && completionTimelineValue != 0 &&
+           outputTransformGeneration != 0;
+  }
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+  AsPresentationOutputIdentity() const noexcept
+  {
+    if (!IsValid())
+      return std::nullopt;
+    KODI::VIDEO::VideoPresentationOutputIdentity identity{
+        workTicket.identity, source, publicationGeneration, target.poolGeneration,
+        static_cast<uint64_t>(target.slot), target.slotGeneration, target.targetGeneration,
+        target.imageGeneration, target.executionContext.contextGeneration,
+        workTicket.runtimeOwnerIdentity, workTicket.runtimeGeneration,
+        fieldOutputOperation, completionTimelineValue, outputTransformGeneration};
+    return identity.IsValid() ? std::optional{identity} : std::nullopt;
+  }
+  friend bool operator==(const VulkanVideoOutputCandidateOutputIdentity&,
+                         const VulkanVideoOutputCandidateOutputIdentity&) = default;
+};
+
 struct VulkanVideoOutputCandidatePreparation
 {
   KODI::VIDEO::VideoOutputPreparationCandidateScope scope;
@@ -165,6 +204,7 @@ struct VulkanVideoOutputCandidatePreparation
   KODI::VIDEO::OutputTransitionCorrelation correlation;
   std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> frameAuthorization;
   ::VideoPictureIdentity composedVideoSourceIdentity;
+  VulkanVideoOutputCandidateOutputIdentity outputIdentity;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -188,6 +228,24 @@ struct VulkanVideoOutputCandidatePreparation
             scope.sourceIdentity.timelineGeneration &&
         frameAuthorization->candidateScope.sourceIdentity.sequence <=
             scope.sourceIdentity.sequence;
+    const bool exactOutput = frameAuthorization && outputIdentity.IsValid() &&
+        outputIdentity.source == composedVideoSourceIdentity &&
+        outputIdentity.workTicket.source == composedVideoSourceIdentity &&
+        outputIdentity.workTicket.handle == frameAuthorization->frameHandle &&
+        outputIdentity.workTicket.runtimeOwnerIdentity == scope.runtimeCandidateOwner.value &&
+        outputIdentity.workTicket.runtimeGeneration == scope.runtimeGeneration &&
+        outputIdentity.workTicket.presentationTargetGeneration ==
+            scope.presentationGeneration.value &&
+        outputIdentity.workTicket.presentationTargetIdentity == scope.presentationIdentity &&
+        outputIdentity.target.executionContext.contextGeneration ==
+            scope.executionContextGeneration;
+    const bool exactRetentionLease = domain &&
+        (domain->surfaceEncoding == OutputSurfaceEncoding::PQ
+             ? outputIdentity.retentionLeaseIdentity &&
+                   outputIdentity.retentionLeaseIdentity->IsValid() &&
+                   outputIdentity.retentionLeaseIdentity->authorityGeneration ==
+                       outputIdentity.workTicket.identity.authorityGeneration
+             : !outputIdentity.retentionLeaseIdentity);
     const bool exactSurface =
         domain && preparation.surface.generation != 0 &&
         preparation.surface.encoding == domain->surfaceEncoding &&
@@ -224,7 +282,8 @@ struct VulkanVideoOutputCandidatePreparation
         preparation.gui.range == scope.presentationIdentity.output.range &&
         preparation.gui.preparedResourceGeneration != 0;
     return scope.IsValid() && correlation.IsValid() && exactFrameAuthorization &&
-           exactComposedSource && exactSurface && exactMetadata && exactTarget && exactGui;
+           exactComposedSource && exactOutput && exactRetentionLease && exactSurface &&
+           exactMetadata && exactTarget && exactGui;
   }
 
   friend bool operator==(const VulkanVideoOutputCandidatePreparation& left,
@@ -235,6 +294,7 @@ struct VulkanVideoOutputCandidatePreparation
     return left.scope == right.scope && left.correlation == right.correlation &&
            left.frameAuthorization == right.frameAuthorization &&
            left.composedVideoSourceIdentity == right.composedVideoSourceIdentity &&
+           left.outputIdentity == right.outputIdentity &&
            a.surface.generation == b.surface.generation &&
            a.surface.encoding == b.surface.encoding &&
            a.surface.channelDepth == b.surface.channelDepth &&
@@ -385,6 +445,7 @@ public:
     NOT_REQUIRED,
     READY,
     WAITING,
+    WAITING_FOR_PREDECESSOR,
     FAILED,
   };
 
@@ -422,6 +483,15 @@ public:
       const VulkanRuntimeBundle&,
       const KODI::WINDOWING::RuntimeOutputRequest&,
       KODI::VIDEO::OutputTransitionCorrelation) noexcept
+  {
+    return false;
+  }
+  //! Confirms that the current RenderManager frame already has exact candidate execution
+  //! authority. This is used only to admit the render pass that produces the candidate's first
+  //! completed target; it does not authorize composition or native presentation.
+  [[nodiscard]] virtual bool IsExactPqGeometryCandidateFrameCurrent(
+      const VulkanRuntimeBundle&,
+      const VulkanVideoOutputPreparationIntent&) noexcept
   {
     return false;
   }
@@ -473,6 +543,34 @@ public:
   }
   //! Release unpublished candidate bindings after any later host/controller failure.
   virtual void CancelCandidatePublication(VulkanRuntimeBundle&) noexcept {}
+  //! Exact pre-submit PQ VIDEO_GUI geometry supersession. The host invalidates the queued
+  //! description completion and cancels only the matching coordinator reservation/correlation.
+  [[nodiscard]] virtual bool CancelUnsubmittedPqVideoGuiGeometryCandidate(
+      VulkanRuntimeBundle&,
+      const VulkanVideoOutputActivationAuthority&,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation&) noexcept
+  {
+    return false;
+  }
+  //! Called only after the superseded candidate runtime and all external owners are terminal.
+  //! The host then replaces the exact PREPARING PTA target and requalifies the immutable PQ
+  //! preparation intent against the latest drawable.
+  [[nodiscard]] virtual bool CompletePqVideoGuiGeometrySupersession(
+      const KODI::VIDEO::PresentationTargetActivationTicket&,
+      const KODI::VIDEO::PresentationTargetInstance&,
+      const KODI::VIDEO::PresentationTargetIdentity&,
+      const std::optional<KODI::VIDEO::OutputTransitionCorrelation>&,
+      const char** rejectionReason = nullptr) noexcept
+  {
+    return false;
+  }
+  //! Wake the application owner after exact candidate cancellation has been queued. This is a
+  //! notification only; progression remains on the owner thread and revalidates current state.
+  virtual void WakeApplicationOwnerForPqVideoGuiGeometrySupersession(
+      KODI::VIDEO::PhysicalActivationRuntimeIdentity,
+      KODI::VIDEO::OutputTransitionCorrelation) noexcept
+  {
+  }
   [[nodiscard]] virtual std::optional<HostActivationTicket> PrepareHostActivation(
       VulkanRuntimeBundle&) noexcept = 0;
   virtual void CommitHostActivation(HostActivationTicket) noexcept = 0;
@@ -1108,6 +1206,9 @@ public:
   //! Final-only event-driven driver. Ordinary Progress() remains nonblocking.
   [[nodiscard]] VulkanRuntimeGenerationProgress ProgressFinalShutdown() noexcept;
   [[nodiscard]] bool BeginRender() noexcept;
+  //! Exact pre-correlation PQ geometry successor gate shared with the owner that publishes the
+  //! current source frame. It grants no output, activation, or presentation authority.
+  [[nodiscard]] bool CanBeginUncorrelatedPqGeometryVideoFrame() const noexcept;
   void RequestShutdown() noexcept;
   [[nodiscard]] bool CanBeginRender(uint64_t currentGeneration) const noexcept
   {
@@ -1256,6 +1357,17 @@ public:
   [[nodiscard]] bool RevokeUnsubmittedGeometryReplacementFirstPresentation(
       const KODI::VIDEO::PresentationTargetActivationTicket& ticket,
       const KODI::VIDEO::PresentationTargetIdentity& successorIdentity) noexcept;
+  [[nodiscard]] bool BeginUnsubmittedPqVideoGuiGeometrySupersession(
+      const KODI::VIDEO::PresentationTargetActivationTicket& ticket,
+      const KODI::VIDEO::PresentationTargetIdentity& successorIdentity,
+      bool exactDiscardedPresentationTerminal = false) noexcept;
+  [[nodiscard]] bool UpdatePendingPqVideoGuiGeometrySupersession(
+      const KODI::VIDEO::PresentationTargetIdentity& successorIdentity) noexcept;
+  [[nodiscard]] bool HasPendingPqVideoGuiGeometrySupersession() const noexcept
+  {
+    return m_discardedGeometrySuccessorRetirement &&
+           m_discardedGeometrySuccessorRetirement->pqVideoGui;
+  }
   [[nodiscard]] bool IsPendingFirstPresentationAuthorityCurrent(
       const FirstPresentationAuthority& authority) const noexcept;
   [[nodiscard]] bool IsPresentedFirstPresentationAuthorityCurrent(
@@ -1315,9 +1427,16 @@ private:
     KODI::VIDEO::PhysicalActivationRuntimeIdentity executionRuntime;
     KODI::VIDEO::PresentationTargetGeneration executionTargetGeneration;
     KODI::VIDEO::PresentationTargetIdentity executionTargetIdentity;
+    // Retain the exact record after revoking its published execution route. This grants no new
+    // work, but lets retirement wait for leases already acquired from that route to drain.
+    VulkanRuntimeExecutionAuthority::RecordHandle executionRecord;
     KODI::VIDEO::PhysicalActivationRuntimeIdentity physicalPredecessorRuntime;
     KODI::VIDEO::PresentationTargetInstance physicalPredecessorTarget;
     KODI::VIDEO::PresentationTargetIdentity initiallyRequestedSuccessor;
+    KODI::VIDEO::OutputTransitionCorrelation cancelledCorrelation;
+    bool pqVideoGui{};
+    std::optional<KODI::VIDEO::PresentationTargetActivationTicket> activationTicket;
+    bool executionRuntimeRetired{};
   };
 
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishInitial(
@@ -1384,6 +1503,10 @@ private:
     std::optional<std::array<uint64_t, 5>> lastOutputPreparationDiagnosticState;
     bool candidatePublicationAttempted{};
     bool candidatePublicationReady{};
+    // VIDEO_GUI/PQ may need a fresh source frame to become presentation-eligible. Publish only
+    // this exact candidate execution route while its output is being prepared; physical
+    // activation remains behind the output seal and matching PRESENTED feedback.
+    bool candidateVideoExecutionPublished{};
     bool cancelledCandidateRetirementRequired{};
   };
 
@@ -1413,6 +1536,7 @@ private:
     std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> outputCandidateScope;
     VulkanRuntimePresentationArmState presentationArm{VulkanRuntimePresentationArmState::NOT_REQUIRED};
     VulkanRuntimeGenerationHost::OutputActivationPreparationTicket outputPreparation;
+    KODI::VIDEO::OutputCoordinatorActivationReservation outputReservation;
     std::optional<VulkanRuntimeGenerationHost::OutputActivationProgressIdentity>
         blockedOutputPlanState;
     bool outputPlanPreflightComplete{};
@@ -1476,6 +1600,9 @@ private:
   std::vector<uint64_t> m_lastStageGateDiagnostic;
   std::vector<uint64_t> m_lastRetainedReapDiagnostic;
   std::vector<uint64_t> m_lastBeginRenderDiagnostic;
+  // Diagnostic-only snapshot of the exact PQ geometry bootstrap groups evaluated by the most
+  // recent BeginRender() pass. Appended to m_lastBeginRenderDiagnostic for joined regressions.
+  mutable std::vector<uint64_t> m_lastPqGeometryBootstrapGate;
   bool m_lastBeginRenderRefused{false};
   std::vector<uint64_t> m_lastStagedSuccessorRetirementDiagnostic;
   mutable std::mutex m_pendingEnvironmentTransitionMutex;

@@ -37,9 +37,58 @@ struct VulkanCompletedPqOutput
   uint64_t publicationGeneration{};
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
+  std::optional<KODI::VIDEO::VideoPresentationOutputRetentionLease>
+      presentationOutputRetentionLease;
+
+  [[nodiscard]] bool AttachPresentationRetentionLease(
+      const KODI::VIDEO::VideoPresentationOutputRetentionLease& retentionLease) noexcept
+  {
+    if (presentationOutputRetentionLease || !retentionLease.IsValid() || !workTicket)
+      return false;
+    const auto exactOutput = ExactPresentationOutputIdentity();
+    const auto* const retainedTicket = retentionLease.WorkTicket();
+    const auto* const retainedOutput = retentionLease.Output();
+    if (!exactOutput || !retainedTicket || *retainedTicket != *workTicket || !retainedOutput ||
+        *retainedOutput != *exactOutput)
+      return false;
+    presentationOutputRetentionLease = retentionLease;
+    if (IsValid())
+      return true;
+    presentationOutputRetentionLease.reset();
+    return false;
+  }
+
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+  ExactPresentationOutputIdentity() const noexcept
+  {
+    if (!workTicket || !videoSourceIdentity || publicationGeneration == 0 ||
+        !view.handle.IsValid())
+      return std::nullopt;
+    const auto& handle = view.handle;
+    KODI::VIDEO::VideoPresentationOutputIdentity identity{
+        workTicket->identity, *videoSourceIdentity, publicationGeneration,
+        handle.poolGeneration, static_cast<uint64_t>(handle.slot), handle.slotGeneration,
+        handle.targetGeneration, handle.imageGeneration,
+        handle.executionContext.contextGeneration, candidate.value, runtimeGeneration,
+        fieldOutputOperation, completion.timelineValue, outputTransformGeneration};
+    return identity.IsValid() ? std::optional{identity} : std::nullopt;
+  }
 
   [[nodiscard]] bool IsValid() const noexcept
   {
+    const bool retentionLeaseMatches = [&]()
+    {
+      if (!presentationOutputRetentionLease)
+        return true;
+      if (!presentationOutputRetentionLease->IsValid() || !workTicket ||
+          !videoSourceIdentity)
+        return false;
+      const auto* const retainedTicket = presentationOutputRetentionLease->WorkTicket();
+      const auto* const retainedOutput = presentationOutputRetentionLease->Output();
+      const auto exactOutput = ExactPresentationOutputIdentity();
+      return retainedTicket && *retainedTicket == *workTicket && retainedOutput &&
+             exactOutput && *retainedOutput == *exactOutput;
+    }();
     return lease.IsValid() && view.IsValid() &&
            (view.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
             view.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
@@ -61,6 +110,7 @@ struct VulkanCompletedPqOutput
              fieldOutputOperation->rendererExecutionGeneration ==
                  workTicket->rendererExecutionGeneration)) &&
            signalEnvelope.IsValid() &&
+           retentionLeaseMatches &&
            alpha == VulkanPqOutputAlphaContract::OPAQUE &&
            signalEnvelope.targetGeneration == view.handle.targetGeneration &&
            outputTransformGeneration != 0 && completion.IsValid() &&
@@ -102,6 +152,12 @@ public:
   [[nodiscard]] const std::optional<VulkanCompletedPqOutput>& Current() const noexcept
   {
     return m_current;
+  }
+
+  [[nodiscard]] bool AttachPresentationRetentionLease(
+      const KODI::VIDEO::VideoPresentationOutputRetentionLease& retentionLease) noexcept
+  {
+    return m_current && m_current->AttachPresentationRetentionLease(retentionLease);
   }
 
 private:

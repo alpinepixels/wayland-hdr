@@ -25,6 +25,7 @@ enum class ApplicationWakeReason : std::uint16_t
   OUTPUT_ENVIRONMENT = 7,
   CLOSE = 8,
   PRESENTATION_FEEDBACK = 9,
+  PRESENTATION_CANDIDATE = 10,
 };
 
 /**

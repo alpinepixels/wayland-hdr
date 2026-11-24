@@ -484,6 +484,20 @@ public:
       std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource = std::nullopt);
   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
   GetGuiCompositeParticipantSnapshot() const;
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus
+  AdoptPresentedNativeGuiReplacement(
+      const KODI::VIDEO::GuiCompositeParticipantCandidate& successor,
+      const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+      bool publish)
+  {
+    return m_activeOutputTransactionCoordinator
+               ? m_activeOutputTransactionCoordinator
+                     ->AdoptPresentedNativeGuiReplacement(
+                         successor, predecessor, predecessorTarget, publish)
+               : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+  }
+
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus BeginGuiConsumerUse(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       const KODI::VIDEO::PresentationTargetUseCorrelation& target);

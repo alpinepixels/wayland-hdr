@@ -381,6 +381,32 @@ TEST(TestWaylandOwnerTaskExecutor, FailedTaskIsTerminallyReconciledAndDoesNotStr
   EXPECT_EQ(executor.OutstandingTaskCount(), 0U);
 }
 
+TEST(TestWaylandOwnerTaskExecutor, CompletionNotificationFollowsReconciliationBeforeAccounting)
+{
+  CWaylandOwnerTaskExecutor executor([] {});
+  std::vector<int> order;
+  uint64_t outstandingDuringCompletion{};
+  ASSERT_EQ(executor.Enqueue(
+                {[&]
+                 {
+                   order.push_back(1);
+                   throw std::runtime_error("expected");
+                 },
+                 [&] { order.push_back(2); }, 0, WaylandOwnerTaskPurpose::UNKNOWN,
+                 [&]
+                 {
+                   order.push_back(3);
+                   outstandingDuringCompletion = executor.OutstandingTaskCount();
+                 }}),
+            WaylandOwnerTaskEnqueueResult::ACCEPTED);
+
+  EXPECT_EQ(executor.ExecuteBatch(1), 1U);
+  EXPECT_EQ(order, (std::vector<int>{1, 2, 3}));
+  EXPECT_EQ(outstandingDuringCompletion, 1U)
+      << "the accepted task remains accounted through its completion notification";
+  EXPECT_EQ(executor.OutstandingTaskCount(), 0U);
+}
+
 TEST(TestWaylandOwnerTaskExecutor, PartialExecutionThenThrowReconcilesExactlyOnce)
 {
   CWaylandOwnerTaskExecutor executor([] {});

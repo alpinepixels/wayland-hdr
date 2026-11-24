@@ -490,7 +490,7 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Reconcile() noexcept
                                  m_request.outputTransformGeneration, m_token,
                                  m_request.workTicket, 0,
                                  m_request.guiContentIdentity,
-                                 m_request.fieldOutputOperation};
+                                 m_request.fieldOutputOperation, std::nullopt};
   if (m_request.pendingSourceRead.IsValid())
   {
     if (!m_request.pendingSourceRead.ReleaseCompleted())

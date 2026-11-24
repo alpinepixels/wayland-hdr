@@ -9,6 +9,7 @@
 #include <cassert>
 #include <iterator>
 #include <limits>
+#include <mutex>
 
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/log.h"
@@ -128,9 +129,79 @@ bool CandidateFrameSupersedesPendingAuthorization(
     return false;
   const auto& pendingPicture = pending.authorization.identity;
   const auto& incomingPicture = incoming.authorization.identity;
+  // An ordinary scheduler command can open a pending transition before the
+  // same picture acquires its exact candidate presentation target. Equal
+  // source identity does not make those authorizations interchangeable.
+  // Transfer ownership through the existing coordinator replacement path.
+  const bool sameSourceTargetQualification =
+      pendingPicture.sequence == incomingPicture.sequence &&
+      pending.authorization.handle == incoming.authorization.handle &&
+      !pending.authorization.targetUse &&
+      incoming.authorization.targetUse &&
+      incoming.authorization.targetUse->IsValid() &&
+      incoming.authorization.targetUse->targetGeneration ==
+          incoming.candidatePreparationScope->presentationGeneration &&
+      incoming.authorization.targetUse->targetIdentity ==
+          incoming.candidatePreparationScope->presentationIdentity;
+
   return pendingPicture.epoch == incomingPicture.epoch &&
          pendingPicture.timelineGeneration == incomingPicture.timelineGeneration &&
-         pendingPicture.sequence < incomingPicture.sequence;
+         (pendingPicture.sequence < incomingPicture.sequence ||
+          sameSourceTargetQualification);
+}
+
+// A successor command may be the first command to name the exact PREPARING VIDEO_GUI target,
+// while later ordinary RenderManager pictures still carry predecessor output facts. Those
+// predecessor commands can describe a different render-target extent and must not replace the
+// already correlated candidate transaction. Keep the candidate authorization current until an
+// exact candidate-scoped frame, a new stream/timeline, or a terminal coordinator result arrives.
+bool RoutinePredecessorFrameDuringCandidateSuccessor(
+    const PendingOutputRecord& pending,
+    const CurrentOutputAuthorizationCommand& incoming,
+    const std::optional<CurrentOutputAuthorizationCommand>& current) noexcept
+{
+  if (!current || incoming.candidatePreparationScope ||
+      incoming.authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      !current->candidatePreparationScope || !current->authorization.targetUse ||
+      !pending.authorization.targetUse ||
+      pending.authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      pending.contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
+      !pending.contracts.videoRenderTargetRequired ||
+      pending.state == PendingOutputState::ACTIVATION_FAILED_PRESERVED)
+    return false;
+
+  const auto& scope = *current->candidatePreparationScope;
+  const auto& candidateAuthorization = current->authorization;
+  const auto& pendingAuthorization = pending.authorization;
+  const auto& incomingIdentity = incoming.authorization.identity;
+  const auto& candidateIdentity = candidateAuthorization.identity;
+  const bool exactRetainedSdrFrameAuthorization =
+      scope.desiredOutputState.encoding == OutputEncoding::SDR_BT709 &&
+      scope.desiredOutputState.mode == VideoOutputMode::SDR &&
+      scope.imageDescriptionResourceGeneration == 0 &&
+      current->candidateFrameAuthorization &&
+      current->IsTransportValid() &&
+      current->candidateFrameAuthorization->frameIdentity == candidateIdentity &&
+      current->candidateFrameAuthorization->frameHandle == candidateAuthorization.handle &&
+      scope.sourceIdentity.epoch == candidateIdentity.epoch &&
+      scope.sourceIdentity.timelineGeneration == candidateIdentity.timelineGeneration &&
+      scope.sourceIdentity.sequence <= candidateIdentity.sequence &&
+      HasSameQualifiedOutputPolicyContract(current->policy, incoming.policy);
+
+  const bool candidateBindingExact =
+      scope.IsValid() &&
+      (scope.sourceIdentity == candidateIdentity || exactRetainedSdrFrameAuthorization) &&
+      scope.presentationGeneration == current->authorization.targetUse->targetGeneration &&
+      scope.presentationIdentity == current->authorization.targetUse->targetIdentity &&
+      pendingAuthorization.identity == candidateIdentity &&
+      pendingAuthorization.handle == candidateAuthorization.handle &&
+      pendingAuthorization.targetUse == candidateAuthorization.targetUse;
+  const bool sameStream = incomingIdentity.epoch == candidateIdentity.epoch &&
+                          incomingIdentity.timelineGeneration ==
+                              candidateIdentity.timelineGeneration;
+  const bool advancesOrRepeatsSource = incomingIdentity.sequence >= candidateIdentity.sequence;
+  const bool defer = candidateBindingExact && sameStream && advancesOrRepeatsSource;
+  return defer;
 }
 } // namespace
 
@@ -493,17 +564,64 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersC
     std::optional<GuiCompositeResourceIdentity> directGuiOwner)
 {
   const auto& pending = m_coordinator.GetPending();
+  const auto rejectInvalid = [&](uint64_t predicate, const char* predicateName,
+                                 int coordinatorCode = -1)
+  {
+    const auto pendingCorrelation =
+        pending ? m_coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
+    const auto& boundRuntimeTarget =
+        pending ? pending->preparedResources.runtimeOutputTarget : std::nullopt;
+    const std::array<uint64_t, 7> key{
+        correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
+        ownerIdentity.value, predicate,
+        static_cast<uint64_t>(pending ? static_cast<int>(pending->state) + 1 : 0),
+        static_cast<uint64_t>(coordinatorCode + 2),
+        static_cast<uint64_t>(boundRuntimeTarget.has_value())};
+    if ((!m_lastRuntimeOwnerRegistrationFailureKeyValid ||
+         key != m_lastRuntimeOwnerRegistrationFailureKey))
+    {
+      m_lastRuntimeOwnerRegistrationFailureKey = key;
+      m_lastRuntimeOwnerRegistrationFailureKeyValid = true;
+      CLog::Log(LOGWARNING,
+                "OUTPUT-RUNTIME-OWNER-REGISTRATION result=INVALID predicate={} "
+                "correlation={}:{} requestedOwner={} pendingPresent={} pendingState={} "
+                "pendingCorrelation={}:{} activeOwner={} pendingTargetUse={} "
+                "pendingTargetGeneration={} pendingDrawable={} "
+                "runtimeTargetAlreadyBound={} runtimeTargetState={} runtimeTargetToken={} "
+                "coordinatorResult={}",
+                predicateName, correlation.coordinatorLifetimeIdentity.value,
+                correlation.transitionGeneration, ownerIdentity.value, pending.has_value(),
+                pending ? static_cast<int>(pending->state) : -1,
+                pendingCorrelation ? pendingCorrelation->coordinatorLifetimeIdentity.value : 0,
+                pendingCorrelation ? pendingCorrelation->transitionGeneration : 0,
+                m_coordinator.GetActive() ? m_coordinator.GetActive()->ownerIdentity.value : 0,
+                pending && pending->authorization.targetUse.has_value(),
+                pending && pending->authorization.targetUse
+                    ? pending->authorization.targetUse->targetGeneration.value
+                    : 0,
+                pending && pending->authorization.targetUse
+                    ? pending->authorization.targetUse->targetIdentity.drawable.value
+                    : 0,
+                boundRuntimeTarget.has_value(),
+                boundRuntimeTarget ? static_cast<int>(boundRuntimeTarget->state) : -1,
+                boundRuntimeTarget && boundRuntimeTarget->token
+                    ? boundRuntimeTarget->token->generation
+                    : 0,
+                coordinatorCode);
+    }
+    return OutputOwnerBindingStatus::INVALID;
+  };
   if (!correlation.IsValid() || !ownerIdentity.IsValid() || !pending ||
       m_coordinator.Correlate(pending->transitionGeneration) != correlation)
-    return OutputOwnerBindingStatus::INVALID;
+    return rejectInvalid(1, "CORRELATION_OWNER_OR_PENDING_MISMATCH");
   if (directGuiOwner &&
       (!directGuiOwner->IsValid() || directGuiOwner->ownerInstanceIdentity != ownerIdentity))
-    return OutputOwnerBindingStatus::INVALID;
+    return rejectInvalid(2, "DIRECT_GUI_OWNER_IDENTITY_MISMATCH");
   if (directGuiOwner)
   {
     if (!m_currentCommand || !m_currentCommand->candidatePreparationScope ||
         !m_currentCommand->preparation)
-      return OutputOwnerBindingStatus::INVALID;
+      return rejectInvalid(3, "DIRECT_GUI_COMMAND_SCOPE_ABSENT");
     const auto& scope = *m_currentCommand->candidatePreparationScope;
     const auto& gui = m_currentCommand->preparation->gui;
     if (!scope.IsValid() || gui.encoding != GuiCompositeEncoding::SDR_DIRECT ||
@@ -513,7 +631,7 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersC
         scope.runtimeGeneration != directGuiOwner->generation ||
         scope.desiredOutputState.encoding != OutputEncoding::SDR_BT709 ||
         scope.desiredOutputState.mode != VideoOutputMode::SDR)
-      return OutputOwnerBindingStatus::INVALID;
+      return rejectInvalid(4, "DIRECT_GUI_SCOPE_CONTRACT_MISMATCH");
   }
 
   const auto changes = m_coordinator.GetActive()
@@ -577,7 +695,8 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersC
     const auto bound = m_coordinator.BindRuntimeOutputTarget(
         correlation.transitionGeneration, OutputResourceRequirement::Ready(*targetToken));
     if (bound.code != OutputCoordinatorResultCode::READY)
-      return OutputOwnerBindingStatus::INVALID;
+      return rejectInvalid(5, "BIND_RUNTIME_OUTPUT_TARGET_REJECTED",
+                           static_cast<int>(bound.code));
   }
   if (surfaceToken)
     m_ownerBindings.push_back({correlation, {}, OutputResourceKind::SURFACE,
@@ -614,6 +733,8 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::RegisterRuntimeOutputOwnersC
   // The native owner is concrete and retained by this staged candidate now; host/runtime
   // authority publication is deliberately not part of resource readiness.
   const auto readiness = TryMarkCoordinatorReady();
+  if (readiness == OutputOwnerBindingStatus::INVALID)
+    return rejectInvalid(6, "COORDINATOR_READINESS_REJECTED");
   if (readiness == OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET ||
       readiness == OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE)
     return readiness;
@@ -676,6 +797,37 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::CancelRuntimeOutputOwnersCan
         m_coordinator.Correlate(after->transitionGeneration) == correlation)
       m_cancelledRuntimeCandidate = CancelledRuntimeCandidate{correlation, ownerIdentity};
   }
+  return OutputOwnerBindingStatus::BOUND;
+}
+
+OutputOwnerBindingStatus VideoOutputShadowObserver::CancelUnsubmittedPqVideoGuiCandidate(
+    const OutputCoordinatorActivationReservation& reservation,
+    OutputOwnerInstanceIdentity ownerIdentity) noexcept
+{
+  if (!reservation.IsValid() || !ownerIdentity.IsValid())
+    return OutputOwnerBindingStatus::INVALID;
+  const auto& pending = m_coordinator.GetPending();
+  const auto correlation = pending ? m_coordinator.Correlate(pending->transitionGeneration)
+                                   : std::nullopt;
+  if (!pending || correlation != reservation.correlation ||
+      pending->state != PendingOutputState::READY ||
+      pending->contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
+      pending->contracts.surface.encoding != OutputSurfaceEncoding::PQ ||
+      !IsCoordinatorActivationCurrent(reservation.coordinator) ||
+      !IsOwnerBindingPromotionCurrent(reservation.ownerBindings))
+    return OutputOwnerBindingStatus::STALE_TRANSITION;
+
+  CancelCoordinatorActivation(reservation.coordinator);
+  const auto ownerStatus =
+      CancelRuntimeOutputOwnersCandidate(reservation.correlation, ownerIdentity);
+  if (ownerStatus != OutputOwnerBindingStatus::BOUND)
+    return ownerStatus;
+
+  // Bindings remain addressable by the cancelled correlation while their native owners retire.
+  // The coordinator's prepared resources are independently retired before its pending request is
+  // removed; no successor can reuse these tokens.
+  MarkCorrelationBindingsRetiring(reservation.correlation);
+  m_coordinator.CancelPendingForReplacement();
   return OutputOwnerBindingStatus::BOUND;
 }
 
@@ -3153,6 +3305,25 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         exactCandidateVideoTargetSuccessor = true;
       }
 
+      const auto& pendingCandidateSuccessor = m_coordinator.GetPending();
+      if (pendingCandidateSuccessor && RoutinePredecessorFrameDuringCandidateSuccessor(
+                                          *pendingCandidateSuccessor, *event.command,
+                                          m_currentCommand))
+      {
+        // This command is valid for the physical predecessor's source progression, but its
+        // render-target/output facts do not carry the candidate's exact preparation scope. It
+        // cannot retarget or replace the already qualified successor correlation. Keep both the
+        // pending coordinator record and current candidate command immutable; the candidate's
+        // retained input lease owns the first eligible frame until output completion.
+        observation.classification = VideoOutputShadowClassification::UNCHANGED;
+        observation.reason = VideoOutputShadowReason::ROUTINE_PREDECESSOR_FRAME_DEFERRED;
+        observation.transitionGeneration = pendingCandidateSuccessor->transitionGeneration;
+        observation.correlation =
+            m_coordinator.Correlate(pendingCandidateSuccessor->transitionGeneration);
+        observation.shouldLog = false;
+        return observation;
+      }
+
       const auto activeBeforeBaseline = m_coordinator.GetActive();
       const auto pendingBeforeBaseline = m_coordinator.GetPending();
       const bool coordinatorEmpty = !activeBeforeBaseline && !pendingBeforeBaseline;
@@ -3642,7 +3813,20 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
                                            : VideoOutputShadowClassification::NEW_AUTHORIZATION;
           observation.transitionGeneration = requested.transitionGeneration;
           observation.correlation = requested.correlation;
-          if (requested.code == OutputCoordinatorResultCode::REQUESTED)
+          // Replacing an older pending transition can successfully create a new
+          // pending request. Preserve its real result and cancellation provenance,
+          // but never advertise a cancellation that merely rebound ACTIVE output.
+          const bool replacementPendingRequested =
+              requested.code == OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING &&
+              !reboundActive && requested.cancelledTransitionGeneration &&
+              *requested.cancelledTransitionGeneration != requested.transitionGeneration &&
+              requested.correlation && requested.correlation->IsValid() &&
+              pendingAfterRequest &&
+              pendingAfterRequest->transitionGeneration == requested.transitionGeneration &&
+              m_coordinator.Correlate(requested.transitionGeneration) ==
+                  requested.correlation;
+          if (requested.code == OutputCoordinatorResultCode::REQUESTED ||
+              replacementPendingRequested)
             observation.coordinatorRequest = requested;
           m_authorization = event.command->authorization;
           m_currentCommand = event.command;

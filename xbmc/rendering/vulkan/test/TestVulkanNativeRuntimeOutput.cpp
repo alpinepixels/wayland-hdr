@@ -2477,6 +2477,214 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+       ActivePqVideoGuiIntentRequalifiesOnlyExactSupersededDrawableTarget)
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  using namespace KODI::RENDERING::VULKAN;
+  using namespace KODI::WINDOWING::WAYLAND;
+  using namespace KODI::WINDOWING::WAYLAND::TEST;
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(system.RequestSystemNeutralOutputPolicy(OutputSurfaceEncoding::PQ,
+                                                       OutputColorPrimaries::BT2020));
+  auto recipe = KODI::RENDERING::VULKAN::TEST::GuiOnlyRecipe();
+  recipe.outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  ASSERT_TRUE(PublishOutputEnvironment(system, recipe));
+
+  auto policySnapshots = system.GetVideoColorPolicyAuthority().GetPublished();
+  ASSERT_TRUE(policySnapshots);
+  policySnapshots->display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  policySnapshots->display.hdrEnabled = true;
+  policySnapshots->display.pqBt2020 = true;
+  policySnapshots->outputEnvironment.displayQuery.status =
+      DisplayCapabilityQueryStatus::AVAILABLE;
+  ASSERT_TRUE(system.GetVideoColorPolicyAuthority().Publish(*policySnapshots)
+                  .HasValidGenerations());
+  policySnapshots = system.GetVideoColorPolicyAuthority().GetPublished();
+  ASSERT_TRUE(policySnapshots);
+  const auto outputEnvironment = policySnapshots->outputEnvironment;
+  const auto outputPolicy = WaylandVulkanOutputRealizationTestAccess::CurrentOutputPolicy(system);
+  ASSERT_TRUE(outputEnvironment.HasAuthoritativeGuiFacts());
+  ASSERT_EQ(outputPolicy.encoding, OutputSurfaceEncoding::PQ);
+  ASSERT_EQ(outputPolicy.outputPrimaries, OutputColorPrimaries::BT2020);
+
+  constexpr PresentationSurfaceIdentity surface{1};
+  const PresentationDrawableGeneration oldDrawable{3};
+  for (unsigned int generation = 1; generation < 4; ++generation)
+  {
+    ASSERT_EQ(system.PublishGuiPresentationTarget(surface, oldDrawable),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+    const auto transient = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(transient.preparing);
+    EXPECT_EQ(transient.preparing->generation.value, generation);
+    EXPECT_EQ(system.GetPresentationTargetAuthority().CancelPreparing(
+                  transient.preparing->generation, transient.preparing->identity),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+  }
+
+  ASSERT_EQ(system.PublishGuiPresentationTarget(surface, oldDrawable),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto targets = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(targets.preparing);
+  ASSERT_EQ(targets.preparing->generation.value, 4U);
+  const PresentationTargetActivationEvidence evidence{
+      targets.preparing->generation, targets.preparing->identity,
+      PresentationTargetReadiness::READY, PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY};
+  const auto activation = system.GetPresentationTargetAuthority().PrepareActivation(evidence,
+                                                                                     std::nullopt);
+  ASSERT_TRUE(activation);
+  ASSERT_EQ(system.GetPresentationTargetAuthority().CommitActivation(*activation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  targets = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(targets.active);
+  ASSERT_FALSE(targets.preparing);
+  ASSERT_EQ(targets.active->generation.value, 4U);
+
+  // Physical A13 lineage: ACTIVE target 4, retained intent target 5 on drawable 3, then
+  // drawable-only publication creates successor target 6 on drawable 4.
+  const auto supersededGeneration =
+      system.GetPresentationTargetAuthority().BeginPreparing(targets.active->identity);
+  ASSERT_TRUE(supersededGeneration);
+  ASSERT_EQ(supersededGeneration->value, 5U);
+  const auto beforeGeometry = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(beforeGeometry.preparing);
+  EXPECT_EQ(beforeGeometry.active->identity, beforeGeometry.preparing->identity);
+
+  ASSERT_EQ(system.PublishGuiPresentationTarget(surface, PresentationDrawableGeneration{4}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto afterGeometry = system.GetPresentationTargetAuthority().Snapshot();
+  ASSERT_TRUE(afterGeometry.active);
+  ASSERT_TRUE(afterGeometry.preparing);
+  ASSERT_FALSE(afterGeometry.retiring);
+  EXPECT_EQ(afterGeometry.active->generation.value, 4U);
+  EXPECT_EQ(afterGeometry.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
+  EXPECT_EQ(afterGeometry.preparing->generation.value, 6U);
+  EXPECT_EQ(afterGeometry.preparing->identity.drawable.value, 4U);
+
+  VulkanVideoOutputPreparationIntent intent;
+  intent.sourceIdentity = {2, 263, 3};
+  intent.intentGeneration = 19;
+  intent.rendererLifecycleGeneration = 7;
+  intent.rendererExecutionGeneration = 8;
+  intent.rendererPolicyGeneration = policySnapshots->renderer.generation;
+  intent.displayPolicyGeneration = policySnapshots->display.generation;
+  intent.settingsPolicyGeneration = policySnapshots->settings.generation;
+  intent.outputPolicyAuthorityIdentity = outputPolicy.authorityIdentity;
+  intent.outputPolicyGeneration = outputPolicy.generation;
+  intent.presentationTargetGeneration = *supersededGeneration;
+  intent.presentationTargetIdentity = beforeGeometry.preparing->identity;
+  intent.desiredEncoding = OutputEncoding::PQ_BT2020;
+  intent.desiredMode = VideoOutputMode::HDR_PQ;
+  intent.desiredOutputState = MakePqOutputState();
+  intent.outputImageDescription = MakePqDescriptionContract(
+      beforeGeometry.preparing->identity.output.range);
+  ASSERT_TRUE(intent.IsValid());
+  const RuntimeOutputRequest applicationRequest{31, RuntimeOutputDomain::HDR,
+                                               RuntimeOutputParticipants::VIDEO_GUI};
+
+  const auto requalify = [&](const VulkanVideoOutputPreparationIntent& candidate,
+                             const PresentationTargetInstance& oldTarget,
+                             const PresentationTargetInstance& currentActive,
+                             const PresentationTargetInstance& nextTarget,
+                             const VideoColorPolicySnapshots& policies,
+                             const VulkanNativeOutputPolicySnapshot& policy,
+                             const OutputEnvironmentSnapshot& environment,
+                             bool sourceCurrent = true,
+                             bool contentCurrent = true) {
+    return WaylandVulkanOutputRealizationTestAccess::
+        RequalifyPqVideoPreparationForDrawableSuccessor(
+            system, candidate, oldTarget, currentActive, nextTarget, policies, policy,
+            environment, applicationRequest, sourceCurrent, contentCurrent);
+  };
+  const auto rebound = requalify(intent, *beforeGeometry.preparing, *afterGeometry.active,
+                                 *afterGeometry.preparing, *policySnapshots, outputPolicy,
+                                 outputEnvironment);
+  ASSERT_TRUE(rebound);
+  EXPECT_EQ(rebound->sourceIdentity, intent.sourceIdentity);
+  EXPECT_EQ(rebound->intentGeneration, intent.intentGeneration);
+  EXPECT_EQ(rebound->rendererLifecycleGeneration, intent.rendererLifecycleGeneration);
+  EXPECT_EQ(rebound->rendererExecutionGeneration, intent.rendererExecutionGeneration);
+  EXPECT_EQ(rebound->rendererPolicyGeneration, intent.rendererPolicyGeneration);
+  EXPECT_EQ(rebound->displayPolicyGeneration, intent.displayPolicyGeneration);
+  EXPECT_EQ(rebound->settingsPolicyGeneration, intent.settingsPolicyGeneration);
+  EXPECT_EQ(rebound->outputPolicyAuthorityIdentity, intent.outputPolicyAuthorityIdentity);
+  EXPECT_EQ(rebound->outputPolicyGeneration, intent.outputPolicyGeneration);
+  EXPECT_EQ(rebound->desiredOutputState.encoding, intent.desiredOutputState.encoding);
+  EXPECT_EQ(rebound->desiredOutputState.mode, intent.desiredOutputState.mode);
+  EXPECT_EQ(rebound->desiredOutputState.renderTarget.mode,
+            intent.desiredOutputState.renderTarget.mode);
+  EXPECT_EQ(rebound->desiredOutputState.renderTarget.peakLuminanceNits,
+            intent.desiredOutputState.renderTarget.peakLuminanceNits);
+  EXPECT_EQ(rebound->desiredOutputState.renderTarget.luminanceSource,
+            intent.desiredOutputState.renderTarget.luminanceSource);
+  EXPECT_EQ(rebound->desiredOutputState.outputSignal.decision,
+            intent.desiredOutputState.outputSignal.decision);
+  EXPECT_TRUE(HasSameStaticHdrMetadata(
+      rebound->desiredOutputState.outputSignal.staticMetadata,
+      intent.desiredOutputState.outputSignal.staticMetadata));
+  ASSERT_TRUE(rebound->outputImageDescription);
+  EXPECT_TRUE(HasSameOutputImageDescriptionContract(*rebound->outputImageDescription,
+                                                    *intent.outputImageDescription));
+  EXPECT_EQ(rebound->presentationTargetGeneration, afterGeometry.preparing->generation);
+  EXPECT_EQ(rebound->presentationTargetIdentity, afterGeometry.preparing->identity);
+  EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->generation.value, 4U)
+      << "requalification leaves physical predecessor authority unchanged";
+
+  auto staleIntent = intent;
+  staleIntent.presentationTargetGeneration = targets.active->generation;
+  EXPECT_FALSE(requalify(staleIntent, *beforeGeometry.preparing, *afterGeometry.active,
+                         *afterGeometry.preparing, *policySnapshots, outputPolicy,
+                         outputEnvironment));
+  auto staleTargetIdentityIntent = intent;
+  staleTargetIdentityIntent.presentationTargetIdentity = afterGeometry.preparing->identity;
+  EXPECT_FALSE(requalify(staleTargetIdentityIntent, *beforeGeometry.preparing,
+                         *afterGeometry.active, *afterGeometry.preparing, *policySnapshots,
+                         outputPolicy, outputEnvironment));
+  EXPECT_FALSE(requalify(intent, *beforeGeometry.preparing, *afterGeometry.active,
+                         *afterGeometry.preparing, *policySnapshots, outputPolicy,
+                         outputEnvironment, false));
+
+  auto stalePolicies = *policySnapshots;
+  stalePolicies.display.hdrEnabled = false;
+  EXPECT_FALSE(requalify(intent, *beforeGeometry.preparing, *afterGeometry.active,
+                         *afterGeometry.preparing, stalePolicies, outputPolicy,
+                         outputEnvironment));
+  auto stalePolicyGeneration = intent;
+  ++stalePolicyGeneration.displayPolicyGeneration;
+  EXPECT_FALSE(requalify(stalePolicyGeneration, *beforeGeometry.preparing,
+                         *afterGeometry.active, *afterGeometry.preparing, *policySnapshots,
+                         outputPolicy, outputEnvironment));
+  auto staleOutputPolicy = outputPolicy;
+  ++staleOutputPolicy.generation;
+  EXPECT_FALSE(requalify(intent, *beforeGeometry.preparing, *afterGeometry.active,
+                         *afterGeometry.preparing, *policySnapshots, staleOutputPolicy,
+                         outputEnvironment));
+  auto changedEnvironment = outputEnvironment;
+  ++changedEnvironment.settingsGeneration;
+  EXPECT_FALSE(requalify(intent, *beforeGeometry.preparing, *afterGeometry.active,
+                         *afterGeometry.preparing, *policySnapshots, outputPolicy,
+                         changedEnvironment));
+  auto changedMetadata = intent;
+  changedMetadata.outputImageDescription->staticMetadata.contentLight =
+      VideoContentLightMetadata{1000, 400};
+  EXPECT_FALSE(requalify(changedMetadata, *beforeGeometry.preparing, *afterGeometry.active,
+                         *afterGeometry.preparing, *policySnapshots, outputPolicy,
+                         outputEnvironment));
+  EXPECT_FALSE(requalify(intent, *beforeGeometry.preparing, *afterGeometry.active,
+                         *afterGeometry.preparing, *policySnapshots, outputPolicy,
+                         outputEnvironment, true, false));
+
+  auto changedTarget = *afterGeometry.preparing;
+  ++changedTarget.identity.surface.generation;
+  EXPECT_FALSE(requalify(intent, *beforeGeometry.preparing, *afterGeometry.active,
+                         changedTarget, *policySnapshots, outputPolicy, outputEnvironment));
+  EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->generation.value, 4U)
+      << "intent requalification cannot promote the active physical target";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      ActiveSdrCapacityIsNotBlockedByStagedRuntimeWithoutVideoGraph)
 {
   TEST::NativeGraphState state;

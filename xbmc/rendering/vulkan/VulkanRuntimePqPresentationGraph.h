@@ -21,6 +21,17 @@ enum class VulkanRuntimePqPresentationGraphStatus
   NO_IMAGE_AVAILABLE,
 };
 
+enum class VulkanPqDiscardedPresentationRetirementStatus
+{
+  WAITING_FOR_GPU,
+  WAITING_FOR_PRESENT_RELEASE,
+  TERMINAL,
+  STALE_IDENTITY,
+  UNSUPPORTED_RELEASE,
+  UNRESOLVED_NATIVE_ISSUE,
+  FAILED,
+};
+
 struct VulkanRuntimePqPresentationGraphInput
 {
   VulkanRuntimeFoundation& foundation;
@@ -78,6 +89,48 @@ public:
   //! Exact completed output retained for a first-present retry or awaiting its initial acquire.
   //! This is distinct from Publication().Current() after ownership has moved into the executor.
   [[nodiscard]] const VulkanCompletedPqOutput* ReadyOutput() const noexcept;
+  [[nodiscard]] const VulkanCompletedPqOutput* RetainedFirstCandidateVideoOutput() const noexcept
+  {
+    if (m_firstCandidateVideoOutput)
+      return &*m_firstCandidateVideoOutput;
+    if (m_firstCandidateVideoOutputIdentity && m_executor)
+    {
+      const auto* const output = m_executor->CompletedSource();
+      const auto identity = output ? output->ExactPresentationOutputIdentity() : std::nullopt;
+      if (output && identity && *identity == *m_firstCandidateVideoOutputIdentity &&
+          output->presentationOutputRetentionLease &&
+          m_firstCandidateVideoRetentionLeaseIdentity &&
+          output->presentationOutputRetentionLease->Identity() ==
+              *m_firstCandidateVideoRetentionLeaseIdentity)
+        return output;
+    }
+    return nullptr;
+  }
+  //! Move the first completed VIDEO_GUI output matching the retained source/work ticket out of
+  //! the rolling producer publication. The graph owns the output lease until presentation takes
+  //! it or the runtime is retired.
+  [[nodiscard]] bool RetainFirstCandidateVideoOutput(
+      const ::VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoPresentationWorkTicket& workTicket) noexcept;
+  //! Bind RenderManager's exact one-shot presentation authorization to the same output, whether
+  //! it remains in the publication or was already moved into this graph's transaction lease.
+  [[nodiscard]] bool RetainFirstCandidateVideoOutput(
+      const ::VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoPresentationWorkTicket& workTicket,
+      const KODI::VIDEO::VideoPresentationOutputRetentionLease& retentionLease) noexcept;
+  //! Release only the immutable transaction seal after its exact feedback promoted the candidate.
+  [[nodiscard]] bool CompleteFirstCandidateVideoOutputPresentation(
+      const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+      KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity identity) noexcept;
+  //! Retire an exact, completed first-candidate output that was never submitted. This is only
+  //! valid after runtime cancellation/quiescence and never releases an in-flight presentation.
+  [[nodiscard]] bool RetireUnsubmittedFirstCandidateVideoOutput() noexcept;
+  [[nodiscard]] bool CanRetireUnsubmittedFirstCandidateVideoOutput() const noexcept;
+  [[nodiscard]] VulkanPqDiscardedPresentationRetirementStatus
+  ProgressDiscardedFirstCandidateVideoOutputRetirement(
+      const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+      const KODI::VIDEO::VideoPresentationWorkTicket& workTicket,
+      KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity retentionLease) noexcept;
   //! Source owned by an accepted native submission whose copy has not retired yet.
   //! This observation grants no permission to present it again. Acquire-pending and
   //! uncertain/contained submissions deliberately do not satisfy this contract.
@@ -123,6 +176,8 @@ private:
                                    VulkanRuntimePqOutputGraph& output,
                                    VulkanWaylandPresentationNativeApi api,
                                    GraphicsExecutionContextIdentity identity) noexcept;
+  void ClearFirstCandidateVideoOutputSealIfReleased() noexcept;
+  void CaptureFirstCandidatePresentOperation() noexcept;
 
   VulkanRuntimeFoundation* m_foundation{};
   VulkanRuntimeWaylandTarget* m_wayland{};
@@ -131,6 +186,15 @@ private:
   GraphicsExecutionContextIdentity m_identity;
   VulkanCommandOrigin m_commandOrigin;
   std::unique_ptr<VulkanPqWaylandPresentationExecutor> m_executor;
+  std::optional<VulkanCompletedPqOutput> m_firstCandidateVideoOutput;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_firstCandidateVideoWorkTicket;
+  std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+      m_firstCandidateVideoOutputIdentity;
+  std::optional<KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity>
+      m_firstCandidateVideoRetentionLeaseIdentity;
+  std::optional<VulkanWaylandPresentOperation> m_firstCandidateVideoPresentOperation;
+  bool m_firstCandidateVideoOutputPromoted{};
+  bool m_firstCandidateVideoCancellationStarted{};
   mutable ReadyOutputDiagnosticState m_lastReadyOutputDiagnostic;
   uint64_t m_nextDiagnosticInvocation{}; // tracing correlation only
 };

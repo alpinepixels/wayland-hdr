@@ -1746,6 +1746,146 @@ CRenderManager::GetVideoPresentationOutputDisposition(
   return disposition;
 }
 
+std::optional<KODI::VIDEO::VideoPresentationOutputRetentionLease>
+CRenderManager::RetainVideoPresentationOutput(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+    const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease*
+        candidateInputRetentionLease)
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock lock(m_presentlock);
+  const auto disposition = GetVideoPresentationOutputDispositionLocked(ticket, output);
+  bool exactCandidateInputRetention{};
+  if (candidateInputRetentionLease && candidateInputRetentionLease->IsValid() &&
+      candidateInputRetentionLease->m_token &&
+      candidateInputRetentionLease->WorkTicket() &&
+      *candidateInputRetentionLease->WorkTicket() == ticket && ticket.IsValid() &&
+      ticket.handle.index > 0 && ticket.handle.index < m_QueueSize &&
+      ticket.identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration &&
+      ticket.schedulerLifecycleGeneration == m_schedulerLifecycleGeneration &&
+      ticket.timelineGeneration == m_dvdClock.GetTimelineGeneration())
+  {
+    const auto& slot = m_slots[ticket.handle.index];
+    const auto retained = slot.candidateInputRetentionLease.lock();
+    exactCandidateInputRetention = retained == candidateInputRetentionLease->m_token &&
+        retained && retained->workTicket == ticket && slot.presentation &&
+        slot.presentation->handle == ticket.handle && slot.presentation->identity == ticket.source &&
+        slot.presentation->workTicket == std::optional{ticket} &&
+        slot.presentation->candidateFrameExecutionAuthorization &&
+        slot.presentation->candidateFrameExecutionAuthorization->IsValid() &&
+        slot.presentation->candidateFrameExecutionAuthorization->frameIdentity == ticket.source &&
+        slot.presentation->candidateFrameExecutionAuthorization->frameHandle == ticket.handle &&
+        slot.presentation->candidateFrameExecutionAuthorization->executionBinding.owner.value ==
+            ticket.runtimeOwnerIdentity &&
+        slot.presentation->candidateFrameExecutionAuthorization->executionBinding.runtimeGeneration ==
+            ticket.runtimeGeneration &&
+        slot.presentation->candidateFrameExecutionAuthorization->executionBinding.executionContextGeneration ==
+            ticket.executionContextGeneration &&
+        slot.presentation->candidateFrameExecutionAuthorization->executionBinding.presentationGeneration.value ==
+            ticket.presentationTargetGeneration &&
+        slot.presentation->candidateFrameExecutionAuthorization->executionBinding.presentationIdentity ==
+            ticket.presentationTargetIdentity &&
+        slot.presentation->candidateFrameExecutionAuthorization->executionBinding.outputPolicy.authorityIdentity ==
+            ticket.outputPolicyAuthorityIdentity &&
+        slot.presentation->candidateFrameExecutionAuthorization->executionBinding.outputPolicy.generation ==
+            ticket.outputPolicyGeneration &&
+        HasCurrentCandidateInputRetentionLeaseLocked(*slot.presentation);
+  }
+  if (!output.IsValid() || output.completionTimelineValue == 0 ||
+      output.outputTransformGeneration == 0 ||
+      (disposition.state != VideoPresentationEligibilityState::ELIGIBLE &&
+       !exactCandidateInputRetention) ||
+      (candidateInputRetentionLease && !exactCandidateInputRetention) ||
+      m_nextVideoPresentationOutputRetentionLeaseIdentity ==
+          std::numeric_limits<uint64_t>::max())
+    return std::nullopt;
+
+  // A candidate may retry preparation while the same publication remains current. Return its
+  // original lease; once a ticket has a sealed output, never substitute a later publication.
+  for (auto it = m_videoPresentationOutputRetentionLeases.begin();
+       it != m_videoPresentationOutputRetentionLeases.end();)
+  {
+    auto token = it->second.lock();
+    if (!token)
+    {
+      it = m_videoPresentationOutputRetentionLeases.erase(it);
+      continue;
+    }
+    if (token->workTicket == ticket)
+    {
+      if (token->output != output ||
+          (token->state != VideoPresentationOutputRetentionLeaseState::AVAILABLE &&
+           token->state != VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED))
+        return std::nullopt;
+      return VideoPresentationOutputRetentionLease{std::move(token)};
+    }
+    ++it;
+  }
+
+  auto token = std::make_shared<VideoPresentationOutputRetentionLeaseToken>();
+  token->identity = {ticket.identity.authorityGeneration,
+                     ++m_nextVideoPresentationOutputRetentionLeaseIdentity};
+  token->workTicket = ticket;
+  token->output = output;
+  m_videoPresentationOutputRetentionLeases.emplace(token->identity.value, token);
+  return VideoPresentationOutputRetentionLease{std::move(token)};
+}
+
+std::optional<KODI::VIDEO::VideoPresentationCandidateInputRetentionLease>
+CRenderManager::RetainCandidateVideoInput(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const KODI::VIDEO::CandidateFrameExecutionAuthorization& authorization)
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock lock(m_presentlock);
+  if (!ticket.IsValid() || !authorization.IsValid() || !m_acceptingPresentations ||
+      m_nextCandidateVideoInputRetentionLeaseIdentity == std::numeric_limits<uint64_t>::max() ||
+      ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
+      ticket.schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
+      ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration() ||
+      ticket.handle.index <= 0 || ticket.handle.index >= m_QueueSize || m_current != ticket.handle)
+    return std::nullopt;
+
+  auto& slot = m_slots[ticket.handle.index];
+  if (slot.state != RenderSlotState::PRESENT_CURRENT || !slot.presentation ||
+      slot.presentation->handle != ticket.handle || slot.presentation->identity != ticket.source ||
+      !slot.presentation->workTicket || *slot.presentation->workTicket != ticket ||
+      slot.presentation->workTicketRevoked ||
+      slot.presentation->presentationEligibility != VideoPresentationEligibilityState::ELIGIBLE ||
+      slot.presentation->candidateFrameExecutionAuthorization !=
+          std::optional{authorization} ||
+      authorization.frameIdentity != ticket.source || authorization.frameHandle != ticket.handle ||
+      authorization.rendererLifecycleGeneration != ticket.rendererLifecycleGeneration ||
+      authorization.rendererExecutionGeneration != ticket.rendererExecutionGeneration ||
+      authorization.executionBinding.owner.value != ticket.runtimeOwnerIdentity ||
+      authorization.executionBinding.runtimeGeneration != ticket.runtimeGeneration ||
+      authorization.executionBinding.executionContextGeneration !=
+          ticket.executionContextGeneration ||
+      authorization.executionBinding.presentationGeneration.value !=
+          ticket.presentationTargetGeneration ||
+      authorization.executionBinding.presentationIdentity != ticket.presentationTargetIdentity ||
+      authorization.executionBinding.outputPolicy.authorityIdentity !=
+          ticket.outputPolicyAuthorityIdentity ||
+      authorization.executionBinding.outputPolicy.generation != ticket.outputPolicyGeneration)
+    return std::nullopt;
+
+  if (auto retained = slot.candidateInputRetentionLease.lock())
+  {
+    if (retained->workTicket != ticket || !retained->identity.IsValid() ||
+        retained->identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration)
+      return std::nullopt;
+    return VideoPresentationCandidateInputRetentionLease{std::move(retained)};
+  }
+
+  auto token = std::make_shared<VideoPresentationCandidateInputRetentionLeaseToken>();
+  token->identity = {m_videoWorkTicketAuthorityGeneration,
+                     ++m_nextCandidateVideoInputRetentionLeaseIdentity};
+  token->workTicket = ticket;
+  slot.candidateInputRetentionLease = token;
+  return VideoPresentationCandidateInputRetentionLease{std::move(token)};
+}
+
 KODI::VIDEO::VideoPresentationOutputDisposition
 CRenderManager::GetVideoPresentationOutputDispositionLocked(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
@@ -1842,7 +1982,8 @@ CRenderManager::GetVideoPresentationOutputDispositionLocked(
 std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideoPresentationPermit(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
     const KODI::VIDEO::VideoPresentationOutputIdentity& output,
-    uint64_t feedbackId)
+    uint64_t feedbackId,
+    const KODI::VIDEO::VideoPresentationOutputRetentionLease* retentionLease)
 {
   using namespace KODI::VIDEO;
   std::unique_lock lock(m_presentlock);
@@ -1873,6 +2014,41 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
                          state == VideoPresentationPermitState::TERMINAL;
                 });
   VideoPresentationOutputDisposition disposition;
+  std::shared_ptr<VideoPresentationOutputRetentionLeaseToken> retentionToken;
+  bool retentionLeaseCurrent{};
+  if (retentionLease && retentionLease->IsValid())
+  {
+    const auto identity = retentionLease->Identity();
+    const auto registered = m_videoPresentationOutputRetentionLeases.find(identity.value);
+    if (identity.authorityGeneration == ticket.identity.authorityGeneration &&
+        identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration &&
+        registered != m_videoPresentationOutputRetentionLeases.end())
+    {
+      retentionToken = registered->second.lock();
+      const bool exactToken = retentionToken == retentionLease->m_token && retentionToken &&
+                              retentionToken->identity == identity &&
+                              retentionToken->workTicket == ticket &&
+                              retentionToken->output == output;
+      if (exactToken && retentionToken->state ==
+                            VideoPresentationOutputRetentionLeaseState::AVAILABLE)
+        retentionLeaseCurrent = true;
+      else if (exactToken && retentionToken->state ==
+                                 VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED)
+      {
+        const auto reserved = m_videoPresentationPermits.find(
+            retentionToken->boundPermit.value);
+        retentionLeaseCurrent = reserved != m_videoPresentationPermits.end() &&
+            reserved->second.retentionLease == retentionToken &&
+            reserved->second.state == VideoPresentationPermitState::RESERVED &&
+            reserved->second.permit.workTicket == ticket &&
+            reserved->second.permit.output == output &&
+            reserved->second.permit.feedbackId == feedbackId &&
+            reserved->second.permit.outputRetentionLeaseIdentity ==
+                std::optional{identity};
+      }
+    }
+  }
+  const bool requestedRetentionLease = retentionLease != nullptr;
   bool duplicateFeedback{};
   using Reject = KODI::UTILS::FlightVideoPermitRejectReason;
   Reject firstFailure = Reject::NONE;
@@ -1916,7 +2092,13 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
               TIMELINE_GENERATION, m_dvdClock.GetTimelineGeneration(), ticket.timelineGeneration);
   if (firstFailure == Reject::NONE)
     disposition = GetVideoPresentationOutputDispositionLocked(ticket, output);
-  PERMIT_GATE(7, disposition.state == VideoPresentationEligibilityState::ELIGIBLE,
+  const bool retainedOutputMayOutliveSourceSlot =
+      retentionLeaseCurrent &&
+      disposition.state == VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE &&
+      (disposition.reason == VideoPresentationEligibilityReason::WORK_TERMINAL ||
+       disposition.reason == VideoPresentationEligibilityReason::WORK_REVOKED);
+  PERMIT_GATE(7, disposition.state == VideoPresentationEligibilityState::ELIGIBLE ||
+                      retainedOutputMayOutliveSourceSlot,
               OUTPUT_DISPOSITION_NOT_ELIGIBLE, VideoPresentationEligibilityState::ELIGIBLE,
               disposition.state);
   PERMIT_GATE(8, output.runtimeOwnerIdentity == ticket.runtimeOwnerIdentity,
@@ -1939,9 +2121,16 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
   if (firstFailure == Reject::NONE)
     duplicateFeedback = std::any_of(
         m_videoPresentationPermits.begin(), m_videoPresentationPermits.end(),
-        [feedbackId](const auto& entry)
+        [feedbackId, &retentionToken](const auto& entry)
         {
-          return entry.second.permit.feedbackId == feedbackId &&
+          const bool isThisReservedRetentionPermit = retentionToken &&
+              retentionToken->state ==
+                  KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED &&
+              retentionToken->boundPermit.value == entry.first &&
+              entry.second.retentionLease == retentionToken &&
+              entry.second.state == KODI::VIDEO::VideoPresentationPermitState::RESERVED;
+          return !isThisReservedRetentionPermit &&
+                 entry.second.permit.feedbackId == feedbackId &&
                  entry.second.state != VideoPresentationPermitState::TERMINAL &&
                  entry.second.state != VideoPresentationPermitState::DISCARDED &&
                  entry.second.state != VideoPresentationPermitState::CANCELLED &&
@@ -1952,6 +2141,8 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
   PERMIT_GATE(16, m_nextVideoPresentationPermitIdentity !=
                       std::numeric_limits<uint64_t>::max(), PERMIT_ID_EXHAUSTED,
               std::numeric_limits<uint64_t>::max(), m_nextVideoPresentationPermitIdentity);
+  PERMIT_GATE(17, !requestedRetentionLease || retentionLeaseCurrent,
+              OUTPUT_DISPOSITION_NOT_ELIGIBLE, 1, retentionLeaseCurrent);
 #undef PERMIT_GATE
   if (tracePermit)
   {
@@ -1996,6 +2187,20 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
     return std::nullopt;
   }
 
+  if (retentionToken && retentionToken->state ==
+                            VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED)
+  {
+    const auto reserved = m_videoPresentationPermits.find(retentionToken->boundPermit.value);
+    if (reserved != m_videoPresentationPermits.end() &&
+        reserved->second.retentionLease == retentionToken &&
+        reserved->second.state == VideoPresentationPermitState::RESERVED &&
+        reserved->second.permit.workTicket == ticket &&
+        reserved->second.permit.output == output &&
+        reserved->second.permit.feedbackId == feedbackId)
+      return reserved->second.permit;
+    return std::nullopt;
+  }
+
   VideoPresentationPermit permit;
   permit.identity = {m_videoPresentationPermitAuthorityGeneration,
                      ++m_nextVideoPresentationPermitIdentity};
@@ -2014,6 +2219,8 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
   permit.presentationTargetGeneration = ticket.presentationTargetGeneration;
   permit.presentationTargetIdentity = ticket.presentationTargetIdentity;
   permit.output = output;
+  if (retentionToken)
+    permit.outputRetentionLeaseIdentity = retentionToken->identity;
   permit.feedbackId = feedbackId;
   if (!permit.IsValid())
   {
@@ -2040,25 +2247,27 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
     return std::nullopt;
   }
   auto& slot = m_slots[ticket.handle.index];
-  if ((slot.state != RenderSlotState::PRESENT_CURRENT &&
-       slot.state != RenderSlotState::PRESENT_PAST) || !slot.presentation ||
-      slot.presentation->handle != ticket.handle || slot.presentation->identity != ticket.source ||
-      slot.presentation->workTicket != ticket || slot.presentation->workTicketRevoked)
+  const bool slotStillOwnsTicket =
+      (slot.state == RenderSlotState::PRESENT_CURRENT ||
+       slot.state == RenderSlotState::PRESENT_PAST) && slot.presentation &&
+      slot.presentation->handle == ticket.handle && slot.presentation->identity == ticket.source &&
+      slot.presentation->workTicket == ticket && !slot.presentation->workTicketRevoked;
+  if (!retentionToken && (!slotStillOwnsTicket))
   {
     if (KODI::UTILS::FlightRecorderIsEnabled())
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
           static_cast<uint16_t>(Reject::SLOT_STATE_OR_BINDING_MISMATCH), 251,
           {diagnosticRequest, ticket.identity.value,
-           static_cast<uint64_t>(ticket.handle.index),
-           ticket.handle.generation, ticket.source.epoch, ticket.source.sequence,
-           ticket.source.timelineGeneration, static_cast<uint64_t>(slot.state),
+           static_cast<uint64_t>(ticket.handle.index), ticket.handle.generation,
+           ticket.source.epoch, ticket.source.sequence, ticket.source.timelineGeneration,
+           static_cast<uint64_t>(slot.state),
            slot.presentation ? slot.presentation->identity.epoch : 0,
            slot.presentation ? slot.presentation->identity.sequence : 0,
            slot.presentation && slot.presentation->workTicketRevoked, 0});
     return std::nullopt;
   }
-  if (slot.presentation->presentationPermit)
+  if (slotStillOwnsTicket && slot.presentation->presentationPermit)
   {
     const auto existing = m_videoPresentationPermits.find(
         slot.presentation->presentationPermit->identity.value);
@@ -2066,7 +2275,9 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
         existing->second.permit == *slot.presentation->presentationPermit &&
         existing->second.state == VideoPresentationPermitState::RESERVED &&
         existing->second.permit.output == output &&
-        existing->second.permit.feedbackId == feedbackId)
+        existing->second.permit.feedbackId == feedbackId &&
+        existing->second.permit.outputRetentionLeaseIdentity ==
+            permit.outputRetentionLeaseIdentity)
       return existing->second.permit;
     if (KODI::UTILS::FlightRecorderIsEnabled())
       KODI::UTILS::RecordFlightEvent(
@@ -2080,12 +2291,27 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
                ? static_cast<uint64_t>(existing->second.state) : 0});
     return std::nullopt;
   }
-  auto reservedFrame = *slot.presentation;
-  reservedFrame.presentationPermit = permit;
-  slot.presentation = std::move(reservedFrame);
-  m_videoPresentationPermits.emplace(
+  /*
+   * A retention lease may outlive its RenderManager slot, but it never binds to a recycled slot.
+   * If the exact slot is still live, retain the conventional frame-side permit reference too.
+   */
+  if (slotStillOwnsTicket)
+  {
+    auto reservedFrame = *slot.presentation;
+    reservedFrame.presentationPermit = permit;
+    slot.presentation = std::move(reservedFrame);
+  }
+  const bool inserted = m_videoPresentationPermits.emplace(
       permit.identity.value,
-      VideoPresentationPermitRecord{permit, VideoPresentationPermitState::RESERVED, {}});
+      VideoPresentationPermitRecord{permit, VideoPresentationPermitState::RESERVED, {},
+                                    retentionToken}).second;
+  if (!inserted)
+    return std::nullopt;
+  if (retentionToken)
+  {
+    retentionToken->state = VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED;
+    retentionToken->boundPermit = permit.identity;
+  }
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::ADMIT,
       static_cast<uint16_t>(VideoPresentationPermitState::RESERVED), 0,
@@ -2103,6 +2329,58 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
          permit.executionContextGeneration, permit.output.publicationGeneration,
          permit.output.targetGeneration, permit.feedbackId});
   return permit;
+}
+
+bool CRenderManager::ValidateVideoPresentationPermitForIssue(
+    const KODI::VIDEO::VideoPresentationPermit& permit) const
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock lock(m_presentlock);
+  if (!permit.IsValid() || permit.identity.authorityGeneration !=
+                               m_videoPresentationPermitAuthorityGeneration ||
+      permit.identity.value > m_nextVideoPresentationPermitIdentity ||
+      permit.handle.index <= 0 || permit.handle.index >= m_QueueSize ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
+      m_schedulerLifecycleGeneration != permit.schedulerLifecycleGeneration ||
+      m_videoWorkTicketAuthorityGeneration != permit.workTicketAuthorityGeneration ||
+      m_dvdClock.GetTimelineGeneration() != permit.timelineGeneration ||
+      !IsNotOlderThanNativeSubmissionFrontier(permit.workTicket, m_videoNativeSubmissionFrontier))
+    return false;
+
+  const auto record = m_videoPresentationPermits.find(permit.identity.value);
+  if (record == m_videoPresentationPermits.end() || record->second.permit != permit ||
+      record->second.state != VideoPresentationPermitState::RESERVED)
+    return false;
+
+  if (permit.outputRetentionLeaseIdentity)
+  {
+    const auto& token = record->second.retentionLease;
+    const auto registered = m_videoPresentationOutputRetentionLeases.find(
+        permit.outputRetentionLeaseIdentity->value);
+    if (!token || registered == m_videoPresentationOutputRetentionLeases.end() ||
+        registered->second.lock() != token || token->identity != *permit.outputRetentionLeaseIdentity ||
+        token->workTicket != permit.workTicket || token->output != permit.output ||
+        token->state != VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED ||
+        token->boundPermit != permit.identity ||
+        token->identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration)
+      return false;
+    const auto disposition = GetVideoPresentationOutputDispositionLocked(permit.workTicket,
+                                                                          permit.output);
+    return disposition.state == VideoPresentationEligibilityState::ELIGIBLE ||
+           (disposition.state == VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE &&
+            (disposition.reason == VideoPresentationEligibilityReason::WORK_TERMINAL ||
+             disposition.reason == VideoPresentationEligibilityReason::WORK_REVOKED));
+  }
+
+  const auto& slot = m_slots[permit.handle.index];
+  return (slot.state == RenderSlotState::PRESENT_CURRENT ||
+          slot.state == RenderSlotState::PRESENT_PAST) && slot.presentation &&
+         slot.presentation->identity == permit.source && slot.presentation->handle == permit.handle &&
+         !slot.presentation->workTicketRevoked && slot.presentation->workTicket &&
+         *slot.presentation->workTicket == permit.workTicket &&
+         slot.presentation->presentationPermit == permit &&
+         GetVideoPresentationOutputDispositionLocked(permit.workTicket, permit.output).state ==
+             VideoPresentationEligibilityState::ELIGIBLE;
 }
 
 bool CRenderManager::BeginVideoPresentationIssue(
@@ -2125,7 +2403,6 @@ bool CRenderManager::BeginVideoPresentationIssue(
          m_dvdClock.GetTimelineGeneration(), permit.feedbackId});
     return false;
   }
-  auto& slot = m_slots[permit.handle.index];
   auto permitRecord = m_videoPresentationPermits.find(permit.identity.value);
   if (permitRecord == m_videoPresentationPermits.end() ||
       permitRecord->second.permit != permit || permitRecord->second.state != State::RESERVED)
@@ -2142,19 +2419,47 @@ bool CRenderManager::BeginVideoPresentationIssue(
          static_cast<uint64_t>(permitRecord != m_videoPresentationPermits.end())});
     return false;
   }
-  if ((slot.state != RenderSlotState::PRESENT_CURRENT &&
-       slot.state != RenderSlotState::PRESENT_PAST) || !slot.presentation ||
-      slot.presentation->identity != permit.source || slot.presentation->handle != permit.handle ||
-      slot.presentation->workTicketRevoked || !slot.presentation->workTicket ||
-      *slot.presentation->workTicket != permit.workTicket ||
-      slot.presentation->presentationPermit != permit ||
-      m_videoWorkTicketAuthorityGeneration != permit.workTicketAuthorityGeneration ||
-      m_schedulerLifecycleGeneration != permit.schedulerLifecycleGeneration ||
-      m_dvdClock.GetTimelineGeneration() != permit.timelineGeneration ||
-      GetVideoPresentationOutputDispositionLocked(permit.workTicket, permit.output).state !=
-          KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE)
+  auto& slot = m_slots[permit.handle.index];
+  bool retainedLeaseCurrent{};
+  if (permit.outputRetentionLeaseIdentity && permitRecord->second.retentionLease)
+  {
+    const auto& token = permitRecord->second.retentionLease;
+    const auto registered = m_videoPresentationOutputRetentionLeases.find(
+        permit.outputRetentionLeaseIdentity->value);
+    const auto disposition = GetVideoPresentationOutputDispositionLocked(permit.workTicket,
+                                                                          permit.output);
+    retainedLeaseCurrent = registered != m_videoPresentationOutputRetentionLeases.end() &&
+        registered->second.lock() == token && token->identity == *permit.outputRetentionLeaseIdentity &&
+        token->workTicket == permit.workTicket && token->output == permit.output &&
+        token->state ==
+            KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED &&
+        token->boundPermit == permit.identity &&
+        token->identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration &&
+        (disposition.state == KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE ||
+         (disposition.state == KODI::VIDEO::VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE &&
+          (disposition.reason == KODI::VIDEO::VideoPresentationEligibilityReason::WORK_TERMINAL ||
+           disposition.reason == KODI::VIDEO::VideoPresentationEligibilityReason::WORK_REVOKED)));
+  }
+  const bool ordinarySlotCurrent =
+      (slot.state == RenderSlotState::PRESENT_CURRENT ||
+       slot.state == RenderSlotState::PRESENT_PAST) && slot.presentation &&
+      slot.presentation->identity == permit.source && slot.presentation->handle == permit.handle &&
+      !slot.presentation->workTicketRevoked && slot.presentation->workTicket &&
+      *slot.presentation->workTicket == permit.workTicket &&
+      slot.presentation->presentationPermit == permit &&
+      m_videoWorkTicketAuthorityGeneration == permit.workTicketAuthorityGeneration &&
+      m_schedulerLifecycleGeneration == permit.schedulerLifecycleGeneration &&
+      m_dvdClock.GetTimelineGeneration() == permit.timelineGeneration &&
+      GetVideoPresentationOutputDispositionLocked(permit.workTicket, permit.output).state ==
+          KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE;
+  const bool current = permit.outputRetentionLeaseIdentity ? retainedLeaseCurrent
+                                                          : ordinarySlotCurrent;
+  if (!current)
   {
     permitRecord->second.state = State::REVOKED;
+    if (permitRecord->second.retentionLease)
+      permitRecord->second.retentionLease->state =
+          KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::CONSUMED;
     if (slot.presentation && slot.presentation->handle == permit.handle &&
         slot.presentation->presentationPermit == permit)
     {
@@ -2207,6 +2512,9 @@ bool CRenderManager::BeginVideoPresentationIssue(
     return false;
   }
   permitRecord->second.state = State::ISSUING;
+  if (permitRecord->second.retentionLease)
+    permitRecord->second.retentionLease->state =
+        KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::ISSUE_IN_PROGRESS;
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
       static_cast<uint16_t>(State::ISSUING), static_cast<uint16_t>(State::RESERVED),
@@ -2229,6 +2537,15 @@ bool CRenderManager::CancelVideoPresentationPermit(
       record->second.state != State::RESERVED)
     return false;
   record->second.state = State::CANCELLED;
+  if (record->second.retentionLease &&
+      record->second.retentionLease->boundPermit == permit.identity &&
+      record->second.retentionLease->state ==
+          KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED)
+  {
+    record->second.retentionLease->state =
+        KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::AVAILABLE;
+    record->second.retentionLease->boundPermit = {};
+  }
   if (permit.handle.index > 0 && permit.handle.index < m_QueueSize)
   {
     auto& slot = m_slots[permit.handle.index];
@@ -2281,6 +2598,16 @@ void CRenderManager::FinishVideoPresentationIssue(
                 ? State::UNCERTAIN_SUBMISSION
                 : State::DEFINITIVELY_NOT_SUBMITTED;
   record->second.nativeAttempt = attempt;
+  if (record->second.retentionLease &&
+      record->second.retentionLease->boundPermit == permit.identity)
+  {
+    record->second.retentionLease->state =
+        result == KODI::VIDEO::VideoPresentationIssueResult::ACCEPTED
+            ? KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::SUBMITTED
+        : result == KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN
+            ? KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::UNCERTAIN_SUBMISSION
+            : KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::CONSUMED;
+  }
   if (record->second.state == State::SUBMITTED)
   {
     m_videoNativeSubmissionFrontier = permit.workTicket;
@@ -2363,6 +2690,10 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
     record->second.state = outcome == KODI::VIDEO::VideoPresentationFeedbackOutcome::PRESENTED
                                ? State::TERMINAL
                                : State::DISCARDED;
+    if (record->second.retentionLease &&
+        record->second.retentionLease->boundPermit == record->second.permit.identity)
+      record->second.retentionLease->state =
+          KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::CONSUMED;
     const auto permit = record->second.permit;
     if (permit.handle.index > 0 && permit.handle.index < m_QueueSize)
     {
@@ -3244,6 +3575,140 @@ KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::CancelVulkanRuntimeOutputO
                                                                        ownerIdentity);
 }
 
+bool CRenderManager::CancelUnsubmittedPqVideoGuiCandidate(
+    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!reservation.IsValid() || !ownerIdentity.IsValid())
+    return false;
+
+  bool endedDeferral{false};
+  {
+    // Keep the established presentation -> output-shadow lock order. The pending command is
+    // also the exact source-frame retirement identity: after the coordinator cancellation wins,
+    // no new presentation work may be admitted under this candidate scope.
+    std::unique_lock presentationLock(m_presentlock);
+    std::unique_lock shadowLock(m_outputShadowMutex);
+    auto& observer = m_outputShadowObserver;
+    auto& coordinator = observer.Coordinator();
+    const auto& pending = coordinator.GetPending();
+    const auto pendingCorrelation =
+        pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
+    if (!pending || pendingCorrelation != reservation.correlation ||
+        pending->state != PendingOutputState::READY ||
+        pending->contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
+        pending->contracts.surface.encoding != OutputSurfaceEncoding::PQ ||
+        m_outputAuthorizationMailbox.ActivationDeferral() != reservation.correlation)
+      return false;
+
+    const auto& command = observer.CurrentCommand();
+    if (!command || !command->IsTransportValid() ||
+        !command->candidateFrameAuthorization || !command->candidatePreparationScope ||
+        !command->authorization.targetUse)
+      return false;
+
+    const auto& frameAuthorization = *command->candidateFrameAuthorization;
+    const auto& candidateScope = *command->candidatePreparationScope;
+    const auto& authorization = command->authorization;
+    if (!frameAuthorization.IsValid() ||
+        frameAuthorization.candidateScope.runtimeCandidateOwner != ownerIdentity ||
+        frameAuthorization.candidateScope.runtimeGeneration != candidateScope.runtimeGeneration ||
+        frameAuthorization.candidateScope.presentationGeneration !=
+            candidateScope.presentationGeneration ||
+        frameAuthorization.candidateScope.presentationIdentity !=
+            candidateScope.presentationIdentity ||
+        frameAuthorization.frameIdentity != authorization.identity ||
+        frameAuthorization.frameHandle != authorization.handle ||
+        authorization.targetUse->targetGeneration != candidateScope.presentationGeneration ||
+        authorization.targetUse->targetIdentity != candidateScope.presentationIdentity ||
+        !pending->authorization.targetUse ||
+        pending->authorization.identity != authorization.identity ||
+        pending->authorization.handle != authorization.handle ||
+        pending->authorization.targetUse != authorization.targetUse ||
+        pending->authorization.targetUse->targetGeneration !=
+            candidateScope.presentationGeneration ||
+        pending->authorization.targetUse->targetIdentity != candidateScope.presentationIdentity ||
+        !authorization.handle.QueueIndexValid(m_QueueSize) ||
+        !authorization.handle.HasGeneration())
+      return false;
+
+    // A superseded pre-submit candidate cannot keep its RenderManager execution record merely
+    // because it is still scheduler-current. Retire only the exact frame that authorized this
+    // candidate, after the caller has established that native submission is absent. The normal
+    // renderer notification and release lifecycle retains the record until GPU completion.
+    auto& slot = m_slots[authorization.handle.index];
+    PresentationFrame* candidateFrame{};
+    if (slot.presentation && slot.presentation->handle == authorization.handle)
+    {
+      const auto& frame = *slot.presentation;
+      const auto& ticket = frame.workTicket;
+      if (frame.identity != frameAuthorization.frameIdentity ||
+          frame.candidateFrameExecutionAuthorization != frameAuthorization || !ticket ||
+          !ticket->IsValid() || ticket->handle != frameAuthorization.frameHandle ||
+          ticket->source != frameAuthorization.frameIdentity ||
+          ticket->runtimeOwnerIdentity != ownerIdentity.value ||
+          ticket->runtimeGeneration != candidateScope.runtimeGeneration ||
+          ticket->presentationTargetGeneration != candidateScope.presentationGeneration.value ||
+          ticket->presentationTargetIdentity != candidateScope.presentationIdentity)
+        return false;
+
+      if (slot.state == RenderSlotState::SUBMITTING ||
+          (slot.state != RenderSlotState::RETIRING &&
+           slot.state != RenderSlotState::QUEUED &&
+           slot.state != RenderSlotState::PRESENT_CURRENT &&
+           slot.state != RenderSlotState::PRESENT_PAST))
+        return false;
+
+      const auto transitionReason = [&]()
+      {
+        switch (slot.state)
+        {
+          case RenderSlotState::QUEUED:
+            return RenderSlotTransitionReason::RETIRE_QUEUED_PRESENTATION;
+          case RenderSlotState::PRESENT_CURRENT:
+            return RenderSlotTransitionReason::RETIRE_CURRENT_PRESENTATION;
+          case RenderSlotState::PRESENT_PAST:
+            return RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION;
+          default:
+            return RenderSlotTransitionReason::SUBMISSION_CANCELLATION;
+        }
+      }();
+      if (slot.state != RenderSlotState::RETIRING &&
+          ValidateSlotTransition(frame, slot.state, RenderSlotState::RETIRING,
+                                 transitionReason) != RenderSlotTransitionResult::SUCCESS)
+        return false;
+      candidateFrame = &slot.presentation.value();
+    }
+    else if (m_backendHandles[authorization.handle.index] == authorization.handle)
+      return false;
+
+    const auto status = observer.CancelUnsubmittedPqVideoGuiCandidate(reservation, ownerIdentity);
+    if (status != OutputOwnerBindingStatus::BOUND)
+      return false;
+
+    if (candidateFrame && slot.state != RenderSlotState::RETIRING &&
+        !RetirePresentationFrame(*candidateFrame,
+                                 RendererRetirementReason::PRESENTATION_SUPERSEDED))
+      return false;
+
+    endedDeferral = m_outputAuthorizationMailbox.EndActivationDeferral(reservation.correlation);
+    if (!endedDeferral)
+      return false;
+    // Cancellation retires the unsuccessful candidate, not the
+    // independently committed physical predecessor.
+    const auto provenance =
+        CurrentOutputInvalidationProvenance::Capture(observer.Coordinator());
+    const auto invalidation = m_outputAuthorizationMailbox.Invalidate(
+        CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT, provenance);
+    if (invalidation != CurrentOutputMailboxResult::INVALIDATED ||
+        m_outputAuthorizationMailbox.QualificationGeneration() == 0)
+      return false;
+  }
+  DrainOutputShadowMailbox();
+  return true;
+}
+
 std::vector<KODI::VIDEO::OutputOwnerResourceBinding> CRenderManager::GetVulkanOutputOwnerBindings(
     KODI::VIDEO::OutputTransitionCorrelation correlation) const
 {
@@ -3776,6 +4241,70 @@ void CRenderManager::CollectOutputPreparationProducerSnapshotsAfterRender(
 
   PublishOutputPreparationProducerSnapshotsAfterRender(
       renderedFrame, surfaceSnapshot, targetSnapshot, guiSnapshot);
+}
+
+bool CRenderManager::CollectCompletedCandidateOutputPreparation(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const KODI::VIDEO::CandidateFrameExecutionAuthorization& candidateAuthorization,
+    const KODI::VIDEO::VideoPresentationOutputIdentity& completedOutput)
+{
+  using namespace KODI::VIDEO;
+  if (!ticket.IsValid() || !candidateAuthorization.IsValid() || !completedOutput.IsValid() ||
+      completedOutput.completionTimelineValue == 0 ||
+      completedOutput.workTicketIdentity != ticket.identity ||
+      completedOutput.source != ticket.source ||
+      completedOutput.runtimeOwnerIdentity != ticket.runtimeOwnerIdentity ||
+      completedOutput.runtimeGeneration != ticket.runtimeGeneration ||
+      candidateAuthorization.frameIdentity != ticket.source ||
+      candidateAuthorization.frameHandle != ticket.handle ||
+      candidateAuthorization.executionBinding.owner.value != ticket.runtimeOwnerIdentity ||
+      candidateAuthorization.executionBinding.runtimeGeneration != ticket.runtimeGeneration ||
+      candidateAuthorization.executionBinding.executionContextGeneration !=
+          ticket.executionContextGeneration ||
+      candidateAuthorization.executionBinding.presentationGeneration.value !=
+          ticket.presentationTargetGeneration ||
+      candidateAuthorization.executionBinding.presentationIdentity !=
+          ticket.presentationTargetIdentity)
+    return false;
+
+  PresentationFrame exactFrame;
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto current = GetCurrentPresentation();
+    const auto candidateScope = m_outputPreparationAuthority.CandidateScope();
+    if (current.handle != ticket.handle || current.identity != ticket.source ||
+        current.workTicket != std::optional{ticket} || current.workTicketRevoked ||
+        current.candidateFrameExecutionAuthorization !=
+            std::optional{candidateAuthorization} ||
+        !candidateScope ||
+        !HasSameCandidateOutputEnvironment(
+            candidateAuthorization.candidateScope, *candidateScope) ||
+        candidateAuthorization.candidateScope.sourceIdentity.epoch !=
+            candidateScope->sourceIdentity.epoch ||
+        candidateAuthorization.candidateScope.sourceIdentity.timelineGeneration !=
+            candidateScope->sourceIdentity.timelineGeneration ||
+        candidateAuthorization.candidateScope.sourceIdentity.sequence >
+            candidateScope->sourceIdentity.sequence ||
+        m_outputPreparationAuthority.CandidateCorrelation(candidateAuthorization) ||
+        GetVideoPresentationOutputDispositionLocked(ticket, completedOutput).state !=
+            VideoPresentationEligibilityState::ELIGIBLE)
+      return false;
+    exactFrame = current;
+  }
+
+  // The graph still owns the completed output's GPU target lease. Reconcile the
+  // renderer's exact target preparation facts before collecting them: controller-only
+  // candidate progression can complete the output without entering the ordinary
+  // render body that normally publishes these facts.
+  // This preparation handoff does not consume the completed output.
+  PrepareQualifiedOutputTargetBeforePresentationAdmission(exactFrame);
+
+  // The collector can legitimately return without publishing a
+  // command. Only a bound exact-frame correlation acknowledges
+  // this preparation handoff.
+  const auto correlation =
+      m_outputPreparationAuthority.CandidateCorrelation(candidateAuthorization);
+  return correlation && correlation->IsValid();
 }
 
 void CRenderManager::PrepareQualifiedOutputTargetBeforePresentationAdmission(
@@ -5998,6 +6527,9 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
         continue;
       }
 
+      if (HasCurrentCandidateInputRetentionLeaseLocked(retiringFrame))
+        continue;
+
       if (slot.retirementNotificationPending)
         continue;
 
@@ -6049,6 +6581,7 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
           current->identity.sequence == frame.identity.sequence &&
           current->identity.timelineGeneration ==
               frame.identity.timelineGeneration &&
+          !HasCurrentCandidateInputRetentionLeaseLocked(*current) &&
           !m_slots[frame.handle.index].retirementNotificationPending &&
           m_slots[frame.handle.index].physicallyCompletedGeneration !=
               frame.handle.generation &&
@@ -6421,6 +6954,9 @@ void CRenderManager::FrameMove()
         continue;
       }
 
+      if (HasCurrentCandidateInputRetentionLeaseLocked(retiringFrame))
+        continue;
+
       if (slot.retirementNotificationPending)
         hasRetirementNotifications = true;
 
@@ -6480,6 +7016,7 @@ void CRenderManager::FrameMove()
             GetSlotPresentation(frame.handle, RenderSlotState::RETIRING);
 
         if (current.has_value() &&
+            !HasCurrentCandidateInputRetentionLeaseLocked(*current) &&
             !m_slots[frame.handle.index].retirementNotificationPending &&
             m_slots[frame.handle.index].physicallyCompletedGeneration !=
                 frame.handle.generation &&
@@ -7183,6 +7720,12 @@ CRenderManager::ScanShutdownPhysicalOwnershipLocked() const
       continue;
     }
 
+    if (HasCurrentCandidateInputRetentionLeaseLocked(retiringFrame))
+    {
+      ++scan.deferredCount;
+      continue;
+    }
+
     ++scan.actionableCount;
     scan.backendReleaseCandidates.emplace_back(retiringFrame);
   }
@@ -7292,6 +7835,7 @@ bool CRenderManager::ReconcileRendererShutdown(
           current->identity.sequence == frame.identity.sequence &&
           current->identity.timelineGeneration ==
               frame.identity.timelineGeneration &&
+          !HasCurrentCandidateInputRetentionLeaseLocked(*current) &&
           !m_slots[frame.handle.index].retirementNotificationPending &&
           m_slots[frame.handle.index].physicallyCompletedGeneration !=
               frame.handle.generation &&
@@ -8636,9 +9180,9 @@ CRenderManager::BeginAuthorityRevocationLocked(
   }
 
   // On platform-activated outputs, a video timeline change revokes frame execution but does
-  // not revoke the already committed physical output. Only the explicit SHUTDOWN event may
-  // request coordinator destruction; shutdown subsequently adopts the surviving physical
-  // baseline through the platform owner. Keep this policy at the common revocation boundary so
+  // not revoke the already committed physical output. Explicit shutdown and a presentation
+  // reset with no physical target may discard coordinator authority. Keep this policy at the
+  // common revocation boundary so
   // DiscardBuffer() and every flush entry point cannot disagree.
   if (request.event != KODI::VIDEO::VideoAuthorityRevocationEvent::SHUTDOWN &&
       KODI::VIDEO::HasVideoAuthorityRevocationScopes(
@@ -8646,8 +9190,20 @@ CRenderManager::BeginAuthorityRevocationLocked(
   {
     const auto* winSystem = CServiceBroker::GetWinSystem();
     if (winSystem && winSystem->UsesPlatformPresentationActivation())
+    {
+      // Preserve physical output authority across video execution revocation.
+      // An explicit reset with no physical target in any lifecycle role has
+      // no predecessor or outstanding target obligation to preserve.
+      const auto targets = m_presentationTargetAuthority.Snapshot();
+      const bool resetWithoutPhysicalTarget =
+          request.event ==
+              KODI::VIDEO::VideoAuthorityRevocationEvent::PRESENTATION_RESET &&
+          !targets.active && !targets.preparing && !targets.retiring;
       outputShadowInvalidationMode =
-          KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
+          resetWithoutPhysicalTarget
+              ? KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR
+              : KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
+    }
   }
 
   const auto* rules =
@@ -9828,6 +10384,22 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
                   preparation.gui.preparedResourceGeneration)
           {
             guiOwnerResource = snapshot->ready->resource;
+            guiReadyEvidence = true;
+          }
+          else if (snapshot && command.candidatePreparationScope &&
+                   command.candidatePreparationScope->IsValid() &&
+                   preparation.gui.preparedResourceGeneration ==
+                       command.candidatePreparationScope->runtimeGeneration &&
+                   KODI::VIDEO::IsExactReusableActiveGuiCompositeRequalification(
+                       *snapshot, *command.guiPreparation))
+          {
+            // The platform GUI participant may legitimately reuse its exact ACTIVE physical
+            // resource for this request. The new Vulkan runtime still owns a distinct GUI
+            // composition resource, so bind that candidate graph (not the predecessor's
+            // ColorManager resource) to this output-transition correlation.
+            const auto& scope = *command.candidatePreparationScope;
+            guiOwnerResource = KODI::VIDEO::GuiCompositeResourceIdentity{
+                scope.runtimeGeneration, scope.runtimeCandidateOwner};
             guiReadyEvidence = true;
           }
         }
@@ -14447,7 +15019,87 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
   // Keep the selected frame's one-shot request queued until that action has
   // completed, then consume it by removing exactly this generation.
   applyClockCorrection();
-  if (const auto command =
+
+  // Candidate execution and physical output authority are separate.
+  // A same-contract native SDR or PQ geometry successor must obtain its correlation
+  // through candidate-specific producer preparation, not through the
+  // scheduler's ordinary predecessor output command.
+  const auto selectedCurrent = GetCurrentPresentation();
+  const bool deferOrdinaryGeometryCandidateCommand = [&]()
+  {
+    const auto& frame = selectedCurrent;
+    const auto& authorization = frame.candidateFrameExecutionAuthorization;
+    const auto& ticket = frame.workTicket;
+
+    if (frame.handle != selected->handle ||
+        frame.identity != selected->identity ||
+        !authorization || !authorization->IsValid() ||
+        !ticket || !ticket->IsValid() || frame.workTicketRevoked ||
+        authorization->frameIdentity != frame.identity ||
+        authorization->frameHandle != frame.handle ||
+        ticket->source != frame.identity ||
+        ticket->handle != frame.handle ||
+        ticket->identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
+        ticket->schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
+        ticket->timelineGeneration != currentTiming.timelineGeneration)
+      return false;
+
+    const auto& binding = authorization->executionBinding;
+    const auto scope = m_outputPreparationAuthority.CandidateScope();
+
+    if (!scope ||
+        !HasSameCandidateOutputEnvironment(authorization->candidateScope, *scope) ||
+        scope->sourceIdentity.epoch != frame.identity.epoch ||
+        scope->sourceIdentity.timelineGeneration != frame.identity.timelineGeneration ||
+        authorization->candidateScope.intentGeneration > scope->intentGeneration ||
+        !((scope->desiredOutputState.encoding == OutputEncoding::PQ_BT2020 &&
+           scope->desiredOutputState.mode == VideoOutputMode::HDR_PQ &&
+           frame.colorPolicy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+           frame.colorPolicy.desiredOutput.mode == VideoOutputMode::HDR_PQ) ||
+          (scope->desiredOutputState.encoding == OutputEncoding::SDR_BT709 &&
+           scope->desiredOutputState.mode == VideoOutputMode::SDR &&
+           frame.colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+           frame.colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
+           scope->imageDescriptionResourceGeneration == 0)) ||
+        binding.owner.value != ticket->runtimeOwnerIdentity ||
+        binding.runtimeGeneration != ticket->runtimeGeneration ||
+        binding.executionContextGeneration != ticket->executionContextGeneration ||
+        binding.presentationGeneration.value != ticket->presentationTargetGeneration ||
+        binding.presentationIdentity != ticket->presentationTargetIdentity ||
+        binding.outputPolicy.authorityIdentity != ticket->outputPolicyAuthorityIdentity ||
+        binding.outputPolicy.generation != ticket->outputPolicyGeneration)
+      return false;
+
+    const auto targets = m_presentationTargetAuthority.Snapshot();
+
+    return targets.active && targets.preparing && !targets.retiring &&
+           targets.active->lifecycle == PresentationTargetLifecycle::ACTIVE &&
+           targets.preparing->lifecycle == PresentationTargetLifecycle::PREPARING &&
+           targets.preparing->generation == scope->presentationGeneration &&
+           targets.preparing->identity == scope->presentationIdentity &&
+           targets.active->generation.value < targets.preparing->generation.value &&
+           targets.active->identity.surface == targets.preparing->identity.surface &&
+           targets.active->identity.drawable != targets.preparing->identity.drawable &&
+           targets.active->identity.output == targets.preparing->identity.output &&
+           targets.active->identity.formatAlpha == targets.preparing->identity.formatAlpha;
+  }();
+
+  if (deferOrdinaryGeometryCandidateCommand)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+        "VULKAN-OUTPUT-AUTHORITY command=DEFERRED reason={} "
+        "source={}:{}:{} owner={} target={}",
+        selectedCurrent.colorPolicy.desiredOutput.encoding == OutputEncoding::PQ_BT2020
+            ? "EXACT_PQ_GEOMETRY_CANDIDATE"
+            : "EXACT_SDR_GEOMETRY_CANDIDATE",
+        selectedCurrent.identity.epoch, selectedCurrent.identity.sequence,
+        selectedCurrent.identity.timelineGeneration,
+        selectedCurrent.workTicket->runtimeOwnerIdentity,
+        selectedCurrent.workTicket->presentationTargetGeneration);
+
+  }
+  else if (const auto command =
           BuildCurrentOutputAuthorizationCommandLocked(*selected, currentTiming.timelineGeneration))
   {
     const auto stable = GetStableOutputAuthorizationCommandLocked();
@@ -14495,7 +15147,76 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
     else
       m_lastTransientOutputPreparationWait.reset();
 
-    if (stable && HasSameStableOutputAuthority(*stable, *command))
+    // While a source-scoped VIDEO_GUI successor owns the exact PREPARING PTA lease, ordinary
+    // frame advancement still describes the physical predecessor. Its per-frame metadata
+    // resource generation can differ from the candidate's prepared resource even though the
+    // requested output policy and the physical ACTIVE lease have not changed. Do not let that
+    // predecessor command revoke the staged candidate before the shadow observer can classify
+    // it as routine progression. The exact PREPARING target remains required below; this does
+    // not make either target interchangeable or transfer presentation authority.
+    bool routinePredecessorDuringCandidateSuccessor{false};
+    if (stable && stable->candidatePreparationScope && stable->authorization.targetUse &&
+        command->authorization.owner == OutputAuthorizationOwner::PRESENTATION &&
+        !command->candidatePreparationScope &&
+        stable->authorization.identity.epoch == command->authorization.identity.epoch &&
+        stable->authorization.identity.timelineGeneration ==
+            command->authorization.identity.timelineGeneration &&
+        command->authorization.identity.sequence > stable->authorization.identity.sequence &&
+        HasSameQualifiedOutputPolicyContract(stable->policy, command->policy))
+    {
+      const auto targetState = m_presentationTargetAuthority.Snapshot();
+      const PresentationTargetUseCorrelation candidateTarget{
+          stable->candidatePreparationScope->presentationGeneration,
+          stable->candidatePreparationScope->presentationIdentity};
+      const std::optional<PresentationTargetUseCorrelation> activeTarget =
+          targetState.active
+              ? std::optional{PresentationTargetUseCorrelation{targetState.active->generation,
+                                                               targetState.active->identity}}
+              : std::nullopt;
+      const std::optional<PresentationTargetUseCorrelation> preparingTarget =
+          targetState.preparing
+              ? std::optional{PresentationTargetUseCorrelation{targetState.preparing->generation,
+                                                               targetState.preparing->identity}}
+              : std::nullopt;
+      const bool incomingUsesPredecessorTarget =
+          !command->authorization.targetUse ||
+          (activeTarget && command->authorization.targetUse == activeTarget);
+      const bool candidateTargetsMatchPta = candidateTarget.IsValid() && preparingTarget &&
+          *preparingTarget == candidateTarget &&
+          stable->authorization.targetUse == preparingTarget && activeTarget &&
+          *activeTarget != candidateTarget;
+      if (incomingUsesPredecessorTarget && candidateTargetsMatchPta)
+      {
+        std::unique_lock shadowLock(m_outputShadowMutex);
+        const auto currentCandidate = m_outputShadowObserver.CurrentCommand();
+        const auto activeOutput = m_outputShadowObserver.Coordinator().GetActive();
+        const auto pendingOutput = m_outputShadowObserver.Coordinator().GetPending();
+        const auto currentCandidateCorrelation =
+            pendingOutput
+                ? m_outputShadowObserver.Coordinator().Correlate(
+                      pendingOutput->transitionGeneration)
+                : std::nullopt;
+        const bool exactCommittedCandidate = currentCandidate && pendingOutput &&
+            currentCandidateCorrelation && currentCandidateCorrelation->IsValid() &&
+            currentCandidate->mailboxGeneration == stable->mailboxGeneration &&
+            currentCandidate->qualificationGeneration == stable->qualificationGeneration &&
+            currentCandidate->authorization.identity == stable->authorization.identity &&
+            currentCandidate->authorization.targetUse == stable->authorization.targetUse &&
+            currentCandidate->candidatePreparationScope == stable->candidatePreparationScope &&
+            pendingOutput->authorization.identity == stable->authorization.identity &&
+            pendingOutput->authorization.targetUse == stable->authorization.targetUse &&
+            pendingOutput->contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
+            pendingOutput->contracts.videoRenderTargetRequired &&
+            (pendingOutput->state == PendingOutputState::REQUESTED ||
+             pendingOutput->state == PendingOutputState::READY) &&
+            activeOutput && activeTarget &&
+            activeOutput->authorization.targetUse == activeTarget;
+        routinePredecessorDuringCandidateSuccessor = exactCommittedCandidate;
+      }
+    }
+
+    if (stable && (HasSameStableOutputAuthority(*stable, *command) ||
+                   routinePredecessorDuringCandidateSuccessor))
     {
       // The selected frame remains independently current and exact for
       // renderer/RPU execution. It does not require a new physical output
@@ -14504,7 +15225,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
       // nevertheless traverse the platform handoff. The platform can adopt
       // it against the current physical surface without replacing that
       // surface.
-      if (RequiresStableOutputAuthorityUpdate(*stable, *command))
+      if (!routinePredecessorDuringCandidateSuccessor &&
+          RequiresStableOutputAuthorityUpdate(*stable, *command))
       {
         auto update = *command;
         update.authorization = stable->authorization;
@@ -16315,6 +17037,7 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
 
   if (next == RenderSlotState::FREE || next == RenderSlotState::UNAVAILABLE)
   {
+    slot.candidateInputRetentionLease.reset();
     slot.presentation.reset();
     slot.retirementReason = RendererRetirementReason::NONE;
     slot.retirementNotificationPending = false;
@@ -16355,17 +17078,32 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
             permit->second.state ==
                 KODI::VIDEO::VideoPresentationPermitState::RESERVED)
         {
-          permit->second.state = KODI::VIDEO::VideoPresentationPermitState::REVOKED;
-          KODI::UTILS::RecordFlightEvent(
-              KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REVOKE,
-              static_cast<uint16_t>(KODI::VIDEO::VideoPresentationPermitState::REVOKED), 7,
-              {permit->second.permit.identity.value, permit->second.permit.workTicketIdentity.value,
-               permit->second.permit.source.epoch, permit->second.permit.source.sequence,
-               permit->second.permit.source.timelineGeneration,
-               permit->second.permit.schedulerLifecycleGeneration, m_schedulerLifecycleGeneration,
-               permit->second.permit.timelineGeneration,
-               permit->second.permit.output.publicationGeneration,
-               permit->second.permit.output.slotGeneration, permit->second.permit.feedbackId, 0});
+          const auto& retainedLease = permit->second.retentionLease;
+          const bool exactTransactionRetention = retainedLease &&
+              permit->second.permit.outputRetentionLeaseIdentity ==
+                  std::optional{retainedLease->identity} &&
+              retainedLease->boundPermit == permit->second.permit.identity &&
+              retainedLease->workTicket == permit->second.permit.workTicket &&
+              retainedLease->output == permit->second.permit.output &&
+              retainedLease->state ==
+                  KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::PERMIT_RESERVED;
+          if (!exactTransactionRetention)
+          {
+            permit->second.state = KODI::VIDEO::VideoPresentationPermitState::REVOKED;
+            KODI::UTILS::RecordFlightEvent(
+                KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+                KODI::UTILS::FlightEvent::REVOKE,
+                static_cast<uint16_t>(KODI::VIDEO::VideoPresentationPermitState::REVOKED), 7,
+                {permit->second.permit.identity.value,
+                 permit->second.permit.workTicketIdentity.value,
+                 permit->second.permit.source.epoch, permit->second.permit.source.sequence,
+                 permit->second.permit.source.timelineGeneration,
+                 permit->second.permit.schedulerLifecycleGeneration,
+                 m_schedulerLifecycleGeneration, permit->second.permit.timelineGeneration,
+                 permit->second.permit.output.publicationGeneration,
+                 permit->second.permit.output.slotGeneration,
+                 permit->second.permit.feedbackId, 0});
+          }
         }
       }
     }
@@ -17108,10 +17846,81 @@ CRenderManager::ContainOwnershipCorruption(
   return revocation;
 }
 
+bool CRenderManager::HasCurrentCandidateInputRetentionLeaseLocked(
+    const PresentationFrame& frame) const
+{
+  const auto& handle = frame.handle;
+  if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration() || !frame.workTicket)
+    return false;
+  const auto& slot = m_slots[handle.index];
+  const auto lease = slot.candidateInputRetentionLease.lock();
+  if (!lease || !lease->identity.IsValid() || lease->workTicket != *frame.workTicket ||
+      lease->identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
+      frame.workTicket->identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
+      frame.workTicket->schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
+      frame.workTicket->timelineGeneration != m_dvdClock.GetTimelineGeneration() ||
+      !slot.presentation || slot.presentation->handle != handle ||
+      slot.presentation->identity != frame.identity || !slot.presentation->workTicket ||
+      *slot.presentation->workTicket != *frame.workTicket)
+    return false;
+
+  const bool currentOrPast =
+      (slot.state == RenderSlotState::PRESENT_CURRENT ||
+       slot.state == RenderSlotState::PRESENT_PAST) && !frame.workTicketRevoked;
+  const bool ordinarilySuperseded = slot.state == RenderSlotState::RETIRING &&
+                                    frame.workTicketRevoked &&
+                                    slot.retirementReason ==
+                                        RendererRetirementReason::PRESENTATION_SUPERSEDED;
+  if ((!currentOrPast && !ordinarilySuperseded) ||
+      !frame.candidateFrameExecutionAuthorization ||
+      !frame.candidateFrameExecutionAuthorization->IsValid() ||
+      frame.candidateFrameExecutionAuthorization->frameIdentity != frame.identity ||
+      frame.candidateFrameExecutionAuthorization->frameHandle != handle ||
+      frame.candidateFrameExecutionAuthorization->executionBinding.owner.value !=
+          frame.workTicket->runtimeOwnerIdentity ||
+      frame.candidateFrameExecutionAuthorization->executionBinding.runtimeGeneration !=
+          frame.workTicket->runtimeGeneration)
+    return false;
+
+  // Retirement preserves only the original candidate transaction, and only while its current
+  // preparation authority still names the same physical environment, runtime and target. A
+  // seek/flush/reconfiguration revokes the ticket generations above; candidate supersession
+  // revokes this scope; neither is treated as ordinary scheduler advancement.
+  const auto currentScope = m_outputPreparationAuthority.CandidateScope();
+  const auto& authorization = *frame.candidateFrameExecutionAuthorization;
+  return currentScope &&
+         KODI::VIDEO::HasSameCandidateOutputEnvironment(authorization.candidateScope,
+                                                        *currentScope) &&
+         authorization.frameIdentity.epoch == currentScope->sourceIdentity.epoch &&
+         authorization.frameIdentity.timelineGeneration ==
+             currentScope->sourceIdentity.timelineGeneration &&
+         authorization.candidateScope.intentGeneration <= currentScope->intentGeneration &&
+         authorization.executionBinding.owner == currentScope->runtimeCandidateOwner &&
+         authorization.executionBinding.runtimeGeneration == currentScope->runtimeGeneration &&
+         authorization.executionBinding.presentationGeneration ==
+             currentScope->presentationGeneration &&
+         authorization.executionBinding.presentationIdentity == currentScope->presentationIdentity &&
+         authorization.executionBinding.outputPolicy == currentScope->outputPolicy &&
+         authorization.executionBinding.outputEnvironment == currentScope->outputEnvironment &&
+         authorization.executionBinding.executionContextGeneration ==
+             currentScope->executionContextGeneration;
+}
+
 bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame,
-                                                const char* source)
+                                          const char* source)
 {
   const RenderFrameHandle& handle = frame.handle;
+
+  if (HasCurrentCandidateInputRetentionLeaseLocked(frame))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+        "FRAMEOWNER candidate-input-retained handle={} source={}:{}:{} ticket={} "
+        "action=defer-terminalization",
+        handle.ToString(), frame.identity.epoch, frame.identity.sequence,
+        frame.identity.timelineGeneration, frame.workTicket->identity.value);
+    return false;
+  }
 
   const auto logTerminalizationFailure =
       [&](const char* detail)
@@ -17348,6 +18157,14 @@ void CRenderManager::DrainRendererRetirementNotifications(CBaseRenderer* rendere
                    RetirementReasonName(slot.retirementReason));
         continue;
       }
+
+      // A live candidate-input lease is the continuation owner for this already-admitted exact
+      // source. Defer the renderer retirement callback as well as physical slot release: the
+      // callback would retire its completed video target before the PREPARING runtime can consume
+      // it. The frame is already non-authorizing in RETIRING state; ordinary advancement cannot
+      // use this lease to issue another RenderManager presentation.
+      if (HasCurrentCandidateInputRetentionLeaseLocked(frame))
+        continue;
 
       notifications.push_back({frame, slot.retirementReason});
     }

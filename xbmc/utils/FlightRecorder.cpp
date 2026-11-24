@@ -570,6 +570,16 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
           reason <= static_cast<uint16_t>(
                         FlightWaylandOutputDiagnosticReason::IMAGE_DESCRIPTION_PRESENT_BINDING_DETAILS))))
       return true; // Activation routing, realized output and one-shot description-to-WSI join.
+    if (component == FlightComponent::WAYLAND_PRESENT &&
+        reason >= static_cast<uint16_t>(FlightWaylandPresentationProgressReason::CANDIDATE_ARMED_WAKE) &&
+        reason <= static_cast<uint16_t>(
+                      FlightWaylandPresentationProgressReason::CANDIDATE_ATTACHMENT_OWNER_COMPLETION))
+      return event == FlightEvent::STATE || event == FlightEvent::ADMIT ||
+             event == FlightEvent::DEFER ||
+             (reason == static_cast<uint16_t>(
+                            FlightWaylandPresentationProgressReason::
+                                CANDIDATE_ATTACHMENT_OWNER_COMPLETION) &&
+              event == FlightEvent::REJECT);
     // Keep only the bounded per-source operation/contributor/envelope/policy witnesses;
     // do not inherit VULKAN_PRESENTATION's blanket VIDEO_RENDERER state admission here.
     if (component == FlightComponent::VIDEO_RENDERER && event == FlightEvent::STATE)
@@ -636,6 +646,15 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
                               event == FlightEvent::RETIRE || event == FlightEvent::FREE));
     if (component == FlightComponent::WAYLAND_PRESENT)
     {
+      if (reason >= static_cast<uint16_t>(FlightWaylandPresentationProgressReason::CANDIDATE_ARMED_WAKE) &&
+          reason <= static_cast<uint16_t>(
+                        FlightWaylandPresentationProgressReason::CANDIDATE_ATTACHMENT_OWNER_COMPLETION))
+        return event == FlightEvent::STATE || event == FlightEvent::ADMIT ||
+               event == FlightEvent::DEFER ||
+               (reason == static_cast<uint16_t>(
+                              FlightWaylandPresentationProgressReason::
+                                  CANDIDATE_ATTACHMENT_OWNER_COMPLETION) &&
+                event == FlightEvent::REJECT);
       // Reason 0 SELECT is the repeated per-PresentRender PQ-readiness snapshot. It is not a
       // transition and its source/output readiness is covered by the exact scheduler, PQ
       // admission, publication, and presenter lifecycle records retained by this profile. Keep
@@ -704,6 +723,9 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
     if (component == FlightComponent::WAYLAND_PRESENT)
       return (reason == 0 && (event == FlightEvent::COMPLETE || event == FlightEvent::REJECT)) ||
              (reason >= 112 && reason <= 122) || reason == 333 ||
+             (reason >= static_cast<uint16_t>(FlightWaylandPresentationProgressReason::CANDIDATE_ARMED_WAKE) &&
+              reason <= static_cast<uint16_t>(
+                            FlightWaylandPresentationProgressReason::CANDIDATE_ATTACHMENT_OWNER_COMPLETION)) ||
              (reason >=
                   static_cast<uint16_t>(FlightRendererComparisonReason::EGL_PRESENT_DECISION) &&
               reason <= static_cast<uint16_t>(
@@ -826,7 +848,10 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
               (reason == 0 || reason == 100 || reason == 101 || reason == 102 || reason == 103 ||
                reason == 104 || reason == 105 || reason == 106 || reason == 110 || reason == 111 ||
                reason == 112 || (reason >= 113 && reason <= 122) ||
-               (reason >= 270 && reason <= 282) || (reason >= 284 && reason <= 349)));
+               (reason >= 270 && reason <= 282) || (reason >= 284 && reason <= 349) ||
+               (reason >= static_cast<uint16_t>(FlightWaylandPresentationProgressReason::CANDIDATE_ARMED_WAKE) &&
+                reason <= static_cast<uint16_t>(
+                              FlightWaylandPresentationProgressReason::CANDIDATE_ATTACHMENT_OWNER_COMPLETION))));
     case FlightRecorderProfile::SHUTDOWN_OWNERSHIP:
       return component == FlightComponent::PRESENTATION_OWNERSHIP ||
              component == FlightComponent::SHUTDOWN_OWNER_ADMISSION ||

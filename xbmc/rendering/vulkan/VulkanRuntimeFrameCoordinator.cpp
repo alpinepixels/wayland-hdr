@@ -87,7 +87,8 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
     KODI::VIDEO::PixelExtent outputExtent,
     const KODI::VIDEO::CompositionResourceGeometry& compositionResource,
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket,
-    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation) noexcept
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation,
+    std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> candidateAuthorization) noexcept
 {
   using namespace KODI::VIDEO;
   if (!publication.IsStructurallyValid() || rendererExecutionGeneration == 0 ||
@@ -119,7 +120,8 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
   VulkanRuntimeFrameInput::VideoFrame frame{publication.frame, std::move(*placement),
                                             rendererExecutionGeneration, runtimeGeneration,
                                             *geometry, std::move(workTicket),
-                                            std::move(fieldOperation)};
+                                            std::move(fieldOperation),
+                                            std::move(candidateAuthorization)};
   return frame.IsValid() ? std::optional<VulkanRuntimeFrameInput::VideoFrame>(std::move(frame))
                          : std::nullopt;
 }
@@ -650,6 +652,56 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
       adoptedTicket, m_compositionTarget->view.identity.targetGeneration,
       adoptedGuiContentGeneration);
   return true;
+}
+
+bool VulkanRuntimeFrameCoordinator::ReleaseCandidateVideoInputRetentionLease(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseIdentity identity) noexcept
+{
+  if (!ticket.IsValid() || !identity.IsValid())
+    return false;
+  bool released{};
+  const auto releaseFromInput = [&](VulkanRuntimeFrameInput& input)
+  {
+    if (!input.videoFrame || !input.videoFrame->workTicket ||
+        *input.videoFrame->workTicket != ticket ||
+        !input.videoFrame->candidateInputRetentionLease ||
+        input.videoFrame->candidateInputRetentionLease->Identity() != identity)
+      return;
+    input.videoFrame->candidateInputRetentionLease.reset();
+    released = true;
+  };
+
+  releaseFromInput(m_input);
+  if (m_preparedVideoGui)
+    releaseFromInput(m_preparedVideoGui->input);
+  if (m_sdrOutputFlight)
+    releaseFromInput(m_sdrOutputFlight->input);
+  return released;
+}
+
+bool VulkanRuntimeFrameCoordinator::ReleaseTerminalCandidateVideoInputRetention(
+    uint64_t owner,
+    uint64_t generation,
+    uint64_t targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& target) noexcept
+{
+  bool released{};
+  const auto releaseFromInput = [&](VulkanRuntimeFrameInput& input)
+  {
+    if (input.videoFrame &&
+        input.videoFrame->ReleaseCandidateInputRetentionForTerminalRuntime(
+            owner, generation, targetGeneration, target))
+      released = true;
+  };
+
+  releaseFromInput(m_input);
+  if (m_preparedVideoGui)
+    releaseFromInput(m_preparedVideoGui->input);
+  if (m_sdrOutputFlight)
+    releaseFromInput(m_sdrOutputFlight->input);
+
+  return released;
 }
 
 bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(

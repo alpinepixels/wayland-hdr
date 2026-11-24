@@ -139,6 +139,8 @@ public:
   [[nodiscard]] VulkanWaylandPresentationShutdownStatus DestroyForFinalShutdown(
       const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus ProgressPresentedReleasesForQuiesce() noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus ProgressExactPresentReleaseForSupersession(
+      const VulkanWaylandPresentOperationIdentity& operation) noexcept;
   [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForPresentedReleasesForFinalShutdown() noexcept;
   [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept;
 

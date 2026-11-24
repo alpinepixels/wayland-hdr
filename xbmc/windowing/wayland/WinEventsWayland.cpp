@@ -139,6 +139,22 @@ size_t CWaylandOwnerTaskExecutor::ExecuteBatch(size_t maximumTasks)
       CLog::Log(LOGERROR, "Wayland owner task failed with an unknown exception");
       reconcile(task);
     }
+    if (task.completed)
+    {
+      try
+      {
+        task.completed();
+      }
+      catch (const std::exception& exception)
+      {
+        CLog::Log(LOGERROR, "Wayland owner task completion notification failed: {}",
+                  exception.what());
+      }
+      catch (...)
+      {
+        CLog::Log(LOGERROR, "Wayland owner task completion notification failed");
+      }
+    }
     CompleteOne();
     ++executed;
   }
