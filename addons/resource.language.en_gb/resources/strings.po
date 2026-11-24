@@ -25410,6 +25410,58 @@ msgctxt "#39295"
 msgid "RPU processing"
 msgstr ""
 
+# Player Info telemetry row: GPU model
+msgctxt "#39296"
+msgid "GPU model"
+msgstr ""
+
+# Player Info telemetry row: Kodi-attributed graphics activity
+msgctxt "#39297"
+msgid "Kodi graphics engine usage"
+msgstr ""
+
+# Player Info telemetry row: Kodi-attributed video activity
+msgctxt "#39298"
+msgid "Kodi video engine usage"
+msgstr ""
+
+# Player Info telemetry row: GPU graphics clock
+msgctxt "#39299"
+msgid "GPU clock frequency"
+msgstr ""
+
+# Player Info telemetry row: GPU memory clock
+msgctxt "#39300"
+msgid "Memory clock frequency"
+msgstr ""
+
+# Player Info telemetry row: physical VRAM bytes
+msgctxt "#39301"
+msgid "VRAM used / total"
+msgstr ""
+
+# Resource statistics column headings
+msgctxt "#39302"
+msgid "Now"
+msgstr ""
+
+msgctxt "#39303"
+msgid "Min"
+msgstr ""
+
+msgctxt "#39304"
+msgid "Avg"
+msgstr ""
+
+msgctxt "#39305"
+msgid "Max"
+msgstr ""
+
+# Resource telemetry playback monitoring duration
+msgctxt "#39306"
+msgid "Monitored playback time"
+msgstr ""
+
 # Player Info normal presentation row: decode
 msgctxt "#39218"
 msgid "Decode"

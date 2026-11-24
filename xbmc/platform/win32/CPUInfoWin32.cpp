@@ -179,7 +179,7 @@ CCPUInfoWin32::~CCPUInfoWin32()
     PdhCloseQuery(m_cpuQueryLoad);
 }
 
-int CCPUInfoWin32::GetUsedPercentage()
+int CCPUInfoWin32::CalculateUsedPercentage()
 {
   int result = 0;
 
@@ -221,6 +221,7 @@ int CCPUInfoWin32::GetUsedPercentage()
 
   m_lastUsedPercentage = activeTime * 100.0f / totalTime;
   m_nextUsedReadTime.Set(MINIMUM_TIME_BETWEEN_READS);
+  MarkUsageSampled();
 
   if (m_cpuFreqCounter && PdhCollectQueryData(m_cpuQueryLoad) == ERROR_SUCCESS)
   {

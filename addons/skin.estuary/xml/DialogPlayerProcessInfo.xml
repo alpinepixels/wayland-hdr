@@ -356,62 +356,652 @@
 					<info>PVR.ActStreamProgrSNR</info>
 				</control>
 			</control>
-			<control type="grouplist">
+			<control type="group">
 				<left>50</left>
 				<top>-204</top>
+				<width>1820</width>
+				<height>245</height>
 				<visible>String.IsEqual(Window.Property(PlayerInfoDialogFocus),5554)</visible>
 				<control type="label">
+					<left>0</left>
+					<top>0</top>
 					<width>1820</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
+					<height>36</height>
+					<align>left</align>
+					<aligny>center</aligny>
 					<label>$INFO[System.ScreenResolution,[COLOR button_focus]$LOCALIZE[31607]:[/COLOR] ]</label>
 					<font>font14</font>
+					<textcolor>white</textcolor>
 					<shadowcolor>black</shadowcolor>
 					<visible>!String.IsEmpty(System.ScreenResolution)</visible>
 				</control>
 				<control type="label">
-					<width>1820</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[System.FPS,[COLOR button_focus]$LOCALIZE[31608]:[/COLOR] , fps]</label>
-					<font>font14</font>
+					<left>260</left>
+					<top>38</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39302]</label>
+					<font>font12</font>
+					<textcolor>grey</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(System.FPS)</visible>
 				</control>
 				<control type="label">
-					<width>1820</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[System.Memory(used.percent),[COLOR button_focus]$LOCALIZE[31030]:[/COLOR] ]</label>
-					<font>font14</font>
+					<left>410</left>
+					<top>38</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39303]</label>
+					<font>font12</font>
+					<textcolor>grey</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>System.SupportsCPUUsage</visible>
 				</control>
 				<control type="label">
-					<width>1820</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[System.CpuUsageTotal,[COLOR button_focus]$LOCALIZE[31609]:[/COLOR] ]</label>
-					<font>font14</font>
+					<left>560</left>
+					<top>38</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39304]</label>
+					<font>font12</font>
+					<textcolor>grey</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>System.SupportsCPUUsage</visible>
 				</control>
 				<control type="label">
-					<width>1820</width>
-					<height>50</height>
-					<aligny>bottom</aligny>
-					<label>$INFO[System.Memory(used.percent),[COLOR button_focus]$LOCALIZE[31030]:[/COLOR] ]</label>
-					<font>font14</font>
+					<left>710</left>
+					<top>38</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39305]</label>
+					<font>font12</font>
+					<textcolor>grey</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>!System.SupportsCPUUsage</visible>
 				</control>
 				<control type="label">
-					<width>1820</width>
-					<height>50</height>
-					<label>$INFO[System.CPUTemperature,[COLOR button_focus]$LOCALIZE[22011][/COLOR] ]</label>
-					<font>font14</font>
+					<left>0</left>
+					<top>70</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[31621]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>!String.IsEmpty(System.CPUTemperature)</visible>
+					<visible>System.HasResourceStatistic(fps)</visible>
+				</control>
+				<control type="label">
+					<left>260</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(fps)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(fps)</visible>
+				</control>
+				<control type="label">
+					<left>410</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(fps)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(fps)</visible>
+				</control>
+				<control type="label">
+					<left>560</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(fps)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(fps)</visible>
+				</control>
+				<control type="label">
+					<left>710</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(fps)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(fps)</visible>
+				</control>
+				<control type="label">
+					<left>0</left>
+					<top>105</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[31622]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(ram)</visible>
+				</control>
+				<control type="label">
+					<left>260</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(ram)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(ram)</visible>
+				</control>
+				<control type="label">
+					<left>410</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(ram)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(ram)</visible>
+				</control>
+				<control type="label">
+					<left>560</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(ram)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(ram)</visible>
+				</control>
+				<control type="label">
+					<left>710</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(ram)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(ram)</visible>
+				</control>
+				<control type="label">
+					<left>0</left>
+					<top>140</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[31623]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cpu)</visible>
+				</control>
+				<control type="label">
+					<left>260</left>
+					<top>140</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(cpu)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cpu)</visible>
+				</control>
+				<control type="label">
+					<left>410</left>
+					<top>140</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(cpu)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cpu)</visible>
+				</control>
+				<control type="label">
+					<left>560</left>
+					<top>140</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(cpu)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cpu)</visible>
+				</control>
+				<control type="label">
+					<left>710</left>
+					<top>140</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(cpu)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cpu)</visible>
+				</control>
+				<control type="label">
+					<left>0</left>
+					<top>175</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[31624]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>260</left>
+					<top>175</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(cputemperature)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>410</left>
+					<top>175</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(cputemperature)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>560</left>
+					<top>175</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(cputemperature)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>710</left>
+					<top>175</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(cputemperature)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(cputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>1190</left>
+					<top>38</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39302]</label>
+					<font>font12</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>1340</left>
+					<top>38</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39303]</label>
+					<font>font12</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>1490</left>
+					<top>38</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39304]</label>
+					<font>font12</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>1640</left>
+					<top>38</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39305]</label>
+					<font>font12</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>930</left>
+					<top>70</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[31617]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpu)</visible>
+				</control>
+				<control type="label">
+					<left>1190</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(gpu)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpu)</visible>
+				</control>
+				<control type="label">
+					<left>1340</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(gpu)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpu)</visible>
+				</control>
+				<control type="label">
+					<left>1490</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(gpu)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpu)</visible>
+				</control>
+				<control type="label">
+					<left>1640</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(gpu)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpu)</visible>
+				</control>
+				<control type="label">
+					<left>930</left>
+					<top>105</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[31618]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpumemory)</visible>
+				</control>
+				<control type="label">
+					<left>1190</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(gpumemory)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpumemory)</visible>
+				</control>
+				<control type="label">
+					<left>1340</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(gpumemory)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpumemory)</visible>
+				</control>
+				<control type="label">
+					<left>1490</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(gpumemory)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpumemory)</visible>
+				</control>
+				<control type="label">
+					<left>1640</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(gpumemory)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpumemory)</visible>
+				</control>
+				<control type="label">
+					<left>930</left>
+					<top>140</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[31619]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>1190</left>
+					<top>140</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(gputemperature)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>1340</left>
+					<top>140</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(gputemperature)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>1490</left>
+					<top>140</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(gputemperature)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>1640</left>
+					<top>140</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(gputemperature)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gputemperature)</visible>
+				</control>
+				<control type="label">
+					<left>930</left>
+					<top>175</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[31620]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpupower)</visible>
+				</control>
+				<control type="label">
+					<left>1190</left>
+					<top>175</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(gpupower)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpupower)</visible>
+				</control>
+				<control type="label">
+					<left>1340</left>
+					<top>175</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(gpupower)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpupower)</visible>
+				</control>
+				<control type="label">
+					<left>1490</left>
+					<top>175</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(gpupower)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpupower)</visible>
+				</control>
+				<control type="label">
+					<left>1640</left>
+					<top>175</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(gpupower)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>System.HasResourceStatistic(gpupower)</visible>
+				</control>
+				<control type="label">
+					<left>0</left>
+					<top>215</top>
+					<width>1820</width>
+					<height>30</height>
+					<align>center</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceMonitoringDuration,[COLOR button_focus]$LOCALIZE[39306]:[/COLOR] ]</label>
+					<font>font12</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
 				</control>
 			</control>
 			<control type="grouplist" id="5550">

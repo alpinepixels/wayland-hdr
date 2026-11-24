@@ -1747,6 +1747,24 @@ constexpr std::array<InfoMap, 10> weather = {{
 ///     @return The current GPU temperature.
 ///     <p>
 ///   }
+///   \table_row3{   <b>`System.GpuDeviceName`, `System.GpuUsage`, `System.GpuMemoryUsage`, `System.GpuMemoryUsed`, `System.GpuMemoryTotal`, `System.GpuPower`, `System.GpuClock`, `System.GpuMemoryClock`</b>,
+///                  _string_ (numeric forms are available for numeric measurements),
+///     @return Cached measurements from the renderer's committed GPU. VRAM used/total numeric forms are MiB; clock numeric forms are MHz.
+///     Unsupported, unavailable, stale, or unqualified values are empty. Each measurement has a matching `System.HasGpu...` availability condition.
+///     <p>
+///   }
+///   \table_row3{   <b>`System.KodiGpuGraphicsUsage`, `System.KodiGpuVideoEngineUsage`</b>,
+///                  _string_ (numeric forms are percentages),
+///     @return Kodi-attributed graphics and video engine activity, distinct from device-wide `System.GpuUsage`.
+///     Use `System.HasKodiGpuGraphicsUsage` and `System.HasKodiGpuVideoEngineUsage` to test each measurement independently.
+///     <p>
+///   }
+///   \table_row3{   <b>`System.HasGpuTemperature`</b>,
+///                  _boolean_,
+///     @return True when the existing GPU temperature source or a fresh, committed-device native measurement is available.
+///     The native source is demand sampled and never performs a synchronous GUI-thread hardware read.
+///     <p>
+///   }
 ///   \table_row3{   <b>`System.FanSpeed`</b>,
 ///                  \anchor System_FanSpeed
 ///                  _string_,
@@ -2066,7 +2084,7 @@ constexpr std::array<InfoMap, 10> weather = {{
 ///     <p>
 ///   }
 // clang-format off
-constexpr std::array<InfoMap, 78> system_labels = {{
+constexpr std::array<InfoMap, 101> system_labels = {{
     {"hasnetwork",              SYSTEM_ETHERNET_LINK_ACTIVE},
     {"hasmediadvd",             SYSTEM_MEDIA_DVD},
     {"hasmediaaudiocd",         SYSTEM_MEDIA_AUDIO_CD},
@@ -2093,6 +2111,18 @@ constexpr std::array<InfoMap, 78> system_labels = {{
     {"cpuusage",                SYSTEM_CPU_USAGE},
     {"cpuusagetotal",           SYSTEM_CPU_USAGE_TOTAL},
     {"gputemperature",          SYSTEM_GPU_TEMPERATURE},
+    {"gpudevicename",           SYSTEM_GPU_DEVICE_NAME},
+    {"gpuusage",                SYSTEM_GPU_USAGE},
+    {"gpumemoryusage",          SYSTEM_GPU_MEMORY_USAGE},
+    {"gpumemoryused",           SYSTEM_GPU_MEMORY_USED},
+    {"gpumemorytotal",          SYSTEM_GPU_MEMORY_TOTAL},
+    {"gpupower",                SYSTEM_GPU_POWER},
+    {"gpuclock",                SYSTEM_GPU_CLOCK},
+    {"gpumemoryclock",          SYSTEM_GPU_MEMORY_CLOCK},
+    {"kodigpugraphicsusage",    SYSTEM_KODI_GPU_GRAPHICS_USAGE},
+    {"kodigpuvideoengineusage", SYSTEM_KODI_GPU_VIDEO_ENGINE_USAGE},
+    {"resourcemonitoringduration", SYSTEM_RESOURCE_MONITORING_DURATION},
+    {"resourcesamplingduration", SYSTEM_RESOURCE_SAMPLING_DURATION},
     {"fanspeed",                SYSTEM_FAN_SPEED},
     {"freespace",               SYSTEM_FREE_SPACE},
     {"usedspace",               SYSTEM_USED_SPACE},
@@ -2142,6 +2172,17 @@ constexpr std::array<InfoMap, 78> system_labels = {{
     {"haspvraddon",             SYSTEM_HAS_PVR_ADDON},
     {"addonupdatecount",        SYSTEM_ADDON_UPDATE_COUNT},
     {"supportscpuusage",        SYSTEM_SUPPORTS_CPU_USAGE},
+    {"hasgpudevicename",        SYSTEM_HAS_GPU_DEVICE_NAME},
+    {"hasgpuusage",             SYSTEM_HAS_GPU_USAGE},
+    {"hasgputemperature",       SYSTEM_HAS_GPU_TEMPERATURE},
+    {"hasgpumemoryusage",       SYSTEM_HAS_GPU_MEMORY_USAGE},
+    {"hasgpumemoryused",        SYSTEM_HAS_GPU_MEMORY_USED},
+    {"hasgpumemorytotal",       SYSTEM_HAS_GPU_MEMORY_TOTAL},
+    {"hasgpupower",             SYSTEM_HAS_GPU_POWER},
+    {"hasgpuclock",             SYSTEM_HAS_GPU_CLOCK},
+    {"hasgpumemoryclock",       SYSTEM_HAS_GPU_MEMORY_CLOCK},
+    {"haskodigpugraphicsusage", SYSTEM_HAS_KODI_GPU_GRAPHICS_USAGE},
+    {"haskodigpuvideoengineusage", SYSTEM_HAS_KODI_GPU_VIDEO_USAGE},
     {"supportedhdrtypes",       SYSTEM_SUPPORTED_HDR_TYPES},
     {"ishdrguicomposite",       SYSTEM_IS_HDR_GUI_COMPOSITE},
     {"isscreensaverinhibited",  SYSTEM_IS_SCREENSAVER_INHIBITED},
@@ -2206,13 +2247,22 @@ constexpr std::array<InfoMap, 78> system_labels = {{
 ///
 /// -----------------------------------------------------------------------------
 // clang-format off
-constexpr std::array<InfoMap, 6> system_param = {{
+constexpr std::array<InfoMap, 15> system_param = {{
     {"hasalarm",        SYSTEM_HAS_ALARM},
     {"hascoreid",       SYSTEM_HAS_CORE_ID},
     {"setting",         SYSTEM_SETTING},
     {"hasaddon",        SYSTEM_HAS_ADDON},
     {"addonisenabled",  SYSTEM_ADDON_IS_ENABLED},
     {"coreusage",       SYSTEM_GET_CORE_USAGE},
+    {"resourcecurrent", SYSTEM_RESOURCE_CURRENT},
+    {"resourceminimum", SYSTEM_RESOURCE_MINIMUM},
+    {"resourceaverage", SYSTEM_RESOURCE_AVERAGE},
+    {"resourcemaximum", SYSTEM_RESOURCE_MAXIMUM},
+    {"hasresourcestatistic", SYSTEM_HAS_RESOURCE_STATISTIC},
+    {"resourcegridcurrent", SYSTEM_RESOURCE_GRID_CURRENT},
+    {"resourcegridminimum", SYSTEM_RESOURCE_GRID_MINIMUM},
+    {"resourcegridaverage", SYSTEM_RESOURCE_GRID_AVERAGE},
+    {"resourcegridmaximum", SYSTEM_RESOURCE_GRID_MAXIMUM},
 }};
 // clang-format on
 

@@ -165,6 +165,7 @@ public:
 private:
   [[nodiscard]] RendererExecutionBindStatus OnRendererExecutionGenerationBound(
       uint64_t generation) noexcept override;
+  void OnRendererExecutionGenerationPublished() noexcept override;
   [[nodiscard]] bool PrepareStandaloneGraph(
       const KODI::VIDEO::LIBPLACEBO::StandaloneVideoRenderExtent& videoRenderExtent);
   [[nodiscard]] RendererExecutionBindStatus PromotePreparedGraph(uint64_t generation) noexcept;

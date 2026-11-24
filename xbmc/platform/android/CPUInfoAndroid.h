@@ -22,7 +22,7 @@ public:
   ~CCPUInfoAndroid() = default;
 
   bool SupportsCPUUsage() const override { return false; }
-  int GetUsedPercentage() override { return 0; }
+  int CalculateUsedPercentage() override { return 0; }
   float GetCPUFrequency() override;
 
 private:

@@ -22,9 +22,15 @@
 #include "input/actions/ActionIDs.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
+#include "utils/GpuTelemetryService.h"
+#include "utils/GpuTelemetryStore.h"
+#include "utils/GpuTelemetryFormatting.h"
+#include "utils/StringUtils.h"
 
 #include <cstdint>
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -592,6 +598,41 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
   }
   RefreshAudioState(std::move(audioPresentation));
 
+  m_gpuTelemetryRows.clear();
+  m_gpuTelemetryAuthorityGeneration = 0;
+  if (GetFocusedControlID() == CONTROL_VIDEO_TECHNICAL)
+  {
+    using namespace KODI::UTILS;
+    GpuTelemetrySamplingService::GetInstance().TouchDemand(GpuTelemetryDemandSource::MORE);
+    const auto authority = GpuTelemetryStore::GetInstance().GetDeviceAuthority();
+    auto snapshot = GpuTelemetryStore::GetInstance().GetSnapshot();
+    if (authority && snapshot &&
+        snapshot->IsCurrentFor(authority->executionContext, authority->publicationGeneration) &&
+        !snapshot->IsStale(GpuTelemetrySnapshot::Clock::now(), std::chrono::seconds(3)))
+    {
+      m_gpuTelemetryAuthorityGeneration = authority->publicationGeneration;
+      if (snapshot->deviceName.IsAvailable())
+        m_gpuTelemetryRows.emplace_back(39296, *snapshot->deviceName.value);
+      if (snapshot->kodiGraphicsUtilisationPercent.IsAvailable())
+        m_gpuTelemetryRows.emplace_back(
+            39297, FormatGpuPercent(*snapshot->kodiGraphicsUtilisationPercent.value));
+      if (snapshot->kodiVideoEngineUtilisationPercent.IsAvailable())
+        m_gpuTelemetryRows.emplace_back(
+            39298, FormatGpuPercent(*snapshot->kodiVideoEngineUtilisationPercent.value));
+      if (snapshot->graphicsClockHertz.IsAvailable())
+        m_gpuTelemetryRows.emplace_back(39299,
+                                        FormatGpuClockMHz(*snapshot->graphicsClockHertz.value));
+      if (snapshot->memoryClockHertz.IsAvailable())
+        m_gpuTelemetryRows.emplace_back(39300,
+                                        FormatGpuClockMHz(*snapshot->memoryClockHertz.value));
+      if (snapshot->vramUsedBytes.IsAvailable() && snapshot->vramTotalBytes.IsAvailable())
+        m_gpuTelemetryRows.emplace_back(
+            39301,
+            FormatGpuMemoryMiB(*snapshot->vramUsedBytes.value) + " / " +
+                FormatGpuMemoryMiB(*snapshot->vramTotalBytes.value));
+    }
+  }
+
   BindVideoSource();
   BindVideoOutput();
   BindVideoTechnical();
@@ -622,7 +663,13 @@ void CGUIDialogPlayerProcessInfo::BindVideoOutput()
 
 void CGUIDialogPlayerProcessInfo::BindVideoTechnical()
 {
-  const auto fingerprint = FingerprintTechnical(m_videoRefresh.viewModel.technical);
+  auto fingerprint = FingerprintTechnical(m_videoRefresh.viewModel.technical);
+  fingerprint = AddFingerprint(fingerprint, m_gpuTelemetryAuthorityGeneration);
+  for (const auto& [label, value] : m_gpuTelemetryRows)
+  {
+    fingerprint = AddFingerprint(fingerprint, static_cast<std::uint64_t>(label));
+    fingerprint = AddFingerprint(fingerprint, value);
+  }
   if (m_videoTechnicalFingerprint && *m_videoTechnicalFingerprint == fingerprint)
     return;
 
@@ -657,6 +704,8 @@ void CGUIDialogPlayerProcessInfo::BindVideoTechnical()
       AddTechnicalItem(*m_videoTechnicalItems, label, VideoRowValue(row), false);
     }
   }
+  for (const auto& [labelId, value] : m_gpuTelemetryRows)
+    AddTechnicalItem(*m_videoTechnicalItems, localize.Get(labelId), value, false);
   CGUIMessage bind(GUI_MSG_LABEL_BIND, GetID(), CONTROL_VIDEO_TECHNICAL, 0, 0,
                    m_videoTechnicalItems.get());
   OnMessage(bind);

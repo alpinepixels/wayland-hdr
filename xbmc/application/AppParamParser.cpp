@@ -43,7 +43,7 @@ Arguments:
   --test                Enable test mode. [FILE] required.
   --settings=<filename> Loads specified file after advancedsettings.xml replacing any settings specified
                         specified file must exist in special://xbmc/system/
-  --renderer=<auto|gl|vulkan> Force renderer backend for this process (does not modify saved settings).
+  --renderer=<auto|gl|opengl|vulkan> Force renderer backend for this process (does not modify saved settings).
   --decode=<auto|software|vaapi|vulkan> Force video decode backend for this process (does not modify saved settings).
   --gui=<sdr|hdr>       Force GUI output preference for this process (does not modify saved settings).
 )""";
@@ -120,12 +120,12 @@ void CAppParamParser::ParseArg(const std::string &arg)
     const auto value = arg.starts_with("--renderer=") ? arg.substr(11) : std::string{};
     if (value == "auto")
       m_params->SetRendererOverride(StartupRendererOverride::AUTO);
-    else if (value == "gl")
+    else if (value == "gl" || value == "opengl")
       m_params->SetRendererOverride(StartupRendererOverride::GL);
     else if (value == "vulkan")
       m_params->SetRendererOverride(StartupRendererOverride::VULKAN);
     else if (m_parseError.empty())
-      m_parseError = "Invalid --renderer value '" + value + "' (expected auto, gl, or vulkan)";
+      m_parseError = "Invalid --renderer value '" + value + "' (expected auto, gl/opengl, or vulkan)";
   }
   else if (arg == "--decode" || arg.starts_with("--decode"))
   {

@@ -35,8 +35,9 @@ CCPUInfoWasm::CCPUInfoWasm()
   }
 }
 
-int CCPUInfoWasm::GetUsedPercentage()
+int CCPUInfoWasm::CalculateUsedPercentage()
 {
+  MarkUsageSampled();
   return 0;
 }
 

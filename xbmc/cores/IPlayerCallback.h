@@ -24,6 +24,7 @@ public:
   virtual void OnPlayerCloseFile(const CFileItem& file, const CBookmark& bookmark) {}
   virtual void OnPlayBackPaused() {}
   virtual void OnPlayBackResumed() {}
+  virtual void OnPlayBackBuffering(bool buffering) {}
   virtual void OnPlayBackStopped() = 0;
   virtual void OnPlayBackError() = 0;
   virtual void OnQueueNextItem() = 0;

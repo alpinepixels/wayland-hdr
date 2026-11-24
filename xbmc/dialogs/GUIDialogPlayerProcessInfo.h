@@ -18,6 +18,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 class CFileItemList;
 class PlayerInfoAudioRefreshStateTestAccess;
@@ -76,6 +79,8 @@ private:
   std::uint64_t m_felCaptureRequestId{};
   std::optional<KODI::VIDEO::FelCaptureAuthority> m_felCaptureAuthority;
   std::shared_ptr<const KODI::VIDEO::FelCaptureSnapshot> m_felCaptureSnapshot;
+  std::vector<std::pair<int, std::string>> m_gpuTelemetryRows;
+  std::uint64_t m_gpuTelemetryAuthorityGeneration{};
 
   friend class PlayerInfoAudioRefreshStateTestAccess;
   friend class PlayerInfoDialogBindingTestAccess;

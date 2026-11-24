@@ -377,6 +377,11 @@ public:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket) noexcept override;
+  void RuntimePublished(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  void RuntimeExecutionWithdrawn(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeExecutionAuthority::RecordHandle& record)
+      noexcept override;
   [[nodiscard]] bool RetiredRuntimeResourcesTerminal(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override;
   [[nodiscard]] bool RuntimeRequiredByPresentationAuthority(

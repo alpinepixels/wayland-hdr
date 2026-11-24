@@ -20,7 +20,7 @@ public:
   CCPUInfoOsx();
   ~CCPUInfoOsx() = default;
 
-  int GetUsedPercentage() override;
+  int CalculateUsedPercentage() override;
   float GetCPUFrequency() override;
   bool GetTemperature(CTemperature& temperature) override;
 

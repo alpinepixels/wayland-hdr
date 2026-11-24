@@ -304,6 +304,7 @@ bool IsExactArmedGuiOnlyOutputCandidate(
 }
 
 void ClearActiveExecutionWithDiagnostic(
+    VulkanRuntimeGenerationHost& host,
     const std::shared_ptr<VulkanRuntimeExecutionAuthority>& authority,
     const VulkanRuntimeExecutionAuthority::RecordHandle& expected,
     const char* reason) noexcept
@@ -314,7 +315,9 @@ void ClearActiveExecutionWithDiagnostic(
   const auto before = authority->ObserveExecution();
   authority->ClearActive(expected, reason);
   const auto after = authority->ObserveExecution();
-  if (!before.active.published || after.active.published)
+  if (!before.active.published || after.active.published || !expected ||
+      before.active.owner != expected->OwnerIdentity() ||
+      before.active.runtimeGeneration != expected->RuntimeGeneration())
     return;
 
   CLog::Log(LOGINFO,
@@ -326,6 +329,7 @@ void ClearActiveExecutionWithDiagnostic(
             expected ? expected->ExecutionContext().contextGeneration : 0,
             expected ? expected->OutstandingLeases() : 0, after.candidate.published,
             after.candidate.owner.value, after.candidate.runtimeGeneration);
+  host.RuntimeExecutionWithdrawn(expected);
 }
 
 std::shared_ptr<VulkanRuntimeBundle> ShareCandidate(
@@ -1884,7 +1888,7 @@ void VulkanRuntimeGenerationController::RequestShutdown() noexcept
   RevokeStagedSuccessor();
   m_stagedPreparationFailure.reset();
   m_deferredSuccessorAdmission.reset();
-  ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+  ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                      "REQUEST_SHUTDOWN");
   CancelActivationTransaction();
   m_state.RequestShutdown();
@@ -2045,7 +2049,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     m_firstPresentationFeedbackId = 0;
     m_pendingFirstPresentationOutcome.reset();
     m_pendingFirstPresentationAuthority.reset();
-    ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+    ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                        "POST_EXECUTION_ACTIVATION_ABANDONED");
     RevokeStagedSuccessor();
     m_stagedPreparationFailure.reset();
@@ -2069,7 +2073,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       m_currentRuntime->AuthorizeFinalShutdownGuiRetirement();
       if (m_currentRuntime->IsActive() || m_currentRuntime->State() == VulkanRuntimeState::READY)
       {
-        ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+        ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                            "SHUTDOWN_PROGRESS");
         if (!m_currentRuntime->BeginQuiesce())
         {
@@ -2464,7 +2468,7 @@ void VulkanRuntimeGenerationController::ConsumeDeferredShutdownRequest() noexcep
     return;
 
   m_shutdownAfterCommit = false;
-  ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+  ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                      "DEFERRED_SHUTDOWN");
   m_state.RequestShutdown();
 }
@@ -3810,7 +3814,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
             return VulkanRuntimeGenerationProgress::WAITING;
           }
           if (m_activeExecutionRecord != staged.executionRecord)
-            ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+            ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                                "REPLACEMENT_TRANSACTION_QUIESCE");
           if (!beginStagedPredecessorQuiescence(staged))
           {
@@ -4037,7 +4041,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                                                  "SUCCESSOR_READY_FOR_ACTIVATION");
           m_stagedSuccessor->executionPublished = true;
         }
-        ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+        ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                            "SUCCESSOR_ELIGIBLE_FOR_ACTIVATION");
         const bool runtimeQuiesceStarted = beginStagedPredecessorQuiescence(*m_stagedSuccessor);
         if (!runtimeQuiesceStarted)
@@ -4099,7 +4103,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
                                       ? VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED
                                       : VulkanRuntimeGenerationState::Observation::REJECTED)
                                : m_state.Observe(snapshot.drawableGeneration.value);
-  ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+  ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                      "ACTIVE_REALIZATION_MISMATCH");
   bool runtimeQuiesceStarted = false;
   if (observation == VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED)
@@ -4694,7 +4698,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       return VulkanRuntimeGenerationProgress::UNAVAILABLE;
     }
     if (m_activeExecutionRecord != transaction.executionRecord)
-      ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+      ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                          "REPLACEMENT_TRANSACTION_QUIESCE");
     if (!m_state.RequestReplacement() ||
         !m_currentRuntime->BeginQuiesceForPhysicalReplacement(
@@ -6207,7 +6211,7 @@ bool VulkanRuntimeGenerationController::RetireActive() noexcept
       (m_activeExecutionRecord && m_activeExecutionRecord->OutstandingLeases() != 0) ||
       !m_host.Retire(*m_currentRuntime))
     return false;
-  ClearActiveExecutionWithDiagnostic(m_executionAuthority, m_activeExecutionRecord,
+  ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                      "ACTIVE_RUNTIME_RETIREMENT");
   m_host.Detach(*m_currentRuntime);
   m_currentRuntime.reset();

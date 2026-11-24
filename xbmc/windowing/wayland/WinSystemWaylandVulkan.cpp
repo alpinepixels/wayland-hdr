@@ -25,6 +25,7 @@
 #include "WinEventsWayland.h"
 #include "utils/log.h"
 #include "utils/FlightRecorder.h"
+#include "utils/GpuTelemetryStore.h"
 #include "utils/StringUtils.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WindowSystemFactory.h"
@@ -16146,6 +16147,35 @@ bool CWinSystemWaylandVulkan::Activate(VulkanRuntimeBundle& runtime) noexcept
 
   static_cast<void>(PublishActiveOutputPreparationFacts(runtime));
   return true;
+}
+
+void CWinSystemWaylandVulkan::RuntimePublished(VulkanRuntimeBundle& runtime) noexcept
+{
+  // The controller calls this only after its exact activation transaction has
+  // published the runtime as execution-current. Candidate preparation and host
+  // activation alone never reach this publication point.
+  if (!m_runtimeController || m_runtimeController->CurrentExecutionRuntime() != &runtime ||
+      !runtime.IsActive() || !runtime.Foundation())
+  {
+    return;
+  }
+
+  const auto& context = runtime.Foundation()->Device().ExecutionContext();
+  static_cast<void>(KODI::UTILS::GpuTelemetryStore::GetInstance().PublishDeviceAuthority(
+      context, runtime.OwnerInstanceIdentity().value, runtime.Generation()));
+}
+
+void CWinSystemWaylandVulkan::RuntimeExecutionWithdrawn(
+    const VulkanRuntimeExecutionAuthority::RecordHandle& record) noexcept
+{
+  if (!record)
+    return;
+
+  // Withdrawal is exact to the owner record that the execution authority just
+  // removed. A late predecessor teardown cannot withdraw a newer runtime.
+  static_cast<void>(KODI::UTILS::GpuTelemetryStore::GetInstance().WithdrawDeviceAuthority(
+      record->ExecutionContext(), record->OwnerIdentity().value,
+      record->RuntimeGeneration()));
 }
 
 bool CWinSystemWaylandVulkan::Retire(VulkanRuntimeBundle& runtime) noexcept

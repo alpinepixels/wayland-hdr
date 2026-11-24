@@ -13,6 +13,12 @@
 #include "utils/Temperature.h"
 
 #include <memory>
+#include <cstdint>
+
+namespace KODI::UTILS
+{
+struct ResourceTelemetrySnapshot;
+}
 
 namespace KODI::GUILIB::GUIINFO
 {
@@ -46,6 +52,8 @@ public:
 
 private:
   std::string GetSystemHeatInfo(int info) const;
+  [[nodiscard]] std::shared_ptr<const KODI::UTILS::ResourceTelemetrySnapshot>
+  GetResourceTelemetrySnapshot() const;
 
   std::unique_ptr<CGPUInfo> m_gpuInfo;
 
@@ -58,6 +66,8 @@ private:
   float m_fps = 0.0;
   unsigned int m_frameCounter = 0;
   unsigned int m_lastFPSTime = 0;
+  mutable uint32_t m_resourceSnapshotFrame{};
+  mutable std::shared_ptr<const KODI::UTILS::ResourceTelemetrySnapshot> m_resourceSnapshot;
 };
 
 } // namespace KODI::GUILIB::GUIINFO

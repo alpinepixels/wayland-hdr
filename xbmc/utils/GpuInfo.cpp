@@ -33,3 +33,12 @@ bool CGPUInfo::GetTemperature(CTemperature& temperature) const
   temperature.SetValid(false);
   return false;
 }
+
+bool CGPUInfo::HasCustomTemperatureCommandConfigured() const
+{
+  if (!SupportsCustomTemperatureCommand())
+    return false;
+
+  const auto advancedSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  return advancedSettings && !advancedSettings->m_gpuTempCmd.empty();
+}

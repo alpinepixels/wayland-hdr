@@ -1,0 +1,37 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "ResourceTelemetry.h"
+
+#include <limits>
+
+namespace KODI::UTILS
+{
+
+ResourceTelemetryStore& ResourceTelemetryStore::GetInstance()
+{
+  static ResourceTelemetryStore store;
+  return store;
+}
+
+void ResourceTelemetryStore::Publish(ResourceTelemetrySnapshot snapshot)
+{
+  std::lock_guard lock{m_mutex};
+  if (m_publicationGeneration != std::numeric_limits<uint64_t>::max())
+    ++m_publicationGeneration;
+  snapshot.publicationGeneration = m_publicationGeneration;
+  m_snapshot = std::make_shared<const ResourceTelemetrySnapshot>(std::move(snapshot));
+}
+
+std::shared_ptr<const ResourceTelemetrySnapshot> ResourceTelemetryStore::GetSnapshot() const
+{
+  std::lock_guard lock{m_mutex};
+  return m_snapshot;
+}
+
+} // namespace KODI::UTILS

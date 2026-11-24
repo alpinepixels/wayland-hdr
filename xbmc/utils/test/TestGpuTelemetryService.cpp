@@ -1,0 +1,270 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "utils/GpuTelemetryService.h"
+
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#include <gtest/gtest.h>
+
+namespace
+{
+using namespace KODI::UTILS;
+using KODI::RENDERING::GraphicsBackendType;
+using KODI::RENDERING::GraphicsExecutionContextIdentity;
+using KODI::RENDERING::GraphicsPhysicalDeviceIdentity;
+
+GpuTelemetrySnapshot Snapshot(const GpuTelemetryDeviceAuthority& authority)
+{
+  GpuTelemetrySnapshot result;
+  result.executionContext = authority.executionContext;
+  result.deviceAuthorityGeneration = authority.publicationGeneration;
+  result.sampledAt = GpuTelemetrySnapshot::Clock::now();
+  result.temperatureCelsius = GpuMeasurement<double>::Available(0.0);
+  return result;
+}
+
+struct EventGate
+{
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool entered{};
+  bool release{};
+  bool shutdownCalled{};
+};
+} // namespace
+
+TEST(TestGpuTelemetryService, SystemAndMoreDemandRenewAndExpireIndependently)
+{
+  using Clock = GpuTelemetryDemandState::Clock;
+  const auto start = Clock::time_point{} + std::chrono::seconds(10);
+  GpuTelemetryDemandState demand{std::chrono::seconds(4)};
+  EXPECT_FALSE(demand.IsDemanded(start));
+
+  demand.Touch(GpuTelemetryDemandSource::SYSTEM, start);
+  EXPECT_TRUE(demand.IsDemanded(start + std::chrono::seconds(3)));
+  EXPECT_FALSE(demand.IsDemanded(start + std::chrono::seconds(4)));
+
+  demand.Touch(GpuTelemetryDemandSource::MORE, start + std::chrono::seconds(3));
+  demand.Touch(GpuTelemetryDemandSource::SYSTEM, start + std::chrono::seconds(5));
+  EXPECT_TRUE(demand.IsDemanded(start + std::chrono::seconds(6)));
+  EXPECT_FALSE(demand.IsDemanded(start + std::chrono::seconds(9)));
+  EXPECT_EQ(demand.NextExpiry(start + std::chrono::seconds(5)),
+            start + std::chrono::seconds(7));
+
+  demand.Touch(GpuTelemetryDemandSource::PLAYBACK, start);
+  EXPECT_TRUE(demand.IsDemanded(start + std::chrono::hours(1)));
+  demand.Clear(GpuTelemetryDemandSource::PLAYBACK);
+  EXPECT_TRUE(demand.IsDemanded(start + std::chrono::seconds(6)));
+}
+
+TEST(TestGpuTelemetryService, PlaybackSessionIdentitySurvivesPauseSeekAndBuffering)
+{
+  GpuTelemetryStore store;
+  GpuTelemetrySamplingService service{store, [](const auto&) { return std::nullopt; }};
+
+  const auto first = service.StartPlaybackSession();
+  ASSERT_TRUE(first);
+  EXPECT_EQ(service.StartPlaybackSession(), first);
+  ASSERT_TRUE(service.GetPlaybackSession());
+  EXPECT_TRUE(service.GetPlaybackSession()->IsAccumulating());
+
+  service.SetPlaybackActivity(ResourcePlaybackActivity::PAUSED);
+  EXPECT_EQ(service.GetPlaybackSession()->identity, *first);
+  EXPECT_FALSE(service.GetPlaybackSession()->IsAccumulating());
+
+  // Seek has no session transition; playback lifecycle callbacks continue using this identity.
+  service.SetPlaybackActivity(ResourcePlaybackActivity::PLAYING);
+  EXPECT_EQ(service.GetPlaybackSession()->identity, *first);
+  service.SetPlaybackBuffering(true);
+  EXPECT_EQ(service.GetPlaybackSession()->identity, *first);
+  EXPECT_FALSE(service.GetPlaybackSession()->IsAccumulating());
+  service.SetPlaybackBuffering(false);
+  EXPECT_TRUE(service.GetPlaybackSession()->IsAccumulating());
+
+  service.StopPlaybackSession();
+  const auto stopped = service.GetPlaybackSession();
+  ASSERT_TRUE(stopped);
+  EXPECT_FALSE(stopped->IsActive());
+  EXPECT_TRUE(stopped->stoppedAt);
+
+  const auto next = service.StartPlaybackSession();
+  ASSERT_TRUE(next);
+  EXPECT_GT(*next, *first);
+  service.StopPlaybackSession();
+  service.Shutdown();
+}
+
+TEST(TestGpuTelemetryService, PlaybackDemandCanBeDisabledAndReenabledForOverheadComparison)
+{
+  GpuTelemetryStore store;
+  const GraphicsExecutionContextIdentity context{GraphicsBackendType::VULKAN,
+                                                 GraphicsPhysicalDeviceIdentity{77}, 1};
+  ASSERT_TRUE(store.PublishDeviceAuthority(context, 2, 3));
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  unsigned int sampleCount{};
+  GpuTelemetrySamplingService service{store, [&](const auto& authority) {
+                                        {
+                                          std::lock_guard lock{mutex};
+                                          ++sampleCount;
+                                        }
+                                        changed.notify_all();
+                                        return std::optional{Snapshot(authority)};
+                                      }};
+  ASSERT_TRUE(service.StartPlaybackSession());
+  {
+    std::unique_lock lock{mutex};
+    ASSERT_TRUE(changed.wait_for(lock, std::chrono::seconds(3), [&] { return sampleCount >= 1; }));
+  }
+  service.SetMonitoringEnabled(false);
+  unsigned int disabledCount{};
+  {
+    std::lock_guard lock{mutex};
+    disabledCount = sampleCount;
+  }
+  {
+    std::unique_lock lock{mutex};
+    EXPECT_FALSE(changed.wait_for(lock, std::chrono::milliseconds(1200), [&] {
+      return sampleCount > disabledCount;
+    }));
+    EXPECT_EQ(sampleCount, disabledCount);
+  }
+
+  service.SetMonitoringEnabled(true);
+  {
+    std::unique_lock lock{mutex};
+    ASSERT_TRUE(changed.wait_for(lock, std::chrono::seconds(3), [&] {
+      return sampleCount > disabledCount;
+    }));
+  }
+  service.StopPlaybackSession();
+  service.Shutdown();
+}
+
+TEST(TestGpuTelemetryService, DemandStartsWorkerAndPublishesCachedSnapshot)
+{
+  GpuTelemetryStore store;
+  const GraphicsExecutionContextIdentity context{GraphicsBackendType::VULKAN,
+                                                 GraphicsPhysicalDeviceIdentity{7}, 11};
+  const auto authority = store.PublishDeviceAuthority(context, 13, 17);
+  ASSERT_TRUE(authority);
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool sampled{};
+  GpuTelemetrySamplingService service{store, [&](const auto& observed) {
+                                        {
+                                          std::lock_guard lock{mutex};
+                                          sampled = true;
+                                        }
+                                        changed.notify_one();
+                                        return std::optional{Snapshot(observed)};
+                                      }};
+  service.TouchDemand(GpuTelemetryDemandSource::SYSTEM);
+
+  {
+    std::unique_lock lock{mutex};
+    ASSERT_TRUE(changed.wait_for(lock, std::chrono::seconds(3), [&] { return sampled; }));
+  }
+  service.TouchDemand(GpuTelemetryDemandSource::MORE);
+  const auto publicationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!store.GetSnapshot() && std::chrono::steady_clock::now() < publicationDeadline)
+  {
+    std::unique_lock lock{mutex};
+    changed.wait_for(lock, std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(store.GetSnapshot());
+  service.Shutdown();
+  const auto snapshot = store.GetSnapshot();
+  ASSERT_TRUE(snapshot);
+  EXPECT_TRUE(snapshot->IsCurrentFor(context, authority->publicationGeneration));
+  ASSERT_TRUE(snapshot->temperatureCelsius.IsAvailable());
+  EXPECT_DOUBLE_EQ(*snapshot->temperatureCelsius.value, 0.0);
+  EXPECT_FALSE(snapshot->deviceGpuUtilisationPercent.IsAvailable());
+
+}
+
+TEST(TestGpuTelemetryService, PlaybackMonitoringPublishesSystemMemoryWithoutGpuAuthority)
+{
+  GpuTelemetryStore store;
+  unsigned int gpuCollections{};
+  GpuTelemetrySamplingService service{store, [&](const auto&) {
+                                        ++gpuCollections;
+                                        return std::optional<GpuTelemetrySnapshot>{};
+                                      }};
+  ASSERT_TRUE(service.StartPlaybackSession());
+
+  const auto initial = ResourceTelemetryStore::GetInstance().GetSnapshot();
+  ASSERT_TRUE(initial);
+  const auto initialGeneration = initial->publicationGeneration;
+  // The sampler's fixed cadence is one second. Waiting here observes the
+  // asynchronous production worker; collection is never performed by the test thread.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+
+  const auto sampled = ResourceTelemetryStore::GetInstance().GetSnapshot();
+  ASSERT_TRUE(sampled);
+  EXPECT_GT(sampled->publicationGeneration, initialGeneration);
+  EXPECT_TRUE(sampled->playbackSession);
+  EXPECT_TRUE(sampled->hasSamplingObservation);
+  EXPECT_GE(sampled->samplingExecutionDuration, std::chrono::steady_clock::duration::zero());
+  EXPECT_FALSE(sampled->gpuAuthority);
+  EXPECT_TRUE(sampled->systemMemoryUtilisationPercent.current);
+  EXPECT_EQ(gpuCollections, 0);
+  service.StopPlaybackSession();
+  service.Shutdown();
+}
+
+TEST(TestGpuTelemetryService, AuthorityWithdrawalDuringCollectionRejectsPublicationAndShutdownJoins)
+{
+  GpuTelemetryStore store;
+  const GraphicsExecutionContextIdentity context{GraphicsBackendType::OPENGL,
+                                                 GraphicsPhysicalDeviceIdentity{9}, 22};
+  const auto authority = store.PublishDeviceAuthority(context, 23, 24);
+  ASSERT_TRUE(authority);
+
+  EventGate gate;
+  GpuTelemetrySamplingService service{store, [&](const auto& observed) {
+                                        std::unique_lock lock{gate.mutex};
+                                        gate.entered = true;
+                                        gate.changed.notify_all();
+                                        gate.changed.wait(lock, [&] { return gate.release; });
+                                        return std::optional{Snapshot(observed)};
+                                      }};
+  service.TouchDemand(GpuTelemetryDemandSource::MORE);
+  {
+    std::unique_lock lock{gate.mutex};
+    ASSERT_TRUE(gate.changed.wait_for(lock, std::chrono::seconds(3), [&] {
+      return gate.entered;
+    }));
+  }
+
+  EXPECT_TRUE(store.WithdrawDeviceAuthority(context, 23, 24));
+  std::thread shutdown([&] {
+    {
+      std::lock_guard lock{gate.mutex};
+      gate.shutdownCalled = true;
+    }
+    gate.changed.notify_all();
+    service.Shutdown();
+  });
+  {
+    std::unique_lock lock{gate.mutex};
+    ASSERT_TRUE(gate.changed.wait_for(lock, std::chrono::seconds(3), [&] {
+      return gate.shutdownCalled;
+    }));
+    gate.release = true;
+  }
+  gate.changed.notify_all();
+  shutdown.join();
+  EXPECT_EQ(store.GetDeviceAuthority(), std::nullopt);
+  EXPECT_EQ(store.GetSnapshot(), nullptr);
+}

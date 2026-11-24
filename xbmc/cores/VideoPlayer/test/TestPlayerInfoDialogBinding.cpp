@@ -63,6 +63,14 @@ public:
     dialog.BindVideoTechnical();
   }
 
+  static void SetGpuTelemetryRows(CGUIDialogPlayerProcessInfo& dialog,
+                                  std::vector<std::pair<int, std::string>> rows,
+                                  std::uint64_t authorityGeneration)
+  {
+    dialog.m_gpuTelemetryRows = std::move(rows);
+    dialog.m_gpuTelemetryAuthorityGeneration = authorityGeneration;
+  }
+
   static void BindAudio(CGUIDialogPlayerProcessInfo& dialog)
   {
     dialog.BindAudioSource();
@@ -389,6 +397,27 @@ TEST(TestPlayerInfoDialogBinding, TechnicalSectionsFlattenWithHeaders)
   EXPECT_EQ(items.Get(3)->GetLabel2(), "");
   EXPECT_TRUE(items.Get(4)->GetProperty("PlayerInfo.SectionHeader").asBoolean() == false);
   EXPECT_EQ(items.Get(4)->GetLabel2(), "PQ");
+}
+
+TEST(TestPlayerInfoDialogBinding, GpuTelemetryRowsRefreshAndReplaceOnValueChange)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  PlayerInfoDialogBindingTestAccess::SetGpuTelemetryRows(dialog, {{39297, "0%"}}, 4);
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+  auto first = PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).Get(0);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->GetLabel(), Localized(39297));
+  EXPECT_EQ(first->GetLabel2(), "0%");
+
+  PlayerInfoDialogBindingTestAccess::SetGpuTelemetryRows(dialog, {{39297, "12%"}}, 4);
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+  auto updated = PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).Get(0);
+  EXPECT_NE(updated, first);
+  EXPECT_EQ(updated->GetLabel2(), "12%");
+
+  PlayerInfoDialogBindingTestAccess::SetGpuTelemetryRows(dialog, {}, 5);
+  PlayerInfoDialogBindingTestAccess::BindTechnical(dialog);
+  EXPECT_TRUE(PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).IsEmpty());
 }
 
 TEST(TestPlayerInfoDialogBinding, SurfaceBitDepthUsesDistinctTechnicalLabel)

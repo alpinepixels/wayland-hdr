@@ -782,6 +782,9 @@ protected:
     return RendererExecutionBindStatus::ACCEPTED;
   }
 
+  //! CRenderManager calls this only after publishing the configured renderer owner.
+  virtual void OnRendererExecutionGenerationPublished() noexcept {}
+
 private:
   friend class CRenderManager;
 

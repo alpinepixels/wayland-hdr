@@ -17,6 +17,6 @@ public:
   ~CCPUInfoWasm() = default;
 
   bool SupportsCPUUsage() const override { return false; }
-  int GetUsedPercentage() override;
+  int CalculateUsedPercentage() override;
   float GetCPUFrequency() override;
 };

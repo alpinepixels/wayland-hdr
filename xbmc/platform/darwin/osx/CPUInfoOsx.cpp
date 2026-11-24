@@ -97,13 +97,14 @@ CCPUInfoOsx::CCPUInfoOsx() : m_resourceCounter(new CPosixResourceCounter())
     m_cpuFeatures |= CPU_FEATURE_MMX2;
 }
 
-int CCPUInfoOsx::GetUsedPercentage()
+int CCPUInfoOsx::CalculateUsedPercentage()
 {
   if (!m_nextUsedReadTime.IsTimePast())
     return m_lastUsedPercentage;
 
   m_lastUsedPercentage = m_resourceCounter->GetCPUUsage();
   m_nextUsedReadTime.Set(MINIMUM_TIME_BETWEEN_READS);
+  MarkUsageSampled();
 
   return m_lastUsedPercentage;
 }

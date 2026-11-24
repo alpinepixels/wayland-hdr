@@ -37,7 +37,12 @@
 #include "storage/discs/IDiscDriveHandler.h"
 #include "utils/AlarmClock.h"
 #include "utils/CPUInfo.h"
+#include "utils/GpuTelemetryService.h"
+#include "utils/ResourceTelemetry.h"
 #include "utils/GpuInfo.h"
+#include "utils/GpuTelemetryService.h"
+#include "utils/GpuTelemetryStore.h"
+#include "utils/GpuTelemetryFormatting.h"
 #include "utils/HDRCapabilities.h"
 #include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
@@ -46,17 +51,182 @@
 #include "windowing/WinSystem.h"
 #include "windows/GUIMediaWindow.h"
 
+#include <climits>
+#include <cmath>
+#include <chrono>
+#include <optional>
+
 using namespace KODI::GUILIB;
 using namespace KODI::GUILIB::GUIINFO;
+
+namespace
+{
+std::shared_ptr<const KODI::UTILS::GpuTelemetrySnapshot> CurrentGpuTelemetry()
+{
+  using namespace KODI::UTILS;
+  GpuTelemetrySamplingService::GetInstance().TouchDemand(GpuTelemetryDemandSource::SYSTEM);
+  return GpuTelemetryStore::GetInstance().GetCurrentSnapshot(
+      GpuTelemetrySnapshot::Clock::now(), std::chrono::seconds(3));
+}
+
+template<typename T, typename Formatter>
+std::string FormatGpuMeasurement(const KODI::UTILS::GpuMeasurement<T>& measurement,
+                                Formatter formatter)
+{
+  return measurement.IsAvailable() ? formatter(*measurement.value) : std::string{};
+}
+
+int GpuMeasurementInteger(const KODI::UTILS::GpuMeasurement<double>& measurement)
+{
+  return measurement.IsAvailable() ? static_cast<int>(std::lround(*measurement.value)) : 0;
+}
+
+template<typename T>
+std::optional<long double> ResourceStatValue(
+    const KODI::UTILS::TelemetryStatisticsSnapshot<T>& stat,
+    uint32_t info,
+    std::chrono::steady_clock::duration maximumCurrentAge = std::chrono::seconds(3))
+{
+  if (info == SYSTEM_RESOURCE_CURRENT || info == SYSTEM_RESOURCE_GRID_CURRENT)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (!stat.current || now < stat.current->sampledAt ||
+        now - stat.current->sampledAt > maximumCurrentAge)
+      return std::nullopt;
+    return static_cast<long double>(stat.current->value);
+  }
+  if (info == SYSTEM_RESOURCE_MINIMUM || info == SYSTEM_RESOURCE_GRID_MINIMUM)
+    return stat.minimum ? std::optional<long double>{static_cast<long double>(stat.minimum->value)}
+                        : std::nullopt;
+  if (info == SYSTEM_RESOURCE_MAXIMUM || info == SYSTEM_RESOURCE_GRID_MAXIMUM)
+    return stat.maximum ? std::optional<long double>{static_cast<long double>(stat.maximum->value)}
+                        : std::nullopt;
+  return stat.average;
+}
+
+std::optional<long double> ResourceStatValue(const KODI::UTILS::ResourceTelemetrySnapshot& snapshot,
+                                             uint32_t info,
+                                             const std::string& metric)
+{
+  using namespace KODI::UTILS;
+  if ((info == SYSTEM_RESOURCE_CURRENT || info == SYSTEM_RESOURCE_GRID_CURRENT) &&
+      (StringUtils::EqualsNoCase(metric, "gpu") ||
+       StringUtils::EqualsNoCase(metric, "gpumemory") ||
+       StringUtils::EqualsNoCase(metric, "gputemperature") ||
+       StringUtils::EqualsNoCase(metric, "gpupower")))
+  {
+    const auto currentAuthority = GpuTelemetryStore::GetInstance().GetDeviceAuthority();
+    if (!snapshot.gpuAuthority || !currentAuthority || *snapshot.gpuAuthority != *currentAuthority)
+      return std::nullopt;
+  }
+  if (StringUtils::EqualsNoCase(metric, "fps"))
+    return ResourceStatValue(snapshot.guiFramesPerSecond, info);
+  if (StringUtils::EqualsNoCase(metric, "ram"))
+    return ResourceStatValue(snapshot.systemMemoryUtilisationPercent, info);
+  if (StringUtils::EqualsNoCase(metric, "cpu"))
+    return ResourceStatValue(snapshot.cpuUtilisationPercent, info);
+  if (StringUtils::EqualsNoCase(metric, "cputemperature"))
+    return ResourceStatValue(snapshot.cpuTemperatureCelsius, info, std::chrono::seconds(120));
+  if (StringUtils::EqualsNoCase(metric, "gpu"))
+    return ResourceStatValue(snapshot.gpuUtilisationPercent, info);
+  if (StringUtils::EqualsNoCase(metric, "gpumemory"))
+    return ResourceStatValue(snapshot.gpuMemoryUtilisationPercent, info);
+  if (StringUtils::EqualsNoCase(metric, "gputemperature"))
+    return ResourceStatValue(snapshot.gpuTemperatureCelsius, info,
+                             snapshot.gpuTemperatureSource == ResourceGpuTemperatureSource::LEGACY
+                                 ? std::chrono::seconds(65)
+                                 : std::chrono::seconds(6));
+  if (StringUtils::EqualsNoCase(metric, "gpupower"))
+    return ResourceStatValue(snapshot.gpuPowerWatts, info);
+  return std::nullopt;
+}
+
+bool HasResourceStat(const KODI::UTILS::ResourceTelemetrySnapshot& snapshot,
+                     const std::string& metric)
+{
+  using namespace KODI::UTILS;
+  if (StringUtils::EqualsNoCase(metric, "fps"))
+    return snapshot.guiFramesPerSecond.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "ram"))
+    return snapshot.systemMemoryUtilisationPercent.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "cpu"))
+    return snapshot.cpuUtilisationPercent.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "cputemperature"))
+    return snapshot.cpuTemperatureCelsius.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "gpu"))
+    return snapshot.gpuUtilisationPercent.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "gpumemory"))
+    return snapshot.gpuMemoryUtilisationPercent.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "gputemperature"))
+    return snapshot.gpuTemperatureCelsius.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "gpupower"))
+    return snapshot.gpuPowerWatts.HasHistory();
+  return false;
+}
+
+std::string FormatResourceStat(double value, const std::string& metric, bool wholeUnits)
+{
+  if (StringUtils::EqualsNoCase(metric, "cputemperature") ||
+      StringUtils::EqualsNoCase(metric, "gputemperature"))
+    return g_langInfo.GetTemperatureAsString(CTemperature::CreateFromCelsius(value));
+  if (StringUtils::EqualsNoCase(metric, "gpupower"))
+    return StringUtils::Format(wholeUnits ? "{:.0f} W" : "{:.1f} W", value);
+  if (StringUtils::EqualsNoCase(metric, "fps"))
+    return StringUtils::Format("{:.0f} fps", value);
+  return StringUtils::Format(wholeUnits ? "{:.0f}%" : "{:.1f}%", value);
+}
+
+bool IsResourceGridLabel(uint32_t info)
+{
+  return info == SYSTEM_RESOURCE_GRID_CURRENT || info == SYSTEM_RESOURCE_GRID_MINIMUM ||
+         info == SYSTEM_RESOURCE_GRID_AVERAGE || info == SYSTEM_RESOURCE_GRID_MAXIMUM;
+}
+
+bool IsResourceCurrentLabel(uint32_t info)
+{
+  return info == SYSTEM_RESOURCE_CURRENT || info == SYSTEM_RESOURCE_GRID_CURRENT;
+}
+
+std::optional<CTemperature> CurrentNativeGpuTemperature(const CGPUInfo* gpuInfo)
+{
+  if (gpuInfo && gpuInfo->HasCustomTemperatureCommandConfigured())
+    return std::nullopt;
+
+  const auto snapshot = CurrentGpuTelemetry();
+  if (!snapshot || !snapshot->temperatureCelsius.IsAvailable())
+    return std::nullopt;
+
+  return CTemperature::CreateFromCelsius(*snapshot->temperatureCelsius.value);
+}
+
+} // namespace
 
 CSystemGUIInfo::CSystemGUIInfo()
   : m_gpuInfo(CGPUInfo::GetGPUInfo()),
     m_lastSysHeatInfoTime(-SYSTEM_HEAT_UPDATE_INTERVAL)
 {
+  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().SetGpuTemperatureCommandConfigured(
+      m_gpuInfo && m_gpuInfo->HasCustomTemperatureCommandConfigured());
+}
+
+std::shared_ptr<const KODI::UTILS::ResourceTelemetrySnapshot>
+CSystemGUIInfo::GetResourceTelemetrySnapshot() const
+{
+  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().TouchDemand(
+      KODI::UTILS::GpuTelemetryDemandSource::SYSTEM);
+  const auto frame = CTimeUtils::GetFrameTime();
+  if (!m_resourceSnapshot || frame != m_resourceSnapshotFrame)
+  {
+    m_resourceSnapshot = KODI::UTILS::ResourceTelemetryStore::GetInstance().GetSnapshot();
+    m_resourceSnapshotFrame = frame;
+  }
+  return m_resourceSnapshot;
 }
 
 std::string CSystemGUIInfo::GetSystemHeatInfo(int info) const
 {
+  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().SetGpuTemperatureCommandConfigured(
+      m_gpuInfo && m_gpuInfo->HasCustomTemperatureCommandConfigured());
   if (CTimeUtils::GetFrameTime() - m_lastSysHeatInfoTime >= SYSTEM_HEAT_UPDATE_INTERVAL)
   {
     m_lastSysHeatInfoTime = CTimeUtils::GetFrameTime();
@@ -64,6 +234,11 @@ std::string CSystemGUIInfo::GetSystemHeatInfo(int info) const
     if (m_gpuInfo)
     {
       m_gpuInfo->GetTemperature(m_gpuTemp);
+      if (m_gpuInfo->HasCustomTemperatureCommandConfigured() && m_gpuTemp.IsValid())
+      {
+        KODI::UTILS::GpuTelemetrySamplingService::GetInstance().PublishLegacyGpuTemperature(
+            m_gpuTemp.ToCelsius(), std::chrono::steady_clock::now());
+      }
     }
   }
 
@@ -75,6 +250,8 @@ std::string CSystemGUIInfo::GetSystemHeatInfo(int info) const
                                  : CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
                                        10005); // Not available
     case SYSTEM_GPU_TEMPERATURE:
+      if (const auto nativeTemperature = CurrentNativeGpuTemperature(m_gpuInfo.get()))
+        return g_langInfo.GetTemperatureAsString(*nativeTemperature);
       return m_gpuTemp.IsValid()
                  ? g_langInfo.GetTemperatureAsString(m_gpuTemp)
                  : CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10005);
@@ -113,8 +290,11 @@ void CSystemGUIInfo::UpdateFPS()
   auto fTimeSpan{static_cast<float>(curTime - m_lastFPSTime)};
   if (fTimeSpan >= 1000.0f)
   {
+    const auto representedDuration = std::chrono::milliseconds(curTime - m_lastFPSTime);
     fTimeSpan /= 1000.0f;
     m_fps = m_frameCounter / fTimeSpan;
+    KODI::UTILS::GpuTelemetrySamplingService::GetInstance().PublishGuiFrameRate(
+        m_fps, representedDuration);
     m_lastFPSTime = curTime;
     m_frameCounter = 0;
   }
@@ -140,6 +320,71 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
       value = CDateTime::GetCurrentDateTime().GetAsLocalizedTime(
           static_cast<TIME_FORMAT>(info.GetData1()));
       return true;
+    case SYSTEM_RESOURCE_CURRENT:
+    case SYSTEM_RESOURCE_MINIMUM:
+    case SYSTEM_RESOURCE_AVERAGE:
+    case SYSTEM_RESOURCE_MAXIMUM:
+    case SYSTEM_RESOURCE_GRID_CURRENT:
+    case SYSTEM_RESOURCE_GRID_MINIMUM:
+    case SYSTEM_RESOURCE_GRID_AVERAGE:
+    case SYSTEM_RESOURCE_GRID_MAXIMUM:
+    {
+      if (IsResourceCurrentLabel(info.GetInfo()) &&
+          StringUtils::EqualsNoCase(info.GetData3(), "gputemperature"))
+      {
+        const bool customCommand = m_gpuInfo && m_gpuInfo->HasCustomTemperatureCommandConfigured();
+        KODI::UTILS::GpuTelemetrySamplingService::GetInstance().SetGpuTemperatureCommandConfigured(
+            customCommand);
+        if (customCommand)
+          static_cast<void>(GetSystemHeatInfo(SYSTEM_GPU_TEMPERATURE));
+      }
+      const auto snapshot = GetResourceTelemetrySnapshot();
+      if (!snapshot)
+        return true;
+      const auto number = ResourceStatValue(*snapshot, info.GetInfo(), info.GetData3());
+      if (!number)
+      {
+        if (IsResourceCurrentLabel(info.GetInfo()) &&
+            StringUtils::EqualsNoCase(info.GetData3(), "gputemperature"))
+        {
+          const auto expected = m_gpuInfo && m_gpuInfo->HasCustomTemperatureCommandConfigured()
+                                    ? KODI::UTILS::ResourceGpuTemperatureSource::LEGACY
+                                    : KODI::UTILS::ResourceGpuTemperatureSource::NATIVE;
+          if (snapshot->gpuTemperatureSource != expected)
+          {
+            value = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10005);
+            return true;
+          }
+        }
+        if (IsResourceCurrentLabel(info.GetInfo()) &&
+            HasResourceStat(*snapshot, info.GetData3()))
+          value = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10005);
+        return true;
+      }
+      value = FormatResourceStat(static_cast<double>(*number), info.GetData3(),
+                                 IsResourceGridLabel(info.GetInfo()));
+      return true;
+    }
+    case SYSTEM_RESOURCE_MONITORING_DURATION:
+    {
+      const auto snapshot = GetResourceTelemetrySnapshot();
+      if (!snapshot || !snapshot->playbackSession)
+        return true;
+      const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                               snapshot->monitoringDuration)
+                               .count();
+      value = StringUtils::SecondsToTimeString(static_cast<int>(std::min<int64_t>(seconds, INT_MAX)));
+      return true;
+    }
+    case SYSTEM_RESOURCE_SAMPLING_DURATION:
+    {
+      const auto snapshot = GetResourceTelemetrySnapshot();
+      if (snapshot && snapshot->hasSamplingObservation)
+        value = StringUtils::Format("{:.2f} ms", std::chrono::duration<double, std::milli>(
+                                                     snapshot->samplingExecutionDuration)
+                                                     .count());
+      return true;
+    }
     case SYSTEM_DATE:
       if (info.GetData3().empty())
         value = CDateTime::GetCurrentDateTime().GetAsLocalizedDate(true);
@@ -160,6 +405,66 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
     case SYSTEM_CPU_USAGE_TOTAL:
       value = GetSystemHeatInfo(info.GetInfo());
       return true;
+    case SYSTEM_GPU_DEVICE_NAME:
+    case SYSTEM_GPU_USAGE:
+    case SYSTEM_GPU_MEMORY_USAGE:
+    case SYSTEM_GPU_MEMORY_USED:
+    case SYSTEM_GPU_MEMORY_TOTAL:
+    case SYSTEM_GPU_POWER:
+    case SYSTEM_GPU_CLOCK:
+    case SYSTEM_GPU_MEMORY_CLOCK:
+    case SYSTEM_KODI_GPU_GRAPHICS_USAGE:
+    case SYSTEM_KODI_GPU_VIDEO_ENGINE_USAGE:
+    {
+      using namespace KODI::UTILS;
+      const auto snapshot = CurrentGpuTelemetry();
+      if (!snapshot)
+      {
+        value.clear();
+        return true;
+      }
+      switch (info.GetInfo())
+      {
+        case SYSTEM_GPU_DEVICE_NAME:
+          value = FormatGpuMeasurement(snapshot->deviceName, [](const auto& v) { return v; });
+          break;
+        case SYSTEM_GPU_USAGE:
+          value = FormatGpuMeasurement(snapshot->deviceGpuUtilisationPercent,
+                                       FormatGpuPercent);
+          break;
+        case SYSTEM_GPU_MEMORY_USAGE:
+          value = FormatGpuMeasurement(snapshot->vramUtilisationPercent,
+                                       FormatGpuPercent);
+          break;
+        case SYSTEM_GPU_MEMORY_USED:
+          value = FormatGpuMeasurement(snapshot->vramUsedBytes, FormatGpuMemoryMiB);
+          break;
+        case SYSTEM_GPU_MEMORY_TOTAL:
+          value = FormatGpuMeasurement(snapshot->vramTotalBytes, FormatGpuMemoryMiB);
+          break;
+        case SYSTEM_GPU_POWER:
+          value = FormatGpuMeasurement(snapshot->powerWatts,
+                                       FormatGpuPowerWatts);
+          break;
+        case SYSTEM_GPU_CLOCK:
+          value = FormatGpuMeasurement(snapshot->graphicsClockHertz, FormatGpuClockMHz);
+          break;
+        case SYSTEM_GPU_MEMORY_CLOCK:
+          value = FormatGpuMeasurement(snapshot->memoryClockHertz, FormatGpuClockMHz);
+          break;
+        case SYSTEM_KODI_GPU_GRAPHICS_USAGE:
+          value = FormatGpuMeasurement(snapshot->kodiGraphicsUtilisationPercent,
+                                       FormatGpuPercent);
+          break;
+        case SYSTEM_KODI_GPU_VIDEO_ENGINE_USAGE:
+          value = FormatGpuMeasurement(snapshot->kodiVideoEngineUtilisationPercent,
+                                       FormatGpuPercent);
+          break;
+        default:
+          break;
+      }
+      return true;
+    }
     case SYSTEM_VIDEO_ENCODER_INFO:
     case NETWORK_IP_ADDRESS:
     case NETWORK_MAC_ADDRESS:
@@ -397,6 +702,44 @@ bool CSystemGUIInfo::GetInt(int& value,
     ///////////////////////////////////////////////////////////////////////////////////////////////
     // SYSTEM_*
     ///////////////////////////////////////////////////////////////////////////////////////////////
+    case SYSTEM_RESOURCE_CURRENT:
+    case SYSTEM_RESOURCE_MINIMUM:
+    case SYSTEM_RESOURCE_AVERAGE:
+    case SYSTEM_RESOURCE_MAXIMUM:
+    case SYSTEM_RESOURCE_GRID_CURRENT:
+    case SYSTEM_RESOURCE_GRID_MINIMUM:
+    case SYSTEM_RESOURCE_GRID_AVERAGE:
+    case SYSTEM_RESOURCE_GRID_MAXIMUM:
+    {
+      const auto snapshot = GetResourceTelemetrySnapshot();
+      if (!snapshot || !snapshot->hasSamplingObservation)
+        return false;
+      const auto number = ResourceStatValue(*snapshot, info.GetInfo(), info.GetData3());
+      if (!number)
+        return false;
+      value = static_cast<int>(std::llround(*number));
+      return true;
+    }
+    case SYSTEM_RESOURCE_MONITORING_DURATION:
+    {
+      const auto snapshot = GetResourceTelemetrySnapshot();
+      if (!snapshot || !snapshot->playbackSession)
+        return false;
+      value = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
+                                   snapshot->monitoringDuration)
+                                   .count());
+      return true;
+    }
+    case SYSTEM_RESOURCE_SAMPLING_DURATION:
+    {
+      const auto snapshot = GetResourceTelemetrySnapshot();
+      if (!snapshot)
+        return false;
+      value = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   snapshot->samplingExecutionDuration)
+                                   .count());
+      return true;
+    }
     case SYSTEM_FREE_MEMORY:
     case SYSTEM_USED_MEMORY:
     {
@@ -424,6 +767,62 @@ bool CSystemGUIInfo::GetInt(int& value,
     case SYSTEM_CPU_USAGE:
       value = CServiceBroker::GetCPUInfo()->GetUsedPercentage();
       return true;
+    case SYSTEM_GPU_USAGE:
+    case SYSTEM_GPU_MEMORY_USAGE:
+    case SYSTEM_KODI_GPU_GRAPHICS_USAGE:
+    case SYSTEM_KODI_GPU_VIDEO_ENGINE_USAGE:
+    {
+      const auto snapshot = CurrentGpuTelemetry();
+      if (!snapshot)
+        return false;
+      const KODI::UTILS::GpuMeasurement<double>* measurement = nullptr;
+      if (info.GetInfo() == SYSTEM_GPU_USAGE)
+        measurement = &snapshot->deviceGpuUtilisationPercent;
+      else if (info.GetInfo() == SYSTEM_GPU_MEMORY_USAGE)
+        measurement = &snapshot->vramUtilisationPercent;
+      else if (info.GetInfo() == SYSTEM_KODI_GPU_GRAPHICS_USAGE)
+        measurement = &snapshot->kodiGraphicsUtilisationPercent;
+      else
+        measurement = &snapshot->kodiVideoEngineUtilisationPercent;
+      if (!measurement->IsAvailable())
+        return false;
+      value = GpuMeasurementInteger(*measurement);
+      return true;
+    }
+    case SYSTEM_GPU_MEMORY_USED:
+    case SYSTEM_GPU_MEMORY_TOTAL:
+    {
+      const auto snapshot = CurrentGpuTelemetry();
+      if (!snapshot)
+        return false;
+      const auto& measurement = info.GetInfo() == SYSTEM_GPU_MEMORY_USED ? snapshot->vramUsedBytes
+                                                                          : snapshot->vramTotalBytes;
+      if (!measurement.IsAvailable() || *measurement.value / (1024 * 1024) > INT_MAX)
+        return false;
+      value = static_cast<int>(*measurement.value / (1024 * 1024));
+      return true;
+    }
+    case SYSTEM_GPU_POWER:
+    {
+      const auto snapshot = CurrentGpuTelemetry();
+      if (!snapshot || !snapshot->powerWatts.IsAvailable())
+        return false;
+      value = static_cast<int>(std::lround(*snapshot->powerWatts.value));
+      return true;
+    }
+    case SYSTEM_GPU_CLOCK:
+    case SYSTEM_GPU_MEMORY_CLOCK:
+    {
+      const auto snapshot = CurrentGpuTelemetry();
+      if (!snapshot)
+        return false;
+      const auto& measurement = info.GetInfo() == SYSTEM_GPU_CLOCK ? snapshot->graphicsClockHertz
+                                                                   : snapshot->memoryClockHertz;
+      if (!measurement.IsAvailable() || *measurement.value / 1000000 > INT_MAX)
+        return false;
+      value = static_cast<int>(*measurement.value / 1000000);
+      return true;
+    }
     case SYSTEM_BATTERY_LEVEL:
       value = CServiceBroker::GetPowerManager().BatteryLevel();
       return true;
@@ -444,12 +843,68 @@ bool CSystemGUIInfo::GetBool(bool& value,
     ///////////////////////////////////////////////////////////////////////////////////////////////
     // SYSTEM_*
     ///////////////////////////////////////////////////////////////////////////////////////////////
+    case SYSTEM_HAS_RESOURCE_STATISTIC:
+    {
+      const auto snapshot = GetResourceTelemetrySnapshot();
+      value = snapshot && HasResourceStat(*snapshot, info.GetData3());
+      return true;
+    }
     case SYSTEM_ALWAYS_TRUE:
       value = true;
       return true;
     case SYSTEM_ALWAYS_FALSE:
       value = false;
       return true;
+    case SYSTEM_HAS_GPU_DEVICE_NAME:
+    case SYSTEM_HAS_GPU_TEMPERATURE:
+    case SYSTEM_HAS_GPU_USAGE:
+    case SYSTEM_HAS_GPU_MEMORY_USAGE:
+    case SYSTEM_HAS_GPU_MEMORY_USED:
+    case SYSTEM_HAS_GPU_MEMORY_TOTAL:
+    case SYSTEM_HAS_GPU_POWER:
+    case SYSTEM_HAS_GPU_CLOCK:
+    case SYSTEM_HAS_GPU_MEMORY_CLOCK:
+    case SYSTEM_HAS_KODI_GPU_GRAPHICS_USAGE:
+    case SYSTEM_HAS_KODI_GPU_VIDEO_USAGE:
+    {
+      if (info.GetInfo() == SYSTEM_HAS_GPU_TEMPERATURE)
+      {
+        if (CurrentNativeGpuTemperature(m_gpuInfo.get()))
+          value = true;
+        else
+        {
+          static_cast<void>(GetSystemHeatInfo(SYSTEM_GPU_TEMPERATURE));
+          value = m_gpuTemp.IsValid();
+        }
+        return true;
+      }
+
+      const auto snapshot = CurrentGpuTelemetry();
+      if (!snapshot)
+      {
+        value = false;
+        return true;
+      }
+      switch (info.GetInfo())
+      {
+        case SYSTEM_HAS_GPU_DEVICE_NAME: value = snapshot->deviceName.IsAvailable(); break;
+        case SYSTEM_HAS_GPU_USAGE: value = snapshot->deviceGpuUtilisationPercent.IsAvailable(); break;
+        case SYSTEM_HAS_GPU_MEMORY_USAGE: value = snapshot->vramUtilisationPercent.IsAvailable(); break;
+        case SYSTEM_HAS_GPU_MEMORY_USED: value = snapshot->vramUsedBytes.IsAvailable(); break;
+        case SYSTEM_HAS_GPU_MEMORY_TOTAL: value = snapshot->vramTotalBytes.IsAvailable(); break;
+        case SYSTEM_HAS_GPU_POWER: value = snapshot->powerWatts.IsAvailable(); break;
+        case SYSTEM_HAS_GPU_CLOCK: value = snapshot->graphicsClockHertz.IsAvailable(); break;
+        case SYSTEM_HAS_GPU_MEMORY_CLOCK: value = snapshot->memoryClockHertz.IsAvailable(); break;
+        case SYSTEM_HAS_KODI_GPU_GRAPHICS_USAGE:
+          value = snapshot->kodiGraphicsUtilisationPercent.IsAvailable();
+          break;
+        case SYSTEM_HAS_KODI_GPU_VIDEO_USAGE:
+          value = snapshot->kodiVideoEngineUtilisationPercent.IsAvailable();
+          break;
+        default: value = false; break;
+      }
+      return true;
+    }
     case SYSTEM_ETHERNET_LINK_ACTIVE:
       //! @todo seems this was never implemented!
       value = true;

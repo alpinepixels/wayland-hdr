@@ -34,6 +34,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
 #include "utils/log.h"
+#include "utils/GpuTelemetryStore.h"
 #include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
 
 #include <algorithm>
@@ -362,6 +363,9 @@ struct CRendererLibplacebo::StandaloneGraph
 {
   CWinSystemWaylandEGLContextGL* windowSystem{};
   uint64_t contextGeneration{};
+  KODI::RENDERING::GraphicsExecutionContextIdentity telemetryExecutionContext;
+  uint64_t telemetryOwnerIdentity{};
+  uint64_t telemetryExecutionGeneration{};
   std::unique_ptr<CLibplaceboRenderCore> core;
   std::unique_ptr<CLibplaceboRendererSlots> slots;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> target;
@@ -402,6 +406,16 @@ struct CRendererLibplacebo::StandaloneGraph
   // context. They are consumed only at the next RenderUpdate after the exact
   // context lease has been acquired.
   std::atomic_bool peakDetectionTemporalResetPending{false};
+
+  void WithdrawTelemetryAuthority() noexcept
+  {
+    if (!telemetryExecutionContext.IsValid() || telemetryOwnerIdentity == 0 ||
+        telemetryExecutionGeneration == 0)
+      return;
+
+    static_cast<void>(KODI::UTILS::GpuTelemetryStore::GetInstance().WithdrawDeviceAuthority(
+        telemetryExecutionContext, telemetryOwnerIdentity, telemetryExecutionGeneration));
+  }
 
   void BindPresentationTargetRealization(
       const KODI::VIDEO::PresentationTargetRealizationBinding& binding)
@@ -894,6 +908,7 @@ public:
   {
     if (!m_graph)
       return {lease.Generation(), OpenGLContextRetirementDisposition::STALE};
+    m_graph->WithdrawTelemetryAuthority();
     return {lease.Generation(), m_graph->Retire(lease)};
   }
 
@@ -2644,6 +2659,13 @@ RendererExecutionBindStatus CRendererLibplacebo::PromotePreparedGraph(uint64_t g
   if (!m_graph->IsExactCurrent())
     return RendererExecutionBindStatus::STALE_CONTEXT;
 
+  const auto backendSnapshot = m_graph->backend->Snapshot();
+  if (!backendSnapshot.executionContext.IsValid() ||
+      backendSnapshot.executionContext.backendType !=
+          KODI::RENDERING::GraphicsBackendType::OPENGL ||
+      backendSnapshot.executionContext.contextGeneration != m_graph->contextGeneration)
+    return RendererExecutionBindStatus::STALE_CONTEXT;
+
   if (!m_graph->preparationOwner)
   {
     try
@@ -2658,9 +2680,26 @@ RendererExecutionBindStatus CRendererLibplacebo::PromotePreparedGraph(uint64_t g
   }
 
   m_graph->executionQualified = true;
+  m_graph->telemetryExecutionContext = backendSnapshot.executionContext;
+  m_graph->telemetryOwnerIdentity = generation;
+  m_graph->telemetryExecutionGeneration = generation;
   m_graph->admissionClosed = false;
   m_lifecycle = StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED;
   return RendererExecutionBindStatus::ACCEPTED;
+}
+
+void CRendererLibplacebo::OnRendererExecutionGenerationPublished() noexcept
+{
+  if (!m_graph || m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ||
+      !m_graph->executionQualified || m_boundRendererExecutionGeneration == 0 ||
+      m_graph->telemetryExecutionGeneration != m_boundRendererExecutionGeneration)
+  {
+    return;
+  }
+
+  static_cast<void>(KODI::UTILS::GpuTelemetryStore::GetInstance().PublishDeviceAuthority(
+      m_graph->telemetryExecutionContext, m_graph->telemetryOwnerIdentity,
+      m_graph->telemetryExecutionGeneration));
 }
 
 KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationEvidence
@@ -3435,6 +3474,7 @@ void CRendererLibplacebo::RetireStandaloneGraph() noexcept
   if (!m_graph)
     return;
 
+  m_graph->WithdrawTelemetryAuthority();
   m_graph->admissionClosed = true;
   if (m_graph->nativeResourcesRetired)
   {

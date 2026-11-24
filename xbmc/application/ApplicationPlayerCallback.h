@@ -26,6 +26,7 @@ public:
   void OnPlayerCloseFile(const CFileItem& file, const CBookmark& bookmark) override;
   void OnPlayBackPaused() override;
   void OnPlayBackResumed() override;
+  void OnPlayBackBuffering(bool buffering) override;
   void OnPlayBackStopped() override;
   void OnPlayBackError() override;
   void OnQueueNextItem() override;

@@ -17,7 +17,7 @@ public:
   CCPUInfoWin32();
   ~CCPUInfoWin32();
 
-  int GetUsedPercentage() override;
+  int CalculateUsedPercentage() override;
   float GetCPUFrequency() override;
   bool GetTemperature(CTemperature& temperature) override;
 

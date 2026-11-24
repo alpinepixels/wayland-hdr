@@ -6176,6 +6176,19 @@ bool CRenderManager::Configure()
     m_admissionClosurePendingRevocation = false;
     SetSchedulerLifecycleLocked(
         KODI::VIDEO::PresentationLifecycleState::RUNNING);
+
+    // The renderer now owns the committed execution slot. Publish any exact
+    // backend device observation outside RenderManager state locks; telemetry
+    // remains observational and cannot affect configuration admission.
+    CBaseRenderer* const publishedRenderer = m_pRenderer;
+    lock3.unlock();
+    lock2.unlock();
+    lock.unlock();
+    publishedRenderer->OnRendererExecutionGenerationPublished();
+    lock.lock();
+    lock2.lock();
+    lock3.lock();
+
     SetConfigurationResult(true);
 
     // Single event per successful configuration: observable evidence that the

@@ -100,7 +100,7 @@ CCPUInfoWin10::CCPUInfoWin10()
     m_cpuFeatures |= CPU_FEATURE_MMX2;
 }
 
-int CCPUInfoWin10::GetUsedPercentage()
+int CCPUInfoWin10::CalculateUsedPercentage()
 {
   if (!m_nextUsedReadTime.IsTimePast())
     return m_lastUsedPercentage;
@@ -130,6 +130,7 @@ int CCPUInfoWin10::GetUsedPercentage()
 
   m_lastUsedPercentage = activeTime * 100.0f / totalTime;
   m_nextUsedReadTime.Set(MINIMUM_TIME_BETWEEN_READS);
+  MarkUsageSampled();
 
   return static_cast<int>(m_lastUsedPercentage);
 }

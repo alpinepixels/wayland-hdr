@@ -143,6 +143,7 @@
 #include "storage/MediaManager.h"
 #include "utils/AlarmClock.h"
 #include "utils/CPUInfo.h"
+#include "utils/GpuTelemetryService.h"
 #include "utils/CharsetConverter.h"
 #include "utils/ContentUtils.h"
 #include "utils/FileExtensionProvider.h"
@@ -3217,6 +3218,9 @@ bool CApplication::Stop(int exitCode)
   CLog::Log(LOGINFO, "Stopping player");
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   TimedShutdownStep("app/close-player", [&] { appPlayer->ClosePlayer(); });
+  TimedShutdownStep("app/gpu-telemetry", [] {
+    KODI::UTILS::GpuTelemetrySamplingService::GetInstance().Shutdown();
+  });
 
   {
     // close inbound port

@@ -1010,3 +1010,76 @@ msgstr ""
 msgctxt "#31616"
 msgid "Coded source"
 msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Label to show device-wide GPU utilisation
+msgctxt "#31617"
+msgid "GPU usage"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Label to show device VRAM utilisation
+msgctxt "#31618"
+msgid "VRAM usage"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Label to show GPU temperature
+msgctxt "#31619"
+msgid "GPU temp."
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Label to show GPU power
+msgctxt "#31620"
+msgid "GPU power"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+msgctxt "#39302"
+msgid "Now"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+msgctxt "#39303"
+msgid "Min"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+msgctxt "#39304"
+msgid "Avg"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+msgctxt "#39305"
+msgid "Max"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+msgctxt "#39306"
+msgid "Monitored playback time"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Resource statistics row label for GUI rendering rate
+msgctxt "#31621"
+msgid "GUI FPS"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Resource statistics row label for system memory utilisation
+msgctxt "#31622"
+msgid "RAM usage"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Resource statistics row label for aggregate CPU utilisation
+msgctxt "#31623"
+msgid "CPU usage"
+msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Resource statistics row label for CPU temperature
+msgctxt "#31624"
+msgid "CPU temp."
+msgstr ""

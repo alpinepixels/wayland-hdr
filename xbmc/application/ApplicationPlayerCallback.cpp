@@ -34,6 +34,7 @@
 #include "storage/MediaManager.h"
 #include "utils/SaveFileStateJob.h"
 #include "utils/StringUtils.h"
+#include "utils/GpuTelemetryService.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "video/VideoDatabase.h"
@@ -49,6 +50,7 @@ using namespace std::chrono_literals;
 void CApplicationPlayerCallback::OnPlayBackEnded()
 {
   CLog::LogF(LOGDEBUG, "call");
+  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StopPlaybackSession();
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_ENDED, 0, 0);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
@@ -74,6 +76,7 @@ bool ShouldUpdateStreamDetails(const CFileItem& file)
 void CApplicationPlayerCallback::OnPlayBackStarted(const CFileItem& file)
 {
   CLog::LogF(LOGDEBUG, "call");
+  static_cast<void>(KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StartPlaybackSession());
   std::shared_ptr<CFileItem> itemCurrentFile;
 
   // check if VideoPlayer should set file item stream details from its current streams
@@ -411,6 +414,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
 
 void CApplicationPlayerCallback::OnPlayBackPaused()
 {
+  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().SetPlaybackActivity(
+      KODI::UTILS::ResourcePlaybackActivity::PAUSED);
 #ifdef HAS_PYTHON
   CServiceBroker::GetXBPython().OnPlayBackPaused();
 #endif
@@ -421,6 +426,8 @@ void CApplicationPlayerCallback::OnPlayBackPaused()
 
 void CApplicationPlayerCallback::OnPlayBackResumed()
 {
+  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().SetPlaybackActivity(
+      KODI::UTILS::ResourcePlaybackActivity::PLAYING);
 #ifdef HAS_PYTHON
   CServiceBroker::GetXBPython().OnPlayBackResumed();
 #endif
@@ -429,9 +436,15 @@ void CApplicationPlayerCallback::OnPlayBackResumed()
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 
+void CApplicationPlayerCallback::OnPlayBackBuffering(bool buffering)
+{
+  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().SetPlaybackBuffering(buffering);
+}
+
 void CApplicationPlayerCallback::OnPlayBackStopped()
 {
   CLog::LogF(LOGDEBUG, "call");
+  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StopPlaybackSession();
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_STOPPED, 0, 0);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);

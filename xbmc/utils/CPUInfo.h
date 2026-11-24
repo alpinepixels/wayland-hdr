@@ -12,7 +12,9 @@
 #include "utils/Temperature.h"
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -44,6 +46,14 @@ struct CoreInfo
 class CCPUInfo
 {
 public:
+  struct UsageObservation
+  {
+    using Clock = std::chrono::steady_clock;
+    int percentage{};
+    uint64_t generation{};
+    Clock::time_point sampledAt{};
+    Clock::duration representedDuration{};
+  };
   // Defines to help with calls to CPUID
   const unsigned int CPUID_INFOTYPE_MANUFACTURER = 0x00000000;
   const unsigned int CPUID_INFOTYPE_STANDARD = 0x00000001;
@@ -78,9 +88,15 @@ public:
 
   virtual bool SupportsCPUUsage() const { return true; }
 
-  virtual int GetUsedPercentage() = 0;
+  int GetUsedPercentage();
+  [[nodiscard]] UsageObservation GetUsedPercentageObservation();
   virtual float GetCPUFrequency() = 0;
   virtual bool GetTemperature(CTemperature& temperature) = 0;
+  virtual bool GetTemperatureForTelemetry(CTemperature& temperature)
+  {
+    temperature.SetValid(false);
+    return false;
+  }
 
   bool HasCoreId(int coreId) const;
   const CoreInfo GetCoreInfo(int coreId);
@@ -98,6 +114,9 @@ public:
 protected:
   CCPUInfo() = default;
   virtual ~CCPUInfo() = default;
+
+  virtual int CalculateUsedPercentage() = 0;
+  void MarkUsageSampled() noexcept;
 
   int m_lastUsedPercentage;
   XbmcThreads::EndTime<> m_nextUsedReadTime;
@@ -118,4 +137,8 @@ protected:
   unsigned int m_cpuFeatures{0};
 
   std::vector<CoreInfo> m_cores;
+  mutable std::recursive_mutex m_usageMutex;
+  uint64_t m_usageSampleGeneration{};
+  UsageObservation::Clock::time_point m_usageSampleAt{};
+  UsageObservation::Clock::duration m_usageSampleDuration{};
 };

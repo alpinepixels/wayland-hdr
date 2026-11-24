@@ -294,7 +294,7 @@ CCPUInfoLinux::CCPUInfoLinux()
     m_cpuFeatures |= CPU_FEATURE_MMX2;
 }
 
-int CCPUInfoLinux::GetUsedPercentage()
+int CCPUInfoLinux::CalculateUsedPercentage()
 {
   if (!m_nextUsedReadTime.IsTimePast())
     return m_lastUsedPercentage;
@@ -331,6 +331,7 @@ int CCPUInfoLinux::GetUsedPercentage()
 
   m_lastUsedPercentage = activeTime * 100.0f / totalTime;
   m_nextUsedReadTime.Set(MINIMUM_TIME_BETWEEN_READS);
+  MarkUsageSampled();
 
   cpuData.erase(cpuData.begin());
 
@@ -363,6 +364,13 @@ bool CCPUInfoLinux::GetTemperature(CTemperature& temperature)
 {
   if (CheckUserTemperatureCommand(temperature))
     return true;
+
+  return GetTemperatureForTelemetry(temperature);
+}
+
+bool CCPUInfoLinux::GetTemperatureForTelemetry(CTemperature& temperature)
+{
+  temperature.SetValid(false);
 
   if (m_tempPath.empty())
     return false;

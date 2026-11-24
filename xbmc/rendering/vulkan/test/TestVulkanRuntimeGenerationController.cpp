@@ -320,6 +320,8 @@ public:
       CandidatePublicationReadiness::READY};
   bool activeWasVisibleDuringActivate{};
   bool publishedCandidateWasActive{};
+  unsigned int runtimeExecutionWithdrawnCalls{};
+  VulkanRuntimeExecutionAuthority::RecordHandle withdrawnExecutionRecord;
   bool shutdownDuringNextBuild{};
   bool shutdownDuringNextHostCommit{};
   bool holdRetiredResources{};
@@ -495,6 +497,13 @@ public:
     candidatePublicationEvents.emplace_back("published");
     publishedCandidateWasActive = controller && controller->IsActive() &&
                                   controller->CurrentExecutionRuntime() == &runtime;
+  }
+
+  void RuntimeExecutionWithdrawn(
+      const VulkanRuntimeExecutionAuthority::RecordHandle& record) noexcept override
+  {
+    ++runtimeExecutionWithdrawnCalls;
+    withdrawnExecutionRecord = record;
   }
 
   bool Retire(VulkanRuntimeBundle& runtime) noexcept override
@@ -3644,6 +3653,24 @@ TEST_F(VulkanRuntimeGenerationControllerTest, InitialPublicationUsesRealBundleAn
             (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
   EXPECT_FLOAT_EQ(*controller.CurrentExecutionRuntime()->OutputEnvironment()->guiReferenceWhiteNits,
                   203.0F);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest, ShutdownWithdrawsOnlyCommittedExecutionAuthority)
+{
+  PublishInitial();
+  const auto* const committed = controller.CurrentExecutionRuntime();
+  ASSERT_NE(committed, nullptr);
+  const auto committedOwner = committed->OwnerInstanceIdentity();
+  const auto committedGeneration = committed->Generation();
+
+  controller.RequestShutdown();
+  ASSERT_EQ(host.runtimeExecutionWithdrawnCalls, 1U);
+  ASSERT_TRUE(host.withdrawnExecutionRecord);
+  EXPECT_EQ(host.withdrawnExecutionRecord->OwnerIdentity(), committedOwner);
+  EXPECT_EQ(host.withdrawnExecutionRecord->RuntimeGeneration(), committedGeneration);
+
+  controller.RequestShutdown();
+  EXPECT_EQ(host.runtimeExecutionWithdrawnCalls, 1U);
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest,

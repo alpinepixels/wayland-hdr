@@ -523,6 +523,42 @@ constexpr uint32_t SYSTEM_HAS_CORE_ID                = 706;
 constexpr uint32_t SYSTEM_RENDER_VENDOR              = 707;
 constexpr uint32_t SYSTEM_RENDER_RENDERER            = 708;
 constexpr uint32_t SYSTEM_RENDER_VERSION             = 709;
+constexpr uint32_t SYSTEM_GPU_DEVICE_NAME             = 760;
+constexpr uint32_t SYSTEM_GPU_USAGE                   = 761;
+constexpr uint32_t SYSTEM_GPU_MEMORY_USAGE            = 762;
+constexpr uint32_t SYSTEM_GPU_MEMORY_USED             = 763;
+constexpr uint32_t SYSTEM_GPU_MEMORY_TOTAL            = 764;
+constexpr uint32_t SYSTEM_GPU_POWER                   = 765;
+constexpr uint32_t SYSTEM_GPU_CLOCK                   = 766;
+constexpr uint32_t SYSTEM_GPU_MEMORY_CLOCK            = 767;
+constexpr uint32_t SYSTEM_KODI_GPU_GRAPHICS_USAGE     = 768;
+constexpr uint32_t SYSTEM_KODI_GPU_VIDEO_ENGINE_USAGE = 769;
+constexpr uint32_t SYSTEM_HAS_GPU_DEVICE_NAME         = 770;
+constexpr uint32_t SYSTEM_HAS_GPU_USAGE               = 771;
+constexpr uint32_t SYSTEM_HAS_GPU_MEMORY_USAGE        = 772;
+constexpr uint32_t SYSTEM_HAS_GPU_MEMORY_USED         = 773;
+constexpr uint32_t SYSTEM_HAS_GPU_MEMORY_TOTAL        = 774;
+constexpr uint32_t SYSTEM_HAS_GPU_POWER               = 775;
+constexpr uint32_t SYSTEM_HAS_GPU_CLOCK               = 776;
+constexpr uint32_t SYSTEM_HAS_GPU_MEMORY_CLOCK        = 777;
+constexpr uint32_t SYSTEM_HAS_KODI_GPU_GRAPHICS_USAGE = 778;
+constexpr uint32_t SYSTEM_HAS_KODI_GPU_VIDEO_USAGE    = 779;
+// Parameterized playback-session resource statistics: metric is fps, ram, cpu,
+// cputemperature, gpu, gpumemory, gputemperature or gpupower.
+constexpr uint32_t SYSTEM_RESOURCE_CURRENT            = 780;
+constexpr uint32_t SYSTEM_RESOURCE_MINIMUM             = 781;
+constexpr uint32_t SYSTEM_RESOURCE_AVERAGE             = 782;
+constexpr uint32_t SYSTEM_RESOURCE_MAXIMUM             = 783;
+constexpr uint32_t SYSTEM_HAS_RESOURCE_STATISTIC        = 784;
+constexpr uint32_t SYSTEM_RESOURCE_MONITORING_DURATION  = 785;
+constexpr uint32_t SYSTEM_RESOURCE_SAMPLING_DURATION    = 786;
+// Whole-unit presentation variants used by the Estuary resource statistics grid.
+// The regular resource labels retain their existing precision for other skins.
+constexpr uint32_t SYSTEM_RESOURCE_GRID_CURRENT         = 787;
+constexpr uint32_t SYSTEM_RESOURCE_GRID_MINIMUM         = 788;
+constexpr uint32_t SYSTEM_RESOURCE_GRID_AVERAGE         = 789;
+constexpr uint32_t SYSTEM_RESOURCE_GRID_MAXIMUM         = 790;
+constexpr uint32_t SYSTEM_HAS_GPU_TEMPERATURE         = 780;
 constexpr uint32_t SYSTEM_SETTING                    = 710;
 constexpr uint32_t SYSTEM_HAS_ADDON                  = 711;
 constexpr uint32_t SYSTEM_ADDON_TITLE                = 712;

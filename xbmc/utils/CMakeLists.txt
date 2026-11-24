@@ -30,6 +30,9 @@ set(SOURCES ActorProtocol.cpp
             FlightRecorder.cpp
             FontUtils.cpp
             GpuInfo.cpp
+            GpuTelemetryStore.cpp
+            GpuTelemetryService.cpp
+            ResourceTelemetry.cpp
             GroupUtils.cpp
             HDRUtils.cpp
             HevcSei.cpp
@@ -83,6 +86,10 @@ set(SOURCES ActorProtocol.cpp
             XBMCTinyXML2.cpp
             XMLUtils.cpp)
 
+if(CORE_SYSTEM_NAME STREQUAL "linux")
+  list(APPEND SOURCES GpuTelemetryLinux.cpp)
+endif()
+
 set(HEADERS ActorProtocol.h
             AlarmClock.h
             AliasShortcutUtils.h
@@ -120,6 +127,10 @@ set(HEADERS ActorProtocol.h
             Geometry.h
             GlobalsHandling.h
             GpuInfo.h
+            GpuTelemetryLinux.h
+            GpuTelemetry.h
+            GpuTelemetryStore.h
+            GpuTelemetryService.h
             GroupUtils.h
             HDRCapabilities.h
             HDRUtils.h

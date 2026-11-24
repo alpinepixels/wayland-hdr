@@ -69,9 +69,10 @@ TEST(TestAppParamParser, ParsesProcessLocalBackendAndGuiOverrides)
 
 TEST(TestAppParamParser, ParsesEverySupportedExactValue)
 {
-  for (const auto& [arg, expected] : std::array<std::pair<const char*, StartupRendererOverride>, 3>{
+  for (const auto& [arg, expected] : std::array<std::pair<const char*, StartupRendererOverride>, 4>{
            {{"--renderer=auto", StartupRendererOverride::AUTO},
             {"--renderer=gl", StartupRendererOverride::GL},
+            {"--renderer=opengl", StartupRendererOverride::GL},
             {"--renderer=vulkan", StartupRendererOverride::VULKAN}}})
   {
     CAppParamParser parser;

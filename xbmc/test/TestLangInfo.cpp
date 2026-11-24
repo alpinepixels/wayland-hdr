@@ -59,6 +59,22 @@ TEST(TestLangInfo, Load)
   EXPECT_EQ(langInfo.GetTemperatureUnit(), CTemperature::UnitFahrenheit);
 }
 
+TEST(TestLangInfo, TemperatureFormattingUsesSelectedRegionalUnit)
+{
+  CLangInfoTest langInfo;
+  ASSERT_TRUE(langInfo.LoadLang("en_gb"));
+  const auto zeroCelsius = CTemperature::CreateFromCelsius(0.0);
+
+  langInfo.SetTemperatureUnit(CTemperature::UnitCelsius);
+  EXPECT_EQ(zeroCelsius.ToString(langInfo.GetTemperatureUnit()), " 0");
+  const auto celsiusText = langInfo.GetTemperatureAsString(zeroCelsius);
+  langInfo.SetCurrentRegion("USA (12h)");
+  EXPECT_EQ(langInfo.GetTemperatureUnit(), CTemperature::UnitFahrenheit);
+  EXPECT_EQ(zeroCelsius.ToString(langInfo.GetTemperatureUnit()), "32");
+  const auto fahrenheitText = langInfo.GetTemperatureAsString(zeroCelsius);
+  EXPECT_NE(celsiusText, fahrenheitText);
+}
+
 TEST(TestLangInfo, FallsBackWhenTheLanguageSettingNamesNoLanguage)
 {
   CLangInfoTest langInfo;

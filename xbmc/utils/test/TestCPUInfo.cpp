@@ -26,9 +26,62 @@ struct TestCPUInfo : public ::testing::Test
   ~TestCPUInfo() { CServiceBroker::UnregisterCPUInfo(); }
 };
 
+namespace
+{
+class CCPUInfoObservationHarness final : public CCPUInfo
+{
+public:
+  int CalculateUsedPercentage() override
+  {
+    if (m_publishSample)
+    {
+      MarkUsageSampled();
+      m_publishSample = false;
+    }
+    return m_value;
+  }
+  float GetCPUFrequency() override { return 0.0f; }
+  bool GetTemperature(CTemperature& temperature) override
+  {
+    temperature.SetValid(false);
+    return false;
+  }
+  void PublishSample(int value)
+  {
+    m_value = value;
+    m_publishSample = true;
+  }
+
+private:
+  int m_value{};
+  bool m_publishSample{};
+};
+} // namespace
+
 TEST_F(TestCPUInfo, GetUsedPercentage)
 {
   EXPECT_GE(CServiceBroker::GetCPUInfo()->GetUsedPercentage(), 0);
+}
+
+TEST(TestCPUInfoObservation, ReusesExistingCounterRefreshWithoutCreatingDuplicateSamples)
+{
+  CCPUInfoObservationHarness cpu;
+  cpu.PublishSample(0);
+  const auto first = cpu.GetUsedPercentageObservation();
+  EXPECT_EQ(first.percentage, 0);
+  EXPECT_EQ(first.generation, 1U);
+  ASSERT_NE(first.sampledAt, CCPUInfo::UsageObservation::Clock::time_point{});
+
+  const auto repeated = cpu.GetUsedPercentageObservation();
+  EXPECT_EQ(repeated.generation, first.generation);
+  EXPECT_EQ(repeated.sampledAt, first.sampledAt);
+
+  cpu.PublishSample(73);
+  const auto second = cpu.GetUsedPercentageObservation();
+  EXPECT_EQ(second.percentage, 73);
+  EXPECT_EQ(second.generation, first.generation + 1);
+  EXPECT_GE(second.sampledAt, first.sampledAt);
+  EXPECT_GE(second.representedDuration, CCPUInfo::UsageObservation::Clock::duration::zero());
 }
 
 TEST_F(TestCPUInfo, GetCPUCount)

@@ -727,6 +727,11 @@ public:
   //! Called only after the runtime generation is the controller's successfully published active
   //! generation. This is notification, not an independent runtime activation authority.
   virtual void RuntimePublished(VulkanRuntimeBundle&) noexcept {}
+  //! Exact active execution authority was withdrawn by the generation controller.
+  virtual void RuntimeExecutionWithdrawn(
+      const VulkanRuntimeExecutionAuthority::RecordHandle&) noexcept
+  {
+  }
   [[nodiscard]] virtual bool Retire(VulkanRuntimeBundle& runtime) noexcept = 0;
   virtual void Detach(VulkanRuntimeBundle& runtime) noexcept = 0;
   [[nodiscard]] virtual bool BeginBaseRender() noexcept = 0;

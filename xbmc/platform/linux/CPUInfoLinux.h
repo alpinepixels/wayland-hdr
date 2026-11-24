@@ -20,9 +20,10 @@ public:
   CCPUInfoLinux();
   ~CCPUInfoLinux() = default;
 
-  int GetUsedPercentage() override;
+  int CalculateUsedPercentage() override;
   float GetCPUFrequency() override;
   bool GetTemperature(CTemperature& temperature) override;
+  bool GetTemperatureForTelemetry(CTemperature& temperature) override;
 
 private:
   std::string m_freqPath;

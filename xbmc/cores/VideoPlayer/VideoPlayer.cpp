@@ -4342,6 +4342,8 @@ void CVideoPlayer::SetCaching(ECacheState state)
   }
   m_caching = state;
 
+  m_callback.OnPlayBackBuffering(state == CACHESTATE_INIT || state == CACHESTATE_FULL);
+
   m_clock.SetSpeedAdjust(0);
 
   CLog::Log(

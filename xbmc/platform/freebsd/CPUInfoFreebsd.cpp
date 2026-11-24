@@ -174,7 +174,7 @@ CCPUInfoFreebsd::CCPUInfoFreebsd()
 #endif
 }
 
-int CCPUInfoFreebsd::GetUsedPercentage()
+int CCPUInfoFreebsd::CalculateUsedPercentage()
 {
   if (!m_nextUsedReadTime.IsTimePast())
     return m_lastUsedPercentage;
@@ -221,6 +221,7 @@ int CCPUInfoFreebsd::GetUsedPercentage()
 
   m_lastUsedPercentage = activeTime * 100.0f / totalTime;
   m_nextUsedReadTime.Set(MINIMUM_TIME_BETWEEN_READS);
+  MarkUsageSampled();
 
   for (size_t core = 0; core < cpuData.size(); core++)
   {

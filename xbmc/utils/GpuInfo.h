@@ -33,6 +33,9 @@ public:
    */
   bool GetTemperature(CTemperature& temperature) const;
 
+  /*! Returns whether a supported, non-empty user temperature command is configured. */
+  [[nodiscard]] bool HasCustomTemperatureCommandConfigured() const;
+
 protected:
   /*! \brief Checks if the specific platform implementation supports obtaining the GPU temperature
     via the execution of a custom command line command

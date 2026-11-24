@@ -54,13 +54,14 @@ CCPUInfoDarwinEmbed::CCPUInfoDarwinEmbed() : m_resourceCounter(new CPosixResourc
   m_cpuFeatures |= CPU_FEATURE_NEON;
 }
 
-int CCPUInfoDarwinEmbed::GetUsedPercentage()
+int CCPUInfoDarwinEmbed::CalculateUsedPercentage()
 {
   if (!m_nextUsedReadTime.IsTimePast())
     return m_lastUsedPercentage;
 
   m_lastUsedPercentage = m_resourceCounter->GetCPUUsage();
   m_nextUsedReadTime.Set(MINIMUM_TIME_BETWEEN_READS);
+  MarkUsageSampled();
 
   return m_lastUsedPercentage;
 }
