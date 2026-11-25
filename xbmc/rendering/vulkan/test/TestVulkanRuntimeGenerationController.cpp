@@ -2161,44 +2161,16 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(otherCandidate));
   expectHeldWithoutActivation();
 
-  ASSERT_TRUE(controller.ArmStagedCandidateForPresentation(binding));
-  EXPECT_EQ(candidate->OutputTransitionProvenance(), binding.Correlation());
-  const auto armed = controller.StagedPreparationObservation();
-  ASSERT_TRUE(armed);
-  EXPECT_EQ(armed->armState, VulkanRuntimePresentationArmState::ARMED);
-  // Arming is only permission for the existing activation machinery to progress later; it does
-  // not itself change physical or execution-current ownership.
-  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
-  EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);
-  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
-  EXPECT_EQ(host.hostActivationPrepareCalls, initialHostActivationCalls);
+  // Even the exact binding cannot arm T while the candidate has composed only GUI_ONLY output:
+  // T is sealed only once the candidate compositor has admitted that exact picture, so a later
+  // accepted composition can never overtake it. The candidate stays held, with no provenance
+  // recorded and no change to the recipe's output correlation. Arming after admission, and the
+  // activation that follows, are covered by the joined production-path transition tests.
+  EXPECT_FALSE(candidate->CanSealFirstCandidateCompositionSource(authorization.identity));
+  EXPECT_FALSE(controller.ArmStagedCandidateForPresentation(binding));
+  EXPECT_FALSE(candidate->OutputTransitionProvenance());
+  expectHeldWithoutActivation();
   EXPECT_EQ(host.outputActivationCalls, initialOutputActivationCalls);
-  EXPECT_EQ(host.candidatePublicationPrepareCalls, initialCandidatePublicationCalls);
-
-  executionLease = {};
-
-  // The exact frame authorization arms presentation eligibility, but this candidate still has
-  // only GUI_ONLY PQ output. It must not enter activation-plan preparation until VIDEO_GUI output
-  // with exact video provenance is complete.
-  host.outputPlanPreflightReady = false;
-  const unsigned int preflightCallsBefore = host.outputPlanPreflightCalls;
-  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
-  EXPECT_EQ(host.outputPlanPreflightCalls, preflightCallsBefore);
-  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
-  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
-  EXPECT_TRUE(predecessor->IsActive());
-  EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);
-  EXPECT_EQ(host.outputActivationCalls, initialOutputActivationCalls);
-
-  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
-  EXPECT_EQ(host.outputPlanPreflightCalls, preflightCallsBefore);
-  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
-  EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
-
-  ++host.outputPlanPreflightRevision;
-  host.outputPlanPreflightReady = true;
-  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
-  EXPECT_EQ(host.outputPlanPreflightCalls, preflightCallsBefore);
   EXPECT_EQ(predecessor->State(), VulkanRuntimeState::ACTIVE);
   EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
   EXPECT_EQ(controller.StagedExecutionRuntime(), candidate);

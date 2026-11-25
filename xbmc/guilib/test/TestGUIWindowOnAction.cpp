@@ -254,7 +254,8 @@ public:
 
   CCallbackControl* Clone() const override { return new CCallbackControl(*this); }
 
-  bool CanFocus() const override { return true; }
+  bool CanFocus() const override { return m_focusable; }
+  void SetFocusable(bool focusable) { m_focusable = focusable; }
 
   bool OnAction(const CAction& action) override
   {
@@ -265,6 +266,7 @@ public:
 
 private:
   std::function<void()> m_onAction;
+  bool m_focusable{true};
 };
 
 /*! \brief A group that records having been offered an action.
@@ -426,12 +428,30 @@ TEST(TestGUIWindowOnAction, DoesNotDispatchFocusToTheWindowWhenNoDefaultControlE
   auto parentOffered = std::make_shared<bool>(false);
   int childActions = 0;
   CTestWindow window(parentOffered, [&childActions]() { ++childActions; });
+  // Nothing in the window can take focus: no default control, and the last focused control
+  // is disabled. The restore must not fall back to focusing the window itself.
   window.GetControl(CHILD_ID)->SetFocus(false);
+  static_cast<CCallbackControl*>(window.GetControl(CHILD_ID))->SetFocusable(false);
 
   EXPECT_FALSE(window.OnAction(CAction(ACTION_MOVE_LEFT)));
   EXPECT_EQ(0, window.GetFocusedControlID());
   EXPECT_EQ(0, childActions);
   EXPECT_FALSE(*parentOffered);
+}
+
+TEST(TestGUIWindowOnAction, RecoversFocusToTheLastFocusedControlWithoutADefaultControl)
+{
+  // The pointer moved off the focused control onto something that cannot take focus. The next
+  // key press restores the last focused control even though the window has no default control.
+  auto parentOffered = std::make_shared<bool>(false);
+  int childActions = 0;
+  CTestWindow window(parentOffered, [&childActions]() { ++childActions; });
+  window.GetControl(CHILD_ID)->SetFocus(false);
+
+  EXPECT_FALSE(window.OnAction(CAction(ACTION_MOVE_LEFT)));
+  EXPECT_EQ(CHILD_ID, window.GetFocusedControlID());
+  EXPECT_EQ(1, childActions);
+  EXPECT_TRUE(*parentOffered);
 }
 
 TEST(TestGUIWindowOnAction, RecoversFocusToTheConfiguredDefaultControl)

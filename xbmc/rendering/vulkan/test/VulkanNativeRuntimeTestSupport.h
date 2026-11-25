@@ -761,6 +761,12 @@ public:
         manager.m_rendererExecutionGeneration);
   }
 
+  //! The next ordinary render of the same current frame collects producer facts again.
+  static void CollectOutputPreparationProducerSnapshotsForCurrentFrame(CRenderManager& manager)
+  {
+    manager.CollectOutputPreparationProducerSnapshotsAfterRender(manager.GetCurrentPresentation());
+  }
+
   static void PrepareCurrentOutputTargetBeforePresentationAdmission(CRenderManager& manager)
   {
     manager.PrepareQualifiedOutputTargetBeforePresentationAdmission(

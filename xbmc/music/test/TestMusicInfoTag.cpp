@@ -17,6 +17,11 @@
 
 namespace
 {
+std::string Compact(const TiXmlNode* node)
+{
+  return XMLUtils::NodeStringSerialization(node, XMLUtils::SerializationFormat::COMPACT);
+}
+
 template<typename T>
 void CheckNfoVersion(T& details, const char* root)
 {
@@ -35,7 +40,9 @@ void CheckNfoVersion(T& details, const char* root)
   ASSERT_TRUE(reloaded.Save(&container, root, "/music/"));
   EXPECT_EQ(nullptr, container.Attribute("version"));
   EXPECT_TRUE(
-      XMLUtils::AreNodesSerializationsEqual(saved.RootElement(), container.FirstChildElement()));
+      XMLUtils::AreNodesSerializationsEqual(saved.RootElement(), container.FirstChildElement()))
+      << "saved=" << Compact(saved.RootElement())
+      << "\nreloaded=" << Compact(container.FirstChildElement());
 
   saved.RootElement()->RemoveAttribute("version");
   T unversioned;
@@ -44,7 +51,9 @@ void CheckNfoVersion(T& details, const char* root)
   ASSERT_TRUE(unversioned.Save(&unrelated, "details", "/music/"));
   EXPECT_EQ(nullptr, unrelated.RootElement()->Attribute("version"));
   unrelated.RootElement()->SetValue(root);
-  EXPECT_TRUE(XMLUtils::AreNodesSerializationsEqual(saved.RootElement(), unrelated.RootElement()));
+  EXPECT_TRUE(XMLUtils::AreNodesSerializationsEqual(saved.RootElement(), unrelated.RootElement()))
+      << "saved=" << Compact(saved.RootElement())
+      << "\nunversioned=" << Compact(unrelated.RootElement());
 }
 } // namespace
 
