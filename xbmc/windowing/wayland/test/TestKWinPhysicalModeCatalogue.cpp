@@ -3,17 +3,19 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-#include "windowing/wayland/KWinNativeProxyRevalidation.h"
 #include "windowing/wayland/KWinManualModeRequest.h"
-#include "windowing/wayland/KWinOutputTransactionCallbackOwner.h"
-#include "windowing/wayland/KWinPhysicalModeCatalogue.h"
+#include "windowing/wayland/KWinNativeProxyRevalidation.h"
 #include "windowing/wayland/KWinOutputPolicyProjection.h"
+#include "windowing/wayland/KWinOutputTransactionCallbackOwner.h"
+#include "windowing/wayland/KWinPhysicalDisplayAdaptation.h"
+#include "windowing/wayland/KWinPhysicalModeCatalogue.h"
 
 #include <algorithm>
 
 #include <gtest/gtest.h>
 
 using namespace KODI::WINDOWING::WAYLAND;
+using namespace KODI::WINDOWING;
 
 namespace
 {
@@ -46,6 +48,89 @@ KWinSelectedOutputEvidence MakeSelection(const std::string& connector,
                                          std::uint32_t outputGlobal = 42)
 {
   return {connector, 3840, 2160, 144000, selectedGeneration, true, surfaceGeneration, outputGlobal};
+}
+
+struct SharedSnapshotFixture
+{
+  CKWinOutputObservationResolver resolver;
+  CKWinPhysicalModeCataloguePublisher cataloguePublisher;
+  KWinOutputDeviceEvidence device{MakeDevice("HDMI-A-1", 3, 5)};
+  KWinSelectedOutputEvidence selection{MakeSelection("HDMI-A-1")};
+  KWinSelectedOutputObservation observation;
+
+  SharedSnapshotFixture()
+  {
+    device.replicationSourceKnown = true;
+    device.completedAt = std::chrono::steady_clock::now();
+    observation = resolver.Resolve(selection, {device});
+    (void)cataloguePublisher.Update(observation);
+  }
+
+  [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot> Snapshot() const
+  {
+    if (!cataloguePublisher.Get())
+      return std::nullopt;
+    return BuildKWinPhysicalDisplaySnapshot(*cataloguePublisher.Get(), observation,
+                                            {true, true, true, true, true}, 13);
+  }
+};
+
+PhysicalDisplayModeIntent MakePlaybackIntent(
+    const QualifiedPhysicalDisplaySnapshot& snapshot,
+    DisplayModeRequestIdentity identity,
+    const QualifiedPhysicalDisplayMode& target,
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() +
+                                                     std::chrono::seconds{5})
+{
+  return {identity,
+          DisplayModeRequestOrigin::PLAYBACK_POLICY,
+          DisplayModeRequestPurpose::PLAYBACK_ADAPTATION,
+          PlaybackSessionIdentity{9},
+          snapshot.inventory.association,
+          target,
+          deadline,
+          PlaybackContentRevision{4},
+          DisplayAdaptationPolicyRevision{6}};
+}
+
+KWinManualModeRequest MakeManualRequest(const KWinQualifiedPhysicalModeCatalogue& catalogue,
+                                        std::uint64_t sequence,
+                                        const KWinQualifiedPhysicalMode& mode)
+{
+  return {sequence,
+          catalogue.presentationSurfaceGeneration,
+          catalogue.waylandOutputGlobal,
+          catalogue.catalogueGeneration,
+          catalogue.uuid,
+          catalogue.edidDigest,
+          catalogue.deviceLifetime,
+          mode.nativeModeIdentity,
+          mode.width,
+          mode.height,
+          mode.refreshMilliHz};
+}
+
+PhysicalDisplayTransactionIdentity MakeSharedTransaction(const DisplayModeRequestIdentity& request,
+                                                         std::uint64_t transactionSequence)
+{
+  return {BackendScopedDisplayIdentity{"kwin-native-configuration-owner", "singleton"}, 13,
+          transactionSequence, request};
+}
+
+PhysicalDisplayBackendCapabilities MakeAdaptationCapabilities()
+{
+  return {true, true, true, true, true};
+}
+
+KWinDisplayAdaptationAvailability MakeAvailability(bool manual = true, bool internal = true)
+{
+  KWinDisplayAdaptationAvailability availability;
+  availability.capabilities = MakeAdaptationCapabilities();
+  availability.physicalOutputAvailable = true;
+  availability.currentModeExecutable = true;
+  availability.manualRequestPermitted = manual;
+  availability.internalRequestPermitted = internal;
+  return availability;
 }
 
 } // namespace
@@ -456,6 +541,7 @@ KWinTransactionOutput MakeTransactionOutput(std::uint64_t generation,
   output.width = width;
   output.height = height;
   output.refreshMilliHz = refresh;
+  output.observedAt = std::chrono::steady_clock::now();
   return output;
 }
 
@@ -539,6 +625,26 @@ TEST(TestKWinManualModeRequest, ParsesExactRequestAndKeepsActuationExplicitlyGat
   EXPECT_FALSE(KWinRequestSequenceIsNew(*request, 17));
 }
 
+TEST(TestKWinManualModeRequest, InternalPermissionRequiresBothOptInGates)
+{
+  EXPECT_FALSE(KWinPhysicalModeRequestPermissionEnabled(
+      DisplayModeRequestOrigin::PLAYBACK_POLICY, false, "QUALIFIED_INTERNAL_REQUESTS"));
+  EXPECT_FALSE(KWinPhysicalModeRequestPermissionEnabled(
+      DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION, true, nullptr));
+  EXPECT_FALSE(KWinPhysicalModeRequestPermissionEnabled(
+      DisplayModeRequestOrigin::PLAYBACK_POLICY, true, "1"));
+  EXPECT_TRUE(KWinPhysicalModeRequestPermissionEnabled(
+      DisplayModeRequestOrigin::PLAYBACK_POLICY, true, "QUALIFIED_INTERNAL_REQUESTS"));
+  EXPECT_TRUE(KWinPhysicalModeRequestPermissionEnabled(
+      DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION, true,
+      "QUALIFIED_INTERNAL_REQUESTS"));
+  EXPECT_TRUE(KWinPhysicalModeRequestPermissionEnabled(
+      DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL, true, nullptr));
+  EXPECT_FALSE(KWinPhysicalModeRequestPermissionEnabled(
+      DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL, false,
+      "QUALIFIED_INTERNAL_REQUESTS"));
+}
+
 TEST(TestKWinManualModeRequest, RequiresExactAuthorityAndNativeModeFacts)
 {
   const auto request = ParseKWinManualModeRequest(
@@ -611,11 +717,65 @@ TEST(TestKWinManualModeTransaction, AckAndPhysicalConfirmationAreSeparate)
   EXPECT_EQ(owner.Phase(), KWinTransactionPhase::SUBMITTED);
   EXPECT_TRUE(callbacks.applied());
   EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+  EXPECT_FALSE(owner.VerifiedObservation(17));
   EXPECT_FALSE(callbacks.applied());
   EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
 
-  EXPECT_TRUE(owner.Observe(17, MakeTransactionOutput(6, 2, 4096, 2160, 60000)));
+  const auto exact = MakeTransactionOutput(6, 2, 4096, 2160, 60000);
+  EXPECT_TRUE(owner.Observe(17, exact));
   EXPECT_EQ(owner.Phase(), KWinTransactionPhase::VERIFIED);
+  const auto witness = owner.VerifiedObservation(17);
+  ASSERT_TRUE(witness);
+  EXPECT_EQ(witness->deviceGeneration, exact.deviceGeneration);
+  EXPECT_EQ(witness->currentModeIdentity, exact.currentModeIdentity);
+  EXPECT_EQ(witness->observedAt, exact.observedAt);
+}
+
+TEST(TestKWinManualModeTransaction, AppliedCallbackPublishesExactCachedVerificationWitness)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = MakeTransactionOutput(5, 1, 3840, 2160, 144000);
+  const auto completedBeforeAck = MakeTransactionOutput(6, 2, 4096, 2160, 60000);
+  ASSERT_TRUE(owner.Begin(18, baseline, MakeModeIntent(2, 4096, 2160, 60000)));
+  ASSERT_TRUE(owner.MarkSubmitted(18));
+  EXPECT_FALSE(owner.Observe(18, completedBeforeAck));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::SUBMITTED);
+  const auto callbacks = owner.MakeCallbacks(18);
+  ASSERT_TRUE(callbacks.applied());
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::VERIFIED);
+  const auto witness = owner.VerifiedObservation(18);
+  ASSERT_TRUE(witness);
+  EXPECT_EQ(witness->deviceGeneration, completedBeforeAck.deviceGeneration);
+  EXPECT_EQ(witness->publicationGeneration, completedBeforeAck.publicationGeneration);
+  EXPECT_EQ(witness->currentModeIdentity, completedBeforeAck.currentModeIdentity);
+  EXPECT_EQ(witness->observedAt, completedBeforeAck.observedAt);
+}
+
+TEST(TestKWinManualModeTransaction, PreAckMismatchReplayDoesNotBecomePostAckFailure)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = MakeTransactionOutput(5, 1, 3840, 2160, 144000);
+  ASSERT_TRUE(owner.Begin(19, baseline, MakeModeIntent(2, 4096, 2160, 60000)));
+  ASSERT_TRUE(owner.MarkSubmitted(19));
+  auto firstMismatch = MakeTransactionOutput(6, 3, 3840, 2160, 144000);
+  EXPECT_FALSE(owner.Observe(19, firstMismatch));
+  const auto callbacks = owner.MakeCallbacks(19);
+  ASSERT_TRUE(callbacks.applied());
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+
+  EXPECT_FALSE(owner.Observe(19, firstMismatch));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+
+  auto completedBeforeAckButReadLater =
+      MakeTransactionOutput(7, 3, 3840, 2160, 144000);
+  completedBeforeAckButReadLater.observedAt = std::chrono::steady_clock::now() -
+                                               std::chrono::seconds{1};
+  EXPECT_FALSE(owner.Observe(19, completedBeforeAckButReadLater));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+
+  const auto newPostAckMismatch = MakeTransactionOutput(8, 3, 3840, 2160, 144000);
+  EXPECT_FALSE(owner.Observe(19, newPostAckMismatch));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::FAILED);
 }
 
 TEST(TestKWinManualModeTransaction, TimeoutAndSupersessionKeepLateOutcomeReconciliable)
@@ -686,4 +846,597 @@ TEST(TestKWinManualModeTransaction, OnlyUnsubmittedPreparationCanBeCancelledLoca
   EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
   EXPECT_TRUE(owner.Observe(42, MakeTransactionOutput(6, 2, 4096, 2160, 60000)));
   EXPECT_EQ(owner.Phase(), KWinTransactionPhase::VERIFIED);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, SnapshotProjectsExactInventoryAndCurrentObservation)
+{
+  SharedSnapshotFixture fixture;
+  ASSERT_EQ(fixture.observation.status, KWinOutputObservationStatus::CURRENT);
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->IsStructurallyValid());
+  ASSERT_EQ(snapshot->inventory.modes.size(), 3u);
+
+  const auto& association = snapshot->inventory.association;
+  EXPECT_EQ(
+      association.output.stablePhysicalIdentity,
+      (std::optional{BackendScopedDisplayIdentity{"kwin-physical-display", "uuid-3:edid-3"}}));
+  EXPECT_EQ(association.output.backendOutputIdentity,
+            (BackendScopedDisplayIdentity{"kwin-wayland-output", "42"}));
+  EXPECT_EQ(association.output.outputLifetime, 3u);
+  EXPECT_EQ(association.presentationSurfaceIdentity,
+            (BackendScopedDisplayIdentity{"wayland-presentation-surface", "7"}));
+  EXPECT_EQ(snapshot->inventory.modes[1].nativeModeIdentity,
+            (BackendScopedDisplayIdentity{"kwin-native-mode:3", "2"}));
+  EXPECT_EQ(snapshot->inventory.modes[1].mode.refreshMilliHz, 23976);
+  EXPECT_EQ(snapshot->inventory.modes[2].mode.refreshMilliHz, 24000);
+  EXPECT_FALSE(snapshot->inventory.modes[0].mode.current);
+  ASSERT_TRUE(snapshot->currentObservation);
+  EXPECT_EQ(snapshot->currentObservation->currentNativeModeIdentity,
+            (std::optional{BackendScopedDisplayIdentity{"kwin-native-mode:3", "1"}}));
+  EXPECT_TRUE(snapshot->currentObservation->currentMode->current);
+  EXPECT_TRUE(snapshot->HasFreshCurrentMode(std::chrono::steady_clock::now(),
+                                            KWIN_MAX_PHYSICAL_OBSERVATION_AGE));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, CurrentModeRefreshDoesNotReplaceSupportedInventory)
+{
+  SharedSnapshotFixture fixture;
+  const auto original = fixture.Snapshot();
+  ASSERT_TRUE(original);
+  const auto originalCatalogue = original->inventory.catalogue;
+
+  fixture.device.completedGeneration = 6;
+  fixture.device.currentModeIdentity = 2;
+  fixture.device.refreshMilliHz = 23976;
+  fixture.device.completedAt = std::chrono::steady_clock::now();
+  fixture.selection.refreshMilliHz = 23976;
+  fixture.observation = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  EXPECT_EQ(fixture.cataloguePublisher.Update(fixture.observation),
+            KWinPhysicalModeCatalogueUpdate::UNCHANGED);
+
+  const auto refreshed = fixture.Snapshot();
+  ASSERT_TRUE(refreshed);
+  EXPECT_EQ(refreshed->inventory.catalogue, originalCatalogue);
+  EXPECT_EQ(refreshed->inventory.modes.size(), original->inventory.modes.size());
+  EXPECT_FALSE(refreshed->inventory.modes[0].mode.current);
+  EXPECT_EQ(refreshed->currentObservation->currentNativeModeIdentity,
+            (std::optional{BackendScopedDisplayIdentity{"kwin-native-mode:3", "2"}}));
+  EXPECT_EQ(refreshed->currentObservation->currentMode->refreshMilliHz, 23976);
+  EXPECT_TRUE(refreshed->HasFreshCurrentMode(std::chrono::steady_clock::now(),
+                                             KWIN_MAX_PHYSICAL_OBSERVATION_AGE));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, SnapshotRejectsStaleOrMismatchedSourceGenerations)
+{
+  SharedSnapshotFixture fixture;
+  ASSERT_TRUE(fixture.Snapshot());
+
+  auto staleSelection = fixture.observation;
+  ++staleSelection.selectedOutputGeneration;
+  EXPECT_FALSE(BuildKWinPhysicalDisplaySnapshot(*fixture.cataloguePublisher.Get(), staleSelection,
+                                                MakeAdaptationCapabilities(), 13));
+
+  auto stalePublication = fixture.observation;
+  ++stalePublication.publicationGeneration;
+  EXPECT_FALSE(BuildKWinPhysicalDisplaySnapshot(*fixture.cataloguePublisher.Get(), stalePublication,
+                                                MakeAdaptationCapabilities(), 13));
+
+  auto staleDevice = fixture.observation;
+  ++staleDevice.device->completedGeneration;
+  EXPECT_FALSE(BuildKWinPhysicalDisplaySnapshot(*fixture.cataloguePublisher.Get(), staleDevice,
+                                                MakeAdaptationCapabilities(), 13));
+
+  auto unavailable = fixture.observation;
+  unavailable.status = KWinOutputObservationStatus::UNAVAILABLE;
+  EXPECT_FALSE(BuildKWinPhysicalDisplaySnapshot(*fixture.cataloguePublisher.Get(), unavailable,
+                                                MakeAdaptationCapabilities(), 13));
+
+  auto staleCatalogue = *fixture.cataloguePublisher.Get();
+  ++staleCatalogue.selectedOutputGeneration;
+  EXPECT_FALSE(BuildKWinPhysicalDisplaySnapshot(staleCatalogue, fixture.observation,
+                                                MakeAdaptationCapabilities(), 13));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, CompletedObservationMustMatchStablePhysicalIdentity)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  const auto completed =
+      BuildKWinCompletedPhysicalObservation(snapshot->inventory.association, fixture.device);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->currentNativeModeIdentity,
+            (std::optional{BackendScopedDisplayIdentity{"kwin-native-mode:3", "1"}}));
+
+  auto otherDevice = fixture.device;
+  otherDevice.edidDigest = "different-edid";
+  EXPECT_FALSE(BuildKWinCompletedPhysicalObservation(snapshot->inventory.association, otherDevice));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, VerifiedReconcilerWitnessPreservesExactObservationFacts)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  auto witness = MakeTransactionOutput(9, 2, 4096, 2160, 60000);
+  witness.identity.uuid = fixture.device.uuid;
+  witness.identity.edidDigest = fixture.device.edidDigest;
+  const auto observation =
+      BuildKWinVerifiedPhysicalObservation(snapshot->inventory.association, witness);
+  ASSERT_TRUE(observation);
+  EXPECT_EQ(observation->identity.publisher,
+            (BackendScopedDisplayIdentity{"kwin-output-device-done", "3"}));
+  EXPECT_EQ(observation->identity.generation, witness.deviceGeneration);
+  EXPECT_EQ(observation->currentMode->pixelExtent, (CSizeInt{4096, 2160}));
+  EXPECT_EQ(observation->currentMode->refreshMilliHz, witness.refreshMilliHz);
+  EXPECT_EQ(observation->currentNativeModeIdentity,
+            std::optional{KWinNativeModeContractIdentity(3, witness.currentModeIdentity)});
+  EXPECT_EQ(observation->observedAt, witness.observedAt);
+
+  auto wrongOutput = snapshot->inventory.association;
+  wrongOutput.output.outputLifetime++;
+  EXPECT_FALSE(BuildKWinVerifiedPhysicalObservation(wrongOutput, witness));
+  auto incomplete = witness;
+  incomplete.observedAt = {};
+  EXPECT_FALSE(BuildKWinVerifiedPhysicalObservation(snapshot->inventory.association, incomplete));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, ManualAndInternalRequestsProjectToSameNativeBoundary)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  const auto& catalogue = *fixture.cataloguePublisher.Get();
+  const auto manual = MakeManualRequest(catalogue, 21, catalogue.modes[1]);
+  const DisplayModeRequestIdentity manualIdentity{13, manual.requestSequence};
+  const auto manualIntent = BuildManualPhysicalModeIntent(
+      manual, manualIdentity, std::chrono::steady_clock::now() + std::chrono::seconds{5}, catalogue,
+      fixture.observation, *snapshot);
+  ASSERT_TRUE(manualIntent);
+  const auto fromManual =
+      ProjectKWinIntentToNativeRequest(*manualIntent, *snapshot, catalogue, fixture.observation);
+  ASSERT_TRUE(fromManual);
+  EXPECT_EQ(*fromManual, manual);
+
+  const DisplayModeRequestIdentity internalIdentity{91, 4};
+  const auto internalIntent =
+      MakePlaybackIntent(*snapshot, internalIdentity, snapshot->inventory.modes[1]);
+  const auto fromInternal =
+      ProjectKWinIntentToNativeRequest(internalIntent, *snapshot, catalogue, fixture.observation);
+  ASSERT_TRUE(fromInternal);
+  EXPECT_EQ(fromInternal->presentationSurfaceGeneration, fromManual->presentationSurfaceGeneration);
+  EXPECT_EQ(fromInternal->waylandOutputGlobal, fromManual->waylandOutputGlobal);
+  EXPECT_EQ(fromInternal->catalogueGeneration, fromManual->catalogueGeneration);
+  EXPECT_EQ(fromInternal->deviceLifetime, fromManual->deviceLifetime);
+  EXPECT_EQ(fromInternal->nativeModeIdentity, fromManual->nativeModeIdentity);
+  EXPECT_EQ(fromInternal->width, fromManual->width);
+  EXPECT_EQ(fromInternal->height, fromManual->height);
+  EXPECT_EQ(fromInternal->refreshMilliHz, fromManual->refreshMilliHz);
+  EXPECT_NE(fromInternal->requestSequence, fromManual->requestSequence);
+
+  const KWinQualifiedPhysicalMode* manualTarget = nullptr;
+  const KWinQualifiedPhysicalMode* internalTarget = nullptr;
+  EXPECT_EQ(
+      ValidateKWinManualModeRequest(*fromManual, true, catalogue, {fixture.device}, manualTarget),
+      KWinManualModeRequestStatus::ACCEPT);
+  EXPECT_EQ(ValidateKWinManualModeRequest(*fromInternal, true, catalogue, {fixture.device},
+                                          internalTarget),
+            KWinManualModeRequestStatus::ACCEPT);
+  ASSERT_NE(manualTarget, nullptr);
+  ASSERT_NE(internalTarget, nullptr);
+  EXPECT_EQ(manualTarget->nativeModeIdentity, internalTarget->nativeModeIdentity);
+  EXPECT_EQ(manualTarget->width, internalTarget->width);
+  EXPECT_EQ(manualTarget->height, internalTarget->height);
+  EXPECT_EQ(manualTarget->refreshMilliHz, internalTarget->refreshMilliHz);
+
+  auto staleIntent = internalIntent;
+  staleIntent.output.presentationSurfaceIdentity.value = "stale-surface";
+  EXPECT_FALSE(
+      ProjectKWinIntentToNativeRequest(staleIntent, *snapshot, catalogue, fixture.observation));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, ManualBindingPreservesOriginDeadlineAndExactNativeMode)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  const auto& catalogue = *fixture.cataloguePublisher.Get();
+  const auto request = MakeManualRequest(catalogue, 22, catalogue.modes[1]);
+  const DisplayModeRequestIdentity identity{13, request.requestSequence};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+  ASSERT_EQ(adapter.PublishManual(request, identity, deadline), KWinIntentPublishResult::ACCEPTED);
+  const auto exact = BuildManualPhysicalModeIntent(request, identity, deadline, catalogue,
+                                                   fixture.observation, *snapshot);
+  ASSERT_TRUE(exact);
+  EXPECT_TRUE(adapter.SetPendingIntent(identity, *exact));
+  const auto pending = adapter.Pending();
+  ASSERT_TRUE(pending);
+  EXPECT_TRUE(pending->manualIngress);
+  EXPECT_EQ(pending->origin, DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL);
+  EXPECT_TRUE(pending->IsValid());
+  ASSERT_TRUE(pending->intent);
+  EXPECT_EQ(pending->intent->origin, DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL);
+  EXPECT_EQ(pending->deadline, deadline);
+  EXPECT_EQ(pending->intent->target.nativeModeIdentity, exact->target.nativeModeIdentity);
+
+  auto alteredTarget = *exact;
+  alteredTarget.target = snapshot->inventory.modes[0];
+  EXPECT_FALSE(adapter.SetPendingIntent(identity, alteredTarget));
+  auto alteredDeadline = *exact;
+  alteredDeadline.admissionDeadline += std::chrono::seconds{1};
+  EXPECT_FALSE(adapter.SetPendingIntent(identity, alteredDeadline));
+  auto wrongOrigin = *exact;
+  wrongOrigin.origin = DisplayModeRequestOrigin::PLAYBACK_POLICY;
+  wrongOrigin.purpose = DisplayModeRequestPurpose::PLAYBACK_ADAPTATION;
+  wrongOrigin.session = PlaybackSessionIdentity{9};
+  wrongOrigin.contentRevision = PlaybackContentRevision{4};
+  wrongOrigin.policyRevision = DisplayAdaptationPolicyRevision{6};
+  EXPECT_FALSE(adapter.SetPendingIntent(identity, wrongOrigin));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, ConvertedManualRequestRetainsPriorityAcrossDeferredOwnerPass)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  const auto& catalogue = *fixture.cataloguePublisher.Get();
+  const auto request = MakeManualRequest(catalogue, 23, catalogue.modes[1]);
+  const DisplayModeRequestIdentity manualIdentity{13, request.requestSequence};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+  ASSERT_EQ(adapter.PublishManual(request, manualIdentity, deadline),
+            KWinIntentPublishResult::ACCEPTED);
+  const auto intent = BuildManualPhysicalModeIntent(request, manualIdentity, deadline, catalogue,
+                                                     fixture.observation, *snapshot);
+  ASSERT_TRUE(intent);
+  ASSERT_TRUE(adapter.SetPendingIntent(manualIdentity, *intent));
+
+  const DisplayModeRequestIdentity internalIdentity{90, 1};
+  EXPECT_EQ(adapter.PublishIntent(MakePlaybackIntent(*snapshot, internalIdentity,
+                                                     snapshot->inventory.modes[2])),
+            KWinIntentPublishResult::LOWER_PRIORITY);
+  ASSERT_TRUE(adapter.Pending());
+  EXPECT_EQ(adapter.Pending()->origin, DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL);
+
+  // Model the owner pass that cannot proceed until its exact presentation authority is available.
+  const auto ownerPass = [&](bool presentationAuthorityReady)
+  {
+    if (!presentationAuthorityReady)
+      return KWinPendingSubmissionResult::BUSY;
+    return adapter.BeginNativePreparation(manualIdentity, std::chrono::steady_clock::now());
+  };
+  EXPECT_EQ(ownerPass(false), KWinPendingSubmissionResult::BUSY);
+  EXPECT_EQ(adapter.Pending()->identity, manualIdentity);
+  EXPECT_EQ(ownerPass(true), KWinPendingSubmissionResult::CLAIMED);
+  const auto preparing = adapter.Pending();
+  EXPECT_FALSE(preparing);
+  EXPECT_EQ(adapter.RequestOrigin(manualIdentity),
+            std::optional{DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL});
+
+  const auto transaction = MakeSharedTransaction(manualIdentity, 14);
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = manualIdentity;
+  outcome.origin = DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PREPARED;
+  outcome.transaction = transaction;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::SUBMITTED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  EXPECT_EQ(adapter.Outcome(manualIdentity)->origin,
+            DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL);
+  EXPECT_TRUE(adapter.FinishNativeSubmission(manualIdentity));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, RequestArbitrationPrioritisesManualAndBoundsPendingState)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  const DisplayModeRequestIdentity internalOne{90, 1};
+  const DisplayModeRequestIdentity internalTwo{90, 2};
+  auto first = MakePlaybackIntent(*snapshot, internalOne, snapshot->inventory.modes[1]);
+  ASSERT_EQ(adapter.PublishIntent(first), KWinIntentPublishResult::ACCEPTED);
+
+  const auto manual = MakeManualRequest(*fixture.cataloguePublisher.Get(), 8,
+                                        fixture.cataloguePublisher.Get()->modes[1]);
+  const DisplayModeRequestIdentity manualIdentity{13, 8};
+  const auto manualResult = adapter.PublishManual(
+      manual, manualIdentity, std::chrono::steady_clock::now() + std::chrono::seconds{5});
+  EXPECT_EQ(manualResult, KWinIntentPublishResult::SUPERSEDED_PENDING);
+  ASSERT_TRUE(adapter.Pending());
+  EXPECT_EQ(adapter.Pending()->identity, manualIdentity);
+  ASSERT_TRUE(adapter.Outcome(internalOne));
+  EXPECT_EQ(adapter.Outcome(internalOne)->outcome,
+            PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION);
+
+  auto second = MakePlaybackIntent(*snapshot, internalTwo, snapshot->inventory.modes[1]);
+  EXPECT_EQ(adapter.PublishIntent(second), KWinIntentPublishResult::LOWER_PRIORITY);
+  EXPECT_EQ(adapter.Pending()->identity, manualIdentity);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, NewIntentDuringPreparationCancelsOnlyBeforeSubmission)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  const DisplayModeRequestIdentity firstIdentity{90, 11};
+  const DisplayModeRequestIdentity nextIdentity{90, 12};
+  ASSERT_EQ(adapter.PublishIntent(
+                MakePlaybackIntent(*snapshot, firstIdentity, snapshot->inventory.modes[1])),
+            KWinIntentPublishResult::ACCEPTED);
+  ASSERT_EQ(adapter.BeginNativePreparation(firstIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+
+  ASSERT_EQ(adapter.PublishIntent(
+                MakePlaybackIntent(*snapshot, nextIdentity, snapshot->inventory.modes[2])),
+            KWinIntentPublishResult::ACCEPTED);
+  EXPECT_EQ(adapter.CommitNativeSubmission(firstIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::SUPERSEDED);
+  EXPECT_EQ(
+      adapter.ClassifyUnsubmitted(firstIdentity, std::chrono::steady_clock::now(),
+                                  PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION),
+      PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION);
+  EXPECT_TRUE(adapter.FinishNativeSubmission(firstIdentity));
+  EXPECT_EQ(adapter.Pending()->identity, nextIdentity);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, SubmittedRequestSurvivesNewerPendingIntent)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  const DisplayModeRequestIdentity request{90, 21};
+  const DisplayModeRequestIdentity nextRequest{90, 22};
+  ASSERT_EQ(
+      adapter.PublishIntent(MakePlaybackIntent(*snapshot, request, snapshot->inventory.modes[1])),
+      KWinIntentPublishResult::ACCEPTED);
+  ASSERT_EQ(adapter.BeginNativePreparation(request, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+  ASSERT_EQ(adapter.CommitNativeSubmission(request, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+
+  const auto transaction = MakeSharedTransaction(request, 5);
+  PhysicalDisplayTransactionOutcome prepared;
+  prepared.request = request;
+  prepared.outcome = PhysicalDisplayTransactionOutcomeKind::PREPARED;
+  prepared.transaction = transaction;
+  prepared.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  ASSERT_TRUE(adapter.PublishOutcome(prepared));
+  prepared.outcome = PhysicalDisplayTransactionOutcomeKind::SUBMITTED;
+  ASSERT_TRUE(adapter.PublishOutcome(prepared));
+  ASSERT_TRUE(adapter.FinishNativeSubmission(request));
+
+  ASSERT_EQ(adapter.PublishIntent(
+                MakePlaybackIntent(*snapshot, nextRequest, snapshot->inventory.modes[2])),
+            KWinIntentPublishResult::ACCEPTED);
+  ASSERT_TRUE(adapter.Outcome(request));
+  EXPECT_EQ(adapter.Outcome(request)->outcome, PhysicalDisplayTransactionOutcomeKind::SUBMITTED);
+  EXPECT_EQ(adapter.Outcome(request)->transaction, std::optional{transaction});
+  EXPECT_FALSE(adapter.Outcome(request)->CanStartAnotherNativeTransaction());
+  EXPECT_EQ(adapter.Pending()->identity, nextRequest);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, VerificationAndNativeReleaseRemainSeparate)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  const DisplayModeRequestIdentity request{90, 31};
+  ASSERT_EQ(
+      adapter.PublishIntent(MakePlaybackIntent(*snapshot, request, snapshot->inventory.modes[0])),
+      KWinIntentPublishResult::ACCEPTED);
+  const auto transaction = MakeSharedTransaction(request, 7);
+
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = request;
+  outcome.transaction = transaction;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::SUBMITTED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::ACKNOWLEDGED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+  outcome.verifiedPhysicalState = *snapshot->currentObservation;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+
+  auto observed = adapter.Outcome(request);
+  ASSERT_TRUE(observed);
+  EXPECT_TRUE(observed->IsPhysicallyVerified());
+  EXPECT_TRUE(observed->HasOutstandingNativeConfiguration());
+  EXPECT_FALSE(observed->CanStartAnotherNativeTransaction());
+  EXPECT_FALSE(adapter.ConsumeTerminalOutcome(request));
+
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  observed = adapter.Outcome(request);
+  ASSERT_TRUE(observed);
+  EXPECT_TRUE(observed->CanStartAnotherNativeTransaction());
+  EXPECT_EQ(observed->nativeConfiguration, NativeConfigurationReleaseState::RELEASED);
+  const auto consumed = adapter.ConsumeTerminalOutcome(request);
+  ASSERT_TRUE(consumed);
+  EXPECT_EQ(consumed->outcome, PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED);
+  EXPECT_EQ(consumed->nativeConfiguration, NativeConfigurationReleaseState::RELEASED);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, UncertainSubmissionIsRetainedUntilExactResolution)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  const DisplayModeRequestIdentity request{90, 41};
+  ASSERT_EQ(
+      adapter.PublishIntent(MakePlaybackIntent(*snapshot, request, snapshot->inventory.modes[0])),
+      KWinIntentPublishResult::ACCEPTED);
+  const auto transaction = MakeSharedTransaction(request, 8);
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = request;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION;
+  outcome.transaction = transaction;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  EXPECT_FALSE(adapter.ConsumeTerminalOutcome(request));
+
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED;
+  outcome.resolutionEvidence = PhysicalDisplayResolutionEvidence{
+      PhysicalDisplayResolutionEvidenceKind::NATIVE_FAILURE_CALLBACK, transaction, std::nullopt};
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  EXPECT_FALSE(adapter.Outcome(request)->CanStartAnotherNativeTransaction());
+  EXPECT_FALSE(adapter.ConsumeTerminalOutcome(request));
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  EXPECT_TRUE(adapter.Outcome(request)->CanStartAnotherNativeTransaction());
+  const auto consumed = adapter.ConsumeTerminalOutcome(request);
+  ASSERT_TRUE(consumed);
+  EXPECT_EQ(consumed->outcome,
+            PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, ManualTerminalOutcomesRetireWithinBoundedCapacity)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  const auto& catalogue = *fixture.cataloguePublisher.Get();
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  for (std::uint64_t sequence = 1; sequence <= 40; ++sequence)
+  {
+    const auto request = MakeManualRequest(catalogue, sequence, catalogue.modes[1]);
+    const DisplayModeRequestIdentity identity{13, sequence};
+    ASSERT_EQ(adapter.PublishManual(request, identity,
+                                    std::chrono::steady_clock::now() + std::chrono::seconds{5}),
+              KWinIntentPublishResult::ACCEPTED);
+    auto outcome = adapter.Outcome(identity);
+    ASSERT_TRUE(outcome);
+    outcome->outcome = PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION;
+    outcome->origin = DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
+    ASSERT_TRUE(adapter.PublishOutcome(*outcome));
+    ASSERT_TRUE(adapter.ClearPending(identity));
+  }
+
+  EXPECT_EQ(CKWinPhysicalDisplayAdaptation::MAX_RETAINED_OUTCOMES, 32u);
+  EXPECT_FALSE(adapter.Outcome(DisplayModeRequestIdentity{13, 1}));
+  EXPECT_FALSE(adapter.Outcome(DisplayModeRequestIdentity{13, 8}));
+  EXPECT_TRUE(adapter.Outcome(DisplayModeRequestIdentity{13, 9}));
+  EXPECT_TRUE(adapter.Outcome(DisplayModeRequestIdentity{13, 40}));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, CapacityPressureNeverEvictsOwnedNativeObligations)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  const auto& catalogue = *fixture.cataloguePublisher.Get();
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  for (std::uint64_t sequence = 1; sequence <= 32; ++sequence)
+  {
+    const DisplayModeRequestIdentity request{300, sequence};
+    PhysicalDisplayTransactionOutcome outcome;
+    outcome.request = request;
+    outcome.transaction = MakeSharedTransaction(request, sequence);
+    outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+    if (sequence <= 8)
+      outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PREPARED;
+    else if (sequence <= 16)
+      outcome.outcome = PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION;
+    else if (sequence <= 24)
+    {
+      outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+      outcome.verifiedPhysicalState = *snapshot->currentObservation;
+    }
+    else
+    {
+      outcome.outcome = PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED;
+      outcome.resolutionEvidence = PhysicalDisplayResolutionEvidence{
+          PhysicalDisplayResolutionEvidenceKind::NATIVE_FAILURE_CALLBACK,
+          *outcome.transaction, std::nullopt};
+    }
+    ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  }
+
+  const auto manual = MakeManualRequest(catalogue, 1, catalogue.modes[1]);
+  EXPECT_EQ(adapter.PublishManual(manual, DisplayModeRequestIdentity{13, 1},
+                                  std::chrono::steady_clock::now() + std::chrono::seconds{5}),
+            KWinIntentPublishResult::RESULT_CAPACITY);
+  for (std::uint64_t sequence = 1; sequence <= 32; ++sequence)
+  {
+    const auto retained = adapter.Outcome(DisplayModeRequestIdentity{300, sequence});
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->nativeConfiguration, NativeConfigurationReleaseState::OWNED);
+  }
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, RequestIdentityAndTransactionIdentityRemainImmutable)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  const auto& catalogue = *fixture.cataloguePublisher.Get();
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  const DisplayModeRequestIdentity request{90, 71};
+  ASSERT_EQ(adapter.PublishIntent(
+                MakePlaybackIntent(*snapshot, request, snapshot->inventory.modes[1])),
+            KWinIntentPublishResult::ACCEPTED);
+  const auto transaction = MakeSharedTransaction(request, 11);
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = request;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::SUBMITTED;
+  outcome.transaction = transaction;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+
+  auto changedTransaction = outcome;
+  changedTransaction.transaction = MakeSharedTransaction(request, 12);
+  EXPECT_FALSE(adapter.PublishOutcome(changedTransaction));
+  auto changedOrigin = outcome;
+  changedOrigin.origin = DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION;
+  EXPECT_FALSE(adapter.PublishOutcome(changedOrigin));
+
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED;
+  outcome.resolutionEvidence = PhysicalDisplayResolutionEvidence{
+      PhysicalDisplayResolutionEvidenceKind::NATIVE_FAILURE_CALLBACK, transaction, std::nullopt};
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  ASSERT_TRUE(adapter.ConsumeTerminalOutcome(request));
+
+  EXPECT_EQ(adapter.PublishIntent(
+                MakePlaybackIntent(*snapshot, request, snapshot->inventory.modes[2])),
+            KWinIntentPublishResult::NON_MONOTONIC_IDENTITY);
+  const auto collidingManual = MakeManualRequest(catalogue, request.sequence + 1,
+                                                 catalogue.modes[1]);
+  EXPECT_EQ(adapter.PublishManual(collidingManual,
+                                  DisplayModeRequestIdentity{request.issuerLifetime,
+                                                             request.sequence + 1},
+                                  std::chrono::steady_clock::now() + std::chrono::seconds{5}),
+            KWinIntentPublishResult::IDENTITY_ORIGIN_COLLISION);
 }

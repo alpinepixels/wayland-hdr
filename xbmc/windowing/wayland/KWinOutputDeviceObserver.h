@@ -5,12 +5,13 @@
 #pragma once
 
 #include "KWinEdidDigest.h"
-#include "KWinOutputObservation.h"
-#include "KWinNativeProxyRevalidation.h"
-#include "KWinModeCatalogue.h"
 #include "KWinKdeOutputProtocol.h"
+#include "KWinModeCatalogue.h"
+#include "KWinNativeProxyRevalidation.h"
+#include "KWinOutputObservation.h"
 #include "Registry.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -621,6 +622,7 @@ private:
           d->published = {d->connector, d->uuid, KWinSha256(bytes),
                           it->second->width, it->second->height, it->second->refresh,
                           d->hdr != 0, d->lifetime, d->completedGeneration, true};
+          d->published.completedAt = std::chrono::steady_clock::now();
           d->published.availableModes = std::move(catalogue.modes);
           d->published.modeCatalogueComplete = catalogue.complete;
           d->published.currentModeIdentity = catalogue.currentModeIdentity;

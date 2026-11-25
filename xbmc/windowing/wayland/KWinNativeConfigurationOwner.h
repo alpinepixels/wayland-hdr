@@ -233,6 +233,14 @@ public:
     return m_callbacks.Observe(token, completed);
   }
 
+  [[nodiscard]] std::optional<KWinTransactionOutput> VerifiedObservation(
+      std::uint64_t token) const
+  {
+    if (!OnOwnerThread() || m_stopped || token != m_token)
+      return std::nullopt;
+    return m_callbacks.VerifiedObservation(token);
+  }
+
   [[nodiscard]] std::string FailureReason() const
   {
     std::lock_guard lock(m_reasonState->mutex);

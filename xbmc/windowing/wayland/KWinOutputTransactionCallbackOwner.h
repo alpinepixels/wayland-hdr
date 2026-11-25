@@ -138,6 +138,18 @@ public:
                token, observation);
   }
 
+  [[nodiscard]] std::optional<KWinTransactionOutput> VerifiedObservation(
+      std::uint64_t token) const
+  {
+    auto state = AcquireState();
+    if (!state)
+      return std::nullopt;
+    std::lock_guard lock(state->mutex);
+    if (state->stopped)
+      return std::nullopt;
+    return state->reconciler.VerifiedObservation(token);
+  }
+
   [[nodiscard]] bool Cancel(std::uint64_t token)
   {
     auto state = AcquireState();

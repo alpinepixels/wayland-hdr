@@ -140,6 +140,22 @@ public:
            " stopped=" + std::to_string(state->stopped);
   }
 
+  [[nodiscard]] bool CanCreateConfiguration() const
+  {
+    std::shared_ptr<State> state;
+    {
+      std::lock_guard lock(m_control);
+      state = m_state;
+    }
+
+    if (!state)
+      return false;
+
+    std::lock_guard lock(state->mutex);
+    return !state->stopped && state->bound && !state->ambiguous && state->negotiatedVersion >= 1 &&
+           static_cast<bool>(state->management);
+  }
+
   void Stop()
   {
     std::shared_ptr<State> state;

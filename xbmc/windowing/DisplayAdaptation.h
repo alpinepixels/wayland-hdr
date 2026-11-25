@@ -616,6 +616,7 @@ enum class PhysicalDisplayTransactionOutcomeKind
 {
   NOT_ADMITTED,
   PENDING_ADMISSION,
+  PREPARED,
   SUBMITTED,
   ACKNOWLEDGED,
   PHYSICALLY_VERIFIED,
@@ -678,6 +679,8 @@ enum class NativeConfigurationReleaseState
 struct PhysicalDisplayTransactionOutcome
 {
   DisplayModeRequestIdentity request;
+  //! Immutable origin of this request, retained through native reconciliation.
+  DisplayModeRequestOrigin origin{DisplayModeRequestOrigin::PLAYBACK_POLICY};
   PhysicalDisplayTransactionOutcomeKind outcome{
       PhysicalDisplayTransactionOutcomeKind::NOT_ADMITTED};
   std::optional<PhysicalDisplayTransactionIdentity> transaction;
@@ -690,10 +693,21 @@ struct PhysicalDisplayTransactionOutcome
     if (!request.IsValid())
       return false;
 
+    switch (origin)
+    {
+      case DisplayModeRequestOrigin::PLAYBACK_POLICY:
+      case DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION:
+      case DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL:
+        break;
+      default:
+        return false;
+    }
+
     switch (outcome)
     {
       case PhysicalDisplayTransactionOutcomeKind::NOT_ADMITTED:
       case PhysicalDisplayTransactionOutcomeKind::PENDING_ADMISSION:
+      case PhysicalDisplayTransactionOutcomeKind::PREPARED:
       case PhysicalDisplayTransactionOutcomeKind::SUBMITTED:
       case PhysicalDisplayTransactionOutcomeKind::ACKNOWLEDGED:
       case PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED:
@@ -709,19 +723,26 @@ struct PhysicalDisplayTransactionOutcome
         return false;
     }
 
-    const bool issued =
+    const bool submitted =
         outcome == PhysicalDisplayTransactionOutcomeKind::SUBMITTED ||
         outcome == PhysicalDisplayTransactionOutcomeKind::ACKNOWLEDGED ||
         outcome == PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED ||
         outcome == PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED ||
         outcome == PhysicalDisplayTransactionOutcomeKind::CANCELLED_AFTER_SUBMISSION_RESOLVED ||
         outcome == PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION;
-    if (issued)
+    const bool prepared = outcome == PhysicalDisplayTransactionOutcomeKind::PREPARED;
+    const bool resolvedPreSubmission =
+        outcome == PhysicalDisplayTransactionOutcomeKind::REJECTED ||
+        outcome == PhysicalDisplayTransactionOutcomeKind::EXPIRED_BEFORE_SUBMISSION ||
+        outcome == PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION ||
+        outcome == PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION;
+    if (submitted || prepared)
     {
       if (!transaction || !transaction->IsValid() || transaction->request != request)
         return false;
     }
-    else if (transaction)
+    else if (transaction &&
+             (!resolvedPreSubmission || !transaction->IsValid() || transaction->request != request))
       return false;
 
     if (nativeConfiguration != NativeConfigurationReleaseState::NOT_CREATED && !transaction)
@@ -736,6 +757,20 @@ struct PhysicalDisplayTransactionOutcome
       case NativeConfigurationReleaseState::RELEASED:
         break;
       default:
+        return false;
+    }
+
+    if (prepared && nativeConfiguration != NativeConfigurationReleaseState::OWNED)
+      return false;
+
+    if (resolvedPreSubmission)
+    {
+      if (transaction)
+      {
+        if (nativeConfiguration != NativeConfigurationReleaseState::RELEASED)
+          return false;
+      }
+      else if (nativeConfiguration != NativeConfigurationReleaseState::NOT_CREATED)
         return false;
     }
 
@@ -786,7 +821,7 @@ struct PhysicalDisplayTransactionOutcome
 
   [[nodiscard]] bool MatchesIntent(const PhysicalDisplayModeIntent& intent) const noexcept
   {
-    if (!IsValid() || !intent.IsValid() || request != intent.identity)
+    if (!IsValid() || !intent.IsValid() || request != intent.identity || origin != intent.origin)
       return false;
     if (outcome == PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED)
       return verifiedPhysicalState && verifiedPhysicalState->association == intent.output &&

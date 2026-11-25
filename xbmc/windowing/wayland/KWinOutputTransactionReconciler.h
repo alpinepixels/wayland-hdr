@@ -2,6 +2,7 @@
 
 #include "KWinOutputTransactionLifecycle.h"
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 
@@ -34,6 +35,17 @@ public:
   [[nodiscard]] bool TimedOut() const { return m_lifecycle.TimedOut(); }
   [[nodiscard]] bool Superseded() const { return m_lifecycle.Superseded(); }
 
+  //! Exact completed observation that caused VERIFIED, including ACK-time reconciliation of a
+  //! pre-ACK cached batch. No current/later device snapshot is consulted here.
+  [[nodiscard]] std::optional<KWinTransactionOutput> VerifiedObservation(
+      std::uint64_t token) const
+  {
+    if (token != m_lifecycle.Token() ||
+        m_lifecycle.Phase() != KWinTransactionPhase::VERIFIED || !m_latest)
+      return std::nullopt;
+    return m_latest;
+  }
+
   [[nodiscard]] bool Begin(
       std::uint64_t token,
       const KWinTransactionOutput& baseline,
@@ -44,6 +56,7 @@ public:
 
     m_baseline = baseline;
     m_latest.reset();
+    m_appliedAt = {};
     return true;
   }
 
@@ -84,9 +97,35 @@ public:
     // lifetime. This can cancel a replaced physical device.
     if (phase == KWinTransactionPhase::ACKED)
     {
-      const bool verified = m_lifecycle.Observe(token, observation, true);
-      if (verified)
-        m_latest = observation;
+      // A callback may make the transaction ACKED after a completed batch was already cached
+      // while SUBMITTED. Re-reading that same immutable generation must not promote a pre-ACK
+      // mismatch into post-ACK resolution evidence. Only a newer completed batch can do that.
+      // Still pass physical-device replacement through the lifecycle identity guard.
+      const bool sameDevice = observation.identity.uuid == m_baseline.identity.uuid &&
+                              observation.identity.edidDigest == m_baseline.identity.edidDigest &&
+                              observation.identity.deviceLifetime ==
+                                  m_baseline.identity.deviceLifetime;
+      if (!sameDevice)
+      {
+        (void)m_lifecycle.Observe(token, observation, true);
+        m_latest.reset();
+        return false;
+      }
+      if (observation.publicationGeneration <= m_baseline.publicationGeneration ||
+          observation.deviceGeneration <= m_baseline.deviceGeneration ||
+          (m_latest &&
+           (observation.publicationGeneration <= m_latest->publicationGeneration ||
+            observation.deviceGeneration <= m_latest->deviceGeneration)))
+        return false;
+
+      const bool completedAfterAck = m_appliedAt != std::chrono::steady_clock::time_point{} &&
+                                     observation.observedAt !=
+                                         std::chrono::steady_clock::time_point{} &&
+                                     observation.observedAt > m_appliedAt;
+      const bool verified = m_lifecycle.Observe(token, observation, completedAfterAck);
+      // Keep this new immutable generation even when it was completed before ACK and therefore
+      // cannot resolve a mismatch. It prevents replay and permits a still newer batch to do so.
+      m_latest = observation;
 
       return verified;
     }
@@ -126,6 +165,7 @@ public:
   {
     if (!m_lifecycle.Applied(token))
       return false;
+    m_appliedAt = std::chrono::steady_clock::now();
 
     // A device publication may precede the compositor callback.
     // Reconcile the latest completed physical evidence here.
@@ -141,6 +181,7 @@ public:
       return false;
 
     m_latest.reset();
+    m_appliedAt = {};
     return true;
   }
 
@@ -155,6 +196,7 @@ public:
       return false;
 
     m_latest.reset();
+    m_appliedAt = {};
     return true;
   }
 
@@ -166,7 +208,10 @@ public:
         m_lifecycle.RevalidateAuthority(token, identity);
 
     if (!retained)
+    {
       m_latest.reset();
+      m_appliedAt = {};
+    }
 
     return retained;
   }
@@ -175,6 +220,7 @@ private:
   KWinOutputTransactionLifecycle m_lifecycle;
   KWinTransactionOutput m_baseline;
   std::optional<KWinTransactionOutput> m_latest;
+  std::chrono::steady_clock::time_point m_appliedAt{};
 };
 
 } // namespace KODI::WINDOWING::WAYLAND

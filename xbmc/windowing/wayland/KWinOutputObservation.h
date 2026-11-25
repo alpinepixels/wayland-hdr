@@ -1,11 +1,12 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
-#include <vector>
 #include <utility>
-#include <limits>
+#include <vector>
 
 namespace KODI::WINDOWING::WAYLAND
 {
@@ -42,6 +43,8 @@ struct KWinOutputDeviceEvidence
   // still usable for read-only discovery, but cannot authorize a mode change.
   bool replicationSourceKnown{};
   std::string replicationSourceUuid{};
+  //! Monotonic time at which the protocol owner's complete `done` batch was observed.
+  std::chrono::steady_clock::time_point completedAt{};
 };
 
 // Independent canonical selection projection. Do not use KDE device order to

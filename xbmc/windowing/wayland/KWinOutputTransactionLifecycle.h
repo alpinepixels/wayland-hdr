@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -28,6 +29,8 @@ struct KWinTransactionOutput
   int height{};
   int refreshMilliHz{};
   bool hdr{};
+  // Timestamp copied from the same immutable completed KWin device batch.
+  std::chrono::steady_clock::time_point observedAt{};
 };
 
 struct KWinTransactionIntent
