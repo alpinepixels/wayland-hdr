@@ -925,6 +925,14 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
 
   ProgressNativeFrame(NativeFrameProgressMode::DRAIN);
 
+  // Final shutdown can begin after RenderManager has revoked queued VIDEO_GUI work but before
+  // the ordinary video-graph detach retry observes its GPU completion. Revisit that exact
+  // transaction here as well: the detach helper reconciles accepted work, then releases only
+  // its completed target/read leases after completion. A pending or contained operation remains
+  // owned for a later quiescence pass.
+  if (m_frameCoordinator)
+    static_cast<void>(m_frameCoordinator->ProgressQueuedVideoGuiPreparationForDetach());
+
   // A pending SDR presentation keeps its own publication read lease. Keep the transaction pin
   // until that consumer has completed or been cancelled; afterward the candidate is terminal
   // and the pin must not hold output-pool retirement open.
