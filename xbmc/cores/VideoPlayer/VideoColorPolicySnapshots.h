@@ -76,8 +76,17 @@ enum class VideoColorPolicySnapshotAuthorityState
                                                     const RendererColorCapabilities& right);
 [[nodiscard]] bool HasSameDisplayColorCapabilities(const DisplayColorCapabilities& left,
                                                    const DisplayColorCapabilities& right);
+//! Compares the preferences that select the output policy: route, output encoding, tone mapping,
+//! peak detection. The settings generation advances only when these change, so a change here
+//! requalifies the committed output.
 [[nodiscard]] bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
                                                     const VideoColorPolicySettings& right);
+//! Compares the per-picture processing preferences (scaler preset, brightness, contrast). They
+//! change how the renderer processes each picture but not the output contract, so they do not
+//! advance the settings generation: the published snapshot carries them, and every picture
+//! resolves its policy from it.
+[[nodiscard]] bool HasSameVideoProcessingPreferences(const VideoColorPolicySettings& left,
+                                                      const VideoColorPolicySettings& right);
 [[nodiscard]] bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
                                                      const OutputEnvironmentSnapshot& right);
 [[nodiscard]] bool HasSameOutputEnvironmentDisplayFacts(const OutputEnvironmentSnapshot& left,

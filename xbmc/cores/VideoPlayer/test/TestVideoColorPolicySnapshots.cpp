@@ -569,6 +569,35 @@ TEST(TestVideoColorPolicySnapshots, PeakDetectionPreferenceAdvancesSettingsGener
             VideoPeakDetectionPreference::ON);
 }
 
+TEST(TestVideoColorPolicySnapshots, ProcessingPreferencesPublishWithoutAdvancingAnyGeneration)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(CandidateWithEnvironment());
+
+  // Brightness, contrast and the scaler preset reach every later picture through the published
+  // snapshot, without revoking the committed output.
+  auto adjusted = CandidateWithEnvironment();
+  adjusted.settings.pictureAdjustment = {65.0F, 40.0F};
+  adjusted.settings.scalerPreset = VideoScalerPreset::MITCHELL;
+  const auto published = owner.Publish(adjusted);
+  EXPECT_EQ(published.renderer.generation, initial.renderer.generation);
+  EXPECT_EQ(published.display.generation, initial.display.generation);
+  EXPECT_EQ(published.settings.generation, initial.settings.generation);
+  EXPECT_EQ(published.outputEnvironment.settingsGeneration,
+            initial.outputEnvironment.settingsGeneration);
+  EXPECT_EQ(published.settings.pictureAdjustment, adjusted.settings.pictureAdjustment);
+  EXPECT_EQ(published.settings.scalerPreset, VideoScalerPreset::MITCHELL);
+  ASSERT_TRUE(owner.GetPublished());
+  EXPECT_EQ(owner.GetPublished()->settings.pictureAdjustment,
+            adjusted.settings.pictureAdjustment);
+
+  // An output-policy preference in the same publication still advances the settings generation.
+  auto rerouted = adjusted;
+  rerouted.settings.peakDetectionPreference = VideoPeakDetectionPreference::ON;
+  const auto requalified = owner.Publish(rerouted);
+  EXPECT_EQ(requalified.settings.generation, published.settings.generation + 1U);
+}
+
 TEST(TestVideoColorPolicySnapshots, GenerationOverflowCannotPublishZeroOrDuplicate)
 {
   EXPECT_EQ(NextSemanticGeneration(0), 1U);

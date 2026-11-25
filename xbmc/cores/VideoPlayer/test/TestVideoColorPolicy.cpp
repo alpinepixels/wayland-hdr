@@ -644,14 +644,20 @@ TEST(TestVideoColorPolicy, PictureAdjustmentMappingAndValidation)
             VideoColorProcessingInvalidReason::INVALID_PICTURE_ADJUSTMENT);
 }
 
-TEST(TestVideoColorPolicy, PictureAdjustmentChangesRequalify)
+TEST(TestVideoColorPolicy, PictureAdjustmentIsAProcessingPreferenceNotAnOutputPolicy)
 {
   auto left = Settings();
   auto right = left;
   right.pictureAdjustment.brightness = 51.0F;
-  EXPECT_FALSE(HasSameVideoColorPolicySettings(left, right));
-  right = left;
+  // A slider step changes how pictures are processed, not the output contract.
   EXPECT_TRUE(HasSameVideoColorPolicySettings(left, right));
+  EXPECT_FALSE(HasSameVideoProcessingPreferences(left, right));
+  right = left;
+  right.scalerPreset = VideoScalerPreset::SPLINE36;
+  EXPECT_TRUE(HasSameVideoColorPolicySettings(left, right));
+  EXPECT_FALSE(HasSameVideoProcessingPreferences(left, right));
+  right = left;
+  EXPECT_TRUE(HasSameVideoProcessingPreferences(left, right));
 
   auto plain = Renderer();
   auto adjusting = plain;

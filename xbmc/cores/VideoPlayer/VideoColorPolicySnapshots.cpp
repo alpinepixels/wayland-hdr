@@ -141,9 +141,14 @@ bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
          normalizedLeft.toneMapMethod == normalizedRight.toneMapMethod &&
          normalizedLeft.toneMapParameter == normalizedRight.toneMapParameter &&
          normalizedLeft.peakDetectionPreference ==
-             normalizedRight.peakDetectionPreference &&
-         normalizedLeft.scalerPreset == normalizedRight.scalerPreset &&
-         normalizedLeft.pictureAdjustment == normalizedRight.pictureAdjustment;
+             normalizedRight.peakDetectionPreference;
+}
+
+bool HasSameVideoProcessingPreferences(const VideoColorPolicySettings& left,
+                                       const VideoColorPolicySettings& right)
+{
+  return left.scalerPreset == right.scalerPreset &&
+         left.pictureAdjustment == right.pictureAdjustment;
 }
 
 bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
