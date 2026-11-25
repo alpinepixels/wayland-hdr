@@ -683,6 +683,37 @@ TEST_F(LibplaceboStaticColorExecutionTest, DefaultSamplerFamilyGainComesFromGene
   EXPECT_FALSE(builder.QualifyOneToOneSamplerFamily(unsupported).IsValid());
 }
 
+TEST_F(LibplaceboStaticColorExecutionTest, PictureAdjustmentExecutesAsLibplaceboColorAdjustment)
+{
+  CLibplaceboRenderParamsBuilder builder;
+  const auto neutral = builder.Build(Request());
+  ASSERT_TRUE(neutral.IsSuccess());
+  EXPECT_EQ(neutral.prepared->Params().color_adjustment, &pl_color_adjustment_neutral);
+
+  auto request = Request();
+  request.processing.pictureAdjustment = {0.1F, 1.2F};
+  auto built = builder.Build(request);
+  ASSERT_TRUE(built.IsSuccess());
+  // The adjustment is owned by the prepared params and survives moving them.
+  const auto prepared = std::move(*built.prepared);
+  const auto* const adjustment = prepared.Params().color_adjustment;
+  ASSERT_NE(adjustment, nullptr);
+  ASSERT_NE(adjustment, &pl_color_adjustment_neutral);
+  EXPECT_FLOAT_EQ(adjustment->brightness, 0.1F);
+  EXPECT_FLOAT_EQ(adjustment->contrast, 1.2F);
+  EXPECT_FLOAT_EQ(adjustment->saturation, 1.0F);
+  EXPECT_FLOAT_EQ(adjustment->gamma, 1.0F);
+  EXPECT_FLOAT_EQ(adjustment->hue, 0.0F);
+  EXPECT_FLOAT_EQ(adjustment->temperature, 0.0F);
+  // A colour transform, not sample reconstruction: the sampler family still qualifies.
+  EXPECT_TRUE(builder.QualifyOneToOneSamplerFamily(prepared.Params()).IsValid());
+
+  auto outOfRange = Request();
+  outOfRange.processing.pictureAdjustment = {0.6F, 1.0F};
+  EXPECT_EQ(builder.Build(outOfRange).status,
+            LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST);
+}
+
 TEST_F(LibplaceboStaticColorExecutionTest, ScalerPresetsExecuteAndQualifyFromGeneratedWeights)
 {
   CLibplaceboRenderParamsBuilder builder;

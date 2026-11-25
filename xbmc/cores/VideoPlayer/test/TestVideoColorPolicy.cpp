@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "utils/HDRCapabilities.h"
@@ -554,6 +555,108 @@ TEST(TestVideoColorPolicy, ScalerPresetIsGrantedOnlyToAPresetRendererOnAnyExecut
   settings.scalerPreset = static_cast<VideoScalerPreset>(99);
   auto invalid = Resolve(Source(VideoSourceClassification::SDR), renderer, SdrDisplay(), settings);
   EXPECT_EQ(invalid.processing.reconstruction.scaler, VideoScalerPreset::DEFAULT);
+}
+
+TEST(TestVideoColorPolicy, PictureAdjustmentIsGrantedOnlyWhereTheRouteProcessesColour)
+{
+  auto settings = Settings();
+  settings.pictureAdjustment = {60.0F, 40.0F};
+  auto renderer = Renderer();
+  renderer.pictureAdjustments = true;
+
+  // DIRECT SDR presentation keeps its no-transform contract.
+  const auto direct =
+      Resolve(Source(VideoSourceClassification::SDR), renderer, SdrDisplay(), settings);
+  ASSERT_EQ(direct.execution, ColorExecutionDisposition::DIRECT);
+  EXPECT_FALSE(direct.pictureAdjustmentEligible);
+  EXPECT_TRUE(direct.processing.pictureAdjustment.IsNeutral());
+  EXPECT_TRUE(IsVideoColorProcessingStateValid(direct.processing));
+
+  // A tone-mapped HDR10 route processes colour. Its source is PQ-encoded, so the slider travel
+  // is the narrow HDR mapping.
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  settings.toneMapMethod = VideoToneMapMethod::HABLE;
+  settings.toneMapParameter = 1.0F;
+  const auto processed =
+      Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  ASSERT_EQ(processed.execution, ColorExecutionDisposition::QUALIFIED);
+  ASSERT_EQ(processed.processing.path, ProcessingPath::COLOR_PROCESSOR);
+  EXPECT_TRUE(processed.pictureAdjustmentEligible);
+  EXPECT_FLOAT_EQ(processed.processing.pictureAdjustment.brightness, 0.02F);
+  EXPECT_FLOAT_EQ(processed.processing.pictureAdjustment.contrast, 0.96F);
+  EXPECT_TRUE(IsVideoColorProcessingStateValid(processed.processing));
+
+  // A renderer without the capability is never granted it.
+  const auto plain =
+      Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
+  EXPECT_FALSE(plain.pictureAdjustmentEligible);
+  EXPECT_TRUE(plain.processing.pictureAdjustment.IsNeutral());
+
+  // Neutral sliders on an eligible route grant nothing, and an out-of-range preference is
+  // never forwarded.
+  settings.pictureAdjustment = {};
+  EXPECT_TRUE(Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings)
+                  .processing.pictureAdjustment.IsNeutral());
+  settings.pictureAdjustment = {150.0F, 50.0F};
+  EXPECT_TRUE(Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings)
+                  .processing.pictureAdjustment.IsNeutral());
+}
+
+TEST(TestVideoColorPolicy, PictureAdjustmentMappingAndValidation)
+{
+  static_assert(ResolveVideoPictureAdjustment({}, false).IsNeutral());
+  static_assert(ResolveVideoPictureAdjustment({}, true).IsNeutral());
+
+  // SDR-encoded sources use the legacy renderers' mapping.
+  const auto sdrMaximum = ResolveVideoPictureAdjustment({100.0F, 100.0F}, false);
+  EXPECT_FLOAT_EQ(sdrMaximum.brightness, 0.5F);
+  EXPECT_FLOAT_EQ(sdrMaximum.contrast, 2.0F);
+  const auto sdrMinimum = ResolveVideoPictureAdjustment({0.0F, 0.0F}, false);
+  EXPECT_FLOAT_EQ(sdrMinimum.brightness, -0.5F);
+  EXPECT_FLOAT_EQ(sdrMinimum.contrast, 0.0F);
+  EXPECT_TRUE(IsVideoPictureAdjustmentStateValid(sdrMaximum));
+  EXPECT_TRUE(IsVideoPictureAdjustmentStateValid(sdrMinimum));
+
+  // PQ/HLG-encoded sources span a fifth of the travel.
+  const auto hdrMaximum = ResolveVideoPictureAdjustment({100.0F, 100.0F}, true);
+  EXPECT_FLOAT_EQ(hdrMaximum.brightness, 0.1F);
+  EXPECT_FLOAT_EQ(hdrMaximum.contrast, 1.2F);
+  const auto hdrMinimum = ResolveVideoPictureAdjustment({0.0F, 0.0F}, true);
+  EXPECT_FLOAT_EQ(hdrMinimum.brightness, -0.1F);
+  EXPECT_FLOAT_EQ(hdrMinimum.contrast, 0.8F);
+
+  // A non-neutral adjustment is a colour transform: invalid on a DIRECT route, and invalid out
+  // of range anywhere.
+  VideoProcessingColorState direct{ProcessingPath::DIRECT};
+  direct.pictureAdjustment = {0.1F, 1.0F};
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(direct),
+            VideoColorProcessingInvalidReason::INVALID_PICTURE_ADJUSTMENT);
+  VideoProcessingColorState processor{ProcessingPath::COLOR_PROCESSOR};
+  processor.pictureAdjustment = {0.1F, 1.0F};
+  EXPECT_TRUE(IsVideoColorProcessingStateValid(processor));
+  processor.pictureAdjustment = {0.6F, 1.0F};
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(processor),
+            VideoColorProcessingInvalidReason::INVALID_PICTURE_ADJUSTMENT);
+  VideoProcessingColorState reshaped{ProcessingPath::COLOR_PROCESSOR,
+                                     DolbyVisionReshapeMode::REQUIRED};
+  reshaped.pictureAdjustment = {0.0F, 1.1F};
+  EXPECT_EQ(GetVideoColorProcessingInvalidReason(reshaped),
+            VideoColorProcessingInvalidReason::INVALID_PICTURE_ADJUSTMENT);
+}
+
+TEST(TestVideoColorPolicy, PictureAdjustmentChangesRequalify)
+{
+  auto left = Settings();
+  auto right = left;
+  right.pictureAdjustment.brightness = 51.0F;
+  EXPECT_FALSE(HasSameVideoColorPolicySettings(left, right));
+  right = left;
+  EXPECT_TRUE(HasSameVideoColorPolicySettings(left, right));
+
+  auto plain = Renderer();
+  auto adjusting = plain;
+  adjusting.pictureAdjustments = true;
+  EXPECT_FALSE(HasSameRendererColorCapabilities(plain, adjusting));
 }
 
 TEST(TestVideoColorPolicy, RendererTargetContractFlowsIntoDesiredOutput)

@@ -567,6 +567,32 @@ TEST(TestVideoSettingsCapabilities, MissingGeometryFeaturesAndInvalidPathFailClo
             VideoSettingAvailability::UNAVAILABLE);
 }
 
+TEST(TestVideoSettingsCapabilities, PictureAdjustmentsApplyWhereTheRouteProcessesColour)
+{
+  auto info = Current(VideoSourceClassification::SDR);
+  info.rendererCapabilities.colorCapabilities->pictureAdjustments = true;
+
+  // DIRECT presentation: the sliders show, but nothing executes them.
+  info.colorPolicy.pictureAdjustmentEligible = false;
+  auto capabilities = ResolveVideoSettingsCapabilities(info);
+  EXPECT_EQ(capabilities.brightness.availability, VideoSettingAvailability::UNAVAILABLE);
+  EXPECT_EQ(capabilities.brightness.reason,
+            VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION);
+  EXPECT_EQ(capabilities.contrast.availability, VideoSettingAvailability::UNAVAILABLE);
+
+  info.colorPolicy.pictureAdjustmentEligible = true;
+  capabilities = ResolveVideoSettingsCapabilities(info);
+  EXPECT_EQ(capabilities.brightness.availability, VideoSettingAvailability::AVAILABLE);
+  EXPECT_EQ(capabilities.contrast.availability, VideoSettingAvailability::AVAILABLE);
+
+  // Without the current frame's policy the route is not known.
+  info.colorPolicy.settingsGeneration = 0;
+  capabilities = ResolveVideoSettingsCapabilities(info);
+  EXPECT_EQ(capabilities.brightness.availability, VideoSettingAvailability::UNAVAILABLE);
+  EXPECT_EQ(capabilities.brightness.reason,
+            VideoSettingApplicabilityReason::PRESENTATION_INFORMATION_INCOMPLETE);
+}
+
 TEST(TestVideoSettingsCapabilities, ScalerPresetRendererShowsScalingWhereTheFilterExecutes)
 {
   auto info = Current(VideoSourceClassification::SDR);

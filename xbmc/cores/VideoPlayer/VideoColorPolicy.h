@@ -477,6 +477,8 @@ struct RendererColorCapabilities
   // The renderer executes Kodi's qualified scaler presets (VideoScalerPreset)
   // through libplacebo and can prove their reconstruction gain.
   bool scalerPresets{false};
+  // The renderer executes Kodi's brightness and contrast as libplacebo's colour adjustment.
+  bool pictureAdjustments{false};
   bool nativePlatformPresentation{false};
   std::optional<VideoToneMapMethodCapability> toneMapMethods;
 };
@@ -538,6 +540,59 @@ enum class VideoScalerPreset
          preset == VideoScalerPreset::SPLINE36 || preset == VideoScalerPreset::LANCZOS;
 }
 
+// Kodi's per-file brightness and contrast sliders (0..100, 50 is neutral), as the user set them.
+struct VideoPictureAdjustmentPreference
+{
+  float brightness{50.0F};
+  float contrast{50.0F};
+
+  [[nodiscard]] constexpr bool IsValid() const noexcept
+  {
+    // NaN fails every comparison, so this also rejects non-finite values.
+    return brightness >= 0.0F && brightness <= 100.0F && contrast >= 0.0F && contrast <= 100.0F;
+  }
+  [[nodiscard]] constexpr bool IsNeutral() const noexcept
+  {
+    return brightness == 50.0F && contrast == 50.0F;
+  }
+  constexpr bool operator==(const VideoPictureAdjustmentPreference&) const = default;
+};
+
+// A granted picture adjustment in libplacebo's pl_color_adjustment units. libplacebo applies it
+// in the decode matrix, to the source-encoded signal before linearization:
+// rgb' = contrast * rgb + brightness.
+struct VideoPictureAdjustmentState
+{
+  float brightness{0.0F};
+  float contrast{1.0F};
+
+  [[nodiscard]] constexpr bool IsNeutral() const noexcept
+  {
+    return brightness == 0.0F && contrast == 1.0F;
+  }
+  constexpr bool operator==(const VideoPictureAdjustmentState&) const = default;
+};
+
+[[nodiscard]] constexpr bool IsVideoPictureAdjustmentStateValid(
+    const VideoPictureAdjustmentState& state) noexcept
+{
+  return state.brightness >= -0.5F && state.brightness <= 0.5F && state.contrast >= 0.0F &&
+         state.contrast <= 2.0F;
+}
+
+// Maps the sliders to the granted adjustment. On an SDR-encoded source this is the legacy Kodi
+// renderers' mapping: black offset (b - 50) / 100 and gain c / 50. A PQ or HLG code value spans
+// far more luminance per step (+0.5 in PQ lifts black to about 90 nits), so the same slider
+// travel is a fifth as wide there: offset (b - 50) / 500 and gain 1 + (c - 50) / 250.
+[[nodiscard]] constexpr VideoPictureAdjustmentState ResolveVideoPictureAdjustment(
+    const VideoPictureAdjustmentPreference& preference, bool hdrEncodedSource) noexcept
+{
+  if (hdrEncodedSource)
+    return {(preference.brightness - 50.0F) / 500.0F,
+            1.0F + (preference.contrast - 50.0F) / 250.0F};
+  return {(preference.brightness - 50.0F) / 100.0F, preference.contrast / 50.0F};
+}
+
 struct VideoColorPolicySettings
 {
   uint64_t generation{0};
@@ -552,6 +607,8 @@ struct VideoColorPolicySettings
   // Raw user preference. Policy grants it only to a renderer that executes
   // and qualifies scaler presets.
   VideoScalerPreset scalerPreset{VideoScalerPreset::DEFAULT};
+  // Raw user preference. Policy grants it only where the route already processes colour.
+  VideoPictureAdjustmentPreference pictureAdjustment;
 };
 
 enum class VideoColorMapMode
@@ -605,6 +662,9 @@ struct VideoProcessingColorState
   // Sample reconstruction, not a colour transform: valid on DIRECT and
   // processing routes alike.
   VideoReconstructionState reconstruction;
+  // A colour transform: non-neutral only on COLOR_PROCESSOR routes without Dolby Vision
+  // reshaping, which decodes through its own RPU matrix.
+  VideoPictureAdjustmentState pictureAdjustment;
 };
 
 enum class OutputStaticMetadataDecision
@@ -655,6 +715,8 @@ struct VideoColorPolicyResult
   // Stable source/renderer/route eligibility, independent of the current
   // peak-detection preference and resulting execution path.
   bool peakDetectionEligible{false};
+  // The renderer and route can execute brightness and contrast, whatever their current values.
+  bool pictureAdjustmentEligible{false};
   uint64_t rendererGeneration{0};
   uint64_t displayGeneration{0};
   uint64_t settingsGeneration{0};

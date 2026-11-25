@@ -394,8 +394,29 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
                ? Available()
                : Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
   };
-  result.brightness = legacy(RENDERFEATURE_BRIGHTNESS);
-  result.contrast = legacy(RENDERFEATURE_CONTRAST);
+  // A renderer that executes brightness and contrast through libplacebo applies them where the
+  // current route already processes colour. On DIRECT presentation they would be a colour
+  // transform the route does not have, so they show but do not apply there.
+  const bool pictureAdjustmentRenderer =
+      presentation.rendererCapabilities.rendererExecutionGeneration != 0 &&
+      presentation.rendererCapabilities.colorCapabilities &&
+      presentation.rendererCapabilities.colorCapabilities->pictureAdjustments;
+  if (pictureAdjustmentRenderer)
+  {
+    const auto adjustment =
+        !colorValid || !HasCurrentPolicy(presentation)
+            ? incomplete
+        : presentation.colorPolicy.pictureAdjustmentEligible
+            ? Available()
+            : Unavailable(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION);
+    result.brightness = adjustment;
+    result.contrast = adjustment;
+  }
+  else
+  {
+    result.brightness = legacy(RENDERFEATURE_BRIGHTNESS);
+    result.contrast = legacy(RENDERFEATURE_CONTRAST);
+  }
   result.gamma = legacy(RENDERFEATURE_GAMMA);
   result.postProcessing = legacy(RENDERFEATURE_POSTPROCESS);
   result.noiseReduction = legacy(RENDERFEATURE_NOISE);

@@ -353,6 +353,8 @@ void CGUIDialogVideoSettings::ApplyVideoSettingsApplicability(
   apply(SETTING_VIDEO_PIXEL_RATIO, capabilities.pixelRatio);
   apply(SETTING_VIDEO_ORIENTATION, capabilities.orientation);
   apply(SETTING_VIDEO_NONLIN_STRETCH, capabilities.nonLinearStretch);
+  apply(SETTING_VIDEO_BRIGHTNESS, capabilities.brightness);
+  apply(SETTING_VIDEO_CONTRAST, capabilities.contrast);
   apply(SETTING_VIDEO_TONEMAP_METHOD, capabilities.toneMapping);
   apply(SETTING_VIDEO_TONEMAP_PARAM, capabilities.toneMappingParameter);
   apply(SETTING_VIDEO_PEAK_DETECTION, capabilities.peakDetection);

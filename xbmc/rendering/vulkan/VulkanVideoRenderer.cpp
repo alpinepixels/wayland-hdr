@@ -1143,7 +1143,18 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
   // Every Vulkan video execution goes through the libplacebo params builder,
   // which maps and qualifies the scaler presets on DIRECT and processing routes.
   capabilities.scalerPresets = true;
+  // The same builder executes brightness and contrast as libplacebo's colour adjustment where
+  // policy grants them.
+  capabilities.pictureAdjustments = true;
   return capabilities;
+}
+
+bool VulkanVideoRenderer::Supports(ERENDERFEATURE feature) const
+{
+  // Kodi's coarse menu capability, lease-free like Supports(ESCALINGMETHOD). Whether the current
+  // route executes the adjustment is published through the colour policy, which the menu's
+  // applicability requires.
+  return feature == RENDERFEATURE_BRIGHTNESS || feature == RENDERFEATURE_CONTRAST;
 }
 
 bool VulkanVideoRenderer::Supports(ESCALINGMETHOD method) const

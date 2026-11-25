@@ -115,6 +115,7 @@ enum class VideoSignalEnvelopeQualificationFailure
   GENERATION_MISMATCH,
   FINAL_INTERVAL_INVALID,
   CONTAINMENT_UNQUALIFIED,
+  PICTURE_ADJUSTMENT_UNQUALIFIED,
 };
 
 [[nodiscard]] inline const char* VideoSignalEnvelopeQualificationFailureName(
@@ -152,6 +153,8 @@ enum class VideoSignalEnvelopeQualificationFailure
       return "GENERATION_MISMATCH";
     case VideoSignalEnvelopeQualificationFailure::FINAL_INTERVAL_INVALID:
       return "FINAL_INTERVAL_INVALID";
+    case VideoSignalEnvelopeQualificationFailure::PICTURE_ADJUSTMENT_UNQUALIFIED:
+      return "PICTURE_ADJUSTMENT_UNQUALIFIED";
     case VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED:
       return "CONTAINMENT_UNQUALIFIED";
   }
@@ -1569,6 +1572,21 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
     decision.diagnostics.chromaCodeInterval = {0.0, maxCode};
     decision.diagnostics.reconstructedLuma = {0.0, 1.0};
     decision.diagnostics.encodedRgb = {0.0, encodedRgbMaximum};
+  }
+
+  // Brightness and contrast are libplacebo's affine on the decoded encoded RGB, applied before
+  // linearization: rgb' = contrast * rgb + brightness. Policy grants them only on processing
+  // routes; of the routes resolved here only SDR-to-PQ reference white is one.
+  const auto& pictureAdjustment = request.processing.pictureAdjustment;
+  if (!pictureAdjustment.IsNeutral())
+  {
+    if (!sdrToPqReferenceWhite)
+      return unknown(VideoSignalEnvelopeQualificationFailure::PICTURE_ADJUSTMENT_UNQUALIFIED);
+    encodedRgbMaximum = static_cast<double>(pictureAdjustment.contrast) * encodedRgbMaximum +
+                        static_cast<double>(pictureAdjustment.brightness);
+    decision.diagnostics.encodedRgb =
+        ScaleAndOffset(decision.diagnostics.encodedRgb, pictureAdjustment.contrast,
+                       pictureAdjustment.brightness);
   }
 
   // Libplacebo maps AVCOL_TRC_BT709 and AVCOL_TRC_SMPTE170M to BT.1886. Its non-scRGB

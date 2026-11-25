@@ -645,6 +645,15 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
   params.upscaler = ScalerPresetFilter(request.processing.reconstruction.scaler);
   if (params.upscaler == nullptr)
     return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+  // Policy granted it in libplacebo's own units; the request validation above has checked its
+  // range and that this route processes colour.
+  std::unique_ptr<pl_color_adjustment> colorAdjustment;
+  if (!request.processing.pictureAdjustment.IsNeutral())
+  {
+    colorAdjustment = std::make_unique<pl_color_adjustment>(pl_color_adjustment_neutral);
+    colorAdjustment->brightness = request.processing.pictureAdjustment.brightness;
+    colorAdjustment->contrast = request.processing.pictureAdjustment.contrast;
+  }
 
   std::unique_ptr<LibplaceboPreparedRenderParams::ContainmentState> containmentState;
   std::unique_ptr<LibplaceboPreparedRenderParams::ReferenceWhiteState> referenceWhiteState;
@@ -721,11 +730,13 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
     params.num_hooks = 1;
   }
 
-  return {LibplaceboRenderParamsBuildStatus::SUCCESS,
-          LibplaceboPreparedRenderParams{
-              std::move(colorMap), std::move(peakDetect), std::move(deinterlace),
-              std::move(containmentState), std::move(referenceWhiteState),
-              std::move(containmentHook), std::move(hookArray), params}};
+  LibplaceboPreparedRenderParams prepared{
+      std::move(colorMap), std::move(peakDetect), std::move(deinterlace),
+      std::move(containmentState), std::move(referenceWhiteState),
+      std::move(containmentHook), std::move(hookArray), params};
+  if (colorAdjustment)
+    prepared.AttachColorAdjustment(std::move(colorAdjustment));
+  return {LibplaceboRenderParamsBuildStatus::SUCCESS, std::move(prepared)};
 }
 
 KODI::VIDEO::VideoSignalContainmentQualification
@@ -776,7 +787,8 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
     const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
     RendererFieldRealizationIdentity fieldRealization) const
 {
-  if (!authorization.IsGenerationQualified())
+  if (!authorization.IsGenerationQualified() ||
+      !authorization.processing.pictureAdjustment.IsNeutral())
     return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
 
   std::unique_ptr<pl_deinterlace_params> deinterlace;

@@ -3083,6 +3083,7 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
       KODI::VIDEO::LIBPLACEBO::CanExecuteLibplaceboPeakDetection(
           m_graph->backend->Snapshot().gpu);
   capabilities.scalerPresets = true;
+  capabilities.pictureAdjustments = true;
   return capabilities;
 }
 
@@ -4525,6 +4526,8 @@ bool CRendererLibplacebo::Supports(ERENDERFEATURE feature) const
     case RENDERFEATURE_VERTICAL_SHIFT:
     case RENDERFEATURE_PIXEL_RATIO:
     case RENDERFEATURE_ROTATION:
+    case RENDERFEATURE_BRIGHTNESS:
+    case RENDERFEATURE_CONTRAST:
       return true;
     default:
       return false;

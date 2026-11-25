@@ -892,6 +892,45 @@ TEST(TestVulkanSignalEnvelopePolicy, QualifiedSdrToPqUsesDistinctReferenceWhiteE
             VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
 }
 
+TEST(TestVulkanSignalEnvelopePolicy, SdrToPqEnvelopeFoldsThePictureAdjustment)
+{
+  const auto source = YuvSdrSource();
+  const auto request = QualifiedSdrToPqRequest(source);
+  const auto neutral = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
+                                                        1080, true, 23);
+  ASSERT_TRUE(neutral.IsQualified());
+
+  // libplacebo applies rgb' = contrast * rgb + brightness to the encoded RGB.
+  auto brighter = request;
+  brighter.processing.pictureAdjustment = {0.1F, 1.2F};
+  const auto raised = ResolveVideoSignalEnvelopePolicy(source, brighter, GainEvidence, 1920,
+                                                       1080, true, 23);
+  ASSERT_TRUE(raised.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(raised.diagnostics.failure);
+  EXPECT_NEAR(raised.diagnostics.encodedRgb.maximum,
+              1.2 * neutral.diagnostics.encodedRgb.maximum + static_cast<double>(0.1F), 1e-6);
+  EXPECT_GE(raised.envelope.maximumLinearComponent, neutral.envelope.maximumLinearComponent);
+
+  auto darker = request;
+  darker.processing.pictureAdjustment = {-0.2F, 0.5F};
+  const auto lowered = ResolveVideoSignalEnvelopePolicy(source, darker, GainEvidence, 1920,
+                                                        1080, true, 23);
+  ASSERT_TRUE(lowered.IsQualified());
+  EXPECT_LT(lowered.diagnostics.encodedRgb.maximum, neutral.diagnostics.encodedRgb.maximum);
+  EXPECT_LE(lowered.envelope.maximumLinearComponent, neutral.envelope.maximumLinearComponent);
+}
+
+TEST(TestVulkanSignalEnvelopePolicy, PictureAdjustmentOnADirectRouteHasNoEnvelope)
+{
+  const auto source = RgbSdrSource();
+  auto request = QualifiedSdrRequest(source);
+  request.processing.pictureAdjustment = {0.1F, 1.0F};
+  const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
+                                                         1080, true, 17);
+  EXPECT_FALSE(decision.IsQualified());
+  EXPECT_FALSE(decision.envelope.IsKnown());
+}
+
 TEST(TestVulkanSignalEnvelopePolicy, ScalingFailsClosedToUnknown)
 {
   auto source = RgbSdrSource();

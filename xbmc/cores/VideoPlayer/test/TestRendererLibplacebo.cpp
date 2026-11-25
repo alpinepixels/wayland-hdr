@@ -572,9 +572,11 @@ TEST_F(RendererLibplaceboTest, CapabilitiesAndOutputHooksRemainFailClosed)
   EXPECT_TRUE(renderer.Supports(RENDERFEATURE_VERTICAL_SHIFT));
   EXPECT_TRUE(renderer.Supports(RENDERFEATURE_PIXEL_RATIO));
   EXPECT_TRUE(renderer.Supports(RENDERFEATURE_ROTATION));
+  // Brightness and contrast are exposed like tone mapping: policy grants them only on a
+  // qualified colour-processing route, and this DIRECT_ONLY lifetime has none.
+  EXPECT_TRUE(renderer.Supports(RENDERFEATURE_BRIGHTNESS));
+  EXPECT_TRUE(renderer.Supports(RENDERFEATURE_CONTRAST));
   EXPECT_FALSE(renderer.Supports(RENDERFEATURE_NONLINSTRETCH));
-  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_BRIGHTNESS));
-  EXPECT_FALSE(renderer.Supports(RENDERFEATURE_CONTRAST));
   EXPECT_FALSE(renderer.Supports(RENDERFEATURE_GAMMA));
   EXPECT_FALSE(renderer.Supports(RENDERFEATURE_POSTPROCESS));
   EXPECT_FALSE(renderer.Supports(RENDERFEATURE_NOISE));

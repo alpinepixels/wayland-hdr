@@ -70,6 +70,7 @@ bool HasSameRendererColorCapabilities(const RendererColorCapabilities& left,
          left.hdr10SignalContainment == right.hdr10SignalContainment &&
          left.peakDetection == right.peakDetection &&
          left.scalerPresets == right.scalerPresets &&
+         left.pictureAdjustments == right.pictureAdjustments &&
          left.nativePlatformPresentation == right.nativePlatformPresentation;
 }
 
@@ -141,7 +142,8 @@ bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
          normalizedLeft.toneMapParameter == normalizedRight.toneMapParameter &&
          normalizedLeft.peakDetectionPreference ==
              normalizedRight.peakDetectionPreference &&
-         normalizedLeft.scalerPreset == normalizedRight.scalerPreset;
+         normalizedLeft.scalerPreset == normalizedRight.scalerPreset &&
+         normalizedLeft.pictureAdjustment == normalizedRight.pictureAdjustment;
 }
 
 bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,

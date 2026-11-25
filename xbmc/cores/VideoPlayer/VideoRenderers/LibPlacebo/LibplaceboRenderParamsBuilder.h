@@ -148,7 +148,15 @@ private:
   {
   }
 
+  // pl_render_params retains this pointer across moves, so it is heap-backed like the others.
+  void AttachColorAdjustment(std::unique_ptr<pl_color_adjustment> adjustment)
+  {
+    m_colorAdjustment = std::move(adjustment);
+    m_params.color_adjustment = m_colorAdjustment.get();
+  }
+
   std::unique_ptr<pl_color_map_params> m_colorMap;
+  std::unique_ptr<pl_color_adjustment> m_colorAdjustment;
   std::unique_ptr<pl_peak_detect_params> m_peakDetect;
   std::unique_ptr<pl_deinterlace_params> m_deinterlace;
   std::unique_ptr<ContainmentState> m_containmentState;

@@ -72,6 +72,11 @@ VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
     return VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE;
   if (!IsVideoScalerPresetValid(state.reconstruction.scaler))
     return VideoColorProcessingInvalidReason::INVALID_SCALER_PRESET;
+  if (!IsVideoPictureAdjustmentStateValid(state.pictureAdjustment) ||
+      (!state.pictureAdjustment.IsNeutral() &&
+       (state.path != ProcessingPath::COLOR_PROCESSOR ||
+        state.dolbyVisionReshape != DolbyVisionReshapeMode::NONE)))
+    return VideoColorProcessingInvalidReason::INVALID_PICTURE_ADJUSTMENT;
   if (state.colorMap.toneMapMethod != VideoToneMapMethod::OFF &&
       state.colorMap.toneMapMethod != VideoToneMapMethod::REINHARD &&
       state.colorMap.toneMapMethod != VideoToneMapMethod::ACES &&

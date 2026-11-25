@@ -11474,6 +11474,8 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
   // qualified default.
   candidate.settings.scalerPreset =
       KODI::VIDEO::LIBPLACEBO::ScalerPresetForScalingMethod(videoSettings.m_ScalingMethod);
+  // The per-file brightness and contrast sliders. Policy decides whether the route executes them.
+  candidate.settings.pictureAdjustment = {videoSettings.m_Brightness, videoSettings.m_Contrast};
 
   if (!winSystem)
   {

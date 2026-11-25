@@ -184,6 +184,16 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
       result.processing.path != ProcessingPath::NONE &&
       IsVideoScalerPresetValid(settings.scalerPreset))
     result.processing.reconstruction.scaler = settings.scalerPreset;
+  // Brightness and contrast are a colour transform on the source-encoded signal, so they execute
+  // only where this route already processes colour. DIRECT keeps its no-transform contract.
+  result.pictureAdjustmentEligible =
+      renderer.pictureAdjustments && qualifiedExecution &&
+      result.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+      result.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE;
+  if (result.pictureAdjustmentEligible && settings.pictureAdjustment.IsValid())
+    result.processing.pictureAdjustment = ResolveVideoPictureAdjustment(
+        settings.pictureAdjustment, source.encoding.transfer == AVCOL_TRC_SMPTE2084 ||
+                                        source.encoding.transfer == AVCOL_TRC_ARIB_STD_B67);
   result.desiredOutput.encoding = output;
   result.desiredOutput.mode = OutputMode(output);
   result.desiredOutput.renderTarget.mode = renderer.renderTargetMode;
