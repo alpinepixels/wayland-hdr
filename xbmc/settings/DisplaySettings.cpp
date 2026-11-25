@@ -89,6 +89,57 @@ bool IsDefaultCalibration(const RESOLUTION_INFO& info)
          info.Overscan.bottom == info.iHeight && info.iSubtitles == info.iHeight &&
          info.fPixelRatio == 1.0f;
 }
+
+std::optional<KODI::WINDOWING::DisplayAdaptationSettingsValues> ReadDisplayAdaptationSettings()
+{
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  if (!settingsComponent || !settingsComponent->GetSettings())
+    return std::nullopt;
+
+  const auto settings = settingsComponent->GetSettings();
+  KODI::WINDOWING::DisplayAdaptationSettingsValues values;
+  values.refreshAdjustmentSetting =
+      settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE);
+  for (const auto& value : settings->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST))
+    values.resolutionWhitelist.push_back(value.asString());
+  values.doubleRefreshRatePreferred = settings->GetBool("videoscreen.whitelistdoublerefreshrate");
+  values.allowThreeToTwoPulldown = settings->GetBool("videoscreen.whitelistpulldown");
+
+  const auto advancedSettings = settingsComponent->GetAdvancedSettings();
+  if (advancedSettings)
+  {
+    values.advancedOverrides.reserve(advancedSettings->m_videoAdjustRefreshOverrides.size());
+    for (const auto& overrideValue : advancedSettings->m_videoAdjustRefreshOverrides)
+      values.advancedOverrides.push_back({overrideValue.fpsmin, overrideValue.fpsmax,
+                                          overrideValue.refreshmin, overrideValue.refreshmax,
+                                          overrideValue.fallback});
+  }
+  return values;
+}
+
+KODI::WINDOWING::PhysicalDisplayModeSelectionDecision EmptySelectionDecision(
+    KODI::WINDOWING::DisplayModeSelectionReason reason,
+    const KODI::WINDOWING::PlaybackVideoContentEvidence& content,
+    const std::optional<KODI::WINDOWING::DisplayAdaptationPolicy>& policy,
+    const std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot)
+{
+  KODI::WINDOWING::PhysicalDisplayModeSelectionDecision decision;
+  if (reason == KODI::WINDOWING::DisplayModeSelectionReason::ADAPTATION_DISABLED)
+    decision.action = KODI::WINDOWING::DisplayModeSelectionAction::NONE;
+  decision.reason = reason;
+  if (content.session.IsValid())
+    decision.session = content.session;
+  if (content.contentRevision.IsValid())
+    decision.contentRevision = content.contentRevision;
+  if (policy)
+    decision.policyRevision = policy->revision;
+  if (snapshot)
+  {
+    decision.output = snapshot->inventory.association;
+    decision.catalogue = snapshot->inventory.catalogue;
+  }
+  return decision;
+}
 } // unnamed namespace
 
 CDisplaySettings::CDisplaySettings()
@@ -462,7 +513,51 @@ void CDisplaySettings::SetCurrentResolution(RESOLUTION resolution, bool save /* 
 
 RESOLUTION CDisplaySettings::GetDisplayResolution() const
 {
-  return GetResolutionFromString(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_VIDEOSCREEN_SCREENMODE));
+  return GetResolutionFromString(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
+      CSettings::SETTING_VIDEOSCREEN_SCREENMODE));
+}
+
+std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> CDisplaySettings::
+    GetDisplayAdaptationPolicy() const
+{
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  return GetDisplayAdaptationPolicy(winSystem ? winSystem->GetQualifiedPhysicalDisplaySnapshot()
+                                              : std::nullopt);
+}
+
+std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> CDisplaySettings::
+    GetDisplayAdaptationPolicy(
+        const std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot) const
+{
+  const auto values = ReadDisplayAdaptationSettings();
+  if (!values)
+    return std::nullopt;
+  const auto revision = m_adaptationPolicyRevision.Observe(*values);
+  if (!revision)
+    return std::nullopt;
+  return KODI::WINDOWING::BuildDisplayAdaptationPolicy(*values, *revision, snapshot);
+}
+
+KODI::WINDOWING::PhysicalDisplayModeSelectionDecision CDisplaySettings::SelectPhysicalDisplayMode(
+    const KODI::WINDOWING::PlaybackVideoContentEvidence& content,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::duration maximumObservationAge) const
+{
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  const auto snapshot = winSystem ? winSystem->GetQualifiedPhysicalDisplaySnapshot() : std::nullopt;
+  const auto policy = GetDisplayAdaptationPolicy(snapshot);
+  if (!policy)
+    return EmptySelectionDecision(KODI::WINDOWING::DisplayModeSelectionReason::INVALID_POLICY,
+                                  content, policy, snapshot);
+  if (policy->refreshAdjustment == KODI::WINDOWING::DisplayRefreshAdjustmentMode::OFF)
+    return EmptySelectionDecision(KODI::WINDOWING::DisplayModeSelectionReason::ADAPTATION_DISABLED,
+                                  content, policy, snapshot);
+  if (!snapshot)
+    return EmptySelectionDecision(
+        KODI::WINDOWING::DisplayModeSelectionReason::INSUFFICIENT_PHYSICAL_DISPLAY_AUTHORITY,
+        content, policy, snapshot);
+  return KODI::WINDOWING::SelectQualifiedPhysicalDisplayMode(*snapshot, content, *policy, now,
+                                                             maximumObservationAge);
 }
 
 const RESOLUTION_INFO& CDisplaySettings::GetResolutionInfo(size_t index) const
@@ -743,6 +838,28 @@ void CDisplaySettings::SettingOptionsModesFiller(const std::shared_ptr<const CSe
                                                  std::vector<StringSettingOption>& list,
                                                  std::string& current)
 {
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  const auto physical = winSystem ? winSystem->GetQualifiedPhysicalDisplaySnapshot() : std::nullopt;
+  if (physical)
+  {
+    if (!physical->IsStructurallyValid() || !physical->capabilities.CanObserveModes() ||
+        !physical->inventory.IsCurrent())
+      return;
+
+    for (const auto& option :
+         KODI::WINDOWING::ProjectLegacyPhysicalModeWhitelistOptions(physical->inventory))
+    {
+      list.emplace_back(StringUtils::Format("{}x{}p {:.2f}Hz", option.numericalValue.width,
+                                            option.numericalValue.height,
+                                            static_cast<double>(option.numericalValue.refreshMilliHz) /
+                                                1000.0),
+                        option.persistedValue);
+    }
+    std::ranges::sort(list, [](const StringSettingOption& lhs, const StringSettingOption& rhs)
+                      { return lhs.value > rhs.value; });
+    return;
+  }
+
   for (auto index = static_cast<unsigned int>(RES_CUSTOM);
        index < CDisplaySettings::GetInstance().ResolutionInfoSize(); ++index)
   {

@@ -6,7 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
-#include "windowing/DisplayAdaptation.h"
+#include "windowing/DisplayModeSelector.h"
 
 #include <gtest/gtest.h>
 
@@ -41,9 +41,11 @@ QualifiedPhysicalDisplayMode Mode(const PhysicalOutputSurfaceAssociation& associ
                                   std::int32_t width = 3840,
                                   std::int32_t height = 2160,
                                   std::int32_t refreshMilliHz = 143976,
-                                  std::string nativeIdentity = "native-mode-23")
+                                  std::string nativeIdentity = "native-mode-23",
+                                  bool current = false,
+                                  bool preferred = false)
 {
-  return {{CSizeInt{width, height}, refreshMilliHz, false, false},
+  return {{CSizeInt{width, height}, refreshMilliHz, current, preferred},
           {"test-backend", std::move(nativeIdentity)},
           association,
           Catalogue(association, catalogueGeneration)};
@@ -81,6 +83,43 @@ QualifiedPhysicalDisplaySnapshot QualifiedSnapshot(
   return {Inventory(association, {Mode(association),
                                   Mode(association, 8, 3840, 2160, 120000, "native-mode-60")}),
           Observation(association), Capabilities()};
+}
+
+QualifiedPhysicalDisplaySnapshot SnapshotWithModes(
+    const PhysicalOutputSurfaceAssociation& association,
+    std::vector<QualifiedPhysicalDisplayMode> modes,
+    std::int32_t currentMilliHz,
+    const std::string& currentNativeIdentity,
+    std::uint64_t catalogueGeneration = 8,
+    PhysicalDisplayBackendCapabilities capabilities = Capabilities())
+{
+  return {Inventory(association, std::move(modes), catalogueGeneration),
+          Observation(association, currentMilliHz, 21, currentNativeIdentity), capabilities};
+}
+
+PlaybackVideoContentEvidence Content(std::uint64_t numerator, std::uint64_t denominator = 1)
+{
+  PlaybackVideoContentEvidence content;
+  content.session = {9};
+  content.contentRevision = {4};
+  const ExactPositiveRational rate{numerator, denominator};
+  content.frameRate = {{rate},
+                       PlaybackEvidenceProvenance::CONFIGURED_STREAM,
+                       PlaybackEvidenceQualification::QUALIFIED};
+  content.effectivePresentationCadence = {
+      {rate}, PlaybackEvidenceProvenance::DECODER_OUTPUT, PlaybackEvidenceQualification::QUALIFIED};
+  return content;
+}
+
+DisplayAdaptationPolicy Policy(
+    DisplayRefreshAdjustmentMode adjustment = DisplayRefreshAdjustmentMode::ALWAYS)
+{
+  DisplayAdaptationPolicy policy;
+  policy.revision = {6};
+  policy.refreshAdjustment = adjustment;
+  policy.whitelistEligibility = VideoModeWhitelistEligibility::NOT_CONFIGURED;
+  policy.allowThreeToTwoPulldown = true;
+  return policy;
 }
 
 PhysicalDisplayModeIntent AdaptationIntent(const PhysicalOutputSurfaceAssociation& association,
@@ -239,7 +278,8 @@ TEST(TestDisplayAdaptation, PolicyCarriesExistingAdjustmentWhitelistAndOverrideI
   DisplayAdaptationPolicy policy;
   policy.revision = {3};
   policy.refreshAdjustment = DisplayRefreshAdjustmentMode::ON_START_STOP;
-  policy.whitelistEligibility = VideoModeWhitelistEligibility::ELIGIBLE;
+  policy.whitelistEligibility = VideoModeWhitelistEligibility::NOT_EVALUATED;
+  policy.unresolvedWhitelistEntryCount = 1;
   policy.doubleRefreshRatePreferred = true;
   policy.allowThreeToTwoPulldown = false;
   policy.advancedOverrides.push_back({23.976f, 23.976f, 47.952f, 48.0f, false});
@@ -247,6 +287,571 @@ TEST(TestDisplayAdaptation, PolicyCarriesExistingAdjustmentWhitelistAndOverrideI
   EXPECT_TRUE(policy.IsValid());
   policy.refreshAdjustment = static_cast<DisplayRefreshAdjustmentMode>(255);
   EXPECT_FALSE(policy.IsValid());
+}
+
+TEST(TestDisplayAdaptation, ExistingSettingsValuesMapToSharedPolicyWithoutChangingIdentifiers)
+{
+  const std::vector<std::pair<int, DisplayRefreshAdjustmentMode>> cases{
+      {0, DisplayRefreshAdjustmentMode::OFF},
+      {1, DisplayRefreshAdjustmentMode::ALWAYS},
+      {2, DisplayRefreshAdjustmentMode::ON_START_STOP},
+      {3, DisplayRefreshAdjustmentMode::ON_START}};
+  DisplayAdaptationPolicyRevision revision{1};
+  for (const auto& [setting, expected] : cases)
+  {
+    DisplayAdaptationSettingsValues values;
+    values.refreshAdjustmentSetting = setting;
+    const auto policy = BuildDisplayAdaptationPolicy(values, revision, std::nullopt);
+    ASSERT_TRUE(policy);
+    EXPECT_EQ(policy->refreshAdjustment, expected);
+    EXPECT_EQ(policy->whitelistEligibility, VideoModeWhitelistEligibility::NOT_CONFIGURED);
+    EXPECT_TRUE(policy->doubleRefreshRatePreferred);
+    EXPECT_TRUE(policy->allowThreeToTwoPulldown);
+  }
+  DisplayAdaptationSettingsValues invalid;
+  invalid.refreshAdjustmentSetting = 4;
+  EXPECT_FALSE(BuildDisplayAdaptationPolicy(invalid, revision, std::nullopt));
+}
+
+TEST(TestDisplayAdaptation, OffPolicyProducesNoAutomaticSelection)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 120000, "native-120");
+  const auto snapshot = SnapshotWithModes(association, {current}, 120000, "native-120");
+  DisplayAdaptationSettingsValues values;
+  values.refreshAdjustmentSetting = 0;
+  const auto policy = BuildDisplayAdaptationPolicy(values, {1}, snapshot);
+  ASSERT_TRUE(policy);
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *policy, kNow);
+  EXPECT_TRUE(decision.IsValid());
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::NONE);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::ADAPTATION_DISABLED);
+  EXPECT_FALSE(decision.selectedMode);
+}
+
+TEST(TestDisplayAdaptation, PolicyRevisionChangesOnlyWhenRelevantSettingsChange)
+{
+  DisplayAdaptationPolicyRevisionTracker tracker;
+  DisplayAdaptationSettingsValues values;
+  const auto first = tracker.Observe(values);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->value, 1u);
+  EXPECT_EQ(tracker.Observe(values), first);
+  values.doubleRefreshRatePreferred = true;
+  const auto changed = tracker.Observe(values);
+  ASSERT_TRUE(changed);
+  EXPECT_EQ(changed->value, first->value + 1);
+}
+
+TEST(TestDisplayAdaptation, LegacyWhitelistValuesRoundTripExactMilliHertz)
+{
+  const PhysicalDisplayMode fractional{CSizeInt{3840, 2160}, 143976, false, false};
+  const auto serialized = FormatLegacyPhysicalModeValue(fractional);
+  ASSERT_TRUE(serialized);
+  EXPECT_EQ(*serialized, "0384002160143.97600pstd");
+  EXPECT_EQ(ParseLegacyPhysicalModeValue(*serialized),
+            (std::optional{LegacyPhysicalModeValue{3840, 2160, 143976}}));
+  EXPECT_FALSE(ParseLegacyPhysicalModeValue("03840021600143.97600istd"));
+  EXPECT_FALSE(ParseLegacyPhysicalModeValue("03840021600143.97600psbs"));
+  EXPECT_FALSE(ParseLegacyPhysicalModeValue("03840021600143.97600"));
+}
+
+TEST(TestDisplayAdaptation, ExplicitWhitelistMapsToExactCurrentNativeIdentity)
+{
+  const auto association = Association();
+  const auto permitted = Mode(association, 8, 3840, 2160, 120000, "native-120");
+  const auto snapshot = SnapshotWithModes(
+      association, {Mode(association, 8, 3840, 2160, 143976, "native-mode-23"), permitted}, 143976,
+      "native-mode-23");
+  const auto value = FormatLegacyPhysicalModeValue(permitted.mode);
+  ASSERT_TRUE(value);
+  DisplayAdaptationSettingsValues settings;
+  settings.refreshAdjustmentSetting = 1;
+  settings.resolutionWhitelist = {*value};
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  ASSERT_TRUE(policy->IsValid());
+  ASSERT_EQ(policy->whitelistEligibility, VideoModeWhitelistEligibility::ELIGIBLE);
+  ASSERT_EQ(policy->explicitWhitelistModeGroups.size(), 1u);
+  EXPECT_EQ(policy->explicitWhitelistModeGroups.front().nativeCandidates,
+            (std::vector{permitted}));
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+  EXPECT_EQ(decision.selectedMode, permitted);
+}
+
+TEST(TestDisplayAdaptation, DuplicateNativeModesProjectToOnePersistedNumericalOption)
+{
+  const auto association = Association();
+  const auto modes = std::vector{
+      Mode(association, 8, 3840, 2160, 60000, "12"),
+      Mode(association, 8, 3840, 2160, 60000, "13"),
+      Mode(association, 8, 3840, 2160, 59940, "14"),
+      Mode(association, 8, 3840, 2160, 59940, "15"),
+      Mode(association, 8, 3840, 2160, 50000, "17"),
+      Mode(association, 8, 3840, 2160, 50000, "18")};
+  const auto projected = ProjectLegacyPhysicalModeWhitelistOptions(Inventory(association, modes));
+  ASSERT_EQ(projected.size(), 3u);
+
+  const auto checkGroup = [&](std::int32_t refreshMilliHz,
+                              const std::vector<std::string>& expectedIdentities)
+  {
+    const auto option = std::find_if(projected.begin(), projected.end(),
+                                     [&](const auto& item)
+                                     { return item.numericalValue.refreshMilliHz == refreshMilliHz; });
+    ASSERT_NE(option, projected.end());
+    EXPECT_EQ(option->numericalValue.width, 3840);
+    EXPECT_EQ(option->numericalValue.height, 2160);
+    ASSERT_EQ(option->nativeCandidates.size(), expectedIdentities.size());
+    std::vector<std::string> identities;
+    for (const auto& candidate : option->nativeCandidates)
+      identities.push_back(candidate.nativeModeIdentity.value);
+    EXPECT_EQ(identities, expectedIdentities);
+    EXPECT_TRUE(option->HasAmbiguousNativeIdentities());
+  };
+  checkGroup(60000, {"12", "13"});
+  checkGroup(59940, {"14", "15"});
+  checkGroup(50000, {"17", "18"});
+}
+
+TEST(TestDisplayAdaptation, DuplicateWhitelistRetainsExactCurrentNativeIdentity)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 60000, "13", true);
+  const auto alternate = Mode(association, 8, 3840, 2160, 60000, "12");
+  const auto snapshot =
+      SnapshotWithModes(association, {alternate, current}, 60000, "13");
+  const auto value = FormatLegacyPhysicalModeValue(current.mode);
+  ASSERT_TRUE(value);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*value};
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  ASSERT_TRUE(policy->IsValid());
+  ASSERT_EQ(policy->explicitWhitelistModeGroups.size(), 1u);
+  ASSERT_EQ(policy->explicitWhitelistModeGroups.front().nativeCandidates.size(), 2u);
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(60), *policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+  ASSERT_TRUE(decision.selectedMode);
+  EXPECT_EQ(decision.selectedMode->nativeModeIdentity.value, "13");
+  const auto intent = AdaptationIntent(association, *decision.selectedMode);
+  EXPECT_EQ(intent.target.nativeModeIdentity.value, "13");
+  EXPECT_TRUE(intent.IsQualifiedBy(snapshot, kNow, kMaxAge));
+}
+
+TEST(TestDisplayAdaptation, AmbiguousNoncurrentWhitelistIdentityDefersSelection)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional", true);
+  const auto first = Mode(association, 8, 3840, 2160, 60000, "12");
+  const auto second = Mode(association, 8, 3840, 2160, 60000, "13");
+  const auto snapshot = SnapshotWithModes(
+      association, {current, first, second}, 143976, "current-fractional");
+  const auto value = FormatLegacyPhysicalModeValue(first.mode);
+  ASSERT_TRUE(value);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*value};
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  ASSERT_EQ(policy->whitelistEligibility, VideoModeWhitelistEligibility::ELIGIBLE);
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(60), *policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::DEFER);
+  EXPECT_EQ(decision.reason,
+            DisplayModeSelectionReason::AMBIGUOUS_WHITELIST_NATIVE_MODE_IDENTITY);
+  EXPECT_FALSE(decision.selectedMode);
+}
+
+TEST(TestDisplayAdaptation, MixedWhitelistKeepsResolvedModesAndCountsUnresolvedEntries)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional", true);
+  const auto permitted = Mode(association, 8, 3840, 2160, 120000, "native-120");
+  const auto snapshot = SnapshotWithModes(
+      association, {current, permitted}, 143976, "current-fractional");
+  const auto permittedValue = FormatLegacyPhysicalModeValue(permitted.mode);
+  ASSERT_TRUE(permittedValue);
+  const auto unavailableValue = FormatLegacyPhysicalModeValue(
+      PhysicalDisplayMode{CSizeInt{1920, 1080}, 100000, false, false});
+  ASSERT_TRUE(unavailableValue);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*permittedValue, "malformed", *unavailableValue};
+  const auto persistedSettings = settings.resolutionWhitelist;
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  ASSERT_TRUE(policy->IsValid());
+  EXPECT_EQ(policy->whitelistEligibility, VideoModeWhitelistEligibility::ELIGIBLE);
+  ASSERT_EQ(policy->explicitWhitelistModeGroups.size(), 1u);
+  EXPECT_EQ(policy->unresolvedWhitelistEntryCount, 2u);
+  EXPECT_EQ(settings.resolutionWhitelist, persistedSettings);
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+  EXPECT_EQ(decision.selectedMode, permitted);
+}
+
+TEST(TestDisplayAdaptation, EntirelyUnresolvedWhitelistRemainsRestrictive)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional", true);
+  const auto unrelated = Mode(association, 8, 3840, 2160, 60000, "native-60");
+  const auto snapshot = SnapshotWithModes(
+      association, {current, unrelated}, 143976, "current-fractional");
+  const auto unavailableValue = FormatLegacyPhysicalModeValue(
+      PhysicalDisplayMode{CSizeInt{1920, 1080}, 100000, false, false});
+  ASSERT_TRUE(unavailableValue);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {"malformed", *unavailableValue};
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  ASSERT_TRUE(policy->IsValid());
+  EXPECT_EQ(policy->whitelistEligibility, VideoModeWhitelistEligibility::INELIGIBLE);
+  EXPECT_TRUE(policy->explicitWhitelistModeGroups.empty());
+  EXPECT_EQ(policy->unresolvedWhitelistEntryCount, 2u);
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(60), *policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::NO_PERMITTED_COMPATIBLE_MODE);
+  EXPECT_EQ(decision.selectedMode, current);
+}
+
+TEST(TestDisplayAdaptation, CatalogueReplacementInvalidatesPreviouslyMappedWhitelistAuthority)
+{
+  const auto association = Association();
+  const auto oldMode = Mode(association, 8, 3840, 2160, 120000, "native-120");
+  const auto oldSnapshot = SnapshotWithModes(
+      association, {Mode(association, 8, 3840, 2160, 143976, "native-mode-23"), oldMode}, 143976,
+      "native-mode-23");
+  const auto value = FormatLegacyPhysicalModeValue(oldMode.mode);
+  ASSERT_TRUE(value);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*value};
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, oldSnapshot);
+  ASSERT_TRUE(policy);
+
+  const auto newCurrent = Mode(association, 9, 3840, 2160, 143976, "native-mode-23");
+  const auto newPermitted = Mode(association, 9, 3840, 2160, 120000, "native-120");
+  const auto newSnapshot =
+      SnapshotWithModes(association, {newCurrent, newPermitted}, 143976, "native-mode-23", 9);
+  const auto decision = SelectQualifiedPhysicalDisplayMode(newSnapshot, Content(24), *policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::DEFER);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::INSUFFICIENT_PHYSICAL_DISPLAY_AUTHORITY);
+}
+
+TEST(TestDisplayAdaptation, SelectionUsesQualifiedObservationWithoutMutationPermission)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 120000, "native-120");
+  auto snapshot = SnapshotWithModes(association, {current}, 120000, "native-120", 8,
+                                    {true, true, false, true, false});
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::CURRENT_MODE_ALREADY_SUITABLE);
+  EXPECT_EQ(decision.selectedMode, current);
+}
+
+TEST(TestDisplayAdaptation, ExactCadenceTableRetainsOrSelectsExpectedMode)
+{
+  struct Case
+  {
+    std::uint64_t numerator;
+    std::uint64_t denominator;
+    std::int32_t currentMilliHz;
+    std::int32_t alternativeMilliHz;
+    std::string currentId;
+    std::string alternativeId;
+    std::uint64_t expectedMultiple;
+    bool expectAlternative;
+  };
+  const std::vector<Case> cases{
+      {24, 1, 144000, 0, "current", "", 6, false},
+      {24, 1, 120000, 0, "current", "", 5, false},
+      {24000, 1001, 144000, 143856, "current", "fractional-match", 6, true},
+      {25, 1, 100000, 0, "current", "", 4, false},
+      {30, 1, 120000, 0, "current", "", 4, false},
+      {30000, 1001, 119880, 0, "current", "", 4, false},
+      {50, 1, 100000, 0, "current", "", 2, false},
+      {60000, 1001, 119880, 0, "current", "", 2, false},
+      {60, 1, 120000, 0, "current", "", 2, false},
+  };
+
+  for (const auto& test : cases)
+  {
+    const auto association = Association();
+    std::vector<QualifiedPhysicalDisplayMode> modes{
+        Mode(association, 8, 3840, 2160, test.currentMilliHz, test.currentId)};
+    if (test.expectAlternative)
+      modes.push_back(
+          Mode(association, 8, 3840, 2160, test.alternativeMilliHz, test.alternativeId));
+    const auto snapshot =
+        SnapshotWithModes(association, std::move(modes), test.currentMilliHz, test.currentId);
+    const auto decision = SelectQualifiedPhysicalDisplayMode(
+        snapshot, Content(test.numerator, test.denominator), Policy(), kNow);
+    ASSERT_TRUE(decision.IsValid());
+    ASSERT_TRUE(decision.cadenceMultiple);
+    EXPECT_EQ(*decision.cadenceMultiple, test.expectedMultiple);
+    EXPECT_EQ(decision.action, test.expectAlternative
+                                   ? DisplayModeSelectionAction::SELECT_ALTERNATIVE
+                                   : DisplayModeSelectionAction::RETAIN_CURRENT);
+    if (test.expectAlternative)
+    {
+      EXPECT_EQ(decision.selectedMode->mode.refreshMilliHz, test.alternativeMilliHz);
+    }
+  }
+}
+
+TEST(TestDisplayAdaptation, FractionalAndIntegerCadenceFamiliesAreNotConflated)
+{
+  const auto association = Association();
+  const auto integer144 = Mode(association, 8, 3840, 2160, 144000, "144-integer");
+  const auto snapshot = SnapshotWithModes(association, {integer144}, 144000, "144-integer");
+  const auto fractional =
+      SelectQualifiedPhysicalDisplayMode(snapshot, Content(24000, 1001), Policy(), kNow);
+  EXPECT_EQ(fractional.reason, DisplayModeSelectionReason::NO_PERMITTED_COMPATIBLE_MODE);
+  EXPECT_EQ(fractional.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+  const auto integer = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), Policy(), kNow);
+  EXPECT_EQ(integer.reason, DisplayModeSelectionReason::CURRENT_MODE_ALREADY_SUITABLE);
+}
+
+TEST(TestDisplayAdaptation, FractionalCadenceToleranceIsSymmetricAndBounded)
+{
+  const auto association = Association();
+  const auto outside = Mode(association, 8, 3840, 2160, 143858, "outside-tolerance");
+  const auto inside = Mode(association, 8, 3840, 2160, 143857, "inside-tolerance");
+  const auto snapshot = SnapshotWithModes(association, {outside, inside}, 143858,
+                                          "outside-tolerance");
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24000, 1001),
+                                                           Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+  EXPECT_EQ(decision.selectedMode, inside);
+  EXPECT_EQ(decision.cadenceMultiple, 6u);
+
+  const auto belowTolerance = Mode(association, 8, 3840, 2160, 143855, "below-tolerance");
+  const auto lowerInside = Mode(association, 8, 3840, 2160, 143856, "lower-inside-tolerance");
+  const auto lowerSnapshot = SnapshotWithModes(association, {belowTolerance, lowerInside},
+                                               143855, "below-tolerance");
+  const auto lowerDecision = SelectQualifiedPhysicalDisplayMode(
+      lowerSnapshot, Content(24000, 1001), Policy(), kNow);
+  EXPECT_EQ(lowerDecision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+  EXPECT_EQ(lowerDecision.selectedMode, lowerInside);
+  EXPECT_EQ(lowerDecision.cadenceMultiple, 6u);
+}
+
+TEST(TestDisplayAdaptation, HigherIntegerMultiplesAreConsidered)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 240000, "240-hz");
+  const auto snapshot = SnapshotWithModes(association, {current}, 240000, "240-hz");
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), Policy(), kNow);
+  ASSERT_TRUE(decision.cadenceMultiple);
+  EXPECT_EQ(*decision.cadenceMultiple, 10u);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::CURRENT_MODE_ALREADY_SUITABLE);
+}
+
+TEST(TestDisplayAdaptation, DoubleRefreshPreferencePrefersTwoTimesWithoutExcludingHigherMultiples)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 144000, "current-144");
+  const auto doubleMode = Mode(association, 8, 3840, 2160, 47999, "double-near");
+  const auto tripleMode = Mode(association, 8, 3840, 2160, 72000, "triple-exact");
+  const auto snapshot =
+      SnapshotWithModes(association, {current, doubleMode, tripleMode}, 144000, "current-144");
+  const auto doubleValue = FormatLegacyPhysicalModeValue(doubleMode.mode);
+  const auto tripleValue = FormatLegacyPhysicalModeValue(tripleMode.mode);
+  ASSERT_TRUE(doubleValue && tripleValue);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*doubleValue, *tripleValue};
+  settings.doubleRefreshRatePreferred = true;
+  auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *policy, kNow);
+  EXPECT_EQ(decision.selectedMode, doubleMode);
+  EXPECT_EQ(decision.cadenceMultiple, 2u);
+
+  settings.doubleRefreshRatePreferred = false;
+  policy = BuildDisplayAdaptationPolicy(settings, {7}, snapshot);
+  ASSERT_TRUE(policy);
+  decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *policy, kNow);
+  EXPECT_EQ(decision.selectedMode, tripleMode);
+  EXPECT_EQ(decision.cadenceMultiple, 3u);
+}
+
+TEST(TestDisplayAdaptation, ExactSingleRefreshPrecedesPreferredDoubleRefresh)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 144000, "current-144");
+  const auto single = Mode(association, 8, 3840, 2160, 24000, "single-24");
+  const auto doubled = Mode(association, 8, 3840, 2160, 48000, "double-48");
+  const auto tripled = Mode(association, 8, 3840, 2160, 72000, "triple-72");
+  const auto snapshot = SnapshotWithModes(association, {current, tripled, doubled, single},
+                                          144000, "current-144");
+  const auto singleValue = FormatLegacyPhysicalModeValue(single.mode);
+  const auto doubleValue = FormatLegacyPhysicalModeValue(doubled.mode);
+  const auto tripleValue = FormatLegacyPhysicalModeValue(tripled.mode);
+  ASSERT_TRUE(singleValue && doubleValue && tripleValue);
+  DisplayAdaptationSettingsValues values;
+  values.resolutionWhitelist = {*singleValue, *doubleValue, *tripleValue};
+  values.doubleRefreshRatePreferred = true;
+  const auto policy = BuildDisplayAdaptationPolicy(values, {1}, snapshot);
+  ASSERT_TRUE(policy);
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *policy, kNow);
+  EXPECT_EQ(decision.selectedMode, single);
+  EXPECT_EQ(decision.cadenceMultiple, 1u);
+}
+
+TEST(TestDisplayAdaptation, QualifiedPreferredNativeModeBreaksEquivalentCadenceTie)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 144000, "current-144");
+  const auto ordinary = Mode(association, 8, 3840, 2160, 120000, "ordinary-120");
+  const auto preferred = Mode(association, 8, 3840, 2160, 90000, "preferred-90", false, true);
+  const auto snapshot = SnapshotWithModes(association, {current, ordinary, preferred}, 144000,
+                                          "current-144");
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(30), Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+  EXPECT_EQ(decision.selectedMode, preferred);
+  EXPECT_EQ(decision.cadenceMultiple, 3u);
+}
+
+TEST(TestDisplayAdaptation, ThreeToTwoPulldownIsFallbackAndExplicitPreferenceIsMeaningful)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 60000, "60-hz");
+  const auto snapshot = SnapshotWithModes(association, {current}, 60000, "60-hz");
+  auto noWhitelist = Policy();
+  auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), noWhitelist, kNow);
+  EXPECT_TRUE(decision.usedThreeToTwoPulldown);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::CURRENT_MODE_ALREADY_SUITABLE);
+
+  const auto value = FormatLegacyPhysicalModeValue(current.mode);
+  ASSERT_TRUE(value);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*value};
+  settings.allowThreeToTwoPulldown = false;
+  auto explicitPolicy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(explicitPolicy);
+  decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *explicitPolicy, kNow);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::NO_PERMITTED_COMPATIBLE_MODE);
+
+  settings.allowThreeToTwoPulldown = true;
+  explicitPolicy = BuildDisplayAdaptationPolicy(settings, {7}, snapshot);
+  ASSERT_TRUE(explicitPolicy);
+  decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *explicitPolicy, kNow);
+  EXPECT_TRUE(decision.usedThreeToTwoPulldown);
+}
+
+TEST(TestDisplayAdaptation, AdvancedOverrideKeepsLegacyPrecedenceButCannotInventModes)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 144000, "current-144");
+  const auto overrideMode = Mode(association, 8, 3840, 2160, 48000, "override-48");
+  const auto snapshot =
+      SnapshotWithModes(association, {current, overrideMode}, 144000, "current-144");
+  const auto currentValue = FormatLegacyPhysicalModeValue(current.mode);
+  ASSERT_TRUE(currentValue);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*currentValue};
+  settings.advancedOverrides.push_back({23.9f, 24.1f, 47.9f, 48.1f, false});
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  const auto decision =
+      SelectQualifiedPhysicalDisplayMode(snapshot, Content(24000, 1001), *policy, kNow);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::EXPLICIT_OVERRIDE_APPLIED);
+  EXPECT_EQ(decision.selectedMode, overrideMode);
+
+  auto unavailableSnapshot = SnapshotWithModes(association, {current}, 144000, "current-144");
+  settings.advancedOverrides = {{24.9f, 25.1f, 47.9f, 48.1f, false}};
+  const auto unavailablePolicy = BuildDisplayAdaptationPolicy(settings, {7}, unavailableSnapshot);
+  ASSERT_TRUE(unavailablePolicy);
+  const auto unavailable = SelectQualifiedPhysicalDisplayMode(unavailableSnapshot, Content(25),
+                                                              *unavailablePolicy, kNow);
+  EXPECT_EQ(unavailable.reason, DisplayModeSelectionReason::EXPLICIT_OVERRIDE_UNAVAILABLE);
+  EXPECT_EQ(unavailable.selectedMode, current);
+}
+
+TEST(TestDisplayAdaptation, AdvancedFallbackRetainsLegacyPrecedenceOverCadenceSelection)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 144000, "current-144");
+  const auto cadenceMode = Mode(association, 8, 3840, 2160, 120000, "cadence-120");
+  const auto fallbackMode = Mode(association, 8, 3840, 2160, 60000, "fallback-60");
+  const auto snapshot = SnapshotWithModes(association, {current, cadenceMode, fallbackMode},
+                                          144000, "current-144");
+  DisplayAdaptationSettingsValues values;
+  values.advancedOverrides.push_back({0.0f, 0.0f, 59.99f, 60.01f, true});
+  const auto policy = BuildDisplayAdaptationPolicy(values, {1}, snapshot);
+  ASSERT_TRUE(policy);
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(30), *policy, kNow);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::EXPLICIT_OVERRIDE_APPLIED);
+  EXPECT_EQ(decision.selectedMode, fallbackMode);
+}
+
+TEST(TestDisplayAdaptation, NativeGeometryIsRetainedForLowerResolutionContent)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 120000, "current-120");
+  const auto snapshot = SnapshotWithModes(association, {current}, 120000, "current-120");
+  auto content = Content(24);
+  content.dimensions = {{VideoContentDimensions{1920, 1080}},
+                        PlaybackEvidenceProvenance::DECODER_OUTPUT,
+                        PlaybackEvidenceQualification::QUALIFIED};
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, content, Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+  EXPECT_EQ(decision.selectedMode, current);
+}
+
+TEST(TestDisplayAdaptation, ExplicitWhitelistCanSelectAlternativeGeometry)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 144000, "current-144");
+  const auto permitted = Mode(association, 8, 1920, 1080, 120000, "permitted-120");
+  const auto snapshot = SnapshotWithModes(association, {current, permitted}, 144000, "current-144");
+  const auto value = FormatLegacyPhysicalModeValue(permitted.mode);
+  ASSERT_TRUE(value);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*value};
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), *policy, kNow);
+  EXPECT_EQ(decision.selectedMode, permitted);
+}
+
+TEST(TestDisplayAdaptation, UnqualifiedContentAndStalePhysicalAuthorityDeferSelection)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 120000, "current-120");
+  auto snapshot = SnapshotWithModes(association, {current}, 120000, "current-120");
+  auto content = Content(24000, 1001);
+  content.effectivePresentationCadence.qualification = PlaybackEvidenceQualification::PROVISIONAL;
+  auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, content, Policy(), kNow);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::INSUFFICIENT_QUALIFIED_CONTENT_EVIDENCE);
+
+  content = Content(24);
+  snapshot.currentObservation->state = DisplayQualificationState::STALE;
+  decision = SelectQualifiedPhysicalDisplayMode(snapshot, content, Policy(), kNow);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::INSUFFICIENT_PHYSICAL_DISPLAY_AUTHORITY);
+}
+
+TEST(TestDisplayAdaptation, SelectionIsIndependentOfInventoryEnumerationOrder)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 144000, "current-144");
+  const auto first = Mode(association, 8, 3840, 2160, 120000, "candidate-120");
+  const auto second = Mode(association, 8, 1920, 1080, 100000, "candidate-100");
+  const auto firstSnapshot =
+      SnapshotWithModes(association, {current, first, second}, 144000, "current-144");
+  const auto reverseSnapshot =
+      SnapshotWithModes(association, {second, first, current}, 144000, "current-144");
+  const auto firstDecision =
+      SelectQualifiedPhysicalDisplayMode(firstSnapshot, Content(25), Policy(), kNow);
+  const auto reverseDecision =
+      SelectQualifiedPhysicalDisplayMode(reverseSnapshot, Content(25), Policy(), kNow);
+  EXPECT_EQ(firstDecision.selectedMode, reverseDecision.selectedMode);
 }
 
 TEST(TestDisplayAdaptation, RequestPurposeRequiresMatchingOriginAndSessionAuthority)

@@ -1119,6 +1119,14 @@ TEST(TestKWinPhysicalDisplayAdaptation, ConvertedManualRequestRetainsPriorityAcr
   EXPECT_EQ(adapter.RequestOrigin(manualIdentity),
             std::optional{DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL});
 
+  const DisplayModeRequestIdentity internalDuringPreparation{90, 2};
+  EXPECT_EQ(adapter.PublishIntent(MakePlaybackIntent(*snapshot, internalDuringPreparation,
+                                                     snapshot->inventory.modes[2])),
+            KWinIntentPublishResult::LOWER_PRIORITY);
+  EXPECT_FALSE(adapter.Pending());
+  EXPECT_EQ(adapter.CommitNativeSubmission(manualIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+
   const auto transaction = MakeSharedTransaction(manualIdentity, 14);
   PhysicalDisplayTransactionOutcome outcome;
   outcome.request = manualIdentity;
@@ -1129,9 +1137,47 @@ TEST(TestKWinPhysicalDisplayAdaptation, ConvertedManualRequestRetainsPriorityAcr
   ASSERT_TRUE(adapter.PublishOutcome(outcome));
   outcome.outcome = PhysicalDisplayTransactionOutcomeKind::SUBMITTED;
   ASSERT_TRUE(adapter.PublishOutcome(outcome));
-  EXPECT_EQ(adapter.Outcome(manualIdentity)->origin,
-            DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL);
+  EXPECT_EQ(adapter.Outcome(manualIdentity)->origin, DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL);
   EXPECT_TRUE(adapter.FinishNativeSubmission(manualIdentity));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, PreSubmissionFailureWaitsForNativeConfigurationRelease)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  CKWinPhysicalDisplayAdaptation adapter;
+  adapter.PublishSnapshot(snapshot, MakeAvailability());
+
+  const DisplayModeRequestIdentity request{92, 1};
+  ASSERT_EQ(
+      adapter.PublishIntent(MakePlaybackIntent(*snapshot, request, snapshot->inventory.modes[1])),
+      KWinIntentPublishResult::ACCEPTED);
+  const auto transaction = MakeSharedTransaction(request, 31);
+  PhysicalDisplayTransactionOutcome prepared;
+  prepared.request = request;
+  prepared.origin = DisplayModeRequestOrigin::PLAYBACK_POLICY;
+  prepared.outcome = PhysicalDisplayTransactionOutcomeKind::PREPARED;
+  prepared.transaction = transaction;
+  prepared.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  ASSERT_TRUE(adapter.PublishOutcome(prepared));
+
+  auto prematureFailure = prepared;
+  prematureFailure.outcome = PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION;
+  EXPECT_FALSE(adapter.PublishOutcome(prematureFailure));
+  const auto retained = adapter.Outcome(request);
+  ASSERT_TRUE(retained);
+  EXPECT_EQ(retained->outcome, PhysicalDisplayTransactionOutcomeKind::PREPARED);
+  EXPECT_EQ(retained->nativeConfiguration, NativeConfigurationReleaseState::OWNED);
+
+  auto releasedFailure = prematureFailure;
+  releasedFailure.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  ASSERT_TRUE(adapter.PublishOutcome(releasedFailure));
+  const auto terminal = adapter.Outcome(request);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->outcome, PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION);
+  EXPECT_EQ(terminal->nativeConfiguration, NativeConfigurationReleaseState::RELEASED);
+  EXPECT_TRUE(terminal->CanStartAnotherNativeTransaction());
 }
 
 TEST(TestKWinPhysicalDisplayAdaptation, RequestArbitrationPrioritisesManualAndBoundsPendingState)

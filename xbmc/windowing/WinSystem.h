@@ -20,6 +20,7 @@
 
 #include "HDRStatus.h"
 #include "OSScreenSaver.h"
+#include "DisplayAdaptation.h"
 #include "Resolution.h"
 #include "Signals.h"
 #include "PresentationGeometry.h"
@@ -153,6 +154,14 @@ public:
 
   // Access render system interface
   virtual CRenderSystemBase *GetRenderSystem() { return nullptr; }
+
+  //! Exact physical modes and observation for policy consumers. Legacy backends without a
+  //! qualified native inventory return no snapshot and continue using their existing paths.
+  [[nodiscard]] virtual std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>
+  GetQualifiedPhysicalDisplaySnapshot() const
+  {
+    return std::nullopt;
+  }
 
   //! Called on the application owner thread after asynchronous output preparation becomes READY.
   //! Backends without owner-thread output progression intentionally do nothing.

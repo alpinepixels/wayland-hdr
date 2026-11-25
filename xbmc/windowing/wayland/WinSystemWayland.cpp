@@ -2379,11 +2379,18 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
 
       if (terminalOutcome && mayRelease)
       {
-        (void)publishCurrentTransactionOutcome(*terminalOutcome,
-                                               NativeConfigurationReleaseState::OWNED,
-                                               verifiedObservation, resolutionEvidence);
+        // A resolved pre-submission failure cannot be published while the native configuration
+        // is still owned: that terminal publication would falsely declare the request complete.
+        // Keep the already published PREPARED/OWNED record until the owner's release succeeds.
+        if (m_kwinTransactionWasSubmitted)
+        {
+          (void)publishCurrentTransactionOutcome(*terminalOutcome,
+                                                 NativeConfigurationReleaseState::OWNED,
+                                                 verifiedObservation, resolutionEvidence);
+        }
         const bool released = owner.ReleaseConfiguration();
-        CLog::Log(released ? LOGDEBUG : LOGERROR,
+        const bool expectedPreSubmissionWait = !m_kwinTransactionWasSubmitted && !released;
+        CLog::Log(released || expectedPreSubmissionWait ? LOGDEBUG : LOGERROR,
                   "KWOUTPUT-MODE-TXN state=TERMINAL transaction={} phase={} "
                   "configurationReleased={}",
                   m_kwinTransactionToken, static_cast<int>(phaseAfter), released);

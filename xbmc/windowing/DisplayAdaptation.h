@@ -193,6 +193,50 @@ struct QualifiedPhysicalModeInventory
   }
 };
 
+//! One legacy whitelist value expresses numerical policy eligibility, not native-mode
+//! equivalence. Keep every exact catalogue identity underneath that compatibility value.
+struct PhysicalModeWhitelistGroup
+{
+  CSizeInt pixelExtent;
+  std::int32_t refreshMilliHz{};
+  std::vector<QualifiedPhysicalDisplayMode> nativeCandidates;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    if (pixelExtent.Width() <= 0 || pixelExtent.Height() <= 0 || refreshMilliHz <= 0 ||
+        nativeCandidates.empty())
+      return false;
+    for (std::size_t i = 0; i < nativeCandidates.size(); ++i)
+    {
+      const auto& candidate = nativeCandidates[i];
+      if (!candidate.IsValid() || candidate.mode.pixelExtent != pixelExtent ||
+          candidate.mode.refreshMilliHz != refreshMilliHz)
+        return false;
+      for (std::size_t j = i + 1; j < nativeCandidates.size(); ++j)
+      {
+        if (candidate.nativeModeIdentity == nativeCandidates[j].nativeModeIdentity)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool HasAmbiguousNativeIdentities() const noexcept
+  {
+    return nativeCandidates.size() > 1;
+  }
+
+  [[nodiscard]] bool MatchesNumericalMode(const PhysicalDisplayMode& mode) const noexcept
+  {
+    return mode.pixelExtent == pixelExtent && mode.refreshMilliHz == refreshMilliHz;
+  }
+
+  bool HasSameNumericalKey(const PhysicalModeWhitelistGroup& other) const noexcept
+  {
+    return pixelExtent == other.pixelExtent && refreshMilliHz == other.refreshMilliHz;
+  }
+};
+
 struct PhysicalDisplayObservationIdentity
 {
   BackendScopedDisplayIdentity publisher;
@@ -484,6 +528,13 @@ struct DisplayAdaptationPolicy
   DisplayAdaptationPolicyRevision revision;
   DisplayRefreshAdjustmentMode refreshAdjustment{DisplayRefreshAdjustmentMode::OFF};
   VideoModeWhitelistEligibility whitelistEligibility{VideoModeWhitelistEligibility::NOT_EVALUATED};
+  //! Numerical whitelist keys and their exact native candidates. A group is a settings
+  //! compatibility mapping only; it does not assert that distinct native identities are
+  //! physically equivalent.
+  std::vector<PhysicalModeWhitelistGroup> explicitWhitelistModeGroups;
+  //! Unique persisted whitelist values that could not be resolved in the current catalogue.
+  //! The original settings remain untouched; selection never treats these as eligible.
+  std::size_t unresolvedWhitelistEntryCount{};
   bool doubleRefreshRatePreferred{};
   bool allowThreeToTwoPulldown{};
   std::vector<AdvancedDisplayRefreshOverride> advancedOverrides;
@@ -517,7 +568,94 @@ struct DisplayAdaptationPolicy
       if (!overrideValue.IsValid())
         return false;
     }
+    if (whitelistEligibility == VideoModeWhitelistEligibility::NOT_CONFIGURED &&
+        (!explicitWhitelistModeGroups.empty() || unresolvedWhitelistEntryCount != 0))
+      return false;
+    if (whitelistEligibility == VideoModeWhitelistEligibility::NOT_EVALUATED &&
+        (!explicitWhitelistModeGroups.empty() || unresolvedWhitelistEntryCount == 0))
+      return false;
+    if (whitelistEligibility == VideoModeWhitelistEligibility::ELIGIBLE &&
+        explicitWhitelistModeGroups.empty())
+      return false;
+    if (whitelistEligibility == VideoModeWhitelistEligibility::INELIGIBLE &&
+        (!explicitWhitelistModeGroups.empty() || unresolvedWhitelistEntryCount == 0))
+      return false;
+    for (std::size_t i = 0; i < explicitWhitelistModeGroups.size(); ++i)
+    {
+      if (!explicitWhitelistModeGroups[i].IsValid())
+        return false;
+      for (std::size_t j = i + 1; j < explicitWhitelistModeGroups.size(); ++j)
+      {
+        if (explicitWhitelistModeGroups[i].HasSameNumericalKey(explicitWhitelistModeGroups[j]))
+          return false;
+      }
+    }
     return true;
+  }
+};
+
+enum class DisplayModeSelectionAction
+{
+  NONE,
+  DEFER,
+  RETAIN_CURRENT,
+  SELECT_ALTERNATIVE,
+};
+
+enum class DisplayModeSelectionReason
+{
+  ADAPTATION_DISABLED,
+  INVALID_POLICY,
+  INVALID_CONTENT_EVIDENCE,
+  INSUFFICIENT_QUALIFIED_CONTENT_EVIDENCE,
+  INSUFFICIENT_PHYSICAL_DISPLAY_AUTHORITY,
+  AMBIGUOUS_WHITELIST_NATIVE_MODE_IDENTITY,
+  CURRENT_MODE_ALREADY_SUITABLE,
+  QUALIFIED_ALTERNATIVE_MODE_SELECTED,
+  NO_PERMITTED_COMPATIBLE_MODE,
+  EXPLICIT_OVERRIDE_APPLIED,
+  EXPLICIT_OVERRIDE_UNAVAILABLE,
+};
+
+//! Pure selection result. It carries the exact catalogue/output authority needed by a later
+//! controller; it is not a native request and does not grant mutation permission.
+struct PhysicalDisplayModeSelectionDecision
+{
+  DisplayModeSelectionAction action{DisplayModeSelectionAction::DEFER};
+  DisplayModeSelectionReason reason{
+      DisplayModeSelectionReason::INSUFFICIENT_QUALIFIED_CONTENT_EVIDENCE};
+  std::optional<QualifiedPhysicalDisplayMode> selectedMode;
+  std::optional<std::uint64_t> cadenceMultiple;
+  bool usedThreeToTwoPulldown{};
+  std::optional<PlaybackSessionIdentity> session;
+  std::optional<PlaybackContentRevision> contentRevision;
+  std::optional<DisplayAdaptationPolicyRevision> policyRevision;
+  std::optional<PhysicalOutputSurfaceAssociation> output;
+  std::optional<PhysicalModeCatalogueIdentity> catalogue;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    switch (action)
+    {
+      case DisplayModeSelectionAction::NONE:
+      case DisplayModeSelectionAction::DEFER:
+        return !selectedMode && !cadenceMultiple && !usedThreeToTwoPulldown;
+      case DisplayModeSelectionAction::RETAIN_CURRENT:
+      case DisplayModeSelectionAction::SELECT_ALTERNATIVE:
+        if (!selectedMode || !selectedMode->IsValid() || !output || !catalogue ||
+            selectedMode->association != *output || selectedMode->catalogue != *catalogue ||
+            !session || !session->IsValid() || !contentRevision || !contentRevision->IsValid() ||
+            !policyRevision || !policyRevision->IsValid())
+          return false;
+        if (usedThreeToTwoPulldown)
+          return !cadenceMultiple;
+        if (reason == DisplayModeSelectionReason::NO_PERMITTED_COMPATIBLE_MODE ||
+            reason == DisplayModeSelectionReason::EXPLICIT_OVERRIDE_UNAVAILABLE ||
+            reason == DisplayModeSelectionReason::EXPLICIT_OVERRIDE_APPLIED)
+          return !cadenceMultiple;
+        return cadenceMultiple && *cadenceMultiple > 0;
+    }
+    return false;
   }
 };
 

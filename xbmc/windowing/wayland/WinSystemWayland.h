@@ -199,7 +199,7 @@ public:
     return m_kwinPhysicalDisplayAdaptation.PublishIntent(std::move(intent));
   }
   [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot>
-  GetQualifiedPhysicalDisplaySnapshot() const
+  GetQualifiedPhysicalDisplaySnapshot() const override
   {
     return m_kwinPhysicalDisplayAdaptation.Snapshot();
   }

@@ -735,6 +735,9 @@ private:
       return KWinIntentPublishResult::RESULT_CAPACITY;
     if (m_pending && m_pending->origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL && !manual)
       return KWinIntentPublishResult::LOWER_PRIORITY;
+    if (m_preparingRequest &&
+        m_preparingRequest->origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL && !manual)
+      return KWinIntentPublishResult::LOWER_PRIORITY;
     auto free = std::find_if(m_outcomes.begin(), m_outcomes.end(),
                              [](const auto& entry) { return !entry.has_value(); });
     if (free == m_outcomes.end())
