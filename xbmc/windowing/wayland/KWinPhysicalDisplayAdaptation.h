@@ -67,6 +67,14 @@ inline constexpr auto KWIN_MAX_PHYSICAL_OBSERVATION_AGE = std::chrono::hours{24}
   return false;
 }
 
+//! Playback policy permission is independent of the experimental manual request-file gate.
+//! The exact development token is still required; normal production actuation remains disabled.
+[[nodiscard]] inline bool KWinPlaybackModeRequestPermissionEnabled(
+    bool nativeExecutionAvailable, const char* internalGate)
+{
+  return nativeExecutionAvailable && KWinInternalModeRequestGateEnabled(internalGate);
+}
+
 //! Stable mapping from the completed KWin value snapshot into the shared contract.
 //! Connector names and Kodi resolution indices are descriptive only and never identities.
 [[nodiscard]] inline BackendScopedDisplayIdentity KWinNativeModeContractIdentity(
@@ -348,6 +356,8 @@ struct KWinPendingPhysicalModeRequest
   std::optional<KWinManualModeRequest> manualIngress;
   std::optional<PhysicalDisplayModeIntent> intent;
   DisplayModeRequestOrigin origin{DisplayModeRequestOrigin::PLAYBACK_POLICY};
+  bool withdrawn{};
+  bool submissionClaimed{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -422,6 +432,45 @@ public:
     return m_availability;
   }
 
+  void PublishPlaybackAuthorization(
+      KODI::WINDOWING::PlaybackDisplayModeAuthorization authorization)
+  {
+    if (!authorization.IsValid())
+      return;
+    std::lock_guard lock{m_mutex};
+    if (m_playbackAuthorization)
+    {
+      const auto& current = *m_playbackAuthorization;
+      if (authorization.session.value < current.session.value ||
+          (authorization.session == current.session &&
+           (authorization.contentRevision.value < current.contentRevision.value ||
+            (current.stopped && !authorization.stopped))))
+        return;
+      if (authorization.session == current.session &&
+          authorization.contentRevision == current.contentRevision && current.IsRevoked())
+      {
+        authorization.itemBoundary = authorization.itemBoundary || current.itemBoundary;
+        authorization.stopped = authorization.stopped || current.stopped;
+      }
+    }
+    m_playbackAuthorization = authorization;
+    if (m_preparingRequest &&
+        m_preparingRequest->origin == DisplayModeRequestOrigin::PLAYBACK_POLICY &&
+        !m_preparingRequest->submissionClaimed && m_preparingRequest->intent &&
+        (m_preparingRequest->intent->session != std::optional{authorization.session} ||
+         m_preparingRequest->intent->contentRevision !=
+             std::optional{authorization.contentRevision} ||
+         authorization.IsRevoked()))
+      m_preparingRequest->withdrawn = true;
+  }
+
+  void PublishPlaybackPolicyRevision(
+      std::optional<KODI::WINDOWING::DisplayAdaptationPolicyRevision> revision)
+  {
+    std::lock_guard lock{m_mutex};
+    m_playbackPolicyRevision = revision;
+  }
+
   [[nodiscard]] KWinIntentPublishResult PublishManual(
       KWinManualModeRequest request,
       DisplayModeRequestIdentity identity,
@@ -492,6 +541,47 @@ public:
     return true;
   }
 
+  //! Exact playback invalidation. A request already claimed for owner-thread native preparation
+  //! is marked so the existing final pre-submit linearization point rejects it.
+  [[nodiscard]] KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult WithdrawIntent(
+      const DisplayModeRequestIdentity& identity)
+  {
+    std::lock_guard lock{m_mutex};
+    if (m_pending && m_pending->identity == identity &&
+        m_pending->origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL)
+    {
+      m_pending.reset();
+      if (const auto found = FindOutcome(identity))
+      {
+        auto& outcome = m_outcomes[*found]->outcome;
+        if (outcome.outcome == PhysicalDisplayTransactionOutcomeKind::PENDING_ADMISSION)
+        {
+          outcome.outcome = PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION;
+          m_outcomes[*found]->terminal = true;
+        }
+      }
+      return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::WITHDRAWN_BEFORE_PREPARATION;
+    }
+    if (m_preparingRequest && m_preparingRequest->identity == identity &&
+        m_preparingRequest->origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL)
+    {
+      if (m_preparingRequest->submissionClaimed)
+        return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_SUBMITTED;
+      m_preparingRequest->withdrawn = true;
+      return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::PREPARATION_CANCELLATION_REQUESTED;
+    }
+    if (const auto found = FindOutcome(identity))
+    {
+      const auto& outcome = m_outcomes[*found]->outcome;
+      if (outcome.HasOutstandingNativeReconciliation() ||
+          outcome.HasOutstandingNativeConfiguration())
+        return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_SUBMITTED;
+      if (m_outcomes[*found]->terminal)
+        return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_TERMINAL;
+    }
+    return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::NOT_FOUND;
+  }
+
   //! Temporarily remove one request from the replaceable mailbox while the owner thread creates
   //! and qualifies its native configuration. New publication may occupy the mailbox; the exact
   //! staged request is then cancelled before apply() at CommitNativeSubmission().
@@ -518,10 +608,24 @@ public:
     std::lock_guard lock{m_mutex};
     if (!m_preparingRequest || m_preparingRequest->identity != identity)
       return KWinPendingSubmissionResult::SUPERSEDED;
+    if (m_preparingRequest->withdrawn)
+      return KWinPendingSubmissionResult::SUPERSEDED;
+    if (m_preparingRequest->origin == DisplayModeRequestOrigin::PLAYBACK_POLICY)
+    {
+      const auto& intent = m_preparingRequest->intent;
+      if (!intent || !m_playbackAuthorization || m_playbackAuthorization->IsRevoked() ||
+          intent->session != std::optional{m_playbackAuthorization->session} ||
+          intent->contentRevision != std::optional{m_playbackAuthorization->contentRevision} ||
+          !m_playbackPolicyRevision || intent->policyRevision != m_playbackPolicyRevision)
+        return KWinPendingSubmissionResult::SUPERSEDED;
+    }
     if (now >= m_preparingRequest->deadline)
       return KWinPendingSubmissionResult::EXPIRED;
     if (m_pending)
       return KWinPendingSubmissionResult::SUPERSEDED;
+    // This is the linearization point immediately before the owner calls SubmitMode(). A later
+    // revocation cannot withdraw a transaction that has crossed this exact boundary.
+    m_preparingRequest->submissionClaimed = true;
     return KWinPendingSubmissionResult::CLAIMED;
   }
 
@@ -533,6 +637,8 @@ public:
     std::lock_guard lock{m_mutex};
     if (m_preparingRequest && m_preparingRequest->identity == identity)
     {
+      if (m_preparingRequest->withdrawn)
+        return PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION;
       if (now >= m_preparingRequest->deadline)
         return PhysicalDisplayTransactionOutcomeKind::EXPIRED_BEFORE_SUBMISSION;
       return m_pending ? PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION
@@ -828,6 +934,8 @@ private:
   KWinDisplayAdaptationAvailability m_availability;
   std::optional<KWinPendingPhysicalModeRequest> m_pending;
   std::optional<KWinPendingPhysicalModeRequest> m_preparingRequest;
+  std::optional<KODI::WINDOWING::PlaybackDisplayModeAuthorization> m_playbackAuthorization;
+  std::optional<KODI::WINDOWING::DisplayAdaptationPolicyRevision> m_playbackPolicyRevision;
   std::array<std::optional<OutcomeEntry>, MAX_RETAINED_OUTCOMES> m_outcomes{};
   std::array<IssuerHistory, MAX_TRACKED_ISSUERS> m_issuerHistory{};
   std::uint64_t m_nextOutcomeOrdinal{};

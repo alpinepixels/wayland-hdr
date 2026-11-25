@@ -216,10 +216,40 @@ bool ModeInRefreshRange(const QualifiedPhysicalDisplayMode& mode,
          refreshHz <= static_cast<double>(overrideValue.refreshRateMaximumHz);
 }
 
+bool ResolveNativeIdentity(const QualifiedPhysicalDisplaySnapshot& snapshot,
+                           const QualifiedPhysicalDisplayMode& mode,
+                           const QualifiedPhysicalDisplayMode& currentMode,
+                           bool& ambiguous)
+{
+  std::vector<const QualifiedPhysicalDisplayMode*> sameNumericalMode;
+  for (const auto& candidate : snapshot.inventory.modes)
+  {
+    if (candidate.mode.pixelExtent == mode.mode.pixelExtent &&
+        candidate.mode.refreshMilliHz == mode.mode.refreshMilliHz)
+      sameNumericalMode.push_back(&candidate);
+  }
+  if (sameNumericalMode.size() <= 1 || mode.SameMode(currentMode))
+    return true;
+
+  const auto preferredCount = std::count_if(
+      sameNumericalMode.begin(), sameNumericalMode.end(),
+      [](const auto* candidate) { return candidate->mode.preferred; });
+  if (preferredCount == 1)
+  {
+    const auto preferred = std::find_if(
+        sameNumericalMode.begin(), sameNumericalMode.end(),
+        [](const auto* candidate) { return candidate->mode.preferred; });
+    return (*preferred)->SameMode(mode);
+  }
+  ambiguous = true;
+  return false;
+}
+
 std::optional<QualifiedPhysicalDisplayMode> FindOverrideMode(
     const QualifiedPhysicalDisplaySnapshot& snapshot,
     const QualifiedPhysicalDisplayMode& currentMode,
-    const AdvancedDisplayRefreshOverride& overrideValue)
+    const AdvancedDisplayRefreshOverride& overrideValue,
+    bool& ambiguous)
 {
   std::vector<QualifiedPhysicalDisplayMode> matches;
   for (const auto& mode : snapshot.inventory.modes)
@@ -231,6 +261,10 @@ std::optional<QualifiedPhysicalDisplayMode> FindOverrideMode(
   }
   if (matches.empty())
     return std::nullopt;
+  std::erase_if(matches, [&](const auto& mode)
+                { return !ResolveNativeIdentity(snapshot, mode, currentMode, ambiguous); });
+  if (matches.empty())
+    return std::nullopt;
   std::ranges::sort(matches,
                     [&](const auto& lhs, const auto& rhs)
                     {
@@ -240,9 +274,7 @@ std::optional<QualifiedPhysicalDisplayMode> FindOverrideMode(
                         return lhsCurrent;
                       if (lhs.mode.refreshMilliHz != rhs.mode.refreshMilliHz)
                         return lhs.mode.refreshMilliHz < rhs.mode.refreshMilliHz;
-                      return std::tie(lhs.nativeModeIdentity.backend,
-                                      lhs.nativeModeIdentity.value) <
-                             std::tie(rhs.nativeModeIdentity.backend, rhs.nativeModeIdentity.value);
+                      return false;
                     });
   return matches.front();
 }
@@ -335,10 +367,7 @@ void SortCadenceCandidates(std::vector<Candidate>& candidates,
           return lhs.mode.mode.refreshMilliHz < rhs.mode.mode.refreshMilliHz;
         if (lhs.mode.mode.pixelExtent.Width() != rhs.mode.mode.pixelExtent.Width())
           return lhs.mode.mode.pixelExtent.Width() < rhs.mode.mode.pixelExtent.Width();
-        if (lhs.mode.mode.pixelExtent.Height() != rhs.mode.mode.pixelExtent.Height())
-          return lhs.mode.mode.pixelExtent.Height() < rhs.mode.mode.pixelExtent.Height();
-        return std::tie(lhs.mode.nativeModeIdentity.backend, lhs.mode.nativeModeIdentity.value) <
-               std::tie(rhs.mode.nativeModeIdentity.backend, rhs.mode.nativeModeIdentity.value);
+        return lhs.mode.mode.pixelExtent.Height() < rhs.mode.mode.pixelExtent.Height();
       });
 }
 
@@ -548,9 +577,12 @@ std::optional<DisplayAdaptationPolicy> BuildDisplayAdaptationPolicy(
       ++policy.unresolvedWhitelistEntryCount;
       continue;
     }
-    policy.explicitWhitelistModeGroups.push_back(
-        {CSizeInt{parsed->width, parsed->height}, parsed->refreshMilliHz,
-         option->nativeCandidates});
+    PhysicalModeWhitelistGroup group{CSizeInt{parsed->width, parsed->height},
+                                     parsed->refreshMilliHz, option->nativeCandidates};
+    if (std::none_of(policy.explicitWhitelistModeGroups.begin(),
+                     policy.explicitWhitelistModeGroups.end(),
+                     [&](const auto& existing) { return existing.HasSameNumericalKey(group); }))
+      policy.explicitWhitelistModeGroups.push_back(std::move(group));
   }
 
   if (!policy.explicitWhitelistModeGroups.empty())
@@ -565,6 +597,7 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
     std::chrono::steady_clock::time_point now,
     std::chrono::steady_clock::duration maximumObservationAge)
 {
+  static_cast<void>(now);
   if (!policy.IsValid())
     return Decision(DisplayModeSelectionAction::DEFER, DisplayModeSelectionReason::INVALID_POLICY,
                     content, policy, nullptr);
@@ -578,8 +611,9 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
     return Decision(DisplayModeSelectionAction::DEFER,
                     DisplayModeSelectionReason::INSUFFICIENT_QUALIFIED_CONTENT_EVIDENCE, content,
                     policy, nullptr);
+  static_cast<void>(maximumObservationAge);
   if (!snapshot.capabilities.CanObserveModes() || !snapshot.inventory.IsCurrent() ||
-      !snapshot.HasFreshCurrentMode(now, maximumObservationAge))
+      !snapshot.HasQualifiedCurrentMode())
     return Decision(DisplayModeSelectionAction::DEFER,
                     DisplayModeSelectionReason::INSUFFICIENT_PHYSICAL_DISPLAY_AUTHORITY, content,
                     policy, &snapshot);
@@ -661,6 +695,7 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
 
   bool unavailableOverride = false;
   bool compatibleAmbiguousWhitelistMode = false;
+  bool compatibleAmbiguousNativeMode = false;
   if (content.frameRate.IsQualified())
   {
     const double frameRate = static_cast<double>(content.frameRate.value->numerator) /
@@ -671,10 +706,13 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
           frameRate < static_cast<double>(overrideValue.frameRateMinimum) ||
           frameRate > static_cast<double>(overrideValue.frameRateMaximum))
         continue;
-      const auto selected = FindOverrideMode(snapshot, currentMode, overrideValue);
+      bool overrideAmbiguous = false;
+      const auto selected = FindOverrideMode(snapshot, currentMode, overrideValue,
+                                             overrideAmbiguous);
       if (!selected)
       {
         unavailableOverride = true;
+        compatibleAmbiguousNativeMode |= overrideAmbiguous;
         continue;
       }
       const auto action = selected->SameMode(currentMode)
@@ -692,10 +730,13 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
   {
     if (!overrideValue.fallback)
       continue;
-    const auto selected = FindOverrideMode(snapshot, currentMode, overrideValue);
+    bool overrideAmbiguous = false;
+    const auto selected = FindOverrideMode(snapshot, currentMode, overrideValue,
+                                           overrideAmbiguous);
     if (!selected)
     {
       unavailableOverride = true;
+      compatibleAmbiguousNativeMode |= overrideAmbiguous;
       continue;
     }
     const auto action = selected->SameMode(currentMode)
@@ -718,8 +759,15 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
       compatibleAmbiguousWhitelistMode = true;
       continue;
     }
-    if (whitelistStatus == WhitelistCandidateStatus::ALLOWED)
-      integerCandidates.push_back({mode, match->multiple, false, match->error});
+    if (whitelistStatus != WhitelistCandidateStatus::ALLOWED)
+      continue;
+    bool identityAmbiguous = false;
+    if (!ResolveNativeIdentity(snapshot, mode, currentMode, identityAmbiguous))
+    {
+      compatibleAmbiguousNativeMode |= identityAmbiguous;
+      continue;
+    }
+    integerCandidates.push_back({mode, match->multiple, false, match->error});
   }
 
   const auto returnCandidate = [&](const Candidate& candidate, DisplayModeSelectionReason reason)
@@ -769,6 +817,12 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
         }
         if (whitelistStatus != WhitelistCandidateStatus::ALLOWED)
           continue;
+        bool identityAmbiguous = false;
+        if (!ResolveNativeIdentity(snapshot, mode, currentMode, identityAmbiguous))
+        {
+          compatibleAmbiguousNativeMode |= identityAmbiguous;
+          continue;
+        }
         pulldownCandidates.push_back(
             {mode, 0, true,
              ErrorMilliHz(*expected, static_cast<std::uint64_t>(mode.mode.refreshMilliHz))});
@@ -795,6 +849,10 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
     return Decision(DisplayModeSelectionAction::DEFER,
                     DisplayModeSelectionReason::AMBIGUOUS_WHITELIST_NATIVE_MODE_IDENTITY, content,
                     policy, &snapshot);
+  if (compatibleAmbiguousNativeMode)
+    return Decision(DisplayModeSelectionAction::DEFER,
+                    DisplayModeSelectionReason::AMBIGUOUS_NATIVE_MODE_IDENTITY, content, policy,
+                    &snapshot);
 
   return Decision(DisplayModeSelectionAction::RETAIN_CURRENT,
                   unavailableOverride ? DisplayModeSelectionReason::EXPLICIT_OVERRIDE_UNAVAILABLE

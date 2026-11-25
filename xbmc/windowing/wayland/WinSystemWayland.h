@@ -198,6 +198,61 @@ public:
   {
     return m_kwinPhysicalDisplayAdaptation.PublishIntent(std::move(intent));
   }
+  [[nodiscard]] KODI::WINDOWING::PhysicalDisplayAdaptationBackendStatus
+  GetPhysicalDisplayAdaptationBackendStatus() const override
+  {
+    const auto availability = m_kwinPhysicalDisplayAdaptation.Availability();
+    const auto snapshot = m_kwinPhysicalDisplayAdaptation.Snapshot();
+    const bool supported = HasNativePhysicalDisplayAdaptationCapability(
+        m_kwinOutputObserver && m_kwinOutputObserver->HasCompatibleProtocol(),
+        m_kwinManagementObserver && m_kwinManagementObserver->HasCompatibleProtocol());
+    return {supported,
+            availability.physicalOutputAvailable,
+            snapshot && snapshot->HasQualifiedCurrentMode(),
+            availability.capabilities.CanRequestAndVerifyModes(),
+            availability.internalRequestPermitted,
+            availability.nativeTransactionOutstanding};
+  }
+  [[nodiscard]] KODI::WINDOWING::PhysicalDisplayIntentPublicationResult
+  PublishPlaybackDisplayModeIntent(PhysicalDisplayModeIntent intent) override
+  {
+    const auto status = m_kwinPhysicalDisplayAdaptation.Availability();
+    if (!status.physicalOutputAvailable || !status.currentModeExecutable ||
+        !status.capabilities.CanRequestAndVerifyModes())
+      return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::TEMPORARILY_UNAVAILABLE;
+    if (!status.internalRequestPermitted)
+      return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::DISABLED;
+    const auto result = m_kwinPhysicalDisplayAdaptation.PublishIntent(std::move(intent));
+    switch (result)
+    {
+      case KWinIntentPublishResult::ACCEPTED:
+        return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::ACCEPTED;
+      case KWinIntentPublishResult::SUPERSEDED_PENDING:
+        return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::ACCEPTED_AND_SUPERSEDED_PENDING;
+      case KWinIntentPublishResult::DISABLED:
+        return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::DISABLED;
+      case KWinIntentPublishResult::INVALID:
+      case KWinIntentPublishResult::RESULT_CAPACITY:
+      case KWinIntentPublishResult::DUPLICATE_IDENTITY:
+      case KWinIntentPublishResult::IDENTITY_ORIGIN_COLLISION:
+      case KWinIntentPublishResult::NON_MONOTONIC_IDENTITY:
+      case KWinIntentPublishResult::ISSUER_CAPACITY:
+      case KWinIntentPublishResult::LOWER_PRIORITY:
+        return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::REJECTED;
+    }
+    return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::REJECTED;
+  }
+  [[nodiscard]] KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult
+  WithdrawPlaybackDisplayModeIntent(
+      const DisplayModeRequestIdentity& identity) override
+  {
+    return m_kwinPhysicalDisplayAdaptation.WithdrawIntent(identity);
+  }
+  void PublishPlaybackDisplayModeAuthorization(
+      KODI::WINDOWING::PlaybackDisplayModeAuthorization authorization) override
+  {
+    m_kwinPhysicalDisplayAdaptation.PublishPlaybackAuthorization(std::move(authorization));
+  }
   [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot>
   GetQualifiedPhysicalDisplaySnapshot() const override
   {
@@ -213,7 +268,17 @@ public:
     return m_kwinPhysicalDisplayAdaptation.Outcome(identity);
   }
   [[nodiscard]] std::optional<PhysicalDisplayTransactionOutcome>
+  GetPlaybackDisplayModeOutcome(const DisplayModeRequestIdentity& identity) const override
+  {
+    return m_kwinPhysicalDisplayAdaptation.Outcome(identity);
+  }
+  [[nodiscard]] std::optional<PhysicalDisplayTransactionOutcome>
   ConsumePhysicalDisplayTransactionOutcome(const DisplayModeRequestIdentity& identity)
+  {
+    return m_kwinPhysicalDisplayAdaptation.ConsumeTerminalOutcome(identity);
+  }
+  [[nodiscard]] std::optional<PhysicalDisplayTransactionOutcome>
+  ConsumePlaybackDisplayModeOutcome(const DisplayModeRequestIdentity& identity) override
   {
     return m_kwinPhysicalDisplayAdaptation.ConsumeTerminalOutcome(identity);
   }

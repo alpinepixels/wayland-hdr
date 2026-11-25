@@ -4,6 +4,7 @@
 #include "Registry.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -25,8 +26,10 @@ class CKWinOutputManagementObserver
     std::uint64_t bindEvents{};
     std::uint64_t removalEvents{};
     bool bound{};
+    bool compatibleProtocolObserved{};
     bool ambiguous{};
     bool stopped{};
+    std::function<void()> ownerWake;
   };
 
 public:
@@ -34,9 +37,10 @@ public:
   CKWinOutputManagementObserver(const CKWinOutputManagementObserver&) = delete;
   CKWinOutputManagementObserver& operator=(const CKWinOutputManagementObserver&) = delete;
 
-  void Register(CRegistry& registry)
+  void Register(CRegistry& registry, std::function<void()> ownerWake = {})
   {
     auto state = std::make_shared<State>();
+    state->ownerWake = std::move(ownerWake);
     {
       std::lock_guard lock(m_control);
       m_state = state;
@@ -47,44 +51,71 @@ public:
     registry.Request<wayland::kde_output_management_v2_t>(
         1, 22,
         [weak](std::uint32_t name, wayland::proxy_t&& proxy) {
-          if (auto s = weak.lock())
+          const auto s = weak.lock();
+          if (s)
           {
-            std::lock_guard lock(s->mutex);
-            if (s->stopped)
-              return;
-
-            ++s->bindEvents;
-
-            if (s->bound || s->ambiguous)
+            bool changed = false;
             {
-              s->ambiguous = true;
-              return;
-            }
+              std::lock_guard lock(s->mutex);
+              if (s->stopped)
+                return;
 
-            s->management = wayland::kde_output_management_v2_t(proxy);
-            s->globalName = name;
-            s->negotiatedVersion = s->management.get_version();
-            s->bound = true;
+              ++s->bindEvents;
+              s->compatibleProtocolObserved = true;
+
+              if (s->bound || s->ambiguous)
+                s->ambiguous = true;
+              else
+              {
+                s->management = wayland::kde_output_management_v2_t(proxy);
+                s->globalName = name;
+                s->negotiatedVersion = s->management.get_version();
+                s->bound = true;
+              }
+              changed = true;
+            }
+            if (changed)
+              NotifyOwner(s);
           }
         },
         [weak](std::uint32_t name) {
-          if (auto s = weak.lock())
+          const auto s = weak.lock();
+          if (s)
           {
-            std::lock_guard lock(s->mutex);
-            ++s->removalEvents;
-
-            if (s->bound && name == s->globalName)
+            bool changed = false;
             {
-              s->management.proxy_release();
-              s->bound = false;
-              s->globalName = 0;
-              s->negotiatedVersion = 0;
-            }
+              std::lock_guard lock(s->mutex);
+              ++s->removalEvents;
 
-            // A removed management global must never retain control authority.
-            // No new control authority is granted in this observer.
+              if (s->bound && name == s->globalName)
+              {
+                s->management.proxy_release();
+                s->bound = false;
+                s->globalName = 0;
+                s->negotiatedVersion = 0;
+                changed = true;
+              }
+
+              // A removed management global must never retain control authority.
+              // No new control authority is granted in this observer.
+            }
+            if (changed)
+              NotifyOwner(s);
           }
         });
+  }
+
+  [[nodiscard]] bool HasCompatibleProtocol() const
+  {
+    std::shared_ptr<State> state;
+    {
+      std::lock_guard lock(m_control);
+      state = m_state;
+    }
+    if (!state)
+      return false;
+    std::lock_guard lock(state->mutex);
+    return state->compatibleProtocolObserved;
   }
 
 
@@ -174,6 +205,18 @@ public:
   }
 
 private:
+  static void NotifyOwner(const std::shared_ptr<State>& state)
+  {
+    std::function<void()> wake;
+    {
+      std::lock_guard lock(state->mutex);
+      if (!state->stopped)
+        wake = state->ownerWake;
+    }
+    if (wake)
+      wake();
+  }
+
   mutable std::mutex m_control;
   std::shared_ptr<State> m_state;
 };

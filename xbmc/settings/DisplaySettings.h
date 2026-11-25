@@ -67,6 +67,8 @@ public:
   //! This is policy input only; it does not submit a request or change the display.
   [[nodiscard]] std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> GetDisplayAdaptationPolicy()
       const;
+  [[nodiscard]] std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> GetDisplayAdaptationPolicy(
+      const std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot) const;
 
   //! Production settings consumer for the shared pure selector. R69D-3 deliberately stops at
   //! this decision and does not publish a native mode intent.
@@ -163,9 +165,6 @@ protected:
   static RESOLUTION FindBestMatchingResolution(const std::map<RESOLUTION, RESOLUTION_INFO> &resolutionInfos, int width, int height, float refreshrate, unsigned int flags);
 
 private:
-  [[nodiscard]] std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> GetDisplayAdaptationPolicy(
-      const std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot) const;
-
   // holds the real gui resolution
   RESOLUTION m_currentResolution;
 

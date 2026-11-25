@@ -11,9 +11,11 @@
 #include "DisplayOutput.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -302,6 +304,76 @@ struct PhysicalDisplayBackendCapabilities
   bool operator==(const PhysicalDisplayBackendCapabilities&) const = default;
 };
 
+enum class PhysicalDisplayAdaptationBackendState
+{
+  UNSUPPORTED,
+  TEMPORARILY_UNAVAILABLE,
+  DISABLED,
+  BUSY,
+  READY,
+};
+
+//! Backend facts used only to route playback policy. They grant no mutation authority themselves.
+struct PhysicalDisplayAdaptationBackendStatus
+{
+  bool supported{};
+  bool physicalOutputAvailable{};
+  bool currentModeQualified{};
+  bool nativeExecutionAvailable{};
+  bool newRequestsPermitted{};
+  bool transactionOutstanding{};
+
+  [[nodiscard]] PhysicalDisplayAdaptationBackendState State() const noexcept
+  {
+    if (!supported)
+      return PhysicalDisplayAdaptationBackendState::UNSUPPORTED;
+    if (!physicalOutputAvailable || !currentModeQualified || !nativeExecutionAvailable)
+      return PhysicalDisplayAdaptationBackendState::TEMPORARILY_UNAVAILABLE;
+    if (transactionOutstanding)
+      return PhysicalDisplayAdaptationBackendState::BUSY;
+    if (!newRequestsPermitted)
+      return PhysicalDisplayAdaptationBackendState::DISABLED;
+    return PhysicalDisplayAdaptationBackendState::READY;
+  }
+
+  bool operator==(const PhysicalDisplayAdaptationBackendStatus&) const = default;
+};
+
+//! Once a backend owns the native adaptation contract, temporary loss of its authority or an
+//! explicit disabled gate must defer playback adaptation rather than reactivate legacy actuation.
+[[nodiscard]] inline bool UsesNativePlaybackDisplayAdaptation(
+    const PhysicalDisplayAdaptationBackendStatus& status) noexcept
+{
+  return status.supported;
+}
+
+//! Legacy playback mode changes are eligible only for fullscreen video on Kodi's fullscreen root.
+[[nodiscard]] constexpr bool IsPlaybackDisplayAdaptationEligible(bool fullscreenVideo,
+                                                                 bool fullscreenRoot) noexcept
+{
+  return fullscreenVideo && fullscreenRoot;
+}
+
+enum class PhysicalDisplayIntentPublicationResult
+{
+  ACCEPTED,
+  ACCEPTED_AND_SUPERSEDED_PENDING,
+  TEMPORARILY_UNAVAILABLE,
+  DISABLED,
+  REJECTED,
+  UNSUPPORTED,
+};
+
+enum class PhysicalDisplayIntentWithdrawalResult
+{
+  WITHDRAWN_BEFORE_PREPARATION,
+  PREPARATION_CANCELLATION_REQUESTED,
+  ALREADY_SUBMITTED,
+  ALREADY_TERMINAL,
+  NOT_FOUND,
+  UNSUPPORTED,
+};
+
 //! Full observed state keeps inventory freshness and current-mode freshness independent.
 struct QualifiedPhysicalDisplaySnapshot
 {
@@ -336,11 +408,41 @@ struct QualifiedPhysicalDisplaySnapshot
                        });
   }
 
+  //! Current state remains qualified while its event-driven publisher, device lifetime, complete
+  //! catalogue and output association remain current. This is intentionally distinct from the
+  //! timestamp age used to require newer evidence for a transaction verification.
+  [[nodiscard]] bool HasQualifiedCurrentMode() const noexcept
+  {
+    if (!IsStructurallyValid() || !inventory.IsCurrent() || !currentObservation ||
+        currentObservation->state != DisplayQualificationState::CURRENT ||
+        !currentObservation->currentMode || !currentObservation->currentNativeModeIdentity ||
+        currentObservation->association != inventory.association)
+      return false;
+
+    return std::any_of(inventory.modes.begin(), inventory.modes.end(),
+                       [&](const auto& mode)
+                       {
+                         return mode.nativeModeIdentity ==
+                                    *currentObservation->currentNativeModeIdentity &&
+                                mode.mode.Equivalent(*currentObservation->currentMode);
+                       });
+  }
+
+  [[nodiscard]] bool CanRequestMode() const noexcept
+  {
+    return capabilities.CanRequestAndVerifyModes() && HasQualifiedCurrentMode() &&
+           !inventory.modes.empty();
+  }
+
   [[nodiscard]] bool CanRequestMode(std::chrono::steady_clock::time_point now,
                                     std::chrono::steady_clock::duration maximumAge) const noexcept
   {
-    return capabilities.CanRequestAndVerifyModes() && HasFreshCurrentMode(now, maximumAge) &&
-           !inventory.modes.empty();
+    // Preserve the legacy signature for callers. Current-state validity is event-driven; age is
+    // not a substitute for invalidation. A submitted transaction still requires newer observed
+    // generations in its reconciliation path.
+    static_cast<void>(now);
+    static_cast<void>(maximumAge);
+    return CanRequestMode();
   }
 };
 
@@ -356,6 +458,24 @@ struct PlaybackContentRevision
   std::uint64_t value{};
   [[nodiscard]] bool IsValid() const noexcept { return value != 0; }
   bool operator==(const PlaybackContentRevision&) const = default;
+};
+
+//! Latest worker-published playback context used only to revoke unsubmitted native intents.
+//! This value does not grant display, selection, or native execution authority.
+struct PlaybackDisplayModeAuthorization
+{
+  PlaybackSessionIdentity session;
+  PlaybackContentRevision contentRevision;
+  bool itemBoundary{};
+  bool stopped{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return session.IsValid() && contentRevision.IsValid();
+  }
+
+  [[nodiscard]] bool IsRevoked() const noexcept { return itemBoundary || stopped; }
+  bool operator==(const PlaybackDisplayModeAuthorization&) const = default;
 };
 
 struct DisplayAdaptationPolicyRevision
@@ -386,6 +506,45 @@ struct ExactPositiveRational
   bool operator==(const ExactPositiveRational& other) const noexcept { return Equivalent(other); }
 };
 
+//! Preserve the exact numeric value configured in RenderManager without substituting a stream
+//! hint. Normal playback rates fit comfortably in this exact binary rational representation.
+[[nodiscard]] inline std::optional<ExactPositiveRational>
+ExactPositiveRationalFromFloat(float value) noexcept
+{
+  if (!std::isfinite(value) || value <= 0.0f)
+    return std::nullopt;
+
+  const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+  if ((bits >> 31) != 0)
+    return std::nullopt;
+  const std::uint32_t exponentBits = (bits >> 23) & 0xff;
+  const std::uint32_t fraction = bits & 0x7fffff;
+  if (exponentBits == 0xff || (exponentBits == 0 && fraction == 0))
+    return std::nullopt;
+
+  std::uint64_t numerator = exponentBits == 0 ? fraction : (fraction | 0x800000);
+  int exponent = (exponentBits == 0 ? -126 : static_cast<int>(exponentBits) - 127) - 23;
+  if (exponent >= 0)
+  {
+    if (exponent >= 64 || numerator > (std::numeric_limits<std::uint64_t>::max() >> exponent))
+      return std::nullopt;
+    numerator <<= exponent;
+    return ExactPositiveRational{numerator, 1};
+  }
+
+  std::uint64_t denominator = 1;
+  int denominatorShift = -exponent;
+  while (denominatorShift > 0 && (numerator & 1) == 0)
+  {
+    numerator >>= 1;
+    --denominatorShift;
+  }
+  if (denominatorShift >= 64)
+    return std::nullopt;
+  denominator <<= denominatorShift;
+  return ExactPositiveRational{numerator, denominator};
+}
+
 struct VideoContentDimensions
 {
   std::int32_t width{};
@@ -407,6 +566,7 @@ enum class PlaybackEvidenceProvenance
   CONFIGURED_STREAM,
   DECODER_OUTPUT,
   FIELD_REALIZATION,
+  RENDER_MANAGER_CONFIGURATION,
   PRESENTATION_OBSERVATION,
 };
 
@@ -434,6 +594,7 @@ struct PlaybackEvidenceFact
                                  provenance == PlaybackEvidenceProvenance::CONFIGURED_STREAM ||
                                  provenance == PlaybackEvidenceProvenance::DECODER_OUTPUT ||
                                  provenance == PlaybackEvidenceProvenance::FIELD_REALIZATION ||
+                                 provenance == PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION ||
                                  provenance == PlaybackEvidenceProvenance::PRESENTATION_OBSERVATION;
     const bool knownQualification = qualification == PlaybackEvidenceQualification::PROVISIONAL ||
                                     qualification == PlaybackEvidenceQualification::QUALIFIED;
@@ -454,6 +615,8 @@ struct PlaybackEvidenceFact
     return value.has_value() && IsWellFormed() &&
            qualification == PlaybackEvidenceQualification::PROVISIONAL;
   }
+
+  bool operator==(const PlaybackEvidenceFact&) const = default;
 };
 
 //! Evidence fields are independently qualified: demuxer rate is not assumed to be output cadence.
@@ -484,7 +647,79 @@ struct PlaybackVideoContentEvidence
            factValid(effectivePresentationCadence,
                      [](const auto& value) { return value.IsValid(); });
   }
+
+  bool operator==(const PlaybackVideoContentEvidence&) const = default;
 };
+
+//! Build evidence from exact stream rate/scale values. A demuxer hint remains provisional;
+//! effective cadence is qualified only after the current decoded presentation establishes scan.
+[[nodiscard]] inline PlaybackVideoContentEvidence MakePlaybackVideoContentEvidence(
+    PlaybackSessionIdentity session,
+    PlaybackContentRevision contentRevision,
+    std::int32_t width,
+    std::int32_t height,
+    std::int64_t fpsRate,
+    std::int64_t fpsScale,
+    bool variableFrameRate,
+    bool stills,
+    bool configuredStream,
+    std::optional<VideoScanType> decodedSourceScan = std::nullopt,
+    std::optional<VideoScanType> executionScan = std::nullopt,
+    std::optional<ExactPositiveRational> configuredPresentationCadence = std::nullopt)
+{
+  PlaybackVideoContentEvidence evidence;
+  evidence.session = session;
+  evidence.contentRevision = contentRevision;
+  const auto provenance = configuredStream ? PlaybackEvidenceProvenance::CONFIGURED_STREAM
+                                           : PlaybackEvidenceProvenance::DEMUXER_HINT;
+  const auto qualification = configuredStream ? PlaybackEvidenceQualification::QUALIFIED
+                                              : PlaybackEvidenceQualification::PROVISIONAL;
+  if (width > 0 && height > 0)
+    evidence.dimensions = {{VideoContentDimensions{width, height}}, provenance, qualification};
+
+  if (fpsRate > 0 && fpsScale > 0)
+  {
+    const auto rate = static_cast<std::uint64_t>(fpsRate);
+    const auto scale = static_cast<std::uint64_t>(fpsScale);
+    const auto rateDivisor = std::gcd(rate, scale);
+    const ExactPositiveRational exactRate{rate / rateDivisor, scale / rateDivisor};
+    evidence.frameRate = {{exactRate}, provenance, qualification};
+    if (!variableFrameRate)
+    {
+      constexpr std::uint64_t NANOSECONDS_PER_SECOND = 1'000'000'000;
+      const auto durationNumerator = NANOSECONDS_PER_SECOND * scale;
+      const auto durationDivisor = std::gcd(durationNumerator, rate);
+      evidence.frameDurationNanoseconds = {
+          {ExactPositiveRational{durationNumerator / durationDivisor, rate / durationDivisor}},
+          provenance,
+          qualification};
+    }
+
+    // DVDStreamInfo's rate is source metadata, not output cadence. A configured RenderManager
+    // rate is joined only with the exact decoded source and matching progressive execution scan.
+    if (configuredStream && decodedSourceScan)
+    {
+      evidence.scanType = {{*decodedSourceScan},
+                           PlaybackEvidenceProvenance::DECODER_OUTPUT,
+                           PlaybackEvidenceQualification::QUALIFIED};
+      if (*decodedSourceScan == VideoScanType::PROGRESSIVE && executionScan == decodedSourceScan &&
+          !variableFrameRate && !stills && configuredPresentationCadence &&
+          configuredPresentationCadence->IsValid())
+        evidence.effectivePresentationCadence = {
+            {*configuredPresentationCadence},
+            PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+            PlaybackEvidenceQualification::QUALIFIED};
+    }
+    else if (!configuredStream && decodedSourceScan)
+    {
+      evidence.scanType = {{*decodedSourceScan},
+                           PlaybackEvidenceProvenance::DEMUXER_HINT,
+                           PlaybackEvidenceQualification::PROVISIONAL};
+    }
+  }
+
+  return evidence;
+}
 
 enum class DisplayRefreshAdjustmentMode
 {
@@ -493,6 +728,50 @@ enum class DisplayRefreshAdjustmentMode
   ON_START,
   ON_START_STOP,
 };
+
+[[nodiscard]] constexpr bool IsInitialOnlyDisplayRefreshAdjustment(
+    DisplayRefreshAdjustmentMode mode) noexcept
+{
+  return mode == DisplayRefreshAdjustmentMode::ON_START ||
+         mode == DisplayRefreshAdjustmentMode::ON_START_STOP;
+}
+
+//! An accepted initial-only request outlives the one-time opportunity that created it. Exact
+//! content identity and the accepted request are both required to retain it on later passes.
+[[nodiscard]] constexpr bool IsInitialOnlyPlaybackRequestEligible(
+    DisplayRefreshAdjustmentMode mode,
+    bool initialOpportunityPending,
+    PlaybackContentRevision initialRevision,
+    PlaybackContentRevision currentRevision,
+    bool acceptedRequestMatches) noexcept
+{
+  return !IsInitialOnlyDisplayRefreshAdjustment(mode) || acceptedRequestMatches ||
+         (initialOpportunityPending && initialRevision.IsValid() &&
+          initialRevision == currentRevision);
+}
+
+//! KWin playback adaptation owns the complete native request only when both its read-only output
+//! catalogue and output-management protocol are available. Current authority and permission are
+//! separate status fields and must not trigger legacy fallback.
+[[nodiscard]] constexpr bool HasNativePhysicalDisplayAdaptationCapability(
+    bool outputCatalogueProtocolAvailable, bool outputManagementProtocolAvailable) noexcept
+{
+  return outputCatalogueProtocolAvailable && outputManagementProtocolAvailable;
+}
+
+[[nodiscard]] constexpr bool RequiresPlaybackModeRestoration(
+    DisplayRefreshAdjustmentMode mode) noexcept
+{
+  return mode == DisplayRefreshAdjustmentMode::ALWAYS ||
+         mode == DisplayRefreshAdjustmentMode::ON_START_STOP;
+}
+
+[[nodiscard]] constexpr bool ShouldBeginPlaybackModeRestoration(bool playbackStopped,
+                                                                bool queuedNextItem,
+                                                                bool restorationObligation) noexcept
+{
+  return playbackStopped && !queuedNextItem && restorationObligation;
+}
 
 enum class VideoModeWhitelistEligibility
 {
@@ -610,6 +889,7 @@ enum class DisplayModeSelectionReason
   INSUFFICIENT_QUALIFIED_CONTENT_EVIDENCE,
   INSUFFICIENT_PHYSICAL_DISPLAY_AUTHORITY,
   AMBIGUOUS_WHITELIST_NATIVE_MODE_IDENTITY,
+  AMBIGUOUS_NATIVE_MODE_IDENTITY,
   CURRENT_MODE_ALREADY_SUITABLE,
   QUALIFIED_ALTERNATIVE_MODE_SELECTED,
   NO_PERMITTED_COMPATIBLE_MODE,
@@ -725,7 +1005,8 @@ struct PhysicalDisplayModeIntent
       std::chrono::steady_clock::time_point now,
       std::chrono::steady_clock::duration maximumObservationAge) const noexcept
   {
-    return IsValid() && !IsExpired(now) && snapshot.CanRequestMode(now, maximumObservationAge) &&
+    static_cast<void>(maximumObservationAge);
+    return IsValid() && !IsExpired(now) && snapshot.CanRequestMode() &&
            output == snapshot.inventory.association && snapshot.inventory.Contains(target);
   }
 
@@ -734,6 +1015,116 @@ struct PhysicalDisplayModeIntent
     return IsValid() && now >= admissionDeadline;
   }
 };
+
+enum class PlaybackDisplayRestorationDisposition
+{
+  NOT_REQUIRED,
+  RESTORATION_REQUIRED,
+  WAITING_FOR_NATIVE_RESOLUTION,
+  AUTHORITY_TEMPORARILY_UNAVAILABLE,
+  OUTPUT_REMOVED,
+  OUTPUT_IDENTITY_MISMATCH,
+  ORIGINAL_MODE_UNAVAILABLE,
+  EXTERNAL_OWNERSHIP_SUPERSEDED,
+  ALREADY_AT_ORIGINAL_MODE,
+  RESTORATION_REQUESTED,
+  RESTORATION_VERIFIED_AND_RELEASED,
+};
+
+enum class PlaybackDisplayShutdownProgress
+{
+  COMPLETE,
+  WAITING_FOR_PLAYBACK_STOP,
+  WAITING_FOR_NATIVE_RESOLUTION,
+  WAITING_FOR_RESTORATION,
+  TERMINAL_UNRESTORABLE,
+};
+
+struct PlaybackDisplayShutdownAssessment
+{
+  PlaybackDisplayShutdownProgress progress{PlaybackDisplayShutdownProgress::COMPLETE};
+  PlaybackDisplayRestorationDisposition restorationDisposition{
+      PlaybackDisplayRestorationDisposition::NOT_REQUIRED};
+  bool restorationObligation{};
+  bool requestOutstanding{};
+  bool nativeConfigurationOwned{};
+  bool operator==(const PlaybackDisplayShutdownAssessment&) const = default;
+};
+
+//! Shutdown may release window-system authority only after native work is resolved and any
+//! required restoration has completed. This decision does not manufacture cancellation evidence.
+[[nodiscard]] constexpr PlaybackDisplayShutdownProgress AssessPlaybackDisplayShutdownProgress(
+    bool playbackSessionActive,
+    bool nativeRequestOrConfigurationOutstanding,
+    bool restorationObligation,
+    PlaybackDisplayRestorationDisposition disposition) noexcept
+{
+  using Progress = PlaybackDisplayShutdownProgress;
+  using Disposition = PlaybackDisplayRestorationDisposition;
+  if (playbackSessionActive)
+    return Progress::WAITING_FOR_PLAYBACK_STOP;
+  if (nativeRequestOrConfigurationOutstanding)
+    return Progress::WAITING_FOR_NATIVE_RESOLUTION;
+  if (!restorationObligation || disposition == Disposition::RESTORATION_VERIFIED_AND_RELEASED ||
+      disposition == Disposition::ALREADY_AT_ORIGINAL_MODE)
+    return Progress::COMPLETE;
+
+  switch (disposition)
+  {
+    case Disposition::OUTPUT_REMOVED:
+    case Disposition::OUTPUT_IDENTITY_MISMATCH:
+    case Disposition::ORIGINAL_MODE_UNAVAILABLE:
+    case Disposition::EXTERNAL_OWNERSHIP_SUPERSEDED:
+      return Progress::TERMINAL_UNRESTORABLE;
+    case Disposition::NOT_REQUIRED:
+    case Disposition::RESTORATION_REQUIRED:
+    case Disposition::WAITING_FOR_NATIVE_RESOLUTION:
+    case Disposition::AUTHORITY_TEMPORARILY_UNAVAILABLE:
+    case Disposition::RESTORATION_REQUESTED:
+    case Disposition::RESTORATION_VERIFIED_AND_RELEASED:
+    case Disposition::ALREADY_AT_ORIGINAL_MODE:
+      return Progress::WAITING_FOR_RESTORATION;
+  }
+  return Progress::WAITING_FOR_RESTORATION;
+}
+
+struct PlaybackRestorationTargetQualification
+{
+  PlaybackDisplayRestorationDisposition disposition{
+      PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE};
+  std::optional<QualifiedPhysicalDisplayMode> target;
+};
+
+//! Rebind only the original exact native mode identity to a current catalogue on the same stable
+//! physical display. Numerical equivalence alone never selects a restoration target.
+[[nodiscard]] inline PlaybackRestorationTargetQualification QualifyPlaybackRestorationTarget(
+    const PhysicalDisplayModeObservation& original,
+    const QualifiedPhysicalDisplaySnapshot& snapshot)
+{
+  using Disposition = PlaybackDisplayRestorationDisposition;
+  if (!original.IsStructurallyValid() || original.state != DisplayQualificationState::CURRENT ||
+      !original.currentMode || !original.currentNativeModeIdentity ||
+      !snapshot.IsStructurallyValid())
+    return {Disposition::AUTHORITY_TEMPORARILY_UNAVAILABLE, std::nullopt};
+
+  if (!original.association.output.IsSamePhysicalDisplay(snapshot.inventory.association.output))
+    return {Disposition::OUTPUT_IDENTITY_MISMATCH, std::nullopt};
+
+  if (!snapshot.CanRequestMode())
+    return {Disposition::AUTHORITY_TEMPORARILY_UNAVAILABLE, std::nullopt};
+
+  const auto found =
+      std::find_if(snapshot.inventory.modes.begin(), snapshot.inventory.modes.end(),
+                   [&](const auto& mode)
+                   {
+                     return mode.nativeModeIdentity == *original.currentNativeModeIdentity &&
+                            mode.mode.Equivalent(*original.currentMode);
+                   });
+  if (found == snapshot.inventory.modes.end())
+    return {Disposition::ORIGINAL_MODE_UNAVAILABLE, std::nullopt};
+
+  return {Disposition::RESTORATION_REQUIRED, *found};
+}
 
 struct PhysicalDisplayTransactionIdentity
 {
@@ -1049,6 +1440,69 @@ struct KodiVerifiedPhysicalDisplayMode
   }
 };
 
+//! Current physical state is still owned by Kodi only when it exactly matches a physically
+//! verified native outcome on the same stable display. Numeric mode equality alone is insufficient.
+[[nodiscard]] inline bool IsCurrentKodiVerifiedPhysicalMode(
+    const PhysicalDisplayModeObservation& current,
+    const KodiVerifiedPhysicalDisplayMode& verified) noexcept
+{
+  return verified.IsValid() && current.IsStructurallyValid() &&
+         current.state == DisplayQualificationState::CURRENT && current.currentMode &&
+         current.association.output.IsSamePhysicalDisplay(
+             verified.observation.association.output) &&
+         verified.mode.association.output.IsSamePhysicalDisplay(current.association.output) &&
+         verified.mode.mode.Equivalent(*current.currentMode) &&
+         current.currentNativeModeIdentity == std::optional{verified.mode.nativeModeIdentity};
+}
+
+//! Result of deciding whether a stopped display session may restore its original physical mode.
+//! This is a value assessment only; execution remains with CApplicationPlayer and the native owner.
+struct PlaybackDisplayRestorationAssessment
+{
+  PlaybackDisplayRestorationDisposition disposition{
+      PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE};
+  std::optional<QualifiedPhysicalDisplayMode> target;
+};
+
+[[nodiscard]] inline PlaybackDisplayRestorationAssessment AssessPlaybackDisplayRestoration(
+    const std::optional<PhysicalDisplayModeObservation>& original,
+    const std::optional<KodiVerifiedPhysicalDisplayMode>& lastKodiVerifiedMode,
+    const std::optional<QualifiedPhysicalDisplaySnapshot>& snapshot,
+    bool physicalOutputAvailable,
+    bool nativeTransactionOutstanding)
+{
+  using Disposition = PlaybackDisplayRestorationDisposition;
+  if (nativeTransactionOutstanding)
+    return {Disposition::WAITING_FOR_NATIVE_RESOLUTION, std::nullopt};
+  if (!original || !original->IsStructurallyValid() ||
+      original->state != DisplayQualificationState::CURRENT || !original->currentMode ||
+      !original->currentNativeModeIdentity)
+    return {Disposition::ORIGINAL_MODE_UNAVAILABLE, std::nullopt};
+  if (!snapshot)
+    return {physicalOutputAvailable ? Disposition::AUTHORITY_TEMPORARILY_UNAVAILABLE
+                                    : Disposition::OUTPUT_REMOVED,
+            std::nullopt};
+  if (!snapshot->IsStructurallyValid())
+    return {Disposition::AUTHORITY_TEMPORARILY_UNAVAILABLE, std::nullopt};
+  if (!original->association.output.IsSamePhysicalDisplay(snapshot->inventory.association.output))
+    return {Disposition::OUTPUT_IDENTITY_MISMATCH, std::nullopt};
+  if (!snapshot->HasQualifiedCurrentMode())
+    return {Disposition::AUTHORITY_TEMPORARILY_UNAVAILABLE, std::nullopt};
+
+  const auto& current = *snapshot->currentObservation;
+  const bool alreadyAtOriginal =
+      current.currentNativeModeIdentity == original->currentNativeModeIdentity &&
+      current.currentMode->Equivalent(*original->currentMode);
+  if (alreadyAtOriginal)
+    return {Disposition::ALREADY_AT_ORIGINAL_MODE, std::nullopt};
+
+  if (!lastKodiVerifiedMode || !IsCurrentKodiVerifiedPhysicalMode(current, *lastKodiVerifiedMode))
+    return {Disposition::EXTERNAL_OWNERSHIP_SUPERSEDED, std::nullopt};
+
+  const auto qualified = QualifyPlaybackRestorationTarget(*original, *snapshot);
+  return {qualified.disposition, qualified.target};
+}
+
 struct PlaybackDisplaySessionProgress
 {
   PlaybackContentRevision contentRevision;
@@ -1056,10 +1510,16 @@ struct PlaybackDisplaySessionProgress
   std::optional<PlaybackSessionRequestIdentity> pendingRequest;
   std::optional<PlaybackSessionTransactionIdentity> submittedTransaction;
   bool restorationObligation{};
+  PlaybackDisplayRestorationDisposition restorationDisposition{
+      PlaybackDisplayRestorationDisposition::NOT_REQUIRED};
 
   [[nodiscard]] bool IsValidFor(PlaybackSessionIdentity session) const noexcept
   {
-    return contentRevision.IsValid() &&
+    const bool validRestorationDisposition =
+        restorationDisposition >= PlaybackDisplayRestorationDisposition::NOT_REQUIRED &&
+        restorationDisposition <=
+            PlaybackDisplayRestorationDisposition::RESTORATION_VERIFIED_AND_RELEASED;
+    return contentRevision.IsValid() && validRestorationDisposition &&
            (!lastKodiVerifiedMode ||
             (lastKodiVerifiedMode->IsValid() && lastKodiVerifiedMode->session == session)) &&
            (!pendingRequest || (pendingRequest->IsValid() && pendingRequest->session == session)) &&
@@ -1080,9 +1540,11 @@ public:
       std::chrono::steady_clock::time_point now,
       std::chrono::steady_clock::duration maximumObservationAge)
   {
+    static_cast<void>(maximumObservationAge);
     if (!session.IsValid() || !contentRevision.IsValid() || !originalPhysicalState.currentMode ||
         !originalPhysicalState.currentNativeModeIdentity ||
-        !originalPhysicalState.IsFresh(now, maximumObservationAge))
+        originalPhysicalState.state != DisplayQualificationState::CURRENT ||
+        !originalPhysicalState.IsStructurallyValid())
       return std::nullopt;
 
     PlaybackDisplaySessionProgress initial;

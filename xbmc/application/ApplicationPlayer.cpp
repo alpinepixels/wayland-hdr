@@ -16,14 +16,987 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "settings/AdvancedSettings.h"
+#include "settings/DisplaySettings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/log.h"
 #include "video/VideoFileItemClassify.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/WinSystem.h"
 
+#include <algorithm>
+#include <atomic>
+#include <limits>
 #include <mutex>
 
 using namespace KODI;
 using namespace std::chrono_literals;
+
+namespace
+{
+std::atomic<std::uint64_t> g_playbackAdaptationIssuerLifetime{0};
+std::atomic<std::uint64_t> g_playbackDisplaySessionSequence{0};
+
+std::uint64_t NextPlaybackAdaptationIssuerLifetime()
+{
+  auto value = g_playbackAdaptationIssuerLifetime.load(std::memory_order_relaxed);
+  while (value != std::numeric_limits<std::uint64_t>::max())
+  {
+    if (g_playbackAdaptationIssuerLifetime.compare_exchange_weak(value, value + 1,
+                                                                 std::memory_order_relaxed))
+      return value + 1;
+  }
+  return 0;
+}
+
+KODI::WINDOWING::PlaybackSessionIdentity NextPlaybackDisplaySessionIdentity()
+{
+  auto value = g_playbackDisplaySessionSequence.load(std::memory_order_relaxed);
+  while (value != std::numeric_limits<std::uint64_t>::max())
+  {
+    if (g_playbackDisplaySessionSequence.compare_exchange_weak(value, value + 1,
+                                                               std::memory_order_relaxed))
+      return {value + 1};
+  }
+  return {};
+}
+
+constexpr auto MODE_INTENT_ADMISSION_WINDOW = 5s;
+} // namespace
+
+CApplicationPlayer::CApplicationPlayer()
+  : m_adaptationIssuerLifetime{NextPlaybackAdaptationIssuerLifetime()},
+    m_restorationIssuerLifetime{NextPlaybackAdaptationIssuerLifetime()}
+{
+}
+
+void CApplicationPlayer::PublishPlaybackDisplayAdaptationEvidence(
+    KODI::WINDOWING::PlaybackVideoContentEvidence evidence, bool itemBoundary, bool stopped)
+{
+  using namespace KODI::WINDOWING;
+  if (!evidence.IsValid())
+    return;
+
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const auto session = evidence.session;
+  const auto contentRevision = evidence.contentRevision;
+
+  {
+    std::lock_guard lock{m_adaptationMailboxMutex};
+    const auto& latest = m_latestPublishedAdaptationIdentity;
+    if (latest.session.IsValid() &&
+        (evidence.session.value < latest.session.value ||
+         (evidence.session == latest.session &&
+          (evidence.contentRevision.value < latest.contentRevision.value ||
+           (m_latestPublishedAdaptationStopped && !stopped)))))
+      return;
+    bool boundary = itemBoundary;
+    if (!stopped && m_adaptationMailbox && !m_adaptationMailbox->stopped &&
+        m_adaptationMailbox->evidence.session == evidence.session)
+      boundary = boundary || m_adaptationMailbox->itemBoundary;
+    if (latest.session != evidence.session)
+      m_latestPublishedAdaptationStopped = false;
+    if (stopped)
+      m_latestPublishedAdaptationStopped = true;
+    m_latestPublishedAdaptationIdentity = {evidence.session, evidence.contentRevision};
+    m_adaptationMailbox = AdaptationMailboxEntry{std::move(evidence), boundary, stopped};
+    if (winSystem)
+      winSystem->PublishPlaybackDisplayModeAuthorization(
+          {session, contentRevision, boundary, stopped});
+  }
+  RequestPlaybackDisplayAdaptationEvaluation();
+}
+
+void CApplicationPlayer::RequestPlaybackDisplayAdaptationEvaluation() noexcept
+{
+  m_adaptationEvaluationRequested.store(true, std::memory_order_release);
+}
+
+void CApplicationPlayer::WithdrawUnsubmittedPlaybackIntent()
+{
+  if (!m_pendingAdaptationRequest)
+    return;
+  if (auto* const winSystem = CServiceBroker::GetWinSystem())
+  {
+    const auto result = winSystem->WithdrawPlaybackDisplayModeIntent(*m_pendingAdaptationRequest);
+    CLog::Log(LOGDEBUG, "DISPLAY-ADAPTATION withdraw issuer={} sequence={} result={}",
+              m_pendingAdaptationRequest->issuerLifetime, m_pendingAdaptationRequest->sequence,
+              static_cast<int>(result));
+  }
+  m_pendingAdaptationRequest.reset();
+}
+
+void CApplicationPlayer::WithdrawUnsubmittedRestorationIntent()
+{
+  if (!m_pendingRestorationRequest)
+    return;
+  if (auto* const winSystem = CServiceBroker::GetWinSystem())
+  {
+    const auto result = winSystem->WithdrawPlaybackDisplayModeIntent(*m_pendingRestorationRequest);
+    CLog::Log(LOGDEBUG, "DISPLAY-ADAPTATION restoration-withdraw issuer={} sequence={} result={}",
+              m_pendingRestorationRequest->issuerLifetime, m_pendingRestorationRequest->sequence,
+              static_cast<int>(result));
+  }
+  m_pendingRestorationRequest.reset();
+}
+
+void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
+{
+  using namespace KODI::WINDOWING;
+
+  std::optional<AdaptationMailboxEntry> update;
+  {
+    std::lock_guard lock{m_adaptationMailboxMutex};
+    if (m_adaptationMailbox)
+    {
+      update = std::move(m_adaptationMailbox);
+      m_adaptationMailbox.reset();
+    }
+  }
+
+  if (update)
+  {
+    const auto& evidence = update->evidence;
+    if (!m_adaptationSession.IsValid() || evidence.session.value >= m_adaptationSession.value)
+    {
+      const bool newSession = evidence.session != m_adaptationSession;
+      if (newSession || update->itemBoundary || update->stopped)
+        WithdrawUnsubmittedPlaybackIntent();
+
+      if (newSession)
+      {
+        m_adaptationSession = evidence.session;
+        if (!m_displaySessionIdentity.IsValid())
+        {
+          m_displaySessionIdentity = NextPlaybackDisplaySessionIdentity();
+          m_displaySessionContract.reset();
+          m_originalPhysicalBaseline.reset();
+          m_lastKodiVerifiedMode.reset();
+          m_hasKodiOwnedModeChange = false;
+          m_restorationObligation = false;
+          m_externalOwnershipSuperseded = false;
+          m_restorationDisposition = PlaybackDisplayRestorationDisposition::NOT_REQUIRED;
+        }
+        m_adaptationItemStartPending = !update->stopped;
+        m_adaptationItemStartRevision = {};
+      }
+      if (!update->stopped && m_pendingRestorationRequest)
+        WithdrawUnsubmittedRestorationIntent();
+      if (update->itemBoundary)
+      {
+        m_adaptationItemStartPending = true;
+        // The open-file notice has no stream facts. Bind the item-start revision when the first
+        // configured video stream and decoded scan evidence arrive.
+        m_adaptationItemStartRevision = {};
+      }
+      m_adaptationPlaybackStopped = update->stopped;
+      if (update->stopped)
+      {
+        m_adaptationEvidence.reset();
+        m_adaptationItemStartPending = false;
+        if (m_displaySessionContract &&
+            m_displaySessionContract->Session() == m_displaySessionIdentity)
+        {
+          auto progress = m_displaySessionContract->Progress();
+          progress.contentRevision = evidence.contentRevision;
+          progress.pendingRequest.reset();
+          progress.restorationObligation = m_restorationObligation;
+          progress.restorationDisposition = m_restorationDisposition;
+          if (auto updated = m_displaySessionContract->WithProgress(std::move(progress)))
+            m_displaySessionContract = std::move(updated);
+        }
+      }
+      else
+      {
+        m_adaptationEvidence = evidence;
+        if (!m_displaySessionIdentity.IsValid())
+        {
+          m_displaySessionIdentity = NextPlaybackDisplaySessionIdentity();
+          m_displaySessionContract.reset();
+          m_originalPhysicalBaseline.reset();
+          m_lastKodiVerifiedMode.reset();
+          m_hasKodiOwnedModeChange = false;
+          m_restorationObligation = false;
+          m_externalOwnershipSuperseded = false;
+          m_restorationDisposition = PlaybackDisplayRestorationDisposition::NOT_REQUIRED;
+        }
+        if (m_adaptationItemStartPending && !m_adaptationItemStartRevision.IsValid() &&
+            evidence.effectivePresentationCadence.IsQualified())
+          m_adaptationItemStartRevision = evidence.contentRevision;
+        if (m_displaySessionContract &&
+            m_displaySessionContract->Session() == m_displaySessionIdentity)
+        {
+          auto progress = m_displaySessionContract->Progress();
+          progress.contentRevision = evidence.contentRevision;
+          if (!m_pendingAdaptationRequest)
+            progress.pendingRequest.reset();
+          progress.restorationObligation = m_restorationObligation;
+          progress.restorationDisposition = m_restorationDisposition;
+          if (auto updated = m_displaySessionContract->WithProgress(std::move(progress)))
+            m_displaySessionContract = std::move(updated);
+        }
+      }
+      m_lastAdaptationEvidence.reset();
+    }
+  }
+
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem)
+    return;
+
+  // Reconcile all exact requests, including work whose playback item has ended. Outcome reads
+  // and consumption happen on the application owner, outside the evidence mailbox lock.
+  for (auto request = m_trackedAdaptationRequests.begin();
+       request != m_trackedAdaptationRequests.end();)
+  {
+    auto outcome = winSystem->GetPlaybackDisplayModeOutcome(request->intent.identity);
+    if (!outcome)
+    {
+      ++request;
+      continue;
+    }
+    if (!outcome->IsValid() || outcome->request != request->intent.identity ||
+        outcome->origin != request->intent.origin || !outcome->MatchesIntent(request->intent))
+    {
+      CLog::Log(LOGERROR,
+                "DISPLAY-ADAPTATION invalid outcome issuer={} sequence={} outcomeValid={} "
+                "matchesIntent={}",
+                request->intent.identity.issuerLifetime, request->intent.identity.sequence,
+                outcome->IsValid(), outcome->MatchesIntent(request->intent));
+      ++request;
+      continue;
+    }
+
+    if (request->lastObservedOutcome != outcome->outcome)
+    {
+      CLog::Log(LOGDEBUG,
+                "DISPLAY-ADAPTATION outcome session={} issuer={} sequence={} state={} "
+                "nativeRelease={} transaction={}",
+                request->session.value, request->intent.identity.issuerLifetime,
+                request->intent.identity.sequence, static_cast<int>(outcome->outcome),
+                static_cast<int>(outcome->nativeConfiguration),
+                outcome->transaction ? outcome->transaction->sequence : 0);
+      request->lastObservedOutcome = outcome->outcome;
+    }
+
+    const bool submitted = outcome->HasOutstandingNativeReconciliation();
+    if (submitted && request->restorationRequired)
+    {
+      m_restorationObligation = true;
+      m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+    }
+    if (submitted && m_pendingAdaptationRequest == request->intent.identity)
+      m_pendingAdaptationRequest.reset();
+    if (submitted && m_pendingRestorationRequest == request->intent.identity)
+      m_pendingRestorationRequest.reset();
+
+    std::optional<KodiVerifiedPhysicalDisplayMode> verified;
+    if (outcome->IsPhysicallyVerified() && outcome->transaction && outcome->verifiedPhysicalState)
+    {
+      KodiVerifiedPhysicalDisplayMode record{request->session, request->intent.target,
+                                             *outcome->transaction,
+                                             *outcome->verifiedPhysicalState};
+      record.session =
+          request->displaySession.IsValid() ? request->displaySession : request->session;
+      if (record.IsValid())
+      {
+        verified = record;
+        m_lastKodiVerifiedMode = record;
+        const bool equalsOriginal = m_originalPhysicalBaseline &&
+                                    outcome->verifiedPhysicalState->currentNativeModeIdentity ==
+                                        m_originalPhysicalBaseline->currentNativeModeIdentity &&
+                                    outcome->verifiedPhysicalState->currentMode->Equivalent(
+                                        *m_originalPhysicalBaseline->currentMode);
+        m_hasKodiOwnedModeChange =
+            request->intent.purpose != DisplayModeRequestPurpose::PLAYBACK_RESTORATION &&
+            !equalsOriginal;
+        if (request->restorationRequired && m_hasKodiOwnedModeChange)
+        {
+          m_restorationObligation = true;
+          m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+        }
+        if (m_displaySessionContract &&
+            m_displaySessionContract->Session() == request->displaySession)
+        {
+          auto progress = m_displaySessionContract->Progress();
+          progress.lastKodiVerifiedMode = record;
+          progress.pendingRequest.reset();
+          progress.submittedTransaction.reset();
+          progress.restorationObligation =
+              progress.restorationObligation || m_restorationObligation;
+          progress.restorationDisposition = m_restorationDisposition;
+          if (auto updated = m_displaySessionContract->WithProgress(std::move(progress)))
+            m_displaySessionContract = std::move(updated);
+        }
+      }
+      else
+      {
+        CLog::Log(LOGERROR,
+                  "DISPLAY-ADAPTATION physical verification did not match exact request "
+                  "issuer={} sequence={}",
+                  request->intent.identity.issuerLifetime, request->intent.identity.sequence);
+      }
+    }
+
+    if (submitted && outcome->transaction && m_displaySessionContract &&
+        m_displaySessionContract->Session() == request->displaySession)
+    {
+      auto progress = m_displaySessionContract->Progress();
+      if (submitted)
+      {
+        progress.pendingRequest.reset();
+        progress.submittedTransaction =
+            PlaybackSessionTransactionIdentity{request->displaySession, *outcome->transaction};
+      }
+      if (auto updated = m_displaySessionContract->WithProgress(std::move(progress)))
+        m_displaySessionContract = std::move(updated);
+    }
+
+    if (outcome->CanStartAnotherNativeTransaction())
+    {
+      auto consumed = winSystem->ConsumePlaybackDisplayModeOutcome(request->intent.identity);
+      if (consumed && consumed->IsValid() && consumed->MatchesIntent(request->intent) &&
+          consumed->CanStartAnotherNativeTransaction())
+      {
+        const bool restorationRequest =
+            request->intent.purpose == DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
+        const bool restorationVerified =
+            restorationRequest && consumed->IsPhysicallyVerified() && m_originalPhysicalBaseline &&
+            consumed->verifiedPhysicalState->currentNativeModeIdentity ==
+                m_originalPhysicalBaseline->currentNativeModeIdentity &&
+            consumed->verifiedPhysicalState->currentMode->Equivalent(
+                *m_originalPhysicalBaseline->currentMode);
+        m_lastReconciledOutcome = std::move(consumed);
+        if (restorationVerified)
+        {
+          m_restorationObligation = false;
+          m_restorationDisposition =
+              PlaybackDisplayRestorationDisposition::RESTORATION_VERIFIED_AND_RELEASED;
+          m_pendingRestorationRequest.reset();
+        }
+        else if (restorationRequest)
+        {
+          m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+          m_pendingRestorationRequest.reset();
+        }
+        if (m_displaySessionContract &&
+            m_displaySessionContract->Session() == request->displaySession)
+        {
+          auto progress = m_displaySessionContract->Progress();
+          progress.pendingRequest.reset();
+          if (!m_lastReconciledOutcome->HasOutstandingNativeReconciliation())
+            progress.submittedTransaction.reset();
+          if (verified)
+            progress.lastKodiVerifiedMode = *verified;
+          progress.restorationObligation =
+              progress.restorationObligation || m_restorationObligation;
+          progress.restorationDisposition = m_restorationDisposition;
+          if (auto updated = m_displaySessionContract->WithProgress(std::move(progress)))
+            m_displaySessionContract = std::move(updated);
+        }
+        if (m_pendingAdaptationRequest == request->intent.identity)
+          m_pendingAdaptationRequest.reset();
+        if (m_pendingRestorationRequest == request->intent.identity)
+          m_pendingRestorationRequest.reset();
+        request = m_trackedAdaptationRequests.erase(request);
+        continue;
+      }
+    }
+    ++request;
+  }
+
+  const auto backend = winSystem->GetPhysicalDisplayAdaptationBackendStatus();
+  if (!UsesNativePlaybackDisplayAdaptation(backend))
+    return;
+  const auto& graphicsContext = winSystem->GetGfxContext();
+  const bool fullscreenRoot = graphicsContext.IsFullScreenRoot();
+  const bool fullscreenVideo = graphicsContext.IsFullScreenVideo();
+  const bool queuedNextItem = m_nextItem.pItem != nullptr;
+
+  const auto snapshot = winSystem->GetQualifiedPhysicalDisplaySnapshot();
+  PhysicalAuthorityKey authority;
+  if (snapshot)
+  {
+    authority.association = snapshot->inventory.association;
+    authority.catalogue = snapshot->inventory.catalogue;
+    authority.state = snapshot->currentObservation ? snapshot->currentObservation->state
+                                                   : DisplayQualificationState::UNKNOWN;
+    if (snapshot->currentObservation)
+    {
+      authority.observation = snapshot->currentObservation->identity;
+      authority.mode = snapshot->currentObservation->currentMode;
+      authority.nativeMode = snapshot->currentObservation->currentNativeModeIdentity;
+    }
+  }
+
+  const auto policy = CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(snapshot);
+  const auto policyRevision = policy ? std::optional{policy->revision} : std::nullopt;
+  if (policy && RequiresPlaybackModeRestoration(policy->refreshAdjustment) &&
+      m_hasKodiOwnedModeChange && !m_externalOwnershipSuperseded)
+  {
+    m_restorationObligation = true;
+    if (m_restorationDisposition == PlaybackDisplayRestorationDisposition::NOT_REQUIRED)
+      m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+  }
+  if (policy && RequiresPlaybackModeRestoration(policy->refreshAdjustment))
+  {
+    for (auto& tracked : m_trackedAdaptationRequests)
+    {
+      const auto outcome = winSystem->GetPlaybackDisplayModeOutcome(tracked.intent.identity);
+      if (outcome &&
+          (outcome->HasOutstandingNativeReconciliation() || outcome->IsPhysicallyVerified()))
+      {
+        tracked.restorationRequired = true;
+        m_restorationObligation = true;
+        m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+      }
+    }
+  }
+  const bool requestedEvaluation =
+      m_adaptationEvaluationRequested.exchange(false, std::memory_order_acq_rel);
+  const bool inputsChanged = (requestedEvaluation && !m_lastAdaptationDecision) ||
+                             m_lastAdaptationEvidence != m_adaptationEvidence ||
+                             m_lastAdaptationPolicyRevision != policyRevision ||
+                             m_lastAdaptationAuthority != std::optional{authority} ||
+                             m_lastAdaptationBackendStatus != std::optional{backend} ||
+                             m_lastItemStartPending != m_adaptationItemStartPending ||
+                             m_lastAdaptationPlaybackStopped != m_adaptationPlaybackStopped ||
+                             m_lastQueuedNextItem != queuedNextItem ||
+                             m_lastRestorationObligation != m_restorationObligation ||
+                             m_lastRestorationDisposition != m_restorationDisposition ||
+                             m_lastFullscreenVideo != fullscreenVideo ||
+                             m_lastFullscreenRoot != fullscreenRoot;
+  if (!inputsChanged)
+    return;
+
+  m_lastAdaptationEvidence = m_adaptationEvidence;
+  m_lastAdaptationPolicyRevision = policyRevision;
+  m_lastAdaptationAuthority = authority;
+  m_lastAdaptationBackendStatus = backend;
+  m_lastItemStartPending = m_adaptationItemStartPending;
+  m_lastAdaptationPlaybackStopped = m_adaptationPlaybackStopped;
+  m_lastQueuedNextItem = queuedNextItem;
+  m_lastRestorationObligation = m_restorationObligation;
+  m_lastRestorationDisposition = m_restorationDisposition;
+  m_lastFullscreenVideo = fullscreenVideo;
+  m_lastFullscreenRoot = fullscreenRoot;
+
+  const auto updateDisplaySessionProgress = [&]()
+  {
+    if (!m_displaySessionContract ||
+        m_displaySessionContract->Session() != m_displaySessionIdentity)
+      return;
+    auto progress = m_displaySessionContract->Progress();
+    if (m_adaptationEvidence)
+      progress.contentRevision = m_adaptationEvidence->contentRevision;
+    if (m_lastKodiVerifiedMode && m_lastKodiVerifiedMode->session == m_displaySessionIdentity)
+      progress.lastKodiVerifiedMode = m_lastKodiVerifiedMode;
+    progress.pendingRequest.reset();
+    if (m_pendingAdaptationRequest)
+      progress.pendingRequest =
+          PlaybackSessionRequestIdentity{m_displaySessionIdentity, *m_pendingAdaptationRequest};
+    else if (m_pendingRestorationRequest)
+      progress.pendingRequest =
+          PlaybackSessionRequestIdentity{m_displaySessionIdentity, *m_pendingRestorationRequest};
+    progress.restorationObligation = m_restorationObligation;
+    progress.restorationDisposition = m_restorationDisposition;
+    if (auto updated = m_displaySessionContract->WithProgress(std::move(progress)))
+      m_displaySessionContract = std::move(updated);
+  };
+
+  const auto hasUnresolvedNativeWork = [&]()
+  {
+    if (backend.transactionOutstanding)
+      return true;
+    return std::any_of(
+        m_trackedAdaptationRequests.begin(), m_trackedAdaptationRequests.end(),
+        [&](const auto& tracked)
+        {
+          const auto outcome = winSystem->GetPlaybackDisplayModeOutcome(tracked.intent.identity);
+          if (!outcome || !outcome->IsValid() || !outcome->CanStartAnotherNativeTransaction())
+            return true;
+          return outcome->outcome == PhysicalDisplayTransactionOutcomeKind::PENDING_ADMISSION;
+        });
+  };
+
+  // A newer event-qualified physical observation that no longer matches Kodi's last verified
+  // mode means physical ownership has changed. Do not restore over that external choice.
+  if (!m_externalOwnershipSuperseded && m_lastKodiVerifiedMode && snapshot &&
+      snapshot->HasQualifiedCurrentMode() && !hasUnresolvedNativeWork() &&
+      snapshot->currentObservation->association.output.IsSamePhysicalDisplay(
+          m_lastKodiVerifiedMode->observation.association.output))
+  {
+    const auto& current = *snapshot->currentObservation;
+    const auto& verified = m_lastKodiVerifiedMode->observation;
+    const bool newerObservation = current.identity.publisher != verified.identity.publisher ||
+                                  current.identity.generation > verified.identity.generation;
+    if (newerObservation && !IsCurrentKodiVerifiedPhysicalMode(current, *m_lastKodiVerifiedMode))
+    {
+      const bool alreadyAtOriginal =
+          m_originalPhysicalBaseline && current.currentMode &&
+          current.currentNativeModeIdentity ==
+              m_originalPhysicalBaseline->currentNativeModeIdentity &&
+          current.currentMode->Equivalent(*m_originalPhysicalBaseline->currentMode);
+      m_externalOwnershipSuperseded = true;
+      m_hasKodiOwnedModeChange = false;
+      m_restorationObligation = false;
+      m_restorationDisposition =
+          alreadyAtOriginal ? PlaybackDisplayRestorationDisposition::ALREADY_AT_ORIGINAL_MODE
+                            : PlaybackDisplayRestorationDisposition::EXTERNAL_OWNERSHIP_SUPERSEDED;
+      WithdrawUnsubmittedPlaybackIntent();
+      WithdrawUnsubmittedRestorationIntent();
+      CLog::Log(LOGDEBUG,
+                "DISPLAY-ADAPTATION ownership=EXTERNAL session={} observationGeneration={} "
+                "alreadyAtOriginal={}",
+                m_displaySessionIdentity.value, current.identity.generation, alreadyAtOriginal);
+      updateDisplaySessionProgress();
+    }
+  }
+
+  if (m_externalOwnershipSuperseded)
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    WithdrawUnsubmittedRestorationIntent();
+    updateDisplaySessionProgress();
+    if (m_adaptationPlaybackStopped && !queuedNextItem && m_trackedAdaptationRequests.empty() &&
+        !backend.transactionOutstanding)
+    {
+      m_originalPhysicalBaseline.reset();
+      m_lastKodiVerifiedMode.reset();
+      m_hasKodiOwnedModeChange = false;
+      m_displaySessionIdentity = {};
+    }
+    return;
+  }
+
+  if (ShouldBeginPlaybackModeRestoration(m_adaptationPlaybackStopped, queuedNextItem,
+                                         m_restorationObligation))
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    if (m_pendingRestorationRequest)
+    {
+      m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUESTED;
+      updateDisplaySessionProgress();
+      return;
+    }
+    if (!m_displaySessionIdentity.IsValid())
+    {
+      m_restorationDisposition = PlaybackDisplayRestorationDisposition::ORIGINAL_MODE_UNAVAILABLE;
+      updateDisplaySessionProgress();
+      return;
+    }
+    const auto assessment = AssessPlaybackDisplayRestoration(
+        m_originalPhysicalBaseline, m_lastKodiVerifiedMode, snapshot,
+        backend.physicalOutputAvailable, hasUnresolvedNativeWork());
+    m_restorationDisposition = assessment.disposition;
+    if (assessment.disposition == PlaybackDisplayRestorationDisposition::ALREADY_AT_ORIGINAL_MODE)
+    {
+      m_restorationObligation = false;
+      m_hasKodiOwnedModeChange = false;
+      updateDisplaySessionProgress();
+      goto finish_display_session;
+    }
+    if (assessment.disposition ==
+        PlaybackDisplayRestorationDisposition::EXTERNAL_OWNERSHIP_SUPERSEDED)
+    {
+      // A different exact current mode without a matching Kodi-verified outcome belongs to an
+      // external or unresolved owner. Preserve the disposition and never overwrite it.
+      m_externalOwnershipSuperseded = true;
+      m_restorationObligation = false;
+      m_hasKodiOwnedModeChange = false;
+      updateDisplaySessionProgress();
+      return;
+    }
+    if (!assessment.target)
+    {
+      updateDisplaySessionProgress();
+      return;
+    }
+
+    if (!policy || !policy->IsValid() || !backend.newRequestsPermitted ||
+        !backend.nativeExecutionAvailable || !backend.currentModeQualified ||
+        backend.transactionOutstanding)
+    {
+      m_restorationDisposition =
+          PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE;
+      updateDisplaySessionProgress();
+      return;
+    }
+
+    if (m_restorationIssuerLifetime == 0 ||
+        m_restorationRequestSequence == std::numeric_limits<std::uint64_t>::max())
+    {
+      CLog::Log(LOGERROR, "DISPLAY-ADAPTATION restoration request identity exhausted");
+      m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+      updateDisplaySessionProgress();
+      return;
+    }
+
+    const DisplayModeRequestIdentity identity{m_restorationIssuerLifetime,
+                                              ++m_restorationRequestSequence};
+    PhysicalDisplayModeIntent intent;
+    intent.identity = identity;
+    intent.origin = DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION;
+    intent.purpose = DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
+    intent.session = m_displaySessionIdentity;
+    intent.output = snapshot->inventory.association;
+    intent.target = *assessment.target;
+    intent.admissionDeadline = std::chrono::steady_clock::now() + MODE_INTENT_ADMISSION_WINDOW;
+    intent.policyRevision = policy->revision;
+    if (!intent.IsQualifiedBy(*snapshot, std::chrono::steady_clock::now(),
+                              DISPLAY_MODE_OBSERVATION_MAX_AGE))
+    {
+      m_restorationDisposition =
+          PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE;
+      updateDisplaySessionProgress();
+      return;
+    }
+
+    const auto latestSnapshot = winSystem->GetQualifiedPhysicalDisplaySnapshot();
+    const auto latestBackend = winSystem->GetPhysicalDisplayAdaptationBackendStatus();
+    const auto latestPolicy =
+        CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(latestSnapshot);
+    if (!latestSnapshot || latestSnapshot->inventory.association != intent.output ||
+        !latestSnapshot->inventory.Contains(intent.target) || latestBackend != backend ||
+        !latestBackend.newRequestsPermitted || latestBackend.transactionOutstanding ||
+        !latestPolicy || latestPolicy->revision != policy->revision)
+    {
+      m_restorationDisposition =
+          PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE;
+      updateDisplaySessionProgress();
+      return;
+    }
+
+    const auto publication = winSystem->PublishPlaybackDisplayModeIntent(intent);
+    if (publication != PhysicalDisplayIntentPublicationResult::ACCEPTED &&
+        publication != PhysicalDisplayIntentPublicationResult::ACCEPTED_AND_SUPERSEDED_PENDING)
+    {
+      CLog::Log(LOGDEBUG,
+                "DISPLAY-ADAPTATION restoration not published session={} issuer={} sequence={} "
+                "result={}",
+                m_displaySessionIdentity.value, identity.issuerLifetime, identity.sequence,
+                static_cast<int>(publication));
+      m_restorationDisposition =
+          publication == PhysicalDisplayIntentPublicationResult::TEMPORARILY_UNAVAILABLE ||
+                  publication == PhysicalDisplayIntentPublicationResult::DISABLED
+              ? PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE
+              : PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+      updateDisplaySessionProgress();
+      return;
+    }
+
+    m_trackedAdaptationRequests.push_back(
+        {intent, m_displaySessionIdentity, m_displaySessionIdentity, false, std::nullopt});
+    m_pendingRestorationRequest = identity;
+    m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUESTED;
+    updateDisplaySessionProgress();
+    CLog::Log(LOGDEBUG,
+              "DISPLAY-ADAPTATION restoration accepted session={} issuer={} sequence={} "
+              "nativeMode={} mode={}x{}@{}",
+              m_displaySessionIdentity.value, identity.issuerLifetime, identity.sequence,
+              intent.target.nativeModeIdentity.value, intent.target.mode.pixelExtent.Width(),
+              intent.target.mode.pixelExtent.Height(), intent.target.mode.refreshMilliHz);
+    return;
+  }
+
+finish_display_session:
+  if (m_adaptationPlaybackStopped && !queuedNextItem && !m_restorationObligation &&
+      m_trackedAdaptationRequests.empty() && !backend.transactionOutstanding)
+  {
+    m_originalPhysicalBaseline.reset();
+    m_lastKodiVerifiedMode.reset();
+    m_hasKodiOwnedModeChange = false;
+    m_displaySessionIdentity = {};
+    m_externalOwnershipSuperseded = false;
+  }
+
+  if (!m_adaptationEvidence || m_adaptationPlaybackStopped)
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    return;
+  }
+
+  const auto& evidence = *m_adaptationEvidence;
+  if (!evidence.IsValid() || evidence.session != m_adaptationSession)
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    return;
+  }
+
+  // Preserve the legacy rule using current application state, so entering fullscreen after a
+  // windowed playback start can enable adaptation. Changes to either state are change-detected.
+  if (!IsPlaybackDisplayAdaptationEligible(fullscreenVideo, fullscreenRoot))
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    return;
+  }
+
+  if (!policy || !policy->IsValid())
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    CLog::Log(LOGDEBUG, "DISPLAY-ADAPTATION defer reason=INVALID_POLICY session={} revision={}",
+              evidence.session.value, evidence.contentRevision.value);
+    return;
+  }
+
+  if (policy->refreshAdjustment == DisplayRefreshAdjustmentMode::OFF)
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    return;
+  }
+
+  const bool initialOnly = IsInitialOnlyDisplayRefreshAdjustment(policy->refreshAdjustment);
+  bool acceptedInitialRequestMatches = false;
+  if (initialOnly && m_pendingAdaptationRequest)
+  {
+    const auto accepted = std::find_if(
+        m_trackedAdaptationRequests.begin(), m_trackedAdaptationRequests.end(),
+        [&](const auto& tracked)
+        { return tracked.intent.identity == *m_pendingAdaptationRequest; });
+    acceptedInitialRequestMatches =
+        accepted != m_trackedAdaptationRequests.end() &&
+        accepted->session == evidence.session &&
+        accepted->intent.contentRevision == std::optional{evidence.contentRevision} &&
+        accepted->intent.policyRevision == std::optional{policy->revision} &&
+        accepted->intent.origin == DisplayModeRequestOrigin::PLAYBACK_POLICY;
+  }
+  if (!IsInitialOnlyPlaybackRequestEligible(
+          policy->refreshAdjustment, m_adaptationItemStartPending,
+          m_adaptationItemStartRevision, evidence.contentRevision, acceptedInitialRequestMatches))
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    return;
+  }
+
+  // The initial opportunity has already produced this exact accepted request. Let its native
+  // owner resolve temporary admission waits; re-running selection on an unavailable observation
+  // must not withdraw the request that was just accepted.
+  if (acceptedInitialRequestMatches)
+    return;
+
+  if (!evidence.effectivePresentationCadence.IsQualified())
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    CLog::Log(LOGDEBUG,
+              "DISPLAY-ADAPTATION defer reason=INSUFFICIENT_EFFECTIVE_CADENCE session={} "
+              "contentRevision={}",
+              evidence.session.value, evidence.contentRevision.value);
+    return;
+  }
+
+  auto decision = CDisplaySettings::GetInstance().SelectPhysicalDisplayMode(
+      evidence, std::chrono::steady_clock::now());
+  m_lastAdaptationDecision = decision;
+  CLog::Log(LOGDEBUG,
+            "DISPLAY-ADAPTATION decision session={} contentRevision={} policyRevision={} "
+            "action={} reason={} selected={}",
+            evidence.session.value, evidence.contentRevision.value, policy->revision.value,
+            static_cast<int>(decision.action), static_cast<int>(decision.reason),
+            decision.selectedMode ? decision.selectedMode->nativeModeIdentity.value : "none");
+
+  if (decision.action == DisplayModeSelectionAction::DEFER ||
+      decision.action == DisplayModeSelectionAction::NONE)
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    return;
+  }
+
+  if (!decision.IsValid() || !decision.selectedMode || !snapshot || !snapshot->CanRequestMode() ||
+      decision.session != std::optional{evidence.session} ||
+      decision.contentRevision != std::optional{evidence.contentRevision} ||
+      decision.policyRevision != policyRevision ||
+      decision.output != std::optional{snapshot->inventory.association} ||
+      decision.catalogue != std::optional{snapshot->inventory.catalogue} ||
+      !snapshot->inventory.Contains(*decision.selectedMode))
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    CLog::Log(LOGDEBUG,
+              "DISPLAY-ADAPTATION defer reason=SELECTION_AUTHORITY_CHANGED session={} "
+              "contentRevision={}",
+              evidence.session.value, evidence.contentRevision.value);
+    return;
+  }
+
+  if (decision.action == DisplayModeSelectionAction::RETAIN_CURRENT)
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    if (initialOnly)
+      m_adaptationItemStartPending = false;
+    return;
+  }
+
+  if (decision.action != DisplayModeSelectionAction::SELECT_ALTERNATIVE ||
+      !backend.newRequestsPermitted || backend.transactionOutstanding ||
+      !backend.nativeExecutionAvailable || !backend.currentModeQualified)
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    return;
+  }
+
+  // Never overlap this controller's new request with unresolved native ownership. The outcome
+  // change and release transition are observed above and trigger a fresh evaluation.
+  if (std::any_of(
+          m_trackedAdaptationRequests.begin(), m_trackedAdaptationRequests.end(),
+          [&](const auto& tracked)
+          {
+            const auto outcome = winSystem->GetPlaybackDisplayModeOutcome(tracked.intent.identity);
+            if (!outcome || !outcome->IsValid())
+              return true;
+            switch (outcome->outcome)
+            {
+              case PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED:
+              case PhysicalDisplayTransactionOutcomeKind::REJECTED:
+              case PhysicalDisplayTransactionOutcomeKind::EXPIRED_BEFORE_SUBMISSION:
+              case PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION:
+              case PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION:
+              case PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED:
+              case PhysicalDisplayTransactionOutcomeKind::CANCELLED_AFTER_SUBMISSION_RESOLVED:
+                return !outcome->CanStartAnotherNativeTransaction();
+              case PhysicalDisplayTransactionOutcomeKind::NOT_ADMITTED:
+              case PhysicalDisplayTransactionOutcomeKind::PENDING_ADMISSION:
+              case PhysicalDisplayTransactionOutcomeKind::PREPARED:
+              case PhysicalDisplayTransactionOutcomeKind::SUBMITTED:
+              case PhysicalDisplayTransactionOutcomeKind::ACKNOWLEDGED:
+              case PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION:
+                return true;
+            }
+            return true;
+          }))
+    return;
+
+  if (m_pendingAdaptationRequest)
+  {
+    const auto pending =
+        std::find_if(m_trackedAdaptationRequests.begin(), m_trackedAdaptationRequests.end(),
+                     [&](const auto& request)
+                     { return request.intent.identity == *m_pendingAdaptationRequest; });
+    if (pending != m_trackedAdaptationRequests.end() && pending->session == evidence.session &&
+        pending->intent.contentRevision == std::optional{evidence.contentRevision} &&
+        pending->intent.policyRevision == policyRevision &&
+        pending->intent.output == *decision.output &&
+        pending->intent.target.SameMode(*decision.selectedMode))
+    {
+      if (initialOnly)
+        m_adaptationItemStartPending = false;
+      return;
+    }
+    WithdrawUnsubmittedPlaybackIntent();
+  }
+
+  const auto latestSnapshot = winSystem->GetQualifiedPhysicalDisplaySnapshot();
+  const auto latestBackend = winSystem->GetPhysicalDisplayAdaptationBackendStatus();
+  const auto latestPolicy =
+      CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(latestSnapshot);
+  if (!latestSnapshot || !latestSnapshot->CanRequestMode() ||
+      latestSnapshot->inventory.association != *decision.output ||
+      latestSnapshot->inventory.catalogue != *decision.catalogue ||
+      !latestSnapshot->inventory.Contains(*decision.selectedMode) || latestBackend != backend ||
+      !latestBackend.newRequestsPermitted || latestBackend.transactionOutstanding ||
+      !latestPolicy || latestPolicy->revision != policy->revision ||
+      latestPolicy->refreshAdjustment != policy->refreshAdjustment)
+    return;
+
+  {
+    std::lock_guard lock{m_adaptationMailboxMutex};
+    const auto& latest = m_latestPublishedAdaptationIdentity;
+    if (latest.session != evidence.session || latest.contentRevision != evidence.contentRevision ||
+        (m_adaptationMailbox &&
+         (m_adaptationMailbox->stopped || m_adaptationMailbox->itemBoundary ||
+          m_adaptationMailbox->evidence != evidence)))
+      return;
+  }
+
+  if (m_originalPhysicalBaseline &&
+      !m_originalPhysicalBaseline->association.output.IsSamePhysicalDisplay(
+          latestSnapshot->inventory.association.output))
+  {
+    CLog::Log(LOGDEBUG,
+              "DISPLAY-ADAPTATION defer reason=RESTORATION_BASELINE_OTHER_PHYSICAL_OUTPUT "
+              "session={} outputLifetime={}",
+              evidence.session.value, latestSnapshot->inventory.association.output.outputLifetime);
+    return;
+  }
+  if (!m_originalPhysicalBaseline)
+  {
+    if (!latestSnapshot->currentObservation || !latestSnapshot->HasQualifiedCurrentMode() ||
+        latestSnapshot->currentObservation->association != latestSnapshot->inventory.association)
+      return;
+    m_originalPhysicalBaseline = latestSnapshot->currentObservation;
+    CLog::Log(LOGDEBUG,
+              "DISPLAY-ADAPTATION baseline captured session={} outputLifetime={} mode={}x{}@{} "
+              "nativeMode={}",
+              evidence.session.value, m_originalPhysicalBaseline->association.output.outputLifetime,
+              m_originalPhysicalBaseline->currentMode->pixelExtent.Width(),
+              m_originalPhysicalBaseline->currentMode->pixelExtent.Height(),
+              m_originalPhysicalBaseline->currentMode->refreshMilliHz,
+              m_originalPhysicalBaseline->currentNativeModeIdentity->value);
+  }
+
+  if (m_displaySessionContract && m_displaySessionContract->Session() != m_displaySessionIdentity)
+    m_displaySessionContract.reset();
+  if (!m_displaySessionContract)
+  {
+    m_displaySessionContract = PlaybackDisplaySessionContract::Begin(
+        m_displaySessionIdentity, *m_originalPhysicalBaseline, evidence.contentRevision,
+        std::chrono::steady_clock::now(), DISPLAY_MODE_OBSERVATION_MAX_AGE);
+  }
+
+  if (m_adaptationIssuerLifetime == 0 ||
+      m_adaptationRequestSequence == std::numeric_limits<std::uint64_t>::max())
+  {
+    CLog::Log(LOGERROR, "DISPLAY-ADAPTATION request identity exhausted");
+    return;
+  }
+  const DisplayModeRequestIdentity identity{m_adaptationIssuerLifetime,
+                                            ++m_adaptationRequestSequence};
+  PhysicalDisplayModeIntent intent;
+  intent.identity = identity;
+  intent.origin = DisplayModeRequestOrigin::PLAYBACK_POLICY;
+  intent.purpose = DisplayModeRequestPurpose::PLAYBACK_ADAPTATION;
+  intent.session = evidence.session;
+  intent.output = *decision.output;
+  intent.target = *decision.selectedMode;
+  intent.admissionDeadline = std::chrono::steady_clock::now() + MODE_INTENT_ADMISSION_WINDOW;
+  intent.contentRevision = evidence.contentRevision;
+  intent.policyRevision = policy->revision;
+  if (!intent.IsQualifiedBy(*latestSnapshot, std::chrono::steady_clock::now(),
+                            DISPLAY_MODE_OBSERVATION_MAX_AGE))
+    return;
+
+  const auto publication = winSystem->PublishPlaybackDisplayModeIntent(intent);
+  if (publication != PhysicalDisplayIntentPublicationResult::ACCEPTED &&
+      publication != PhysicalDisplayIntentPublicationResult::ACCEPTED_AND_SUPERSEDED_PENDING)
+  {
+    CLog::Log(LOGDEBUG,
+              "DISPLAY-ADAPTATION request not published session={} issuer={} sequence={} "
+              "result={}",
+              evidence.session.value, identity.issuerLifetime, identity.sequence,
+              static_cast<int>(publication));
+    return;
+  }
+
+  const bool restorationRequired = RequiresPlaybackModeRestoration(policy->refreshAdjustment);
+  m_trackedAdaptationRequests.push_back(
+      {intent, evidence.session, m_displaySessionIdentity, restorationRequired, std::nullopt});
+  m_pendingAdaptationRequest = identity;
+  if (m_displaySessionContract)
+  {
+    auto progress = m_displaySessionContract->Progress();
+    progress.contentRevision = evidence.contentRevision;
+    progress.pendingRequest = PlaybackSessionRequestIdentity{m_displaySessionIdentity, identity};
+    progress.restorationObligation = progress.restorationObligation || m_restorationObligation;
+    if (auto updated = m_displaySessionContract->WithProgress(std::move(progress)))
+      m_displaySessionContract = std::move(updated);
+  }
+  if (initialOnly)
+    m_adaptationItemStartPending = false;
+  CLog::Log(LOGDEBUG,
+            "DISPLAY-ADAPTATION request accepted session={} contentRevision={} policyRevision={} "
+            "issuer={} sequence={} mode={}x{}@{} nativeMode={} disposition={}",
+            evidence.session.value, evidence.contentRevision.value, policy->revision.value,
+            identity.issuerLifetime, identity.sequence, intent.target.mode.pixelExtent.Width(),
+            intent.target.mode.pixelExtent.Height(), intent.target.mode.refreshMilliHz,
+            intent.target.nativeModeIdentity.value, static_cast<int>(publication));
+}
 
 std::shared_ptr<const IPlayer> CApplicationPlayer::GetInternal() const
 {
@@ -899,6 +1872,7 @@ bool CApplicationPlayer::SupportsTempo() const
 
 void CApplicationPlayer::FrameMove()
 {
+  ProgressPlaybackDisplayAdaptation();
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
   {
@@ -906,6 +1880,26 @@ void CApplicationPlayer::FrameMove()
       // CApplicationMessenger would be overhead because we are already in gui thread
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_STATE_CHANGED);
   }
+}
+
+KODI::WINDOWING::PlaybackDisplayShutdownAssessment
+CApplicationPlayer::ProgressPlaybackDisplayAdaptationForShutdown()
+{
+  using namespace KODI::WINDOWING;
+  ProgressPlaybackDisplayAdaptation();
+
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  const bool nativeConfigurationOwned =
+      winSystem && winSystem->GetPhysicalDisplayAdaptationBackendStatus().transactionOutstanding;
+  const bool requestOutstanding = m_pendingAdaptationRequest.has_value() ||
+                                  m_pendingRestorationRequest.has_value() ||
+                                  !m_trackedAdaptationRequests.empty();
+  const bool sessionActive = m_displaySessionIdentity.IsValid() && !m_adaptationPlaybackStopped;
+  const auto progress = AssessPlaybackDisplayShutdownProgress(
+      sessionActive, requestOutstanding || nativeConfigurationOwned, m_restorationObligation,
+      m_restorationDisposition);
+  return {progress, m_restorationDisposition, m_restorationObligation, requestOutstanding,
+          nativeConfigurationOwned};
 }
 
 void CApplicationPlayer::Render(bool clear, uint32_t alpha, bool gui)
@@ -969,6 +1963,7 @@ unsigned int CApplicationPlayer::GetOrientation() const
 
 void CApplicationPlayer::TriggerUpdateResolution()
 {
+  RequestPlaybackDisplayAdaptationEvaluation();
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
     player->TriggerUpdateResolution();

@@ -645,6 +645,14 @@ TEST(TestKWinManualModeRequest, InternalPermissionRequiresBothOptInGates)
       "QUALIFIED_INTERNAL_REQUESTS"));
 }
 
+TEST(TestKWinManualModeRequest, PlaybackPermissionIsIndependentOfManualRequestFileGate)
+{
+  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(false, "QUALIFIED_INTERNAL_REQUESTS"));
+  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(true, nullptr));
+  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(true, "1"));
+  EXPECT_TRUE(KWinPlaybackModeRequestPermissionEnabled(true, "QUALIFIED_INTERNAL_REQUESTS"));
+}
+
 TEST(TestKWinManualModeRequest, RequiresExactAuthorityAndNativeModeFacts)
 {
   const auto request = ParseKWinManualModeRequest(
@@ -1210,6 +1218,62 @@ TEST(TestKWinPhysicalDisplayAdaptation, RequestArbitrationPrioritisesManualAndBo
   EXPECT_EQ(adapter.Pending()->identity, manualIdentity);
 }
 
+TEST(TestKWinPhysicalDisplayAdaptation,
+     PlaybackContextAndPolicyRevocationLinearizeBeforeNativeSubmission)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+
+  const auto stage = [&](CKWinPhysicalDisplayAdaptation& adapter,
+                         const DisplayModeRequestIdentity& identity)
+  {
+    adapter.PublishSnapshot(snapshot, MakeAvailability());
+    adapter.PublishPlaybackAuthorization({{9}, {4}, false, false});
+    adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
+    ASSERT_EQ(adapter.PublishIntent(
+                  MakePlaybackIntent(*snapshot, identity, snapshot->inventory.modes[1])),
+              KWinIntentPublishResult::ACCEPTED);
+    ASSERT_EQ(adapter.BeginNativePreparation(identity, std::chrono::steady_clock::now()),
+              KWinPendingSubmissionResult::CLAIMED);
+  };
+
+  CKWinPhysicalDisplayAdaptation contentRevoked;
+  const DisplayModeRequestIdentity contentIdentity{90, 31};
+  stage(contentRevoked, contentIdentity);
+  contentRevoked.PublishPlaybackAuthorization({{9}, {5}, false, false});
+  EXPECT_EQ(contentRevoked.CommitNativeSubmission(contentIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::SUPERSEDED);
+  EXPECT_TRUE(contentRevoked.FinishNativeSubmission(contentIdentity));
+
+  CKWinPhysicalDisplayAdaptation boundaryRevoked;
+  const DisplayModeRequestIdentity boundaryIdentity{90, 32};
+  stage(boundaryRevoked, boundaryIdentity);
+  boundaryRevoked.PublishPlaybackAuthorization({{9}, {4}, true, false});
+  EXPECT_EQ(boundaryRevoked.CommitNativeSubmission(boundaryIdentity,
+                                                    std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::SUPERSEDED);
+  EXPECT_TRUE(boundaryRevoked.FinishNativeSubmission(boundaryIdentity));
+
+  CKWinPhysicalDisplayAdaptation policyRevoked;
+  const DisplayModeRequestIdentity policyIdentity{90, 33};
+  stage(policyRevoked, policyIdentity);
+  policyRevoked.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{7});
+  EXPECT_EQ(policyRevoked.CommitNativeSubmission(policyIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::SUPERSEDED);
+  EXPECT_TRUE(policyRevoked.FinishNativeSubmission(policyIdentity));
+
+  CKWinPhysicalDisplayAdaptation claimed;
+  const DisplayModeRequestIdentity claimedIdentity{90, 34};
+  stage(claimed, claimedIdentity);
+  ASSERT_EQ(claimed.CommitNativeSubmission(claimedIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+  claimed.PublishPlaybackAuthorization({{9}, {5}, true, false});
+  EXPECT_EQ(claimed.WithdrawIntent(claimedIdentity),
+            KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_SUBMITTED);
+  EXPECT_TRUE(claimed.FinishNativeSubmission(claimedIdentity));
+}
+
 TEST(TestKWinPhysicalDisplayAdaptation, NewIntentDuringPreparationCancelsOnlyBeforeSubmission)
 {
   SharedSnapshotFixture fixture;
@@ -1217,6 +1281,8 @@ TEST(TestKWinPhysicalDisplayAdaptation, NewIntentDuringPreparationCancelsOnlyBef
   ASSERT_TRUE(snapshot);
   CKWinPhysicalDisplayAdaptation adapter;
   adapter.PublishSnapshot(snapshot, MakeAvailability());
+  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false});
+  adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
 
   const DisplayModeRequestIdentity firstIdentity{90, 11};
   const DisplayModeRequestIdentity nextIdentity{90, 12};
@@ -1246,6 +1312,8 @@ TEST(TestKWinPhysicalDisplayAdaptation, SubmittedRequestSurvivesNewerPendingInte
   ASSERT_TRUE(snapshot);
   CKWinPhysicalDisplayAdaptation adapter;
   adapter.PublishSnapshot(snapshot, MakeAvailability());
+  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false});
+  adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
 
   const DisplayModeRequestIdentity request{90, 21};
   const DisplayModeRequestIdentity nextRequest{90, 22};

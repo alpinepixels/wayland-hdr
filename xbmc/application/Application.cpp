@@ -2484,6 +2484,12 @@ bool CApplication::Cleanup()
     ResetCurrentItem();
     StopPlaying();
 
+    // Playback stop may create an exact restoration intent. Continue owner-thread observation
+    // and native transaction reconciliation while the Wayland and KWin owners are still alive.
+    if (!DrainPlaybackDisplayAdaptationForShutdown())
+      return false;
+    CloseAppInboundPort();
+
     if (m_ServiceManager)
       m_ServiceManager->DeinitStageThree();
 
@@ -2634,6 +2640,123 @@ bool CApplication::Cleanup()
   }
 }
 
+bool CApplication::DrainPlaybackDisplayAdaptationForShutdown()
+{
+  using namespace std::chrono_literals;
+  constexpr auto SHUTDOWN_ADAPTATION_DEADLINE = 30s;
+  const auto deadline = std::chrono::steady_clock::now() + SHUTDOWN_ADAPTATION_DEADLINE;
+  const auto appPlayer = GetComponent<CApplicationPlayer>();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!appPlayer)
+    return true;
+
+  using Progress = KODI::WINDOWING::PlaybackDisplayShutdownProgress;
+  std::optional<KODI::WINDOWING::PlaybackDisplayShutdownAssessment> last;
+  while (true)
+  {
+    // Snapshot before progression so a notification racing with this pass remains observable.
+    const auto wakeGeneration = m_pMsgHandling ? m_pMsgHandling->WorkAvailable().Snapshot() : 0;
+    bool pumpAvailable = winSystem != nullptr;
+    if (winSystem)
+      pumpAvailable = winSystem->MessagePump();
+
+    auto assessment = appPlayer->ProgressPlaybackDisplayAdaptationForShutdown();
+
+    // The application player can publish a restoration request during its pass. Give the
+    // existing Wayland owner one immediate pass to admit it before sleeping for an event.
+    if (winSystem)
+    {
+      pumpAvailable = winSystem->MessagePump() && pumpAvailable;
+      assessment = appPlayer->ProgressPlaybackDisplayAdaptationForShutdown();
+    }
+
+    if (!last || *last != assessment)
+    {
+      CLog::Log(LOGDEBUG,
+                "DISPLAY-ADAPTATION shutdown-drain progress={} disposition={} obligation={} "
+                "requestOutstanding={} nativeConfigurationOwned={} pumpAvailable={}",
+                static_cast<int>(assessment.progress),
+                static_cast<int>(assessment.restorationDisposition),
+                assessment.restorationObligation, assessment.requestOutstanding,
+                assessment.nativeConfigurationOwned, pumpAvailable);
+      last = assessment;
+    }
+
+    if (assessment.progress == Progress::COMPLETE)
+      return true;
+    if (assessment.progress == Progress::TERMINAL_UNRESTORABLE)
+    {
+      CLog::Log(LOGDEBUG,
+                "DISPLAY-ADAPTATION shutdown-drain state=TERMINAL_UNRESTORABLE disposition={}",
+                static_cast<int>(assessment.restorationDisposition));
+      return true;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!pumpAvailable || now >= deadline)
+    {
+      if (assessment.nativeConfigurationOwned || assessment.requestOutstanding)
+      {
+        CLog::Log(LOGERROR,
+                  "DISPLAY-ADAPTATION shutdown-drain state=UNRESOLVED_NATIVE_WORK "
+                  "reason={} disposition={} requestOutstanding={} nativeConfigurationOwned={} "
+                  "authorityRetained=true",
+                  pumpAvailable ? "DEADLINE" : "OWNER_PUMP_UNAVAILABLE",
+                  static_cast<int>(assessment.restorationDisposition),
+                  assessment.requestOutstanding, assessment.nativeConfigurationOwned);
+        return false;
+      }
+
+      // There is no submitted or owned native configuration to release. Record the missed
+      // restoration obligation explicitly, then allow bounded teardown instead of hanging.
+      CLog::Log(LOGDEBUG,
+                "DISPLAY-ADAPTATION shutdown-drain state=ABANDONED_NO_NATIVE_OWNER reason={} "
+                "disposition={} restorationObligation=true",
+                pumpAvailable ? "DEADLINE" : "OWNER_PUMP_UNAVAILABLE",
+                static_cast<int>(assessment.restorationDisposition));
+      return true;
+    }
+
+    if (!m_pMsgHandling)
+    {
+      CLog::Log(LOGERROR,
+                "DISPLAY-ADAPTATION shutdown-drain state=UNRESOLVED_NATIVE_WORK "
+                "reason=APPLICATION_WAKE_PORT_UNAVAILABLE authorityRetained=true");
+      return false;
+    }
+
+    const auto remaining = deadline - now;
+    const auto wake = m_pMsgHandling->WorkAvailable().WaitForChangeForDetailed(
+        wakeGeneration, remaining);
+    if (wake.closedAtReturn)
+    {
+      CLog::Log(LOGERROR,
+                "DISPLAY-ADAPTATION shutdown-drain state=UNRESOLVED_NATIVE_WORK "
+                "reason=APPLICATION_WAKE_PORT_CLOSED authorityRetained=true");
+      return false;
+    }
+  }
+}
+
+void CApplication::CloseAppInboundPort()
+{
+  if (!m_pMsgHandling)
+    return;
+
+  CServiceBroker::UnregisterAppPort();
+  XbmcThreads::EndTime<> timer(1000ms);
+  while (m_pMsgHandling.use_count() > 1)
+  {
+    KODI::TIME::Sleep(100ms);
+    if (timer.IsTimePast())
+    {
+      CLog::Log(LOGERROR, "CApplication::Cleanup - CAppPort still in use, app may crash");
+      break;
+    }
+  }
+  m_pMsgHandling->Close();
+}
+
 bool CApplication::Stop(int exitCode)
 {
 #if defined(TARGET_ANDROID)
@@ -2651,22 +2774,6 @@ bool CApplication::Stop(int exitCode)
   CLog::Log(LOGINFO, "Stopping player");
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   appPlayer->ClosePlayer();
-
-  {
-    // close inbound port
-    CServiceBroker::UnregisterAppPort();
-    XbmcThreads::EndTime<> timer(1000ms);
-    while (m_pMsgHandling.use_count() > 1)
-    {
-      KODI::TIME::Sleep(100ms);
-      if (timer.IsTimePast())
-      {
-        CLog::Log(LOGERROR, "CApplication::Stop - CAppPort still in use, app may crash");
-        break;
-      }
-    }
-    m_pMsgHandling->Close();
-  }
 
   try
   {

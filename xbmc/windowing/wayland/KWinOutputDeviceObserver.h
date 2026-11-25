@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -66,8 +67,10 @@ class CKWinOutputDeviceObserver
     std::map<std::uint64_t, std::shared_ptr<Device>> devices;
     std::uint64_t nextLifetime{};
     bool registered{};
+    bool compatibleProtocolObserved{};
     bool stopped{};
     bool ambiguousRegistry{};
+    std::function<void()> ownerWake;
     std::uint64_t bindEvents{};
     std::uint64_t deviceEvents{};
     std::uint64_t doneEvents{};
@@ -83,9 +86,10 @@ public:
 
   // Must be invoked before CRegistry::Bind(). CRegistry::Request is optional
   // when the compositor does not advertise this read-only KDE interface.
-  void Register(CRegistry& registry)
+  void Register(CRegistry& registry, std::function<void()> ownerWake = {})
   {
     auto state = std::make_shared<State>();
+    state->ownerWake = std::move(ownerWake);
     {
       std::lock_guard lock(m_control);
       m_state = state;
@@ -99,6 +103,7 @@ public:
             std::lock_guard lock(s->mutex);
             if (s->stopped)
               return;
+            s->compatibleProtocolObserved = true;
             if (s->registered)
             {
               s->ambiguousRegistry = true;
@@ -128,6 +133,19 @@ public:
             s->devices.clear();
           }
         });
+  }
+
+  [[nodiscard]] bool HasCompatibleProtocol() const
+  {
+    std::shared_ptr<State> state;
+    {
+      std::lock_guard lock(m_control);
+      state = m_state;
+    }
+    if (!state)
+      return false;
+    std::lock_guard lock(state->mutex);
+    return state->compatibleProtocolObserved;
   }
 
   // Read-only diagnostic copied on the application owner thread. No callbacks log
@@ -567,84 +585,103 @@ private:
       }
     };
     device->proxy.on_done() = [weak, weakDevice]() {
-      if (auto s = weak.lock())
+      const auto s = weak.lock();
+      if (!s)
+        return;
+      bool observed = false;
       {
         std::lock_guard lock(s->mutex);
         if (auto d = weakDevice.lock(); d && !s->stopped && !d->removed)
         {
+          observed = true;
           ++s->doneEvents;
           s->lastDoneLifetime = d->lifetime;
           d->published.complete = false;
           if (d->completedGeneration == std::numeric_limits<std::uint64_t>::max())
-          {
             s->lastDoneResult = "GENERATION_EXHAUSTED";
-            return;
-          }
-          ++d->completedGeneration;
-          const auto it = d->modes.find(d->currentMode);
-          if (it == d->modes.end())
+          else
           {
-            s->lastDoneResult = "CURRENT_MODE_MISSING";
-            return;
-          }
-          if (it->second->removed || !it->second->hasSize || !it->second->hasRefresh)
-          {
-            s->lastDoneResult = it->second->removed ? "MODE_REMOVED" :
-                !it->second->hasSize ? "MODE_SIZE_MISSING" : "MODE_REFRESH_MISSING";
-            return;
-          }
-          if (!d->hasHdr)
-          {
-            s->lastDoneResult = "HDR_EVENT_MISSING";
-            return;
-          }
-          const auto bytes = DecodeKWinEdid(d->edid);
-          if (bytes.empty() || d->connector.empty() || d->uuid.empty())
-          {
-            s->lastDoneResult = bytes.empty() ? "EDID_INVALID_OR_MISSING" :
-                d->connector.empty() ? "CONNECTOR_MISSING" : "UUID_MISSING";
-            return;
-          }
-          std::vector<KWinObservedModeState> observedModes;
-          observedModes.reserve(d->modes.size());
+            ++d->completedGeneration;
+            const auto it = d->modes.find(d->currentMode);
+            if (it == d->modes.end())
+              s->lastDoneResult = "CURRENT_MODE_MISSING";
+            else if (it->second->removed || !it->second->hasSize || !it->second->hasRefresh)
+              s->lastDoneResult = it->second->removed ? "MODE_REMOVED" :
+                  !it->second->hasSize ? "MODE_SIZE_MISSING" : "MODE_REFRESH_MISSING";
+            else if (!d->hasHdr)
+              s->lastDoneResult = "HDR_EVENT_MISSING";
+            else
+            {
+              const auto bytes = DecodeKWinEdid(d->edid);
+              if (bytes.empty() || d->connector.empty() || d->uuid.empty())
+                s->lastDoneResult = bytes.empty() ? "EDID_INVALID_OR_MISSING" :
+                    d->connector.empty() ? "CONNECTOR_MISSING" : "UUID_MISSING";
+              else
+              {
+                std::vector<KWinObservedModeState> observedModes;
+                observedModes.reserve(d->modes.size());
 
-          for (const auto& [key, mode] : d->modes)
-          {
-            observedModes.push_back(
-                {mode->width, mode->height, mode->refresh,
-                 mode->hasSize, mode->hasRefresh, mode->removed,
-                 mode->nativeIdentity, key == d->currentMode});
+                for (const auto& [key, mode] : d->modes)
+                {
+                  observedModes.push_back(
+                      {mode->width, mode->height, mode->refresh,
+                       mode->hasSize, mode->hasRefresh, mode->removed,
+                       mode->nativeIdentity, key == d->currentMode});
+                }
+
+                auto catalogue = BuildKWinModeCatalogue(observedModes);
+                catalogue.complete = catalogue.complete && !d->modeIdentityExhausted;
+
+                d->published = {d->connector, d->uuid, KWinSha256(bytes),
+                                it->second->width, it->second->height, it->second->refresh,
+                                d->hdr != 0, d->lifetime, d->completedGeneration, true};
+                d->published.completedAt = std::chrono::steady_clock::now();
+                d->published.availableModes = std::move(catalogue.modes);
+                d->published.modeCatalogueComplete = catalogue.complete;
+                d->published.currentModeIdentity = catalogue.currentModeIdentity;
+                d->published.replicationSourceKnown = d->hasReplicationSource;
+                d->published.replicationSourceUuid = d->replicationSourceUuid;
+                ++s->completedEvents;
+                s->lastDoneResult = "COMPLETE";
+              }
+            }
           }
-
-          auto catalogue = BuildKWinModeCatalogue(observedModes);
-          catalogue.complete = catalogue.complete && !d->modeIdentityExhausted;
-
-          d->published = {d->connector, d->uuid, KWinSha256(bytes),
-                          it->second->width, it->second->height, it->second->refresh,
-                          d->hdr != 0, d->lifetime, d->completedGeneration, true};
-          d->published.completedAt = std::chrono::steady_clock::now();
-          d->published.availableModes = std::move(catalogue.modes);
-          d->published.modeCatalogueComplete = catalogue.complete;
-          d->published.currentModeIdentity = catalogue.currentModeIdentity;
-          d->published.replicationSourceKnown = d->hasReplicationSource;
-          d->published.replicationSourceUuid = d->replicationSourceUuid;
-          ++s->completedEvents;
-          s->lastDoneResult = "COMPLETE";
         }
       }
+      if (observed)
+        NotifyOwner(s);
     };
     device->proxy.on_removed() = [weak, weakDevice, id]() {
-      if (auto s = weak.lock())
+      const auto s = weak.lock();
+      if (s)
       {
-        std::lock_guard lock(s->mutex);
-        if (auto d = weakDevice.lock())
+        bool removed = false;
         {
-          d->removed = true;
-          d->published.complete = false;
+          std::lock_guard lock(s->mutex);
+          if (auto d = weakDevice.lock())
+          {
+            d->removed = true;
+            d->published.complete = false;
+            removed = true;
+          }
+          s->devices.erase(id);
         }
-        s->devices.erase(id);
+        if (removed)
+          NotifyOwner(s);
       }
     };
+  }
+
+  static void NotifyOwner(const std::shared_ptr<State>& state)
+  {
+    std::function<void()> wake;
+    {
+      std::lock_guard lock(state->mutex);
+      if (!state->stopped)
+        wake = state->ownerWake;
+    }
+    if (wake)
+      wake();
   }
 
   template<typename Function>

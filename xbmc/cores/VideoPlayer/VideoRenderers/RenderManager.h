@@ -1527,6 +1527,7 @@ protected:
   VideoPicture m_picture{};
 
   float m_fps = 0.0;
+  VideoSourceLifetimeIdentity m_configuredCadenceSourceLifetime;
   unsigned int m_orientation = 0;
   int m_NumberBuffers = 0;
   int m_lateframes = -1;

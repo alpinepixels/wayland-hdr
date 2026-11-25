@@ -442,6 +442,70 @@ TEST(TestDisplayAdaptation, DuplicateWhitelistRetainsExactCurrentNativeIdentity)
   EXPECT_TRUE(intent.IsQualifiedBy(snapshot, kNow, kMaxAge));
 }
 
+TEST(TestDisplayAdaptation, UnrestrictedDuplicateNativeModesRequireCurrentOrUniquePreferredIdentity)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional");
+  const auto first = Mode(association, 8, 3840, 2160, 60000, "opaque-12");
+  const auto second = Mode(association, 8, 3840, 2160, 60000, "opaque-13");
+  auto snapshot =
+      SnapshotWithModes(association, {current, first, second}, 143976, "current-fractional");
+  auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(60), Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::DEFER);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::AMBIGUOUS_NATIVE_MODE_IDENTITY);
+
+  snapshot.inventory.modes[1].mode.preferred = true;
+  decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(60), Policy(), kNow);
+  ASSERT_EQ(decision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+  ASSERT_TRUE(decision.selectedMode);
+  EXPECT_EQ(decision.selectedMode->nativeModeIdentity.value, "opaque-12");
+}
+
+TEST(TestDisplayAdaptation, AdvancedOverrideCannotSelectAmbiguousOpaqueNativeIdentity)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional");
+  const auto first = Mode(association, 8, 3840, 2160, 60000, "opaque-12");
+  const auto second = Mode(association, 8, 3840, 2160, 60000, "opaque-13");
+  const auto snapshot =
+      SnapshotWithModes(association, {current, first, second}, 143976, "current-fractional");
+  auto policy = Policy();
+  policy.advancedOverrides.push_back({24.0f, 26.0f, 59.0f, 61.0f, false});
+  auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(25), policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::DEFER);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::AMBIGUOUS_NATIVE_MODE_IDENTITY);
+
+  policy.advancedOverrides.front().fallback = true;
+  policy.advancedOverrides.front().frameRateMinimum = 0.0f;
+  policy.advancedOverrides.front().frameRateMaximum = 0.0f;
+  decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(25), policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::DEFER);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::AMBIGUOUS_NATIVE_MODE_IDENTITY);
+}
+
+TEST(TestDisplayAdaptation, ResolvedWhitelistDeduplicatesDifferentStringsWithSameNumericalKey)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional");
+  const auto permitted = Mode(association, 8, 3840, 2160, 60000, "native-60");
+  const auto snapshot =
+      SnapshotWithModes(association, {current, permitted}, 143976, "current-fractional");
+  auto canonical = FormatLegacyPhysicalModeValue(permitted.mode);
+  ASSERT_TRUE(canonical);
+  auto roundedEquivalent = *canonical;
+  roundedEquivalent.replace(14, 5, "00049");
+  ASSERT_NE(roundedEquivalent, *canonical);
+
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*canonical, roundedEquivalent};
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  ASSERT_TRUE(policy->IsValid());
+  ASSERT_EQ(policy->explicitWhitelistModeGroups.size(), 1u);
+  EXPECT_EQ(policy->unresolvedWhitelistEntryCount, 0u);
+  EXPECT_EQ(settings.resolutionWhitelist.size(), 2u);
+}
+
 TEST(TestDisplayAdaptation, AmbiguousNoncurrentWhitelistIdentityDefersSelection)
 {
   const auto association = Association();
@@ -837,6 +901,23 @@ TEST(TestDisplayAdaptation, UnqualifiedContentAndStalePhysicalAuthorityDeferSele
   EXPECT_EQ(decision.reason, DisplayModeSelectionReason::INSUFFICIENT_PHYSICAL_DISPLAY_AUTHORITY);
 }
 
+TEST(TestDisplayAdaptation, EventQualifiedCurrentModeDoesNotExpireWithoutInvalidatingEvent)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 120000, "current-120");
+  auto snapshot = SnapshotWithModes(association, {current}, 120000, "current-120");
+  snapshot.currentObservation->observedAt = kNow - std::chrono::hours{48};
+  EXPECT_FALSE(snapshot.HasFreshCurrentMode(kNow, kMaxAge));
+  EXPECT_TRUE(snapshot.HasQualifiedCurrentMode());
+  EXPECT_TRUE(snapshot.CanRequestMode(kNow, kMaxAge));
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+
+  snapshot.currentObservation->state = DisplayQualificationState::STALE;
+  EXPECT_FALSE(snapshot.HasQualifiedCurrentMode());
+  EXPECT_FALSE(snapshot.CanRequestMode(kNow, kMaxAge));
+}
+
 TEST(TestDisplayAdaptation, SelectionIsIndependentOfInventoryEnumerationOrder)
 {
   const auto association = Association();
@@ -1040,6 +1121,267 @@ TEST(TestDisplayAdaptation, SessionProgressCannotReplaceOriginalPhysicalBaseline
   EXPECT_FALSE(session->WithProgress(progress));
 }
 
+TEST(TestDisplayAdaptation, ShutdownWithoutDisplayAdaptationObligationCompletes)
+{
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, false, PlaybackDisplayRestorationDisposition::NOT_REQUIRED),
+            PlaybackDisplayShutdownProgress::COMPLETE);
+}
+
+TEST(TestDisplayAdaptation, ShutdownWaitsForPlaybackStopAndAcceptedRequests)
+{
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                true, false, true,
+                PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_PLAYBACK_STOP);
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, true, false,
+                PlaybackDisplayRestorationDisposition::NOT_REQUIRED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, PhysicalVerificationDoesNotReplaceNativeConfigurationRelease)
+{
+  // A physically verified result can still have an owned native configuration. The shutdown
+  // assessment receives that owner state as outstanding work and must keep the owner alive.
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, true, true,
+                PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, ResolvedAdaptationWaitsForRestorationRequest)
+{
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, true,
+                PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_RESTORATION);
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, true,
+                PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_RESTORATION);
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, true, true,
+                PlaybackDisplayRestorationDisposition::RESTORATION_REQUESTED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, ShutdownCompletesOnlyAfterRestorationIsReleased)
+{
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, false,
+                PlaybackDisplayRestorationDisposition::RESTORATION_VERIFIED_AND_RELEASED),
+            PlaybackDisplayShutdownProgress::COMPLETE);
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, false,
+                PlaybackDisplayRestorationDisposition::ALREADY_AT_ORIGINAL_MODE),
+            PlaybackDisplayShutdownProgress::COMPLETE);
+}
+
+TEST(TestDisplayAdaptation, ShutdownReportsTerminalUnrestorableAuthorityExplicitly)
+{
+  for (const auto disposition : {PlaybackDisplayRestorationDisposition::OUTPUT_REMOVED,
+                                 PlaybackDisplayRestorationDisposition::OUTPUT_IDENTITY_MISMATCH,
+                                 PlaybackDisplayRestorationDisposition::ORIGINAL_MODE_UNAVAILABLE,
+                                 PlaybackDisplayRestorationDisposition::EXTERNAL_OWNERSHIP_SUPERSEDED})
+  {
+    EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(false, false, true, disposition),
+              PlaybackDisplayShutdownProgress::TERMINAL_UNRESTORABLE);
+  }
+
+  // Authority loss does not make a still-owned or unresolved native transaction terminal.
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, true, true,
+                PlaybackDisplayRestorationDisposition::OUTPUT_REMOVED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, RestorationRequalifiesOnlyOriginalNativeModeOnSamePhysicalDisplay)
+{
+  const auto originalAssociation = Association(2, 5);
+  const auto original = Observation(originalAssociation, 143976, 21, "native-original");
+
+  auto reboundAssociation = originalAssociation;
+  reboundAssociation.output.backendOutputIdentity = {"test-backend", "rebound-output"};
+  reboundAssociation.output.outputLifetime = 7;
+  reboundAssociation.presentationSurfaceIdentity = {"test-backend", "rebound-surface"};
+  reboundAssociation.associationGeneration = 9;
+  const auto reboundMode = Mode(reboundAssociation, 12, 3840, 2160, 143976, "native-original");
+  const auto adjustedMode =
+      Mode(reboundAssociation, 12, 3840, 2160, 120000, "native-adjusted", true);
+  const QualifiedPhysicalDisplaySnapshot reboundSnapshot{
+      Inventory(reboundAssociation, {reboundMode, adjustedMode}, 12),
+      Observation(reboundAssociation, 120000, 30, "native-adjusted"), Capabilities()};
+
+  const KodiVerifiedPhysicalDisplayMode lastOwnedMode{
+      {44},
+      adjustedMode,
+      Transaction({7, 12}),
+      Observation(reboundAssociation, 120000, 30, "native-adjusted")};
+  const auto qualified =
+      AssessPlaybackDisplayRestoration(original, lastOwnedMode, reboundSnapshot, true, false);
+  ASSERT_TRUE(qualified.target);
+  EXPECT_EQ(qualified.disposition, PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED);
+  EXPECT_EQ(qualified.target->nativeModeIdentity.value, "native-original");
+  EXPECT_EQ(qualified.target->association, reboundAssociation);
+
+  const PhysicalDisplayModeIntent restoration{
+      {19, 1},
+      DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION,
+      DisplayModeRequestPurpose::PLAYBACK_RESTORATION,
+      PlaybackSessionIdentity{44},
+      reboundAssociation,
+      *qualified.target,
+      kNow + std::chrono::seconds{5},
+      std::nullopt,
+      DisplayAdaptationPolicyRevision{6}};
+  EXPECT_TRUE(restoration.IsValid());
+  EXPECT_TRUE(restoration.IsQualifiedBy(reboundSnapshot, kNow, kMaxAge));
+}
+
+TEST(TestDisplayAdaptation, RestorationRejectsNumericalAliasForMissingOriginalNativeIdentity)
+{
+  const auto originalAssociation = Association(2, 5);
+  const auto original = Observation(originalAssociation, 143976, 21, "native-original");
+  const auto currentAssociation = Association(2, 8);
+  const auto numericalAlias = Mode(currentAssociation, 11, 3840, 2160, 143976, "native-alias");
+  const auto adjustedMode =
+      Mode(currentAssociation, 11, 3840, 2160, 120000, "native-adjusted", true);
+  const QualifiedPhysicalDisplaySnapshot snapshot{
+      Inventory(currentAssociation, {numericalAlias, adjustedMode}, 11),
+      Observation(currentAssociation, 120000, 30, "native-adjusted"), Capabilities()};
+
+  const KodiVerifiedPhysicalDisplayMode lastOwnedMode{
+      {44},
+      adjustedMode,
+      Transaction({7, 12}),
+      Observation(currentAssociation, 120000, 30, "native-adjusted")};
+  const auto result =
+      AssessPlaybackDisplayRestoration(original, lastOwnedMode, snapshot, true, false);
+  EXPECT_FALSE(result.target);
+  EXPECT_EQ(result.disposition, PlaybackDisplayRestorationDisposition::ORIGINAL_MODE_UNAVAILABLE);
+}
+
+TEST(TestDisplayAdaptation, RestorationDoesNotRedirectToAnotherPhysicalOutput)
+{
+  const auto originalAssociation = Association(2, 5);
+  const auto original = Observation(originalAssociation);
+  auto unrelatedAssociation = Association(3, 8);
+  unrelatedAssociation.output.stablePhysicalIdentity =
+      BackendScopedDisplayIdentity{"edid-provider", "other-panel"};
+  const auto unrelatedMode = Mode(unrelatedAssociation, 11);
+  const QualifiedPhysicalDisplaySnapshot snapshot{
+      Inventory(unrelatedAssociation, {unrelatedMode}, 11), Observation(unrelatedAssociation),
+      Capabilities()};
+
+  const auto result =
+      AssessPlaybackDisplayRestoration(original, std::nullopt, snapshot, true, false);
+  EXPECT_FALSE(result.target);
+  EXPECT_EQ(result.disposition, PlaybackDisplayRestorationDisposition::OUTPUT_IDENTITY_MISMATCH);
+}
+
+TEST(TestDisplayAdaptation, RestorationWaitsForCurrentNativeAuthority)
+{
+  const auto association = Association();
+  const auto original = Observation(association);
+  auto unavailableCapabilities = Capabilities();
+  unavailableCapabilities.nativeModeSubmission = false;
+  const auto adjustedMode = Mode(association, 8, 3840, 2160, 120000, "native-adjusted", true);
+  auto snapshot = SnapshotWithModes(association, {Mode(association), adjustedMode}, 120000,
+                                    "native-adjusted", 8, unavailableCapabilities);
+  const KodiVerifiedPhysicalDisplayMode lastOwnedMode{
+      {9},
+      adjustedMode,
+      Transaction({7, 12}),
+      Observation(association, 120000, 22, "native-adjusted")};
+  const auto result =
+      AssessPlaybackDisplayRestoration(original, lastOwnedMode, snapshot, true, false);
+  EXPECT_FALSE(result.target);
+  EXPECT_EQ(result.disposition,
+            PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+}
+
+TEST(TestDisplayAdaptation, RestorationAssessmentRetainsEveryNonterminalDisposition)
+{
+  const auto association = Association();
+  const auto original = Observation(association, 143976, 21, "native-mode-23");
+  const auto adjusted = Mode(association, 8, 3840, 2160, 120000, "native-adjusted", true);
+  const auto adjustedSnapshot =
+      SnapshotWithModes(association, {Mode(association), adjusted}, 120000, "native-adjusted");
+  const KodiVerifiedPhysicalDisplayMode owned{
+      {9}, adjusted, Transaction({7, 12}), Observation(association, 120000, 22, "native-adjusted")};
+
+  auto assessment = AssessPlaybackDisplayRestoration(original, owned, adjustedSnapshot, true, true);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::WAITING_FOR_NATIVE_RESOLUTION);
+  EXPECT_FALSE(assessment.target);
+
+  assessment = AssessPlaybackDisplayRestoration(original, owned, std::nullopt, false, false);
+  EXPECT_EQ(assessment.disposition, PlaybackDisplayRestorationDisposition::OUTPUT_REMOVED);
+  assessment = AssessPlaybackDisplayRestoration(original, owned, std::nullopt, true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+  auto invalidSnapshot = adjustedSnapshot;
+  invalidSnapshot.currentObservation.reset();
+  assessment = AssessPlaybackDisplayRestoration(original, owned, invalidSnapshot, true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+  assessment = AssessPlaybackDisplayRestoration(std::nullopt, owned, adjustedSnapshot, true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::ORIGINAL_MODE_UNAVAILABLE);
+
+  const auto externallyChanged = SnapshotWithModes(
+      association,
+      {Mode(association), Mode(association, 8, 3840, 2160, 90000, "external-mode", true)}, 90000,
+      "external-mode");
+  assessment = AssessPlaybackDisplayRestoration(original, owned, externallyChanged, true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::EXTERNAL_OWNERSHIP_SUPERSEDED);
+
+  assessment = AssessPlaybackDisplayRestoration(original, owned, QualifiedSnapshot(association),
+                                                true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::ALREADY_AT_ORIGINAL_MODE);
+  EXPECT_FALSE(assessment.target);
+}
+
+TEST(TestDisplayAdaptation, RestorationSettingsAndPlaylistLifecycleGateAreExact)
+{
+  EXPECT_FALSE(RequiresPlaybackModeRestoration(DisplayRefreshAdjustmentMode::OFF));
+  EXPECT_FALSE(RequiresPlaybackModeRestoration(DisplayRefreshAdjustmentMode::ON_START));
+  EXPECT_TRUE(RequiresPlaybackModeRestoration(DisplayRefreshAdjustmentMode::ON_START_STOP));
+  EXPECT_TRUE(RequiresPlaybackModeRestoration(DisplayRefreshAdjustmentMode::ALWAYS));
+
+  EXPECT_FALSE(ShouldBeginPlaybackModeRestoration(false, false, true));
+  EXPECT_FALSE(ShouldBeginPlaybackModeRestoration(true, true, true));
+  EXPECT_FALSE(ShouldBeginPlaybackModeRestoration(true, false, false));
+  EXPECT_TRUE(ShouldBeginPlaybackModeRestoration(true, false, true));
+}
+
+TEST(TestDisplayAdaptation, DisplaySessionIdentitySurvivesPerItemRequestProgress)
+{
+  const auto association = Association();
+  const auto original = Observation(association);
+  const PlaybackSessionIdentity displaySession{52};
+  const PlaybackSessionIdentity itemSession{9};
+  auto session =
+      PlaybackDisplaySessionContract::Begin(displaySession, original, {4}, kNow, kMaxAge);
+  ASSERT_TRUE(session);
+
+  PlaybackDisplaySessionProgress progress;
+  progress.contentRevision = {8};
+  progress.pendingRequest = PlaybackSessionRequestIdentity{displaySession, {7, 14}};
+  progress.restorationObligation = true;
+  progress.restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+  const auto updated = session->WithProgress(progress);
+  ASSERT_TRUE(updated);
+  EXPECT_EQ(updated->Session(), displaySession);
+  EXPECT_NE(updated->Session(), itemSession);
+  EXPECT_EQ(updated->OriginalPhysicalState(), original);
+  EXPECT_EQ(updated->Progress().pendingRequest->session, displaySession);
+  EXPECT_TRUE(updated->Progress().restorationObligation);
+}
+
 TEST(TestDisplayAdaptation, SessionProgressRequiresSamePhysicalDisplayAcrossSurfaceRebind)
 {
   const auto originalAssociation = Association();
@@ -1100,4 +1442,123 @@ TEST(TestDisplayAdaptation, SessionCannotCaptureAnUnqualifiedOrStaleBaseline)
   missingNativeModeIdentity.currentNativeModeIdentity.reset();
   EXPECT_FALSE(
       PlaybackDisplaySessionContract::Begin({9}, missingNativeModeIdentity, {4}, kNow, kMaxAge));
+}
+
+TEST(TestDisplayAdaptation,
+     PlaybackEvidenceKeepsHintsProvisionalAndRequiresDecodedProgressiveCadence)
+{
+  auto hint =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, false, false, false);
+  ASSERT_TRUE(hint.IsValid());
+  EXPECT_TRUE(hint.dimensions.IsProvisional());
+  EXPECT_TRUE(hint.frameRate.IsProvisional());
+  EXPECT_FALSE(hint.effectivePresentationCadence.IsQualified());
+  EXPECT_EQ(SelectQualifiedPhysicalDisplayMode(QualifiedSnapshot(Association()), hint, Policy(),
+                                               kNow, kMaxAge)
+                .reason,
+            DisplayModeSelectionReason::INSUFFICIENT_QUALIFIED_CONTENT_EVIDENCE);
+
+  auto configuredWithoutDecodedScan =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, false, false, true);
+  ASSERT_TRUE(configuredWithoutDecodedScan.IsValid());
+  EXPECT_TRUE(configuredWithoutDecodedScan.dimensions.IsQualified());
+  EXPECT_TRUE(configuredWithoutDecodedScan.frameRate.IsQualified());
+  EXPECT_FALSE(configuredWithoutDecodedScan.scanType.value);
+  EXPECT_FALSE(configuredWithoutDecodedScan.effectivePresentationCadence.IsQualified());
+
+  auto progressive =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, false, false, true,
+                                       VideoScanType::PROGRESSIVE, VideoScanType::PROGRESSIVE,
+                                       ExactPositiveRational{24000, 1001});
+  ASSERT_TRUE(progressive.IsValid());
+  EXPECT_EQ(*progressive.effectivePresentationCadence.value, (ExactPositiveRational{24000, 1001}));
+  EXPECT_EQ(progressive.effectivePresentationCadence.provenance,
+            PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION);
+
+  const auto progressiveWithoutConfiguredRate = MakePlaybackVideoContentEvidence(
+      {9}, {4}, 1920, 1080, 24000, 1001, false, false, true,
+      VideoScanType::PROGRESSIVE, VideoScanType::PROGRESSIVE);
+  EXPECT_FALSE(progressiveWithoutConfiguredRate.effectivePresentationCadence.IsQualified());
+
+  auto interlaced =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 25, 1, false, false, true,
+                                       VideoScanType::INTERLACED, VideoScanType::PROGRESSIVE);
+  ASSERT_TRUE(interlaced.IsValid());
+  EXPECT_FALSE(interlaced.effectivePresentationCadence.IsQualified());
+
+  auto mismatchedScan =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, false, false, true,
+                                       VideoScanType::PROGRESSIVE, VideoScanType::INTERLACED);
+  EXPECT_FALSE(mismatchedScan.effectivePresentationCadence.IsQualified());
+
+  auto variableRate =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, true, false, true,
+                                       VideoScanType::PROGRESSIVE, VideoScanType::PROGRESSIVE);
+  EXPECT_FALSE(variableRate.frameDurationNanoseconds.value);
+  EXPECT_FALSE(variableRate.effectivePresentationCadence.IsQualified());
+}
+
+TEST(TestDisplayAdaptation, InitialOnlyAcceptedRequestSurvivesTemporaryOwnerDeferral)
+{
+  for (const auto mode : {DisplayRefreshAdjustmentMode::ON_START,
+                          DisplayRefreshAdjustmentMode::ON_START_STOP})
+  {
+    EXPECT_TRUE(IsInitialOnlyPlaybackRequestEligible(mode, true, {4}, {4}, false));
+    EXPECT_TRUE(IsInitialOnlyPlaybackRequestEligible(mode, false, {4}, {4}, true));
+    EXPECT_FALSE(IsInitialOnlyPlaybackRequestEligible(mode, false, {4}, {5}, false));
+    EXPECT_FALSE(IsInitialOnlyPlaybackRequestEligible(mode, false, {}, {4}, false));
+    EXPECT_TRUE(IsInitialOnlyPlaybackRequestEligible(DisplayRefreshAdjustmentMode::ALWAYS,
+                                                     false, {}, {5}, false));
+  }
+}
+
+TEST(TestDisplayAdaptation, ConfiguredPresentationRateUsesExactRenderManagerFloatValue)
+{
+  const auto configured = ExactPositiveRationalFromFloat(59.94f);
+  ASSERT_TRUE(configured);
+  EXPECT_TRUE(configured->IsValid());
+  const auto reconstructed = static_cast<float>(static_cast<double>(configured->numerator) /
+                                                static_cast<double>(configured->denominator));
+  EXPECT_EQ(reconstructed, 59.94f);
+  EXPECT_FALSE(ExactPositiveRationalFromFloat(0.0f));
+  EXPECT_FALSE(ExactPositiveRationalFromFloat(std::numeric_limits<float>::infinity()));
+}
+
+TEST(TestDisplayAdaptation, PhysicalAdjustmentRequiresFullscreenVideoAndFullscreenRoot)
+{
+  EXPECT_FALSE(IsPlaybackDisplayAdaptationEligible(false, false));
+  EXPECT_FALSE(IsPlaybackDisplayAdaptationEligible(false, true));
+  EXPECT_FALSE(IsPlaybackDisplayAdaptationEligible(true, false));
+  EXPECT_TRUE(IsPlaybackDisplayAdaptationEligible(true, true));
+}
+
+TEST(TestDisplayAdaptation, SupportedNativeBackendNeverFallsBackForTransientOrDisabledAuthority)
+{
+  PhysicalDisplayAdaptationBackendStatus status;
+  EXPECT_FALSE(UsesNativePlaybackDisplayAdaptation(status));
+
+  status.supported = true;
+  status.nativeExecutionAvailable = true;
+  status.physicalOutputAvailable = false;
+  EXPECT_TRUE(UsesNativePlaybackDisplayAdaptation(status));
+  EXPECT_EQ(status.State(), PhysicalDisplayAdaptationBackendState::TEMPORARILY_UNAVAILABLE);
+
+  status.physicalOutputAvailable = true;
+  status.currentModeQualified = true;
+  status.newRequestsPermitted = false;
+  EXPECT_TRUE(UsesNativePlaybackDisplayAdaptation(status));
+  EXPECT_EQ(status.State(), PhysicalDisplayAdaptationBackendState::DISABLED);
+
+  status.newRequestsPermitted = true;
+  status.transactionOutstanding = true;
+  EXPECT_TRUE(UsesNativePlaybackDisplayAdaptation(status));
+  EXPECT_EQ(status.State(), PhysicalDisplayAdaptationBackendState::BUSY);
+}
+
+TEST(TestDisplayAdaptation, NativeBackendSupportRequiresBothKWinProtocolCapabilities)
+{
+  EXPECT_FALSE(HasNativePhysicalDisplayAdaptationCapability(false, false));
+  EXPECT_FALSE(HasNativePhysicalDisplayAdaptationCapability(true, false));
+  EXPECT_FALSE(HasNativePhysicalDisplayAdaptationCapability(false, true));
+  EXPECT_TRUE(HasNativePhysicalDisplayAdaptationCapability(true, true));
 }

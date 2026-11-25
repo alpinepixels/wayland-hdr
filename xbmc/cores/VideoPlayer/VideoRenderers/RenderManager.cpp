@@ -28,6 +28,8 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
 #include "ServiceBroker.h"
 #include "application/Application.h"
+#include "application/ApplicationComponents.h"
+#include "application/ApplicationPlayer.h"
 #include "application/ApplicationPresentationPolicy.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
@@ -1210,6 +1212,8 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   std::optional<KODI::VIDEO::VideoRealizedOutputObservation> realizedOutput;
   std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot> guiComposite;
   uint64_t observedRendererExecutionGeneration{0};
+  float configuredFps{0.0f};
+  VideoSourceLifetimeIdentity configuredCadenceSourceLifetime;
   PresentationFrame current;
   std::optional<VideoColorPolicySnapshots> publishedColor;
 
@@ -1254,6 +1258,11 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
 
     rendererCapabilities = m_publishedRendererCapabilities;
     observedRendererExecutionGeneration = m_rendererExecutionGeneration;
+    if (m_pRenderer && m_renderState == STATE_CONFIGURED)
+    {
+      configuredFps = m_fps;
+      configuredCadenceSourceLifetime = m_configuredCadenceSourceLifetime;
+    }
 
     std::unique_lock presentationLock(m_presentlock);
     current = GetCurrentPresentation();
@@ -1293,6 +1302,10 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
         MakeVideoPresentationGeometryPublication(sourceGeometry, *semanticGeometry);
   }
   info.executionScanState = current.executionScanState;
+  if (configuredCadenceSourceLifetime.IsValid() &&
+      configuredCadenceSourceLifetime == VideoSourceLifetimeIdentity::FromPicture(current.identity))
+    info.configuredPresentationCadence =
+        KODI::WINDOWING::ExactPositiveRationalFromFloat(configuredFps);
   info.stereoMode = current.stereoMode;
   info.colorPolicy = current.colorPolicy;
   info.qualifiedResources = current.qualifiedResources;
@@ -5858,6 +5871,8 @@ bool CRenderManager::Configure(const VideoPicture& picture,
       // semantics can still change for the same decoded layout. Recompute/publish those facts at
       // the authoritative configuration boundary without rebuilding the renderer resources.
       m_pRenderer->RefreshPresentationGeometry(picture, orientation);
+      m_configuredCadenceSourceLifetime =
+          VideoSourceLifetimeIdentity::FromPicture(picture.identity);
       if (m_fps != fps)
       {
         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
@@ -5924,6 +5939,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
 
     m_picture.SetParams(picture);
     m_fps = fps;
+    m_configuredCadenceSourceLifetime = VideoSourceLifetimeIdentity::FromPicture(picture.identity);
     m_orientation = orientation;
     m_NumberBuffers = buffers;
     m_renderState = STATE_CONFIGURING;
@@ -11563,9 +11579,21 @@ void CRenderManager::UpdateResolution()
               CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF &&
           m_fps > 0.0f)
       {
-        RESOLUTION res = CResolutionUtils::ChooseBestResolution(
-            m_fps, m_picture.iWidth, m_picture.iHeight, !m_picture.stereoMode.empty());
-        CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
+        auto* const winSystem = CServiceBroker::GetWinSystem();
+        const auto backend = winSystem
+                                 ? winSystem->GetPhysicalDisplayAdaptationBackendStatus()
+                                 : KODI::WINDOWING::PhysicalDisplayAdaptationBackendStatus{};
+        if (KODI::WINDOWING::UsesNativePlaybackDisplayAdaptation(backend))
+        {
+          if (auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>())
+            appPlayer->RequestPlaybackDisplayAdaptationEvaluation();
+        }
+        else if (winSystem)
+        {
+          RESOLUTION res = CResolutionUtils::ChooseBestResolution(
+              m_fps, m_picture.iWidth, m_picture.iHeight, !m_picture.stereoMode.empty());
+          winSystem->GetGfxContext().SetVideoResolution(res, false);
+        }
         UpdateLatencyTweak();
         if (m_pRenderer)
           m_pRenderer->Update();

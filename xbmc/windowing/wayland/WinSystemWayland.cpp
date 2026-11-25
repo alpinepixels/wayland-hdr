@@ -200,44 +200,29 @@ bool CWinSystemWayland::InitWindowSystem()
   // Capability-driven, read-only KWin output discovery. CRegistry::Request is
   // optional when the compositor does not advertise the protocol. This does
   // not bind output-management configuration or submit a display change.
+  const auto wakeApplicationOwner = []
+  {
+    if (const auto appPort = CServiceBroker::GetAppPort())
+      appPort->NotifyWorkAvailable(ApplicationWakeReason::OUTPUT_ENVIRONMENT);
+  };
   m_kwinOutputObserver = std::make_unique<CKWinOutputDeviceObserver>();
-  m_kwinOutputObserver->Register(*m_registry);
+  m_kwinOutputObserver->Register(*m_registry, wakeApplicationOwner);
+  m_kwinManagementObserver = std::make_unique<CKWinOutputManagementObserver>();
+  m_kwinManagementObserver->Register(*m_registry, wakeApplicationOwner);
   CLog::Log(LOGDEBUG, "KWOUTPUT-CATALOGUE discovery=REQUESTED mode=READ_ONLY");
 
-  // W3-C3-B2-H2: optional read-only management-global observation.
-  const char* managementOptIn = getenv("KODI_W3_KWIN_MANAGEMENT_OBSERVE");
-  if (managementOptIn && managementOptIn[0] == '1' &&
-      managementOptIn[1] == '\0')
-  {
-    m_kwinManagementObserver =
-        std::make_unique<CKWinOutputManagementObserver>();
-    m_kwinManagementObserver->Register(*m_registry);
-  }
-
   m_registry->Bind();
-  // W3-C3-B2-J5B7: native-holder lifecycle only.
-  // No configuration is created and no display request is sent.
-  const char* nativeOwnerOptIn = getenv("KODI_W3_KWIN_NATIVE_OWNER");
-  // Keep the pre-existing experimental native-owner opt-in combination intact
-  // even though read-only mode discovery no longer depends on that environment
-  // variable. This prevents observation from enabling an actuator path.
-  const char* nativeOwnerObservationOptIn = getenv("KODI_W3_KWIN_OUTPUT_OBSERVE");
-  const bool nativeOwnerObservationEnabled =
-      nativeOwnerObservationOptIn && nativeOwnerObservationOptIn[0] == '1' &&
-      nativeOwnerObservationOptIn[1] == '\0';
-  if (nativeOwnerOptIn && nativeOwnerOptIn[0] == '1' &&
-      nativeOwnerOptIn[1] == '\0' &&
-      nativeOwnerObservationEnabled &&
-      m_kwinOutputObserver && m_kwinManagementObserver)
+  // Owner construction is local bookkeeping only. It creates no configuration and has no
+  // mutation permission; the exact internal request token remains the actuation gate.
+  if (HasNativePhysicalDisplayAdaptationCapability(
+          m_kwinOutputObserver->HasCompatibleProtocol(),
+          m_kwinManagementObserver->HasCompatibleProtocol()))
   {
     m_kwinNativeConfigurationOwner =
-        std::make_unique<
-            KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner>();
+        std::make_unique<KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner>(
+            wakeApplicationOwner);
     m_kwinNativeOwnerLifetime = m_kwinDisplayAdapterLifetime;
-
-    CLog::Log(LOGINFO,
-              "KWOUTPUT-NATIVE-OWNER lifecycle=CREATED "
-              "configuration=false submitted=false");
+    CLog::Log(LOGINFO, "KWOUTPUT-NATIVE-OWNER lifecycle=CREATED configuration=false submitted=false");
   }
 
 
@@ -1892,6 +1877,9 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
   const auto now = std::chrono::steady_clock::now();
   const bool manualPermission =
       KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE"));
+  const bool nativeExecutionAvailable = m_kwinNativeConfigurationOwner && m_kwinOutputObserver &&
+                                       m_kwinManagementObserver &&
+                                       m_kwinManagementObserver->CanCreateConfiguration();
 
   const auto publishOutcome = [&](PhysicalDisplayTransactionOutcome outcome)
   {
@@ -2440,9 +2428,13 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
   const auto requestIdentity = pendingRequest->identity;
   const bool isManualRequest =
       pendingRequest->origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
-  const bool requestPermission = KWinPhysicalModeRequestPermissionEnabled(
-      pendingRequest->origin, manualPermission,
-      getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+  const bool requestPermission = isManualRequest
+                                     ? KWinPhysicalModeRequestPermissionEnabled(
+                                           pendingRequest->origin, manualPermission,
+                                           getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"))
+                                     : KWinPlaybackModeRequestPermissionEnabled(
+                                           nativeExecutionAvailable,
+                                           getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
   const auto rejectPending = [&](const char* reason)
   {
     if (!m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity))
@@ -2569,11 +2561,10 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
       !sharedIntent->IsQualifiedBy(*sharedSnapshot, std::chrono::steady_clock::now(),
                                    KWIN_MAX_PHYSICAL_OBSERVATION_AGE))
   {
-    if (sharedIntent && (!sharedSnapshot->HasFreshCurrentMode(std::chrono::steady_clock::now(),
-                                                              KWIN_MAX_PHYSICAL_OBSERVATION_AGE) ||
+    if (sharedIntent && (!sharedSnapshot->HasQualifiedCurrentMode() ||
                          !sharedSnapshot->capabilities.CanRequestAndVerifyModes()))
     {
-      const auto diagnostic = "WAITING_FOR_FRESH_EXECUTABLE_PHYSICAL_AUTHORITY:" +
+      const auto diagnostic = "WAITING_FOR_EVENT_QUALIFIED_PHYSICAL_AUTHORITY:" +
                               std::to_string(requestIdentity.sequence);
       if (diagnostic != m_kwinLastRequestDiagnostic)
       {
@@ -2981,12 +2972,18 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                     token);
           return;
         }
+        const bool currentNativeExecutionAvailable =
+            m_kwinNativeConfigurationOwner && m_kwinOutputObserver && m_kwinManagementObserver &&
+            m_kwinManagementObserver->CanCreateConfiguration();
         const bool currentManualPermission =
-            KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE")) &&
-            m_kwinNativeConfigurationOwner && m_kwinOutputObserver && m_kwinManagementObserver;
-        submitPermissionValid = KWinPhysicalModeRequestPermissionEnabled(
-            pendingRequest->origin, currentManualPermission,
-            getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+            KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE"));
+        submitPermissionValid = isManualRequest
+                                    ? KWinPhysicalModeRequestPermissionEnabled(
+                                          pendingRequest->origin, currentManualPermission,
+                                          getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"))
+                                    : KWinPlaybackModeRequestPermissionEnabled(
+                                          currentNativeExecutionAvailable,
+                                          getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
         if (!submitPermissionValid)
         {
           CLog::Log(LOGDEBUG,
@@ -4687,6 +4684,26 @@ bool CWinSystemWayland::MessagePump()
   // ProcessRuntimeWaylandState then services recovery only after that delivery has unwound.
   ProcessRuntimeWaylandState();
 
+  // A dynamically advertised compatible KWin protocol can make the native route supported later
+  // in the connection lifetime. Create only its owner bookkeeping here, on the same owner sequence
+  // that advances native transactions.
+  if (!m_kwinNativeConfigurationOwner && m_kwinOutputObserver && m_kwinManagementObserver &&
+      HasNativePhysicalDisplayAdaptationCapability(
+          m_kwinOutputObserver->HasCompatibleProtocol(),
+          m_kwinManagementObserver->HasCompatibleProtocol()))
+  {
+    const auto wakeApplicationOwner = []
+    {
+      if (const auto appPort = CServiceBroker::GetAppPort())
+        appPort->NotifyWorkAvailable(ApplicationWakeReason::OUTPUT_ENVIRONMENT);
+    };
+    m_kwinNativeConfigurationOwner =
+        std::make_unique<KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner>(
+            wakeApplicationOwner);
+    m_kwinNativeOwnerLifetime = m_kwinDisplayAdapterLifetime;
+    CLog::Log(LOGINFO, "KWOUTPUT-NATIVE-OWNER lifecycle=CREATED configuration=false submitted=false");
+  }
+
   // Consume completed KWin evidence against the exact current surface/output
   // association. This is read-only and does not affect the existing resolution
   // whitelist or physical mode configuration path.
@@ -4837,9 +4854,9 @@ bool CWinSystemWayland::MessagePump()
     const bool manualPermission = KWinNativeTransactionGateEnabled(manualGate) &&
                                   m_kwinNativeConfigurationOwner && m_kwinOutputObserver &&
                                   m_kwinManagementObserver;
-  const bool internalPermission = KWinPhysicalModeRequestPermissionEnabled(
-      DisplayModeRequestOrigin::PLAYBACK_POLICY, manualPermission,
-      getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+    const bool internalPermission = KWinPlaybackModeRequestPermissionEnabled(
+        sharedCapabilities.CanRequestAndVerifyModes(),
+        getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
     KWinDisplayAdaptationAvailability sharedAvailability;
     sharedAvailability.capabilities = sharedCapabilities;
     sharedAvailability.physicalOutputAvailable = sharedSnapshot.has_value();
@@ -4851,6 +4868,10 @@ bool CWinSystemWayland::MessagePump()
         m_kwinTransactionBaseline.has_value() ||
         (m_kwinNativeConfigurationOwner && m_kwinNativeConfigurationOwner->HasConfiguration());
     m_kwinPhysicalDisplayAdaptation.PublishSnapshot(std::move(sharedSnapshot), sharedAvailability);
+    const auto playbackPolicy = CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(
+        m_kwinPhysicalDisplayAdaptation.Snapshot());
+    m_kwinPhysicalDisplayAdaptation.PublishPlaybackPolicyRevision(
+        playbackPolicy ? std::optional{playbackPolicy->revision} : std::nullopt);
 
     ProgressKWinNativeModeTransactions(observed);
 

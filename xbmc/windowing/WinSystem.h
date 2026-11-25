@@ -163,6 +163,53 @@ public:
     return std::nullopt;
   }
 
+  //! Legacy backends report unsupported and retain their existing synchronous resolution path.
+  //! A supported-but-unavailable backend must not be mistaken for an unsupported one.
+  [[nodiscard]] virtual KODI::WINDOWING::PhysicalDisplayAdaptationBackendStatus
+  GetPhysicalDisplayAdaptationBackendStatus() const
+  {
+    return {};
+  }
+
+  [[nodiscard]] virtual KODI::WINDOWING::PhysicalDisplayIntentPublicationResult
+  PublishPlaybackDisplayModeIntent(KODI::WINDOWING::PhysicalDisplayModeIntent intent)
+  {
+    static_cast<void>(intent);
+    return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::UNSUPPORTED;
+  }
+
+  [[nodiscard]] virtual KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult
+  WithdrawPlaybackDisplayModeIntent(
+      const KODI::WINDOWING::DisplayModeRequestIdentity& identity)
+  {
+    static_cast<void>(identity);
+    return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::UNSUPPORTED;
+  }
+
+  //! Worker-published playback context revokes only unsubmitted playback intents. This copies
+  //! immutable identity facts into the backend owner; it does not perform platform operations.
+  virtual void PublishPlaybackDisplayModeAuthorization(
+      KODI::WINDOWING::PlaybackDisplayModeAuthorization authorization)
+  {
+    static_cast<void>(authorization);
+  }
+
+  [[nodiscard]] virtual std::optional<KODI::WINDOWING::PhysicalDisplayTransactionOutcome>
+  GetPlaybackDisplayModeOutcome(
+      const KODI::WINDOWING::DisplayModeRequestIdentity& identity) const
+  {
+    static_cast<void>(identity);
+    return std::nullopt;
+  }
+
+  [[nodiscard]] virtual std::optional<KODI::WINDOWING::PhysicalDisplayTransactionOutcome>
+  ConsumePlaybackDisplayModeOutcome(
+      const KODI::WINDOWING::DisplayModeRequestIdentity& identity)
+  {
+    static_cast<void>(identity);
+    return std::nullopt;
+  }
+
   //! Called on the application owner thread after asynchronous output preparation becomes READY.
   //! Backends without owner-thread output progression intentionally do nothing.
   virtual void OnOutputPreparationReady() noexcept {}

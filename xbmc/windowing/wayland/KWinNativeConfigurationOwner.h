@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,8 +40,9 @@ class KWinNativeConfigurationOwner
   };
 
 public:
-  KWinNativeConfigurationOwner()
+  explicit KWinNativeConfigurationOwner(std::function<void()> ownerWake = {})
     : m_ownerThread(std::this_thread::get_id()),
+      m_ownerWake(std::move(ownerWake)),
       m_reasonState(std::make_shared<ReasonState>())
   {
   }
@@ -103,13 +105,17 @@ public:
     auto callbacks = m_callbacks.MakeCallbacks(token);
 
     configuration.on_applied() =
-        [callback = std::move(callbacks.applied)]() {
+        [callback = std::move(callbacks.applied), ownerWake = m_ownerWake]() {
           (void)callback();
+          if (ownerWake)
+            ownerWake();
         };
 
     configuration.on_failed() =
-        [callback = std::move(callbacks.failed)]() {
+        [callback = std::move(callbacks.failed), ownerWake = m_ownerWake]() {
           (void)callback();
+          if (ownerWake)
+            ownerWake();
         };
 
     std::weak_ptr<ReasonState> weak = m_reasonState;
@@ -300,6 +306,7 @@ private:
   }
 
   const std::thread::id m_ownerThread;
+  std::function<void()> m_ownerWake;
 
   KWinOutputTransactionCallbackOwner m_callbacks;
 
