@@ -690,6 +690,7 @@ private:
   std::unique_ptr<KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner> m_kwinNativeConfigurationOwner;
   std::uint64_t m_kwinLastManualRequestSequence{};
   std::optional<KWinManualModeRequest> m_kwinPendingManualRequest;
+  std::chrono::steady_clock::time_point m_kwinPendingManualRequestDeadline{};
   std::optional<KODI::WINDOWING::WAYLAND::KWinTransactionOutput>
       m_kwinTransactionBaseline;
   std::optional<KODI::WINDOWING::WAYLAND::KWinTransactionIntent>

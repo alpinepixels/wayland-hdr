@@ -1941,6 +1941,8 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
           }
           m_kwinLastManualRequestSequence = request->requestSequence;
           m_kwinPendingManualRequest = *request;
+          m_kwinPendingManualRequestDeadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds{5};
           m_kwinLastRequestDiagnostic.clear();
           CLog::Log(LOGDEBUG,
                     "KWOUTPUT-MODE-REQUEST state=QUEUED requestSequence={} surface={} "
@@ -1973,6 +1975,20 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
         }
       }
     }
+  }
+
+  // Pending admission and submitted native ownership have independent
+  // lifetimes. Expiry here must never release a submitted configuration.
+  if (m_kwinPendingManualRequest &&
+      std::chrono::steady_clock::now() >= m_kwinPendingManualRequestDeadline)
+  {
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state=EXPIRED requestSequence={} "
+              "reason=ADMISSION_DEADLINE submitted=false",
+              m_kwinPendingManualRequest->requestSequence);
+    m_kwinPendingManualRequest.reset();
+    m_kwinPendingManualRequestDeadline = {};
+    m_kwinLastRequestDiagnostic.clear();
   }
 
   // Reject a queued request as soon as its physical surface/output authority
@@ -2212,22 +2228,76 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
   }
 
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
-  const bool presentationCurrent =
-      presentation.active && !presentation.preparing && !presentation.retiring &&
-      m_presentationSurfaceIdentity && m_presentationGeometry.drawableGeneration &&
-      presentation.active->identity.surface == *m_presentationSurfaceIdentity &&
+
+  const bool activePresent = presentation.active.has_value();
+  const bool surfacePresent = m_presentationSurfaceIdentity.has_value();
+  const bool drawablePresent = m_presentationGeometry.drawableGeneration.has_value();
+
+  const bool activeSurfaceCurrent =
+      activePresent && surfacePresent &&
+      presentation.active->identity.surface == *m_presentationSurfaceIdentity;
+
+  const bool activeDrawableCurrent =
+      activePresent && drawablePresent &&
       presentation.active->identity.drawable == *m_presentationGeometry.drawableGeneration;
-  if (!presentationCurrent)
+
+  // A compatible PREPARING target may coexist with a physically ACTIVE
+  // target during ordinary video playback. Native display admission does
+  // not promote, cancel or otherwise modify either presentation target.
+  const bool preparingCompatible =
+      !presentation.preparing ||
+      (activeSurfaceCurrent && activeDrawableCurrent &&
+       presentation.preparing->identity.surface == *m_presentationSurfaceIdentity &&
+       presentation.preparing->identity.drawable ==
+           *m_presentationGeometry.drawableGeneration);
+
+  const bool retirementClear = !presentation.retiring;
+
+  const bool presentationCurrent =
+      activeSurfaceCurrent && activeDrawableCurrent &&
+      preparingCompatible && retirementClear;
+
+  const auto describeTarget = [](const auto& target) {
+    if (!target)
+      return std::string{"0/0:0"};
+    return std::to_string(target->generation.value) + "/" +
+           std::to_string(target->identity.surface.generation) + ":" +
+           std::to_string(target->identity.drawable.value);
+  };
+
+  const auto activeIdentity = describeTarget(presentation.active);
+  const auto preparingIdentity = describeTarget(presentation.preparing);
+  const auto retiringIdentity = describeTarget(presentation.retiring);
+
+  const auto diagnostic =
+      std::string{presentationCurrent ? "PRESENTATION_ADMITTED:"
+                                      : "WAITING_FOR_CURRENT_PRESENTATION:"} +
+      std::to_string(manualRequest.requestSequence) + ":" +
+      activeIdentity + ":" + preparingIdentity + ":" + retiringIdentity + ":" +
+      std::to_string(activeSurfaceCurrent) + ":" +
+      std::to_string(activeDrawableCurrent) + ":" +
+      std::to_string(preparingCompatible) + ":" +
+      std::to_string(retirementClear);
+
+  if (diagnostic != m_kwinLastRequestDiagnostic)
   {
-    const auto diagnostic = "WAITING_FOR_CURRENT_PRESENTATION:" +
-                            std::to_string(manualRequest.requestSequence);
-    if (diagnostic != m_kwinLastRequestDiagnostic)
-    {
-      m_kwinLastRequestDiagnostic = diagnostic;
-      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
-    }
-    return;
+    m_kwinLastRequestDiagnostic = diagnostic;
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state={} requestSequence={} "
+              "reason={} activePresent={} surfacePresent={} drawablePresent={} "
+              "activeSurfaceCurrent={} activeDrawableCurrent={} "
+              "preparingCompatible={} retirementClear={} "
+              "active={} preparing={} retiring={}",
+              presentationCurrent ? "ADMITTED" : "WAITING",
+              manualRequest.requestSequence, diagnostic,
+              activePresent, surfacePresent, drawablePresent,
+              activeSurfaceCurrent, activeDrawableCurrent,
+              preparingCompatible, retirementClear,
+              activeIdentity, preparingIdentity, retiringIdentity);
   }
+
+  if (!presentationCurrent)
+    return;
 
   const auto& device = *observation.device;
   KWinOutputRequest request;
@@ -2387,6 +2457,14 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
           const wayland::kde_output_device_mode_v2_t* nativeMode) {
         callbackInvoked = true;
         nativeModeValid = nativeMode && static_cast<bool>(*nativeMode);
+        if (std::chrono::steady_clock::now() >= m_kwinPendingManualRequestDeadline)
+        {
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-REQUEST state=EXPIRED requestSequence={} "
+                    "reason=ADMISSION_DEADLINE_AT_SUBMIT_BOUNDARY submitted=false",
+                    token);
+          return;
+        }
         if (nativeDevice && nativeModeValid)
           submitResult = owner.SubmitMode(token, nativeDevice, *nativeMode);
       });
