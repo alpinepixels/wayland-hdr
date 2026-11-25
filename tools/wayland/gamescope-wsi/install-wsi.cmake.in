@@ -1,0 +1,32 @@
+set(_wsi_source "@KODI_GAMESCOPE_WSI_APP_PREFIX@")
+set(_wsi_logical_root "@KODI_GAMESCOPE_WSI_INSTALL_ROOT@")
+# file(INSTALL) applies the caller's DESTDIR itself, so keep this as the
+# logical prefix to avoid a doubled staging-root component.
+set(_wsi_dest_root "${_wsi_logical_root}")
+set(_wsi_manifest_name "VkLayer_FROG_gamescope_wsi.x86_64.json")
+set(_wsi_library_name "libVkLayer_FROG_gamescope_wsi_x86_64.so")
+set(_wsi_source_manifest "${_wsi_source}/share/vulkan/implicit_layer.d/${_wsi_manifest_name}")
+set(_wsi_source_library "${_wsi_source}/lib64/${_wsi_library_name}")
+
+if(NOT EXISTS "${_wsi_source_manifest}" OR NOT EXISTS "${_wsi_source_library}")
+  message(STATUS "Gamescope FROG WSI is not staged; Kodi installation keeps its normal launcher path")
+  return()
+endif()
+
+file(INSTALL DESTINATION "${_wsi_dest_root}/app" TYPE DIRECTORY FILES "${_wsi_source}/")
+file(INSTALL DESTINATION "${_wsi_dest_root}" TYPE PROGRAM FILES
+  "@CMAKE_SOURCE_DIR@/tools/wayland/gamescope-wsi/run-kodi.sh")
+file(INSTALL DESTINATION "${_wsi_dest_root}" TYPE FILE FILES
+  "@CMAKE_SOURCE_DIR@/tools/wayland/gamescope-wsi/prepare-implicit-layers.py"
+  "@CMAKE_SOURCE_DIR@/tools/wayland/gamescope-wsi/gamescope-3.17.0-native-wayland-hdr-wsi.patch")
+
+# Meson emits a manifest tied to the build staging prefix. Rewrite only the
+# installed copy so it names the library at Kodi's final app-local location;
+# the build-tree manifest remains valid for direct qualification runs.
+set(_wsi_installed_manifest
+  "$ENV{DESTDIR}${_wsi_dest_root}/app/share/vulkan/implicit_layer.d/${_wsi_manifest_name}")
+set(_wsi_logical_library "${_wsi_logical_root}/app/lib64/${_wsi_library_name}")
+file(READ "${_wsi_source_manifest}" _wsi_json)
+string(JSON _wsi_json SET "${_wsi_json}" layer library_path "\"${_wsi_logical_library}\"")
+file(WRITE "${_wsi_installed_manifest}" "${_wsi_json}\n")
+message(STATUS "Installed app-local Gamescope FROG WSI layer")

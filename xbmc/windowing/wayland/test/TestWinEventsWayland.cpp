@@ -14,12 +14,21 @@
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 
 #include <atomic>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <wayland-client.hpp>
 
 using namespace KODI::WINDOWING::WAYLAND;
 
@@ -87,7 +96,331 @@ private:
   bool m_holdContextRetirement{false};
   bool m_callbackReady{false};
 };
+
+class CTestRoundtripRequest final : public IWaylandRoundtripRequest
+{
+public:
+  void Execute(wayland::display_t& /*display*/) override {}
+
+  void Finish(bool succeeded) noexcept override
+  {
+    {
+      std::unique_lock lock(mutex);
+      terminal.store(succeeded ? 1 : 2, std::memory_order_release);
+    }
+    changed.notify_all();
+  }
+
+  bool WaitForFinish()
+  {
+    std::unique_lock lock(mutex);
+    return changed.wait_for(lock, std::chrono::seconds(2),
+                            [&] { return terminal.load(std::memory_order_acquire) != 0; });
+  }
+
+  std::atomic<int> terminal{0}; // 0=pending, 1=success, 2=failed
+  std::mutex mutex;
+  std::condition_variable changed;
+};
 } // namespace
+
+TEST(TestWaylandOwnerTaskExecutor, CompositorHangupIsRecoverableWhileInvalidHandlesRemainFatal)
+{
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLHUP, 0, false, false),
+            WaylandDisplayPollDisposition::DISPLAY_LOST);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLERR, 0, false, false),
+            WaylandDisplayPollDisposition::DISPLAY_LOST);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLNVAL, 0, false, false),
+            WaylandDisplayPollDisposition::FATAL);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLNVAL, 0, true, true),
+            WaylandDisplayPollDisposition::FATAL);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLHUP | POLLNVAL, 0, true, true),
+            WaylandDisplayPollDisposition::FATAL);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(0, POLLHUP, false, false),
+            WaylandDisplayPollDisposition::FATAL);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLHUP, 0, true, true),
+            WaylandDisplayPollDisposition::STOP);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLERR, 0, true, true),
+            WaylandDisplayPollDisposition::STOP);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLNVAL, POLLHUP, true, true),
+            WaylandDisplayPollDisposition::FATAL);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLHUP, POLLERR, true, true),
+            WaylandDisplayPollDisposition::FATAL);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLHUP, POLLIN, true, true),
+            WaylandDisplayPollDisposition::STOP);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLHUP, 0, true, false),
+            WaylandDisplayPollDisposition::DISPLAY_LOST);
+}
+
+TEST(TestWaylandRoundtripAdmission,
+     StopRaceCannotStrandPublicationAndRejectsPublicationAfterOwnerExit)
+{
+  for (unsigned int iteration = 0; iteration < 32; ++iteration)
+  {
+    CWaylandRoundtripAdmission admission;
+    auto request = std::make_shared<CTestRoundtripRequest>();
+    std::mutex startMutex;
+    std::condition_variable startChanged;
+    bool start{false};
+    WaylandRoundtripPublishResult publishResult{WaylandRoundtripPublishResult::INVALID_REQUEST};
+
+    std::thread publisher([&]
+    {
+      {
+        std::unique_lock lock(startMutex);
+        startChanged.wait(lock, [&] { return start; });
+      }
+      publishResult = admission.Publish(request);
+    });
+    std::thread stopper([&]
+    {
+      {
+        std::unique_lock lock(startMutex);
+        startChanged.wait(lock, [&] { return start; });
+      }
+      // This is the operation performed by Stop() and again by the owner's final drain.
+      admission.Close();
+    });
+
+    {
+      std::unique_lock lock(startMutex);
+      start = true;
+    }
+    startChanged.notify_all();
+    publisher.join();
+    stopper.join();
+
+    EXPECT_TRUE(admission.IsClosed());
+    if (publishResult == WaylandRoundtripPublishResult::PUBLISHED)
+      EXPECT_EQ(request->terminal.load(std::memory_order_acquire), 2);
+    else
+      EXPECT_EQ(publishResult, WaylandRoundtripPublishResult::ADMISSION_CLOSED);
+
+    auto afterOwnerExit = std::make_shared<CTestRoundtripRequest>();
+    EXPECT_EQ(admission.Publish(afterOwnerExit), WaylandRoundtripPublishResult::ADMISSION_CLOSED);
+    EXPECT_EQ(afterOwnerExit->terminal.load(std::memory_order_acquire), 0);
+  }
+}
+
+TEST(TestWaylandRoundtripAdmission, StopFailsInFlightRequestBeforeOwnerCompletion)
+{
+  CWaylandRoundtripAdmission admission;
+  auto request = std::make_shared<CTestRoundtripRequest>();
+  ASSERT_EQ(admission.Publish(request), WaylandRoundtripPublishResult::PUBLISHED);
+  ASSERT_EQ(admission.TakePending(), request);
+
+  bool waiterFinished{false};
+  std::thread waiter([&] { waiterFinished = request->WaitForFinish(); });
+
+  admission.Close();
+  waiter.join();
+  EXPECT_TRUE(waiterFinished);
+  EXPECT_EQ(request->terminal.load(std::memory_order_acquire), 2);
+  admission.Complete(request, true);
+  EXPECT_EQ(request->terminal.load(std::memory_order_acquire), 2);
+  EXPECT_EQ(admission.TakePending(), nullptr);
+}
+
+TEST(TestWaylandRoundtripAdmission, NormalOwnerCompletionRemainsSuccessfulAcrossLaterStop)
+{
+  CWaylandRoundtripAdmission admission;
+  auto request = std::make_shared<CTestRoundtripRequest>();
+  ASSERT_EQ(admission.Publish(request), WaylandRoundtripPublishResult::PUBLISHED);
+  ASSERT_EQ(admission.TakePending(), request);
+
+  admission.Complete(request, true);
+  EXPECT_EQ(request->terminal.load(std::memory_order_acquire), 1);
+  admission.Close();
+  EXPECT_EQ(request->terminal.load(std::memory_order_acquire), 1);
+}
+
+TEST(TestWaylandOwnerTaskExecutor, AcceptedOwnerTasksReconcileWithoutExecutionAfterDisconnect)
+{
+  bool executed{false};
+  bool reconciled{false};
+  CWaylandOwnerTaskExecutor executor([] {});
+
+  ASSERT_EQ(ClassifyWaylandDisplayPollEvents(POLLHUP, 0, false, false),
+            WaylandDisplayPollDisposition::DISPLAY_LOST);
+  ASSERT_EQ(executor.Enqueue(
+                {[&]
+                 {
+                   executed = true;
+                   throw std::runtime_error("connection unavailable");
+                 },
+                 [&] { reconciled = true; }}),
+            WaylandOwnerTaskEnqueueResult::ACCEPTED);
+
+  executor.CloseAdmission();
+  EXPECT_EQ(executor.GetState(), WaylandOwnerTaskExecutorState::CLOSING);
+  EXPECT_EQ(executor.ReconcileBatch(1), 1U);
+  EXPECT_FALSE(executed);
+  EXPECT_TRUE(reconciled);
+  EXPECT_EQ(executor.GetState(), WaylandOwnerTaskExecutorState::CLOSED);
+  EXPECT_EQ(executor.OutstandingTaskCount(), 0U);
+  EXPECT_EQ(ClassifyWaylandDisplayPollEvents(POLLHUP, 0, true, true),
+            WaylandDisplayPollDisposition::STOP);
+}
+
+TEST(TestWaylandOwnerTaskExecutor,
+     TerminalProtocolFailureReconcilesQueuedWorkWithoutExecutingIt)
+{
+  CWaylandOwnerTaskExecutor* owner{};
+  bool connectionLost{false};
+  bool failedExecutionRan{false};
+  bool queuedExecutionRan{false};
+  unsigned int reconciliations{0};
+  CWaylandOwnerTaskExecutor executor(
+      [] {}, [&]
+      {
+        connectionLost = true;
+        owner->CloseAdmission();
+      });
+  owner = &executor;
+
+  ASSERT_EQ(executor.Enqueue(
+                {[&]
+                 {
+                   failedExecutionRan = true;
+                   throw std::system_error(EPIPE, std::generic_category(), "closed Wayland peer");
+                 },
+                 [&] { ++reconciliations; }}),
+            WaylandOwnerTaskEnqueueResult::ACCEPTED);
+  ASSERT_EQ(executor.Enqueue({[&] { queuedExecutionRan = true; }, [&] { ++reconciliations; }}),
+            WaylandOwnerTaskEnqueueResult::ACCEPTED);
+
+  EXPECT_EQ(executor.ExecuteBatch(2), 2U);
+  EXPECT_TRUE(connectionLost);
+  EXPECT_TRUE(failedExecutionRan);
+  EXPECT_FALSE(queuedExecutionRan);
+  EXPECT_EQ(reconciliations, 2U);
+  EXPECT_EQ(executor.GetState(), WaylandOwnerTaskExecutorState::CLOSED);
+  EXPECT_EQ(executor.OutstandingTaskCount(), 0U);
+}
+
+TEST(TestWaylandReadIntent, DirectScopeCancelsPollWakesAndConcurrentReadersMakeProgress)
+{
+  int sockets[2]{};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+  wayland::display_t display{sockets[0]};
+  int wakePipe[2]{};
+  ASSERT_EQ(pipe(wakePipe), 0);
+
+  const char wake = 'w';
+  ASSERT_EQ(write(wakePipe[1], &wake, 1), 1);
+  {
+    CWaylandPreparedRead readIntent{display};
+    pollfd cancelOnly{wakePipe[0], POLLIN, 0};
+    ASSERT_EQ(poll(&cancelOnly, 1, 0), 1);
+    EXPECT_EQ(cancelOnly.revents & POLLIN, POLLIN);
+  }
+  {
+    CWaylandPreparedRead readIntent{display};
+    pollfd timeout{display.get_fd(), POLLIN, 0};
+    EXPECT_EQ(poll(&timeout, 1, 0), 0);
+  }
+  close(wakePipe[0]);
+  close(wakePipe[1]);
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  unsigned int prepared{0};
+  bool releaseReaders{false};
+  unsigned int completed{0};
+  std::vector<std::exception_ptr> failures;
+  std::vector<std::thread> readers;
+  for (unsigned int index = 0; index < 2; ++index)
+  {
+    readers.emplace_back([&]
+    {
+      try
+      {
+        CWaylandPreparedRead readIntent{display};
+        {
+          std::unique_lock lock(mutex);
+          ++prepared;
+          changed.notify_all();
+          if (!changed.wait_for(lock, std::chrono::seconds(2), [&] { return releaseReaders; }))
+            return;
+        }
+
+        pollfd readable{display.get_fd(), POLLIN, 0};
+        if (poll(&readable, 1, 2000) != 1 || (readable.revents & POLLIN) == 0)
+          return;
+        readIntent.Read();
+        std::unique_lock lock(mutex);
+        ++completed;
+        changed.notify_all();
+      }
+      catch (...)
+      {
+        std::unique_lock lock(mutex);
+        failures.push_back(std::current_exception());
+        changed.notify_all();
+      }
+    });
+  }
+
+  bool bothPrepared{false};
+  {
+    std::unique_lock lock(mutex);
+    bothPrepared = changed.wait_for(lock, std::chrono::seconds(2), [&] { return prepared == 2; });
+  }
+  if (bothPrepared)
+  {
+    // wl_display.delete_id is a valid core Wayland event. The client read path queues it without
+    // requiring a compositor process or affecting the active desktop.
+    constexpr std::array<uint32_t, 3> deleteIdEvent{1, (12U << 16U) | 1U, 2};
+    EXPECT_EQ(write(sockets[1], deleteIdEvent.data(), sizeof(deleteIdEvent)),
+              static_cast<ssize_t>(sizeof(deleteIdEvent)));
+  }
+  {
+    std::unique_lock lock(mutex);
+    releaseReaders = true;
+  }
+  changed.notify_all();
+  for (auto& reader : readers)
+    reader.join();
+
+  EXPECT_TRUE(bothPrepared);
+  EXPECT_TRUE(failures.empty());
+  EXPECT_EQ(completed, 2U);
+  close(sockets[1]);
+}
+
+TEST(TestWaylandReadIntent, CompositorLossCancelsPreparedReadBeforeFailureHandling)
+{
+  int sockets[2]{};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+  wayland::display_t display{sockets[0]};
+  {
+    CWaylandPreparedRead readIntent{display};
+    close(sockets[1]);
+    pollfd displayFd{display.get_fd(), POLLIN, 0};
+    ASSERT_EQ(poll(&displayFd, 1, 2000), 1);
+    EXPECT_NE(displayFd.revents & (POLLHUP | POLLERR), 0);
+    // The lexical scope cancels the prepared read before code can enter disconnect handling.
+  }
+}
+
+TEST(TestWaylandReadIntent, ReadFailureFinalizesBeforeDestructor)
+{
+  int sockets[2]{};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+  wayland::display_t display{sockets[0]};
+  {
+    CWaylandPreparedRead readIntent{display};
+    close(sockets[1]);
+    pollfd displayFd{display.get_fd(), POLLIN, 0};
+    ASSERT_EQ(poll(&displayFd, 1, 2000), 1);
+    EXPECT_NE(displayFd.revents & (POLLHUP | POLLERR), 0);
+    EXPECT_THROW(readIntent.Read(), std::system_error);
+  }
+
+  // A fresh prepared read remains usable after the failed read has been finalized. The failed
+  // read's destructor must not decrement libwayland's reader count again.
+  CWaylandPreparedRead nextRead{display};
+}
 
 TEST(TestWaylandOwnerTaskExecutor, WindowSystemDestructionFailsClosedWhenOutputQuiescenceFails)
 {

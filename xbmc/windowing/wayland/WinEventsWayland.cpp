@@ -12,6 +12,8 @@
 
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
+#include "messaging/ApplicationMessenger.h"
+#include "platform/posix/PlatformPosix.h"
 #include "threads/CriticalSection.h"
 #include "threads/Thread.h"
 #include "utils/log.h"
@@ -20,22 +22,85 @@
 #include "platform/posix/utils/FileHandle.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <condition_variable>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <system_error>
+#include <tuple>
 
 #include <fcntl.h>
 #include <sys/poll.h>
 #include <unistd.h>
+#include <wayland-client-core.h>
 #include <wayland-client.hpp>
 
 using namespace KODI::UTILS::POSIX;
 using namespace KODI::WINDOWING::WAYLAND;
 
-CWaylandOwnerTaskExecutor::CWaylandOwnerTaskExecutor(std::function<void()> wakeOwner)
-  : m_wakeOwner(std::move(wakeOwner))
+namespace
+{
+bool IsTerminalWaylandConnectionError(const std::system_error& error) noexcept
+{
+  const auto& category = error.code().category();
+  if (&category != &std::generic_category() && &category != &std::system_category())
+    return false;
+
+  switch (error.code().value())
+  {
+    case EPIPE:
+    case ECONNRESET:
+    case ENOTCONN:
+    case ECONNREFUSED:
+    case ESHUTDOWN:
+    case EIO:
+    case EPROTO: return true;
+    default: return false;
+  }
+}
+} // namespace
+
+CWaylandPreparedRead::CWaylandPreparedRead(const wayland::display_t& display)
+  : m_display{display}
+{
+  while (wl_display_prepare_read(m_display) != 0)
+  {
+    const int error = errno;
+    if (error != EAGAIN)
+      throw std::system_error(error, std::generic_category(),
+                              "Error preparing to read Wayland events");
+
+    // Wayland requires pending events to be dispatched before another read can be prepared.
+    // This matches wayland::display_t::obtain_read_intent() without its read-error finalization
+    // bug in the installed Wayland++ implementation.
+    display.dispatch_pending();
+  }
+  m_prepared = true;
+}
+
+CWaylandPreparedRead::~CWaylandPreparedRead()
+{
+  if (m_prepared)
+    wl_display_cancel_read(m_display);
+}
+
+void CWaylandPreparedRead::Read()
+{
+  if (!m_prepared)
+    throw std::logic_error("Wayland prepared read was already finalized");
+
+  // libwayland consumes the prepared-read count even when read_events reports a socket error.
+  // Clear the local ownership first so destruction cannot cancel the same read a second time.
+  m_prepared = false;
+  if (wl_display_read_events(m_display) != 0)
+    throw std::system_error(errno, std::generic_category(), "Error reading Wayland events");
+}
+
+CWaylandOwnerTaskExecutor::CWaylandOwnerTaskExecutor(std::function<void()> wakeOwner,
+                                                     std::function<void()> connectionLost)
+  : m_wakeOwner(std::move(wakeOwner)), m_connectionLost(std::move(connectionLost))
 {
 }
 
@@ -82,6 +147,16 @@ void CWaylandOwnerTaskExecutor::CloseAdmission()
 
 size_t CWaylandOwnerTaskExecutor::ExecuteBatch(size_t maximumTasks)
 {
+  return ProcessBatch(maximumTasks, true);
+}
+
+size_t CWaylandOwnerTaskExecutor::ReconcileBatch(size_t maximumTasks)
+{
+  return ProcessBatch(maximumTasks, false);
+}
+
+size_t CWaylandOwnerTaskExecutor::ProcessBatch(size_t maximumTasks, bool executeTasks)
+{
   {
     std::unique_lock lock(m_mutex);
     if (m_ownerThread == std::thread::id{})
@@ -112,6 +187,7 @@ size_t CWaylandOwnerTaskExecutor::ExecuteBatch(size_t maximumTasks)
   };
 
   size_t executed{0};
+  bool executeRemaining{executeTasks};
   while (executed < maximumTasks)
   {
     WaylandOwnerTask task;
@@ -125,19 +201,45 @@ size_t CWaylandOwnerTaskExecutor::ExecuteBatch(size_t maximumTasks)
       m_activeTaskPurpose = task.purpose;
     }
 
-    try
+    if (!executeRemaining)
     {
-      task.execute();
-    }
-    catch (const std::exception& exception)
-    {
-      CLog::Log(LOGERROR, "Wayland owner task failed: {}", exception.what());
       reconcile(task);
     }
-    catch (...)
+    else
     {
-      CLog::Log(LOGERROR, "Wayland owner task failed with an unknown exception");
-      reconcile(task);
+      try
+      {
+        task.execute();
+      }
+      catch (const std::system_error& exception)
+      {
+        if (IsTerminalWaylandConnectionError(exception) && m_connectionLost)
+        {
+          executeRemaining = false;
+          try
+          {
+            m_connectionLost();
+          }
+          catch (...)
+          {
+            CLog::Log(LOGFATAL, "Wayland connection-loss notification failed");
+            std::terminate();
+          }
+        }
+        else
+          CLog::Log(LOGERROR, "Wayland owner task failed: {}", exception.what());
+        reconcile(task);
+      }
+      catch (const std::exception& exception)
+      {
+        CLog::Log(LOGERROR, "Wayland owner task failed: {}", exception.what());
+        reconcile(task);
+      }
+      catch (...)
+      {
+        CLog::Log(LOGERROR, "Wayland owner task failed with an unknown exception");
+        reconcile(task);
+      }
     }
     CompleteOne();
     ++executed;
@@ -247,6 +349,23 @@ constexpr size_t OWNER_TASK_BATCH_SIZE{32};
  */
 class CWinEventsWaylandThread : CThread
 {
+  struct RoundtripRequest : IWaylandRoundtripRequest
+  {
+    explicit RoundtripRequest(const wayland::event_queue_t& sourceQueue) : queue{sourceQueue} {}
+
+    wayland::event_queue_t queue;
+    std::atomic<bool> failed{false};
+    CEvent completed;
+
+    void Execute(wayland::display_t& display) override { display.roundtrip_queue(queue); }
+
+    void Finish(bool succeeded) noexcept override
+    {
+      failed.store(!succeeded, std::memory_order_release);
+      completed.Set();
+    }
+  };
+
   wayland::display_t& m_display;
   // Pipe used for cancelling poll() on shutdown
   CFileHandle m_pipeRead;
@@ -255,14 +374,15 @@ class CWinEventsWaylandThread : CThread
   CWaylandOwnerTaskExecutor m_ownerTasks;
 
   CCriticalSection m_roundtripQueueMutex;
-  std::atomic<wayland::event_queue_t*> m_roundtripQueue{nullptr};
-  CEvent m_roundtripQueueEvent;
+  CWaylandRoundtripAdmission m_roundtripAdmission;
+  std::atomic<bool> m_displayDisconnected{false};
 
 public:
   CWinEventsWaylandThread(wayland::display_t& display)
     : CThread("Wayland message pump"),
       m_display{display},
-      m_ownerTasks{[this] { InterruptPoll(); }}
+      m_ownerTasks{[this] { InterruptPoll(); },
+                   [this] { MarkDisplayDisconnected("Wayland owner task"); }}
   {
     std::array<int, 2> fds;
     if (pipe(fds.data()) < 0)
@@ -291,6 +411,7 @@ public:
   void Stop()
   {
     CLog::Log(LOGDEBUG, "Stopping Wayland message pump");
+    FailPendingRoundtrip();
     m_ownerTasks.CloseAdmission();
     // Set m_bStop
     StopThread(false);
@@ -301,27 +422,42 @@ public:
 
   void RoundtripQueue(wayland::event_queue_t const& queue)
   {
-    wayland::event_queue_t queueCopy{queue};
+    auto request = std::make_shared<RoundtripRequest>(queue);
+    request->completed.Reset();
 
     // Serialize invocations of this function - it's used very rarely and usually
     // not in parallel anyway, and doing it avoids lots of complications
     std::unique_lock lock(m_roundtripQueueMutex);
-
-    m_roundtripQueueEvent.Reset();
-    // We can just set the value here since there is no other writer in parallel
-    m_roundtripQueue.store(&queueCopy);
-    // Dispatching can happen now
+    const WaylandRoundtripPublishResult publishResult = m_roundtripAdmission.Publish(request);
+    if (publishResult == WaylandRoundtripPublishResult::ADMISSION_CLOSED)
+      throw std::runtime_error("Wayland queue roundtrip admission is closed");
+    if (publishResult == WaylandRoundtripPublishResult::REQUEST_ALREADY_PENDING)
+      throw std::runtime_error("Wayland queue roundtrip request already pending");
+    if (publishResult != WaylandRoundtripPublishResult::PUBLISHED)
+      throw std::invalid_argument("Wayland queue roundtrip request is invalid");
 
     // Make sure we don't wait for an event to happen on the socket
-    InterruptPoll();
+    try
+    {
+      InterruptPoll();
+    }
+    catch (...)
+    {
+      FailPendingRoundtrip();
+      throw;
+    }
 
-    if (m_bStop)
-      return;
-
-    m_roundtripQueueEvent.Wait();
+    request->completed.Wait();
+    if (request->failed.load(std::memory_order_acquire))
+      throw std::runtime_error("Wayland display disconnected before queue roundtrip completed");
   }
 
   wayland::display_t& GetDisplay() { return m_display; }
+
+  bool IsDisplayDisconnected() const
+  {
+    return m_displayDisconnected.load(std::memory_order_acquire);
+  }
 
   WaylandOwnerTaskEnqueueResult EnqueueOwnerTask(WaylandOwnerTask task)
   {
@@ -339,6 +475,34 @@ public:
   }
 
 private:
+  void FailPendingRoundtrip()
+  {
+    m_roundtripAdmission.Close();
+  }
+
+  void RequestApplicationQuit()
+  {
+    // Startup can still be inside synchronous window-system/Vulkan initialization, before the
+    // application messenger is serviced. Preserve the process-wide quit request as well.
+    CPlatformPosix::RequestQuit();
+    if (auto messenger = CServiceBroker::GetAppMessenger())
+      messenger->PostMsg(TMSG_QUIT);
+  }
+
+  void MarkDisplayDisconnected(const char* operation)
+  {
+    if (m_displayDisconnected.exchange(true, std::memory_order_acq_rel))
+      return;
+
+    CLog::Log(LOGWARNING,
+              "Wayland compositor connection was lost during {}; closing protocol admission and "
+              "requesting Kodi shutdown",
+              operation);
+    m_ownerTasks.CloseAdmission();
+    FailPendingRoundtrip();
+    RequestApplicationQuit();
+  }
+
   void InterruptPoll()
   {
     char c = 0;
@@ -373,103 +537,176 @@ private:
   {
     try
     {
-      std::array<pollfd, 2> pollFds;
-      pollfd& waylandPoll = pollFds[0];
-      pollfd& cancelPoll = pollFds[1];
-      // Wayland filedescriptor
-      waylandPoll.fd = m_display.get_fd();
-      waylandPoll.events = POLLIN;
-      waylandPoll.revents = 0;
-      // Read end of the cancellation pipe
-      cancelPoll.fd = m_pipeRead;
-      cancelPoll.events = POLLIN;
-      cancelPoll.revents = 0;
-
       CLog::Log(LOGDEBUG, "Starting Wayland message pump");
-
-      // Tasks accepted before closure are drained before exit. Bounded batches retain regular
-      // Wayland dispatch opportunities while admission is open.
       while (true)
       {
         if (m_bStop && m_ownerTasks.GetState() == WaylandOwnerTaskExecutorState::CLOSED)
           break;
 
         const bool ownerTasksPending = m_ownerTasks.HasPendingTasks();
+        bool displayDisconnected = m_displayDisconnected.load(std::memory_order_acquire);
+        std::array<pollfd, 2> pollFds{};
+        pollfd& waylandPoll = pollFds[0];
+        pollfd& cancelPoll = pollFds[1];
+        waylandPoll.fd = displayDisconnected ? -1 : m_display.get_fd();
+        waylandPoll.events = POLLIN;
+        cancelPoll.fd = m_pipeRead;
+        cancelPoll.events = POLLIN;
 
-        // dispatch() provides no way to cancel a blocked read from the socket
-        // wl_display_disconnect would just close the socket, leading to problems
-        // with the poll() that dispatch() uses internally - so we have to implement
-        // cancellation ourselves here
+        int pollResult{};
+        int pollError{};
+        WaylandDisplayPollDisposition disposition{WaylandDisplayPollDisposition::DISPATCH};
+        bool readSucceeded{false};
 
-        // Acquire global read intent
-        wayland::read_intent readIntent = m_display.obtain_read_intent();
-        m_display.flush();
+        const auto waitForEvents = [&]
+        {
+          KODI::UTILS::FlightDiagnosticSpan pollSpan(
+              KODI::UTILS::FlightGuiPathReason::WAYLAND_POLL,
+              {ownerTasksPending, m_ownerTasks.OutstandingTaskCount(),
+               static_cast<uint64_t>(waylandPoll.fd), static_cast<uint64_t>(cancelPoll.fd),
+               ownerTasksPending ? 0ULL : UINT64_MAX, 0, 0, 0, 0});
+          pollResult = poll(pollFds.data(), pollFds.size(), ownerTasksPending ? 0 : -1);
+          pollError = errno;
+          pollSpan.SetResult(pollResult >= 0 ? 1 : 0);
+          pollSpan.SetFact(0, static_cast<uint64_t>(static_cast<int64_t>(pollResult)));
+          pollSpan.SetFact(1, static_cast<uint64_t>(waylandPoll.revents));
+          pollSpan.SetFact(2, static_cast<uint64_t>(cancelPoll.revents));
+        };
 
-        KODI::UTILS::FlightDiagnosticSpan pollSpan(
-            KODI::UTILS::FlightGuiPathReason::WAYLAND_POLL,
-            {ownerTasksPending, m_ownerTasks.OutstandingTaskCount(),
-             static_cast<uint64_t>(waylandPoll.fd), static_cast<uint64_t>(cancelPoll.fd),
-             ownerTasksPending ? 0ULL : UINT64_MAX, 0, 0, 0, 0});
-        const int pollResult = poll(pollFds.data(), pollFds.size(), ownerTasksPending ? 0 : -1);
-        pollSpan.SetResult(pollResult >= 0 ? 1 : 0);
-        pollSpan.SetFact(0, static_cast<uint64_t>(static_cast<int64_t>(pollResult)));
-        pollSpan.SetFact(1, static_cast<uint64_t>(waylandPoll.revents));
-        pollSpan.SetFact(2, static_cast<uint64_t>(cancelPoll.revents));
+        if (!displayDisconnected)
+        {
+          try
+          {
+            // Keep the read transaction in one owner and finalize it once on every path.
+            {
+              CWaylandPreparedRead readIntent{m_display};
+              const auto [bytesFlushed, flushComplete] = m_display.flush();
+              static_cast<void>(bytesFlushed);
+              if (!flushComplete)
+                waylandPoll.events |= POLLOUT;
+
+              waitForEvents();
+              if (pollResult > 0)
+              {
+                disposition = ClassifyWaylandDisplayPollEvents(
+                    waylandPoll.revents, cancelPoll.revents, m_bStop,
+                    m_ownerTasks.GetState() == WaylandOwnerTaskExecutorState::CLOSED);
+                if (disposition == WaylandDisplayPollDisposition::DISPATCH &&
+                    (waylandPoll.revents & POLLIN) != 0)
+                {
+                  readIntent.Read();
+                  readSucceeded = true;
+                }
+              }
+              // Timeout, EINTR, cancellation-only wake, POLLOUT and all terminal/fatal poll
+              // states leave the scope with exactly one RAII cancellation.
+            }
+          }
+          catch (const std::system_error& exception)
+          {
+            if (!IsTerminalWaylandConnectionError(exception))
+              throw;
+            MarkDisplayDisconnected("Wayland read/flush operation");
+            displayDisconnected = true;
+          }
+        }
+        else
+        {
+          waitForEvents();
+        }
+
         if (pollResult < 0)
         {
-          if (errno == EINTR)
-          {
+          if (pollError == EINTR)
             continue;
-          }
-          else
+          if (m_bStop && m_ownerTasks.GetState() == WaylandOwnerTaskExecutorState::CLOSED)
+            break;
+          throw std::system_error(pollError, std::generic_category(),
+                                  "Error polling on Wayland message-pump descriptors");
+        }
+
+        if (!displayDisconnected && pollResult > 0)
+        {
+          if (disposition == WaylandDisplayPollDisposition::STOP)
+            break;
+          if (disposition == WaylandDisplayPollDisposition::FATAL)
           {
-            throw std::system_error(errno, std::generic_category(),
-                                    "Error polling on Wayland socket");
+            throw std::runtime_error(
+                (cancelPoll.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
+                    ? "poll() signalled error condition on poll interruption socket"
+                    : "poll() marked the Wayland socket descriptor invalid");
+          }
+          if (disposition == WaylandDisplayPollDisposition::DISPLAY_LOST)
+          {
+            MarkDisplayDisconnected("Wayland display poll");
+            displayDisconnected = true;
           }
         }
-        if (pollResult == 0)
+
+        if (readSucceeded)
         {
-          static_cast<void>(m_ownerTasks.ExecuteBatch(OWNER_TASK_BATCH_SIZE));
-          continue;
+          try
+          {
+            KODI::UTILS::FlightDiagnosticSpan dispatchSpan(
+                KODI::UTILS::FlightGuiPathReason::WAYLAND_DISPATCH,
+                {static_cast<uint64_t>(waylandPoll.revents), ownerTasksPending,
+                 m_ownerTasks.OutstandingTaskCount(), 0, 0, 0, 0, 0, 0});
+            m_display.dispatch_pending();
+            dispatchSpan.SetResult(1);
+          }
+          catch (const std::system_error& exception)
+          {
+            if (!IsTerminalWaylandConnectionError(exception))
+              throw;
+            MarkDisplayDisconnected("Wayland pending-event dispatch");
+            displayDisconnected = true;
+          }
         }
 
-        if (cancelPoll.revents & POLLERR || cancelPoll.revents & POLLHUP ||
-            cancelPoll.revents & POLLNVAL)
-        {
-          throw std::runtime_error("poll() signalled error condition on poll interruption socket");
-        }
-
-        if (waylandPoll.revents & POLLERR || waylandPoll.revents & POLLHUP ||
-            waylandPoll.revents & POLLNVAL)
-        {
-          throw std::runtime_error("poll() signalled error condition on Wayland socket");
-        }
-
-        // Read events and release intent; this does not block
-        readIntent.read();
-        // Dispatch default event queue
-        {
-          KODI::UTILS::FlightDiagnosticSpan dispatchSpan(
-              KODI::UTILS::FlightGuiPathReason::WAYLAND_DISPATCH,
-              {static_cast<uint64_t>(waylandPoll.revents), ownerTasksPending,
-               m_ownerTasks.OutstandingTaskCount(), 0, 0, 0, 0, 0, 0});
-          m_display.dispatch_pending();
-          dispatchSpan.SetResult(1);
-        }
-
+        const auto runOwnerTasks = [&]
         {
           KODI::UTILS::FlightDiagnosticSpan taskSpan(
               KODI::UTILS::FlightGuiPathReason::WAYLAND_OWNER_TASK_BATCH,
-              {m_ownerTasks.OutstandingTaskCount(), OWNER_TASK_BATCH_SIZE, 0, 0, 0, 0, 0, 0, 0});
-          taskSpan.SetFact(0, m_ownerTasks.ExecuteBatch(OWNER_TASK_BATCH_SIZE));
+              {m_ownerTasks.OutstandingTaskCount(), OWNER_TASK_BATCH_SIZE, displayDisconnected,
+               0, 0, 0, 0, 0, 0});
+          const size_t processed = displayDisconnected
+                                       ? m_ownerTasks.ReconcileBatch(OWNER_TASK_BATCH_SIZE)
+                                       : m_ownerTasks.ExecuteBatch(OWNER_TASK_BATCH_SIZE);
+          taskSpan.SetFact(0, processed);
           taskSpan.SetFact(1, m_ownerTasks.OutstandingTaskCount());
           taskSpan.SetResult(1);
-        }
+        };
+        if (pollResult == 0 || pollResult > 0 || displayDisconnected)
+          runOwnerTasks();
 
-        if (auto* roundtripQueue = m_roundtripQueue.exchange(nullptr))
+        displayDisconnected = m_displayDisconnected.load(std::memory_order_acquire);
+
+        if (displayDisconnected)
+          FailPendingRoundtrip();
+        else
         {
-          m_display.roundtrip_queue(*roundtripQueue);
-          m_roundtripQueueEvent.Set();
+          const auto request = m_roundtripAdmission.TakePending();
+          if (request)
+          {
+            try
+            {
+              request->Execute(m_display);
+              m_roundtripAdmission.Complete(request, true);
+            }
+            catch (const std::system_error& exception)
+            {
+              m_roundtripAdmission.Complete(request, false);
+              if (!IsTerminalWaylandConnectionError(exception))
+                throw;
+              MarkDisplayDisconnected("Wayland queue roundtrip");
+              displayDisconnected = true;
+            }
+            catch (...)
+            {
+              m_roundtripAdmission.Complete(request, false);
+              throw;
+            }
+          }
         }
         if (cancelPoll.revents & POLLIN)
           DrainPollWakeups();
@@ -490,8 +727,9 @@ private:
       std::terminate();
     }
 
-    // Wake up if someone is still waiting for roundtrip, won't happen anytime soon...
-    m_roundtripQueueEvent.Set();
+    // Do not leave a stack-backed roundtrip request published or signal success when the owner
+    // thread stops before consuming it.
+    FailPendingRoundtrip();
   }
 };
 
@@ -564,7 +802,7 @@ void CWinEventsWayland::SetDisplay(wayland::display_t* display)
 void CWinEventsWayland::Flush()
 {
   auto owner = AcquireMessagePumpCall();
-  if (owner.Get())
+  if (owner.Get() && !owner.Get()->IsDisplayDisconnected())
     owner.Get()->GetDisplay().flush();
 }
 

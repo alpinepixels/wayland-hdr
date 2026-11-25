@@ -15,7 +15,9 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <poll.h>
 #include <queue>
 #include <thread>
 #include <vector>
@@ -25,6 +27,8 @@ namespace wayland
 class event_queue_t;
 class display_t;
 } // namespace wayland
+
+struct wl_display;
 
 namespace KODI
 {
@@ -72,6 +76,137 @@ enum class WaylandOwnerTaskWaitStatus
   WOULD_DEADLOCK,
 };
 
+enum class WaylandDisplayPollDisposition : uint8_t
+{
+  DISPATCH,
+  DISPLAY_LOST,
+  STOP,
+  FATAL,
+};
+
+//! A prepared libwayland read that finalizes exactly once, including when read_events fails.
+class CWaylandPreparedRead
+{
+public:
+  explicit CWaylandPreparedRead(const wayland::display_t& display);
+  ~CWaylandPreparedRead();
+
+  CWaylandPreparedRead(const CWaylandPreparedRead&) = delete;
+  CWaylandPreparedRead& operator=(const CWaylandPreparedRead&) = delete;
+
+  void Read();
+
+private:
+  wl_display* m_display{};
+  bool m_prepared{false};
+};
+
+enum class WaylandRoundtripPublishResult : uint8_t
+{
+  PUBLISHED,
+  ADMISSION_CLOSED,
+  REQUEST_ALREADY_PENDING,
+  INVALID_REQUEST,
+};
+
+class IWaylandRoundtripRequest
+{
+public:
+  virtual ~IWaylandRoundtripRequest() = default;
+  virtual void Execute(wayland::display_t& display) = 0;
+  virtual void Finish(bool succeeded) noexcept = 0;
+};
+
+//! Serializes roundtrip publication, owner take/completion, and shutdown admission closure.
+class CWaylandRoundtripAdmission
+{
+public:
+  [[nodiscard]] WaylandRoundtripPublishResult Publish(
+      const std::shared_ptr<IWaylandRoundtripRequest>& request)
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_closed)
+      return WaylandRoundtripPublishResult::ADMISSION_CLOSED;
+    if (!request)
+      return WaylandRoundtripPublishResult::INVALID_REQUEST;
+    if (m_pending || m_inFlight)
+      return WaylandRoundtripPublishResult::REQUEST_ALREADY_PENDING;
+    m_pending = request;
+    return WaylandRoundtripPublishResult::PUBLISHED;
+  }
+
+  [[nodiscard]] std::shared_ptr<IWaylandRoundtripRequest> TakePending()
+  {
+    std::unique_lock lock(m_mutex);
+    if (m_closed || !m_pending || m_inFlight)
+      return {};
+    m_inFlight = std::move(m_pending);
+    return m_inFlight;
+  }
+
+  void Complete(const std::shared_ptr<IWaylandRoundtripRequest>& request, bool succeeded) noexcept
+  {
+    bool completed{false};
+    {
+      std::unique_lock lock(m_mutex);
+      if (request && m_inFlight == request)
+      {
+        m_inFlight.reset();
+        completed = true;
+      }
+    }
+    if (completed)
+      request->Finish(succeeded);
+  }
+
+  //! Close admission and fail both queued and currently executing requests exactly once.
+  void Close() noexcept
+  {
+    std::shared_ptr<IWaylandRoundtripRequest> pending;
+    std::shared_ptr<IWaylandRoundtripRequest> inFlight;
+    {
+      std::unique_lock lock(m_mutex);
+      m_closed = true;
+      pending = std::move(m_pending);
+      inFlight = std::move(m_inFlight);
+    }
+    if (pending)
+      pending->Finish(false);
+    if (inFlight)
+      inFlight->Finish(false);
+  }
+
+  [[nodiscard]] bool IsClosed() const
+  {
+    std::unique_lock lock(m_mutex);
+    return m_closed;
+  }
+
+private:
+  mutable std::mutex m_mutex;
+  bool m_closed{false};
+  std::shared_ptr<IWaylandRoundtripRequest> m_pending;
+  std::shared_ptr<IWaylandRoundtripRequest> m_inFlight;
+};
+
+constexpr WaylandDisplayPollDisposition ClassifyWaylandDisplayPollEvents(
+    short displayEvents, short wakeEvents, bool stopRequested, bool ownerClosed) noexcept
+{
+  constexpr short pollErrors = POLLERR | POLLHUP | POLLNVAL;
+  if ((wakeEvents & pollErrors) != 0 || (displayEvents & POLLNVAL) != 0)
+    return WaylandDisplayPollDisposition::FATAL;
+
+  // Orderly shutdown may ignore a compositor hangup, but it must never mask invalid descriptors
+  // or a broken cancellation channel.
+  if (stopRequested && ownerClosed)
+    return WaylandDisplayPollDisposition::STOP;
+
+  if ((displayEvents & (POLLERR | POLLHUP)) != 0)
+    return WaylandDisplayPollDisposition::DISPLAY_LOST;
+
+  return WaylandDisplayPollDisposition::DISPATCH;
+}
+
 struct WaylandOwnerTask
 {
   std::function<void()> execute;
@@ -108,12 +243,15 @@ struct WaylandOwnerAdmissionSnapshot
 class CWaylandOwnerTaskExecutor
 {
 public:
-  explicit CWaylandOwnerTaskExecutor(std::function<void()> wakeOwner);
+  explicit CWaylandOwnerTaskExecutor(std::function<void()> wakeOwner,
+                                     std::function<void()> connectionLost = {});
   ~CWaylandOwnerTaskExecutor();
 
   [[nodiscard]] WaylandOwnerTaskEnqueueResult Enqueue(WaylandOwnerTask task);
   void CloseAdmission();
   [[nodiscard]] size_t ExecuteBatch(size_t maximumTasks);
+  //! Resolve accepted work without running protocol operations after connection loss.
+  [[nodiscard]] size_t ReconcileBatch(size_t maximumTasks);
   //! Wait for an event-driven terminal count of accepted tasks. This must be called off-owner.
   [[nodiscard]] WaylandOwnerTaskWaitResult WaitForOutstandingTasks();
   [[nodiscard]] bool HasPendingTasks() const;
@@ -122,10 +260,12 @@ public:
   [[nodiscard]] WaylandOwnerAdmissionSnapshot GetAdmissionSnapshot() const;
 
 private:
+  [[nodiscard]] size_t ProcessBatch(size_t maximumTasks, bool executeTasks);
   void CompleteOne();
   void WakeOwner() const;
 
   const std::function<void()> m_wakeOwner;
+  const std::function<void()> m_connectionLost;
   mutable std::mutex m_mutex;
   std::condition_variable m_tasksChanged;
   std::deque<WaylandOwnerTask> m_tasks;
