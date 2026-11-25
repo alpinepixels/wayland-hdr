@@ -1730,13 +1730,14 @@ bool CGUIWindowManager::ProcessRenderLoop(bool renderOnly)
   {
     renderGui = m_pCallback->GetRenderGUI();
     m_iNested++;
+    const uint64_t pass = m_pCallback->BeginRenderLoopPass();
     if (!renderOnly)
       m_pCallback->Process();
     {
       CSingleExit leaveIt(CServiceBroker::GetWinSystem()->GetGfxContext());
       m_pCallback->FrameMove(!renderOnly);
     }
-    m_pCallback->Render();
+    m_pCallback->RenderLoopPassRender(pass);
     m_iNested--;
   }
   if (g_application.m_bStop || !renderGui)

@@ -41,6 +41,10 @@ class CServiceManager;
 class CSettingsComponent;
 class CSplash;
 class CWinSystemBase;
+namespace KODI::UTILS
+{
+class CRefreshPassBudgetSamples;
+}
 namespace KODI::VIDEO
 {
 class SystemNeutralOutputCompletionLedger;
@@ -113,6 +117,8 @@ public:
 
   void FrameMove(bool processEvents, bool processGUI = true) override;
   void Render() override;
+  uint64_t BeginRenderLoopPass() override;
+  void RenderLoopPassRender(uint64_t pass) override;
 
   bool IsInitialized() const { return !m_bInitializing; }
   void DoneInitializing() { m_bInitializing = false; }
@@ -278,6 +284,40 @@ private:
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();
+
+  //! What a render pass left for its owner to wait for.
+  struct RenderPassOpportunity
+  {
+    bool frameCallbackPending{false};
+    bool idlePresentPass{false};
+    bool idleAwaitingOutput{false};
+    bool idleAwaitingAdmission{false};
+    bool idleAwaitingRelease{false};
+    uint64_t pendingFrameCallbackIdentity{0};
+  };
+  //! Idle-wait counters reported by the owner loop's periodic summary.
+  struct RenderPassIdleCounters
+  {
+    uint64_t idleOutputWaits{0};
+    uint64_t idleOutputWaitsProgressed{0};
+    uint64_t idleOutputPollFallbacks{0};
+    uint64_t idleFeedbackWaits{0};
+    uint64_t idleFeedbackWaitsNotified{0};
+    uint64_t idleFeedbackWaitsGuiIdle{0};
+    uint64_t idleReleaseWaits{0};
+    uint64_t idleOutputWaitsToSelectionStep{0};
+    uint64_t idleAdmissionWaits{0};
+  };
+  [[nodiscard]] static RenderPassOpportunity ClassifyRenderPass(RenderIterationResult result);
+  //! The single owner of the wait after a render pass: GPU progress for a held output, then the
+  //! application work signal (input, messages, frame callback, presentation feedback). Used by
+  //! Run() and by every ProcessRenderLoop() pass, so a pass that presented nothing never re-runs
+  //! the render path before the event it is waiting for.
+  void WaitForRenderOpportunity(const RenderPassOpportunity& pass,
+                                uint64_t appIteration,
+                                uint64_t wakeGeneration,
+                                RenderPassIdleCounters& counters,
+                                KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs);
   void RetireGraphicsSessionAuthority();
   void PrintStartupLog();
   void ResetCurrentItem();
