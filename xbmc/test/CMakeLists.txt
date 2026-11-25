@@ -1,6 +1,7 @@
 set(SOURCES TestAppParamParser.cpp
             TestApplicationPresentationPolicy.cpp
             TestAutoSwitch.cpp
+            TestDisplayAdaptation.cpp
             TestDisplayPresentationTransition.cpp
             TestBasicEnvironment.cpp
             TestCueDocument.cpp
