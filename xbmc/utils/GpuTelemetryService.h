@@ -14,9 +14,14 @@
 #include <array>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+
+#if defined(TARGET_LINUX)
+#include "GpuTelemetryLinux.h"
+#endif
 
 namespace KODI::UTILS
 {
@@ -54,8 +59,8 @@ private:
 class GpuTelemetrySamplingService
 {
 public:
-  using Collector = std::function<std::optional<GpuTelemetrySnapshot>(
-      const GpuTelemetryDeviceAuthority&)>;
+  using Collector =
+      std::function<std::optional<GpuTelemetrySnapshot>(const GpuTelemetryDeviceAuthority&)>;
 
   static GpuTelemetrySamplingService& GetInstance();
 
@@ -91,6 +96,9 @@ private:
 
   GpuTelemetryStore& m_store;
   Collector m_collector;
+#if defined(TARGET_LINUX)
+  std::unique_ptr<LinuxGpuTelemetryProvider> m_platformProvider;
+#endif
   mutable std::mutex m_mutex;
   std::condition_variable m_condition;
   GpuTelemetryDemandState m_demand;
@@ -130,6 +138,8 @@ private:
   std::optional<bool> m_gpuTemperatureCommandConfigured;
   ResourceGpuTemperatureSource m_gpuTemperatureStatisticsSource{
       ResourceGpuTemperatureSource::UNAVAILABLE};
+  std::optional<GpuUtilisationSemantics> m_gpuUtilisationSemantics;
+  std::optional<uint64_t> m_gpuUtilisationCoverageIdentity;
 
   TelemetryStatisticsAccumulator<double> m_guiFrameRateStatistics;
   TelemetryStatisticsAccumulator<double> m_memoryUtilisationStatistics;

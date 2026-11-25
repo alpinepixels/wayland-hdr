@@ -10,7 +10,9 @@
 
 #include "GpuTelemetry.h"
 
+#include <chrono>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -65,18 +67,74 @@ private:
   LinuxDrmDeviceResolver m_resolver;
 };
 
-/*! Intel i915/xe sysfs collector. Device-wide busy is reported only when the driver exposes
- * gpu_busy_percent; per-process engine accounting is supplied separately from DRM fdinfo. */
+struct IntelPmuReading
+{
+  uint64_t value{};
+  uint64_t timeEnabled{};
+  uint64_t timeRunning{};
+};
+
+struct XePmuEngine
+{
+  uint32_t gt{};
+  uint32_t engineClass{};
+  uint32_t instance{};
+
+  friend bool operator==(const XePmuEngine&, const XePmuEngine&) = default;
+};
+
+struct XePmuReading
+{
+  uint64_t activeTicks{};
+  uint64_t totalTicks{};
+  uint64_t timeEnabled{};
+  uint64_t timeRunning{};
+};
+
+struct IntelPmuSyscalls
+{
+  std::function<int(uint32_t type, uint64_t config, int cpu)> open;
+  std::function<bool(int fd, IntelPmuReading& reading)> read;
+  std::function<void(int fd)> close;
+  std::function<std::optional<std::vector<XePmuEngine>>(const LinuxDrmDevice&)> queryXeEngines;
+  std::function<std::optional<std::pair<int, int>>(
+      uint32_t type, uint64_t activeConfig, uint64_t totalConfig, int cpu)>
+      openXeGroup;
+  std::function<bool(int leaderFd, int memberFd, XePmuReading& reading)> readXeGroup;
+  std::function<std::chrono::steady_clock::time_point()> now;
+};
+
+/*! Owns persistent system-wide per-engine Intel PMU descriptors for one device authority. */
+class IntelPmuCollector
+{
+public:
+  explicit IntelPmuCollector(std::filesystem::path sysfsRoot = "/sys",
+                             IntelPmuSyscalls syscalls = {});
+  ~IntelPmuCollector();
+  IntelPmuCollector(const IntelPmuCollector&) = delete;
+  IntelPmuCollector& operator=(const IntelPmuCollector&) = delete;
+
+  [[nodiscard]] GpuMeasurement<double> Collect(const LinuxDrmDevice& device,
+                                               const GpuTelemetryDeviceAuthority& authority,
+                                               std::optional<uint64_t>* coverageIdentity = nullptr);
+  void Reset() noexcept;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+/*! Intel i915/xe collector. System-wide utilization is the busiest engine's busy-time percentage;
+ * Kodi-specific activity remains separately sourced from DRM fdinfo. */
 class IntelGpuTelemetryProvider
 {
 public:
-  explicit IntelGpuTelemetryProvider(std::filesystem::path sysfsRoot = "/sys")
-    : m_resolver(std::move(sysfsRoot))
-  {
-  }
+  explicit IntelGpuTelemetryProvider(std::filesystem::path sysfsRoot = "/sys",
+                                     IntelPmuSyscalls syscalls = {});
 
   [[nodiscard]] std::optional<GpuTelemetrySnapshot> Collect(
       const GpuTelemetryDeviceAuthority& authority) const;
+  void Reset() noexcept;
 
 private:
   LinuxDrmDeviceResolver m_resolver;
@@ -84,6 +142,7 @@ private:
   mutable std::optional<
       std::tuple<GpuTelemetryDeviceAuthority, uint64_t, GpuTelemetrySnapshot::Clock::time_point>>
       m_energyBaseline;
+  mutable IntelPmuCollector m_pmu;
 };
 
 [[nodiscard]] GpuMeasurement<double> IntelPowerFromEnergyDelta(
@@ -93,14 +152,21 @@ private:
 class NvidiaGpuTelemetryProvider
 {
 public:
-  explicit NvidiaGpuTelemetryProvider(std::filesystem::path sysfsRoot = "/sys",
-                                      std::string libraryPath = "libnvidia-ml.so.1");
+  using Clock = std::chrono::steady_clock;
+  using Now = std::function<Clock::time_point()>;
+
+  explicit NvidiaGpuTelemetryProvider(
+      std::filesystem::path sysfsRoot = "/sys",
+      std::string libraryPath = "libnvidia-ml.so.1",
+      Now now = [] { return Clock::now(); });
   ~NvidiaGpuTelemetryProvider();
   NvidiaGpuTelemetryProvider(const NvidiaGpuTelemetryProvider&) = delete;
   NvidiaGpuTelemetryProvider& operator=(const NvidiaGpuTelemetryProvider&) = delete;
 
   [[nodiscard]] std::optional<GpuTelemetrySnapshot> Collect(
       const GpuTelemetryDeviceAuthority& authority);
+  void Reset() noexcept;
+  void ResetProcessBaseline() noexcept;
 
 private:
   struct Impl;
@@ -116,6 +182,8 @@ public:
                                      std::string nvmlLibrary = "libnvidia-ml.so.1");
   [[nodiscard]] std::optional<GpuTelemetrySnapshot> Collect(
       const GpuTelemetryDeviceAuthority& authority);
+  void Reset() noexcept;
+  void ResetProcessBaseline() noexcept;
 
 private:
   LinuxDrmDeviceResolver m_resolver;

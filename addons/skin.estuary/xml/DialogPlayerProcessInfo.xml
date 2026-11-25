@@ -738,7 +738,7 @@
 					<height>35</height>
 					<align>left</align>
 					<aligny>center</aligny>
-					<label>$LOCALIZE[31617]</label>
+					<label>$INFO[System.GpuUsageLabel]</label>
 					<font>font27</font>
 					<textcolor>button_focus</textcolor>
 					<shadowcolor>black</shadowcolor>

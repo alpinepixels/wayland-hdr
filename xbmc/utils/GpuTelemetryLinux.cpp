@@ -8,22 +8,35 @@
 
 #include "GpuTelemetryLinux.h"
 
+#include "GpuTelemetryNvmlAbi.h"
 #include "utils/StringUtils.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <sstream>
 #include <system_error>
 #include <tuple>
 #include <vector>
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <linux/perf_event.h>
+#include <sched.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#if __has_include(<drm/xe_drm.h>)
+#include <drm/xe_drm.h>
+#define KODI_HAS_XE_DRM_UAPI 1
+#endif
 
 namespace KODI::UTILS
 {
@@ -86,6 +99,320 @@ std::optional<uint64_t> ParseUnsigned(std::string_view text, int base = 10)
   if (error != std::errc{} || end != text.data() + text.size())
     return std::nullopt;
   return value;
+}
+
+struct PmuDefinition
+{
+  uint32_t type{};
+  uint64_t config{};
+};
+
+std::optional<uint64_t> ParsePmuConfig(std::string_view value)
+{
+  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
+    value.remove_prefix(1);
+  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
+    value.remove_suffix(1);
+  if (value.starts_with("0x"))
+    value.remove_prefix(2);
+  return ParseUnsigned(value, 16);
+}
+
+std::optional<std::vector<std::pair<unsigned, unsigned>>> ParsePmuBits(std::string_view value)
+{
+  auto parse = [](std::string_view text) -> std::optional<unsigned>
+  {
+    const auto parsed = ParseUnsigned(text);
+    if (!parsed || *parsed > 63)
+      return std::nullopt;
+    return static_cast<unsigned>(*parsed);
+  };
+  std::vector<std::pair<unsigned, unsigned>> ranges;
+  while (!value.empty())
+  {
+    const auto comma = value.find(',');
+    const auto range = value.substr(0, comma);
+    const auto dash = range.find('-');
+    const auto first = parse(range.substr(0, dash));
+    const auto last = dash == std::string_view::npos ? first : parse(range.substr(dash + 1));
+    if (!first || !last || *last < *first)
+      return std::nullopt;
+    ranges.emplace_back(*first, *last);
+    if (comma == std::string_view::npos)
+      break;
+    value.remove_prefix(comma + 1);
+  }
+  return ranges.empty() ? std::nullopt
+                        : std::optional<std::vector<std::pair<unsigned, unsigned>>>{ranges};
+}
+
+std::optional<PmuDefinition> ReadPmuDefinition(
+    const std::filesystem::path& root,
+    std::string_view pmuName,
+    std::string_view eventName,
+    const std::map<std::string, uint64_t, std::less<>>& parameters = {})
+{
+  const auto pmu = root / "bus/event_source/devices" / pmuName;
+  const auto typeAttribute = ReadAttribute(pmu / "type");
+  if (typeAttribute.status != AttributeStatus::AVAILABLE)
+    return std::nullopt;
+  const auto type = ParseUnsigned(typeAttribute.value);
+  if (!type || *type > std::numeric_limits<uint32_t>::max())
+    return std::nullopt;
+  const auto event = ReadAttribute(pmu / "events" / eventName);
+  if (event.status != AttributeStatus::AVAILABLE)
+    return std::nullopt;
+
+  PmuDefinition result{static_cast<uint32_t>(*type), 0};
+  bool sawConfig = false;
+  auto apply = [&](std::string key, uint64_t value) -> bool
+  {
+    std::string registerName;
+    if (key == "config")
+      registerName = "config";
+    else if (key == "config1")
+      registerName = "config1";
+    else if (key == "config2")
+      registerName = "config2";
+    else
+    {
+      // Sysfs event aliases may use named format fields. Resolve the field against
+      // the driver's format ABI instead of guessing its bit position.
+      const auto format = ReadAttribute(pmu / "format" / key);
+      if (format.status != AttributeStatus::AVAILABLE)
+        return false;
+      const auto colon = format.value.find(':');
+      if (colon == std::string::npos)
+        return false;
+      registerName = format.value.substr(0, colon);
+      const auto bits = ParsePmuBits(std::string_view{format.value}.substr(colon + 1));
+      if (!bits)
+        return false;
+      unsigned sourceBit = 0;
+      uint64_t encoded = 0;
+      for (const auto& [first, last] : *bits)
+      {
+        const unsigned width = last - first + 1;
+        if (sourceBit + width > 64 ||
+            (width < 64 && (value >> sourceBit) >= (uint64_t{1} << width)))
+          return false;
+        const uint64_t mask = width == 64 ? UINT64_MAX : ((uint64_t{1} << width) - 1);
+        encoded |= ((value >> sourceBit) & mask) << first;
+        sourceBit += width;
+      }
+      if (sourceBit < 64 && (value >> sourceBit) != 0)
+        return false;
+      value = encoded;
+    }
+    if (registerName != "config")
+      return false;
+    result.config |= value;
+    sawConfig = true;
+    return true;
+  };
+
+  std::istringstream fields(event.value);
+  std::string field;
+  while (std::getline(fields, field, ','))
+  {
+    const auto equals = field.find('=');
+    if (equals == std::string::npos)
+      return std::nullopt;
+    std::string key = field.substr(0, equals);
+    StringUtils::Trim(key);
+    const auto value = ParsePmuConfig(std::string_view{field}.substr(equals + 1));
+    if (!value || !apply(std::move(key), *value))
+      return std::nullopt;
+  }
+  for (const auto& [key, value] : parameters)
+    if (!apply(key, value))
+      return std::nullopt;
+  return sawConfig ? std::optional<PmuDefinition>{result} : std::nullopt;
+}
+
+bool IsEngineBusyEvent(std::string_view name, std::string& engine)
+{
+  if (!name.ends_with("-busy"))
+    return false;
+  name.remove_suffix(5);
+  if (name.starts_with("engine-"))
+    name.remove_prefix(7);
+  const auto digit = name.find_first_of("0123456789");
+  if (digit == std::string_view::npos || digit == 0 ||
+      !std::all_of(name.begin() + static_cast<std::ptrdiff_t>(digit), name.end(),
+                   [](unsigned char c) { return std::isdigit(c); }))
+    return false;
+  const auto prefix = name.substr(0, digit);
+  if (prefix != "rcs" && prefix != "vcs" && prefix != "vecs" && prefix != "bcs" && prefix != "ccs")
+    return false;
+  engine.assign(name);
+  return true;
+}
+
+std::optional<int> SelectI915PmuCpu(const std::filesystem::path& pmu)
+{
+  const auto cpumask = ReadAttribute(pmu / "cpumask");
+  if (cpumask.status != AttributeStatus::AVAILABLE)
+    return std::nullopt;
+  std::string_view list{cpumask.value};
+  std::optional<int> selected;
+  while (!list.empty())
+  {
+    const auto comma = list.find(',');
+    const auto range = list.substr(0, comma);
+    const auto dash = range.find('-');
+    const auto first = ParseUnsigned(range.substr(0, dash));
+    const auto last =
+        dash == std::string_view::npos ? first : ParseUnsigned(range.substr(dash + 1));
+    if (!first || !last || *last < *first ||
+        *last > static_cast<uint64_t>(std::numeric_limits<int>::max()))
+      return std::nullopt;
+    if (!selected)
+      selected = static_cast<int>(*first);
+    if (comma == std::string_view::npos)
+      break;
+    list.remove_prefix(comma + 1);
+    if (list.empty())
+      return std::nullopt;
+  }
+  return selected;
+}
+
+uint64_t HashCoverage(std::string_view text) noexcept
+{
+  uint64_t hash = 14695981039346656037ULL;
+  for (const unsigned char character : text)
+  {
+    hash ^= character;
+    hash *= 1099511628211ULL;
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+int OpenIntelPerfEvent(uint32_t type, uint64_t config, int cpu)
+{
+  if (cpu < 0)
+    return -1;
+  perf_event_attr attributes{};
+  attributes.type = type;
+  attributes.size = sizeof(attributes);
+  attributes.config = config;
+  attributes.disabled = 1;
+  attributes.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
+  attributes.use_clockid = 1;
+  attributes.clockid = CLOCK_MONOTONIC;
+  const int fd = static_cast<int>(
+      syscall(SYS_perf_event_open, &attributes, -1, cpu, -1, PERF_FLAG_FD_CLOEXEC));
+  if (fd < 0)
+    return -1;
+  if (ioctl(fd, PERF_EVENT_IOC_RESET, 0) != 0 || ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) != 0)
+  {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool ReadIntelPerfEvent(int fd, IntelPmuReading& reading)
+{
+  std::array<uint64_t, 3> values{};
+  const auto size = read(fd, values.data(), sizeof(values));
+  if (size != static_cast<ssize_t>(sizeof(values)))
+    return false;
+  reading = {values[0], values[1], values[2]};
+  return true;
+}
+
+std::optional<std::vector<XePmuEngine>> QueryXeEngines(const LinuxDrmDevice& device)
+{
+#if defined(KODI_HAS_XE_DRM_UAPI)
+  const uint64_t encodedMajor = device.identity.value >> 32U;
+  const uint64_t encodedMinor = device.identity.value & 0xffffffffULL;
+  if (encodedMajor == 0 || encodedMinor == 0 || encodedMajor - 1 > UINT32_MAX ||
+      encodedMinor - 1 > UINT32_MAX)
+    return std::nullopt;
+  const auto node = std::filesystem::path{"/dev/char"} /
+                    (std::to_string(encodedMajor - 1) + ":" + std::to_string(encodedMinor - 1));
+  const int fd = open(node.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return std::nullopt;
+  drm_xe_device_query query{};
+  query.query = DRM_XE_DEVICE_QUERY_ENGINES;
+  if (ioctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &query) != 0 ||
+      query.size < sizeof(drm_xe_query_engines) || query.size > 1024 * 1024)
+  {
+    close(fd);
+    return std::nullopt;
+  }
+  std::vector<std::byte> storage(query.size);
+  query.data = reinterpret_cast<uintptr_t>(storage.data());
+  if (ioctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &query) != 0)
+  {
+    close(fd);
+    return std::nullopt;
+  }
+  close(fd);
+  const auto* result = reinterpret_cast<const drm_xe_query_engines*>(storage.data());
+  const size_t headerSize = offsetof(drm_xe_query_engines, engines);
+  if (result->num_engines > (query.size - headerSize) / sizeof(drm_xe_engine))
+    return std::nullopt;
+  std::vector<XePmuEngine> engines;
+  engines.reserve(result->num_engines);
+  for (uint32_t i = 0; i < result->num_engines; ++i)
+  {
+    const auto& instance = result->engines[i].instance;
+    if (instance.engine_class <= DRM_XE_ENGINE_CLASS_COMPUTE)
+      engines.push_back({instance.gt_id, instance.engine_class, instance.engine_instance});
+  }
+  return engines.empty() ? std::nullopt : std::optional<std::vector<XePmuEngine>>{engines};
+#else
+  static_cast<void>(device);
+  return std::nullopt;
+#endif
+}
+
+std::optional<std::pair<int, int>> OpenXePerfGroup(uint32_t type,
+                                                   uint64_t activeConfig,
+                                                   uint64_t totalConfig,
+                                                   int cpu)
+{
+  if (cpu < 0)
+    return std::nullopt;
+  perf_event_attr active{};
+  active.type = type;
+  active.size = sizeof(active);
+  active.config = activeConfig;
+  active.disabled = 1;
+  active.read_format =
+      PERF_FORMAT_GROUP | PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
+  const int leader =
+      static_cast<int>(syscall(SYS_perf_event_open, &active, -1, cpu, -1, PERF_FLAG_FD_CLOEXEC));
+  if (leader < 0)
+    return std::nullopt;
+  perf_event_attr total = active;
+  total.config = totalConfig;
+  total.disabled = 0;
+  const int member =
+      static_cast<int>(syscall(SYS_perf_event_open, &total, -1, cpu, leader, PERF_FLAG_FD_CLOEXEC));
+  if (member < 0 || ioctl(leader, PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP) != 0 ||
+      ioctl(leader, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP) != 0)
+  {
+    if (member >= 0)
+      close(member);
+    close(leader);
+    return std::nullopt;
+  }
+  return std::pair{leader, member};
+}
+
+bool ReadXePerfGroup(int leaderFd, int, XePmuReading& reading)
+{
+  std::array<uint64_t, 5> values{};
+  const auto size = read(leaderFd, values.data(), sizeof(values));
+  if (size != static_cast<ssize_t>(sizeof(values)) || values[0] != 2)
+    return false;
+  reading = {values[3], values[4], values[1], values[2]};
+  return true;
 }
 
 std::optional<int64_t> ParseSigned(std::string_view text)
@@ -245,8 +572,9 @@ GpuMeasurement<uint64_t> IntelGraphicsFrequency(const std::filesystem::path& dev
     return unreadable || (error && !IsMissing(error))
                ? GpuMeasurement<uint64_t>::TemporarilyUnavailable()
                : GpuMeasurement<uint64_t>::Unsupported();
-  if (unreadable || missing || !std::all_of(values.begin(), values.end(),
-                                 [&values](uint64_t value) { return value == values.front(); }))
+  if (unreadable || missing ||
+      !std::all_of(values.begin(), values.end(),
+                   [&values](uint64_t value) { return value == values.front(); }))
     return GpuMeasurement<uint64_t>::TemporarilyUnavailable();
   return GpuMeasurement<uint64_t>::Available(values.front());
 }
@@ -563,6 +891,414 @@ std::optional<GpuTelemetrySnapshot> AmdGpuTelemetryProvider::Collect(
   return snapshot;
 }
 
+struct IntelPmuCollector::Impl
+{
+  struct Event
+  {
+    std::string name;
+    int fd{-1};
+    int memberFd{-1};
+    IntelPmuReading previous;
+    XePmuReading xePrevious;
+    bool hasPrevious{};
+    bool xeTicks{};
+  };
+
+  explicit Impl(std::filesystem::path root, IntelPmuSyscalls calls)
+    : sysfsRoot(std::move(root)),
+      syscalls(std::move(calls))
+  {
+    if (!syscalls.open)
+      syscalls.open = OpenIntelPerfEvent;
+    if (!syscalls.read)
+      syscalls.read = ReadIntelPerfEvent;
+    if (!syscalls.close)
+      syscalls.close = [](int fd) { static_cast<void>(close(fd)); };
+    if (!syscalls.queryXeEngines)
+      syscalls.queryXeEngines = QueryXeEngines;
+    if (!syscalls.openXeGroup)
+      syscalls.openXeGroup = OpenXePerfGroup;
+    if (!syscalls.readXeGroup)
+      syscalls.readXeGroup = ReadXePerfGroup;
+    if (!syscalls.now)
+      syscalls.now = [] { return std::chrono::steady_clock::now(); };
+  }
+
+  ~Impl() { Close(); }
+
+  void Close() noexcept
+  {
+    for (const auto& event : events)
+    {
+      if (event.fd >= 0)
+        syscalls.close(event.fd);
+      if (event.memberFd >= 0)
+        syscalls.close(event.memberFd);
+    }
+    events.clear();
+    authority.reset();
+    pmuDirectory.clear();
+    i915EventNames.clear();
+    xeEngines.clear();
+  }
+
+  bool Discover(const LinuxDrmDevice& device, const GpuTelemetryDeviceAuthority& requested)
+  {
+    std::string bdf = device.pciAddress;
+    std::replace(bdf.begin(), bdf.end(), ':', '_');
+    const auto pmuRoot = sysfsRoot / "bus/event_source/devices";
+    std::vector<std::string> candidates;
+    if (device.driver == "i915" && device.pciAddress == "0000:00:02.0")
+      candidates = {"i915", "i915_" + bdf};
+    else
+      candidates = {device.driver + "_" + bdf};
+    std::vector<std::string> present;
+    for (const auto& candidate : candidates)
+      if (std::filesystem::is_directory(pmuRoot / candidate))
+        present.push_back(candidate);
+    // On the integrated i915 naming exception, two matching PMUs are ambiguous.
+    if (present.size() != 1)
+      return false;
+    const std::string pmuName = present.front();
+    const auto pmu = pmuRoot / pmuName;
+    const auto typeAttribute = ReadAttribute(pmu / "type");
+    const auto type = typeAttribute.status == AttributeStatus::AVAILABLE
+                          ? ParseUnsigned(typeAttribute.value)
+                          : std::nullopt;
+    if (!type || *type > UINT32_MAX)
+      return false;
+
+    std::vector<Event> opened;
+    auto failOpened = [&]
+    {
+      for (const auto& event : opened)
+      {
+        if (event.fd >= 0)
+          syscalls.close(event.fd);
+        if (event.memberFd >= 0)
+          syscalls.close(event.memberFd);
+      }
+      opened.clear();
+      return false;
+    };
+    std::vector<std::string> discoveredI915Events;
+    std::vector<XePmuEngine> discoveredXeEngines;
+    int cpu = -1;
+    if (device.driver == "i915")
+    {
+      const auto selectedCpu = SelectI915PmuCpu(pmu);
+      if (!selectedCpu)
+        return false;
+      cpu = *selectedCpu;
+      std::vector<std::string> names;
+      std::error_code error;
+      std::filesystem::directory_iterator iterator{pmu / "events", error};
+      if (error)
+        return false;
+      for (const auto& item : iterator)
+      {
+        std::string engine;
+        const auto name = item.path().filename().string();
+        if (IsEngineBusyEvent(name, engine))
+          names.push_back(name);
+      }
+      std::sort(names.begin(), names.end());
+      discoveredI915Events = names;
+      if (names.empty())
+        return false;
+      for (const auto& name : names)
+      {
+        const auto definition = ReadPmuDefinition(sysfsRoot, pmuName, name);
+        if (!definition)
+          return failOpened();
+        const int fd = syscalls.open(definition->type, definition->config, cpu);
+        if (fd < 0)
+          return failOpened();
+        Event event{name, fd, -1, {}, {}, false, false};
+        event.hasPrevious = syscalls.read(fd, event.previous);
+        opened.push_back(std::move(event));
+      }
+    }
+    else
+    {
+      const auto active = ReadPmuDefinition(sysfsRoot, pmuName, "engine-active-ticks");
+      const auto total = ReadPmuDefinition(sysfsRoot, pmuName, "engine-total-ticks");
+      const auto engines = syscalls.queryXeEngines(device);
+      if (!active || !total || active->type != total->type || !engines)
+        return false;
+      cpu = sched_getcpu();
+      if (cpu < 0)
+        return false;
+      discoveredXeEngines = *engines;
+      if (discoveredXeEngines.empty())
+        return false;
+      for (const auto& engine : discoveredXeEngines)
+      {
+        const std::map<std::string, uint64_t, std::less<>> parameters{
+            {"gt", engine.gt},
+            {"engine_class", engine.engineClass},
+            {"engine_instance", engine.instance}};
+        const auto activeConfig =
+            ReadPmuDefinition(sysfsRoot, pmuName, "engine-active-ticks", parameters);
+        const auto totalConfig =
+            ReadPmuDefinition(sysfsRoot, pmuName, "engine-total-ticks", parameters);
+        if (!activeConfig || !totalConfig)
+          return failOpened();
+        const auto fds =
+            syscalls.openXeGroup(active->type, activeConfig->config, totalConfig->config, cpu);
+        if (!fds || fds->first < 0 || fds->second < 0)
+        {
+          if (fds)
+          {
+            if (fds->first >= 0)
+              syscalls.close(fds->first);
+            if (fds->second >= 0)
+              syscalls.close(fds->second);
+          }
+          return failOpened();
+        }
+        Event event{"xe-engine", fds->first, fds->second, {}, {}, false, true};
+        event.hasPrevious = syscalls.readXeGroup(event.fd, event.memberFd, event.xePrevious);
+        opened.push_back(std::move(event));
+      }
+    }
+    const size_t expectedCount =
+        device.driver == "i915" ? discoveredI915Events.size() : discoveredXeEngines.size();
+    if (opened.empty() || opened.size() != expectedCount)
+    {
+      failOpened();
+      return false;
+    }
+    Close();
+    events = std::move(opened);
+    authority = requested;
+    pmuDirectory = pmu;
+    i915EventNames = std::move(discoveredI915Events);
+    xeDevice = device;
+    xeEngines = std::move(discoveredXeEngines);
+    coverageIdentity = device.driver == "i915"
+                           ? HashCoverage(device.pciAddress + ":" + JoinNames(i915EventNames))
+                           : HashCoverage(device.pciAddress + ":" + XeEngineIdentity(xeEngines));
+    qualifiedPhysicalDevice = device.identity;
+    qualifiedPciAddress = device.pciAddress;
+    qualifiedVendorId = device.vendorId;
+    qualifiedDeviceId = device.deviceId;
+    nextTopologyCheck = syscalls.now() + std::chrono::seconds(30);
+    retryDelay = std::chrono::seconds(1);
+    return true;
+  }
+
+  std::string JoinNames(const std::vector<std::string>& names) const
+  {
+    std::string result;
+    for (const auto& name : names)
+      result += name + ",";
+    return result;
+  }
+
+  std::string XeEngineIdentity(const std::vector<XePmuEngine>& engines) const
+  {
+    std::string result;
+    for (const auto& engine : engines)
+      result += std::to_string(engine.gt) + "/" + std::to_string(engine.engineClass) + "/" +
+                std::to_string(engine.instance) + ",";
+    return result;
+  }
+
+  void ScheduleRetry()
+  {
+    retryAt = syscalls.now() + retryDelay;
+    retryDelay = std::min(retryDelay * 2, std::chrono::seconds(60));
+  }
+
+  bool TopologyUnchanged()
+  {
+    if (syscalls.now() < nextTopologyCheck)
+      return true;
+    nextTopologyCheck = syscalls.now() + std::chrono::seconds(30);
+    if (authority && !xeEngines.empty())
+    {
+      // Xe exposes generic active/total-tick events; its exact engine topology
+      // is re-queried from the same physical device through DRM_XE_DEVICE_QUERY.
+      // The caller's resolved device is retained separately below.
+      const auto current = syscalls.queryXeEngines(xeDevice);
+      return current && *current == xeEngines;
+    }
+    std::error_code error;
+    std::vector<std::string> names;
+    for (const auto& item : std::filesystem::directory_iterator(pmuDirectory / "events", error))
+    {
+      std::string engine;
+      const auto name = item.path().filename().string();
+      if (IsEngineBusyEvent(name, engine))
+        names.push_back(name);
+    }
+    if (error)
+      return false;
+    std::sort(names.begin(), names.end());
+    return names == i915EventNames;
+  }
+
+  std::filesystem::path sysfsRoot;
+  IntelPmuSyscalls syscalls;
+  std::optional<GpuTelemetryDeviceAuthority> authority;
+  std::filesystem::path pmuDirectory;
+  std::vector<std::string> i915EventNames;
+  LinuxDrmDevice xeDevice;
+  std::vector<XePmuEngine> xeEngines;
+  std::vector<Event> events;
+  std::optional<uint64_t> coverageIdentity;
+  std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity> qualifiedPhysicalDevice;
+  std::string qualifiedPciAddress;
+  uint32_t qualifiedVendorId{};
+  uint32_t qualifiedDeviceId{};
+  std::chrono::steady_clock::time_point nextTopologyCheck{};
+  std::chrono::steady_clock::time_point retryAt{};
+  std::chrono::seconds retryDelay{1};
+};
+
+IntelPmuCollector::IntelPmuCollector(std::filesystem::path sysfsRoot, IntelPmuSyscalls syscalls)
+  : m_impl(std::make_unique<Impl>(std::move(sysfsRoot), std::move(syscalls)))
+{
+}
+
+IntelPmuCollector::~IntelPmuCollector()
+{
+  Reset();
+}
+
+void IntelPmuCollector::Reset() noexcept
+{
+  m_impl->Close();
+  m_impl->retryAt = {};
+  m_impl->retryDelay = std::chrono::seconds(1);
+}
+
+GpuMeasurement<double> IntelPmuCollector::Collect(const LinuxDrmDevice& device,
+                                                  const GpuTelemetryDeviceAuthority& authority,
+                                                  std::optional<uint64_t>* coverageIdentity)
+{
+  const bool sameQualifiedDevice =
+      m_impl->qualifiedPhysicalDevice && *m_impl->qualifiedPhysicalDevice == device.identity &&
+      m_impl->qualifiedPciAddress == device.pciAddress &&
+      m_impl->qualifiedVendorId == device.vendorId && m_impl->qualifiedDeviceId == device.deviceId;
+  if (m_impl->qualifiedPhysicalDevice && !sameQualifiedDevice)
+  {
+    m_impl->coverageIdentity.reset();
+    m_impl->qualifiedPhysicalDevice.reset();
+    m_impl->qualifiedPciAddress.clear();
+  }
+  if (coverageIdentity)
+    *coverageIdentity = m_impl->coverageIdentity;
+  if (!authority.IsValid() || (device.driver != "i915" && device.driver != "xe") ||
+      device.vendorId != 0x8086)
+  {
+    Reset();
+    return GpuMeasurement<double>::Unsupported();
+  }
+  if (m_impl->authority && *m_impl->authority != authority)
+    Reset();
+  if (!m_impl->authority)
+  {
+    if (m_impl->retryAt != std::chrono::steady_clock::time_point{} &&
+        m_impl->syscalls.now() < m_impl->retryAt)
+      return GpuMeasurement<double>::TemporarilyUnavailable();
+    if (!m_impl->Discover(device, authority))
+    {
+      m_impl->Close();
+      m_impl->ScheduleRetry();
+      return GpuMeasurement<double>::TemporarilyUnavailable();
+    }
+    if (coverageIdentity)
+      *coverageIdentity = m_impl->coverageIdentity;
+    return GpuMeasurement<double>::TemporarilyUnavailable();
+  }
+  if (!m_impl->TopologyUnchanged())
+  {
+    m_impl->Close();
+    m_impl->ScheduleRetry();
+    return GpuMeasurement<double>::TemporarilyUnavailable();
+  }
+
+  std::optional<double> busiest;
+  bool invalidSample = false;
+  for (auto& event : m_impl->events)
+  {
+    if (event.xeTicks)
+    {
+      XePmuReading current;
+      if (!m_impl->syscalls.readXeGroup(event.fd, event.memberFd, current))
+      {
+        invalidSample = true;
+        break;
+      }
+      if (event.hasPrevious && current.activeTicks >= event.xePrevious.activeTicks &&
+          current.totalTicks > event.xePrevious.totalTicks &&
+          current.timeEnabled > event.xePrevious.timeEnabled &&
+          current.timeRunning > event.xePrevious.timeRunning)
+      {
+        const auto activeDelta = current.activeTicks - event.xePrevious.activeTicks;
+        const auto totalDelta = current.totalTicks - event.xePrevious.totalTicks;
+        if (totalDelta != 0 && activeDelta <= totalDelta)
+        {
+          const double percent =
+              static_cast<double>(activeDelta) * 100.0 / static_cast<double>(totalDelta);
+          busiest = std::max(busiest.value_or(0.0), percent);
+        }
+        else
+          invalidSample = true;
+      }
+      else
+        invalidSample = true;
+      event.xePrevious = current;
+      event.hasPrevious = true;
+      continue;
+    }
+    IntelPmuReading current;
+    if (!m_impl->syscalls.read(event.fd, current))
+    {
+      invalidSample = true;
+      break;
+    }
+    if (event.hasPrevious && current.value >= event.previous.value &&
+        current.timeEnabled > event.previous.timeEnabled &&
+        current.timeRunning > event.previous.timeRunning)
+    {
+      const auto deltaValue = current.value - event.previous.value;
+      const auto deltaEnabled = current.timeEnabled - event.previous.timeEnabled;
+      const auto deltaRunning = current.timeRunning - event.previous.timeRunning;
+      // PERF scales a multiplexed event by enabled/running. Dividing that scaled
+      // busy duration by enabled time is equivalent to deltaValue/deltaRunning.
+      const long double normalized = static_cast<long double>(deltaValue) * deltaEnabled /
+                                     static_cast<long double>(deltaRunning);
+      const long double percent = normalized * 100.0L / static_cast<long double>(deltaEnabled);
+      if (std::isfinite(percent) && percent >= 0.0L && percent <= 100.0L)
+        busiest = std::max(busiest.value_or(0.0), static_cast<double>(percent));
+      else
+        invalidSample = true;
+    }
+    else
+      invalidSample = true;
+    event.previous = current;
+    event.hasPrevious = true;
+  }
+  if (invalidSample)
+  {
+    m_impl->Close();
+    m_impl->ScheduleRetry();
+    return GpuMeasurement<double>::TemporarilyUnavailable();
+  }
+  return busiest ? GpuMeasurement<double>::Available(*busiest)
+                 : GpuMeasurement<double>::TemporarilyUnavailable();
+}
+
+IntelGpuTelemetryProvider::IntelGpuTelemetryProvider(std::filesystem::path sysfsRoot,
+                                                     IntelPmuSyscalls syscalls)
+  : m_resolver(sysfsRoot),
+    m_pmu(std::move(sysfsRoot), std::move(syscalls))
+{
+}
+
 std::optional<GpuTelemetrySnapshot> IntelGpuTelemetryProvider::Collect(
     const GpuTelemetryDeviceAuthority& authority) const
 {
@@ -577,8 +1313,9 @@ std::optional<GpuTelemetrySnapshot> IntelGpuTelemetryProvider::Collect(
   snapshot.deviceAuthorityGeneration = authority.publicationGeneration;
   snapshot.sampledAt = GpuTelemetrySnapshot::Clock::now();
   snapshot.deviceName = IntelDeviceName(device->sysfsDevice);
+  snapshot.utilisationSemantics = GpuUtilisationSemantics::BUSIEST_ENGINE;
   snapshot.deviceGpuUtilisationPercent =
-      Percent(ReadAttribute(device->sysfsDevice / "gpu_busy_percent"));
+      m_pmu.Collect(*device, authority, &snapshot.utilisationCoverageIdentity);
 
   const auto used = Bytes(ReadAttribute(device->sysfsDevice / "mem_info_vram_used"));
   const auto total = Bytes(ReadAttribute(device->sysfsDevice / "mem_info_vram_total"));
@@ -648,49 +1385,112 @@ GpuMeasurement<double> IntelPowerFromEnergyDelta(uint64_t deltaMicrojoules,
 
 struct NvidiaGpuTelemetryProvider::Impl
 {
-  using Return = int;
-  using Device = void*;
-  using Init = Return (*)();
-  using Shutdown = Return (*)();
-  using GetByPci = Return (*)(const char*, Device*);
-  using GetName = Return (*)(Device, char*, unsigned int);
-  struct Utilization
-  {
-    unsigned int gpu;
-    unsigned int memory;
-  };
-  struct Memory
-  {
-    unsigned long long total;
-    unsigned long long free;
-    unsigned long long used;
-  };
-  using GetUtilization = Return (*)(Device, Utilization*);
-  using GetMemory = Return (*)(Device, Memory*);
-  using GetTemperature = Return (*)(Device, unsigned int, unsigned int*);
-  using GetPower = Return (*)(Device, unsigned int*);
-  using GetClock = Return (*)(Device, unsigned int, unsigned int*);
-  struct ProcessUtilization
-  {
-    unsigned int pid;
-    unsigned long long timestamp;
-    unsigned int sm;
-    unsigned int memory;
-    unsigned int encoder;
-    unsigned int decoder;
-  };
-  using GetProcessUtilization = Return (*)(Device,
-                                           ProcessUtilization*,
-                                           unsigned int*,
-                                           unsigned long long);
+  using SteadyClock = std::chrono::steady_clock;
+  using Return = NVML_ABI::Return;
+  using Device = NVML_ABI::Device;
+  using Init = NVML_ABI::Init;
+  using Shutdown = NVML_ABI::Shutdown;
+  using GetByPci = NVML_ABI::GetByPci;
+  using GetName = NVML_ABI::GetName;
+  using Utilization = NVML_ABI::Utilization;
+  using Memory = NVML_ABI::Memory;
+  using GetUtilization = NVML_ABI::GetUtilization;
+  using GetMemory = NVML_ABI::GetMemory;
+  using GetTemperature = NVML_ABI::GetTemperature;
+  using GetPower = NVML_ABI::GetPower;
+  using GetClock = NVML_ABI::GetClock;
+  using ProcessUtilization = NVML_ABI::ProcessUtilization;
+  using GetProcessUtilization = NVML_ABI::GetProcessUtilization;
 
-  explicit Impl(std::string path) : libraryPath(std::move(path)) {}
-  ~Impl()
+  explicit Impl(std::string path, NvidiaGpuTelemetryProvider::Now clock)
+    : libraryPath(std::move(path)),
+      now(std::move(clock))
+  {
+    if (!now)
+      now = [] { return SteadyClock::now(); };
+  }
+  ~Impl() { Reset(); }
+
+  void ScheduleRetry(SteadyClock::time_point now)
+  {
+    nextAttempt = now + retryDelay;
+    retryDelay = std::min(retryDelay * 2, std::chrono::seconds(60));
+  }
+
+  void Reset() noexcept
   {
     if (initialized && shutdown)
       static_cast<void>(shutdown());
+    initialized = false;
+    init = nullptr;
+    shutdown = nullptr;
+    getByPci = nullptr;
     if (library)
+    {
       dlclose(library);
+      library = nullptr;
+    }
+    processAuthority.reset();
+    processBaselinePending = true;
+    lastProcessTimestamp = 0;
+    deviceLost = false;
+  }
+
+  bool Initialize(SteadyClock::time_point now)
+  {
+    if (initialized)
+      return true;
+    if (now < nextAttempt)
+      return false;
+    library = dlopen(libraryPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+    if (!library)
+    {
+      ScheduleRetry(now);
+      return false;
+    }
+    init = Symbol<Init>("nvmlInit_v2");
+    if (!init)
+      init = Symbol<Init>("nvmlInit");
+    shutdown = Symbol<Shutdown>("nvmlShutdown");
+    getByPci = Symbol<GetByPci>("nvmlDeviceGetHandleByPciBusId_v2");
+    if (!getByPci)
+      getByPci = Symbol<GetByPci>("nvmlDeviceGetHandleByPciBusId");
+    if (!init || !shutdown || !getByPci || init() != NVML_ABI::SUCCESS)
+    {
+      // init may have succeeded only when initialized is set below.
+      if (library)
+        dlclose(library);
+      library = nullptr;
+      init = nullptr;
+      shutdown = nullptr;
+      getByPci = nullptr;
+      ScheduleRetry(now);
+      return false;
+    }
+    initialized = true;
+    retryDelay = std::chrono::seconds(1);
+    return true;
+  }
+
+  bool IsTransientFailure(int result) const noexcept
+  {
+    // NVML_ERROR_UNINITIALIZED, NVML_ERROR_DRIVER_NOT_LOADED, and GPU_IS_LOST.
+    return result == NVML_ABI::ERROR_UNINITIALIZED || result == NVML_ABI::ERROR_DRIVER_NOT_LOADED ||
+           result == NVML_ABI::ERROR_GPU_IS_LOST;
+  }
+
+  void ObserveResult(int result) noexcept
+  {
+    if (IsTransientFailure(result))
+      deviceLost = true;
+  }
+
+  void FinishCollection(SteadyClock::time_point now) noexcept
+  {
+    if (!deviceLost)
+      return;
+    Reset();
+    ScheduleRetry(now);
   }
 
   template<typename T>
@@ -699,45 +1499,42 @@ struct NvidiaGpuTelemetryProvider::Impl
     return reinterpret_cast<T>(dlsym(library, name));
   }
 
-  bool Initialize()
-  {
-    if (attempted)
-      return initialized;
-    attempted = true;
-    library = dlopen(libraryPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
-    if (!library)
-      return false;
-    init = Symbol<Init>("nvmlInit_v2");
-    if (!init)
-      init = Symbol<Init>("nvmlInit");
-    shutdown = Symbol<Shutdown>("nvmlShutdown");
-    getByPci = Symbol<GetByPci>("nvmlDeviceGetHandleByPciBusId_v2");
-    if (!getByPci)
-      getByPci = Symbol<GetByPci>("nvmlDeviceGetHandleByPciBusId");
-    if (!init || !shutdown || !getByPci)
-      return false;
-    initialized = init() == 0;
-    return initialized;
-  }
-
   std::string libraryPath;
+  NvidiaGpuTelemetryProvider::Now now;
   void* library{};
-  bool attempted{};
   bool initialized{};
+  bool deviceLost{};
+  bool processBaselinePending{true};
+  SteadyClock::time_point nextAttempt{};
+  std::chrono::seconds retryDelay{1};
   Init init{};
   Shutdown shutdown{};
   GetByPci getByPci{};
+  std::optional<GpuTelemetryDeviceAuthority> processAuthority;
   unsigned long long lastProcessTimestamp{};
 };
 
 NvidiaGpuTelemetryProvider::NvidiaGpuTelemetryProvider(std::filesystem::path sysfsRoot,
-                                                       std::string libraryPath)
+                                                       std::string libraryPath,
+                                                       Now now)
   : m_resolver(std::move(sysfsRoot)),
-    m_impl(std::make_unique<Impl>(std::move(libraryPath)))
+    m_impl(std::make_unique<Impl>(std::move(libraryPath), std::move(now)))
 {
 }
 
 NvidiaGpuTelemetryProvider::~NvidiaGpuTelemetryProvider() = default;
+
+void NvidiaGpuTelemetryProvider::Reset() noexcept
+{
+  m_impl->Reset();
+}
+
+void NvidiaGpuTelemetryProvider::ResetProcessBaseline() noexcept
+{
+  m_impl->processAuthority.reset();
+  m_impl->lastProcessTimestamp = 0;
+  m_impl->processBaselinePending = true;
+}
 
 std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
     const GpuTelemetryDeviceAuthority& authority)
@@ -745,13 +1542,30 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   if (!authority.IsValid())
     return std::nullopt;
   const auto physical = m_resolver.Resolve(authority.executionContext.physicalDevice);
-  if (!physical || physical->vendorId != 0x10de || physical->driver != "nvidia" ||
-      !m_impl->Initialize())
+  if (!physical || physical->vendorId != 0x10de || physical->driver != "nvidia")
+  {
+    m_impl->Reset();
+    return std::nullopt;
+  }
+  const auto now = m_impl->now();
+  if (!m_impl->Initialize(now))
     return std::nullopt;
 
+  if (!m_impl->processAuthority || *m_impl->processAuthority != authority)
+  {
+    m_impl->processAuthority = authority;
+    m_impl->lastProcessTimestamp = 0;
+    m_impl->processBaselinePending = true;
+  }
+
   Impl::Device handle{};
-  if (m_impl->getByPci(physical->pciAddress.c_str(), &handle) != 0 || !handle)
+  const int handleResult = m_impl->getByPci(physical->pciAddress.c_str(), &handle);
+  m_impl->ObserveResult(handleResult);
+  if (handleResult != 0 || !handle)
+  {
+    m_impl->FinishCollection(now);
     return std::nullopt;
+  }
 
   GpuTelemetrySnapshot snapshot;
   snapshot.executionContext = authority.executionContext;
@@ -767,6 +1581,7 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   {
     std::array<char, 256> name{};
     const int result = function(handle, name.data(), static_cast<unsigned int>(name.size()));
+    api.ObserveResult(result);
     if (result == 0 && name[0] != '\0')
       snapshot.deviceName = GpuMeasurement<std::string>::Available(name.data());
     else
@@ -780,6 +1595,7 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   {
     Impl::Utilization utilization{};
     const int result = function(handle, &utilization);
+    api.ObserveResult(result);
     snapshot.deviceGpuUtilisationPercent =
         result == 0 && utilization.gpu <= 100
             ? GpuMeasurement<double>::Available(utilization.gpu)
@@ -795,6 +1611,7 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   {
     Impl::Memory memory{};
     const int result = function(handle, &memory);
+    api.ObserveResult(result);
     if (result == 0 && memory.total != 0 && memory.used <= memory.total)
     {
       snapshot.vramUsedBytes = GpuMeasurement<uint64_t>::Available(memory.used);
@@ -824,6 +1641,7 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   {
     unsigned int temperature{};
     const int result = function(handle, 0, &temperature);
+    api.ObserveResult(result);
     snapshot.temperatureCelsius =
         result == 0 && temperature <= 200
             ? GpuMeasurement<double>::Available(temperature)
@@ -837,6 +1655,7 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   {
     unsigned int milliwatts{};
     const int result = function(handle, &milliwatts);
+    api.ObserveResult(result);
     snapshot.powerWatts = result == 0 && milliwatts <= 2'000'000'000U
                               ? GpuMeasurement<double>::Available(milliwatts / 1000.0)
                               : (result == 3 ? GpuMeasurement<double>::Unsupported()
@@ -849,12 +1668,14 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   {
     unsigned int mhz{};
     const int graphicsResult = function(handle, 0, &mhz);
+    api.ObserveResult(graphicsResult);
     snapshot.graphicsClockHertz =
         graphicsResult == 0 && mhz <= 10'000'000U
             ? GpuMeasurement<uint64_t>::Available(static_cast<uint64_t>(mhz) * 1'000'000ULL)
             : GpuMeasurement<uint64_t>::TemporarilyUnavailable();
     mhz = 0;
     const int memoryResult = function(handle, 2, &mhz);
+    api.ObserveResult(memoryResult);
     snapshot.memoryClockHertz =
         memoryResult == 0 && mhz <= 10'000'000U
             ? GpuMeasurement<uint64_t>::Available(static_cast<uint64_t>(mhz) * 1'000'000ULL)
@@ -872,29 +1693,55 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   {
     std::vector<Impl::ProcessUtilization> samples(64);
     unsigned int count = static_cast<unsigned int>(samples.size());
-    int result = function(handle, samples.data(), &count, api.lastProcessTimestamp);
+    int result = function(handle, samples.data(), &count,
+                          api.processBaselinePending ? 0 : api.lastProcessTimestamp);
     if (result == 7 && count > samples.size() && count <= 4096)
     {
       samples.resize(count);
-      result = function(handle, samples.data(), &count, api.lastProcessTimestamp);
+      result = function(handle, samples.data(), &count,
+                        api.processBaselinePending ? 0 : api.lastProcessTimestamp);
     }
+    api.ObserveResult(result);
     if (result == 0 && count <= samples.size())
     {
       uint64_t newest = api.lastProcessTimestamp;
       std::optional<Impl::ProcessUtilization> newestKodiSample;
+      bool timestampRegressed = false;
       for (unsigned int i = 0; i < count; ++i)
       {
         const auto& sample = samples[i];
+        if (sample.timestamp < api.lastProcessTimestamp)
+          timestampRegressed = true;
         newest = std::max(newest, static_cast<uint64_t>(sample.timestamp));
         if (sample.pid == static_cast<unsigned int>(getpid()) &&
             sample.timestamp > api.lastProcessTimestamp && sample.decoder <= 100 &&
             (!newestKodiSample || sample.timestamp > newestKodiSample->timestamp))
           newestKodiSample = sample;
       }
-      api.lastProcessTimestamp = newest;
-      snapshot.kodiVideoEngineUtilisationPercent =
-          newestKodiSample ? GpuMeasurement<double>::Available(newestKodiSample->decoder)
-                           : GpuMeasurement<double>::TemporarilyUnavailable();
+      if (api.processBaselinePending)
+      {
+        // NVML retains a process sample ring. The first query for each exact
+        // authority establishes its timestamp watermark and deliberately
+        // discards every returned value, including samples for this process.
+        api.lastProcessTimestamp = newest;
+        api.processBaselinePending = false;
+        snapshot.kodiVideoEngineUtilisationPercent =
+            GpuMeasurement<double>::TemporarilyUnavailable();
+      }
+      else if (timestampRegressed)
+      {
+        api.lastProcessTimestamp = 0;
+        api.processBaselinePending = true;
+        snapshot.kodiVideoEngineUtilisationPercent =
+            GpuMeasurement<double>::TemporarilyUnavailable();
+      }
+      else
+      {
+        api.lastProcessTimestamp = newest;
+        snapshot.kodiVideoEngineUtilisationPercent =
+            newestKodiSample ? GpuMeasurement<double>::Available(newestKodiSample->decoder)
+                             : GpuMeasurement<double>::TemporarilyUnavailable();
+      }
     }
     else if (result == 3)
       snapshot.kodiVideoEngineUtilisationPercent = GpuMeasurement<double>::Unsupported();
@@ -904,6 +1751,10 @@ std::optional<GpuTelemetrySnapshot> NvidiaGpuTelemetryProvider::Collect(
   else
     snapshot.kodiVideoEngineUtilisationPercent = GpuMeasurement<double>::Unsupported();
   snapshot.kodiGraphicsUtilisationPercent = GpuMeasurement<double>::Unsupported();
+  const bool deviceLost = api.deviceLost;
+  api.FinishCollection(now);
+  if (deviceLost)
+    return std::nullopt;
   return snapshot;
 }
 
@@ -916,6 +1767,13 @@ LinuxGpuTelemetryProvider::LinuxGpuTelemetryProvider(std::filesystem::path sysfs
 {
 }
 
+void IntelGpuTelemetryProvider::Reset() noexcept
+{
+  m_pmu.Reset();
+  std::lock_guard lock{m_energyMutex};
+  m_energyBaseline.reset();
+}
+
 std::optional<GpuTelemetrySnapshot> LinuxGpuTelemetryProvider::Collect(
     const GpuTelemetryDeviceAuthority& authority)
 {
@@ -925,12 +1783,34 @@ std::optional<GpuTelemetrySnapshot> LinuxGpuTelemetryProvider::Collect(
   if (!device)
     return std::nullopt;
   if (device->vendorId == 0x1002 && device->driver == "amdgpu")
+  {
+    m_intel.Reset();
+    m_nvidia.Reset();
     return m_amd.Collect(authority);
+  }
   if (device->vendorId == 0x8086 && (device->driver == "i915" || device->driver == "xe"))
+  {
+    m_nvidia.Reset();
     return m_intel.Collect(authority);
+  }
   if (device->vendorId == 0x10de && device->driver == "nvidia")
+  {
+    m_intel.Reset();
     return m_nvidia.Collect(authority);
+  }
+  Reset();
   return std::nullopt;
+}
+
+void LinuxGpuTelemetryProvider::Reset() noexcept
+{
+  m_intel.Reset();
+  m_nvidia.Reset();
+}
+
+void LinuxGpuTelemetryProvider::ResetProcessBaseline() noexcept
+{
+  m_nvidia.ResetProcessBaseline();
 }
 
 std::optional<DrmClientFdInfo> ParseDrmClientFdInfo(std::string_view text)

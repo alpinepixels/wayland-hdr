@@ -7,17 +7,24 @@
  */
 
 #include "utils/GpuTelemetryLinux.h"
+#include "utils/GpuTelemetryNvmlAbi.h"
 #include "utils/GpuTelemetryStore.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 
 #include <gtest/gtest.h>
+#if defined(KODI_TEST_HAVE_NVML_HEADER)
+#include <nvml.h>
+#endif
+#include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
@@ -27,6 +34,38 @@ using namespace KODI::UTILS;
 using KODI::RENDERING::GraphicsBackendType;
 using KODI::RENDERING::GraphicsExecutionContextIdentity;
 using KODI::RENDERING::GraphicsPhysicalDeviceIdentity;
+
+#if defined(KODI_TEST_HAVE_NVML_HEADER)
+static_assert(sizeof(NVML_ABI::Utilization) == sizeof(nvmlUtilization_t));
+static_assert(sizeof(NVML_ABI::Memory) == sizeof(nvmlMemory_t));
+static_assert(offsetof(NVML_ABI::Memory, total) == offsetof(nvmlMemory_t, total));
+static_assert(offsetof(NVML_ABI::Memory, free) == offsetof(nvmlMemory_t, free));
+static_assert(offsetof(NVML_ABI::Memory, used) == offsetof(nvmlMemory_t, used));
+static_assert(sizeof(NVML_ABI::ProcessUtilization) == sizeof(nvmlProcessUtilizationSample_t));
+static_assert(offsetof(NVML_ABI::ProcessUtilization, pid) ==
+              offsetof(nvmlProcessUtilizationSample_t, pid));
+static_assert(offsetof(NVML_ABI::ProcessUtilization, timestamp) ==
+              offsetof(nvmlProcessUtilizationSample_t, timeStamp));
+static_assert(offsetof(NVML_ABI::ProcessUtilization, sm) ==
+              offsetof(nvmlProcessUtilizationSample_t, smUtil));
+static_assert(offsetof(NVML_ABI::ProcessUtilization, memory) ==
+              offsetof(nvmlProcessUtilizationSample_t, memUtil));
+static_assert(offsetof(NVML_ABI::ProcessUtilization, encoder) ==
+              offsetof(nvmlProcessUtilizationSample_t, encUtil));
+static_assert(offsetof(NVML_ABI::ProcessUtilization, decoder) ==
+              offsetof(nvmlProcessUtilizationSample_t, decUtil));
+static_assert(sizeof(NVML_ABI::Device) == sizeof(nvmlDevice_t));
+static_assert(std::is_invocable_r_v<nvmlReturn_t,
+                                    decltype(&nvmlDeviceGetMemoryInfo),
+                                    nvmlDevice_t,
+                                    nvmlMemory_t*>);
+static_assert(std::is_invocable_r_v<nvmlReturn_t,
+                                    decltype(&nvmlDeviceGetProcessUtilization),
+                                    nvmlDevice_t,
+                                    nvmlProcessUtilizationSample_t*,
+                                    unsigned int*,
+                                    unsigned long long>);
+#endif
 
 class FakeSysfs
 {
@@ -100,8 +139,131 @@ public:
     Write(hwmon / "freq2_input", "1218000000");
   }
 
+  std::filesystem::path AddPmu(const std::filesystem::path& device,
+                               std::string_view driver,
+                               const std::vector<std::string>& events,
+                               std::optional<std::string> explicitName = std::nullopt)
+  {
+    std::string bdf = device.filename().string();
+    std::replace(bdf.begin(), bdf.end(), ':', '_');
+    const auto pmu = m_root / "bus/event_source/devices" /
+                     explicitName.value_or(std::string{driver} + "_" + bdf);
+    std::filesystem::create_directories(pmu / "events");
+    std::filesystem::create_directories(pmu / "format");
+    Write(pmu / "type", "17");
+    if (driver == "i915")
+      Write(pmu / "cpumask", "2-3,8");
+    Write(pmu / "format/config", "config:0-63");
+    unsigned int config = 1;
+    for (const auto& event : events)
+      Write(
+          pmu / "events" / event, "config=0x" +
+                                      [&]
+                                      {
+                                        std::ostringstream stream;
+                                        stream << std::hex << config++;
+                                        return stream.str();
+                                      }());
+    return pmu;
+  }
+
+  std::filesystem::path AddXePmu(const std::filesystem::path& device)
+  {
+    std::string bdf = device.filename().string();
+    std::replace(bdf.begin(), bdf.end(), ':', '_');
+    const auto pmu = m_root / "bus/event_source/devices" / ("xe_" + bdf);
+    std::filesystem::create_directories(pmu / "events");
+    std::filesystem::create_directories(pmu / "format");
+    Write(pmu / "type", "21");
+    Write(pmu / "events/engine-active-ticks", "event=0x2");
+    Write(pmu / "events/engine-total-ticks", "event=0x3");
+    Write(pmu / "format/event", "config:0-11");
+    Write(pmu / "format/engine_class", "config:20-27");
+    Write(pmu / "format/engine_instance", "config:12-19");
+    Write(pmu / "format/gt", "config:60-63");
+    return pmu;
+  }
+
 private:
   std::filesystem::path m_root;
+};
+
+struct PmuHarness
+{
+  int nextFd{10};
+  unsigned int openCount{};
+  unsigned int openAttempts{};
+  unsigned int closeCount{};
+  std::vector<int> closedFds;
+  std::chrono::steady_clock::time_point currentTime{};
+  std::map<int, std::vector<IntelPmuReading>> readings;
+  std::map<uint64_t, std::vector<IntelPmuReading>> samplesByConfig;
+  std::map<int, size_t> positions;
+  std::vector<std::pair<uint32_t, uint64_t>> openedConfigs;
+  std::vector<std::vector<XePmuReading>> xeSequences;
+  std::vector<XePmuEngine> xeEngines{{0, 0, 0}, {0, 2, 0}};
+  std::map<int, size_t> xePositions;
+  std::map<int, size_t> xeSequenceByFd;
+  unsigned int openGroupCount{};
+  unsigned int xeQueryCount{};
+
+  IntelPmuSyscalls Calls()
+  {
+    return {[this](uint32_t type, uint64_t config, int cpu)
+            {
+              ++openAttempts;
+              EXPECT_GE(cpu, 0);
+              openedConfigs.emplace_back(type, config);
+              const int fd = nextFd++;
+              ++openCount;
+              readings[fd] = samplesByConfig[config];
+              return fd;
+            },
+            [this](int fd, IntelPmuReading& reading)
+            {
+              auto& values = readings[fd];
+              auto& position = positions[fd];
+              if (position >= values.size())
+                return false;
+              reading = values[position++];
+              return true;
+            },
+            [this](int fd)
+            {
+              ++closeCount;
+              closedFds.push_back(fd);
+            },
+            [this](const LinuxDrmDevice&) -> std::optional<std::vector<XePmuEngine>>
+            {
+              ++xeQueryCount;
+              return xeEngines;
+            },
+            [this](uint32_t type, uint64_t active, uint64_t total,
+                   int cpu) -> std::optional<std::pair<int, int>>
+            {
+              EXPECT_GE(cpu, 0);
+              openedConfigs.emplace_back(type, active);
+              openedConfigs.emplace_back(type, total);
+              const int leader = nextFd++;
+              const int member = nextFd++;
+              ++openCount;
+              xeSequenceByFd[leader] = openGroupCount;
+              ++openGroupCount;
+              return std::pair{leader, member};
+            },
+            [this](int leader, int, XePmuReading& reading)
+            {
+              const auto sequence = xeSequenceByFd.find(leader);
+              if (sequence == xeSequenceByFd.end() || sequence->second >= xeSequences.size())
+                return false;
+              auto& position = xePositions[leader];
+              if (position >= xeSequences[sequence->second].size())
+                return false;
+              reading = xeSequences[sequence->second][position++];
+              return true;
+            },
+            [this] { return currentTime; }};
+  }
 };
 
 constexpr auto VulkanContext(GraphicsPhysicalDeviceIdentity physical)
@@ -234,8 +396,9 @@ TEST(TestGpuTelemetryLinux, SelectsIntelProviderFromExactPhysicalAuthority)
   ASSERT_TRUE(snapshot);
   EXPECT_EQ(snapshot->executionContext.physicalDevice, identity);
   EXPECT_EQ(snapshot->deviceName.value, "Intel Discrete Test GPU");
-  ASSERT_TRUE(snapshot->deviceGpuUtilisationPercent.IsAvailable());
-  EXPECT_DOUBLE_EQ(*snapshot->deviceGpuUtilisationPercent.value, 0.0);
+  EXPECT_EQ(snapshot->deviceGpuUtilisationPercent.state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(snapshot->utilisationSemantics, GpuUtilisationSemantics::BUSIEST_ENGINE);
   EXPECT_EQ(*snapshot->vramUsedBytes.value, 0U);
   EXPECT_DOUBLE_EQ(*snapshot->temperatureCelsius.value, 42.375);
   EXPECT_EQ(*snapshot->graphicsClockHertz.value, 750'000'000U);
@@ -244,9 +407,261 @@ TEST(TestGpuTelemetryLinux, SelectsIntelProviderFromExactPhysicalAuthority)
   const auto integratedSnapshot = IntelGpuTelemetryProvider{sysfs.Root()}.Collect(
       Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 131)));
   ASSERT_TRUE(integratedSnapshot);
-  ASSERT_TRUE(integratedSnapshot->deviceGpuUtilisationPercent.IsAvailable());
-  EXPECT_DOUBLE_EQ(*integratedSnapshot->deviceGpuUtilisationPercent.value, 91.0);
+  EXPECT_EQ(integratedSnapshot->deviceGpuUtilisationPercent.state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
   EXPECT_EQ(integratedSnapshot->vramTotalBytes.state, GpuMeasurementState::UNSUPPORTED);
+}
+
+TEST(TestGpuTelemetryLinux, IntelPmuDiscoversExactDeviceAndReportsBusiestEngine)
+{
+  FakeSysfs sysfs;
+  const auto gpu0 = sysfs.AddDevice(226, 130, "pci0000:00/0000:03:00.0", "0x8086", "i915");
+  const auto gpu1 = sysfs.AddDevice(226, 131, "pci0000:00/0000:04:00.0", "0x8086", "i915");
+  const auto pmu = sysfs.AddPmu(gpu0, "i915", {"rcs0-busy", "vcs0-busy", "vecs0-busy"});
+  static_cast<void>(gpu1);
+
+  PmuHarness harness;
+  harness.samplesByConfig[1] = {{0, 1000, 1000}, {200, 3000, 2000}};
+  harness.samplesByConfig[2] = {{0, 1000, 1000}, {500, 3000, 2000}};
+  harness.samplesByConfig[3] = {{0, 1000, 1000}, {0, 3000, 2000}};
+  const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto device = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(physical);
+  ASSERT_TRUE(device);
+  EXPECT_FALSE(std::filesystem::exists(pmu / "device"));
+  IntelPmuCollector collector{sysfs.Root(), harness.Calls()};
+  EXPECT_EQ(collector.Collect(*device, Authority(physical)).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  const auto busiest = collector.Collect(*device, Authority(physical));
+  ASSERT_TRUE(busiest.IsAvailable());
+  EXPECT_DOUBLE_EQ(*busiest.value, 50.0);
+  EXPECT_EQ(harness.openCount, 3U);
+  EXPECT_EQ(harness.openedConfigs[0], (std::pair<uint32_t, uint64_t>{17, 1}));
+  static_cast<void>(collector.Collect(*device, Authority(physical)));
+  EXPECT_EQ(harness.openCount, 3U); // descriptors remain open across samples
+  collector.Reset();
+  EXPECT_EQ(harness.closeCount, 3U);
+  collector.Reset();
+  EXPECT_EQ(harness.closeCount, 3U);
+
+  auto replacement = Authority(physical, 2);
+  const auto changed = collector.Collect(*device, replacement);
+  EXPECT_EQ(changed.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(harness.closeCount, 3U);
+}
+
+TEST(TestGpuTelemetryLinux, IntelPmuUsesIntegratedI915NameAndExactQualifiedDiscreteName)
+{
+  FakeSysfs sysfs;
+  const auto igpu = sysfs.AddDevice(226, 130, "pci0000:00/0000:00:02.0", "0x8086", "i915");
+  const auto dgpu = sysfs.AddDevice(226, 131, "pci0000:00/0000:03:00.0", "0x8086", "i915");
+  const auto integratedPmu = sysfs.AddPmu(igpu, "i915", {"rcs0-busy"}, "i915");
+  const auto discretePmu = sysfs.AddPmu(dgpu, "i915", {"rcs0-busy"});
+  EXPECT_FALSE(std::filesystem::exists(integratedPmu / "device"));
+  EXPECT_FALSE(std::filesystem::exists(discretePmu / "device"));
+  const auto igpuId = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto dgpuId = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 131);
+  const auto igpuDevice = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(igpuId);
+  const auto dgpuDevice = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(dgpuId);
+  ASSERT_TRUE(igpuDevice);
+  ASSERT_TRUE(dgpuDevice);
+
+  PmuHarness integratedHarness;
+  integratedHarness.samplesByConfig[1] = {{0, 100, 100}, {0, 200, 200}};
+  IntelPmuCollector integrated{sysfs.Root(), integratedHarness.Calls()};
+  EXPECT_FALSE(integrated.Collect(*igpuDevice, Authority(igpuId)).IsAvailable());
+  ASSERT_TRUE(integrated.Collect(*igpuDevice, Authority(igpuId)).IsAvailable());
+  EXPECT_EQ(integratedHarness.openCount, 1U);
+  EXPECT_EQ(integratedHarness.closeCount, 0U);
+
+  PmuHarness discreteHarness;
+  discreteHarness.samplesByConfig[1] = {{0, 100, 100}, {0, 200, 200}};
+  IntelPmuCollector discrete{sysfs.Root(), discreteHarness.Calls()};
+  EXPECT_FALSE(discrete.Collect(*dgpuDevice, Authority(dgpuId)).IsAvailable());
+  ASSERT_TRUE(discrete.Collect(*dgpuDevice, Authority(dgpuId)).IsAvailable());
+  EXPECT_EQ(discreteHarness.openCount, 1U);
+}
+
+TEST(TestGpuTelemetryLinux, IntelPmuRejectsWrongBdfAndAmbiguousIntegratedIdentity)
+{
+  FakeSysfs sysfs;
+  const auto integrated = sysfs.AddDevice(226, 130, "pci0000:00/0000:00:02.0", "0x8086", "i915");
+  const auto other = sysfs.AddDevice(226, 131, "pci0000:00/0000:04:00.0", "0x8086", "i915");
+  sysfs.AddPmu(other, "i915", {"rcs0-busy"});
+  sysfs.AddPmu(integrated, "i915", {"rcs0-busy"}, "i915");
+  sysfs.AddPmu(integrated, "i915", {"rcs0-busy"});
+  const auto id = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto device = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(id);
+  ASSERT_TRUE(device);
+  PmuHarness harness;
+  IntelPmuCollector collector{sysfs.Root(), harness.Calls()};
+  EXPECT_FALSE(collector.Collect(*device, Authority(id)).IsAvailable());
+  EXPECT_EQ(harness.openAttempts, 0U);
+}
+
+TEST(TestGpuTelemetryLinux, IntelPmuRetriesFailedInitializationWithBackoffAndClosesOnDestruction)
+{
+  FakeSysfs sysfs;
+  const auto gpu = sysfs.AddDevice(226, 130, "pci0000:00/0000:03:00.0", "0x8086", "i915");
+  sysfs.AddPmu(gpu, "i915", {"rcs0-busy", "vcs0-busy"});
+  const auto id = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto device = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(id);
+  ASSERT_TRUE(device);
+  PmuHarness harness;
+  auto calls = harness.Calls();
+  calls.open = [&harness](uint32_t, uint64_t, int)
+  {
+    ++harness.openAttempts;
+    return -1;
+  };
+  {
+    IntelPmuCollector collector{sysfs.Root(), std::move(calls)};
+    EXPECT_FALSE(collector.Collect(*device, Authority(id)).IsAvailable());
+    const auto attempts = harness.openAttempts;
+    EXPECT_FALSE(collector.Collect(*device, Authority(id)).IsAvailable());
+    EXPECT_EQ(harness.openAttempts, attempts);
+    harness.currentTime += std::chrono::seconds(1);
+    EXPECT_FALSE(collector.Collect(*device, Authority(id)).IsAvailable());
+    EXPECT_EQ(harness.openAttempts, attempts + 1);
+  }
+  EXPECT_TRUE(harness.closedFds.empty());
+
+  harness.currentTime = {};
+  harness.samplesByConfig[1] = {{0, 100, 100}, {50, 200, 200}};
+  harness.samplesByConfig[2] = {{0, 100, 100}, {0, 200, 200}};
+  auto successCalls = harness.Calls();
+  {
+    IntelPmuCollector collector{sysfs.Root(), std::move(successCalls)};
+    EXPECT_FALSE(collector.Collect(*device, Authority(id)).IsAvailable());
+    ASSERT_TRUE(collector.Collect(*device, Authority(id)).IsAvailable());
+  }
+  EXPECT_EQ(harness.closedFds.size(), 2U);
+  EXPECT_NE(harness.closedFds[0], harness.closedFds[1]);
+}
+
+TEST(TestGpuTelemetryLinux, IntelPmuRequiresCompleteEngineCoverage)
+{
+  FakeSysfs sysfs;
+  const auto gpu = sysfs.AddDevice(226, 130, "pci0000:00/0000:03:00.0", "0x8086", "i915");
+  sysfs.AddPmu(gpu, "i915", {"rcs0-busy", "vcs0-busy"});
+  const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto device = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(physical);
+  ASSERT_TRUE(device);
+
+  PmuHarness harness;
+  harness.samplesByConfig[1] = {{0, 1000, 1000}, {250, 3000, 3000}};
+  auto calls = harness.Calls();
+  calls.open = [&harness](uint32_t type, uint64_t config, int cpu)
+  {
+    EXPECT_EQ(cpu, 2);
+    if (config == 2)
+      return -1;
+    harness.openedConfigs.emplace_back(type, config);
+    const int fd = harness.nextFd++;
+    ++harness.openCount;
+    harness.readings[fd] = harness.samplesByConfig[config];
+    return fd;
+  };
+  IntelPmuCollector collector{sysfs.Root(), std::move(calls)};
+  static_cast<void>(collector.Collect(*device, Authority(physical)));
+  const auto busiest = collector.Collect(*device, Authority(physical));
+  EXPECT_FALSE(busiest.IsAvailable());
+  EXPECT_EQ(harness.openCount, 1U);
+  EXPECT_EQ(harness.closeCount, 1U);
+}
+
+TEST(TestGpuTelemetryLinuxIntelPmu, PermissionDenialAndTopologyChangeCloseDescriptors)
+{
+  FakeSysfs sysfs;
+  const auto gpu = sysfs.AddDevice(226, 130, "pci0000:00/0000:03:00.0", "0x8086", "xe");
+  const auto pmu = sysfs.AddXePmu(gpu);
+  const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto device = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(physical);
+  ASSERT_TRUE(device);
+
+  PmuHarness denied;
+  auto calls = denied.Calls();
+  calls.openXeGroup = [](uint32_t, uint64_t, uint64_t, int) -> std::optional<std::pair<int, int>>
+  { return std::nullopt; };
+  IntelPmuCollector inaccessible{sysfs.Root(), std::move(calls)};
+  EXPECT_EQ(inaccessible.Collect(*device, Authority(physical)).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+
+  PmuHarness harness;
+  harness.xeSequences = {
+      {{0, 0, 1000, 1000}, {100, 200, 2000, 2000}},
+      {{0, 0, 1000, 1000}, {180, 200, 2000, 2000}},
+  };
+  IntelPmuCollector collector{sysfs.Root(), harness.Calls()};
+  static_cast<void>(collector.Collect(*device, Authority(physical)));
+  EXPECT_DOUBLE_EQ(*collector.Collect(*device, Authority(physical)).value, 90.0);
+  EXPECT_EQ(harness.xeQueryCount, 1U); // no DRM open/ioctl on ordinary sample intervals
+  ASSERT_EQ(harness.openedConfigs.size(), 4U);
+  EXPECT_EQ(harness.openedConfigs[0], (std::pair<uint32_t, uint64_t>{21, 2}));
+  EXPECT_EQ(harness.openedConfigs[2], (std::pair<uint32_t, uint64_t>{21, (2ULL << 20) | 2}));
+  harness.xeEngines.push_back({1, 1, 0});
+  harness.currentTime += std::chrono::seconds(30);
+  EXPECT_EQ(collector.Collect(*device, Authority(physical)).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(harness.xeQueryCount, 2U);
+  EXPECT_EQ(harness.closeCount, 4U);
+  static_cast<void>(pmu);
+}
+
+TEST(TestGpuTelemetryLinuxIntelPmu, XeInvalidEngineRatioInvalidatesCompleteBusiestEngineSample)
+{
+  FakeSysfs sysfs;
+  const auto gpu = sysfs.AddDevice(226, 130, "pci0000:00/0000:03:00.0", "0x8086", "xe");
+  sysfs.AddXePmu(gpu);
+  const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto device = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(physical);
+  ASSERT_TRUE(device);
+
+  PmuHarness harness;
+  harness.xeSequences = {
+      {{100, 200, 1000, 1000}, {150, 300, 2000, 2000}}, // valid 50% engine
+      {{100, 200, 1000, 1000}, {220, 300, 2000, 2000}}, // invalid 120% engine
+  };
+  IntelPmuCollector collector{sysfs.Root(), harness.Calls()};
+  EXPECT_EQ(collector.Collect(*device, Authority(physical)).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  const auto busiest = collector.Collect(*device, Authority(physical));
+  EXPECT_FALSE(busiest.IsAvailable());
+  EXPECT_EQ(busiest.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(harness.closeCount, 4U);
+}
+
+TEST(TestGpuTelemetryLinuxIntelPmu, TemporaryReadFailurePreservesCoverageUntilNewTopologyQualifies)
+{
+  FakeSysfs sysfs;
+  const auto gpu = sysfs.AddDevice(226, 130, "pci0000:00/0000:03:00.0", "0x8086", "xe");
+  sysfs.AddXePmu(gpu);
+  const auto physical = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 130);
+  const auto device = LinuxDrmDeviceResolver{sysfs.Root()}.Resolve(physical);
+  ASSERT_TRUE(device);
+
+  PmuHarness harness;
+  harness.xeSequences = {{{0, 0, 1000, 1000}}, {{0, 0, 1000, 1000}}};
+  IntelPmuCollector collector{sysfs.Root(), harness.Calls()};
+  std::optional<uint64_t> coverage;
+  EXPECT_EQ(collector.Collect(*device, Authority(physical), &coverage).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  ASSERT_TRUE(coverage);
+  const auto qualifiedCoverage = coverage;
+
+  EXPECT_EQ(collector.Collect(*device, Authority(physical), &coverage).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(coverage, qualifiedCoverage);
+  EXPECT_EQ(collector.Collect(*device, Authority(physical), &coverage).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  EXPECT_EQ(coverage, qualifiedCoverage);
+
+  harness.xeEngines.push_back({1, 1, 0});
+  harness.xeSequences.push_back({{0, 0, 1000, 1000}});
+  harness.currentTime += std::chrono::seconds(1);
+  EXPECT_EQ(collector.Collect(*device, Authority(physical), &coverage).state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  ASSERT_TRUE(coverage);
+  EXPECT_NE(coverage, qualifiedCoverage);
 }
 
 TEST(TestGpuTelemetryLinux, ConvertsIntelEnergyToIntervalAveragePowerSafely)
@@ -311,6 +726,10 @@ TEST(TestGpuTelemetryLinux, NvmlDynamicProviderUsesExactPciIdentityAndNativeUnit
   FakeSysfs::Write(selected / "product_name", "NVML should supply the model");
   NvidiaGpuTelemetryProvider provider{sysfs.Root(), KODI_TEST_NVML_MOCK_LIBRARY};
   const auto authority = Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 132));
+  const auto baseline = provider.Collect(authority);
+  ASSERT_TRUE(baseline);
+  EXPECT_EQ(baseline->kodiVideoEngineUtilisationPercent.state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
   const auto snapshot = provider.Collect(authority);
   ASSERT_TRUE(snapshot);
   EXPECT_EQ(snapshot->executionContext.physicalDevice,
@@ -330,6 +749,15 @@ TEST(TestGpuTelemetryLinux, NvmlDynamicProviderUsesExactPciIdentityAndNativeUnit
   ASSERT_TRUE(noNewSample);
   EXPECT_EQ(noNewSample->kodiVideoEngineUtilisationPercent.state,
             GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+
+  provider.ResetProcessBaseline();
+  const auto sessionBaseline = provider.Collect(authority);
+  ASSERT_TRUE(sessionBaseline);
+  EXPECT_EQ(sessionBaseline->kodiVideoEngineUtilisationPercent.state,
+            GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
+  const auto newSessionSample = provider.Collect(authority);
+  ASSERT_TRUE(newSessionSample);
+  EXPECT_DOUBLE_EQ(*newSessionSample->kodiVideoEngineUtilisationPercent.value, 33.0);
 
   const auto wrongDevice =
       Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 133));
@@ -385,6 +813,52 @@ TEST(TestGpuTelemetryLinux, NvmlInitializationDeviceLossAndPermissionFailuresAre
     EXPECT_EQ(snapshot->powerWatts.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
   }
   ASSERT_EQ(unsetenv("KODI_TEST_NVML_POWER_PERMISSION"), 0);
+}
+
+TEST(TestGpuTelemetryLinux, NvmlInitializationRetryIsBackedOffAndRecovers)
+{
+  FakeSysfs sysfs;
+  sysfs.AddDevice(226, 132, "pci0000:00/0000:03:00.0", "0x10de", "nvidia");
+  const auto authority = Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 132));
+  void* mock = dlopen(KODI_TEST_NVML_MOCK_LIBRARY, RTLD_NOW | RTLD_LOCAL);
+  ASSERT_NE(mock, nullptr);
+  auto count = reinterpret_cast<unsigned int (*)()>(dlsym(mock, "kodiNvmlMockInitCalls"));
+  auto reset = reinterpret_cast<void (*)()>(dlsym(mock, "kodiNvmlMockResetInitCalls"));
+  auto shutdownCount =
+      reinterpret_cast<unsigned int (*)()>(dlsym(mock, "kodiNvmlMockShutdownCalls"));
+  auto resetShutdown = reinterpret_cast<void (*)()>(dlsym(mock, "kodiNvmlMockResetShutdownCalls"));
+  ASSERT_NE(count, nullptr);
+  ASSERT_NE(reset, nullptr);
+  ASSERT_NE(shutdownCount, nullptr);
+  ASSERT_NE(resetShutdown, nullptr);
+  reset();
+  resetShutdown();
+
+  const auto amd = sysfs.AddDevice(226, 128, "pci0000:00/0000:05:00.0", "0x1002", "amdgpu");
+  FakeSysfs::AddValidMeasurements(amd);
+  LinuxGpuTelemetryProvider router{sysfs.Root(), KODI_TEST_NVML_MOCK_LIBRARY};
+  EXPECT_TRUE(
+      router.Collect(Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 128))));
+  EXPECT_EQ(count(), 0U);
+
+  auto now = NvidiaGpuTelemetryProvider::Clock::time_point{};
+  ASSERT_EQ(setenv("KODI_TEST_NVML_INIT_FAILURE", "1", 1), 0);
+  {
+    NvidiaGpuTelemetryProvider provider{sysfs.Root(), KODI_TEST_NVML_MOCK_LIBRARY,
+                                        [&now] { return now; }};
+    EXPECT_FALSE(provider.Collect(authority));
+    EXPECT_FALSE(provider.Collect(authority));
+    EXPECT_EQ(count(), 1U);
+    ASSERT_EQ(unsetenv("KODI_TEST_NVML_INIT_FAILURE"), 0);
+    now += std::chrono::milliseconds(500);
+    EXPECT_FALSE(provider.Collect(authority));
+    EXPECT_EQ(count(), 1U);
+    now += std::chrono::milliseconds(500);
+    EXPECT_TRUE(provider.Collect(authority));
+    EXPECT_EQ(count(), 2U);
+  }
+  EXPECT_EQ(shutdownCount(), 1U);
+  dlclose(mock);
 }
 #endif
 

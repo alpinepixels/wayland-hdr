@@ -1753,6 +1753,12 @@ constexpr std::array<InfoMap, 10> weather = {{
 ///     Unsupported, unavailable, stale, or unqualified values are empty. Each measurement has a matching `System.HasGpu...` availability condition.
 ///     <p>
 ///   }
+///   \table_row3{   <b>`System.GpuUsageLabel`</b>,
+///                  _string_,
+///     @return A localized label matching the GPU utilization measurement semantics. Intel PMU data is
+///     the busiest engine percentage; device-level provider values retain the GPU usage label.
+///     <p>
+///   }
 ///   \table_row3{   <b>`System.KodiGpuGraphicsUsage`, `System.KodiGpuVideoEngineUsage`</b>,
 ///                  _string_ (numeric forms are percentages),
 ///     @return Kodi-attributed graphics and video engine activity, distinct from device-wide `System.GpuUsage`.
@@ -2084,7 +2090,7 @@ constexpr std::array<InfoMap, 10> weather = {{
 ///     <p>
 ///   }
 // clang-format off
-constexpr std::array<InfoMap, 101> system_labels = {{
+constexpr std::array<InfoMap, 102> system_labels = {{
     {"hasnetwork",              SYSTEM_ETHERNET_LINK_ACTIVE},
     {"hasmediadvd",             SYSTEM_MEDIA_DVD},
     {"hasmediaaudiocd",         SYSTEM_MEDIA_AUDIO_CD},
@@ -2113,6 +2119,7 @@ constexpr std::array<InfoMap, 101> system_labels = {{
     {"gputemperature",          SYSTEM_GPU_TEMPERATURE},
     {"gpudevicename",           SYSTEM_GPU_DEVICE_NAME},
     {"gpuusage",                SYSTEM_GPU_USAGE},
+    {"gpuusagelabel",            SYSTEM_GPU_USAGE_LABEL},
     {"gpumemoryusage",          SYSTEM_GPU_MEMORY_USAGE},
     {"gpumemoryused",           SYSTEM_GPU_MEMORY_USED},
     {"gpumemorytotal",          SYSTEM_GPU_MEMORY_TOTAL},

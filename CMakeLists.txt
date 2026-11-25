@@ -651,6 +651,12 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
       KODI_TEST_NVML_MOCK_LIBRARY="$<TARGET_FILE:kodi-test-nvml-mock>"
       KODI_TEST_NVML_MOCK_PARTIAL_LIBRARY="$<TARGET_FILE:kodi-test-nvml-mock-partial>"
       KODI_TEST_NVML_MOCK_NO_HANDLE_LIBRARY="$<TARGET_FILE:kodi-test-nvml-mock-no-handle>")
+    # Optional SDK headers allow independent compile-time checks against NVIDIA's ABI.
+    find_path(KODI_NVML_HEADER_DIR NAMES nvml.h)
+    if(KODI_NVML_HEADER_DIR)
+      target_include_directories(${APP_NAME_LC}-test PRIVATE ${KODI_NVML_HEADER_DIR})
+      target_compile_definitions(${APP_NAME_LC}-test PRIVATE KODI_TEST_HAVE_NVML_HEADER=1)
+    endif()
   endif()
   add_external_runtime_rpath(${APP_NAME_LC}-test)
 

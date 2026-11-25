@@ -61,6 +61,8 @@ struct ResourceTelemetrySnapshot
   bool hasSamplingObservation{};
   bool monitoringEnabled{true};
   std::optional<GpuTelemetryDeviceAuthority> gpuAuthority;
+  GpuUtilisationSemantics gpuUtilisationSemantics{GpuUtilisationSemantics::DEVICE_WIDE};
+  std::optional<uint64_t> gpuUtilisationCoverageIdentity;
   ResourceGpuTemperatureSource gpuTemperatureSource{ResourceGpuTemperatureSource::UNAVAILABLE};
 
   TelemetryStatisticsSnapshot<double> guiFramesPerSecond;

@@ -1083,3 +1083,9 @@ msgstr ""
 msgctxt "#31624"
 msgid "CPU temp."
 msgstr ""
+
+#: /xml/DialogPlayerProcessInfo.xml
+#. Label for the busiest-engine utilization indicator used by Intel GPUs
+msgctxt "#31625"
+msgid "Busiest engine"
+msgstr ""

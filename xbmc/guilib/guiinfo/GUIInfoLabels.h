@@ -543,6 +543,7 @@ constexpr uint32_t SYSTEM_HAS_GPU_CLOCK               = 776;
 constexpr uint32_t SYSTEM_HAS_GPU_MEMORY_CLOCK        = 777;
 constexpr uint32_t SYSTEM_HAS_KODI_GPU_GRAPHICS_USAGE = 778;
 constexpr uint32_t SYSTEM_HAS_KODI_GPU_VIDEO_USAGE    = 779;
+constexpr uint32_t SYSTEM_GPU_USAGE_LABEL             = 791;
 // Parameterized playback-session resource statistics: metric is fps, ram, cpu,
 // cputemperature, gpu, gpumemory, gputemperature or gpupower.
 constexpr uint32_t SYSTEM_RESOURCE_CURRENT            = 780;

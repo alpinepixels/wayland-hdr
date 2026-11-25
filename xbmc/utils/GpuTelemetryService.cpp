@@ -20,12 +20,13 @@
 #include "utils/log.h"
 
 #include <algorithm>
-#include <limits>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 #if defined(TARGET_LINUX)
 #include "GpuTelemetryLinux.h"
+
 #include <pthread.h>
 #endif
 
@@ -62,9 +63,8 @@ bool GpuTelemetryDemandState::IsDemanded(Clock::time_point now) const noexcept
 {
   if (m_playbackDemand)
     return true;
-  return std::any_of(m_deadlines.begin(), m_deadlines.end(), [now](const auto& deadline) {
-    return deadline && *deadline > now;
-  });
+  return std::any_of(m_deadlines.begin(), m_deadlines.end(),
+                     [now](const auto& deadline) { return deadline && *deadline > now; });
 }
 
 std::optional<GpuTelemetryDemandState::Clock::time_point> GpuTelemetryDemandState::NextExpiry(
@@ -87,11 +87,12 @@ GpuTelemetrySamplingService& GpuTelemetrySamplingService::GetInstance()
 
 GpuTelemetrySamplingService::GpuTelemetrySamplingService(GpuTelemetryStore& store,
                                                          Collector collector)
-  : m_store(store), m_collector(std::move(collector))
+  : m_store(store),
+    m_collector(std::move(collector))
 {
   // Internal qualification switch; absent or unrecognized values leave monitoring enabled.
-  if (const char* setting = std::getenv("KODI_RESOURCE_TELEMETRY"); setting && setting[0] == '0' &&
-      setting[1] == '\0')
+  if (const char* setting = std::getenv("KODI_RESOURCE_TELEMETRY");
+      setting && setting[0] == '0' && setting[1] == '\0')
     m_monitoringEnabled = false;
   if (!m_collector)
     m_collector = [this](const auto& authority) { return CollectPlatform(authority); };
@@ -187,8 +188,7 @@ void GpuTelemetrySamplingService::SetPlaybackActivity(ResourcePlaybackActivity a
   ++m_playbackActivityGeneration;
   if (wasAccumulating && activity != ResourcePlaybackActivity::PLAYING)
     CloseActiveMonitoringIntervalLocked(now);
-  else if (!wasAccumulating && m_monitoringEnabled &&
-           activity == ResourcePlaybackActivity::PLAYING)
+  else if (!wasAccumulating && m_monitoringEnabled && activity == ResourcePlaybackActivity::PLAYING)
     m_activeMonitoringSince = now;
   const bool wasDemanded = m_demand.IsDemanded(now);
   if (activity == ResourcePlaybackActivity::PLAYING)
@@ -328,10 +328,9 @@ void GpuTelemetrySamplingService::PublishGuiFrameRate(
       representedDuration <= std::chrono::steady_clock::duration::zero())
     return;
   std::lock_guard lock{m_mutex};
-  m_frameRateObservation = FrameRateObservation{framesPerSecond,
-                                                ResourcePlaybackSession::Clock::now(),
-                                                representedDuration,
-                                                ++m_frameRateGeneration};
+  m_frameRateObservation =
+      FrameRateObservation{framesPerSecond, ResourcePlaybackSession::Clock::now(),
+                           representedDuration, ++m_frameRateGeneration};
 }
 
 void GpuTelemetrySamplingService::PublishLegacyGpuTemperature(
@@ -354,13 +353,15 @@ void GpuTelemetrySamplingService::SetGpuTemperatureCommandConfigured(bool config
     return;
   m_gpuTemperatureCommandConfigured = configured;
   m_gpuTemperatureStatistics.Reset();
-  m_gpuTemperatureStatisticsSource = configured ? ResourceGpuTemperatureSource::LEGACY
-                                                 : ResourceGpuTemperatureSource::UNAVAILABLE;
+  m_gpuTemperatureStatisticsSource =
+      configured ? ResourceGpuTemperatureSource::LEGACY : ResourceGpuTemperatureSource::UNAVAILABLE;
 }
 
 void GpuTelemetrySamplingService::ResetGpuStatisticsLocked() noexcept
 {
   m_gpuUtilisationStatistics.Reset();
+  m_gpuUtilisationSemantics.reset();
+  m_gpuUtilisationCoverageIdentity.reset();
   m_gpuMemoryUtilisationStatistics.Reset();
   m_gpuTemperatureStatistics.Reset();
   m_gpuPowerStatistics.Reset();
@@ -395,10 +396,10 @@ void GpuTelemetrySamplingService::CloseActiveMonitoringIntervalLocked(
 {
   if (!m_activeMonitoringSince)
     return;
-  const auto elapsed = std::max(now - *m_activeMonitoringSince,
-                                ResourcePlaybackSession::Clock::duration::zero());
-  const auto remaining = ResourcePlaybackSession::Clock::duration::max() -
-                         m_accumulatedMonitoringDuration;
+  const auto elapsed =
+      std::max(now - *m_activeMonitoringSince, ResourcePlaybackSession::Clock::duration::zero());
+  const auto remaining =
+      ResourcePlaybackSession::Clock::duration::max() - m_accumulatedMonitoringDuration;
   m_accumulatedMonitoringDuration += elapsed > remaining ? remaining : elapsed;
   m_activeMonitoringSince.reset();
 }
@@ -416,12 +417,16 @@ void GpuTelemetrySamplingService::PublishResourceStatisticsLocked(
   if (m_activeMonitoringSince && now >= *m_activeMonitoringSince)
     snapshot.monitoringDuration += now - *m_activeMonitoringSince;
   snapshot.gpuAuthority = m_statisticsGpuAuthority;
+  snapshot.gpuUtilisationSemantics =
+      m_gpuUtilisationSemantics.value_or(GpuUtilisationSemantics::DEVICE_WIDE);
+  snapshot.gpuUtilisationCoverageIdentity = m_gpuUtilisationCoverageIdentity;
   snapshot.gpuTemperatureSource = m_gpuTemperatureStatisticsSource;
   const auto currentAge = std::chrono::seconds(3);
   snapshot.guiFramesPerSecond = m_guiFrameRateStatistics.Snapshot(now, currentAge);
   snapshot.systemMemoryUtilisationPercent = m_memoryUtilisationStatistics.Snapshot(now, currentAge);
   snapshot.cpuUtilisationPercent = m_cpuUtilisationStatistics.Snapshot(now, currentAge);
-  snapshot.cpuTemperatureCelsius = m_cpuTemperatureStatistics.Snapshot(now, std::chrono::seconds(120));
+  snapshot.cpuTemperatureCelsius =
+      m_cpuTemperatureStatistics.Snapshot(now, std::chrono::seconds(120));
   snapshot.gpuUtilisationPercent = m_gpuUtilisationStatistics.Snapshot(now, currentAge);
   snapshot.gpuMemoryUtilisationPercent = m_gpuMemoryUtilisationStatistics.Snapshot(now, currentAge);
   snapshot.gpuTemperatureCelsius = m_gpuTemperatureStatistics.Snapshot(
@@ -443,6 +448,8 @@ void GpuTelemetrySamplingService::Run() noexcept
 #endif
   using Clock = GpuTelemetryDemandState::Clock;
   auto nextSample = Clock::time_point{};
+  std::optional<uint64_t> lastProviderSessionIdentity;
+  bool haveProviderSessionIdentity = false;
 #if defined(TARGET_LINUX)
   LinuxDrmClientAccounting accounting;
 #endif
@@ -456,11 +463,14 @@ void GpuTelemetrySamplingService::Run() noexcept
       nextSample = {};
 #if defined(TARGET_LINUX)
       accounting.Reset();
+      lock.unlock();
+      if (m_platformProvider)
+        m_platformProvider->Reset();
+      lock.lock();
 #endif
-      m_condition.wait(lock, [this] {
-        return m_shutdown ||
-               (m_monitoringEnabled && m_demand.IsDemanded(Clock::now()));
-      });
+      m_condition.wait(
+          lock, [this]
+          { return m_shutdown || (m_monitoringEnabled && m_demand.IsDemanded(Clock::now())); });
       continue;
     }
 
@@ -470,6 +480,12 @@ void GpuTelemetrySamplingService::Run() noexcept
       const uint64_t monitoringGeneration = m_monitoringGeneration;
       const uint64_t activityGeneration = m_playbackActivityGeneration;
       const auto session = m_playbackSession;
+      const auto providerSessionIdentity =
+          session ? std::optional<uint64_t>{session->identity} : std::nullopt;
+      const bool resetProcessSamples =
+          haveProviderSessionIdentity && providerSessionIdentity != lastProviderSessionIdentity;
+      lastProviderSessionIdentity = providerSessionIdentity;
+      haveProviderSessionIdentity = true;
       const bool accumulate = m_playbackSession && m_playbackSession->IsAccumulating();
       const auto frameRate = m_frameRateObservation;
       const bool sampleCpuTemperature = now >= m_nextCpuTemperatureSampleAt;
@@ -499,9 +515,9 @@ void GpuTelemetrySamplingService::Run() noexcept
         KODI::MEMORY::MemoryStatus status{};
         KODI::MEMORY::GetMemoryStatus(&status);
         if (status.totalPhys != 0 && status.availPhys <= status.totalPhys)
-          memoryUsage = static_cast<double>((static_cast<long double>(status.totalPhys - status.availPhys) *
-                                               100.0L) /
-                                              static_cast<long double>(status.totalPhys));
+          memoryUsage = static_cast<double>(
+              (static_cast<long double>(status.totalPhys - status.availPhys) * 100.0L) /
+              static_cast<long double>(status.totalPhys));
       }
       catch (...)
       {
@@ -527,10 +543,16 @@ void GpuTelemetrySamplingService::Run() noexcept
       }
 
       std::optional<GpuTelemetrySnapshot> gpuSnapshot;
+#if defined(TARGET_LINUX)
+      if (resetProcessSamples && m_platformProvider)
+        m_platformProvider->ResetProcessBaseline();
+#endif
       if (!authority)
       {
 #if defined(TARGET_LINUX)
         accounting.Reset();
+        if (m_platformProvider)
+          m_platformProvider->Reset();
 #endif
       }
       else
@@ -540,17 +562,17 @@ void GpuTelemetrySamplingService::Run() noexcept
           if (auto snapshot = m_collector(*authority))
           {
 #if defined(TARGET_LINUX)
-            auto device = LinuxDrmDeviceResolver{}.Resolve(
-                authority->executionContext.physicalDevice);
-            if (device && (device->driver == "amdgpu" || device->driver == "i915" ||
-                           device->driver == "xe"))
+            auto device =
+                LinuxDrmDeviceResolver{}.Resolve(authority->executionContext.physicalDevice);
+            if (device &&
+                (device->driver == "amdgpu" || device->driver == "i915" || device->driver == "xe"))
             {
               const auto clients = ReadProcessDrmClients(*device);
-              const auto activity = accounting.Sample(
-                  *authority, device->driver, clients,
-                  device->driver == "amdgpu" ? ClassifyAmdVideoEngine(device->deviceId)
-                                              : AmdVideoEngineSemantics::UNKNOWN,
-                  snapshot->sampledAt);
+              const auto activity = accounting.Sample(*authority, device->driver, clients,
+                                                      device->driver == "amdgpu"
+                                                          ? ClassifyAmdVideoEngine(device->deviceId)
+                                                          : AmdVideoEngineSemantics::UNKNOWN,
+                                                      snapshot->sampledAt);
               snapshot->kodiGraphicsUtilisationPercent = activity.graphicsUtilisationPercent;
               snapshot->kodiVideoEngineUtilisationPercent = activity.videoUtilisationPercent;
             }
@@ -594,12 +616,13 @@ void GpuTelemetrySamplingService::Run() noexcept
       if (m_shutdown || !m_monitoringEnabled || monitoringGeneration != m_monitoringGeneration)
         continue;
 
-      const bool sessionUnchanged = activityGeneration == m_playbackActivityGeneration &&
-                                    m_playbackSession.has_value() == session.has_value() &&
-                                    (!session || (m_playbackSession &&
-                                                  m_playbackSession->identity == session->identity));
+      const bool sessionUnchanged =
+          activityGeneration == m_playbackActivityGeneration &&
+          m_playbackSession.has_value() == session.has_value() &&
+          (!session || (m_playbackSession && m_playbackSession->identity == session->identity));
       const bool accumulateNow = accumulate && sessionUnchanged;
-      auto putGauge = [accumulateNow](auto& accumulator, const auto& value, auto when) {
+      auto putGauge = [accumulateNow](auto& accumulator, const auto& value, auto when)
+      {
         if (!value)
         {
           accumulator.InvalidateCurrent();
@@ -610,8 +633,9 @@ void GpuTelemetrySamplingService::Run() noexcept
         else
           static_cast<void>(accumulator.SetCurrentOnly(*value, when));
       };
-      auto putInterval = [accumulateNow](auto& accumulator, auto& lastSampleAt,
-                                         const auto& value, auto when) {
+      auto putInterval =
+          [accumulateNow](auto& accumulator, auto& lastSampleAt, const auto& value, auto when)
+      {
         if (!value)
         {
           accumulator.InvalidateCurrent();
@@ -626,7 +650,8 @@ void GpuTelemetrySamplingService::Run() noexcept
       };
 
       if (cpuUsage && cpuUsage->generation != 0 &&
-          cpuUsage->generation != m_lastCpuUsageGeneration && cpuUsage->sampledAt != Clock::time_point{})
+          cpuUsage->generation != m_lastCpuUsageGeneration &&
+          cpuUsage->sampledAt != Clock::time_point{})
       {
         const double value = static_cast<double>(cpuUsage->percentage);
         if (value >= 0.0 && value <= 100.0)
@@ -635,7 +660,8 @@ void GpuTelemetrySamplingService::Run() noexcept
             static_cast<void>(m_cpuUtilisationStatistics.AddTimeWeighted(
                 value, cpuUsage->sampledAt, cpuUsage->representedDuration));
           else
-            static_cast<void>(m_cpuUtilisationStatistics.SetCurrentOnly(value, cpuUsage->sampledAt));
+            static_cast<void>(
+                m_cpuUtilisationStatistics.SetCurrentOnly(value, cpuUsage->sampledAt));
         }
         m_lastCpuUsageGeneration = cpuUsage->generation;
       }
@@ -665,8 +691,8 @@ void GpuTelemetrySamplingService::Run() noexcept
           static_cast<void>(m_guiFrameRateStatistics.AddTimeWeighted(
               frameRate->value, frameRate->sampledAt, frameRate->representedDuration));
         else
-          static_cast<void>(m_guiFrameRateStatistics.SetCurrentOnly(frameRate->value,
-                                                                     frameRate->sampledAt));
+          static_cast<void>(
+              m_guiFrameRateStatistics.SetCurrentOnly(frameRate->value, frameRate->sampledAt));
         m_lastFrameRateGeneration = frameRate->generation;
       }
 
@@ -682,12 +708,19 @@ void GpuTelemetrySamplingService::Run() noexcept
           m_statisticsPhysicalDevice = physical;
           m_statisticsGpuAuthority = authority;
         }
-        const auto current = gpuPublished
-                                 ? m_store.GetCurrentSnapshot(publishAt, std::chrono::seconds(3))
-                                 : nullptr;
-        if (current && current->IsCurrentFor(authority->executionContext,
-                                             authority->publicationGeneration))
+        const auto current =
+            gpuPublished ? m_store.GetCurrentSnapshot(publishAt, std::chrono::seconds(3)) : nullptr;
+        if (current &&
+            current->IsCurrentFor(authority->executionContext, authority->publicationGeneration))
         {
+          if (!m_gpuUtilisationSemantics ||
+              *m_gpuUtilisationSemantics != current->utilisationSemantics ||
+              m_gpuUtilisationCoverageIdentity != current->utilisationCoverageIdentity)
+          {
+            m_gpuUtilisationStatistics.Reset();
+            m_gpuUtilisationSemantics = current->utilisationSemantics;
+            m_gpuUtilisationCoverageIdentity = current->utilisationCoverageIdentity;
+          }
           putGauge(m_gpuUtilisationStatistics,
                    current->deviceGpuUtilisationPercent.IsAvailable()
                        ? std::optional<double>{*current->deviceGpuUtilisationPercent.value}
@@ -702,15 +735,15 @@ void GpuTelemetrySamplingService::Run() noexcept
                    current->powerWatts.IsAvailable() ? current->powerWatts.value : std::nullopt,
                    current->sampledAt);
           putInterval(m_kodiGraphicsStatistics, m_lastKodiGraphicsSampleAt,
-                   current->kodiGraphicsUtilisationPercent.IsAvailable()
-                       ? current->kodiGraphicsUtilisationPercent.value
-                       : std::nullopt,
-                   current->sampledAt);
+                      current->kodiGraphicsUtilisationPercent.IsAvailable()
+                          ? current->kodiGraphicsUtilisationPercent.value
+                          : std::nullopt,
+                      current->sampledAt);
           putInterval(m_kodiVideoStatistics, m_lastKodiVideoSampleAt,
-                   current->kodiVideoEngineUtilisationPercent.IsAvailable()
-                       ? current->kodiVideoEngineUtilisationPercent.value
-                       : std::nullopt,
-                   current->sampledAt);
+                      current->kodiVideoEngineUtilisationPercent.IsAvailable()
+                          ? current->kodiVideoEngineUtilisationPercent.value
+                          : std::nullopt,
+                      current->sampledAt);
           putGauge(m_graphicsClockStatistics,
                    current->graphicsClockHertz.IsAvailable() ? current->graphicsClockHertz.value
                                                              : std::nullopt,
@@ -720,15 +753,16 @@ void GpuTelemetrySamplingService::Run() noexcept
                                                            : std::nullopt,
                    current->sampledAt);
 
-          const bool legacySelected = legacyTemperatureConfigured && legacyGpuTemperature &&
-                                      legacyGpuTemperatureAt != Clock::time_point{} &&
-                                      publishAt >= legacyGpuTemperatureAt &&
-                                      publishAt - legacyGpuTemperatureAt <= std::chrono::seconds(120);
+          const bool legacySelected =
+              legacyTemperatureConfigured && legacyGpuTemperature &&
+              legacyGpuTemperatureAt != Clock::time_point{} &&
+              publishAt >= legacyGpuTemperatureAt &&
+              publishAt - legacyGpuTemperatureAt <= std::chrono::seconds(120);
           const auto temperatureSource = legacyTemperatureConfigured
                                              ? ResourceGpuTemperatureSource::LEGACY
                                              : (current->temperatureCelsius.IsAvailable()
-                                                                ? ResourceGpuTemperatureSource::NATIVE
-                                                                : ResourceGpuTemperatureSource::UNAVAILABLE);
+                                                    ? ResourceGpuTemperatureSource::NATIVE
+                                                    : ResourceGpuTemperatureSource::UNAVAILABLE);
           if (temperatureSource != m_gpuTemperatureStatisticsSource)
           {
             m_gpuTemperatureStatistics.Reset();
@@ -736,7 +770,8 @@ void GpuTelemetrySamplingService::Run() noexcept
           }
           if (temperatureSource == ResourceGpuTemperatureSource::LEGACY)
           {
-            if (legacySelected && legacyGpuTemperatureGeneration != m_lastLegacyTemperatureGeneration)
+            if (legacySelected &&
+                legacyGpuTemperatureGeneration != m_lastLegacyTemperatureGeneration)
             {
               putGauge(m_gpuTemperatureStatistics, legacyGpuTemperature, legacyGpuTemperatureAt);
               m_lastLegacyTemperatureGeneration = legacyGpuTemperatureGeneration;
@@ -792,7 +827,8 @@ void GpuTelemetrySamplingService::Run() noexcept
       if (gpuSnapshot)
       {
         const auto physicalIdentity = authority->executionContext.physicalDevice.value;
-        CLog::Log(LOGDEBUG, "Resource telemetry sample published physicalIdentity={}", physicalIdentity);
+        CLog::Log(LOGDEBUG, "Resource telemetry sample published physicalIdentity={}",
+                  physicalIdentity);
       }
       lock.lock();
       nextSample = Clock::now() + std::chrono::seconds(1);
@@ -804,14 +840,19 @@ void GpuTelemetrySamplingService::Run() noexcept
       wakeAt = *expiry;
     m_condition.wait_until(lock, wakeAt);
   }
+#if defined(TARGET_LINUX)
+  lock.unlock();
+  m_platformProvider.reset();
+#endif
 }
 
 std::optional<GpuTelemetrySnapshot> GpuTelemetrySamplingService::CollectPlatform(
     const GpuTelemetryDeviceAuthority& authority)
 {
 #if defined(TARGET_LINUX)
-  static LinuxGpuTelemetryProvider provider;
-  return provider.Collect(authority);
+  if (!m_platformProvider)
+    m_platformProvider = std::make_unique<LinuxGpuTelemetryProvider>();
+  return m_platformProvider->Collect(authority);
 #else
   static_cast<void>(authority);
   return std::nullopt;

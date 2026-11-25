@@ -29,6 +29,7 @@ TEST(TestSystemGUIInfo, RegistersGpuTelemetryLabelsAndAvailability)
   const std::pair<const char*, uint32_t> labels[] = {
       {"System.GpuDeviceName", SYSTEM_GPU_DEVICE_NAME},
       {"System.GpuUsage", SYSTEM_GPU_USAGE},
+      {"System.GpuUsageLabel", SYSTEM_GPU_USAGE_LABEL},
       {"System.GpuMemoryUsage", SYSTEM_GPU_MEMORY_USAGE},
       {"System.GpuMemoryUsed", SYSTEM_GPU_MEMORY_USED},
       {"System.GpuMemoryTotal", SYSTEM_GPU_MEMORY_TOTAL},

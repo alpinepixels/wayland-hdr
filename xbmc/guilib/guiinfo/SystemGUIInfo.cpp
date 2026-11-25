@@ -7,6 +7,7 @@
  */
 
 #include "guilib/guiinfo/SystemGUIInfo.h"
+#include "guilib/GUIUtils.h"
 
 #include "FileItem.h"
 #include "FileItemList.h"
@@ -405,6 +406,16 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
     case SYSTEM_CPU_USAGE_TOTAL:
       value = GetSystemHeatInfo(info.GetInfo());
       return true;
+    case SYSTEM_GPU_USAGE_LABEL:
+    {
+      const auto resource = GetResourceTelemetrySnapshot();
+      const auto labelId = resource && resource->gpuUtilisationSemantics ==
+                                           KODI::UTILS::GpuUtilisationSemantics::BUSIEST_ENGINE
+                               ? 31625
+                               : 31617;
+      value = CGUIUtils::GetLocalizedString(labelId);
+      return true;
+    }
     case SYSTEM_GPU_DEVICE_NAME:
     case SYSTEM_GPU_USAGE:
     case SYSTEM_GPU_MEMORY_USAGE:

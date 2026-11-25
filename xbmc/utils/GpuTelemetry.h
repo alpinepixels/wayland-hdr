@@ -26,6 +26,12 @@ enum class GpuMeasurementState : uint8_t
   TEMPORARILY_UNAVAILABLE,
 };
 
+enum class GpuUtilisationSemantics : uint8_t
+{
+  DEVICE_WIDE,
+  BUSIEST_ENGINE,
+};
+
 template<typename T>
 struct GpuMeasurement
 {
@@ -61,6 +67,10 @@ struct GpuTelemetrySnapshot
 
   GpuMeasurement<std::string> deviceName;
   GpuMeasurement<double> deviceGpuUtilisationPercent;
+  GpuUtilisationSemantics utilisationSemantics{GpuUtilisationSemantics::DEVICE_WIDE};
+  // Identifies the complete native engine set observed by BUSIEST_ENGINE metrics.
+  // A changed identity starts a new statistical segment.
+  std::optional<uint64_t> utilisationCoverageIdentity;
   GpuMeasurement<double> kodiGraphicsUtilisationPercent;
   GpuMeasurement<double> kodiVideoEngineUtilisationPercent;
   GpuMeasurement<uint64_t> vramUsedBytes;
@@ -71,9 +81,8 @@ struct GpuTelemetrySnapshot
   GpuMeasurement<uint64_t> graphicsClockHertz;
   GpuMeasurement<uint64_t> memoryClockHertz;
 
-  [[nodiscard]] bool IsCurrentFor(
-      const KODI::RENDERING::GraphicsExecutionContextIdentity& context,
-      uint64_t authorityGeneration) const noexcept
+  [[nodiscard]] bool IsCurrentFor(const KODI::RENDERING::GraphicsExecutionContextIdentity& context,
+                                  uint64_t authorityGeneration) const noexcept
   {
     return sampledAt != Clock::time_point{} && executionContext.IsValid() &&
            executionContext == context && deviceAuthorityGeneration != 0 &&

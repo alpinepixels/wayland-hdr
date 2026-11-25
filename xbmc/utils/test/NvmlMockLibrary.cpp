@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,25 @@
 
 extern "C"
 {
+  std::atomic<unsigned int> kodiNvmlInitCalls{};
+  std::atomic<unsigned int> kodiNvmlShutdownCalls{};
+  unsigned int kodiNvmlMockInitCalls()
+  {
+    return kodiNvmlInitCalls.load();
+  }
+  void kodiNvmlMockResetInitCalls()
+  {
+    kodiNvmlInitCalls.store(0);
+  }
+  unsigned int kodiNvmlMockShutdownCalls()
+  {
+    return kodiNvmlShutdownCalls.load();
+  }
+  void kodiNvmlMockResetShutdownCalls()
+  {
+    kodiNvmlShutdownCalls.store(0);
+  }
+
   using Device = void*;
   using Return = int;
 
@@ -21,10 +41,12 @@ extern "C"
   Return nvmlInit_v2()
 #endif
   {
-    return std::getenv("KODI_TEST_NVML_INIT_FAILURE") ? 15 : 0;
+    ++kodiNvmlInitCalls;
+    return std::getenv("KODI_TEST_NVML_INIT_FAILURE") ? 9 : 0;
   }
   Return nvmlShutdown()
   {
+    ++kodiNvmlShutdownCalls;
     return std::getenv("KODI_TEST_NVML_SHUTDOWN_FAILURE") ? 1 : 0;
   }
 
@@ -125,18 +147,26 @@ extern "C"
     constexpr unsigned long long timestamp = 987654321;
     if (!samples || !count)
       return 2;
-    if (lastSeenTimestamp >= timestamp)
+    if (lastSeenTimestamp >= timestamp + 1)
       return 6;
     if (*count == 0)
       return 7;
-    samples[0] = {static_cast<unsigned int>(getpid()), timestamp - 1, 68, 30, 0, 21};
-    if (*count > 1)
+    if (lastSeenTimestamp == 0)
     {
-      samples[1] = {static_cast<unsigned int>(getpid()), timestamp, 70, 30, 0, 33};
-      *count = 2;
+      samples[0] = {static_cast<unsigned int>(getpid()), timestamp - 1, 68, 30, 0, 21};
+      if (*count > 1)
+      {
+        samples[1] = {static_cast<unsigned int>(getpid()), timestamp, 70, 30, 0, 33};
+        *count = 2;
+      }
+      else
+        *count = 1;
     }
     else
+    {
+      samples[0] = {static_cast<unsigned int>(getpid()), timestamp + 1, 70, 30, 0, 33};
       *count = 1;
+    }
     return 0;
   }
 }
