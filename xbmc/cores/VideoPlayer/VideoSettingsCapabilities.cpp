@@ -313,8 +313,13 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
   // A renderer that executes Kodi's qualified scaler presets applies the
   // chosen filter to upscaling and to chroma reconstruction; downscaling is
   // always the qualified hermite filter.
+  // The colour capabilities are joined only for the exact current frame's renderer colour
+  // generation, so they are themselves current-renderer evidence. Do not also require an
+  // explicit render method: the Vulkan renderer is selected through the window system and
+  // publishes none (activeRenderMethod is absent for RENDER_METHOD_AUTO).
   const bool scalerPresetRenderer =
-      HasCurrentRenderer(presentation) && presentation.rendererCapabilities.colorCapabilities &&
+      presentation.rendererCapabilities.rendererExecutionGeneration != 0 &&
+      presentation.rendererCapabilities.colorCapabilities &&
       presentation.rendererCapabilities.colorCapabilities->scalerPresets;
   const auto& chroma = presentation.source.color.layout.pixelStructure.chromaSubsampling;
   const bool chromaReconstructed =
