@@ -124,6 +124,20 @@ bool InitDirectoriesLinux(UserDirectoriesLocation loc)
   // overridden by user
   else if (getenv(envAppHome))
     appPath = getenv(envAppHome);
+  else if (XFILE::CDirectory::Exists(URIUtils::AddFileToFolder(appBinPath, "CMakeFiles")))
+  {
+    // A CMake build-tree executable must use its matching runtime resources,
+    // rather than an unrelated installed version.
+    if (!XFILE::CDirectory::Exists(URIUtils::AddFileToFolder(appBinPath, "userdata")) ||
+        !XFILE::CDirectory::Exists(URIUtils::AddFileToFolder(appBinPath, "addons")) ||
+        !XFILE::CDirectory::Exists(URIUtils::AddFileToFolder(appBinPath, "system/settings")) ||
+        !XFILE::CDirectory::Exists(URIUtils::AddFileToFolder(appBinPath, "media")))
+    {
+      fprintf(stderr, "Incomplete %s build-tree resources!\\n", appName.c_str());
+      exit(1);
+    }
+    appPath = appBinPath;
+  }
   else
   {
     // use build time default
