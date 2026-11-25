@@ -6162,8 +6162,18 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   const auto generation = candidate->OutputPresentationTargetGeneration();
   const auto description = candidate->CandidateImageDescription()->GetPhysicalCompletionRecord();
   const auto weak = TEST::VulkanRuntimeGenerationControllerTestAccess::StagedCandidate(controller);
-  auto& state = *host.states.back();
-  ASSERT_EQ(host.NativeGraphStateFor(*candidate), &state);
+  ASSERT_EQ(candidate->Foundation(), predecessor->Foundation());
+  auto* const candidateRuntimeState = host.NativeGraphStateFor(*candidate);
+  ASSERT_NE(candidateRuntimeState, nullptr);
+  // Candidate and predecessor share the same Vulkan device, command pool and completion
+  // authority. Timeline callbacks therefore belong to the fake state registered for that device,
+  // not the candidate's separately allocated runtime-lifecycle state.
+  auto* const foundationState =
+      TEST::NativeGraphStateForDevice(candidate->Foundation()->Device().Get());
+  ASSERT_NE(foundationState, nullptr);
+  ASSERT_EQ(foundationState, host.NativeGraphStateFor(*predecessor));
+  ASSERT_NE(foundationState, candidateRuntimeState);
+  auto& state = *foundationState;
   for (unsigned pass = 0; pass < 24; ++pass)
   {
     const auto observation = controller.StagedPreparationObservation();
@@ -6185,8 +6195,8 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
                  << ",submissions=" << host.states[i]->submissions.size()
                  << ",queries=" << host.states[i]->counterQueries << "];";
   SCOPED_TRACE(::testing::Message()
-               << "candidateNativeStateMatches="
-               << (host.NativeGraphStateFor(*candidate) == &state)
+               << "foundationNativeStateMatches="
+               << (TEST::NativeGraphStateForDevice(candidate->Foundation()->Device().Get()) == &state)
                << " globalIsCandidate=" << (TEST::g_nativeGraphState == &state)
                << " coordinator="
                << static_cast<int>(candidate->FrameCoordinator()->State())

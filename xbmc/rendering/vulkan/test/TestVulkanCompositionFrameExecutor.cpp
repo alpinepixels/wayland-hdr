@@ -1720,7 +1720,7 @@ TEST_F(VulkanCompositionFrameExecutorFixture,
 
   VulkanCompositionFrameExecutor executor(videoProvider, *guiPool, *outputPool, *commands,
                                           *completion, *pipeline, Context(), CompositionApi());
-  const auto executeStatus = executor.Execute(std::move(input));
+  const auto executeStatus = ExecuteVideoInput(executor, std::move(input));
   ASSERT_EQ(executeStatus, VulkanCompositionFrameStatus::SUCCESS)
       << "markers=" << executor.MarkerAttachmentCount()
       << " token=" << executor.PendingCompletionValue();

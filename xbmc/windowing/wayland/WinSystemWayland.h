@@ -13,21 +13,29 @@
 #include "CurrentOutputColourPublication.h" // W3-B2-C2 diagnostic publication
 #include "Connection.h"
 #include "DisplayOutputAuthority.h"
+#include "GamescopeHdrControlState.h"
+#include "KWinManualModeRequest.h"
+#include "KWinOutputDeviceObserver.h"
+#include "KWinOutputManagementObserver.h"
+#include "KWinOutputTransactionLifecycle.h"
+#include "KWinPhysicalDisplayAdaptation.h"
+#include "KWinPhysicalModeCatalogue.h"
 #include "Output.h"
+#include "PresentationGeometryPublication.h"
 #include "Seat.h"
 #include "SeatInputProcessing.h"
 #include "ShellSurface.h"
-#include "windowing/Signals.h"
-#include "windowing/PresentationGeometry.h"
-#include "PresentationGeometryPublication.h"
+#include "WaylandNativeSurfaceSnapshot.h"
 #include "WindowDecorationHandler.h"
 #include "threads/CriticalSection.h"
 #include "threads/Event.h"
 #include "utils/ActorProtocol.h"
-#include "windowing/WinSystem.h"
 #include "windowing/DisplayOutput.h"
 #include "windowing/DisplayPresentationTransition.h"
-#include "WaylandNativeSurfaceSnapshot.h"
+#include "windowing/PresentationGeometry.h"
+#include "windowing/Resolution.h"
+#include "windowing/Signals.h"
+#include "windowing/WinSystem.h"
 
 #include <atomic>
 #include <chrono>
@@ -41,7 +49,6 @@
 #include <utility>
 
 #include <wayland-client.hpp>
-#include "GamescopeHdrControlState.h"
 #include <wayland-cursor.hpp>
 #include <wayland-extra-protocols.hpp>
 
@@ -87,6 +94,8 @@ struct ZeroSizeConfigureResolution
   CSizeInt size;
   bool sizeIncludesDecoration{true};
 };
+
+class KWinNativeConfigurationOwner;
 
 class CWinSystemWayland : public CWinSystemBase,
                           public IInputHandler,
@@ -182,6 +191,33 @@ public:
   const std::optional<DisplayOutputSnapshot>& GetDisplayOutputSnapshot() const
   {
     return m_displayOutputSnapshot;
+  }
+
+  //! Value-only interface for future playback policy callers. Publication is safe from any
+  //! thread; native admission and execution remain on the Wayland application-owner pump.
+  [[nodiscard]] KWinIntentPublishResult PublishPhysicalDisplayModeIntent(
+      PhysicalDisplayModeIntent intent)
+  {
+    return m_kwinPhysicalDisplayAdaptation.PublishIntent(std::move(intent));
+  }
+  [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot>
+  GetQualifiedPhysicalDisplaySnapshot() const override
+  {
+    return m_kwinPhysicalDisplayAdaptation.Snapshot();
+  }
+  [[nodiscard]] KWinDisplayAdaptationAvailability GetPhysicalDisplayAdaptationAvailability() const
+  {
+    return m_kwinPhysicalDisplayAdaptation.Availability();
+  }
+  [[nodiscard]] std::optional<PhysicalDisplayTransactionOutcome>
+  GetPhysicalDisplayTransactionOutcome(const DisplayModeRequestIdentity& identity) const
+  {
+    return m_kwinPhysicalDisplayAdaptation.Outcome(identity);
+  }
+  [[nodiscard]] std::optional<PhysicalDisplayTransactionOutcome>
+  ConsumePhysicalDisplayTransactionOutcome(const DisplayModeRequestIdentity& identity)
+  {
+    return m_kwinPhysicalDisplayAdaptation.ConsumeTerminalOutcome(identity);
   }
 
   //! Exact wl_output global selected by the current main-surface output authority, or zero when
@@ -412,6 +448,13 @@ protected:
       std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> resource = std::nullopt);
   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
   GetGuiCompositeParticipantSnapshot() const override;
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus
+  AdoptPresentedNativeGuiReplacement(
+      const KODI::VIDEO::GuiCompositeParticipantCandidate& successor,
+      const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+      bool publish);
+
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus BeginGuiConsumerUse(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       const KODI::VIDEO::PresentationTargetUseCorrelation& target);
@@ -454,10 +497,20 @@ protected:
   virtual std::unique_ptr<CSeat> CreateSeat(std::uint32_t name, wayland::seat_t& seat);
 
 private:
+  struct KWinModeResolutionRecord
+  {
+    std::uint64_t deviceLifetime{};
+    std::uint64_t nativeModeIdentity{};
+    std::int32_t refreshMilliHz{};
+    bool current{};
+    RESOLUTION_INFO resolution;
+  };
+
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
 
   void RequestFrameCallback();
   void InvalidateFrameCallback(uint64_t reason, bool wakeApplicationOwner = true);
+  void ProgressKWinNativeModeTransactions(const KWinSelectedOutputObservation& observation);
 
   // IInputHandler
   void OnEnter(InputType type) override;
@@ -658,6 +711,47 @@ private:
   DisplayOutputAuthorityState m_displayOutputAuthorityState{
       DisplayOutputAuthorityState::UNAVAILABLE};
   std::optional<DisplayOutputSnapshot> m_displayOutputSnapshot;
+  // W3-C2C-2D: opt-in, read-only KDE physical-output observation.
+  std::unique_ptr<CKWinOutputDeviceObserver> m_kwinOutputObserver;
+  std::unique_ptr<CKWinOutputManagementObserver> m_kwinManagementObserver;
+  std::unique_ptr<KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner> m_kwinNativeConfigurationOwner;
+  std::uint64_t m_kwinLastManualRequestSequence{};
+  CKWinPhysicalDisplayAdaptation m_kwinPhysicalDisplayAdaptation;
+  std::uint64_t m_kwinDisplayAdapterLifetime{};
+  std::uint64_t m_kwinNativeOwnerLifetime{};
+  std::uint64_t m_kwinNextNativeTransactionSequence{};
+  std::optional<KODI::WINDOWING::WAYLAND::KWinTransactionOutput>
+      m_kwinTransactionBaseline;
+  std::optional<KODI::WINDOWING::WAYLAND::KWinTransactionIntent>
+      m_kwinTransactionIntent;
+  std::optional<PhysicalDisplayModeIntent> m_kwinTransactionSharedIntent;
+  std::uint64_t m_kwinTransactionToken{};
+  DisplayModeRequestIdentity m_kwinTransactionRequestIdentity;
+  std::optional<PhysicalDisplayTransactionIdentity> m_kwinSharedTransactionIdentity;
+  std::optional<PhysicalDisplayModeObservation> m_kwinTransactionVerifiedObservation;
+  std::optional<PhysicalDisplayResolutionEvidence> m_kwinTransactionResolutionEvidence;
+  std::optional<PhysicalDisplayTransactionOutcomeKind> m_kwinTransactionLastPublishedOutcome;
+  NativeConfigurationReleaseState m_kwinTransactionLastPublishedReleaseState{
+      NativeConfigurationReleaseState::NOT_CREATED};
+  PhysicalDisplayTransactionOutcomeKind m_kwinPreSubmissionOutcome{
+      PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION};
+  bool m_kwinTransactionWasSubmitted{};
+  bool m_kwinTransactionWasManual{};
+  std::uint64_t m_kwinTransactionLastDeviceGeneration{};
+  std::chrono::steady_clock::time_point m_kwinTransactionStarted{};
+  std::chrono::steady_clock::time_point m_kwinNextRequestPoll{};
+  std::string m_kwinLastRequestDiagnostic;
+  KODI::WINDOWING::WAYLAND::KWinTransactionPhase
+      m_kwinTransactionLastReportedPhase{
+          KODI::WINDOWING::WAYLAND::KWinTransactionPhase::IDLE};
+  std::string m_lastKWinManagementDiagnostic;
+  CKWinOutputObservationResolver m_kwinObservationResolver;
+  CKWinPhysicalModeCataloguePublisher m_kwinPhysicalModeCataloguePublisher;
+  std::vector<KWinModeResolutionRecord> m_kwinModeResolutionCatalogue;
+  std::string m_lastKWinModeCatalogueDiagnostic;
+  std::uint64_t m_lastKWinObservationLoggedGeneration{};
+  bool m_kwinInitialSelectionDiagnosticLogged{false};
+  std::string m_lastKWinBoundaryDiagnostic;
   std::uint64_t m_nextDisplayOutputGeneration{0};
   // Publication mirror for the optional Gamescope control observer. The display
   // authority snapshot itself is owned by the normal Wayland output path.

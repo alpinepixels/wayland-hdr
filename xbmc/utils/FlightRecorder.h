@@ -557,6 +557,36 @@ enum class FlightWaylandOutputDiagnosticReason : uint16_t
   IMAGE_DESCRIPTION_PRESENT_BINDING_DETAILS = 354,
 };
 
+//! Sparse owner progression for an exact armed presentation candidate. These observations
+//! carry candidate/runtime/transition/PTA identity and confer no presentation authority.
+enum class FlightWaylandPresentationProgressReason : uint16_t
+{
+  CANDIDATE_ARMED_WAKE = 355,
+  CANDIDATE_OWNER_PROGRESS = 356,
+  CALLBACK_INDEPENDENT_FIRST_PRESENT = 357,
+  CANDIDATE_ATTACHMENT_OWNER_COMPLETION = 358,
+};
+
+enum class FlightWaylandCandidateProgressResult : uint16_t
+{
+  OWNER_PROGRESS_INVOKED = 0,
+  STAGED_OBSERVATION_MISSING = 1,
+  FIRST_PRESENTATION_AUTHORITY_MISSING = 2,
+  FIRST_PRESENTATION_AUTHORITY_INVALID = 3,
+  CANDIDATE_RUNTIME_MISMATCH = 4,
+  PREPARING_TARGET_MISMATCH = 5,
+  DRAWABLE_MISMATCH = 6,
+  AUTHORITY_STALE = 7,
+  PQ_VIDEO_AUTHORITY_MISSING = 8,
+  RETAINED_OUTPUT_MISSING = 9,
+  RETAINED_OUTPUT_MISMATCH = 10,
+  RETENTION_LEASE_MISMATCH = 11,
+  CALLBACK_INDEPENDENT_OPPORTUNITY = 12,
+  OWNER_WAKE_DISPATCHED = 13,
+  CALLBACK_ALREADY_READY = 14,
+  OWNER_THREAD_UNAVAILABLE = 15,
+};
+
 [[nodiscard]] FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value,
                                                                bool& valid) noexcept;
 [[nodiscard]] const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept;

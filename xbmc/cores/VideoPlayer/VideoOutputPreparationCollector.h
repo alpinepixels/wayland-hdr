@@ -267,6 +267,24 @@ struct VideoGuiOutputDomainContract
   bool imageDescriptionResourceRequired{false};
 };
 
+enum class VideoGuiTargetFactsDomainResult
+{
+  MATCH,
+  TARGET_FACTS_UNAVAILABLE,
+  TARGET_DOMAIN_MISMATCH,
+};
+
+[[nodiscard]] constexpr VideoGuiTargetFactsDomainResult ClassifyVideoGuiTargetFactsDomain(
+    OutputPreparationAvailability availability,
+    OutputEncoding targetEncoding,
+    OutputEncoding expectedEncoding) noexcept
+{
+  if (availability != OutputPreparationAvailability::AVAILABLE)
+    return VideoGuiTargetFactsDomainResult::TARGET_FACTS_UNAVAILABLE;
+  return targetEncoding == expectedEncoding ? VideoGuiTargetFactsDomainResult::MATCH
+                                            : VideoGuiTargetFactsDomainResult::TARGET_DOMAIN_MISMATCH;
+}
+
 //! Only the exact Gamescope witness can select the WSI-owned PQ preparation
 //! contract. Default calls retain the existing Kodi-owned PQ and native SDR paths.
 //! This semantic distinction grants no swapchain, frame or presentation authority.

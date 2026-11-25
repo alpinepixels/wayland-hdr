@@ -403,6 +403,19 @@ public:
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
   [[nodiscard]] bool ValidateVideoPresentationWorkTicket(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
+  // Reconcile output-preparation facts for one completed candidate output while the exact
+  // candidate frame remains current. This publishes preparation only; it does not grant
+  // presentation or physical-output authority.
+  [[nodiscard]] bool CollectCompletedCandidateOutputPreparation(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const KODI::VIDEO::CandidateFrameExecutionAuthorization& candidateAuthorization,
+      const KODI::VIDEO::VideoPresentationOutputIdentity& completedOutput);
+  // Candidate-only collection from the runtime's exact retained input and completed PQ output.
+  // This does not qualify the scheduler's CURRENT frame or publish ACTIVE target facts.
+  [[nodiscard]] bool CollectRetainedCompletedCandidateOutputPreparation(
+      const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease& inputRetention,
+      const KODI::VIDEO::VideoPresentationOutputIdentity& completedOutput,
+      KODI::VIDEO::VideoRenderTargetPreparationPublication target);
   // Read-only source-bound geometry for authentic queued work. Acquisition
   // neither advances scheduler state nor creates output/presentation authority.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
@@ -414,13 +427,32 @@ public:
   GetVideoPresentationOutputDisposition(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const KODI::VIDEO::VideoPresentationOutputIdentity& output) const;
+  //! Pin one exact, currently eligible completed output for a VIDEO_GUI first-presentation
+  //! transaction. This retains authorization only; the output object continues to own its GPU
+  //! target lease.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationOutputRetentionLease>
+  RetainVideoPresentationOutput(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+      const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease*
+          candidateInputRetentionLease = nullptr);
+  // Retain one exact current VIDEO_GUI candidate source slot while its candidate-owned producer
+  // and composition work completes. The lease preserves source lifetime only; it grants no
+  // scheduler eligibility, output permit or presentation authority.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationCandidateInputRetentionLease>
+  RetainCandidateVideoInput(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const KODI::VIDEO::CandidateFrameExecutionAuthorization& authorization);
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationPermit>
   ReserveVideoPresentationPermit(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const KODI::VIDEO::VideoPresentationOutputIdentity& output,
-      uint64_t feedbackId);
+      uint64_t feedbackId,
+      const KODI::VIDEO::VideoPresentationOutputRetentionLease* retentionLease = nullptr);
   [[nodiscard]] bool BeginVideoPresentationIssue(
       const KODI::VIDEO::VideoPresentationPermit& permit);
+  [[nodiscard]] bool ValidateVideoPresentationPermitForIssue(
+      const KODI::VIDEO::VideoPresentationPermit& permit) const;
   [[nodiscard]] bool CancelVideoPresentationPermit(
       const KODI::VIDEO::VideoPresentationPermit& permit) noexcept;
   void FinishVideoPresentationIssue(
@@ -534,6 +566,9 @@ public:
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus CancelVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
+  [[nodiscard]] bool CancelUnsubmittedPqVideoGuiCandidate(
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity) noexcept;
   [[nodiscard]] std::vector<KODI::VIDEO::OutputOwnerResourceBinding>
   GetVulkanOutputOwnerBindings(KODI::VIDEO::OutputTransitionCorrelation correlation) const;
   [[nodiscard]] std::vector<KODI::VIDEO::OutputOwnerResourceBinding>
@@ -978,12 +1013,19 @@ protected:
   uint64_t m_videoPresentationPermitAuthorityGeneration{1}; // m_presentlock
   uint64_t m_nextVideoPresentationPermitIdentity{}; // m_presentlock
   uint64_t m_nextVideoPermitDiagnosticRequest{}; // m_presentlock; trace correlation only
+  uint64_t m_nextVideoPresentationOutputRetentionLeaseIdentity{}; // m_presentlock
+  uint64_t m_nextCandidateVideoInputRetentionLeaseIdentity{}; // m_presentlock
+  std::unordered_map<
+      uint64_t,
+      std::weak_ptr<KODI::VIDEO::VideoPresentationOutputRetentionLeaseToken>>
+      m_videoPresentationOutputRetentionLeases; // m_presentlock; output owns token lifetime
   struct VideoPresentationPermitRecord
   {
     KODI::VIDEO::VideoPresentationPermit permit;
     KODI::VIDEO::VideoPresentationPermitState state{
         KODI::VIDEO::VideoPresentationPermitState::RESERVED};
     KODI::VIDEO::VideoPresentationNativeAttemptIdentity nativeAttempt;
+    std::shared_ptr<KODI::VIDEO::VideoPresentationOutputRetentionLeaseToken> retentionLease;
   };
   std::unordered_map<uint64_t, VideoPresentationPermitRecord> m_videoPresentationPermits;
   // Last exact work ticket whose native issue crossed the accepted boundary. This is distinct
@@ -1425,6 +1467,8 @@ protected:
     uint64_t progressSequence{0};
     RendererReleaseStatus lastReleaseStatus{RendererReleaseStatus::PENDING};
     bool hasReleaseStatus{false};
+    std::weak_ptr<KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseToken>
+        candidateInputRetentionLease;
   };
 
   struct RenderManagerPhysicalSlotDiagnostic
@@ -1645,6 +1689,8 @@ protected:
       const OwnershipValidationResult& views);
   bool ReleaseRetiringFrame(const PresentationFrame& frame,
                             const char* source = "unspecified");
+  [[nodiscard]] bool HasCurrentCandidateInputRetentionLeaseLocked(
+      const PresentationFrame& frame) const;
   bool RetirePresentationFrame(const PresentationFrame& frame,
                                RendererRetirementReason reason);
 
@@ -1666,8 +1712,13 @@ protected:
   void InvalidateBackendHandle(const RenderFrameHandle& handle);
   void InvalidateAllBackendHandles();
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
-  BuildCurrentOutputAuthorizationCommandLocked(const PresentationFrame& frame,
-                                               uint64_t timelineGeneration) const;
+  BuildCurrentOutputAuthorizationCommandLocked(
+      const PresentationFrame& frame,
+      uint64_t timelineGeneration,
+      const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease* retainedInput = nullptr)
+      const;
+  [[nodiscard]] const PresentationFrame* GetRetainedCandidateFrameLocked(
+      const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease& inputRetention) const;
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
   BuildCanonicalIdleSdrSuccessorCommandLocked() const;
   void ProcessSurfaceReplacement();

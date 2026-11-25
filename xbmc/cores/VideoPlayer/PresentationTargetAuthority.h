@@ -50,6 +50,12 @@ public:
   [[nodiscard]] PresentationTargetCoordinatorResult SupersedeUnpresentedActivation(
       const PresentationTargetActivationTicket& ticket,
       const PresentationTargetIdentity& successorIdentity);
+  //! Supersede only an unsubmitted geometry replacement. The exact ACTIVE predecessor remains
+  //! current while the obsolete PREPARING drawable is terminalized and its replacement begins.
+  [[nodiscard]] PresentationTargetCoordinatorResult
+  SupersedeUnpresentedGeometryReplacementActivation(
+      const PresentationTargetActivationTicket& ticket,
+      const PresentationTargetIdentity& successorIdentity);
   [[nodiscard]] PresentationTargetCoordinatorResult InvalidateActive(
       PresentationTargetGeneration generation);
   [[nodiscard]] PresentationTargetCoordinatorResult BeginRetirement(
@@ -60,6 +66,13 @@ public:
   //! admission while its PREPARING successor holds the activation ticket. This is not physical
   //! promotion: CommitActivation remains separately gated by exact PRESENTED feedback.
   [[nodiscard]] PresentationTargetCoordinatorResult CloseActiveUseAdmissionForGuiSdrSuccessor(
+      const PresentationTargetActivationTicket& ticket,
+      const PresentationTargetIdentity& predecessorIdentity);
+  //! GUI_ONLY SDR geometry replacement may close admission on the exact ACTIVE predecessor
+  //! while its drawable-only PREPARING successor holds the activation ticket. Physical
+  //! promotion remains gated by the successor's exact PRESENTED feedback.
+  [[nodiscard]] PresentationTargetCoordinatorResult
+  CloseActiveUseAdmissionForGuiSdrGeometrySuccessor(
       const PresentationTargetActivationTicket& ticket,
       const PresentationTargetIdentity& predecessorIdentity);
   [[nodiscard]] PresentationTargetCoordinatorResult MarkTerminal(

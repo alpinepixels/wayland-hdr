@@ -48,6 +48,28 @@ public:
       return WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK;
     if (m_forcedResult != WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
       return m_forcedResult;
+    if (m_executeInline)
+    {
+      m_onOwnerThread = true;
+      try
+      {
+        task.execute();
+      }
+      catch (...)
+      {
+        try
+        {
+          task.reconcile();
+        }
+        catch (...)
+        {
+        }
+      }
+      if (task.ownerCompletionWake)
+        task.ownerCompletionWake();
+      m_onOwnerThread = false;
+      return WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED;
+    }
     m_work.emplace_back(std::move(task));
     return WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED;
   }
@@ -81,6 +103,8 @@ public:
       {
       }
     }
+    if (task.ownerCompletionWake)
+      task.ownerCompletionWake();
     m_onOwnerThread = false;
   }
 
@@ -89,6 +113,8 @@ public:
     m_forcedResult = result;
   }
 
+  void SetExecuteInline(bool executeInline) { m_executeInline = executeInline; }
+
   [[nodiscard]] bool IsOnOwnerThread() const { return m_onOwnerThread; }
   [[nodiscard]] size_t Pending() const { return m_work.size(); }
 
@@ -96,6 +122,7 @@ private:
   std::vector<WaylandImageDescriptionOwnerTask> m_work;
   WaylandImageDescriptionOwnerTaskEnqueueResult m_forcedResult{
       WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED};
+  bool m_executeInline{false};
   bool m_onOwnerThread{false};
 };
 
@@ -420,6 +447,119 @@ public:
         new CColorManager(connection, CColorManager::TestHarnessTag{}));
   }
 
+  static bool PromoteReadyGuiParticipantAfterPresented(
+      CColorManager& manager,
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+  {
+    using namespace KODI::VIDEO;
+    auto& coordinator = *manager.m_activeOutputTransactionCoordinator;
+    if (!command.IsTransportValid() || !command.preparation || !command.guiPreparation)
+      return false;
+    auto physicalPreparation = HdrPreparationCommand(command);
+    physicalPreparation.parameters.encoding = command.preparation->metadata.encoding;
+    physicalPreparation.parameters.primaries = command.preparation->metadata.primaries;
+    physicalPreparation.parameters.transfer = command.preparation->metadata.transfer;
+    physicalPreparation.parameters.range = command.preparation->metadata.range;
+    if (!physicalPreparation.IsValid())
+      return false;
+
+    const auto pending = coordinator.GetPendingOutputSuccessor();
+    const auto guiBefore = coordinator.GetGuiParticipantSnapshot();
+    if (!pending || pending->command.mailboxGeneration != command.mailboxGeneration ||
+        pending->command.qualificationGeneration != command.qualificationGeneration ||
+        !SameActivationAuthorization(pending->command.authorization, command.authorization) ||
+        !guiBefore || !guiBefore->ready ||
+        !SameGuiCompositePreparationRequest(guiBefore->ready->request,
+                                            *command.guiPreparation) ||
+        !guiBefore->ready->resource.IsValid())
+      return false;
+
+    // The Vulkan joined path already exercised native submission and matching PRESENTED feedback
+    // for this exact authorization. Complete the ColorManager's own production coordinator
+    // promotion with its actual READY GUI candidate, as the Wayland activation owner does; do
+    // not manufacture GUI ACTIVE snapshot state or bypass the coordinator's promotion lease.
+    auto executor = std::make_shared<CFakeOwnerExecutor>();
+    executor->SetExecuteInline(true);
+    CFakePreparationBackend backend{*executor};
+    CWaylandImageDescriptionPreparationFactory factory{backend, executor};
+    WaylandImageDescriptionPreparationRequest preparationRequest;
+    preparationRequest.bindingGeneration = 501;
+    preparationRequest.surfaceLifetimeToken = 301;
+    preparationRequest.outputCommandMailboxGeneration =
+        physicalPreparation.outputCommandMailboxGeneration;
+    preparationRequest.transitionGeneration = physicalPreparation.transitionGeneration;
+    preparationRequest.rendererGeneration = command.authorization.rendererGeneration;
+    preparationRequest.displayGeneration = command.authorization.displayGeneration;
+    preparationRequest.settingsGeneration = command.authorization.settingsGeneration;
+    preparationRequest.revocationGeneration =
+        physicalPreparation.collectorQualificationGeneration;
+    preparationRequest.parameters = physicalPreparation.parameters;
+    preparationRequest.qualification = {physicalPreparation.requestGeneration,
+                                        physicalPreparation.collectorQualificationGeneration};
+    if (!preparationRequest.IsValid())
+      return false;
+
+    const auto created = factory.Create(preparationRequest);
+    if (!created.IsCreated())
+      return false;
+    const auto prepared = created.preparation;
+    if (backend.callbacks.empty() ||
+        backend.callbacks.back().Ready() != WaylandImageDescriptionCallbackResult::ACCEPTED ||
+        prepared->RequestAttachment() != WaylandImageDescriptionAttachmentResult::ACCEPTED)
+      return false;
+
+    const auto preparedSnapshot = prepared->GetSnapshot();
+    if (preparedSnapshot.state != WaylandImageDescriptionPreparationState::READY ||
+        !coordinator.RecordReadyPhysicalPreparation(physicalPreparation,
+                                                    preparedSnapshot.preparedResourceGeneration))
+      return false;
+
+    WaylandActivationReceiverQualification qualification =
+        Qualification(preparedSnapshot.preparedResourceGeneration);
+    qualification.surfaceMailboxRequestGeneration = command.mailboxGeneration;
+    qualification.imageDescriptionMailboxRequestGeneration =
+        physicalPreparation.requestGeneration;
+    qualification.surfaceLifetimeToken = preparationRequest.surfaceLifetimeToken;
+    qualification.outputLifetimeGeneration = 401;
+    qualification.bindingGeneration = preparationRequest.bindingGeneration;
+    qualification.authorization = command.authorization;
+
+    const auto candidate = ActiveSnapshot(qualification);
+    if (!coordinator.QualifyCandidate(
+            qualification, WaylandActivationReceiverStatus::READY,
+            physicalPreparation.transitionGeneration, command.mailboxGeneration))
+      return false;
+    WaylandActiveOutputPromotionLease lease;
+    if (coordinator.ReservePromotion(candidate, qualification, lease) !=
+        WaylandActiveOutputPromotionStatus::RESERVED)
+      return false;
+    auto transfer = prepared->TransferReadyForPromotion(preparedSnapshot);
+    if (!transfer.IsTransferred() || !transfer.handle ||
+        coordinator.PublishProvisional(lease, *transfer.handle) !=
+            WaylandActiveOutputPromotionStatus::PUBLISHED)
+      return false;
+
+    GuiCompositePromotionLease guiLease;
+    const auto guiStatus = coordinator.QualifyReadyGuiPromotion(lease, guiLease);
+    if (guiStatus != GuiCompositeParticipantStatus::QUALIFIED &&
+        guiStatus != GuiCompositeParticipantStatus::DUPLICATE)
+      return false;
+    const auto committed = coordinator.CommitPromotion(
+        candidate, qualification, WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS,
+        &guiLease);
+    if (committed.status != WaylandActiveOutputPromotionStatus::COMMITTED)
+      return false;
+
+    const auto active = coordinator.GetSnapshot();
+    const auto guiAfter = coordinator.GetGuiParticipantSnapshot();
+    return active && SameActivationAuthorization(active->identity.authorization,
+                                                  command.authorization) &&
+           guiAfter && guiAfter->active && guiAfter->activePhysicalResourceAvailable &&
+           guiAfter->active->resource == guiBefore->ready->resource &&
+           SameGuiCompositePreparationRequest(guiAfter->active->request,
+                                              *command.guiPreparation);
+  }
+
   static uint64_t InstallIssuedReservation(
       CColorManager& manager,
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
@@ -484,6 +624,18 @@ public:
     return manager.m_activationMutationTicketTracker->GetSnapshot(ticketId);
   }
 };
+
+std::unique_ptr<CColorManager> CreateColorManagerTestHarness(CConnection& connection)
+{
+  return CColorManagerTestAccess::Create(connection);
+}
+
+bool PromoteColorManagerReadyGuiParticipantAfterPresentedForTesting(
+    CColorManager& manager,
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
+{
+  return CColorManagerTestAccess::PromoteReadyGuiParticipantAfterPresented(manager, command);
+}
 
 namespace
 {
@@ -707,13 +859,25 @@ TEST(TestWaylandImageDescriptionPreparation, ReadyAttachmentQueuesAndExecutesOnO
   const auto preparation = Create(factory, *executor);
 
   ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
-  EXPECT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  unsigned int completionCount{};
+  bool completionObservedMarshalled{};
+  EXPECT_EQ(preparation->RequestAttachment([&] {
+              ++completionCount;
+              completionObservedMarshalled =
+                  preparation->CandidateAttachmentState() ==
+                  WaylandCandidateImageDescriptionAttachmentState::MARSHALLED;
+            }),
+            WaylandImageDescriptionAttachmentResult::ACCEPTED);
   EXPECT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::DUPLICATE);
   EXPECT_EQ(backend.facts[0]->attachCount, 0U);
+  EXPECT_EQ(completionCount, 0U) << "owner completion must not run before task dispatch";
 
   executor->Drain();
   EXPECT_EQ(backend.facts[0]->attachCount, 1U);
   EXPECT_FALSE(backend.facts[0]->attachedOffOwnerThread);
+  EXPECT_EQ(completionCount, 1U);
+  EXPECT_TRUE(completionObservedMarshalled)
+      << "owner completion must observe the publication made by the attachment task";
   EXPECT_EQ(preparation->RequestAttachment(), WaylandImageDescriptionAttachmentResult::DUPLICATE);
 }
 
@@ -884,6 +1048,130 @@ TEST(TestWaylandImageDescriptionPreparation,
   const auto active = coordinator.GetSnapshot();
   ASSERT_TRUE(active && active->committedEncoding);
   EXPECT_EQ(*active->committedEncoding, OutputSurfaceEncoding::PQ);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     EquivalentActiveGuiResourceRequalificationUsesCoordinatorOwnedResource)
+{
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CFakePreparationBackend backend(*executor);
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  CWaylandActiveOutputTransactionCoordinator coordinator;
+
+  // Establish a genuine ACTIVE image-description output and GUI participant resource through
+  // the same coordinator APIs used by production promotion.
+  auto firstPreparation = Create(factory, *executor);
+  ASSERT_EQ(backend.callbacks[0].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  auto firstQualification = Qualification(firstPreparation->GetSnapshot().preparedResourceGeneration);
+  auto firstCommand = HdrCommand(firstQualification.authorization, 31, 7);
+  firstCommand.guiPreparation = GuiRequest(firstQualification.authorization);
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(firstCommand, true),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  const auto firstGui = *firstCommand.guiPreparation;
+  ASSERT_EQ(coordinator.ReportGuiCandidatePreparation(
+                firstGui, KODI::VIDEO::GuiCompositeBackendPreparationResult::READY,
+                KODI::VIDEO::GuiCompositeResourceIdentity{71}),
+            KODI::VIDEO::GuiCompositeParticipantStatus::READY);
+
+  const auto firstLease = Reserve(coordinator, firstQualification);
+  auto firstTransfer = firstPreparation->TransferReadyForPromotion(
+      firstPreparation->GetSnapshot());
+  ASSERT_TRUE(firstTransfer.IsTransferred());
+  ASSERT_EQ(coordinator.PublishProvisional(firstLease, *firstTransfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  KODI::VIDEO::GuiCompositePromotionLease firstGuiLease;
+  ASSERT_EQ(coordinator.QualifyReadyGuiPromotion(firstLease, firstGuiLease),
+            KODI::VIDEO::GuiCompositeParticipantStatus::QUALIFIED);
+  ASSERT_EQ(coordinator.CommitPromotion(
+                ActiveSnapshot(firstQualification), firstQualification,
+                WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS, &firstGuiLease)
+                .status,
+            WaylandActiveOutputPromotionStatus::COMMITTED);
+
+  const auto activeBefore = coordinator.GetSnapshot();
+  ASSERT_TRUE(activeBefore);
+  const auto guiBefore = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(guiBefore);
+  ASSERT_TRUE(guiBefore->active);
+  ASSERT_TRUE(guiBefore->activePhysicalResourceAvailable);
+  const auto retainedGuiResource = guiBefore->active->resource;
+
+  // A drawable successor changes exact frame authority while preserving all physical GUI
+  // preparation facts. Admission requalifies the active resource; a second request mirrors the
+  // production adapter's explicit coordinator request after the output command is published.
+  auto successorAuthorization = firstQualification.authorization;
+  ++successorAuthorization.identity.sequence;
+  ++successorAuthorization.handle.generation;
+  const auto successorRequest = GuiRequest(successorAuthorization);
+  auto successorCommand = HdrCommand(successorAuthorization, 32, 8);
+  successorCommand.guiPreparation = successorRequest;
+  ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(successorCommand, true),
+            WaylandPendingOutputSuccessorStatus::ACCEPTED);
+  ASSERT_EQ(coordinator.RequestGuiCandidate(successorRequest),
+            KODI::VIDEO::GuiCompositeParticipantStatus::REQUALIFIED);
+
+  const auto requalified = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(requalified);
+  EXPECT_TRUE(requalified->activePhysicalResourceAvailable);
+  EXPECT_EQ(requalified->active->resource, retainedGuiResource);
+  ASSERT_TRUE(requalified->requalifying);
+  EXPECT_TRUE(KODI::VIDEO::SameGuiCompositePreparationRequest(
+      *requalified->requalifying, successorRequest));
+  EXPECT_TRUE(KODI::VIDEO::IsExactReusableActiveGuiCompositeRequalification(
+      *requalified, successorRequest));
+
+  // This is the observed A16 failure: no PREPARING resource exists, so READY reporting is
+  // correctly stale. The caller must recognize the exact reusable ACTIVE resource instead.
+  EXPECT_EQ(coordinator.ReportGuiCandidatePreparation(
+                successorRequest, KODI::VIDEO::GuiCompositeBackendPreparationResult::READY,
+                KODI::VIDEO::GuiCompositeResourceIdentity{72}),
+            KODI::VIDEO::GuiCompositeParticipantStatus::STALE);
+  auto staleLogicalRequest = successorRequest;
+  ++staleLogicalRequest.authorization.identity.sequence;
+  EXPECT_FALSE(KODI::VIDEO::IsExactReusableActiveGuiCompositeRequalification(
+      *requalified, staleLogicalRequest));
+  auto changedEnvironment = successorRequest;
+  ++changedEnvironment.environment.settingsGeneration;
+  EXPECT_FALSE(KODI::VIDEO::IsExactReusableActiveGuiCompositeRequalification(
+      *requalified, changedEnvironment));
+  EXPECT_TRUE(KODI::VIDEO::IsExactReusableActiveGuiCompositeRequalification(
+      *requalified, successorRequest));
+
+  // Physical output authority remains at the predecessor until the independently qualified
+  // successor is committed. That commit consumes the exact GUI requalification and leaves the
+  // single equivalent GUI resource active; no replacement resource is fabricated.
+  auto secondPreparation = Create(factory, *executor, Request(21, 22, 23, 24));
+  ASSERT_EQ(backend.callbacks[1].Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+  auto secondQualification = Qualification(secondPreparation->GetSnapshot().preparedResourceGeneration);
+  secondQualification.authorization = successorAuthorization;
+  const auto secondLease = Reserve(coordinator, secondQualification);
+  auto secondTransfer = secondPreparation->TransferReadyForPromotion(
+      secondPreparation->GetSnapshot());
+  ASSERT_TRUE(secondTransfer.IsTransferred());
+  ASSERT_EQ(coordinator.PublishProvisional(secondLease, *secondTransfer.handle),
+            WaylandActiveOutputPromotionStatus::PUBLISHED);
+  EXPECT_TRUE(SameWaylandAuthoritativeActiveOutputIdentity(
+      coordinator.GetSnapshot()->identity, activeBefore->identity));
+  const auto committed = coordinator.CommitPromotion(
+      ActiveSnapshot(secondQualification), secondQualification,
+      WaylandActivationMutationOutcome::AUTHORITATIVE_SUCCESS);
+  EXPECT_EQ(committed.status, WaylandActiveOutputPromotionStatus::COMMITTED);
+  EXPECT_TRUE(committed.retirementAttemptRequired);
+
+  const auto activeAfter = coordinator.GetSnapshot();
+  ASSERT_TRUE(activeAfter);
+  EXPECT_TRUE(SameActivationAuthorization(activeAfter->identity.authorization,
+                                         successorAuthorization));
+  const auto guiAfter = coordinator.GetGuiParticipantSnapshot();
+  ASSERT_TRUE(guiAfter);
+  ASSERT_TRUE(guiAfter->active);
+  EXPECT_EQ(guiAfter->active->resource, retainedGuiResource);
+  EXPECT_TRUE(KODI::VIDEO::SameGuiCompositePreparationRequest(
+      guiAfter->active->request, successorRequest));
+  EXPECT_FALSE(guiAfter->requalifying);
+
+  static_cast<void>(coordinator.RetryPendingRetirements());
+  executor->Drain();
 }
 
 TEST(TestWaylandImageDescriptionPreparation,

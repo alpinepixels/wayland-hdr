@@ -12,6 +12,10 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace TEST
+{
+class VulkanSdrWaylandPresentationCoordinatorTestAccess;
+}
 
 enum class VulkanSdrWaylandPresentationResult
 {
@@ -183,6 +187,11 @@ public:
   {
     return m_executor != nullptr;
   }
+  //! True only after the executor has acquired the exact publication read lease.
+  [[nodiscard]] bool HasSourceReadLease() const noexcept
+  {
+    return m_executor && m_executor->HasSourceReadLease();
+  }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
     m_commandOrigin = origin;
@@ -191,6 +200,7 @@ public:
   }
 
 private:
+  friend class TEST::VulkanSdrWaylandPresentationCoordinatorTestAccess;
   [[nodiscard]] bool ValidateRequest(const VulkanSdrWaylandPresentationRequest& request,
                                      VulkanSdrPresentationBlocker& blocker) const noexcept;
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt MakeReceipt(

@@ -781,6 +781,20 @@ public:
     return m_guiParticipant.QualifyPromotion(*ready, outputLease.identity.authorization, guiLease);
   }
 
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus
+  AdoptPresentedNativeGuiReplacement(
+      const KODI::VIDEO::GuiCompositeParticipantCandidate& successor,
+      const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+      bool publish)
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_closed
+               ? KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED
+               : m_guiParticipant.AdoptPresentedNativeReplacement(
+                     successor, predecessor, predecessorTarget, publish);
+  }
+
   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
   GetGuiParticipantSnapshot() const
   {

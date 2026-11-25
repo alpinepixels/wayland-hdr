@@ -434,6 +434,23 @@ public:
   [[nodiscard]] bool RevokeUnsubmittedPresentationForSupersededTarget(
       const KODI::VIDEO::PresentationTargetGeneration& generation,
       const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept;
+  [[nodiscard]] bool CanRevokeUnsubmittedPresentationForSupersededTarget(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept;
+  [[nodiscard]] VulkanPqDiscardedPresentationRetirementStatus
+  ProgressDiscardedPqPresentationForGeometrySupersession(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity,
+      const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+      const KODI::VIDEO::VideoPresentationWorkTicket& workTicket,
+      KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity retentionLease) noexcept;
+  [[nodiscard]] bool WasUnsubmittedPresentationRevokedFor(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity) const noexcept
+  {
+    return m_unsubmittedPresentationRevoked && m_supersededTargetGeneration == generation &&
+           m_supersededTargetIdentity == identity;
+  }
   [[nodiscard]] bool ProgressQuiesce() noexcept;
   [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForFinalShutdownPresentationRelease() noexcept;
   [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept
@@ -981,18 +998,43 @@ public:
                                                bool executionPublished) const noexcept;
   [[nodiscard]] bool RequiresCandidateVideoExecution() const noexcept
   {
-    return m_state == VulkanRuntimeState::PREPARING && m_nativeReady && m_native.video &&
-           m_outputPolicy &&
+    const bool candidateState =
+        m_state == VulkanRuntimeState::PREPARING ||
+        (m_state == VulkanRuntimeState::READY && m_candidateFirstVideoFrame.has_value());
+    const bool realizedSdrOutputPath =
+        m_state == VulkanRuntimeState::READY && m_realizationGeneration != 0 &&
+        m_native.wayland && m_native.wayland->Target().IsReady() && m_native.presentation;
+    return candidateState && m_nativeReady && m_native.video && m_outputPolicy &&
            ((m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
              m_native.pqOutput && m_native.pqPresentation) ||
             (m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-             HasQualifiedPrePresentationSdrVideoOutput()));
+             (HasQualifiedPrePresentationSdrVideoOutput() ||
+              (m_candidateFirstVideoFrame && realizedSdrOutputPath))));
+  }
+  // Retain only the first input of an unfinished candidate transaction.
+  // An armed or physically active runtime must not acquire a second
+  // source-lifetime pin after the first output has been retained.
+  [[nodiscard]] bool NeedsCandidateFirstVideoInputRetention() const noexcept
+  {
+    return RequiresCandidateVideoExecution() &&
+           !m_candidateFirstVideoOutputRetained &&
+           !m_candidateFirstVideoFrame;
   }
   void ProgressCandidateVideoExecution() noexcept;
   [[nodiscard]] bool HasCompletedPqOutputForPresentation() const noexcept;
   [[nodiscard]] bool HasCompletedVideoPqOutputForPresentation() const noexcept;
   [[nodiscard]] bool HasCompletedSdrOutputForPresentation() const noexcept;
   [[nodiscard]] bool HasCompletedVideoSdrOutputForPresentation() const noexcept;
+  [[nodiscard]] const VulkanCompletedSdrOutput* CompletedVideoSdrOutputForPresentation() const noexcept;
+  //! The candidate's exact first realized SDR output. The read lease pins the original
+  //! publication so activation sealing cannot drift to a later completed output.
+  [[nodiscard]] const VulkanCompletedSdrOutput* CandidateFirstVideoSdrOutput() const noexcept
+  {
+    return m_candidateFirstVideoSdrOutputReadLease &&
+                   m_candidateFirstVideoSdrOutputReadLease->IsValid()
+               ? m_candidateFirstVideoSdrOutput
+               : nullptr;
+  }
 
   void SetCallbacks(Callbacks callbacks) noexcept { m_callbacks = callbacks; }
   [[nodiscard]] bool MarkReady(VulkanRuntimeCapabilities capabilities) noexcept;
@@ -1013,6 +1055,19 @@ public:
   [[nodiscard]] bool SetPresentedVideoFrame(
       bool videoExpected,
       std::optional<VulkanRuntimeFrameInput::VideoFrame> videoFrame) noexcept;
+  [[nodiscard]] const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease*
+  CandidateFirstVideoInputRetentionLease() const noexcept
+  {
+    return m_candidateFirstVideoFrame && m_candidateFirstVideoFrame->candidateInputRetentionLease
+               ? &*m_candidateFirstVideoFrame->candidateInputRetentionLease
+               : nullptr;
+  }
+  [[nodiscard]] bool ReleaseCandidateFirstVideoInputRetentionLease(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseIdentity identity) noexcept;
+  //! Preserve the first candidate VIDEO_GUI input/output pair until its completed output has
+  //! moved into candidate-owned presentation storage.
+  void RetainCandidateFirstVideoOutput() noexcept;
   void SetVideoPresentationOutputDisposition(
       std::optional<KODI::VIDEO::VideoPresentationOutputDisposition> disposition) noexcept
   {
@@ -1077,6 +1132,7 @@ public:
   [[nodiscard]] bool FinishRetire() noexcept;
 
 private:
+  void ReleaseCandidateFirstVideoSdrOutputPin() noexcept;
   friend class VulkanRuntimeExecutionAuthority;
   friend class VulkanRuntimeGenerationController;
   friend class TEST::VulkanRuntimeBundleTestAccess;
@@ -1248,6 +1304,11 @@ private:
   bool m_videoFrameExpected{};
   bool m_videoDiagnosticModeRecorded{};
   std::optional<VulkanRuntimeFrameInput::VideoFrame> m_presentedVideoFrame;
+  void ReleaseQuiescentCandidateVideoInputRetention() noexcept;
+  std::optional<VulkanRuntimeFrameInput::VideoFrame> m_candidateFirstVideoFrame;
+  bool m_candidateFirstVideoOutputRetained{};
+  std::optional<VulkanCompletedSdrOutputReadLease> m_candidateFirstVideoSdrOutputReadLease;
+  const VulkanCompletedSdrOutput* m_candidateFirstVideoSdrOutput{};
   std::optional<KODI::VIDEO::VideoPresentationOutputDisposition>
       m_videoPresentationOutputDisposition;
   VulkanOutputTransformContract m_outputTransform;

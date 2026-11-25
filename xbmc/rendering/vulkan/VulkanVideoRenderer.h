@@ -8,10 +8,14 @@
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "windowing/RuntimeOutputRequest.h"
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -214,9 +218,26 @@ private:
     uint64_t rendererExecutionGeneration{};
     uint64_t runtimeGeneration{};
     uint64_t producerPublicationGeneration{};
+    // Diagnostic lineage copied from the exact completed target. These fields
+    // do not participate in retirement authority; the identity above remains
+    // the production equality contract.
+    KODI::VIDEO::GuiCompositionColorDomain targetColor;
+    uint64_t producerCompletionValue{};
+    uint64_t producerCompletionGeneration{};
+    uint64_t executionOwner{};
+    uint64_t authorityGeneration{};
+    uint8_t executionRoute{};
 
     [[nodiscard]] bool operator==(
-        const OutputPreparationPublicationIdentity&) const noexcept = default;
+        const OutputPreparationPublicationIdentity& other) const noexcept
+    {
+      return graph == other.graph && executionContext == other.executionContext &&
+             targetGeneration == other.targetGeneration && imageGeneration == other.imageGeneration &&
+             publicationIdentity == other.publicationIdentity && source == other.source &&
+             rendererExecutionGeneration == other.rendererExecutionGeneration &&
+             runtimeGeneration == other.runtimeGeneration &&
+             producerPublicationGeneration == other.producerPublicationGeneration;
+    }
   };
 
   struct FrameExecutionRecord final
@@ -318,9 +339,19 @@ private:
 
   void RetireOutputPreparationTarget() noexcept;
   void RetireOutputPreparationTargetIfCurrent(
-      const OutputPreparationPublicationIdentity& expected) noexcept;
+      const OutputPreparationPublicationIdentity& expected,
+      uint64_t owner,
+      const char* reason,
+      uint8_t reasonCode,
+      std::string_view frameHandle = "none") noexcept;
   void RetireOutputPreparationTargetForFrame(
-      const FrameExecutionRecordPtr& record) noexcept;
+      const FrameExecutionRecordPtr& record,
+      const char* reason,
+      uint8_t reasonCode) noexcept;
+  [[nodiscard]] bool ShouldLogOutputPreparationDiagnostic(uint64_t owner,
+                                                          uint64_t runtimeGeneration,
+                                                          uint8_t stage,
+                                                          uint8_t reason) noexcept;
 
   KODI::VIDEO::VideoRenderTargetPreparationProducerOwner
       m_outputPreparationTargetProducer;
@@ -333,6 +364,18 @@ private:
   mutable std::mutex m_outputPreparationMutex;
   std::optional<OutputPreparationPublicationIdentity>
       m_outputPreparationPublicationIdentity;
+
+  struct OutputPreparationDiagnosticKey
+  {
+    uint64_t owner{};
+    uint64_t runtimeGeneration{};
+    uint8_t stage{};
+    uint8_t reason{};
+    bool valid{};
+  };
+  mutable std::mutex m_outputPreparationDiagnosticMutex;
+  std::array<OutputPreparationDiagnosticKey, 96> m_outputPreparationDiagnosticKeys{};
+  size_t m_outputPreparationDiagnosticKeyCount{};
 
   VulkanRuntimeVideoGraph* m_graph{};
   std::shared_ptr<std::atomic_bool> m_runtimeValid;

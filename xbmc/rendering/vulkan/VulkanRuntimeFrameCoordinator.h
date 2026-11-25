@@ -88,14 +88,17 @@ struct VulkanRuntimeFrameInput
                std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometryIn = std::nullopt,
                std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicketIn = std::nullopt,
                std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperationIn =
-                   std::nullopt)
+                   std::nullopt,
+               std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization>
+                   candidateAuthorizationIn = std::nullopt)
       : source(sourceIn),
         placement(placementIn),
         rendererExecutionGeneration(rendererExecutionGenerationIn),
         runtimeGeneration(runtimeGenerationIn),
         geometry(geometryIn),
         workTicket(std::move(workTicketIn)),
-        fieldOperation(std::move(fieldOperationIn))
+        fieldOperation(std::move(fieldOperationIn)),
+        candidateAuthorization(std::move(candidateAuthorizationIn))
     {
     }
 
@@ -106,6 +109,35 @@ struct VulkanRuntimeFrameInput
     std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometry;
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
     std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation{};
+    // Candidate execution authority travels with the exact admitted first frame while its
+    // preparation completes. This exact RenderManager lease keeps its source slot alive until
+    // the completed candidate output takes over retention; it grants no presentation authority.
+    std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> candidateAuthorization{};
+    std::optional<KODI::VIDEO::VideoPresentationCandidateInputRetentionLease>
+        candidateInputRetentionLease{};
+
+    // Only the terminal runtime retirement path may use this operation.
+    // Release the local lifetime reference, never the execution record.
+    bool ReleaseCandidateInputRetentionForTerminalRuntime(
+        uint64_t owner,
+        uint64_t generation,
+        uint64_t targetGeneration,
+        const KODI::VIDEO::PresentationTargetIdentity& target) noexcept
+    {
+      if (!candidateInputRetentionLease || !workTicket ||
+          !candidateInputRetentionLease->IsValid() ||
+          !candidateInputRetentionLease->WorkTicket() ||
+          *candidateInputRetentionLease->WorkTicket() != *workTicket ||
+          !workTicket->IsValid() || workTicket->source != source ||
+          workTicket->runtimeOwnerIdentity != owner ||
+          workTicket->runtimeGeneration != generation ||
+          workTicket->presentationTargetGeneration != targetGeneration ||
+          workTicket->presentationTargetIdentity != target)
+        return false;
+
+      candidateInputRetentionLease.reset();
+      return true;
+    }
 
     [[nodiscard]] bool IsValid() const noexcept
     {
@@ -127,7 +159,24 @@ struct VulkanRuntimeFrameInput
                workTicket->runtimeGeneration == runtimeGeneration &&
                geometry->targetIdentity == workTicket->presentationTargetIdentity &&
                geometry->targetGeneration.value == workTicket->presentationTargetGeneration &&
-               workTicket->rendererExecutionGeneration == rendererExecutionGeneration));
+               workTicket->rendererExecutionGeneration == rendererExecutionGeneration)) &&
+             (!candidateAuthorization ||
+              (candidateAuthorization->IsValid() && workTicket &&
+               candidateAuthorization->frameIdentity == source &&
+               candidateAuthorization->frameHandle == workTicket->handle &&
+               candidateAuthorization->rendererExecutionGeneration ==
+                   rendererExecutionGeneration &&
+               candidateAuthorization->executionBinding.owner.value ==
+                   workTicket->runtimeOwnerIdentity &&
+               candidateAuthorization->executionBinding.runtimeGeneration == runtimeGeneration &&
+               candidateAuthorization->executionBinding.presentationIdentity ==
+                   workTicket->presentationTargetIdentity &&
+               candidateAuthorization->executionBinding.presentationGeneration.value ==
+                   workTicket->presentationTargetGeneration)) &&
+             (!candidateInputRetentionLease ||
+              (candidateInputRetentionLease->IsValid() && workTicket &&
+               candidateInputRetentionLease->WorkTicket() &&
+               *candidateInputRetentionLease->WorkTicket() == *workTicket));
     }
   };
 
@@ -181,6 +230,8 @@ struct VulkanFirstCandidateSdrBinding
     const KODI::VIDEO::CompositionResourceGeometry& compositionResource,
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket = std::nullopt,
     std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation =
+        std::nullopt,
+    std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> candidateAuthorization =
         std::nullopt) noexcept;
 
 //! Advances the existing graph owners without duplicating device, queue,
@@ -297,6 +348,21 @@ public:
   //! Retire an exact held, unpublished output after caller-proven candidate invalidation.
   [[nodiscard]] bool CancelFirstCandidateGuiOnlySdr(
       const VulkanFirstCandidateSdrBinding& binding) noexcept;
+  //! True only for the exact unread first-candidate publication whose target/runtime has been
+  //! superseded by an authorized geometry-only transition. This is a preflight; it grants no
+  //! presentation authority and does not mutate the publication.
+  [[nodiscard]] bool CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+      const KODI::VIDEO::PhysicalActivationRuntimeIdentity& runtime,
+      uint64_t targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+      const VulkanOutputTargetHandle& output) const noexcept;
+  //! Retire that exact candidate-scoped output after the caller has established native WSI
+  //! release. Returns true only after the candidate publication is gone.
+  [[nodiscard]] bool CancelFirstCandidateGuiOnlySdrForSupersededTarget(
+      const KODI::VIDEO::PhysicalActivationRuntimeIdentity& runtime,
+      uint64_t targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+      const VulkanOutputTargetHandle& output) noexcept;
   //! Candidate-scoped publication used only by the exact first-present route. This is not
   //! generic output visibility or presentation authority; the binding must match exactly.
   [[nodiscard]] VulkanCompletedSdrOutputPublication* FirstCandidateSdrPublication(
@@ -345,6 +411,18 @@ public:
       noexcept;
   [[nodiscard]] bool AdoptPreparedVideoGui(
       CRenderManager& renderManager, const VulkanRuntimeFrameInput& selectedInput) noexcept;
+  //! Drop only the matching source-lifetime pin after the completed candidate output owns its
+  //! exact presentation retention lease.
+  [[nodiscard]] bool ReleaseCandidateVideoInputRetentionLease(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseIdentity identity) noexcept;
+  // Called only after the owning runtime has fully quiesced.
+  bool ReleaseTerminalCandidateVideoInputRetention(
+      uint64_t owner,
+      uint64_t generation,
+      uint64_t targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& target) noexcept;
+
   [[nodiscard]] bool HasPreparedVideoGuiOutput() const noexcept;
   [[nodiscard]] const VulkanCompletedCompositionTarget* PreparedVideoGuiOutput() const noexcept
   {

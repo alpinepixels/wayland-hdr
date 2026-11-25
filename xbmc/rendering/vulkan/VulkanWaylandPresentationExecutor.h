@@ -114,6 +114,7 @@ public:
            m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
            m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED;
   }
+  [[nodiscard]] bool HasSourceReadLease() const noexcept { return m_read.IsValid(); }
   [[nodiscard]] VulkanWaylandPresentationStatus Status() const noexcept { return m_state; }
   [[nodiscard]] uint64_t DiagnosticOpportunityIdentity() const noexcept
   {

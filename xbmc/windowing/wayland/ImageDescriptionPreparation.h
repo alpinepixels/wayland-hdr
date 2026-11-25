@@ -212,6 +212,8 @@ struct WaylandImageDescriptionOwnerTask
   std::function<void()> reconcile;
   // Numeric WaylandOwnerTaskPurpose; carried only for forensic attribution.
   uint8_t diagnosticPurpose{};
+  // Optional application-owner wake after the owner-thread operation publishes its result.
+  std::function<void()> ownerCompletionWake{};
 };
 
 enum class WaylandCandidateImageDescriptionAttachmentExecutionResult
@@ -515,7 +517,8 @@ public:
   GetPhysicalCompletionRecord() const;
   [[nodiscard]] WaylandCandidateImageDescriptionAttachmentState
   CandidateAttachmentState() const;
-  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment();
+  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment(
+      std::function<void()> ownerCompletionWake = {});
   // expected carries the immutable creation-time identity captured by the retained protocol
   // object. READY is validated from this preparation's current authoritative state because an
   // attachment handler legitimately runs with its captured snapshot still marked PREPARING.
@@ -624,7 +627,8 @@ public:
   ~CWaylandCandidateImageDescriptionOwner();
 
   [[nodiscard]] WaylandCandidateImageDescriptionSnapshot GetSnapshot() const;
-  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment();
+  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment(
+      std::function<void()> ownerCompletionWake = {});
   [[nodiscard]] bool IsCurrent(
       KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
       uint64_t runtimeGeneration,

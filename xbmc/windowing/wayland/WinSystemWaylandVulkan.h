@@ -137,6 +137,9 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       const KODI::WINDOWING::RuntimeOutputRequest& request,
       KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;
+  [[nodiscard]] bool IsExactPqGeometryCandidateFrameCurrent(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent) noexcept override;
   void OnRuntimeOutputRequestChanged(
       const KODI::WINDOWING::RuntimeOutputRequest& request) override;
   void OnRuntimeContentRequirementChanged(
@@ -280,6 +283,20 @@ public:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   void CancelCandidatePublication(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  [[nodiscard]] bool CancelUnsubmittedPqVideoGuiGeometryCandidate(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputActivationAuthority& authority,
+      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+      override;
+  [[nodiscard]] bool CompletePqVideoGuiGeometrySupersession(
+      const KODI::VIDEO::PresentationTargetActivationTicket& ticket,
+      const KODI::VIDEO::PresentationTargetInstance& oldCandidate,
+      const KODI::VIDEO::PresentationTargetIdentity& successorIdentity,
+      const std::optional<KODI::VIDEO::OutputTransitionCorrelation>& cancelledCorrelation,
+      const char** rejectionReason = nullptr) noexcept override;
+  void WakeApplicationOwnerForPqVideoGuiGeometrySupersession(
+      KODI::VIDEO::PhysicalActivationRuntimeIdentity candidate,
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;
   [[nodiscard]] std::optional<
       KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket>
   PrepareHostActivation(
@@ -343,6 +360,16 @@ public:
       const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
       noexcept override;
   [[nodiscard]] bool CommitPresentedGuiOnlySdrReplacement(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
+      const KODI::VIDEO::PresentationTargetInstance& predecessorTarget,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& predecessorNative,
+      const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& successorNative,
+      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      noexcept override;
+  [[nodiscard]] bool CommitPresentedGuiOnlyGeometryReplacement(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
@@ -422,6 +449,40 @@ private:
           settlement) noexcept;
 
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
+  [[nodiscard]] static std::optional<
+      KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+  RequalifyNativeSdrVideoPreparationForDrawableSuccessor(
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent,
+      const KODI::VIDEO::PresentationTargetInstance& active,
+      const KODI::VIDEO::PresentationTargetInstance& preparing) noexcept;
+  [[nodiscard]] static std::optional<
+      KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
+  RequalifyPqVideoPreparationForDrawableSuccessor(
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent,
+      const KODI::VIDEO::PresentationTargetInstance& supersededPreparing,
+      const KODI::VIDEO::PresentationTargetInstance& active,
+      const KODI::VIDEO::PresentationTargetInstance& preparing,
+      const KODI::VIDEO::VideoColorPolicySnapshots& policySnapshots,
+      const KODI::RENDERING::VULKAN::VulkanNativeOutputPolicyAuthority& outputPolicyAuthority,
+      const KODI::RENDERING::VULKAN::VulkanNativeOutputPolicySnapshot& outputPolicy,
+      const KODI::VIDEO::OutputEnvironmentSnapshot& outputEnvironment,
+      const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest,
+      bool sourcePreparationCurrent,
+      bool contentRequirementCurrent,
+      bool allowClosedActiveUseAdmission) noexcept;
+  //! Returns nullptr when the exact retained intent was rebound, "NOT_APPLICABLE" when there
+  //! is no active native-SDR drawable successor, or the first failed owner-side gate otherwise.
+  const char* RequalifyNativeSdrVideoPreparationForDrawableSuccessor() noexcept;
+  //! Requalifies only an exact PQ VIDEO_GUI intent bound to the superseded PREPARING target.
+  const char* RequalifyPqVideoPreparationForDrawableSuccessor(
+      const KODI::VIDEO::PresentationTargetCoordinatorSnapshot& previous,
+      const KODI::VIDEO::PresentationTargetCoordinatorSnapshot& current,
+      bool activationTicketProvesClosedPredecessor,
+      const std::optional<KODI::VIDEO::OutputTransitionCorrelation>& cancelledCorrelation)
+      noexcept;
+  // Owner-thread preparation only; grants no render or WSI authority.
+  void ReconcileCompletedCandidateOutput();
+
   void RequalifyPersistentPreparationForPendingEnvironmentSuccessor() noexcept;
   [[nodiscard]] bool IsExactTransferredSurfaceBindingForActiveSuccessor(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& predecessor,
@@ -541,7 +602,9 @@ private:
   };
   [[nodiscard]] OutputPreparationFactsStatus PublishActiveOutputPreparationFacts(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
-      const KODI::VIDEO::PresentationTargetUseCorrelation* presentedGuiSdrPredecessor = nullptr) noexcept;
+      const KODI::VIDEO::PresentationTargetUseCorrelation* presentedGuiSdrPredecessor = nullptr,
+      const KODI::VIDEO::OutputPresentedGuiGeometryPredecessor*
+          presentedGuiGeometryPredecessor = nullptr) noexcept;
   void RetireActiveOutputPreparationFacts(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   [[nodiscard]] std::optional<
@@ -636,6 +699,19 @@ private:
   //! again. Written by the owner thread, read by the Wayland event thread to decide whether a
   //! feedback handoff must wake the owner.
   std::atomic<bool> m_ownerAwaitingPresentationFeedback{false};
+  // The frame callback paces the native target submitted when it was armed. Retain that exact
+  // identity so a genuine drawable replacement can retire only an obsolete callback hint.
+  std::optional<KODI::VIDEO::PresentationTargetInstance> m_frameCallbackPacingTargetIdentity;
+  std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedPreparationObservation>
+      m_pendingArmedCandidateOwnerWake;
+  std::optional<std::array<uint64_t, 12>> m_lastArmedCandidateWakeDispatchFacts;
+  std::optional<std::array<uint64_t, 12>> m_lastArmedCandidateProgressFacts;
+  std::optional<std::array<uint64_t, 12>> m_lastCallbackIndependentFirstPresentationFacts;
+  std::optional<std::array<uint64_t, 12>> m_callbackIndependentFirstPresentationPermit;
+  bool m_lastCallbackIndependentFirstPresentationValidation{};
+  std::optional<std::array<uint64_t, 12>> m_lastCallbackIndependentPresenterFacts;
+  std::optional<std::array<uint64_t, 16>> m_lastFirstCandidatePqReadinessFacts;
+  std::string m_lastFirstCandidatePqReadinessDiagnostic;
   //! Owner thread: the release delay computed by the latest latch-window hold.
   int64_t m_latchWindowReleaseDelayNs{0};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
@@ -696,6 +772,10 @@ private:
   // exact transition and runtime target.
   std::array<uint64_t, 8> m_lastCandidatePublicationDiagnosticKey{};
   bool m_lastCandidatePublicationDiagnosticKeyValid{};
+  // Bounded first-failure state for candidate arming. The key distinguishes a GUI readiness
+  // rejection from a registration attempt that was actually rejected by the output coordinator.
+  std::array<uint64_t, 12> m_lastVideoOutputArmFailureDiagnosticKey{};
+  bool m_lastVideoOutputArmFailureDiagnosticKeyValid{};
   std::optional<KODI::VIDEO::OutputEnvironmentIdentity>
       m_lastOutputEnvironmentDiagnosticIdentity;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
@@ -796,6 +876,9 @@ private:
       m_setCandidatePqAttachmentAuthorityForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
       m_clearCandidatePqAttachmentAuthorityForTesting;
+  std::function<void(uint64_t)> m_applicationCandidateWakeForTesting;
+  std::function<KODI::RENDERING::VULKAN::VulkanRuntimeShutdownWaitStatus()>
+      m_waitForFinalShutdownOwnerTasksForTesting;
   bool m_beginBaseRenderForTesting{};
   CSizeInt m_contextSize;
   bool m_guiCompositeAdmitted{};

@@ -87,7 +87,8 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
     KODI::VIDEO::PixelExtent outputExtent,
     const KODI::VIDEO::CompositionResourceGeometry& compositionResource,
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket,
-    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation) noexcept
+    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation,
+    std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> candidateAuthorization) noexcept
 {
   using namespace KODI::VIDEO;
   if (!publication.IsStructurallyValid() || rendererExecutionGeneration == 0 ||
@@ -119,7 +120,8 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFram
   VulkanRuntimeFrameInput::VideoFrame frame{publication.frame, std::move(*placement),
                                             rendererExecutionGeneration, runtimeGeneration,
                                             *geometry, std::move(workTicket),
-                                            std::move(fieldOperation)};
+                                            std::move(fieldOperation),
+                                            std::move(candidateAuthorization)};
   return frame.IsValid() ? std::optional<VulkanRuntimeFrameInput::VideoFrame>(std::move(frame))
                          : std::nullopt;
 }
@@ -650,6 +652,56 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
       adoptedTicket, m_compositionTarget->view.identity.targetGeneration,
       adoptedGuiContentGeneration);
   return true;
+}
+
+bool VulkanRuntimeFrameCoordinator::ReleaseCandidateVideoInputRetentionLease(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseIdentity identity) noexcept
+{
+  if (!ticket.IsValid() || !identity.IsValid())
+    return false;
+  bool released{};
+  const auto releaseFromInput = [&](VulkanRuntimeFrameInput& input)
+  {
+    if (!input.videoFrame || !input.videoFrame->workTicket ||
+        *input.videoFrame->workTicket != ticket ||
+        !input.videoFrame->candidateInputRetentionLease ||
+        input.videoFrame->candidateInputRetentionLease->Identity() != identity)
+      return;
+    input.videoFrame->candidateInputRetentionLease.reset();
+    released = true;
+  };
+
+  releaseFromInput(m_input);
+  if (m_preparedVideoGui)
+    releaseFromInput(m_preparedVideoGui->input);
+  if (m_sdrOutputFlight)
+    releaseFromInput(m_sdrOutputFlight->input);
+  return released;
+}
+
+bool VulkanRuntimeFrameCoordinator::ReleaseTerminalCandidateVideoInputRetention(
+    uint64_t owner,
+    uint64_t generation,
+    uint64_t targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& target) noexcept
+{
+  bool released{};
+  const auto releaseFromInput = [&](VulkanRuntimeFrameInput& input)
+  {
+    if (input.videoFrame &&
+        input.videoFrame->ReleaseCandidateInputRetentionForTerminalRuntime(
+            owner, generation, targetGeneration, target))
+      released = true;
+  };
+
+  releaseFromInput(m_input);
+  if (m_preparedVideoGui)
+    releaseFromInput(m_preparedVideoGui->input);
+  if (m_sdrOutputFlight)
+    releaseFromInput(m_sdrOutputFlight->input);
+
+  return released;
 }
 
 bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
@@ -1745,6 +1797,84 @@ bool VulkanRuntimeFrameCoordinator::CancelFirstCandidateGuiOnlySdr(
     return true;
   m_firstCandidateSdrCancellationRequested = false;
   return false;
+}
+
+bool VulkanRuntimeFrameCoordinator::CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+    const KODI::VIDEO::PhysicalActivationRuntimeIdentity& runtime,
+    uint64_t targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+    const VulkanOutputTargetHandle& outputHandle) const noexcept
+{
+  const auto* const binding = m_firstCandidateSdrPublishedBinding
+                                  ? &*m_firstCandidateSdrPublishedBinding
+                                  : nullptr;
+  const auto& publication = m_firstCandidateSdrPublication.Current();
+  const bool runtimeValid = runtime.IsValid();
+  const bool targetValid = targetGeneration != 0 && targetIdentity.IsValid();
+  const bool handleValid = outputHandle.IsValid();
+  const bool bindingPresent = binding && m_firstCandidateSdrObservationBinding;
+  const bool bindingConsistent = bindingPresent &&
+                                 *binding == *m_firstCandidateSdrObservationBinding;
+  const bool bindingMatches = binding && binding->IsValid() &&
+                              binding->runtime == runtime &&
+                              binding->target.generation.value == targetGeneration &&
+                              binding->target.identity == targetIdentity;
+  // Candidate output publication and a later composition target are separate owners. In
+  // particular, a GUI refresh can be retained in PENDING while it waits for the candidate's
+  // one-slot output publication to retire. Supersession may retire that exact publication once
+  // it has no readers, while the pending composition remains owned for normal runtime drain.
+  // Never permit this while an SDR output command or held output is still in flight.
+  const bool coordinatorCanRetainIndependentComposition =
+      m_state == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING && m_pendingCompositionTarget &&
+       m_pendingCompositionTarget->IsValid());
+  const bool lifecycleQuiescent = coordinatorCanRetainIndependentComposition &&
+                                  !m_pendingSdrSubmitted && !m_sdrOutputFlight &&
+                                  !m_heldFirstCandidateSdr;
+  const bool outputExact = publication && publication->IsValid() &&
+                           !publication->videoSourceIdentity &&
+                           publication->view.handle == outputHandle;
+  const bool readersDrained = m_firstCandidateSdrPublication.ReaderCount() == 0;
+  const bool canCancel = runtimeValid && targetValid && handleValid && bindingConsistent &&
+                         bindingMatches && !m_firstCandidateSdrCancellationRequested &&
+                         lifecycleQuiescent && outputExact && readersDrained;
+  if (!canCancel)
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGDEBUG,
+        "VULKAN-FIRST-CANDIDATE-SDR-SUPERSESSION result=BLOCKED runtimeValid={} targetValid={} "
+        "handleValid={} bindingPresent={} bindingConsistent={} bindingMatches={} "
+        "cancellationRequested={} coordinatorState={} pendingSdr={} pendingComposition={} "
+        "heldOutput={} publicationPresent={} publicationValid={} publicationVideo={} "
+        "handleMatches={} readers={} requestedOwner={} requestedRuntime={} "
+        "requestedTargetGeneration={}",
+        runtimeValid, targetValid, handleValid, bindingPresent, bindingConsistent,
+        bindingMatches, m_firstCandidateSdrCancellationRequested,
+        static_cast<int>(m_state), m_pendingSdrSubmitted, m_pendingCompositionTarget.has_value(),
+        m_heldFirstCandidateSdr.has_value(), publication.has_value(),
+        publication && publication->IsValid(), publication && publication->videoSourceIdentity,
+        publication && publication->view.handle == outputHandle,
+        m_firstCandidateSdrPublication.ReaderCount(), runtime.owner.value,
+        runtime.runtimeGeneration, targetGeneration);
+  }
+  return canCancel;
+}
+
+bool VulkanRuntimeFrameCoordinator::CancelFirstCandidateGuiOnlySdrForSupersededTarget(
+    const KODI::VIDEO::PhysicalActivationRuntimeIdentity& runtime,
+    uint64_t targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity,
+    const VulkanOutputTargetHandle& outputHandle) noexcept
+{
+  if (!CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+          runtime, targetGeneration, targetIdentity, outputHandle))
+    return false;
+
+  const auto binding = *m_firstCandidateSdrPublishedBinding;
+  if (!CancelFirstCandidateGuiOnlySdr(binding))
+    return false;
+  return !m_firstCandidateSdrPublishedBinding &&
+         !m_firstCandidateSdrPublication.Current();
 }
 
 void VulkanRuntimeFrameCoordinator::ProgressFirstCandidateSdrCancellation() noexcept

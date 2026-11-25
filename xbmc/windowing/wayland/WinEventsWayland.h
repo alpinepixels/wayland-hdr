@@ -217,6 +217,9 @@ struct WaylandOwnerTask
   // is assigned by the owning executor at acceptance and conveys no resource-release authority.
   uint64_t requestIdentity{};
   WaylandOwnerTaskPurpose purpose{WaylandOwnerTaskPurpose::UNKNOWN};
+  // Optional nonblocking notification after execution or reconciliation has published its
+  // terminal observation. It runs on the designated owner thread and grants no authority.
+  std::function<void()> completed{};
 };
 
 struct WaylandOwnerAcceptedRequest

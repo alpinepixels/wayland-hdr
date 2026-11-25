@@ -14,7 +14,11 @@
 #include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <utility>
+
+class CRenderManager;
 
 namespace KODI::VIDEO
 {
@@ -77,6 +81,10 @@ struct VideoPresentationOutputIdentity
   uint64_t runtimeOwnerIdentity{};
   uint64_t runtimeGeneration{};
   std::optional<VideoFieldOutputOperationIdentity> fieldOutputOperation;
+  // Exact completed GPU publication fence value. Zero is permitted for older/non-GPU fixtures,
+  // but a transaction retention lease requires this identity to be present.
+  uint64_t completionTimelineValue{};
+  uint64_t outputTransformGeneration{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -90,6 +98,19 @@ struct VideoPresentationOutputIdentity
   }
 
   bool operator==(const VideoPresentationOutputIdentity&) const = default;
+};
+
+struct VideoPresentationOutputRetentionLeaseIdentity
+{
+  uint64_t authorityGeneration{};
+  uint64_t value{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return authorityGeneration != 0 && value != 0;
+  }
+
+  bool operator==(const VideoPresentationOutputRetentionLeaseIdentity&) const = default;
 };
 
 struct VideoPresentationPermitIdentity
@@ -164,6 +185,122 @@ struct VideoPresentationWorkTicket
   bool operator==(const VideoPresentationWorkTicket&) const = default;
 };
 
+enum class VideoPresentationOutputRetentionLeaseState
+{
+  AVAILABLE,
+  PERMIT_RESERVED,
+  ISSUE_IN_PROGRESS,
+  SUBMITTED,
+  UNCERTAIN_SUBMISSION,
+  CONSUMED,
+};
+
+//! Exact RenderManager-issued authorization retention for one already-qualified candidate
+//! output. It does not publish pixels or grant a native issue; the Vulkan output's own target
+//! lease remains responsible for GPU resource lifetime.
+struct VideoPresentationOutputRetentionLeaseToken
+{
+  VideoPresentationOutputRetentionLeaseIdentity identity;
+  VideoPresentationWorkTicket workTicket;
+  VideoPresentationOutputIdentity output;
+  VideoPresentationOutputRetentionLeaseState state{
+      VideoPresentationOutputRetentionLeaseState::AVAILABLE};
+  VideoPresentationPermitIdentity boundPermit;
+};
+
+class VideoPresentationOutputRetentionLease
+{
+public:
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return m_token && m_token->identity.IsValid() && m_token->workTicket.IsValid() &&
+           m_token->output.IsValid() &&
+           m_token->output.workTicketIdentity == m_token->workTicket.identity &&
+           m_token->output.source == m_token->workTicket.source &&
+           m_token->output.completionTimelineValue != 0 &&
+           m_token->output.outputTransformGeneration != 0;
+  }
+  [[nodiscard]] VideoPresentationOutputRetentionLeaseIdentity Identity() const noexcept
+  {
+    return m_token ? m_token->identity : VideoPresentationOutputRetentionLeaseIdentity{};
+  }
+  [[nodiscard]] const VideoPresentationWorkTicket* WorkTicket() const noexcept
+  {
+    return m_token ? &m_token->workTicket : nullptr;
+  }
+  [[nodiscard]] const VideoPresentationOutputIdentity* Output() const noexcept
+  {
+    return m_token ? &m_token->output : nullptr;
+  }
+  bool operator==(const VideoPresentationOutputRetentionLease& other) const noexcept
+  {
+    return m_token == other.m_token;
+  }
+
+private:
+  friend class ::CRenderManager;
+  explicit VideoPresentationOutputRetentionLease(
+      std::shared_ptr<VideoPresentationOutputRetentionLeaseToken> token)
+    : m_token(std::move(token))
+  {
+  }
+
+  std::shared_ptr<VideoPresentationOutputRetentionLeaseToken> m_token;
+};
+
+struct VideoPresentationCandidateInputRetentionLeaseIdentity
+{
+  uint64_t authorityGeneration{};
+  uint64_t value{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return authorityGeneration != 0 && value != 0;
+  }
+
+  bool operator==(const VideoPresentationCandidateInputRetentionLeaseIdentity&) const = default;
+};
+
+// Keeps the exact RenderManager-owned source slot alive while a qualified VIDEO_GUI candidate
+// finishes producer/composition work. It carries no scheduler or presentation authority; the
+// candidate authorization and the normal output permit remain independently validated.
+struct VideoPresentationCandidateInputRetentionLeaseToken
+{
+  VideoPresentationCandidateInputRetentionLeaseIdentity identity;
+  VideoPresentationWorkTicket workTicket;
+};
+
+class VideoPresentationCandidateInputRetentionLease
+{
+public:
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return m_token && m_token->identity.IsValid() && m_token->workTicket.IsValid();
+  }
+  [[nodiscard]] VideoPresentationCandidateInputRetentionLeaseIdentity Identity() const noexcept
+  {
+    return m_token ? m_token->identity : VideoPresentationCandidateInputRetentionLeaseIdentity{};
+  }
+  [[nodiscard]] const VideoPresentationWorkTicket* WorkTicket() const noexcept
+  {
+    return m_token ? &m_token->workTicket : nullptr;
+  }
+  bool operator==(const VideoPresentationCandidateInputRetentionLease& other) const noexcept
+  {
+    return m_token == other.m_token;
+  }
+
+private:
+  friend class ::CRenderManager;
+  explicit VideoPresentationCandidateInputRetentionLease(
+      std::shared_ptr<VideoPresentationCandidateInputRetentionLeaseToken> token)
+    : m_token(std::move(token))
+  {
+  }
+
+  std::shared_ptr<VideoPresentationCandidateInputRetentionLeaseToken> m_token;
+};
+
 // A disposition is only an answer about the scheduler's opportunity for this
 // exact completed transaction. It conveys no permit, native issue, PRESENTED,
 // or resource-release authority.
@@ -229,6 +366,7 @@ struct VideoPresentationPermit
   uint64_t presentationTargetGeneration{};
   PresentationTargetIdentity presentationTargetIdentity;
   VideoPresentationOutputIdentity output;
+  std::optional<VideoPresentationOutputRetentionLeaseIdentity> outputRetentionLeaseIdentity;
   uint64_t feedbackId{};
 
   [[nodiscard]] bool IsValid() const noexcept
@@ -245,6 +383,12 @@ struct VideoPresentationPermit
            output.workTicketIdentity == workTicketIdentity && output.source == source &&
            output.runtimeGeneration == runtimeGeneration &&
            output.executionContextGeneration == executionContextGeneration &&
+           (!outputRetentionLeaseIdentity ||
+            (outputRetentionLeaseIdentity->IsValid() &&
+             outputRetentionLeaseIdentity->authorityGeneration ==
+                 workTicket.identity.authorityGeneration &&
+             output.completionTimelineValue != 0 &&
+             output.outputTransformGeneration != 0)) &&
            (!output.fieldOutputOperation ||
             (output.fieldOutputOperation->source == source &&
              output.fieldOutputOperation->runtimeGeneration == runtimeGeneration &&

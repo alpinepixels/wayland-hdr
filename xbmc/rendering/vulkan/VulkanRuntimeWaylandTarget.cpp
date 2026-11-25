@@ -512,6 +512,17 @@ VulkanWaylandFrameStatus VulkanRuntimeWaylandTarget::ProgressPresentedReleasesFo
   return m_target.Lifecycle()->ProgressPresentedReleases(*m_target.Swapchain());
 }
 
+VulkanWaylandFrameStatus VulkanRuntimeWaylandTarget::ProgressExactPresentReleaseForSupersession(
+    const VulkanWaylandPresentOperationIdentity& operation) noexcept
+{
+  if (!m_target.IsReady() || !m_target.Swapchain() || !m_target.Lifecycle() ||
+      !operation.IsValid() || operation.executionContext != m_target.Swapchain()->ExecutionContext() ||
+      operation.swapchainGeneration != m_target.Swapchain()->Generation() ||
+      operation.surfaceGeneration != m_target.Swapchain()->SurfaceGeneration())
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+  return m_target.Lifecycle()->ProgressExactPresentRelease(*m_target.Swapchain(), operation);
+}
+
 VulkanWaylandPresentReleaseStatus
 VulkanRuntimeWaylandTarget::WaitForPresentedReleasesForFinalShutdown() noexcept
 {

@@ -203,6 +203,50 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::PollPresentRelease(
   }
 }
 
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::ProgressExactPresentRelease(
+    VulkanWaylandSwapchain& swapchain,
+    const VulkanWaylandPresentOperationIdentity& operation) noexcept
+{
+  if (!operation.IsValid() || operation.executionContext != swapchain.ExecutionContext() ||
+      operation.swapchainGeneration != swapchain.Generation() ||
+      operation.surfaceGeneration != swapchain.SurfaceGeneration())
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+
+  VulkanWaylandFrameRecord* exactRecord{};
+  for (auto& record : m_records)
+  {
+    if (!record.presentOperation || record.presentOperation->identity != operation)
+      continue;
+    if (exactRecord)
+      return VulkanWaylandFrameStatus::INVALID_STATE;
+    exactRecord = &record;
+  }
+  if (!exactRecord)
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (exactRecord->state == VulkanWaylandImageState::PRESENT_RELEASED)
+    return VulkanWaylandFrameStatus::SUCCESS;
+  if (exactRecord->state == VulkanWaylandImageState::ACQUIRED ||
+      exactRecord->state == VulkanWaylandImageState::SUBMITTED)
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING;
+  if (exactRecord->state != VulkanWaylandImageState::PRESENT_QUEUED &&
+      exactRecord->state != VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN)
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  if (!exactRecord->presentOperation->releaseFenceRequired ||
+      exactRecord->presentEnqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED)
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_UNSUPPORTED;
+
+  const auto released = swapchain.PollPresentRelease(operation);
+  if (released == VulkanWaylandPresentReleaseStatus::PENDING)
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING;
+  if (released == VulkanWaylandPresentReleaseStatus::UNSUPPORTED)
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_UNSUPPORTED;
+  if (released != VulkanWaylandPresentReleaseStatus::RELEASED)
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
+
+  exactRecord->state = VulkanWaylandImageState::PRESENT_RELEASED;
+  return VulkanWaylandFrameStatus::SUCCESS;
+}
+
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::ProgressPresentedReleases(
     VulkanWaylandSwapchain& swapchain) noexcept
 {
@@ -278,6 +322,35 @@ bool VulkanWaylandFrameLifecycle::HasOutstandingPresentationOwnership() const no
            record.state == VulkanWaylandImageState::PRESENT_QUEUED ||
            record.state == VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN;
   });
+}
+
+bool VulkanWaylandFrameLifecycle::CanCancelExactUnsubmittedAcquire(
+    const VulkanWaylandAcquiredImage& acquired) const noexcept
+{
+  if (m_generation == 0)
+    return false;
+
+  bool foundExactAcquire = false;
+  for (const auto& record : m_records)
+  {
+    if (record.state == VulkanWaylandImageState::ACQUIRED)
+    {
+      if (!acquired.IsValid() || foundExactAcquire || record.index != acquired.index ||
+          record.swapchainGeneration != acquired.swapchainGeneration ||
+          record.imageGeneration != acquired.imageGeneration ||
+          acquired.swapchainGeneration != m_generation)
+        return false;
+      foundExactAcquire = true;
+      continue;
+    }
+
+    // A previous present still owned by the presentation engine, a second acquire, or an
+    // uncertain queue-present result must be resolved by its normal release path.
+    if (record.state != VulkanWaylandImageState::FREE &&
+        record.state != VulkanWaylandImageState::PRESENT_RELEASED)
+      return false;
+  }
+  return acquired.IsValid() == foundExactAcquire;
 }
 
 bool VulkanWaylandFrameLifecycle::IsKnownQueuedPresentRelease(

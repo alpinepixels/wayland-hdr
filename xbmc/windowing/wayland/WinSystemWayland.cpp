@@ -6,7 +6,9 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "KWinNativeConfigurationOwner.h"
 #include "WinSystemWayland.h"
+#include "KWinOutputPolicyProjection.h"
 #include "utils/FlightRecorder.h"
 #include "utils/VulkanDiagnosticControl.h"
 
@@ -15,6 +17,7 @@
 #include "Connection.h"
 #include "GamescopeHdrControl.h"
 #include "DisplayOutputSnapshot.h"
+#include "windowing/PhysicalDisplayModeProjection.h"
 #include "OSScreenSaverIdleInhibitUnstableV1.h"
 #include "OptionalsReg.h"
 #include "Registry.h"
@@ -47,12 +50,10 @@
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
 #include "utils/ActorProtocol.h"
-#include "utils/FlightRecorder.h"
 #include "utils/MathUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/TimeUtils.h"
 #include "utils/log.h"
-#include "windowing/PhysicalDisplayModeProjection.h"
 #include "windowing/linux/OSScreenSaverFreedesktop.h"
 
 #include "platform/linux/TimeUtils.h"
@@ -61,13 +62,17 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cerrno>
+#include <fcntl.h>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <sys/stat.h>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 
 using namespace KODI::WINDOWING;
 using namespace KODI::WINDOWING::WAYLAND;
@@ -99,6 +104,13 @@ namespace
   return count.fetch_add(1, std::memory_order_relaxed) < 24;
 }
 
+
+std::uint64_t NextKWinDisplayAdapterLifetime()
+{
+  static std::atomic<std::uint64_t> next{1};
+  const auto lifetime = next.fetch_add(1, std::memory_order_relaxed);
+  return lifetime == 0 ? 0 : lifetime;
+}
 
 RESOLUTION FindMatchingCustomResolution(CSizeInt size, float refreshRate)
 {
@@ -163,6 +175,7 @@ CWinSystemWayland::CWinSystemWayland()
 : CWinSystemBase{}, m_protocol{"WinSystemWaylandInternal"}
 {
   m_winEvents = std::make_unique<CWinEventsWayland>();
+  m_kwinDisplayAdapterLifetime = NextKWinDisplayAdapterLifetime();
 }
 
 CWinSystemWayland::~CWinSystemWayland() noexcept = default;
@@ -208,7 +221,49 @@ bool CWinSystemWayland::InitWindowSystem()
                                          std::bind(&CWinSystemWayland::OnOutputAdded, this, _1, _2),
                                          std::bind(&CWinSystemWayland::OnOutputRemoved, this, _1));
 
+  // Capability-driven, read-only KWin output discovery. CRegistry::Request is
+  // optional when the compositor does not advertise the protocol. This does
+  // not bind output-management configuration or submit a display change.
+  m_kwinOutputObserver = std::make_unique<CKWinOutputDeviceObserver>();
+  m_kwinOutputObserver->Register(*m_registry);
+  CLog::Log(LOGDEBUG, "KWOUTPUT-CATALOGUE discovery=REQUESTED mode=READ_ONLY");
+
+  // W3-C3-B2-H2: optional read-only management-global observation.
+  const char* managementOptIn = getenv("KODI_W3_KWIN_MANAGEMENT_OBSERVE");
+  if (managementOptIn && managementOptIn[0] == '1' &&
+      managementOptIn[1] == '\0')
+  {
+    m_kwinManagementObserver =
+        std::make_unique<CKWinOutputManagementObserver>();
+    m_kwinManagementObserver->Register(*m_registry);
+  }
+
   m_registry->Bind();
+  // W3-C3-B2-J5B7: native-holder lifecycle only.
+  // No configuration is created and no display request is sent.
+  const char* nativeOwnerOptIn = getenv("KODI_W3_KWIN_NATIVE_OWNER");
+  // Keep the pre-existing experimental native-owner opt-in combination intact
+  // even though read-only mode discovery no longer depends on that environment
+  // variable. This prevents observation from enabling an actuator path.
+  const char* nativeOwnerObservationOptIn = getenv("KODI_W3_KWIN_OUTPUT_OBSERVE");
+  const bool nativeOwnerObservationEnabled =
+      nativeOwnerObservationOptIn && nativeOwnerObservationOptIn[0] == '1' &&
+      nativeOwnerObservationOptIn[1] == '\0';
+  if (nativeOwnerOptIn && nativeOwnerOptIn[0] == '1' &&
+      nativeOwnerOptIn[1] == '\0' &&
+      nativeOwnerObservationEnabled &&
+      m_kwinOutputObserver && m_kwinManagementObserver)
+  {
+    m_kwinNativeConfigurationOwner =
+        std::make_unique<
+            KODI::WINDOWING::WAYLAND::KWinNativeConfigurationOwner>();
+    m_kwinNativeOwnerLifetime = m_kwinDisplayAdapterLifetime;
+
+    CLog::Log(LOGINFO,
+              "KWOUTPUT-NATIVE-OWNER lifecycle=CREATED "
+              "configuration=false submitted=false");
+  }
+
 
   // Optional native-Gamescope report only for Kodi's Vulkan window system.
   // OpenGL/other windowing paths retain their original discovery and roundtrips.
@@ -291,6 +346,30 @@ bool CWinSystemWayland::DestroyWindowSystem()
   SetSystemNeutralOutputCompletionLedger({});
   // Destroy our optional v2 proxy before its borrowed wl_display is disconnected.
   m_gamescopeHdrControl.reset();
+
+  // Revoke native-holder authority and release native resources
+  // before either KDE observer and the display connection.
+  if (m_kwinNativeConfigurationOwner)
+  {
+    const bool hadConfiguration =
+        m_kwinNativeConfigurationOwner->HasConfiguration();
+    const auto phase = m_kwinNativeConfigurationOwner->Phase();
+
+    m_kwinNativeConfigurationOwner->Stop();
+    m_kwinNativeConfigurationOwner.reset();
+
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-NATIVE-OWNER lifecycle=STOPPED "
+              "hadConfiguration={} terminalPhase={}",
+              hadConfiguration, static_cast<int>(phase));
+  }
+
+  if (m_kwinOutputObserver)
+    m_kwinOutputObserver->Stop();
+  m_kwinOutputObserver.reset();
+  if (m_kwinManagementObserver)
+    m_kwinManagementObserver->Stop();
+  m_kwinManagementObserver.reset();
   m_colorManager.reset();
   // wl_display_disconnect frees all proxy objects, so we have to make sure
   // all stuff is gone on the C++ side before that
@@ -689,6 +768,8 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   m_surfaceOutputs.clear();
   m_displayOutputSnapshot.reset();
   m_displayOutputAuthorityState = DisplayOutputAuthorityState::UNAVAILABLE;
+  if (m_kwinPhysicalModeCataloguePublisher.Invalidate())
+    m_kwinModeResolutionCatalogue.clear();
   m_surfaceSubmissions.clear();
   m_seatRegistry.reset();
 }
@@ -747,6 +828,19 @@ std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
 CWinSystemWayland::GetGuiCompositeParticipantSnapshot() const
 {
   return m_colorManager ? m_colorManager->GetGuiCompositeParticipantSnapshot() : std::nullopt;
+}
+
+KODI::VIDEO::GuiCompositeParticipantStatus
+CWinSystemWayland::AdoptPresentedNativeGuiReplacement(
+    const KODI::VIDEO::GuiCompositeParticipantCandidate& successor,
+    const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+    const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+    bool publish)
+{
+  return m_colorManager
+             ? m_colorManager->AdoptPresentedNativeGuiReplacement(
+                   successor, predecessor, predecessorTarget, publish)
+             : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
 }
 
 KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::BeginGuiConsumerUse(
@@ -1850,6 +1944,1233 @@ CWinSystemWayland::Sizes CWinSystemWayland::CalculateSizes(CSizeInt size,
   }
 
   return result;
+}
+
+void CWinSystemWayland::ProgressKWinNativeModeTransactions(
+    const KWinSelectedOutputObservation& observation)
+{
+  if (!m_kwinNativeConfigurationOwner || !m_kwinOutputObserver || !m_kwinManagementObserver)
+    return;
+
+  using Phase = KWinTransactionPhase;
+  using RequestStatus = KWinManualModeRequestStatus;
+  const auto now = std::chrono::steady_clock::now();
+  const bool manualPermission =
+      KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE"));
+
+  const auto publishOutcome = [&](PhysicalDisplayTransactionOutcome outcome)
+  {
+    const auto identity = outcome.request;
+    const auto origin = m_kwinPhysicalDisplayAdaptation.RequestOrigin(identity);
+    if (!origin)
+    {
+      CLog::Log(LOGERROR,
+                "KWOUTPUT-MODE-OUTCOME publication failed: unknown request identity={} sequence={}",
+                identity.issuerLifetime, identity.sequence);
+      return false;
+    }
+    outcome.origin = *origin;
+    if (!m_kwinPhysicalDisplayAdaptation.PublishOutcome(std::move(outcome)))
+    {
+      CLog::Log(LOGERROR, "KWOUTPUT-MODE-OUTCOME publication failed request={} sequence={}",
+                identity.issuerLifetime, identity.sequence);
+      return false;
+    }
+    return true;
+  };
+  const auto publishPreSubmission =
+      [&](const DisplayModeRequestIdentity& identity, PhysicalDisplayTransactionOutcomeKind kind)
+  {
+    PhysicalDisplayTransactionOutcome outcome;
+    outcome.request = identity;
+    outcome.outcome = kind;
+    publishOutcome(std::move(outcome));
+  };
+  const auto classifyUnsubmittedRequest = [&](const DisplayModeRequestIdentity& identity,
+                                              PhysicalDisplayTransactionOutcomeKind otherwise)
+  {
+    return m_kwinPhysicalDisplayAdaptation.ClassifyUnsubmitted(
+        identity, std::chrono::steady_clock::now(), otherwise);
+  };
+  const auto publishCurrentTransactionOutcome =
+      [&](PhysicalDisplayTransactionOutcomeKind kind, NativeConfigurationReleaseState nativeState,
+          std::optional<PhysicalDisplayModeObservation> verified = {},
+          std::optional<PhysicalDisplayResolutionEvidence> evidence = {})
+  {
+    if (!m_kwinSharedTransactionIdentity || !m_kwinTransactionRequestIdentity.IsValid())
+      return false;
+    if (m_kwinTransactionLastPublishedOutcome == kind &&
+        m_kwinTransactionLastPublishedReleaseState == nativeState)
+      return true;
+
+    PhysicalDisplayTransactionOutcome outcome;
+    outcome.request = m_kwinTransactionRequestIdentity;
+    outcome.outcome = kind;
+    outcome.transaction = m_kwinSharedTransactionIdentity;
+    outcome.nativeConfiguration = nativeState;
+    outcome.verifiedPhysicalState = std::move(verified);
+    outcome.resolutionEvidence = std::move(evidence);
+    if (!publishOutcome(std::move(outcome)))
+      return false;
+    m_kwinTransactionLastPublishedOutcome = kind;
+    m_kwinTransactionLastPublishedReleaseState = nativeState;
+    return true;
+  };
+
+  // The request file is a small, user-owned, atomic-replacement interface for
+  // explicit qualification only. No request file or gate means no actuation.
+  if (manualPermission && (m_kwinNextRequestPoll == std::chrono::steady_clock::time_point{} ||
+                           now >= m_kwinNextRequestPoll))
+  {
+    m_kwinNextRequestPoll = now + std::chrono::milliseconds{500};
+    const char* runtimeDirectory = getenv("XDG_RUNTIME_DIR");
+    if (runtimeDirectory && runtimeDirectory[0] == '/')
+    {
+      const std::string path = std::string(runtimeDirectory) + "/kodi-kwin-mode-request";
+      const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      if (fd >= 0)
+      {
+        struct stat fileStatus
+        {
+        };
+        const bool validFile = fstat(fd, &fileStatus) == 0 && S_ISREG(fileStatus.st_mode) &&
+                               fileStatus.st_uid == geteuid() &&
+                               (fileStatus.st_mode & 0077) == 0 && fileStatus.st_size > 0 &&
+                               fileStatus.st_size <= 256;
+        char buffer[257]{};
+        ssize_t count = -1;
+        if (validFile)
+        {
+          do
+          {
+            count = read(fd, buffer, sizeof(buffer));
+          } while (count < 0 && errno == EINTR);
+        }
+        close(fd);
+
+        const auto request = validFile && count > 0 && count <= 256
+                                 ? ParseKWinManualModeRequest(
+                                       std::string_view(buffer, static_cast<std::size_t>(count)))
+                                 : std::nullopt;
+        if (!request)
+        {
+          const std::string diagnostic = validFile ? "INVALID_REQUEST_FILE_CONTENT"
+                                                   : "INVALID_REQUEST_FILE_METADATA";
+          if (diagnostic != m_kwinLastRequestDiagnostic)
+          {
+            m_kwinLastRequestDiagnostic = diagnostic;
+            CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=REJECTED reason={}", diagnostic);
+          }
+        }
+        else if (KWinRequestSequenceIsNew(*request, m_kwinLastManualRequestSequence))
+        {
+          const auto previousPending = m_kwinPhysicalDisplayAdaptation.Pending();
+          const auto requestIdentity =
+              DisplayModeRequestIdentity{m_kwinDisplayAdapterLifetime, request->requestSequence};
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+          const auto queued =
+              m_kwinPhysicalDisplayAdaptation.PublishManual(*request, requestIdentity, deadline);
+          if (queued == KWinIntentPublishResult::ACCEPTED ||
+              queued == KWinIntentPublishResult::SUPERSEDED_PENDING)
+          {
+            if (previousPending)
+              CLog::Log(LOGDEBUG,
+                        "KWOUTPUT-MODE-REQUEST state=SUPERSEDED requestSequence={} "
+                        "byRequestSequence={}",
+                        previousPending->identity.sequence, request->requestSequence);
+            m_kwinLastManualRequestSequence = request->requestSequence;
+            m_kwinLastRequestDiagnostic.clear();
+            CLog::Log(LOGDEBUG,
+                      "KWOUTPUT-MODE-REQUEST state=QUEUED requestSequence={} surface={} "
+                      "outputGlobal={} catalogue={} device={} edid={} deviceLifetime={} "
+                      "nativeMode={} target={}x{}@{}mHz",
+                      request->requestSequence, request->presentationSurfaceGeneration,
+                      request->waylandOutputGlobal, request->catalogueGeneration, request->uuid,
+                      request->edidDigest, request->deviceLifetime, request->nativeModeIdentity,
+                      request->width, request->height, request->refreshMilliHz);
+          }
+          else
+          {
+            CLog::Log(LOGDEBUG,
+                      "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} "
+                      "reason=COMMON_PENDING_ADMISSION result={}",
+                      request->requestSequence, static_cast<int>(queued));
+          }
+        }
+        else if (request->requestSequence < m_kwinLastManualRequestSequence)
+        {
+          const auto diagnostic = "NON_MONOTONIC_SEQUENCE:" +
+                                  std::to_string(request->requestSequence);
+          if (diagnostic != m_kwinLastRequestDiagnostic)
+          {
+            m_kwinLastRequestDiagnostic = diagnostic;
+            CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=REJECTED reason={}", diagnostic);
+          }
+        }
+      }
+      else if (errno != ENOENT)
+      {
+        const auto diagnostic = "REQUEST_FILE_OPEN_FAILED:" + std::to_string(errno);
+        if (diagnostic != m_kwinLastRequestDiagnostic)
+        {
+          m_kwinLastRequestDiagnostic = diagnostic;
+          CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=REJECTED reason={}", diagnostic);
+        }
+      }
+    }
+  }
+
+  // Pending admission and submitted native ownership have independent
+  // lifetimes. Expiry here must never release a submitted configuration.
+  auto pendingRequest = m_kwinPhysicalDisplayAdaptation.Pending();
+  if (pendingRequest && now >= pendingRequest->deadline)
+  {
+    const auto expiredIdentity = pendingRequest->identity;
+    if (m_kwinPhysicalDisplayAdaptation.ClearPending(expiredIdentity))
+    {
+      CLog::Log(LOGDEBUG,
+                "KWOUTPUT-MODE-REQUEST state=EXPIRED requestSequence={} "
+                "reason=ADMISSION_DEADLINE submitted=false",
+                expiredIdentity.sequence);
+      publishPreSubmission(expiredIdentity,
+                           PhysicalDisplayTransactionOutcomeKind::EXPIRED_BEFORE_SUBMISSION);
+      m_kwinLastRequestDiagnostic.clear();
+      pendingRequest.reset();
+    }
+    else
+      pendingRequest = m_kwinPhysicalDisplayAdaptation.Pending();
+  }
+
+  // Reject a queued request as soon as its physical surface/output authority
+  // is known to have changed. Temporary lack of a completed snapshot waits.
+  if (pendingRequest && pendingRequest->manualIngress)
+  {
+    const auto& request = *pendingRequest->manualIngress;
+    if (!m_presentationSurfaceIdentity ||
+        m_presentationSurfaceIdentity->generation !=
+            request.presentationSurfaceGeneration ||
+        (observation.waylandOutputGlobal != 0 &&
+         observation.waylandOutputGlobal != request.waylandOutputGlobal))
+    {
+      const auto staleIdentity = pendingRequest->identity;
+      if (m_kwinPhysicalDisplayAdaptation.ClearPending(staleIdentity))
+      {
+        CLog::Log(
+            LOGDEBUG,
+            "KWOUTPUT-MODE-REQUEST state=REJECTED reason=STALE_SURFACE_OUTPUT_AUTHORITY "
+            "requestSequence={} surface={} observedSurface={} outputGlobal={} observedOutput={} "
+            "device={} edid={} deviceLifetime={} catalogue={} nativeMode={} "
+            "target={}x{}@{}mHz",
+            request.requestSequence, request.presentationSurfaceGeneration,
+            m_presentationSurfaceIdentity ? m_presentationSurfaceIdentity->generation : 0,
+            request.waylandOutputGlobal, observation.waylandOutputGlobal, request.uuid,
+            request.edidDigest, request.deviceLifetime, request.catalogueGeneration,
+            request.nativeModeIdentity, request.width, request.height, request.refreshMilliHz);
+        publishPreSubmission(staleIdentity, PhysicalDisplayTransactionOutcomeKind::REJECTED);
+        pendingRequest.reset();
+      }
+      else
+        pendingRequest = m_kwinPhysicalDisplayAdaptation.Pending();
+    }
+    else if (const auto& catalogue = m_kwinPhysicalModeCataloguePublisher.Get(); catalogue &&
+             (catalogue->presentationSurfaceGeneration !=
+                  request.presentationSurfaceGeneration ||
+              catalogue->waylandOutputGlobal != request.waylandOutputGlobal ||
+              catalogue->catalogueGeneration != request.catalogueGeneration ||
+              catalogue->uuid != request.uuid ||
+              catalogue->edidDigest != request.edidDigest ||
+              catalogue->deviceLifetime != request.deviceLifetime))
+    {
+      const auto staleIdentity = pendingRequest->identity;
+      if (m_kwinPhysicalDisplayAdaptation.ClearPending(staleIdentity))
+      {
+        CLog::Log(LOGDEBUG,
+                  "KWOUTPUT-MODE-REQUEST state=REJECTED reason=STALE_CATALOGUE_AUTHORITY "
+                  "requestSequence={} requestCatalogue={} currentCatalogue={} "
+                  "requestDevice={} currentDevice={} requestUuid={} currentUuid={} "
+                  "requestEdid={} currentEdid={}",
+                  request.requestSequence, request.catalogueGeneration,
+                  catalogue->catalogueGeneration, request.deviceLifetime, catalogue->deviceLifetime,
+                  request.uuid, catalogue->uuid, request.edidDigest, catalogue->edidDigest);
+        publishPreSubmission(staleIdentity, PhysicalDisplayTransactionOutcomeKind::REJECTED);
+        pendingRequest.reset();
+      }
+      else
+        pendingRequest = m_kwinPhysicalDisplayAdaptation.Pending();
+    }
+  }
+
+  auto& owner = *m_kwinNativeConfigurationOwner;
+  if (m_kwinTransactionBaseline && m_kwinTransactionToken != 0)
+  {
+    const auto phaseBefore = owner.Phase();
+    const bool active = phaseBefore == Phase::SUBMITTED || phaseBefore == Phase::ACKED;
+
+    // A prior owner-thread pass can only leave PREPARED behind after a failed pre-submit
+    // cancellation/release attempt. Retry that same exact transaction; never abandon its proxy.
+    if (phaseBefore == Phase::PREPARED && !m_kwinTransactionWasSubmitted)
+      (void)owner.CancelPrepared(m_kwinTransactionToken);
+
+    if (active && !owner.Superseded())
+    {
+      const auto& baseline = *m_kwinTransactionBaseline;
+      const auto& currentCatalogue = m_kwinPhysicalModeCataloguePublisher.Get();
+      const bool changedSurface =
+          !m_presentationSurfaceIdentity ||
+          m_presentationSurfaceIdentity->generation !=
+              baseline.presentationSurfaceGeneration;
+      const bool changedOutput = observation.waylandOutputGlobal != 0 &&
+                                 observation.waylandOutputGlobal !=
+                                     baseline.waylandOutputGlobal;
+      const bool changedCatalogue =
+          !currentCatalogue ||
+          currentCatalogue->catalogueGeneration != baseline.catalogueGeneration ||
+          currentCatalogue->deviceLifetime != baseline.identity.deviceLifetime ||
+          currentCatalogue->uuid != baseline.identity.uuid ||
+          currentCatalogue->edidDigest != baseline.identity.edidDigest;
+      bool newerRequestSupersedes = false;
+      if (pendingRequest)
+      {
+        if (pendingRequest->manualIngress)
+        {
+          const auto& desired = *pendingRequest->manualIngress;
+          newerRequestSupersedes =
+              desired.nativeModeIdentity != (m_kwinTransactionIntent
+                                                 ? m_kwinTransactionIntent->targetNativeModeIdentity
+                                                 : 0) ||
+              desired.presentationSurfaceGeneration != baseline.presentationSurfaceGeneration ||
+              desired.waylandOutputGlobal != baseline.waylandOutputGlobal;
+        }
+        else if (pendingRequest->intent)
+        {
+          const auto& desired = *pendingRequest->intent;
+          newerRequestSupersedes =
+              desired.target.nativeModeIdentity !=
+                  KWinNativeModeContractIdentity(
+                      baseline.identity.deviceLifetime,
+                      m_kwinTransactionIntent ? m_kwinTransactionIntent->targetNativeModeIdentity
+                                              : 0) ||
+              desired.output.presentationSurfaceIdentity.value !=
+                  std::to_string(baseline.presentationSurfaceGeneration) ||
+              desired.output.output.outputLifetime != baseline.identity.deviceLifetime;
+        }
+      }
+      if (changedSurface || changedOutput || changedCatalogue || newerRequestSupersedes)
+      {
+        if (owner.MarkSuperseded(m_kwinTransactionToken))
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-TXN state=SUPERSEDED transaction={} "
+                    "surfaceChanged={} outputChanged={} catalogueChanged={} "
+                    "newerRequest={} stillReconciling=true",
+                    m_kwinTransactionToken, changedSurface, changedOutput, changedCatalogue,
+                    pendingRequest.has_value());
+      }
+    }
+
+    if (active)
+    {
+      const auto& baseline = *m_kwinTransactionBaseline;
+      const KWinOutputDeviceEvidence* exactDevice = nullptr;
+      std::size_t exactMatches = 0;
+      // CompleteInventory() consists only of immutable, completed `done` batches. The exact
+      // generation watermark prevents a batch already observed before ACK from being replayed as
+      // post-ACK mismatch evidence. A new completed generation is passed to the reconciler.
+      const auto latestDevices = m_kwinOutputObserver->CompleteInventory();
+      if (latestDevices)
+      {
+        for (const auto& device : *latestDevices)
+        {
+          if (device.uuid == baseline.identity.uuid &&
+              device.edidDigest == baseline.identity.edidDigest &&
+              device.deviceLifetime == baseline.identity.deviceLifetime)
+          {
+            ++exactMatches;
+            exactDevice = &device;
+          }
+        }
+      }
+
+      if (exactMatches == 1 && exactDevice && exactDevice->complete &&
+          exactDevice->currentModeIdentity != 0 &&
+          exactDevice->completedGeneration > baseline.deviceGeneration &&
+          exactDevice->completedGeneration > m_kwinTransactionLastDeviceGeneration)
+      {
+        KWinTransactionOutput physical = baseline;
+        physical.deviceGeneration = exactDevice->completedGeneration;
+        // The device-completion generation is the per-output freshness witness;
+        // global selected-output publication can stop changing during reassociation.
+        physical.publicationGeneration = exactDevice->completedGeneration;
+        physical.width = exactDevice->width;
+        physical.height = exactDevice->height;
+        physical.refreshMilliHz = exactDevice->refreshMilliHz;
+        physical.hdr = exactDevice->hdrEnabled;
+        physical.currentModeIdentity = exactDevice->currentModeIdentity;
+        physical.observedAt = exactDevice->completedAt;
+        const auto sharedPhysicalObservation =
+            m_kwinTransactionSharedIntent ? BuildKWinCompletedPhysicalObservation(
+                                                m_kwinTransactionSharedIntent->output, *exactDevice)
+                                          : std::nullopt;
+        if (sharedPhysicalObservation && m_kwinSharedTransactionIdentity)
+        {
+          m_kwinTransactionLastDeviceGeneration =
+              std::max(m_kwinTransactionLastDeviceGeneration, exactDevice->completedGeneration);
+          const auto phaseBeforeObservation = owner.Phase();
+          const bool verified = owner.Observe(m_kwinTransactionToken, physical);
+          if (verified)
+            m_kwinTransactionVerifiedObservation = *sharedPhysicalObservation;
+          else if (phaseBeforeObservation == Phase::ACKED && owner.Phase() == Phase::FAILED)
+          {
+            m_kwinTransactionResolutionEvidence = PhysicalDisplayResolutionEvidence{
+                PhysicalDisplayResolutionEvidenceKind::POST_ACKNOWLEDGEMENT_PHYSICAL_MISMATCH,
+                *m_kwinSharedTransactionIdentity, *sharedPhysicalObservation};
+          }
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-TXN state=PHYSICAL_OBSERVATION transaction={} "
+                    "verified={} phase={} uuid={} edid={} deviceLifetime={} deviceGeneration={} "
+                    "surface={} outputGlobal={} catalogue={} mode={}x{}@{}mHz "
+                    "currentModeIdentity={} targetModeIdentity={} timedOut={} superseded={}",
+                    m_kwinTransactionToken, verified, static_cast<int>(owner.Phase()),
+                    physical.identity.uuid, physical.identity.edidDigest,
+                    physical.identity.deviceLifetime, physical.deviceGeneration,
+                    physical.presentationSurfaceGeneration, physical.waylandOutputGlobal,
+                    physical.catalogueGeneration, physical.width, physical.height,
+                    physical.refreshMilliHz, physical.currentModeIdentity,
+                    m_kwinTransactionIntent ? m_kwinTransactionIntent->targetNativeModeIdentity : 0,
+                    owner.TimedOut(), owner.Superseded());
+        }
+      }
+
+      if ((owner.Phase() == Phase::SUBMITTED || owner.Phase() == Phase::ACKED) &&
+          !owner.TimedOut() && now - m_kwinTransactionStarted >= std::chrono::seconds{20})
+      {
+        if (owner.MarkTimedOut(m_kwinTransactionToken))
+        {
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-TXN state=TIMED_OUT_UNRESOLVED transaction={} "
+                    "phase={} retainConfiguration=true pendingRequest={}",
+                    m_kwinTransactionToken, static_cast<int>(owner.Phase()),
+                    pendingRequest.has_value());
+          (void)publishCurrentTransactionOutcome(
+              PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION,
+              NativeConfigurationReleaseState::OWNED);
+        }
+      }
+    }
+
+    const auto phaseAfter = owner.Phase();
+    if (phaseAfter != m_kwinTransactionLastReportedPhase)
+    {
+      CLog::Log(LOGDEBUG,
+                "KWOUTPUT-MODE-TXN state=PHASE transaction={} from={} to={} "
+                "timedOut={} superseded={} failureReason={}",
+                m_kwinTransactionToken, static_cast<int>(m_kwinTransactionLastReportedPhase),
+                static_cast<int>(phaseAfter), owner.TimedOut(), owner.Superseded(),
+                owner.FailureReason());
+      m_kwinTransactionLastReportedPhase = phaseAfter;
+    }
+
+    // OnApplied() may reconcile the cached pre-ACK completed batch directly to VERIFIED. Take
+    // the witness from that reconciler; never substitute the latest device inventory here.
+    if (phaseAfter == Phase::VERIFIED && !m_kwinTransactionVerifiedObservation &&
+        m_kwinTransactionSharedIntent)
+    {
+      const auto exactWitness = owner.VerifiedObservation(m_kwinTransactionToken);
+      if (exactWitness)
+        m_kwinTransactionVerifiedObservation = BuildKWinVerifiedPhysicalObservation(
+            m_kwinTransactionSharedIntent->output, *exactWitness);
+    }
+
+    if (phaseAfter == Phase::ACKED)
+    {
+      (void)publishCurrentTransactionOutcome(PhysicalDisplayTransactionOutcomeKind::ACKNOWLEDGED,
+                                             NativeConfigurationReleaseState::OWNED);
+    }
+
+    if (owner.TimedOut() && active)
+    {
+      (void)publishCurrentTransactionOutcome(
+          PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION,
+          NativeConfigurationReleaseState::OWNED);
+    }
+
+    if (phaseAfter == Phase::VERIFIED || phaseAfter == Phase::FAILED ||
+        phaseAfter == Phase::CANCELLED)
+    {
+      using Outcome = PhysicalDisplayTransactionOutcomeKind;
+      std::optional<Outcome> terminalOutcome;
+      std::optional<PhysicalDisplayModeObservation> verifiedObservation;
+      std::optional<PhysicalDisplayResolutionEvidence> resolutionEvidence;
+      bool mayRelease = false;
+
+      if (phaseAfter == Phase::VERIFIED && !m_kwinTransactionWasSubmitted &&
+          m_kwinTransactionVerifiedObservation)
+      {
+        // Defensive only: a verified phase is normally post-submit.
+        terminalOutcome = Outcome::PHYSICALLY_VERIFIED;
+        verifiedObservation = m_kwinTransactionVerifiedObservation;
+        mayRelease = true;
+      }
+      else if (phaseAfter == Phase::VERIFIED && m_kwinTransactionVerifiedObservation)
+      {
+        terminalOutcome = Outcome::PHYSICALLY_VERIFIED;
+        verifiedObservation = m_kwinTransactionVerifiedObservation;
+        mayRelease = true;
+      }
+      else if (phaseAfter == Phase::FAILED && m_kwinTransactionWasSubmitted)
+      {
+        if (!m_kwinTransactionResolutionEvidence && m_kwinSharedTransactionIdentity)
+        {
+          // FAILED can only be produced by the token-bound native `failed` callback or by
+          // the exact post-ACK observation path above. The latter records its physical
+          // mismatch witness before this boundary.
+          m_kwinTransactionResolutionEvidence = PhysicalDisplayResolutionEvidence{
+              PhysicalDisplayResolutionEvidenceKind::NATIVE_FAILURE_CALLBACK,
+              *m_kwinSharedTransactionIdentity, std::nullopt};
+        }
+        if (m_kwinTransactionResolutionEvidence)
+        {
+          terminalOutcome = Outcome::FAILED_AFTER_SUBMISSION_RESOLVED;
+          resolutionEvidence = m_kwinTransactionResolutionEvidence;
+          mayRelease = true;
+        }
+      }
+      else if (!m_kwinTransactionWasSubmitted)
+      {
+        // A locally cancelled PREPARED transaction is terminal only after the native
+        // configuration is genuinely released. Its cause was captured at cancellation.
+        terminalOutcome = m_kwinPreSubmissionOutcome;
+        mayRelease = true;
+      }
+
+      if (terminalOutcome && mayRelease)
+      {
+        // A resolved pre-submission failure cannot be published while the native configuration
+        // is still owned: that terminal publication would falsely declare the request complete.
+        // Keep the already published PREPARED/OWNED record until the owner's release succeeds.
+        if (m_kwinTransactionWasSubmitted)
+        {
+          (void)publishCurrentTransactionOutcome(*terminalOutcome,
+                                                 NativeConfigurationReleaseState::OWNED,
+                                                 verifiedObservation, resolutionEvidence);
+        }
+        const bool released = owner.ReleaseConfiguration();
+        const bool expectedPreSubmissionWait = !m_kwinTransactionWasSubmitted && !released;
+        CLog::Log(released || expectedPreSubmissionWait ? LOGDEBUG : LOGERROR,
+                  "KWOUTPUT-MODE-TXN state=TERMINAL transaction={} phase={} "
+                  "configurationReleased={}",
+                  m_kwinTransactionToken, static_cast<int>(phaseAfter), released);
+        if (released)
+        {
+          (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(
+              m_kwinTransactionRequestIdentity);
+          (void)publishCurrentTransactionOutcome(*terminalOutcome,
+                                                 NativeConfigurationReleaseState::RELEASED,
+                                                 verifiedObservation, resolutionEvidence);
+          m_kwinTransactionBaseline.reset();
+          m_kwinTransactionIntent.reset();
+          m_kwinTransactionSharedIntent.reset();
+          m_kwinTransactionRequestIdentity = {};
+          m_kwinSharedTransactionIdentity.reset();
+          m_kwinTransactionVerifiedObservation.reset();
+          m_kwinTransactionResolutionEvidence.reset();
+          m_kwinTransactionLastPublishedOutcome.reset();
+          m_kwinTransactionLastPublishedReleaseState = NativeConfigurationReleaseState::NOT_CREATED;
+          m_kwinTransactionWasSubmitted = false;
+          m_kwinTransactionWasManual = false;
+          m_kwinPreSubmissionOutcome = Outcome::FAILED_BEFORE_SUBMISSION;
+          m_kwinTransactionToken = 0;
+          m_kwinTransactionLastDeviceGeneration = 0;
+          m_kwinTransactionStarted = {};
+          m_kwinTransactionLastReportedPhase = Phase::IDLE;
+        }
+      }
+      else
+      {
+        // A timeout, local supersession, or cancellation without a backend resolution witness
+        // is not proof that a submitted native request has stopped affecting the display.
+        if (m_kwinTransactionWasSubmitted)
+          (void)publishCurrentTransactionOutcome(Outcome::UNRESOLVED_AFTER_SUBMISSION,
+                                                 NativeConfigurationReleaseState::OWNED);
+      }
+    }
+  }
+
+  // Only one native mutation may remain unresolved. A superseding request is
+  // retained as the newest desired transaction and is revalidated when the old
+  // compositor request reaches a real terminal outcome.
+  pendingRequest = m_kwinPhysicalDisplayAdaptation.Pending();
+  if (m_kwinTransactionBaseline || !pendingRequest)
+    return;
+
+  const auto requestIdentity = pendingRequest->identity;
+  const bool isManualRequest =
+      pendingRequest->origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
+  const bool requestPermission = KWinPhysicalModeRequestPermissionEnabled(
+      pendingRequest->origin, manualPermission,
+      getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+  const auto rejectPending = [&](const char* reason)
+  {
+    if (!m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity))
+      return;
+    CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} reason={}",
+              requestIdentity.sequence, reason);
+    publishPreSubmission(requestIdentity, PhysicalDisplayTransactionOutcomeKind::REJECTED);
+  };
+  if (!requestPermission)
+  {
+    rejectPending("REQUEST_PERMISSION_REVOKED");
+    return;
+  }
+
+  const auto& catalogue = m_kwinPhysicalModeCataloguePublisher.Get();
+  if (!catalogue || observation.status != KWinOutputObservationStatus::CURRENT ||
+      !observation.device)
+  {
+    const auto diagnostic =
+        "WAITING_FOR_CURRENT_OBSERVATION:" + std::to_string(requestIdentity.sequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+
+  const auto inventory = m_kwinOutputObserver->CompleteInventory();
+  if (!inventory)
+  {
+    const auto diagnostic =
+        "WAITING_FOR_COMPLETE_DEVICE_INVENTORY:" + std::to_string(requestIdentity.sequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+
+  const auto sharedSnapshot = m_kwinPhysicalDisplayAdaptation.Snapshot();
+  if (!sharedSnapshot)
+  {
+    const auto diagnostic =
+        "WAITING_FOR_QUALIFIED_SHARED_SNAPSHOT:" + std::to_string(requestIdentity.sequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+
+  std::optional<PhysicalDisplayModeIntent> sharedIntent = pendingRequest->intent;
+  if (sharedIntent && (sharedIntent->output != sharedSnapshot->inventory.association ||
+                       !sharedSnapshot->inventory.Contains(sharedIntent->target)))
+  {
+    rejectPending("STALE_SHARED_OUTPUT_OR_MODE_AUTHORITY");
+    return;
+  }
+
+  std::optional<KWinManualModeRequest> nativeRequest;
+  if (pendingRequest->manualIngress)
+    nativeRequest = *pendingRequest->manualIngress;
+  else if (sharedIntent)
+    nativeRequest =
+        ProjectKWinIntentToNativeRequest(*sharedIntent, *sharedSnapshot, *catalogue, observation);
+  if (!nativeRequest)
+  {
+    if (pendingRequest->manualIngress)
+    {
+      rejectPending("MANUAL_REQUEST_CANNOT_BIND_SHARED_INTENT");
+      return;
+    }
+    const auto diagnostic =
+        "WAITING_FOR_EXACT_NATIVE_MODE_MAPPING:" + std::to_string(requestIdentity.sequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+  const auto manualRequest = *nativeRequest;
+
+  const KWinQualifiedPhysicalMode* targetMode = nullptr;
+  const auto manualStatus = ValidateKWinManualModeRequest(
+      manualRequest, true, *catalogue, *inventory, targetMode);
+  if (manualStatus != RequestStatus::ACCEPT || !targetMode)
+  {
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} reason={} "
+              "surface={} outputGlobal={} catalogue={} deviceLifetime={} nativeMode={}",
+              manualRequest.requestSequence, static_cast<int>(manualStatus),
+              manualRequest.presentationSurfaceGeneration, manualRequest.waylandOutputGlobal,
+              manualRequest.catalogueGeneration, manualRequest.deviceLifetime,
+              manualRequest.nativeModeIdentity);
+    rejectPending("NATIVE_CATALOGUE_ADMISSION_REJECTED");
+    return;
+  }
+
+  if (!sharedIntent && pendingRequest->manualIngress)
+  {
+    sharedIntent =
+        BuildManualPhysicalModeIntent(manualRequest, requestIdentity, pendingRequest->deadline,
+                                      *catalogue, observation, *sharedSnapshot);
+    if (!sharedIntent)
+    {
+      rejectPending("MANUAL_INTENT_QUALIFICATION_REJECTED");
+      return;
+    }
+    if (!m_kwinPhysicalDisplayAdaptation.SetPendingIntent(requestIdentity, *sharedIntent))
+    {
+      const auto currentPending = m_kwinPhysicalDisplayAdaptation.Pending();
+      if (currentPending && currentPending->identity == requestIdentity)
+        rejectPending("MANUAL_INTENT_QUALIFICATION_REJECTED");
+      return; // A newer request already superseded this admission.
+    }
+    pendingRequest = m_kwinPhysicalDisplayAdaptation.Pending();
+  }
+
+  if (!sharedIntent ||
+      !sharedIntent->IsQualifiedBy(*sharedSnapshot, std::chrono::steady_clock::now(),
+                                   KWIN_MAX_PHYSICAL_OBSERVATION_AGE))
+  {
+    if (sharedIntent && (!sharedSnapshot->HasFreshCurrentMode(std::chrono::steady_clock::now(),
+                                                              KWIN_MAX_PHYSICAL_OBSERVATION_AGE) ||
+                         !sharedSnapshot->capabilities.CanRequestAndVerifyModes()))
+    {
+      const auto diagnostic = "WAITING_FOR_FRESH_EXECUTABLE_PHYSICAL_AUTHORITY:" +
+                              std::to_string(requestIdentity.sequence);
+      if (diagnostic != m_kwinLastRequestDiagnostic)
+      {
+        m_kwinLastRequestDiagnostic = diagnostic;
+        CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+      }
+      return;
+    }
+    rejectPending("SHARED_INTENT_QUALIFICATION_REJECTED");
+    return;
+  }
+
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+
+  const bool activePresent = presentation.active.has_value();
+  const bool surfacePresent = m_presentationSurfaceIdentity.has_value();
+  const bool drawablePresent = m_presentationGeometry.drawableGeneration.has_value();
+
+  const bool activeSurfaceCurrent =
+      activePresent && surfacePresent &&
+      presentation.active->identity.surface == *m_presentationSurfaceIdentity;
+
+  const bool activeDrawableCurrent =
+      activePresent && drawablePresent &&
+      presentation.active->identity.drawable == *m_presentationGeometry.drawableGeneration;
+
+  // A compatible PREPARING target may coexist with a physically ACTIVE
+  // target during ordinary video playback. Native display admission does
+  // not promote, cancel or otherwise modify either presentation target.
+  const bool preparingCompatible =
+      !presentation.preparing ||
+      (activeSurfaceCurrent && activeDrawableCurrent &&
+       presentation.preparing->identity.surface == *m_presentationSurfaceIdentity &&
+       presentation.preparing->identity.drawable ==
+           *m_presentationGeometry.drawableGeneration);
+
+  const bool retirementClear = !presentation.retiring;
+
+  const bool presentationCurrent =
+      activeSurfaceCurrent && activeDrawableCurrent &&
+      preparingCompatible && retirementClear;
+
+  const auto describeTarget = [](const auto& target) {
+    if (!target)
+      return std::string{"0/0:0"};
+    return std::to_string(target->generation.value) + "/" +
+           std::to_string(target->identity.surface.generation) + ":" +
+           std::to_string(target->identity.drawable.value);
+  };
+
+  const auto activeIdentity = describeTarget(presentation.active);
+  const auto preparingIdentity = describeTarget(presentation.preparing);
+  const auto retiringIdentity = describeTarget(presentation.retiring);
+
+  const auto diagnostic =
+      std::string{presentationCurrent ? "PRESENTATION_ADMITTED:"
+                                      : "WAITING_FOR_CURRENT_PRESENTATION:"} +
+      std::to_string(manualRequest.requestSequence) + ":" +
+      activeIdentity + ":" + preparingIdentity + ":" + retiringIdentity + ":" +
+      std::to_string(activeSurfaceCurrent) + ":" +
+      std::to_string(activeDrawableCurrent) + ":" +
+      std::to_string(preparingCompatible) + ":" +
+      std::to_string(retirementClear);
+
+  if (diagnostic != m_kwinLastRequestDiagnostic)
+  {
+    m_kwinLastRequestDiagnostic = diagnostic;
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state={} requestSequence={} "
+              "reason={} activePresent={} surfacePresent={} drawablePresent={} "
+              "activeSurfaceCurrent={} activeDrawableCurrent={} "
+              "preparingCompatible={} retirementClear={} "
+              "active={} preparing={} retiring={}",
+              presentationCurrent ? "ADMITTED" : "WAITING",
+              manualRequest.requestSequence, diagnostic,
+              activePresent, surfacePresent, drawablePresent,
+              activeSurfaceCurrent, activeDrawableCurrent,
+              preparingCompatible, retirementClear,
+              activeIdentity, preparingIdentity, retiringIdentity);
+  }
+
+  if (!presentationCurrent)
+    return;
+
+  const auto& device = *observation.device;
+  KWinOutputRequest request;
+  request.expectedUuid = device.uuid;
+  request.expectedEdidDigest = device.edidDigest;
+  request.expectedDeviceLifetime = device.deviceLifetime;
+  request.expectedSelectedGeneration = observation.selectedOutputGeneration;
+  request.expectedDeviceGeneration = device.completedGeneration;
+  request.expectedPublicationGeneration = observation.publicationGeneration;
+  request.expectedCatalogueGeneration = catalogue->catalogueGeneration;
+  request.expectedPresentationSurfaceGeneration =
+      catalogue->presentationSurfaceGeneration;
+  request.expectedWaylandOutputGlobal = catalogue->waylandOutputGlobal;
+  request.changeMode = true;
+  request.changeHdr = false;
+  request.targetMode = {targetMode->width, targetMode->height,
+                        targetMode->refreshMilliHz, targetMode->nativeModeIdentity};
+
+  const auto proposal = ResolveKWinObservedRequest(
+      observation, *catalogue, request, false, false);
+  if (proposal.decision != KWinOutputRequestDecision::PROPOSED)
+  {
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} "
+              "reason=POLICY decision={} detail={}",
+              manualRequest.requestSequence, static_cast<int>(proposal.decision),
+              proposal.reason ? proposal.reason : "unknown");
+    rejectPending("KWIN_POLICY_REJECTED");
+    return;
+  }
+
+  const auto nativeResult = m_kwinOutputObserver->ValidateNative(observation, request, proposal);
+  if (nativeResult != KWinNativeValidation::ACCEPT)
+  {
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} "
+              "reason=NATIVE_REVALIDATION result={} nativeModeIdentity={}",
+              manualRequest.requestSequence, static_cast<int>(nativeResult),
+              request.targetMode.nativeModeIdentity);
+    rejectPending("NATIVE_PROXY_REVALIDATION_REJECTED");
+    return;
+  }
+
+  if (m_kwinNextNativeTransactionSequence == std::numeric_limits<std::uint64_t>::max() ||
+      m_kwinNativeOwnerLifetime == 0)
+  {
+    rejectPending("NATIVE_TRANSACTION_IDENTITY_EXHAUSTED");
+    return;
+  }
+  const std::uint64_t token = ++m_kwinNextNativeTransactionSequence;
+  const PhysicalDisplayTransactionIdentity sharedTransaction{
+      BackendScopedDisplayIdentity{"kwin-native-configuration-owner", "singleton"},
+      m_kwinNativeOwnerLifetime, token, requestIdentity};
+  if (!sharedTransaction.IsValid())
+  {
+    rejectPending("INVALID_SHARED_TRANSACTION_IDENTITY");
+    return;
+  }
+
+  const auto publishRequestOutcome =
+      [&](PhysicalDisplayTransactionOutcomeKind kind, NativeConfigurationReleaseState nativeState,
+          bool hasTransaction, std::optional<PhysicalDisplayModeObservation> verified = {},
+          std::optional<PhysicalDisplayResolutionEvidence> evidence = {})
+  {
+    if (hasTransaction && m_kwinSharedTransactionIdentity == std::optional{sharedTransaction} &&
+        m_kwinTransactionLastPublishedOutcome == kind &&
+        m_kwinTransactionLastPublishedReleaseState == nativeState)
+      return;
+    PhysicalDisplayTransactionOutcome outcome;
+    outcome.request = requestIdentity;
+    outcome.outcome = kind;
+    outcome.nativeConfiguration = nativeState;
+    if (hasTransaction)
+      outcome.transaction = sharedTransaction;
+    outcome.verifiedPhysicalState = std::move(verified);
+    outcome.resolutionEvidence = std::move(evidence);
+    if (publishOutcome(std::move(outcome)) && hasTransaction &&
+        m_kwinSharedTransactionIdentity == std::optional{sharedTransaction})
+    {
+      m_kwinTransactionLastPublishedOutcome = kind;
+      m_kwinTransactionLastPublishedReleaseState = nativeState;
+    }
+  };
+
+  KWinTransactionOutput baseline;
+  baseline.identity = {device.uuid, device.edidDigest, device.deviceLifetime};
+  baseline.deviceGeneration = device.completedGeneration;
+  baseline.publicationGeneration = device.completedGeneration;
+  baseline.catalogueGeneration = catalogue->catalogueGeneration;
+  baseline.presentationSurfaceGeneration = catalogue->presentationSurfaceGeneration;
+  baseline.waylandOutputGlobal = catalogue->waylandOutputGlobal;
+  baseline.currentModeIdentity = device.currentModeIdentity;
+  baseline.width = device.width;
+  baseline.height = device.height;
+  baseline.refreshMilliHz = device.refreshMilliHz;
+  baseline.hdr = device.hdrEnabled;
+  baseline.observedAt = device.completedAt;
+
+  KWinTransactionIntent intent;
+  intent.changeMode = true;
+  intent.width = targetMode->width;
+  intent.height = targetMode->height;
+  intent.refreshMilliHz = targetMode->refreshMilliHz;
+  intent.changeHdr = false;
+  intent.hdr = baseline.hdr;
+  intent.targetNativeModeIdentity = targetMode->nativeModeIdentity;
+
+  auto configuration = m_kwinManagementObserver->CreateConfiguration();
+  if (!configuration)
+  {
+    const auto diagnostic = "WAITING_FOR_NATIVE_CONFIGURATION:" +
+                            std::to_string(manualRequest.requestSequence);
+    if (diagnostic != m_kwinLastRequestDiagnostic)
+    {
+      m_kwinLastRequestDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-MODE-REQUEST state=WAITING reason={}", diagnostic);
+    }
+    return;
+  }
+
+  const auto preparationResult = m_kwinPhysicalDisplayAdaptation.BeginNativePreparation(
+      requestIdentity, std::chrono::steady_clock::now());
+  if (preparationResult != KWinPendingSubmissionResult::CLAIMED)
+  {
+    // The native configuration has been created but the exact pending intent expired or was
+    // replaced while it was being built. Release the local protocol object before publishing.
+    configuration.reset();
+    auto outcome =
+        preparationResult == KWinPendingSubmissionResult::EXPIRED
+            ? PhysicalDisplayTransactionOutcomeKind::EXPIRED_BEFORE_SUBMISSION
+        : preparationResult == KWinPendingSubmissionResult::SUPERSEDED
+            ? PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION
+            : classifyUnsubmittedRequest(
+                  requestIdentity, PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION);
+    (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+    publishRequestOutcome(outcome, NativeConfigurationReleaseState::RELEASED, true);
+    return;
+  }
+
+  const bool prepared = owner.Begin(token, baseline, intent);
+  if (!prepared)
+  {
+    // This configuration was created but was never adopted by the shared owner. Release its
+    // local proxy now, before publishing the failed attempt as released.
+    configuration.reset();
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-TXN state=REJECTED requestSequence={} transaction={} "
+              "reason=NATIVE_OWNER_BEGIN_REJECTED localConfigurationReleased=true",
+              manualRequest.requestSequence, token);
+    const auto outcome = classifyUnsubmittedRequest(
+        requestIdentity, PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION);
+    (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+    (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
+    publishRequestOutcome(outcome, NativeConfigurationReleaseState::RELEASED, true);
+    return;
+  }
+  if (prepared)
+  {
+    // Retain the exact transaction as soon as the callback lifecycle exists. If a
+    // later pre-submit check fails, configuration retirement remains observable.
+    m_kwinTransactionBaseline = baseline;
+    m_kwinTransactionIntent = intent;
+    m_kwinTransactionToken = token;
+    m_kwinTransactionRequestIdentity = requestIdentity;
+    m_kwinSharedTransactionIdentity = sharedTransaction;
+    m_kwinTransactionWasManual = isManualRequest;
+    m_kwinTransactionWasSubmitted = false;
+    m_kwinPreSubmissionOutcome = PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION;
+    m_kwinTransactionVerifiedObservation.reset();
+    m_kwinTransactionResolutionEvidence.reset();
+    m_kwinTransactionLastPublishedOutcome.reset();
+    m_kwinTransactionLastPublishedReleaseState = NativeConfigurationReleaseState::NOT_CREATED;
+    if (sharedIntent)
+      m_kwinTransactionSharedIntent = *sharedIntent;
+    m_kwinTransactionLastDeviceGeneration = baseline.deviceGeneration;
+    m_kwinTransactionLastReportedPhase = Phase::PREPARED;
+  }
+  bool adopted = false;
+  if (prepared)
+    adopted = owner.Adopt(token, std::move(*configuration));
+  if (!adopted)
+  {
+    if (prepared)
+      (void)owner.CancelPrepared(token);
+    m_kwinPreSubmissionOutcome = classifyUnsubmittedRequest(
+        requestIdentity, PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION);
+    const bool released = owner.ReleaseConfiguration();
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-TXN state=REJECTED requestSequence={} transaction={} "
+              "reason=PREPARATION_FAILED prepared={} adopted={} released={}",
+              manualRequest.requestSequence, token, prepared, adopted, released);
+    if (prepared && !released)
+      publishRequestOutcome(PhysicalDisplayTransactionOutcomeKind::PREPARED,
+                            NativeConfigurationReleaseState::OWNED, true);
+    else
+    {
+      (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+      publishRequestOutcome(m_kwinPreSubmissionOutcome,
+                            prepared ? NativeConfigurationReleaseState::RELEASED
+                                     : NativeConfigurationReleaseState::NOT_CREATED,
+                            prepared);
+      if (prepared)
+      {
+        (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
+        m_kwinTransactionBaseline.reset();
+        m_kwinTransactionIntent.reset();
+        m_kwinTransactionSharedIntent.reset();
+        m_kwinTransactionToken = 0;
+        m_kwinTransactionRequestIdentity = {};
+        m_kwinSharedTransactionIdentity.reset();
+        m_kwinTransactionVerifiedObservation.reset();
+        m_kwinTransactionResolutionEvidence.reset();
+        m_kwinTransactionLastPublishedOutcome.reset();
+        m_kwinTransactionLastPublishedReleaseState = NativeConfigurationReleaseState::NOT_CREATED;
+        m_kwinTransactionWasSubmitted = false;
+        m_kwinTransactionWasManual = false;
+        m_kwinTransactionLastReportedPhase = Phase::IDLE;
+      }
+    }
+    (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+    return;
+  }
+
+  publishRequestOutcome(PhysicalDisplayTransactionOutcomeKind::PREPARED,
+                        NativeConfigurationReleaseState::OWNED, true);
+
+  // Configuration creation is deliberately separated from native selection.
+  // Re-read every authority that can change before entering the observer's
+  // locked native-proxy callback; a catalogue generation is not a lease.
+  const auto& finalCatalogue = m_kwinPhysicalModeCataloguePublisher.Get();
+  const auto finalInventory = m_kwinOutputObserver->CompleteInventory();
+  const KWinQualifiedPhysicalMode* finalTargetMode = nullptr;
+  const auto finalAuthority =
+      finalCatalogue && finalInventory && m_presentationSurfaceIdentity &&
+              m_presentationSurfaceIdentity->generation ==
+                  manualRequest.presentationSurfaceGeneration &&
+              observation.status == KWinOutputObservationStatus::CURRENT &&
+              observation.waylandOutputGlobal == manualRequest.waylandOutputGlobal
+          ? ValidateKWinManualModeRequest(manualRequest, true, *finalCatalogue,
+                                          *finalInventory, finalTargetMode)
+          : RequestStatus::STALE_AUTHORITY;
+  const bool sameTargetFacts = finalTargetMode && targetMode &&
+                               finalTargetMode->nativeModeIdentity ==
+                                   targetMode->nativeModeIdentity &&
+                               finalTargetMode->width == targetMode->width &&
+                               finalTargetMode->height == targetMode->height &&
+                               finalTargetMode->refreshMilliHz == targetMode->refreshMilliHz;
+  const auto finalProposal =
+      finalAuthority == RequestStatus::ACCEPT && sameTargetFacts && finalCatalogue
+          ? ResolveKWinObservedRequest(observation, *finalCatalogue, request, false, false)
+          : KWinOutputRequestResult{};
+  const auto finalNativeValidation =
+      finalProposal.decision == KWinOutputRequestDecision::PROPOSED
+          ? m_kwinOutputObserver->ValidateNative(observation, request, finalProposal)
+          : KWinNativeValidation::NOT_READY;
+  if (finalAuthority != RequestStatus::ACCEPT || !sameTargetFacts ||
+      finalProposal.decision != KWinOutputRequestDecision::PROPOSED ||
+      finalNativeValidation != KWinNativeValidation::ACCEPT)
+  {
+    const bool cancelled = owner.CancelPrepared(token);
+    m_kwinPreSubmissionOutcome = classifyUnsubmittedRequest(
+        requestIdentity, PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION);
+    const bool released = owner.ReleaseConfiguration();
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-TXN state=REJECTED requestSequence={} transaction={} "
+              "reason=FINAL_AUTHORITY_REVALIDATION manualStatus={} sameTargetFacts={} "
+              "policyDecision={} nativeValidation={} cancelled={} released={} "
+              "device={} edid={} surface={} outputGlobal={} catalogue={} nativeMode={}",
+              manualRequest.requestSequence, token, static_cast<int>(finalAuthority),
+              sameTargetFacts, static_cast<int>(finalProposal.decision),
+              static_cast<int>(finalNativeValidation), cancelled, released,
+              manualRequest.uuid, manualRequest.edidDigest,
+              manualRequest.presentationSurfaceGeneration,
+              manualRequest.waylandOutputGlobal, manualRequest.catalogueGeneration,
+              manualRequest.nativeModeIdentity);
+    if (released)
+    {
+      (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
+      (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+      publishRequestOutcome(m_kwinPreSubmissionOutcome, NativeConfigurationReleaseState::RELEASED,
+                            true);
+      m_kwinTransactionBaseline.reset();
+      m_kwinTransactionIntent.reset();
+      m_kwinTransactionSharedIntent.reset();
+      m_kwinTransactionToken = 0;
+      m_kwinTransactionRequestIdentity = {};
+      m_kwinSharedTransactionIdentity.reset();
+      m_kwinTransactionVerifiedObservation.reset();
+      m_kwinTransactionResolutionEvidence.reset();
+      m_kwinTransactionLastPublishedOutcome.reset();
+      m_kwinTransactionLastPublishedReleaseState = NativeConfigurationReleaseState::NOT_CREATED;
+      m_kwinTransactionWasSubmitted = false;
+      m_kwinTransactionWasManual = false;
+      m_kwinTransactionLastReportedPhase = Phase::IDLE;
+    }
+    else
+      publishRequestOutcome(PhysicalDisplayTransactionOutcomeKind::PREPARED,
+                            NativeConfigurationReleaseState::OWNED, true);
+    (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+    return;
+  }
+
+  bool callbackInvoked = false;
+  bool nativeModeValid = false;
+  bool submitPermissionValid = true;
+  bool submissionClaimed = false;
+  bool requestClaimedNativeBoundary = false;
+  KWinPendingSubmissionResult pendingSubmissionResult = KWinPendingSubmissionResult::BUSY;
+  const auto admissionDeadline = pendingRequest->deadline;
+  KWinNativeSubmitResult submitResult = KWinNativeSubmitResult::REJECTED;
+  const auto executionResult = m_kwinOutputObserver->WithValidatedNative(
+      observation, request, finalProposal,
+      [&](const wayland::kde_output_device_v2_t& nativeDevice,
+          const wayland::kde_output_device_mode_v2_t* nativeMode) {
+        callbackInvoked = true;
+        nativeModeValid = nativeMode && static_cast<bool>(*nativeMode);
+        if (std::chrono::steady_clock::now() >= admissionDeadline)
+        {
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-REQUEST state=EXPIRED requestSequence={} "
+                    "reason=ADMISSION_DEADLINE_AT_SUBMIT_BOUNDARY submitted=false",
+                    token);
+          return;
+        }
+        const bool currentManualPermission =
+            KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE")) &&
+            m_kwinNativeConfigurationOwner && m_kwinOutputObserver && m_kwinManagementObserver;
+        submitPermissionValid = KWinPhysicalModeRequestPermissionEnabled(
+            pendingRequest->origin, currentManualPermission,
+            getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+        if (!submitPermissionValid)
+        {
+          CLog::Log(LOGDEBUG,
+                    "KWOUTPUT-MODE-REQUEST state=REJECTED requestSequence={} "
+                    "reason=REQUEST_PERMISSION_REVOKED_AT_SUBMIT_BOUNDARY submitted=false",
+                    requestIdentity.sequence);
+          return;
+        }
+        if (nativeDevice && nativeModeValid)
+        {
+          pendingSubmissionResult = m_kwinPhysicalDisplayAdaptation.CommitNativeSubmission(
+              requestIdentity, std::chrono::steady_clock::now());
+          if (pendingSubmissionResult == KWinPendingSubmissionResult::CLAIMED)
+          {
+            submissionClaimed = true;
+            requestClaimedNativeBoundary = true;
+            submitResult = owner.SubmitMode(token, nativeDevice, *nativeMode);
+            if (submitResult != KWinNativeSubmitResult::REJECTED)
+            {
+              (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
+              submissionClaimed = false;
+            }
+          }
+        }
+      });
+
+  if (executionResult != KWinNativeValidation::ACCEPT ||
+      submitResult == KWinNativeSubmitResult::REJECTED)
+  {
+    const bool submittedOrUncertain =
+        owner.Phase() == Phase::SUBMITTED || owner.Phase() == Phase::ACKED;
+    if (submittedOrUncertain)
+    {
+      if (submissionClaimed)
+        (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
+      m_kwinTransactionWasSubmitted = true;
+      m_kwinTransactionStarted = std::chrono::steady_clock::now();
+      m_kwinTransactionLastReportedPhase = owner.Phase();
+      publishRequestOutcome(PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION,
+                            NativeConfigurationReleaseState::OWNED, true);
+      (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+      CLog::Log(LOGDEBUG,
+                "KWOUTPUT-MODE-TXN state=ISSUE_UNCERTAIN transaction={} requestSequence={} "
+                "executionResult={} callbackInvoked={} nativeModeValid={} retained=true",
+                token, requestIdentity.sequence, static_cast<int>(executionResult), callbackInvoked,
+                nativeModeValid);
+      return;
+    }
+
+    if (submissionClaimed)
+      (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
+    if (owner.Phase() == Phase::PREPARED)
+      (void)owner.CancelPrepared(token);
+    if (pendingSubmissionResult == KWinPendingSubmissionResult::EXPIRED ||
+        std::chrono::steady_clock::now() >= admissionDeadline)
+      m_kwinPreSubmissionOutcome = PhysicalDisplayTransactionOutcomeKind::EXPIRED_BEFORE_SUBMISSION;
+    else if (pendingSubmissionResult == KWinPendingSubmissionResult::SUPERSEDED ||
+             (!requestClaimedNativeBoundary &&
+              classifyUnsubmittedRequest(
+                  requestIdentity,
+                  PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION) ==
+                  PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION))
+      m_kwinPreSubmissionOutcome =
+          PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION;
+    else
+      m_kwinPreSubmissionOutcome = PhysicalDisplayTransactionOutcomeKind::FAILED_BEFORE_SUBMISSION;
+    const bool released = owner.ReleaseConfiguration();
+    CLog::Log(LOGDEBUG,
+              "KWOUTPUT-MODE-TXN state=REJECTED requestSequence={} transaction={} "
+              "reason=SUBMIT_BOUNDARY executionResult={} callbackInvoked={} "
+              "nativeModeValid={} permissionValid={} released={}",
+              manualRequest.requestSequence, token, static_cast<int>(executionResult),
+              callbackInvoked, nativeModeValid, submitPermissionValid, released);
+    if (released)
+    {
+      (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+      (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
+      publishRequestOutcome(m_kwinPreSubmissionOutcome, NativeConfigurationReleaseState::RELEASED,
+                            true);
+      m_kwinTransactionBaseline.reset();
+      m_kwinTransactionIntent.reset();
+      m_kwinTransactionSharedIntent.reset();
+      m_kwinTransactionToken = 0;
+      m_kwinTransactionRequestIdentity = {};
+      m_kwinSharedTransactionIdentity.reset();
+      m_kwinTransactionVerifiedObservation.reset();
+      m_kwinTransactionResolutionEvidence.reset();
+      m_kwinTransactionLastPublishedOutcome.reset();
+      m_kwinTransactionLastPublishedReleaseState = NativeConfigurationReleaseState::NOT_CREATED;
+      m_kwinTransactionWasSubmitted = false;
+      m_kwinTransactionWasManual = false;
+      m_kwinTransactionLastReportedPhase = Phase::IDLE;
+    }
+    else
+      publishRequestOutcome(PhysicalDisplayTransactionOutcomeKind::PREPARED,
+                            NativeConfigurationReleaseState::OWNED, true);
+    return;
+  }
+
+  m_kwinTransactionWasSubmitted =
+      owner.Phase() == Phase::SUBMITTED || owner.Phase() == Phase::ACKED;
+  m_kwinTransactionStarted = std::chrono::steady_clock::now();
+  m_kwinTransactionLastReportedPhase = owner.Phase();
+  (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
+  publishRequestOutcome(submitResult == KWinNativeSubmitResult::SUBMITTED
+                            ? PhysicalDisplayTransactionOutcomeKind::SUBMITTED
+                            : PhysicalDisplayTransactionOutcomeKind::UNRESOLVED_AFTER_SUBMISSION,
+                        NativeConfigurationReleaseState::OWNED, true);
+  (void)m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity);
+  CLog::Log(LOGDEBUG,
+            "KWOUTPUT-MODE-TXN state={} transaction={} requestSequence={} owner={} "
+            "surface={} outputGlobal={} catalogue={} deviceLifetime={} "
+            "targetModeIdentity={} target={}x{}@{}mHz callbackInvoked={} nativeModeValid={}",
+            submitResult == KWinNativeSubmitResult::SUBMITTED ? "SUBMITTED" : "ISSUE_UNCERTAIN",
+            token, manualRequest.requestSequence, static_cast<int>(owner.Phase()),
+            baseline.presentationSurfaceGeneration, baseline.waylandOutputGlobal,
+            baseline.catalogueGeneration, baseline.identity.deviceLifetime,
+            intent.targetNativeModeIdentity, intent.width, intent.height, intent.refreshMilliHz,
+            callbackInvoked, nativeModeValid);
 }
 
 std::optional<CSizeInt> CWinSystemWayland::FullscreenOutputExtent()
@@ -3430,6 +4751,229 @@ bool CWinSystemWayland::MessagePump()
   // This is the application-owner service boundary. Process queued Wayland invalidations first;
   // ProcessRuntimeWaylandState then services recovery only after that delivery has unwound.
   ProcessRuntimeWaylandState();
+
+  // Consume completed KWin evidence against the exact current surface/output
+  // association. This is read-only and does not affect the existing resolution
+  // whitelist or physical mode configuration path.
+  if (m_kwinOutputObserver)
+  {
+    const std::string diagnostic = m_kwinOutputObserver->DiagnosticSnapshot();
+    if (diagnostic != m_lastKWinBoundaryDiagnostic)
+    {
+      m_lastKWinBoundaryDiagnostic = diagnostic;
+      CLog::Log(LOGDEBUG, "KWOUTPUT-BOUNDARY {}", diagnostic);
+    }
+    KWinSelectedOutputEvidence selected;
+    std::shared_ptr<COutput> selectedWaylandOutput;
+    if (m_displayOutputAuthorityState == DisplayOutputAuthorityState::AUTHORITATIVE &&
+        m_displayOutputSnapshot && m_displayOutputSnapshot->generation &&
+        m_displayOutputSnapshot->generation->IsValid() &&
+        m_displayOutputSnapshot->currentMode &&
+        m_displayOutputSnapshot->identity.backendId && m_presentationSurfaceIdentity &&
+        m_presentationSurfaceIdentity->IsValid())
+    {
+      std::shared_ptr<COutput> output;
+      {
+        std::unique_lock lock(m_surfaceOutputsMutex);
+        const auto authority = SelectObservedDisplayOutput(m_surfaceOutputs);
+        if (authority.state == DisplayOutputAuthorityState::AUTHORITATIVE)
+          output = authority.output;
+      }
+      if (output &&
+          *m_displayOutputSnapshot->identity.backendId ==
+              std::to_string(output->GetGlobalName()))
+      {
+        bool registeredOutputMatches = false;
+        {
+          std::unique_lock lock(m_outputsMutex);
+          const auto found = m_outputs.find(output->GetGlobalName());
+          registeredOutputMatches = found != m_outputs.end() && found->second == output;
+        }
+        if (registeredOutputMatches)
+        {
+          const auto& mode = *m_displayOutputSnapshot->currentMode;
+          const auto global = output->GetGlobalName();
+          selected = {output->GetName(), mode.pixelExtent.Width(), mode.pixelExtent.Height(),
+                      mode.refreshMilliHz, m_displayOutputSnapshot->generation->value, true,
+                      m_presentationSurfaceIdentity->generation, global};
+          selectedWaylandOutput = std::move(output);
+        }
+      }
+    }
+    const auto completedKWinDevices = m_kwinOutputObserver->Completed();
+    const auto& observed =
+        m_kwinObservationResolver.Resolve(selected, completedKWinDevices);
+
+    const auto catalogueUpdate = m_kwinPhysicalModeCataloguePublisher.Update(observed);
+    if (catalogueUpdate == KWinPhysicalModeCatalogueUpdate::PUBLISHED ||
+        catalogueUpdate == KWinPhysicalModeCatalogueUpdate::REPLACED)
+    {
+      m_kwinModeResolutionCatalogue.clear();
+      const auto& catalogue = *m_kwinPhysicalModeCataloguePublisher.Get();
+      const auto currentMode = std::find_if(
+          catalogue.modes.begin(), catalogue.modes.end(),
+          [](const auto& mode) { return mode.current; });
+      m_kwinModeResolutionCatalogue.reserve(catalogue.modes.size());
+      for (const auto& mode : catalogue.modes)
+      {
+        // This is a compatibility projection only. The exact mHz and native
+        // mode identity remain alongside RESOLUTION_INFO, and these entries
+        // are never inserted into CDisplaySettings or used for native selection.
+        const auto projection = ProjectPhysicalDisplayMode(
+            PhysicalDisplayMode{{mode.width, mode.height}, mode.refreshMilliHz,
+                                mode.current, false});
+        RESOLUTION_INFO resolution;
+        UpdateDesktopResolution(resolution, catalogue.connectorName,
+                                projection.pixelExtent.Width(),
+                                projection.pixelExtent.Height(),
+                                projection.refreshRate, 0);
+        m_kwinModeResolutionCatalogue.push_back(
+            {catalogue.deviceLifetime, mode.nativeModeIdentity,
+             mode.refreshMilliHz, mode.current, std::move(resolution)});
+        CLog::Log(LOGDEBUG,
+                  "KWOUTPUT-CATALOGUE-MODE generation={} deviceLifetime={} nativeMode={} "
+                  "physical={}x{}@{}mHz current={}",
+                  catalogue.catalogueGeneration, catalogue.deviceLifetime,
+                  mode.nativeModeIdentity, mode.width, mode.height,
+                  mode.refreshMilliHz, mode.current);
+      }
+      m_lastKWinModeCatalogueDiagnostic =
+          std::to_string(catalogue.catalogueGeneration) + ":PUBLISHED:" +
+          std::to_string(catalogue.deviceLifetime) + ":" +
+          std::to_string(catalogue.waylandOutputGlobal);
+      CLog::Log(LOGDEBUG,
+                "KWOUTPUT-CATALOGUE state=PUBLISHED generation={} surface={} outputGlobal={} "
+                "connector={} deviceLifetime={} deviceGeneration={} modes={} currentMode={} "
+                "physicalMode={}x{}@{}mHz surfaceLogical={}x{} bufferExtent={}x{}",
+                catalogue.catalogueGeneration, catalogue.presentationSurfaceGeneration,
+                catalogue.waylandOutputGlobal, catalogue.connectorName,
+                catalogue.deviceLifetime, catalogue.deviceCompletedGeneration,
+                catalogue.modes.size(), catalogue.currentModeIdentity,
+                currentMode == catalogue.modes.end() ? 0 : currentMode->width,
+                currentMode == catalogue.modes.end() ? 0 : currentMode->height,
+                currentMode == catalogue.modes.end() ? 0 : currentMode->refreshMilliHz,
+                selectedWaylandOutput ? m_surfaceSize.Width() : 0,
+                selectedWaylandOutput ? m_surfaceSize.Height() : 0,
+                selectedWaylandOutput ? m_bufferSize.Width() : 0,
+                selectedWaylandOutput ? m_bufferSize.Height() : 0);
+    }
+    else if (catalogueUpdate == KWinPhysicalModeCatalogueUpdate::INVALIDATED ||
+             catalogueUpdate == KWinPhysicalModeCatalogueUpdate::GENERATION_EXHAUSTED)
+    {
+      m_kwinModeResolutionCatalogue.clear();
+      const auto reason = catalogueUpdate ==
+                                  KWinPhysicalModeCatalogueUpdate::GENERATION_EXHAUSTED
+                              ? "GENERATION_EXHAUSTED"
+                              : "AUTHORITY_OR_MODE_EVIDENCE_LOST";
+      const auto diagnostic = std::string(reason) + ":" +
+                              std::to_string(observed.selectedOutputGeneration) + ":" +
+                              std::to_string(observed.waylandOutputGlobal);
+      if (diagnostic != m_lastKWinModeCatalogueDiagnostic)
+      {
+        m_lastKWinModeCatalogueDiagnostic = diagnostic;
+        CLog::Log(LOGDEBUG, "KWOUTPUT-CATALOGUE state=INVALIDATED reason={} outputGlobal={}",
+                  reason, observed.waylandOutputGlobal);
+      }
+    }
+
+    const auto& qualifiedCatalogue = m_kwinPhysicalModeCataloguePublisher.Get();
+    KODI::WINDOWING::PhysicalDisplayBackendCapabilities sharedCapabilities;
+    sharedCapabilities.qualifiedOutputAssociation =
+        observed.status == KWinOutputObservationStatus::CURRENT && observed.device &&
+        observed.presentationSurfaceGeneration != 0 && observed.waylandOutputGlobal != 0;
+    sharedCapabilities.qualifiedModeInventory =
+        qualifiedCatalogue && !qualifiedCatalogue->modes.empty();
+    sharedCapabilities.nativeModeSubmission = m_kwinManagementObserver &&
+                                              m_kwinNativeConfigurationOwner &&
+                                              m_kwinManagementObserver->CanCreateConfiguration();
+    sharedCapabilities.physicalModeObservation =
+        observed.device && observed.device->complete &&
+        observed.device->completedAt != std::chrono::steady_clock::time_point{};
+    sharedCapabilities.physicalModeVerification =
+        m_kwinOutputObserver && m_kwinNativeConfigurationOwner;
+
+    auto sharedSnapshot =
+        qualifiedCatalogue
+            ? BuildKWinPhysicalDisplaySnapshot(*qualifiedCatalogue, observed, sharedCapabilities,
+                                               m_kwinDisplayAdapterLifetime)
+            : std::nullopt;
+    const auto now = std::chrono::steady_clock::now();
+    const char* manualGate = getenv("KODI_W3_KWIN_TRANSACTION_ENABLE");
+    const bool manualPermission = KWinNativeTransactionGateEnabled(manualGate) &&
+                                  m_kwinNativeConfigurationOwner && m_kwinOutputObserver &&
+                                  m_kwinManagementObserver;
+  const bool internalPermission = KWinPhysicalModeRequestPermissionEnabled(
+      DisplayModeRequestOrigin::PLAYBACK_POLICY, manualPermission,
+      getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+    KWinDisplayAdaptationAvailability sharedAvailability;
+    sharedAvailability.capabilities = sharedCapabilities;
+    sharedAvailability.physicalOutputAvailable = sharedSnapshot.has_value();
+    sharedAvailability.currentModeExecutable =
+        sharedSnapshot && sharedSnapshot->CanRequestMode(now, KWIN_MAX_PHYSICAL_OBSERVATION_AGE);
+    sharedAvailability.manualRequestPermitted = manualPermission;
+    sharedAvailability.internalRequestPermitted = internalPermission;
+    sharedAvailability.nativeTransactionOutstanding =
+        m_kwinTransactionBaseline.has_value() ||
+        (m_kwinNativeConfigurationOwner && m_kwinNativeConfigurationOwner->HasConfiguration());
+    m_kwinPhysicalDisplayAdaptation.PublishSnapshot(std::move(sharedSnapshot), sharedAvailability);
+
+    ProgressKWinNativeModeTransactions(observed);
+
+    if (!m_kwinInitialSelectionDiagnosticLogged)
+    {
+      m_kwinInitialSelectionDiagnosticLogged = true;
+      CLog::Log(LOGINFO,
+                "KWOUTPUT-SELECTED initial authoritative={} connector={} "
+                "selectedGeneration={} publicationGeneration={} status={}",
+                selected.authoritative, selected.connectorName,
+                selected.selectedOutputGeneration,
+                observed.publicationGeneration,
+                static_cast<int>(observed.status));
+    }
+    if (observed.publicationGeneration != 0 &&
+        observed.publicationGeneration != m_lastKWinObservationLoggedGeneration)
+    {
+      m_lastKWinObservationLoggedGeneration = observed.publicationGeneration;
+      const auto status = [](KWinOutputObservationStatus value) {
+        switch (value)
+        {
+          case KWinOutputObservationStatus::CURRENT: return "CURRENT";
+          case KWinOutputObservationStatus::AMBIGUOUS: return "AMBIGUOUS";
+          case KWinOutputObservationStatus::INCOMPLETE: return "INCOMPLETE";
+          case KWinOutputObservationStatus::MODE_MISMATCH: return "MODE_MISMATCH";
+          case KWinOutputObservationStatus::UNAVAILABLE: return "UNAVAILABLE";
+        }
+        return "UNKNOWN";
+      };
+      CLog::Log(LOGINFO,
+                "KWOUTPUT-OBSERVED status={} connector={} uuid={} edidSha256={} "
+                "mode={}x{}@{}mHz hdr={} deviceLifetime={} deviceGeneration={} "
+                "selectedGeneration={} publicationGeneration={}",
+                status(observed.status),
+                observed.device ? observed.device->connectorName : selected.connectorName,
+                observed.device ? observed.device->uuid : "",
+                observed.device ? observed.device->edidDigest : "",
+                observed.device ? observed.device->width : 0,
+                observed.device ? observed.device->height : 0,
+                observed.device ? observed.device->refreshMilliHz : 0,
+                observed.device ? observed.device->hdrEnabled : false,
+                observed.device ? observed.device->deviceLifetime : 0,
+                observed.device ? observed.device->completedGeneration : 0,
+                observed.selectedOutputGeneration, observed.publicationGeneration);
+    }
+  }
+
+  // W3-C3-B2-H2: value-only management availability diagnostics.
+  if (m_kwinManagementObserver)
+  {
+    const std::string diagnostic =
+        m_kwinManagementObserver->DiagnosticSnapshot();
+    if (diagnostic != m_lastKWinManagementDiagnostic)
+    {
+      m_lastKWinManagementDiagnostic = diagnostic;
+      CLog::Log(LOGINFO, "KWOUTPUT-MANAGEMENT {}", diagnostic);
+    }
+  }
 
   // W3-B1-P2: shared owner-thread observation consumption.
   // No policy refresh, output invalidation or presentation mutation.

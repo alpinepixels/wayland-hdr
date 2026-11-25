@@ -241,6 +241,22 @@ size_t CWaylandOwnerTaskExecutor::ProcessBatch(size_t maximumTasks, bool execute
         reconcile(task);
       }
     }
+    if (task.completed)
+    {
+      try
+      {
+        task.completed();
+      }
+      catch (const std::exception& exception)
+      {
+        CLog::Log(LOGERROR, "Wayland owner task completion notification failed: {}",
+                  exception.what());
+      }
+      catch (...)
+      {
+        CLog::Log(LOGERROR, "Wayland owner task completion notification failed");
+      }
+    }
     CompleteOne();
     ++executed;
   }

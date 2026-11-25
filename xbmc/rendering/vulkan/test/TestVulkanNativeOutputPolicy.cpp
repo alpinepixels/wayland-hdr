@@ -448,8 +448,31 @@ TEST(VulkanNativeOutputPolicyTest,
                      OutputPreparationSupport::UNSUPPORTED, runtime.Generation()};
 
   const OutputTransitionCorrelation correlation{{7}, 9};
+  VideoPresentationWorkTicket outputWorkTicket;
+  outputWorkTicket.identity = {1, 1};
+  outputWorkTicket.source = intent.sourceIdentity;
+  outputWorkTicket.handle = frameAuthorization.frameHandle;
+  outputWorkTicket.timelineGeneration = intent.sourceIdentity.timelineGeneration;
+  outputWorkTicket.schedulerLifecycleGeneration = 1;
+  outputWorkTicket.rendererLifecycleGeneration = intent.rendererLifecycleGeneration;
+  outputWorkTicket.rendererExecutionGeneration = intent.rendererExecutionGeneration;
+  outputWorkTicket.runtimeOwnerIdentity = scope.runtimeCandidateOwner.value;
+  outputWorkTicket.runtimeGeneration = scope.runtimeGeneration;
+  outputWorkTicket.executionContextGeneration = scope.executionContextGeneration;
+  outputWorkTicket.presentationTargetGeneration = scope.presentationGeneration.value;
+  outputWorkTicket.presentationTargetIdentity = scope.presentationIdentity;
+  outputWorkTicket.outputPolicyAuthorityIdentity = scope.outputPolicy.authorityIdentity;
+  outputWorkTicket.outputPolicyGeneration = scope.outputPolicy.generation;
+  outputWorkTicket.rendererPolicyGeneration = intent.rendererPolicyGeneration;
+  outputWorkTicket.displayPolicyGeneration = intent.displayPolicyGeneration;
+  outputWorkTicket.settingsPolicyGeneration = intent.settingsPolicyGeneration;
+  const auto outputContext = runtime.CompositionGraph()->ExecutionContext();
+  const VulkanVideoOutputCandidateOutputIdentity outputIdentity{
+      intent.sourceIdentity, outputWorkTicket,
+      VulkanOutputTargetHandle{1, 0, 1, 1, 1, outputContext}, 1,
+      runtime.OutputTransformGeneration(), 1, 0, std::nullopt, std::nullopt};
   const VulkanVideoOutputCandidatePreparation candidate{
-      scope, preparation, correlation, frameAuthorization, intent.sourceIdentity};
+      scope, preparation, correlation, frameAuthorization, intent.sourceIdentity, outputIdentity};
   ASSERT_TRUE(candidate.IsValid());
 
   // C4-R3 physical flight: a newer scope and a completed output can both be

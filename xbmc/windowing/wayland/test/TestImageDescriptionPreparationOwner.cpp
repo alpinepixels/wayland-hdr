@@ -39,6 +39,8 @@ public:
       auto task = std::move(tasks.front());
       tasks.pop_front();
       task.execute();
+      if (task.ownerCompletionWake)
+        task.ownerCompletionWake();
     }
   }
 

@@ -649,6 +649,13 @@ public:
       PresentationTargetUseCorrelation successor,
       const VideoOutputContracts& contracts,
       const OutputResourceTokens& resources);
+  //! Geometry-only sibling of the same GUI SDR baseline handoff. The predecessor and successor
+  //! target identities must match except for a different drawable generation.
+  [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiGeometryBaseline(
+      PresentationTargetUseCorrelation predecessor,
+      PresentationTargetUseCorrelation successor,
+      const VideoOutputContracts& contracts,
+      const OutputResourceTokens& resources);
   //! Consumes only the discarded GUI-only SDR request already fulfilled by an exact
   //! physically presented C4 baseline. Never revokes an activatable or different request.
   [[nodiscard]] bool CompleteSupersededGuiSdrPending(
@@ -753,6 +760,13 @@ public:
 
 private:
   friend class VideoOutputShadowObserver;
+
+  [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiBaseline(
+      PresentationTargetUseCorrelation predecessor,
+      PresentationTargetUseCorrelation successor,
+      const VideoOutputContracts& contracts,
+      const OutputResourceTokens& resources,
+      bool geometryOnly);
 
   // Called only after the transition-service commit gate has validated the prepared ticket and
   // excluded coordinator mutation. The retiring vector capacity is reserved during preparation.

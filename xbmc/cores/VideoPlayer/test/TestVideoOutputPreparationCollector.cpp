@@ -92,6 +92,30 @@ TEST(VideoOutputPreparationDomainContract, RejectsUnsupportedOrMismatchedDomains
                                              VideoOutputMode::SDR));
 }
 
+TEST(VideoOutputPreparationDomainContract, SeparatesUnavailableTargetFactsFromDomainMismatch)
+{
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::INCOMPLETE,
+                                              OutputEncoding::INVALID,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::TARGET_FACTS_UNAVAILABLE);
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::UNSUPPORTED,
+                                              OutputEncoding::INVALID,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::TARGET_FACTS_UNAVAILABLE);
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::AVAILABLE,
+                                              OutputEncoding::PQ_BT2020,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::TARGET_DOMAIN_MISMATCH);
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::AVAILABLE,
+                                              OutputEncoding::INVALID,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::TARGET_DOMAIN_MISMATCH);
+  EXPECT_EQ(ClassifyVideoGuiTargetFactsDomain(OutputPreparationAvailability::AVAILABLE,
+                                              OutputEncoding::SDR_BT709,
+                                              OutputEncoding::SDR_BT709),
+            VideoGuiTargetFactsDomainResult::MATCH);
+}
+
 TEST(VideoOutputPreparationDomainContract, ClassifiesExactTargetNominationAndSameDomainReuse)
 {
   const auto pq = ExpectedVideoGuiDomainContract(OutputEncoding::PQ_BT2020,

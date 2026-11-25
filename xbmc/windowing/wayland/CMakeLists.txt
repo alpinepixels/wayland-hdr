@@ -4,6 +4,8 @@ set_source_files_properties(${WAYLAND_EXTRA_PROTOCOL_GENERATED_DIR}/wayland-extr
                             PROPERTIES GENERATED TRUE SKIP_LINTING ON)
 
 set(SOURCES GamescopeHdrControl.cpp
+            KWinKdeOutputProtocol.cpp
+            KWinKdeOutputManagementProtocol.cpp
             ColorManagementCapabilities.cpp
             EglSurfaceCapabilities.cpp
             PixelRatio.cpp
@@ -40,6 +42,12 @@ set(SOURCES GamescopeHdrControl.cpp
             XkbcommonKeymap.cpp)
 
 set(HEADERS GamescopeHdrControl.h
+            KWinKdeOutputProtocol.h
+            KWinKdeOutputManagementProtocol.h
+            KWinEdidDigest.h
+            KWinOutputObservation.h
+            KWinOutputDeviceObserver.h
+            KWinNativeProxyRevalidation.h
             GamescopeHdrControlState.h
             ColorManagementCapabilities.h
             EglSurfaceCapabilities.h

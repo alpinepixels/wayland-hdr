@@ -12,6 +12,7 @@
 #include "settings/lib/ISettingCallback.h"
 #include "threads/CriticalSection.h"
 #include "utils/Observer.h"
+#include "windowing/DisplayModeSelector.h"
 #include "windowing/Resolution.h"
 
 #include <map>
@@ -61,6 +62,19 @@ public:
    \sa GetCurrentResolution
    */
   RESOLUTION GetDisplayResolution() const;
+
+  //! Snapshot of the existing settings mapped to the qualified physical mode catalogue.
+  //! This is policy input only; it does not submit a request or change the display.
+  [[nodiscard]] std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> GetDisplayAdaptationPolicy()
+      const;
+
+  //! Production settings consumer for the shared pure selector. R69D-3 deliberately stops at
+  //! this decision and does not publish a native mode intent.
+  [[nodiscard]] KODI::WINDOWING::PhysicalDisplayModeSelectionDecision SelectPhysicalDisplayMode(
+      const KODI::WINDOWING::PlaybackVideoContentEvidence& content,
+      std::chrono::steady_clock::time_point now,
+      std::chrono::steady_clock::duration maximumObservationAge =
+          KODI::WINDOWING::DISPLAY_MODE_OBSERVATION_MAX_AGE) const;
 
   const RESOLUTION_INFO& GetResolutionInfo(size_t index) const;
   const RESOLUTION_INFO& GetResolutionInfo(RESOLUTION resolution) const;
@@ -149,6 +163,9 @@ protected:
   static RESOLUTION FindBestMatchingResolution(const std::map<RESOLUTION, RESOLUTION_INFO> &resolutionInfos, int width, int height, float refreshrate, unsigned int flags);
 
 private:
+  [[nodiscard]] std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> GetDisplayAdaptationPolicy(
+      const std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot) const;
+
   // holds the real gui resolution
   RESOLUTION m_currentResolution;
 
@@ -160,6 +177,8 @@ private:
   float m_pixelRatio{1.0f}; // current pixel ratio
   float m_verticalShift{0.0f}; // current vertical shift
   bool m_nonLinearStretched{false}; // current non-linear stretch
+
+  mutable KODI::WINDOWING::DisplayAdaptationPolicyRevisionTracker m_adaptationPolicyRevision;
 
   bool m_resolutionChangeAborted{false};
   mutable CCriticalSection m_critical;

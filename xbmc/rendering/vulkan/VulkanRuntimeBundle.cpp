@@ -420,6 +420,12 @@ bool VulkanRuntimeBundle::BeginQuiesce() noexcept
     m_native.video->SetAcceptingNewWork(false);
   if (m_native.pqPresentation && m_native.pqPresentation->HasPendingAcquire())
     static_cast<void>(m_native.pqPresentation->CancelPendingAcquire());
+  // Cancellation is the terminal event for an unsubmitted candidate output. Release only a
+  // producer-complete PQ lease that has not entered the presentation executor, and release the
+  // SDR publication pin only when no native presentation transaction owns a read lease.
+  if (m_native.pqPresentation)
+    static_cast<void>(m_native.pqPresentation->RetireUnsubmittedFirstCandidateVideoOutput());
+  ReleaseCandidateFirstVideoSdrOutputPin();
   // Candidate-local graph leases and immutable command origins establish this runtime's drain.
   // Commands owned by another runtime may continue on the shared Foundation; whole-pool
   // quiescence remains required only by IsQuiescent() before destroying the Foundation itself.
@@ -435,6 +441,7 @@ bool VulkanRuntimeBundle::BeginQuiesce() noexcept
     m_localQuiescenceCertificate = std::move(certificate);
     m_quiescenceReached = true;
     m_state = VulkanRuntimeState::QUIESCENT;
+    ReleaseQuiescentCandidateVideoInputRetention();
   }
   return true;
 }
@@ -531,10 +538,19 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
     const KODI::VIDEO::PresentationTargetGeneration& generation,
     const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept
 {
+  if (!CanRevokeUnsubmittedPresentationForSupersededTarget(generation, identity))
+    return false;
+
   auto* wayland = m_native.wayland.get();
   auto* presentation = m_native.presentation.get();
   const VulkanWaylandPresentationTargetIdentity* nativeIdentity =
       wayland && wayland->Target().IsReady() ? &wayland->Target().Identity() : nullptr;
+  const KODI::VIDEO::PhysicalActivationRuntimeIdentity runtimeIdentity{
+      m_ownerInstanceIdentity, m_generation};
+  const bool exactFirstCandidateOutputCanBeRetired =
+      m_lastPresentedOutput && m_frameCoordinator &&
+      m_frameCoordinator->CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+          runtimeIdentity, generation.value, identity, *m_lastPresentedOutput);
   const char* rejectReason =
       !generation.IsValid()                 ? "INVALID_PTA_GENERATION"
       : !identity.IsValid()                 ? "INVALID_TARGET_IDENTITY"
@@ -550,9 +566,12 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
       : nativeIdentity->drawable != identity.drawable ? "NATIVE_TARGET_DRAWABLE_MISMATCH"
       : (!presentation && !m_native.pqPresentation) ? "PRESENTATION_GRAPHS_ABSENT"
       : (presentation && presentation->Coordinator().IsPending()) ||
-                (m_native.pqPresentation && m_native.pqPresentation->HasOutstandingOwnership())
+                (m_native.pqPresentation && m_native.pqPresentation->IsPending())
           ? "NATIVE_PRESENTATION_PENDING"
-      : m_lastPresentedOutput                ? "OUTPUT_ALREADY_PRESENTED"
+      : (wayland && wayland->HasOutstandingPresentationOwnership())
+          ? "NATIVE_WSI_OWNERSHIP_OUTSTANDING"
+      : (m_lastPresentedOutput && !exactFirstCandidateOutputCanBeRetired)
+          ? "OUTPUT_ALREADY_PRESENTED"
       : m_unsubmittedPresentationRevoked      ? "ALREADY_REVOKED"
                                                : nullptr;
   if (rejectReason)
@@ -570,8 +589,50 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
     return false;
   }
 
+  // A discarded compositor callback does not release the WSI image. The guard above therefore
+  // keeps this branch closed until the exact present-fence ownership has been observed. Once
+  // released, retire only the candidate-scoped first-present publication that matches this
+  // runtime, old drawable and exact last-presented output handle. Ordinary or otherwise
+  // presented output remains protected by OUTPUT_ALREADY_PRESENTED.
+  if (m_lastPresentedOutput)
+  {
+    const auto exactOutput = *m_lastPresentedOutput;
+    if (!m_frameCoordinator ||
+        !m_frameCoordinator->CancelFirstCandidateGuiOnlySdrForSupersededTarget(
+            runtimeIdentity, generation.value, identity, exactOutput))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-RUNTIME-PRESENTATION phase=INITIAL_SUPERSESSION_CHECK result=REJECTED "
+          "reason=FIRST_CANDIDATE_OUTPUT_RETIREMENT_PENDING runtimeOwner={} "
+          "runtimeGeneration={} ptaGeneration={} outputPoolGeneration={} outputSlot={} "
+          "outputSlotGeneration={}",
+          m_ownerInstanceIdentity.value, m_generation, generation.value,
+          exactOutput.poolGeneration, exactOutput.slot, exactOutput.slotGeneration);
+      return false;
+    }
+    m_lastPresentedOutput.reset();
+  }
+
   if (m_frameCoordinator)
     static_cast<void>(m_frameCoordinator->CancelHeldFirstCandidateGuiOnlySdr());
+
+  // A PQ first-candidate output is safe to release only while it remains in the retained
+  // completed-output slot. CanRevoke... above excludes an executor, pending acquire and WSI
+  // ownership. Retire this exact lease before the candidate runtime is quiesced.
+  if (m_native.pqPresentation)
+  {
+    const auto cancellation = m_native.pqPresentation->CancelPendingAcquire();
+    if (cancellation == VulkanRuntimePqPresentationGraphStatus::FAILED)
+      return false;
+    if (cancellation == VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE)
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-RUNTIME-PRESENTATION phase=SUPERSEDE_CANCEL result=WAITING "
+          "reason=EXACT_PRE_SUBMIT_ACQUIRE_OWNED owner={} runtimeGeneration={} "
+          "ptaGeneration={} drawable={}",
+          m_ownerInstanceIdentity.value, m_generation, generation.value, identity.drawable.value);
+  }
 
   // A completed PQ image belongs to this exact candidate target. If the initial, still-
   // unsubmitted presentation is superseded by a new drawable, that image can no longer be the
@@ -610,6 +671,10 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
   }
 
   m_unsubmittedPresentationRevoked = true;
+  // The candidate has lost the exact unsubmitted first-presentation authority. It no longer
+  // carries GUI material forward as a physical successor; its own current GUI lease may drain
+  // under the exact supersession retirement condition in ProgressQuiesce().
+  m_physicalSuccessorGuiHandoffAuthorized = false;
   m_supersededTargetGeneration = generation;
   m_supersededTargetIdentity = identity;
   m_supersededGuiPoolGeneration = m_native.gui ? m_native.gui->Targets().PoolGeneration() : 0;
@@ -619,6 +684,57 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
       "ptaGeneration={} drawable={} drainSubmission=SUPPRESSED",
       m_ownerInstanceIdentity.value, m_generation, generation.value, identity.drawable.value);
   return true;
+}
+
+bool VulkanRuntimeBundle::CanRevokeUnsubmittedPresentationForSupersededTarget(
+    const KODI::VIDEO::PresentationTargetGeneration& generation,
+    const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept
+{
+  const auto* wayland = m_native.wayland.get();
+  auto* presentation = m_native.presentation.get();
+  const auto* nativeIdentity = wayland && wayland->Target().IsReady()
+                                   ? &wayland->Target().Identity()
+                                   : nullptr;
+  const KODI::VIDEO::PhysicalActivationRuntimeIdentity runtimeIdentity{
+      m_ownerInstanceIdentity, m_generation};
+  const bool exactSdrFirstOutputCanRetire =
+      m_lastPresentedOutput && m_frameCoordinator &&
+      m_frameCoordinator->CanCancelFirstCandidateGuiOnlySdrForSupersededTarget(
+          runtimeIdentity, generation.value, identity, *m_lastPresentedOutput);
+  return generation.IsValid() && identity.IsValid() && m_state == VulkanRuntimeState::ACTIVE &&
+         m_presentationTargetIdentity == identity &&
+         OutputPresentationTargetGeneration() == generation.value && wayland && nativeIdentity &&
+         nativeIdentity->presentationGeneration == generation.value &&
+         nativeIdentity->surface == identity.surface && nativeIdentity->drawable == identity.drawable &&
+         (presentation || m_native.pqPresentation) &&
+         (!presentation || !presentation->Coordinator().IsPending()) &&
+         (!m_native.pqPresentation ||
+          m_native.pqPresentation->CanRetireUnsubmittedFirstCandidateVideoOutput()) &&
+         (!wayland->HasOutstandingPresentationOwnership() ||
+          (m_native.pqPresentation &&
+           m_native.pqPresentation->CanRetireUnsubmittedFirstCandidateVideoOutput())) &&
+         (!m_lastPresentedOutput || exactSdrFirstOutputCanRetire) &&
+         !m_unsubmittedPresentationRevoked;
+}
+
+VulkanPqDiscardedPresentationRetirementStatus
+VulkanRuntimeBundle::ProgressDiscardedPqPresentationForGeometrySupersession(
+    const KODI::VIDEO::PresentationTargetGeneration& generation,
+    const KODI::VIDEO::PresentationTargetIdentity& identity,
+    const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+    const KODI::VIDEO::VideoPresentationWorkTicket& workTicket,
+    KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity retentionLease) noexcept
+{
+  if (m_state != VulkanRuntimeState::ACTIVE || !generation.IsValid() || !identity.IsValid() ||
+      m_presentationTargetIdentity != identity || OutputPresentationTargetGeneration() != generation.value ||
+      !m_native.wayland || !m_native.wayland->Target().IsReady() ||
+      m_native.wayland->Target().Identity().presentationGeneration != generation.value ||
+      m_native.wayland->Target().Identity().surface != identity.surface ||
+      m_native.wayland->Target().Identity().drawable != identity.drawable ||
+      !m_native.pqPresentation)
+    return VulkanPqDiscardedPresentationRetirementStatus::STALE_IDENTITY;
+  return m_native.pqPresentation->ProgressDiscardedFirstCandidateVideoOutputRetirement(
+      output, workTicket, retentionLease);
 }
 
 VulkanRuntimeOutstandingOwnership VulkanRuntimeBundle::ObserveOutstandingOwnership() const noexcept
@@ -768,6 +884,45 @@ std::vector<uint64_t> VulkanRuntimeBundle::ShutdownProgressSnapshot() const
   return snapshot;
 }
 
+void VulkanRuntimeBundle::ReleaseQuiescentCandidateVideoInputRetention() noexcept
+{
+  if (m_state != VulkanRuntimeState::QUIESCENT ||
+      !m_localQuiescenceCertificate ||
+      !m_localQuiescenceCertificate->IsComplete() ||
+      (!m_unsubmittedPresentationRevoked &&
+       !m_unpresentedCandidateRetirementAuthorized))
+    return;
+
+  bool released{};
+  const auto releaseFromFrame =
+      [&](std::optional<VulkanRuntimeFrameInput::VideoFrame>& frame)
+  {
+    if (frame &&
+        frame->ReleaseCandidateInputRetentionForTerminalRuntime(
+            m_ownerInstanceIdentity.value, m_generation,
+            m_pendingPresentationGeneration, m_presentationTargetIdentity))
+      released = true;
+  };
+
+  releaseFromFrame(m_candidateFirstVideoFrame);
+  releaseFromFrame(m_presentedVideoFrame);
+
+  if (m_frameCoordinator &&
+      m_frameCoordinator->ReleaseTerminalCandidateVideoInputRetention(
+          m_ownerInstanceIdentity.value, m_generation,
+          m_pendingPresentationGeneration, m_presentationTargetIdentity))
+    released = true;
+
+  if (released)
+    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+        "VULKAN-CANDIDATE-INPUT-RETENTION result=RELEASED reason=TERMINAL_CANCEL "
+        "owner={} runtimeGeneration={} targetGeneration={} drawable={}",
+        m_ownerInstanceIdentity.value, m_generation,
+        m_pendingPresentationGeneration,
+        m_presentationTargetIdentity.drawable.value);
+}
+
 bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
 {
   if (m_state == VulkanRuntimeState::QUIESCENT)
@@ -776,6 +931,7 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
     // owns this present until its exact native release fence is acknowledged.
     if (m_native.wayland && m_native.wayland->Target().IsReady())
       static_cast<void>(m_native.wayland->ProgressPresentedReleasesForQuiesce());
+    ReleaseQuiescentCandidateVideoInputRetention();
     return IsLocallyQuiescent();
   }
   if (m_state != VulkanRuntimeState::QUIESCING)
@@ -783,21 +939,21 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
 
   ProgressNativeFrame(NativeFrameProgressMode::DRAIN);
 
-  // A queued VIDEO_GUI preparation belongs to a producer ticket that final shutdown has revoked:
-  // no frame will ever adopt it. Retire it through the same owner path as video-graph detach,
-  // which reconciles any submitted preparation through its exact GPU completion before
-  // releasing the completed composition lease. Without this, a prepared frame that was never
-  // adopted keeps its composition target COMPLETE and the runtime never becomes quiescent.
-  if (m_finalShutdownGuiRetirementAuthorized && !m_physicalSuccessorGuiHandoffAuthorized &&
-      m_frameCoordinator && m_frameCoordinator->HasQueuedVideoGuiTransaction())
-  {
-    const auto retired = m_frameCoordinator->ProgressQueuedVideoGuiPreparationForDetach();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
-        "VULKAN-FINAL-SHUTDOWN-VIDEO-PREPARATION owner={} runtimeGeneration={} result={}",
-        m_ownerInstanceIdentity.value, m_generation,
-        retired == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ? "RETIRED" : "WAITING");
-  }
+  // Final shutdown can begin after RenderManager has revoked queued VIDEO_GUI work but before
+  // the ordinary video-graph detach retry observes its GPU completion. Revisit that exact
+  // transaction here as well: the detach helper reconciles accepted work, then releases only
+  // its completed target/read leases after completion. A pending or contained operation remains
+  // owned for a later quiescence pass.
+  if (m_frameCoordinator)
+    static_cast<void>(m_frameCoordinator->ProgressQueuedVideoGuiPreparationForDetach());
+
+  // A pending SDR presentation keeps its own publication read lease. Keep the transaction pin
+  // until that consumer has completed or been cancelled; afterward the candidate is terminal
+  // and the pin must not hold output-pool retirement open.
+  if (!m_native.presentation || !m_native.presentation->Coordinator().IsPending())
+    ReleaseCandidateFirstVideoSdrOutputPin();
+  if (m_native.pqPresentation)
+    static_cast<void>(m_native.pqPresentation->RetireUnsubmittedFirstCandidateVideoOutput());
 
   const auto coordinatorState =
       m_frameCoordinator ? m_frameCoordinator->State()
@@ -812,8 +968,10 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
   // keeps the GUI graph non-quiescent and drives the controller into terminal
   // device-idle fallback despite every submitted command having completed.
   // Never perform this for ordinary drawable or physical-successor quiescence.
-  if (m_finalShutdownGuiRetirementAuthorized &&
-      !m_physicalSuccessorGuiHandoffAuthorized && !m_unsubmittedPresentationRevoked &&
+  const bool supersededUnsubmittedGuiRetirement =
+      m_unsubmittedPresentationRevoked && !m_physicalSuccessorGuiHandoffAuthorized;
+  if ((m_finalShutdownGuiRetirementAuthorized || supersededUnsubmittedGuiRetirement) &&
+      !m_physicalSuccessorGuiHandoffAuthorized &&
       m_native.gui && m_frameCoordinator && Foundation() &&
       Foundation()->Commands().IsQuiescent() &&
       (coordinatorState == VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
@@ -836,7 +994,7 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
         if (release != VulkanGuiTargetPoolStatus::ACQUIRED)
           KODI_VULKAN_DIAGNOSTIC_LOG(
               LOGWARNING,
-              "VULKAN-FINAL-SHUTDOWN-GUI result=WAITING reason=LEASE_RELEASE_REJECTED "
+              "VULKAN-GUI-RETIREMENT result=WAITING reason=LEASE_RELEASE_REJECTED "
               "owner={} runtimeGeneration={} status={}",
               m_ownerInstanceIdentity.value, m_generation, static_cast<int>(release));
       }
@@ -1136,6 +1294,7 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
   m_localQuiescenceCertificate = std::move(certificate);
   m_quiescenceReached = true;
   m_state = VulkanRuntimeState::QUIESCENT;
+  ReleaseQuiescentCandidateVideoInputRetention();
   return true;
 }
 
@@ -1999,6 +2158,21 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
           videoFrame->geometry->targetGeneration.value, m_pendingPresentationGeneration);
       return false;
     }
+    if (videoFrame && videoFrame->candidateAuthorization &&
+        NeedsCandidateFirstVideoInputRetention() &&
+        (!videoFrame->workTicket || !videoFrame->candidateInputRetentionLease ||
+         !videoFrame->candidateInputRetentionLease->IsValid() ||
+         !videoFrame->candidateInputRetentionLease->WorkTicket() ||
+         *videoFrame->candidateInputRetentionLease->WorkTicket() != *videoFrame->workTicket))
+    {
+      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+          "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 reason=CANDIDATE_INPUT_LEASE_INVALID "
+          "owner={} runtimeGeneration={} source={}:{}:{}",
+          m_ownerInstanceIdentity.value, m_generation, videoFrame->source.epoch,
+          videoFrame->source.sequence, videoFrame->source.timelineGeneration);
+      return false;
+    }
   }
   else if (videoFrame)
   {
@@ -2008,6 +2182,22 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
               "oldExpected={} oldFramePresent={}",
               oldExpected, oldFramePresent);
     return false;
+  }
+
+  // A PREPARING VIDEO_GUI runtime must not let scheduler advancement (including a temporarily
+  // unresolved exact target) replace or erase the first admitted candidate input. Keep the exact
+  // frame/ticket/authorization pair until its matching completed output has been moved into
+  // candidate-owned storage. Stop/flush paths clear it through the ordinary expectation change;
+  // target/runtime supersession retires this candidate through the controller's existing owner.
+  if (!videoExpected && !m_candidateFirstVideoOutputRetained)
+    m_candidateFirstVideoFrame.reset();
+  if (videoExpected && RequiresCandidateVideoExecution() &&
+      !m_candidateFirstVideoOutputRetained)
+  {
+    if (!m_candidateFirstVideoFrame && videoFrame)
+      m_candidateFirstVideoFrame = *videoFrame;
+    if (m_candidateFirstVideoFrame)
+      videoFrame = *m_candidateFirstVideoFrame;
   }
 
   const bool sourceChanged = oldSource !=
@@ -2533,18 +2723,16 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   if (Foundation())
     Foundation()->Retirement().Poll();
   const bool candidateExecution = mode == NativeFrameProgressMode::CANDIDATE_EXECUTION;
-  const bool candidateExecutionOutputReady =
-      m_outputPolicy &&
-      ((m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
-        m_native.pqOutput && m_native.pqPresentation) ||
-       (m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-        HasQualifiedPrePresentationSdrVideoOutput()));
+  const bool candidateExecutionStateOpen =
+      m_state == VulkanRuntimeState::PREPARING ||
+      (m_state == VulkanRuntimeState::READY && m_candidateFirstVideoFrame.has_value());
+  const bool candidateExecutionOutputReady = RequiresCandidateVideoExecution();
   if ((mode == NativeFrameProgressMode::NORMAL && !IsActive()) ||
       (mode == NativeFrameProgressMode::DRAIN && m_state != VulkanRuntimeState::QUIESCING) ||
       (mode == NativeFrameProgressMode::VIDEO_GRAPH_DETACH_DRAIN && !IsActive()) ||
       mode == NativeFrameProgressMode::PRESENTATION_OWNER ||
       (candidateExecution &&
-       (m_state != VulkanRuntimeState::PREPARING || !m_native.video ||
+       (!candidateExecutionStateOpen || !m_native.video ||
         !candidateExecutionOutputReady)) ||
       !m_native.gui || !m_frameCoordinator)
   {
@@ -2560,7 +2748,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
                   m_state != VulkanRuntimeState::QUIESCING);
       fail(2, mode == NativeFrameProgressMode::VIDEO_GRAPH_DETACH_DRAIN && !IsActive());
       fail(3, mode == NativeFrameProgressMode::PRESENTATION_OWNER);
-      fail(4, candidateExecution && m_state != VulkanRuntimeState::PREPARING);
+      fail(4, candidateExecution && !candidateExecutionStateOpen);
       fail(5, candidateExecution && !m_native.video);
       fail(6, candidateExecution && !candidateExecutionOutputReady);
       fail(7, candidateExecution &&
@@ -3855,8 +4043,109 @@ bool VulkanRuntimeBundle::SealFirstCandidateCompositionSource(
 
 void VulkanRuntimeBundle::ProgressCandidateVideoExecution() noexcept
 {
+  if (m_candidateFirstVideoOutputRetained && (m_native.output || m_native.pqOutput))
+    return; // The exact first candidate output is sealed until its native transaction resolves.
   ProgressNativeFrameWork(NativeFrameProgressMode::CANDIDATE_EXECUTION,
                           VulkanNativeProgressOrigin::CANDIDATE_EXECUTION);
+  RetainCandidateFirstVideoOutput();
+}
+
+void VulkanRuntimeBundle::RetainCandidateFirstVideoOutput() noexcept
+{
+  if (!RequiresCandidateVideoExecution() || m_candidateFirstVideoOutputRetained ||
+      !m_candidateFirstVideoFrame || !m_candidateFirstVideoFrame->workTicket)
+    return;
+
+  const auto firstSource = m_candidateFirstVideoFrame->source;
+  const auto firstWorkTicket = *m_candidateFirstVideoFrame->workTicket;
+  bool retained{};
+  if (m_native.pqPresentation)
+  {
+    retained = m_native.pqPresentation->RetainFirstCandidateVideoOutput(
+        firstSource, firstWorkTicket);
+  }
+  else if (m_native.output)
+  {
+    const auto& current = m_native.output->Publication().Current();
+    // A pre-presentation SDR target is only an execution qualification witness. CommitPresentation
+    // replaces that realization, so keep the exact decoded picture and wait for its recomposed,
+    // realized output. Pin the authoritative publication only after it names the actual candidate
+    // swapchain realization; the present executor later acquires its own read lease from the same
+    // publication before this transaction pin is released.
+    if (current && current->IsValid() &&
+        current->videoSourceIdentity == std::optional{firstSource} &&
+        current->workTicket == firstWorkTicket && m_realizationGeneration != 0 &&
+        current->realizationGeneration == m_realizationGeneration &&
+        current->realizationGeneration != PRE_PRESENTATION_SDR_REALIZATION_GENERATION)
+    {
+      m_candidateFirstVideoSdrOutputReadLease.emplace();
+      retained = m_native.output->Publication().AcquireRead(
+          *m_candidateFirstVideoSdrOutputReadLease);
+      if (retained)
+        m_candidateFirstVideoSdrOutput = &*current;
+      else
+      {
+        m_candidateFirstVideoSdrOutputReadLease.reset();
+        m_candidateFirstVideoSdrOutput = nullptr;
+      }
+    }
+  }
+
+  if (!retained)
+    return;
+
+  m_candidateFirstVideoOutputRetained = true;
+  // PQ still needs the exact RenderManager candidate-input lease when the host binds the
+  // completed output to its presentation-retention lease. Release both together at that seal.
+  // SDR's existing output read pin already takes over its target ownership here.
+  if (!m_native.pqPresentation)
+    m_candidateFirstVideoFrame.reset();
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VIDEO_DIAGNOSTIC,
+        KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightVideoProgressReason::VIDEO_FRAME_INPUT_TRANSFER),
+        {m_ownerInstanceIdentity.value, m_generation, firstSource.epoch,
+         firstSource.sequence, firstSource.timelineGeneration,
+         firstWorkTicket.identity.value,
+         m_native.pqPresentation && m_native.pqPresentation->ReadyOutput()
+             ? m_native.pqPresentation->ReadyOutput()->view.handle.targetGeneration
+             : m_native.output && m_native.output->Publication().Current()
+                   ? m_native.output->Publication().Current()->view.handle.targetGeneration
+                   : 0});
+}
+
+bool VulkanRuntimeBundle::ReleaseCandidateFirstVideoInputRetentionLease(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseIdentity identity) noexcept
+{
+  if (!m_candidateFirstVideoFrame || !m_candidateFirstVideoFrame->workTicket ||
+      *m_candidateFirstVideoFrame->workTicket != ticket ||
+      !m_candidateFirstVideoFrame->candidateInputRetentionLease ||
+      m_candidateFirstVideoFrame->candidateInputRetentionLease->Identity() != identity ||
+      !m_candidateFirstVideoOutputRetained)
+    return false;
+
+  m_candidateFirstVideoFrame->candidateInputRetentionLease.reset();
+  if (m_presentedVideoFrame && m_presentedVideoFrame->workTicket == std::optional{ticket} &&
+      m_presentedVideoFrame->candidateInputRetentionLease &&
+      m_presentedVideoFrame->candidateInputRetentionLease->Identity() == identity)
+    m_presentedVideoFrame->candidateInputRetentionLease.reset();
+  if (m_frameCoordinator)
+    static_cast<void>(m_frameCoordinator->ReleaseCandidateVideoInputRetentionLease(ticket,
+                                                                                    identity));
+  m_candidateFirstVideoFrame.reset();
+  return true;
+}
+
+void VulkanRuntimeBundle::ReleaseCandidateFirstVideoSdrOutputPin() noexcept
+{
+  if (m_candidateFirstVideoSdrOutputReadLease &&
+      m_candidateFirstVideoSdrOutputReadLease->IsValid() && m_native.presentation &&
+      m_native.presentation->Coordinator().IsPending())
+    return;
+  m_candidateFirstVideoSdrOutput = nullptr;
+  m_candidateFirstVideoSdrOutputReadLease.reset();
 }
 
 void VulkanRuntimeBundle::LogPrePresentationSdrVideoOutputBlocker(
@@ -3985,8 +4274,18 @@ bool VulkanRuntimeBundle::HasCompletedPqOutputForPresentation() const noexcept
 {
   if (!m_native.pqOutput || !m_native.pqPresentation || !m_outputTransform.IsValid() ||
       m_outputTransformGeneration == 0 || !m_outputPolicy ||
-      m_outputPolicy->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-      !m_frameCoordinator ||
+      m_outputPolicy->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    return false;
+
+  if (const auto* retained = m_native.pqPresentation->RetainedFirstCandidateVideoOutput())
+    return retained->IsValid() && retained->candidate == m_ownerInstanceIdentity &&
+           retained->runtimeGeneration == m_generation &&
+           retained->executionContext == m_native.pqOutput->ExecutionContext() &&
+           retained->outputTransformGeneration == m_outputTransformGeneration &&
+           retained->transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+           retained->primaries == KODI::VIDEO::OutputColorPrimaries::BT2020;
+
+  if (!m_frameCoordinator ||
       m_frameCoordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       m_native.pqOutput->Executor().State() != VulkanPqOutputExecutorStatus::COMPLETE ||
       m_native.pqOutput->Executor().HasOutputLease() ||
@@ -4006,12 +4305,18 @@ bool VulkanRuntimeBundle::HasCompletedPqOutputForPresentation() const noexcept
 
 bool VulkanRuntimeBundle::HasCompletedVideoPqOutputForPresentation() const noexcept
 {
-  if (!HasCompletedPqOutputForPresentation() || !m_frameCoordinator || !m_native.video ||
-      !IsVideoCompositionMode(m_frameCoordinator->LastAcceptedCompositionMode()))
+  if (!HasCompletedPqOutputForPresentation() || !m_native.video)
     return false;
 
+  if (const auto* retained = m_native.pqPresentation->RetainedFirstCandidateVideoOutput())
+    return retained->videoSourceIdentity &&
+           retained->videoSourceIdentity->IsPresentationAdmissible() && retained->workTicket;
+
+  if (!m_frameCoordinator ||
+      !IsVideoCompositionMode(m_frameCoordinator->LastAcceptedCompositionMode()))
+    return false;
   const auto& current = m_native.pqOutput->Publication().Current();
-  return current && current->videoSourceIdentity &&
+  return current && current->videoSourceIdentity && current->workTicket &&
          current->videoSourceIdentity->IsPresentationAdmissible();
 }
 
@@ -4019,8 +4324,10 @@ bool VulkanRuntimeBundle::HasCompletedSdrOutputForPresentation() const noexcept
 {
   if (!m_native.output || !m_outputTransform.IsValid() || m_outputTransformGeneration == 0 ||
       !m_outputPolicy || m_outputPolicy->encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
-      m_outputPolicy->outputPrimaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
-      !m_frameCoordinator ||
+      m_outputPolicy->outputPrimaries != KODI::VIDEO::OutputColorPrimaries::BT709)
+    return false;
+
+  if (!m_frameCoordinator ||
       m_frameCoordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       m_native.output->Executor().State() != VulkanSdrOutputExecutorStatus::COMPLETE ||
       m_native.output->Executor().HasOutputLease() ||
@@ -4028,7 +4335,9 @@ bool VulkanRuntimeBundle::HasCompletedSdrOutputForPresentation() const noexcept
     return false;
 
   const auto& realization = m_native.output->Realization();
-  const auto& current = m_native.output->Publication().Current();
+  const auto* current = CandidateFirstVideoSdrOutput();
+  if (!current && m_native.output->Publication().Current())
+    current = &*m_native.output->Publication().Current();
   return current && current->IsValid() &&
          current->executionContext == m_native.output->ExecutionContext() &&
          current->realizationGeneration == OutputRealizationGenerationForExecution() &&
@@ -4044,13 +4353,33 @@ bool VulkanRuntimeBundle::HasCompletedSdrOutputForPresentation() const noexcept
 
 bool VulkanRuntimeBundle::HasCompletedVideoSdrOutputForPresentation() const noexcept
 {
-  if (!HasCompletedSdrOutputForPresentation() || !m_frameCoordinator || !m_native.video ||
+  if (!HasCompletedSdrOutputForPresentation() || !m_native.video)
+    return false;
+
+  if (!m_frameCoordinator ||
       !IsVideoCompositionMode(m_frameCoordinator->LastAcceptedCompositionMode()))
     return false;
 
-  const auto& current = m_native.output->Publication().Current();
+  const auto* current = CompletedVideoSdrOutputForPresentation();
   return current && current->videoSourceIdentity &&
          current->videoSourceIdentity->IsPresentationAdmissible();
+}
+
+const VulkanCompletedSdrOutput*
+VulkanRuntimeBundle::CompletedVideoSdrOutputForPresentation() const noexcept
+{
+  if (const auto* retained = CandidateFirstVideoSdrOutput())
+    return retained->videoSourceIdentity &&
+                   retained->videoSourceIdentity->IsPresentationAdmissible()
+               ? retained
+               : nullptr;
+  if (!m_native.output)
+    return nullptr;
+  const auto& current = m_native.output->Publication().Current();
+  return current && current->videoSourceIdentity &&
+                 current->videoSourceIdentity->IsPresentationAdmissible()
+             ? &*current
+             : nullptr;
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult
@@ -4465,6 +4794,15 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   const auto sdrOutputHandle = output.view.handle;
   const auto sdrOutputTransformGeneration = output.outputTransformGeneration;
   const auto receipt = presentation->Present(request);
+  if ((receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
+       receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL) &&
+      presentation->HasSourceReadLease())
+  {
+    // The presentation executor now owns a separate read lease on this exact publication and
+    // retains it through GPU completion. Transfer the transaction pin only after that handoff.
+    m_candidateFirstVideoSdrOutput = nullptr;
+    m_candidateFirstVideoSdrOutputReadLease.reset();
+  }
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::SDR_OUTPUT_LIFECYCLE,
@@ -4599,6 +4937,10 @@ bool VulkanRuntimeBundle::ReleaseRetiredOutputTarget() noexcept
 {
   if (!m_nativeReady ||
       (m_state != VulkanRuntimeState::QUIESCENT && m_state != VulkanRuntimeState::RETIRING))
+    return false;
+  ReleaseCandidateFirstVideoSdrOutputPin();
+  if (m_native.pqPresentation &&
+      !m_native.pqPresentation->RetireUnsubmittedFirstCandidateVideoOutput())
     return false;
   if (!m_native.output && !m_native.pqOutput)
     return true;

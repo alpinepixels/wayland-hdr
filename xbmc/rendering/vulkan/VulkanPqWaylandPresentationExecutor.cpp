@@ -117,8 +117,13 @@ bool VulkanPqWaylandPresentationExecutor::RetireUnsubmittedOutput() noexcept
 {
   if (!m_output)
     return true;
-  if (!m_output->lease.IsValid() ||
-      m_output->lease.RetireComplete() != VulkanOutputTargetPoolStatus::RETIRED)
+  if (!m_output->lease.IsValid())
+    return false;
+  // This function is reachable only from the exact pre-submit cancellation transaction. The
+  // permit was revoked before it is called, so release the paired retention lease before asking
+  // the pool to retire the completed image.
+  m_output->presentationOutputRetentionLease.reset();
+  if (m_output->lease.RetireComplete() != VulkanOutputTargetPoolStatus::RETIRED)
     return false;
   m_output.reset();
   return true;
@@ -128,9 +133,25 @@ VulkanWaylandPresentationStatus
 VulkanPqWaylandPresentationExecutor::CancelAcquireRequest() noexcept
 {
   if (m_state != VulkanWaylandPresentationStatus::ACQUIRE_PENDING &&
-      m_state != VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
+      m_state != VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING &&
+      m_state != VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED &&
+      m_state != VulkanWaylandPresentationStatus::COMPLETE)
+    return m_state;
+  if (!CanCancelBeforeNativeSubmission())
     return m_state;
   return BeginAcquireCancellation();
+}
+
+bool VulkanPqWaylandPresentationExecutor::CanCancelBeforeNativeSubmission() const noexcept
+{
+  if (!m_lifecycle || !m_swapchain || m_waitingForPresentRelease)
+    return false;
+  const bool preSubmitState =
+      m_state == VulkanWaylandPresentationStatus::COMPLETE ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+      m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED;
+  return preSubmitState && m_lifecycle->CanCancelExactUnsubmittedAcquire(m_acquired);
 }
 
 VulkanWaylandPresentationStatus
@@ -541,6 +562,7 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
   }
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
                                             m_acquired, presentOperation);
+  m_presentOperation = presentOperation;
   // Bind the source-authorized attempt to the exact WSI image/operation returned by
   // vkQueuePresentKHR. This is a diagnostic join key, not a compositor commit ID: Vulkan does
   // not expose the Wayland wl_surface commit serial created inside the WSI implementation.

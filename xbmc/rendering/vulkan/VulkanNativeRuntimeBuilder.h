@@ -177,7 +177,12 @@ struct VulkanVideoOutputPresentationBinding
            authorization.rendererGeneration == intent.rendererPolicyGeneration &&
            authorization.displayGeneration == intent.displayPolicyGeneration &&
            authorization.settingsGeneration == intent.settingsPolicyGeneration &&
-           coordinatorRequest.code == KODI::VIDEO::OutputCoordinatorResultCode::REQUESTED &&
+           (coordinatorRequest.code == KODI::VIDEO::OutputCoordinatorResultCode::REQUESTED ||
+            (coordinatorRequest.code ==
+                 KODI::VIDEO::OutputCoordinatorResultCode::CANCELLED_OLDER_PENDING &&
+             coordinatorRequest.cancelledTransitionGeneration &&
+             *coordinatorRequest.cancelledTransitionGeneration !=
+                 coordinatorRequest.transitionGeneration)) &&
            coordinatorRequest.correlation && coordinatorRequest.correlation->IsValid() &&
            coordinatorRequest.correlation->transitionGeneration ==
                coordinatorRequest.transitionGeneration &&

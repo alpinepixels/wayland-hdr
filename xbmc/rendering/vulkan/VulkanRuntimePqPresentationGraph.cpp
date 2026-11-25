@@ -180,6 +180,13 @@ bool VulkanRuntimePqPresentationGraph::CanPresent() const noexcept
   if (result)
   {
     output = ReadyOutput();
+    // The first VIDEO_GUI output has one immutable retention seal. Once ownership moves from
+    // that optional into the presentation executor, ReadyOutput() correctly stops exposing it
+    // as a fresh output. First-presentation readiness may still validate the same sealed source
+    // through RetainedFirstCandidateVideoOutput(); that accessor proves the executor's source
+    // and lease still match the seal, and never falls through to a newer publication.
+    if (!output && m_firstCandidateVideoOutputIdentity)
+      output = RetainedFirstCandidateVideoOutput();
     result = pass(4, output != nullptr);
     if (!result) firstFailedPredicate = 5;
   }
@@ -239,7 +246,14 @@ const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() c
   const VulkanCompletedPqOutput* output{};
   int reason{};
   bool available{};
-  if (m_executor)
+  if (m_firstCandidateVideoOutput)
+  {
+    output = &*m_firstCandidateVideoOutput;
+    available = true;
+  }
+  else if (m_firstCandidateVideoOutputIdentity)
+    reason = 3; // The sealed first output is in/has completed its executor; never select a newer one.
+  else if (m_executor)
   {
     if (m_executor->State() != VulkanWaylandPresentationStatus::COMPLETE ||
         m_executor->IsWaitingForPresentRelease())
@@ -321,6 +335,261 @@ const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() c
   return available ? output : nullptr;
 }
 
+bool VulkanRuntimePqPresentationGraph::RetainFirstCandidateVideoOutput(
+    const ::VideoPictureIdentity& source,
+    const KODI::VIDEO::VideoPresentationWorkTicket& workTicket) noexcept
+{
+  if (!m_output || m_executor || !source.IsPresentationAdmissible() || !workTicket.IsValid() ||
+      workTicket.source != source)
+    return false;
+  if (m_firstCandidateVideoOutput)
+  {
+    return m_firstCandidateVideoOutput->IsValid() &&
+           m_firstCandidateVideoWorkTicket == workTicket &&
+           m_firstCandidateVideoOutput->videoSourceIdentity == std::optional{source};
+  }
+  if (m_firstCandidateVideoOutputIdentity)
+    return false;
+  const auto& published = m_output->Publication().Current();
+  if (!published || !published->IsValid() || !published->videoSourceIdentity ||
+      *published->videoSourceIdentity != source || published->workTicket != workTicket ||
+      published->candidate != m_output->CandidateIdentity() ||
+      published->runtimeGeneration != m_output->RuntimeGeneration() ||
+      published->executionContext != m_identity)
+    return false;
+  const auto exactOutput = published->ExactPresentationOutputIdentity();
+  if (!exactOutput)
+    return false;
+  m_firstCandidateVideoWorkTicket = workTicket;
+  m_firstCandidateVideoOutputIdentity = *exactOutput;
+  m_firstCandidateVideoOutput = m_output->Publication().Take();
+  if (m_firstCandidateVideoOutput)
+    return true;
+  m_firstCandidateVideoWorkTicket.reset();
+  m_firstCandidateVideoOutputIdentity.reset();
+  m_firstCandidateVideoRetentionLeaseIdentity.reset();
+  return false;
+}
+
+bool VulkanRuntimePqPresentationGraph::RetainFirstCandidateVideoOutput(
+    const ::VideoPictureIdentity& source,
+    const KODI::VIDEO::VideoPresentationWorkTicket& workTicket,
+    const KODI::VIDEO::VideoPresentationOutputRetentionLease& retentionLease) noexcept
+{
+  if (!retentionLease.IsValid() || !source.IsPresentationAdmissible() ||
+      !workTicket.IsValid() || workTicket.source != source || !m_output || m_executor)
+    return false;
+
+  if (!m_firstCandidateVideoOutput && !m_firstCandidateVideoOutputIdentity &&
+      !RetainFirstCandidateVideoOutput(source, workTicket))
+    return false;
+
+  auto* const retained = m_firstCandidateVideoOutput ? &*m_firstCandidateVideoOutput : nullptr;
+  if (!retained || !retained->IsValid() || m_firstCandidateVideoWorkTicket != workTicket ||
+      retained->videoSourceIdentity != std::optional{source} ||
+      retained->candidate != m_output->CandidateIdentity() ||
+      retained->runtimeGeneration != m_output->RuntimeGeneration() ||
+      retained->executionContext != m_identity)
+    return false;
+
+  const auto exactOutput = retained->ExactPresentationOutputIdentity();
+  const auto* const leaseOutput = retentionLease.Output();
+  const auto* const leaseTicket = retentionLease.WorkTicket();
+  if (!exactOutput || !leaseOutput || *leaseOutput != *exactOutput || !leaseTicket ||
+      *leaseTicket != workTicket)
+    return false;
+
+  if (retained->presentationOutputRetentionLease)
+  {
+    return *retained->presentationOutputRetentionLease == retentionLease &&
+           m_firstCandidateVideoRetentionLeaseIdentity ==
+               std::optional{retentionLease.Identity()} && retained->IsValid();
+  }
+
+  if (!retained->AttachPresentationRetentionLease(retentionLease))
+    return false;
+  m_firstCandidateVideoRetentionLeaseIdentity = retentionLease.Identity();
+  return true;
+}
+
+bool VulkanRuntimePqPresentationGraph::CompleteFirstCandidateVideoOutputPresentation(
+    const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+    KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity identity) noexcept
+{
+  if (!output.IsValid() || !identity.IsValid() || !m_firstCandidateVideoOutputIdentity ||
+      *m_firstCandidateVideoOutputIdentity != output ||
+      !m_firstCandidateVideoRetentionLeaseIdentity ||
+      *m_firstCandidateVideoRetentionLeaseIdentity != identity ||
+      !m_firstCandidateVideoWorkTicket ||
+      output.workTicketIdentity != m_firstCandidateVideoWorkTicket->identity)
+    return false;
+  m_firstCandidateVideoOutputPromoted = true;
+  ClearFirstCandidateVideoOutputSealIfReleased();
+  return true;
+}
+
+void VulkanRuntimePqPresentationGraph::ClearFirstCandidateVideoOutputSealIfReleased() noexcept
+{
+  // Keep the immutable identity until both the encoded-output copy and native WSI ownership have
+  // terminated. The executor does not release its source target before those obligations finish.
+  if (!m_firstCandidateVideoOutputPromoted || m_executor || m_firstCandidateVideoOutput)
+    return;
+  m_firstCandidateVideoWorkTicket.reset();
+  m_firstCandidateVideoOutputIdentity.reset();
+  m_firstCandidateVideoRetentionLeaseIdentity.reset();
+  m_firstCandidateVideoPresentOperation.reset();
+  m_firstCandidateVideoOutputPromoted = false;
+  m_firstCandidateVideoCancellationStarted = false;
+}
+
+void VulkanRuntimePqPresentationGraph::CaptureFirstCandidatePresentOperation() noexcept
+{
+  if (!m_executor || !m_firstCandidateVideoOutputIdentity ||
+      m_firstCandidateVideoPresentOperation)
+    return;
+  const auto* const source = m_executor->CompletedSource();
+  const auto sourceIdentity = source ? source->ExactPresentationOutputIdentity() : std::nullopt;
+  const auto& operation = m_executor->PresentOperation();
+  if (sourceIdentity && *sourceIdentity == *m_firstCandidateVideoOutputIdentity && operation &&
+      operation->identity.IsValid())
+    m_firstCandidateVideoPresentOperation = *operation;
+}
+
+bool VulkanRuntimePqPresentationGraph::RetireUnsubmittedFirstCandidateVideoOutput() noexcept
+{
+  return CancelPendingAcquire() == VulkanRuntimePqPresentationGraphStatus::CANCELLED;
+}
+
+bool VulkanRuntimePqPresentationGraph::CanRetireUnsubmittedFirstCandidateVideoOutput() const noexcept
+{
+  if (m_firstCandidateVideoOutput)
+  {
+    const auto outputIdentity = m_firstCandidateVideoOutput->ExactPresentationOutputIdentity();
+    if (!m_firstCandidateVideoOutput->IsValid() || !outputIdentity ||
+        !m_firstCandidateVideoOutputIdentity || *outputIdentity != *m_firstCandidateVideoOutputIdentity ||
+        !m_firstCandidateVideoWorkTicket ||
+        m_firstCandidateVideoOutput->workTicket != m_firstCandidateVideoWorkTicket)
+      return false;
+    if (m_firstCandidateVideoOutput->presentationOutputRetentionLease)
+    {
+      if (!m_firstCandidateVideoRetentionLeaseIdentity ||
+          !m_firstCandidateVideoOutput->presentationOutputRetentionLease->IsValid() ||
+          m_firstCandidateVideoOutput->presentationOutputRetentionLease->Identity() !=
+              *m_firstCandidateVideoRetentionLeaseIdentity)
+        return false;
+    }
+    else if (!m_firstCandidateVideoCancellationStarted &&
+             (m_firstCandidateVideoRetentionLeaseIdentity || m_executor ||
+              m_firstCandidateVideoPresentOperation || m_firstCandidateVideoOutputPromoted))
+      return false;
+    // An exact preliminary output with no presentation lease, native executor or present
+    // operation has never entered native submission. It may start cancellation; a sealed
+    // output missing its lease remains invalid unless cancellation already removed it.
+  }
+
+  if (!m_executor)
+    return !m_firstCandidateVideoOutputIdentity || m_firstCandidateVideoOutput.has_value();
+
+  // The executor may own this exact sealed output while Vulkan image acquisition is waiting.
+  // It is cancellable only before any queue submission, and only when its lifecycle proves the
+  // sole outstanding WSI ownership is the exact acquired image it can abandon.
+  const auto* output = m_executor->CompletedSource();
+  const auto outputIdentity = output ? output->ExactPresentationOutputIdentity() : std::nullopt;
+  if (!output || !output->IsValid() || !outputIdentity || !m_firstCandidateVideoOutputIdentity ||
+      *outputIdentity != *m_firstCandidateVideoOutputIdentity ||
+      !m_firstCandidateVideoWorkTicket || output->workTicket != m_firstCandidateVideoWorkTicket ||
+      !m_executor->CanCancelBeforeNativeSubmission())
+    return false;
+  if (output->presentationOutputRetentionLease)
+  {
+    if (!m_firstCandidateVideoRetentionLeaseIdentity ||
+        !output->presentationOutputRetentionLease->IsValid() ||
+        output->presentationOutputRetentionLease->Identity() !=
+            *m_firstCandidateVideoRetentionLeaseIdentity)
+      return false;
+  }
+  else if (!m_firstCandidateVideoCancellationStarted)
+    return false;
+  return true;
+}
+
+VulkanPqDiscardedPresentationRetirementStatus
+VulkanRuntimePqPresentationGraph::ProgressDiscardedFirstCandidateVideoOutputRetirement(
+    const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+    const KODI::VIDEO::VideoPresentationWorkTicket& workTicket,
+    KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity retentionLease) noexcept
+{
+  using Status = VulkanPqDiscardedPresentationRetirementStatus;
+  if (!output.IsValid() || !workTicket.IsValid() || !retentionLease.IsValid() ||
+      !m_firstCandidateVideoOutputIdentity ||
+      *m_firstCandidateVideoOutputIdentity != output || !m_firstCandidateVideoWorkTicket ||
+      *m_firstCandidateVideoWorkTicket != workTicket ||
+      !m_firstCandidateVideoRetentionLeaseIdentity ||
+      *m_firstCandidateVideoRetentionLeaseIdentity != retentionLease ||
+      m_firstCandidateVideoOutputPromoted || !m_wayland || !m_wayland->Target().IsReady())
+    return Status::STALE_IDENTITY;
+
+  // A matching compositor DISCARDED result cannot occur for an output that was never handed to
+  // the native presenter. Keep the owner sealed if its exact completed output has not moved into
+  // the executor.
+  if (m_firstCandidateVideoOutput)
+    return Status::UNRESOLVED_NATIVE_ISSUE;
+
+  if (m_executor)
+  {
+    CaptureFirstCandidatePresentOperation();
+    if (m_executor->State() != VulkanWaylandPresentationStatus::PENDING &&
+        m_executor->State() != VulkanWaylandPresentationStatus::CONTAINED)
+      return Status::UNRESOLVED_NATIVE_ISSUE;
+    const auto reconciled = Reconcile();
+    CaptureFirstCandidatePresentOperation();
+    if (reconciled == VulkanRuntimePqPresentationGraphStatus::PENDING)
+      return m_executor && m_executor->State() == VulkanWaylandPresentationStatus::PENDING
+                 ? Status::WAITING_FOR_GPU
+                 : Status::UNRESOLVED_NATIVE_ISSUE;
+    if (reconciled != VulkanRuntimePqPresentationGraphStatus::COMPLETE)
+      return Status::UNRESOLVED_NATIVE_ISSUE;
+  }
+
+  if (!m_firstCandidateVideoPresentOperation ||
+      !m_firstCandidateVideoPresentOperation->identity.IsValid() ||
+      m_firstCandidateVideoPresentOperation->enqueue !=
+          VulkanWaylandPresentEnqueueDisposition::ENQUEUED ||
+      (m_firstCandidateVideoPresentOperation->status != VulkanWaylandPresentStatus::SUCCESS &&
+       m_firstCandidateVideoPresentOperation->status != VulkanWaylandPresentStatus::SUBOPTIMAL) ||
+      !m_firstCandidateVideoPresentOperation->releaseFenceRequired)
+    return Status::UNRESOLVED_NATIVE_ISSUE;
+
+  const auto release = m_wayland->ProgressExactPresentReleaseForSupersession(
+      m_firstCandidateVideoPresentOperation->identity);
+  if (release == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING)
+    return Status::WAITING_FOR_PRESENT_RELEASE;
+  if (release == VulkanWaylandFrameStatus::PRESENT_RELEASE_UNSUPPORTED)
+    return Status::UNSUPPORTED_RELEASE;
+  if (release != VulkanWaylandFrameStatus::SUCCESS)
+    return Status::FAILED;
+
+  const auto otherReleases = m_wayland->ProgressPresentedReleasesForQuiesce();
+  if (otherReleases == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING)
+    return Status::WAITING_FOR_PRESENT_RELEASE;
+  if (otherReleases == VulkanWaylandFrameStatus::PRESENT_RELEASE_UNSUPPORTED)
+    return Status::UNSUPPORTED_RELEASE;
+  if (otherReleases != VulkanWaylandFrameStatus::SUCCESS ||
+      m_wayland->HasOutstandingPresentationOwnership())
+    return Status::FAILED;
+
+  // The exact output/work-ticket/retention seal remains checked above. The graph executor has
+  // retired its output lease after GPU completion and the WSI lifecycle now records the exact
+  // operation as PRESENT_RELEASED. Only the identity seal is dropped here; RenderManager still
+  // retires the source frame through its ordinary cancellation/retirement owner.
+  m_firstCandidateVideoWorkTicket.reset();
+  m_firstCandidateVideoOutputIdentity.reset();
+  m_firstCandidateVideoRetentionLeaseIdentity.reset();
+  m_firstCandidateVideoPresentOperation.reset();
+  m_firstCandidateVideoCancellationStarted = false;
+  return Status::TERMINAL;
+}
+
 VulkanRuntimePqPresentationGraphStatus
 VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex,
                                                           uint64_t timeoutNanoseconds,
@@ -331,8 +600,15 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   using Invalid = KODI::UTILS::FlightPqPresentInvalidReason;
   const uint64_t invocation = KODI::UTILS::FlightRecorderIsEnabled()
                                   ? ++m_nextDiagnosticInvocation : 0;
-  const auto* currentOutput = m_output && m_output->Publication().Current()
-                                  ? &*m_output->Publication().Current() : nullptr;
+  const auto* currentOutput = m_firstCandidateVideoOutput
+                                  ? &*m_firstCandidateVideoOutput
+                                  : m_executor
+                                        ? m_executor->CompletedSource()
+                                        : m_firstCandidateVideoOutputIdentity
+                                              ? nullptr
+                                              : m_output && m_output->Publication().Current()
+                                                    ? &*m_output->Publication().Current()
+                                                    : nullptr;
   const auto ticket = currentOutput ? currentOutput->workTicket : std::nullopt;
   const auto source = currentOutput ? currentOutput->videoSourceIdentity : std::nullopt;
   const auto targetGeneration = currentOutput ? currentOutput->view.handle.targetGeneration : 0;
@@ -421,23 +697,31 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
 
   if (!m_executor)
   {
-    const auto& published = m_output->Publication().Current();
-    if (published && published->videoSourceIdentity && !permit)
+    if (!m_firstCandidateVideoOutput && m_firstCandidateVideoOutputIdentity)
+    {
+      recordDecision(VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT);
+      return VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT;
+    }
+    if (currentOutput && currentOutput->videoSourceIdentity && !permit)
     {
       if (KODI::UTILS::FlightRecorderIsEnabled())
         KODI::UTILS::RecordFlightEvent(
             KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
             static_cast<uint16_t>(Invalid::VIDEO_OUTPUT_WITHOUT_PERMIT), 255,
-            {invocation, published->videoSourceIdentity->epoch,
-             published->videoSourceIdentity->sequence,
-             published->videoSourceIdentity->timelineGeneration,
-             published->workTicket ? published->workTicket->identity.value : 0,
-             published->publicationGeneration, published->view.handle.slot,
-             published->view.handle.slotGeneration, published->view.handle.targetGeneration,
-             0, published->candidate.value, published->runtimeGeneration});
+            {invocation, currentOutput->videoSourceIdentity->epoch,
+             currentOutput->videoSourceIdentity->sequence,
+             currentOutput->videoSourceIdentity->timelineGeneration,
+             currentOutput->workTicket ? currentOutput->workTicket->identity.value : 0,
+             currentOutput->publicationGeneration, currentOutput->view.handle.slot,
+             currentOutput->view.handle.slotGeneration, currentOutput->view.handle.targetGeneration,
+             0, currentOutput->candidate.value, currentOutput->runtimeGeneration});
       return VulkanRuntimePqPresentationGraphStatus::INVALID_INPUT;
     }
-    auto output = m_output->Publication().Take();
+    auto output = m_firstCandidateVideoOutput
+                      ? std::optional<VulkanCompletedPqOutput>{
+                            std::move(m_firstCandidateVideoOutput)}
+                      : m_output->Publication().Take();
+    m_firstCandidateVideoOutput.reset();
     if (!output)
     {
       recordDecision(VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT);
@@ -491,6 +775,7 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   }
 
   const auto result = m_executor->Execute(semaphoreIndex, timeoutNanoseconds);
+  CaptureFirstCandidatePresentOperation();
   if (result == VulkanWaylandPresentationStatus::SUCCESS ||
       result == VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL)
   {
@@ -501,6 +786,7 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   if (result == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
   {
     m_executor.reset();
+    static_cast<void>(RetireUnsubmittedFirstCandidateVideoOutput());
     recordDecision(VulkanRuntimePqPresentationGraphStatus::CANCELLED,
                    static_cast<uint64_t>(result));
     return VulkanRuntimePqPresentationGraphStatus::CANCELLED;
@@ -535,7 +821,10 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
        result == VulkanWaylandPresentationStatus::ACQUIRE_SURFACE_LOST ||
        result == VulkanWaylandPresentationStatus::ACQUIRE_DEVICE_LOST) &&
       m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+  {
     m_executor.reset();
+    static_cast<void>(RetireUnsubmittedFirstCandidateVideoOutput());
+  }
   recordDecision(VulkanRuntimePqPresentationGraphStatus::FAILED,
                  static_cast<uint64_t>(result));
   return VulkanRuntimePqPresentationGraphStatus::FAILED;
@@ -550,6 +839,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
   if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
   {
     m_executor.reset();
+    static_cast<void>(RetireUnsubmittedFirstCandidateVideoOutput());
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
   }
   if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
@@ -563,6 +853,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
     {
       m_executor.reset();
+      static_cast<void>(RetireUnsubmittedFirstCandidateVideoOutput());
       return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
     }
     return VulkanRuntimePqPresentationGraphStatus::FAILED;
@@ -582,6 +873,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
     {
       m_executor.reset();
+      static_cast<void>(RetireUnsubmittedFirstCandidateVideoOutput());
       return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
     }
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
@@ -610,6 +902,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
   if (status == VulkanWaylandPresentationStatus::COMPLETE)
   {
     m_executor.reset();
+    ClearFirstCandidateVideoOutputSealIfReleased();
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
   }
   static_cast<void>(ReleaseInertExecutor());
@@ -626,7 +919,8 @@ bool VulkanRuntimePqPresentationGraph::ReleaseInertExecutor() noexcept
 
 bool VulkanRuntimePqPresentationGraph::HasOutstandingOwnership() const noexcept
 {
-  return m_executor != nullptr;
+  return m_executor != nullptr || m_firstCandidateVideoOutput.has_value() ||
+         m_firstCandidateVideoOutputIdentity.has_value();
 }
 
 void VulkanRuntimePqPresentationGraph::RecordShutdownOwnership(
@@ -688,18 +982,39 @@ void VulkanRuntimePqPresentationGraph::RecordShutdownOwnership(
 VulkanRuntimePqPresentationGraphStatus
 VulkanRuntimePqPresentationGraph::CancelPendingAcquire() noexcept
 {
-  if (!m_executor)
-    return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
-  const auto status = m_executor->CancelAcquireRequest();
-  if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+  if (!CanRetireUnsubmittedFirstCandidateVideoOutput())
+    return VulkanRuntimePqPresentationGraphStatus::FAILED;
+  m_firstCandidateVideoCancellationStarted = true;
+
+  if (m_executor)
   {
+    const auto status = m_executor->CancelAcquireRequest();
+    if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+        status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
+      return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+    if (status != VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
+      return VulkanRuntimePqPresentationGraphStatus::FAILED;
     m_executor.reset();
-    return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
   }
-  if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
-      status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
-    return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
-  return VulkanRuntimePqPresentationGraphStatus::FAILED;
+
+  if (m_firstCandidateVideoOutput)
+  {
+    if (!m_firstCandidateVideoOutput->lease.IsValid())
+      return VulkanRuntimePqPresentationGraphStatus::FAILED;
+    // The host has already cancelled the exact presentation permit. Releasing the paired
+    // retention lease is now safe because this path has proven no native submission occurred.
+    m_firstCandidateVideoOutput->presentationOutputRetentionLease.reset();
+    if (m_firstCandidateVideoOutput->lease.RetireComplete() !=
+        VulkanOutputTargetPoolStatus::RETIRED)
+      return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+    m_firstCandidateVideoOutput.reset();
+  }
+  m_firstCandidateVideoWorkTicket.reset();
+  m_firstCandidateVideoOutputIdentity.reset();
+  m_firstCandidateVideoRetentionLeaseIdentity.reset();
+  m_firstCandidateVideoOutputPromoted = false;
+  m_firstCandidateVideoCancellationStarted = false;
+  return VulkanRuntimePqPresentationGraphStatus::CANCELLED;
 }
 
 bool VulkanRuntimePqPresentationGraph::IsPending() const noexcept

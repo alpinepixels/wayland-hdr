@@ -88,6 +88,10 @@ public:
   [[nodiscard]] VulkanWaylandFrameStatus PollPresentRelease(
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;
+  //! Progress only the exact present operation retained by a candidate transaction.
+  [[nodiscard]] VulkanWaylandFrameStatus ProgressExactPresentRelease(
+      VulkanWaylandSwapchain& swapchain,
+      const VulkanWaylandPresentOperationIdentity& operation) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus PollAcquiredPresentRelease(
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandAcquiredImage& acquired) noexcept;
@@ -109,6 +113,11 @@ public:
   [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForPresentedReleases(
       VulkanWaylandSwapchain& swapchain) noexcept;
   [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept;
+  //! True only when any outstanding WSI ownership is the exact ACQUIRED image named by the
+  //! caller. Such an acquire may be abandoned before queue submission; submitted or uncertain
+  //! presents and any unrelated acquired image keep this false.
+  [[nodiscard]] bool CanCancelExactUnsubmittedAcquire(
+      const VulkanWaylandAcquiredImage& acquired) const noexcept;
   // Predicate over one immutable native record; reusable in fail-closed tests.
   [[nodiscard]] static bool IsKnownQueuedPresentRelease(
       const VulkanWaylandFrameRecord& record, uint64_t swapchainGeneration) noexcept;

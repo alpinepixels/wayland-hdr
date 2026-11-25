@@ -6,6 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include <array>
 #include <algorithm>
 #include <string>
@@ -8172,10 +8173,17 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   CTestRenderMsg renderMsg;
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE);
-  // Keep the renderer alive through CRenderManager teardown even if an ASSERT below returns
-  // before the explicit SetRenderer(manager, nullptr) cleanup at the end of the test.
+  // Retain the borrowed renderer through teardown and detach it on every test exit.
   CRenderManager manager(clock, &renderMsg);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  struct ScopedRendererDetach
+  {
+    CRenderManager& manager;
+    ~ScopedRendererDetach()
+    {
+      CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+    }
+  } detach{manager};
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
@@ -8214,15 +8222,36 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
   policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
   policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
-  policy.processing.colorMap.toneMapParameter = 1.0;
-  policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
-  policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
-  policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
-  policy.processing.colorMap.toneMapParameter = 1.0;
+  policy.processing.colorMap.toneMapParameter = 1.5;
   policy.processing.fallback = {KODI::VIDEO::VideoColorFallbackMode::LEGACY_DIRECT,
                                 KODI::VIDEO::VideoColorFallbackTrigger::RENDER_FAILURE};
   policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
   policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+
+  const auto originalProcessingReason =
+      KODI::VIDEO::GetVideoColorProcessingInvalidReason(policy.processing);
+
+  GTEST_LOG_(INFO)
+      << "R310-ORIGINAL-PROCESSING parameter="
+      << policy.processing.colorMap.toneMapParameter
+      << " invalidReason=" << static_cast<int>(originalProcessingReason)
+      << " expectedReason="
+      << static_cast<int>(
+             KODI::VIDEO::VideoColorProcessingInvalidReason::UNSUPPORTED_TONE_MAP_PARAMETER);
+
+  EXPECT_EQ(
+      originalProcessingReason,
+      KODI::VIDEO::VideoColorProcessingInvalidReason::UNSUPPORTED_TONE_MAP_PARAMETER)
+      << "the original fixture must actually violate the tone-map parameter contract";
+
+  // Retain exact HABLE parameter transport coverage using
+  // the canonical parameter accepted by the processing contract.
+  policy.processing.colorMap.toneMapParameter = 1.0;
+
+  EXPECT_EQ(
+      KODI::VIDEO::GetVideoColorProcessingInvalidReason(policy.processing),
+      KODI::VIDEO::VideoColorProcessingInvalidReason::NONE);
+
   const auto outcome = manager.AddVideoPicture(
       picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
       CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
@@ -8295,7 +8324,6 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   EXPECT_TRUE(KODI::VIDEO::HasSameSemanticSourceState(queued->sourceColorState, expected));
   EXPECT_EQ(renderer.submittedColorRequest->source.dynamicMetadata.hdr10Plus.payload,
             (std::vector<uint8_t>{1, 2, 3, 4}));
-  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 TEST(TestRenderManagerColorTransport, DirectHdr10UsesOrdinarySubmissionRegardlessOfReason)
@@ -9450,6 +9478,16 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE);
+  // Detach the borrowed renderer even when a fatal assertion returns
+  // from the test body before its ordinary cleanup.
+  struct ScopedRendererDetach
+  {
+    CRenderManager& manager;
+    ~ScopedRendererDetach()
+    {
+      CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+    }
+  } detach{manager};
   CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
 
   VideoPicture picture;
@@ -9494,9 +9532,9 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   picture.sourceColorState.encoding = {
       AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
       KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
-  // Keep this subcase focused on malformed qualified transport. The field-aware
-  // boundary accepts explicit interlaced state; the Hable parameter must still
-  // satisfy its exact processing contract before the backend can be called.
+  // The field-aware transport supports interlaced execution.
+  // Reject an independently invalid colour-processing operation instead
+  // of treating the interlaced source classification as invalid authority.
   picture.sourceScanState =
       KODI::VIDEO::MakeVideoSourceScanStateFromFrame(true, false);
   picture.executionScanState =
@@ -9510,7 +9548,12 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   policy.processing.toneMap = KODI::VIDEO::ToneMapMode::HDR_TO_SDR;
   policy.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::EXPLICIT_TONE_MAP;
   policy.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
-  policy.processing.colorMap.toneMapParameter = 1.25F;
+  policy.processing.colorMap.toneMapParameter = 1.5;
+
+  EXPECT_EQ(
+      KODI::VIDEO::GetVideoColorProcessingInvalidReason(policy.processing),
+      KODI::VIDEO::VideoColorProcessingInvalidReason::UNSUPPORTED_TONE_MAP_PARAMETER);
+
   policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
   policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
   reservation = manager.ReservePresentation(picture.identity);
@@ -9518,14 +9561,51 @@ TEST(TestRenderManagerColorTransport, RejectAndInconsistentOutcomesStopBeforeBac
   outcome = manager.AddVideoPicture(
       picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
       CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
-  // The instance-bound execution generation is now populated before
-  // admission; this malformed qualified request is rejected at the explicit
-  // qualified-execution boundary rather than reaching legacy submission.
+  // Reject invalid processing before backend ownership is acquired.
   EXPECT_EQ(outcome.result,
             CRenderManager::PictureSubmissionResult::QUALIFIED_EXECUTION_REJECTED);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, reservation->handle.index));
   EXPECT_EQ(renderer.submissionCalls, 0);
-  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+
+  // Independently prove that correcting the processing operation,
+  // without changing interlaced source/execution facts, permits admission.
+  ++picture.identity.sequence;
+  policy.processing.colorMap.toneMapParameter = 1.0;
+
+  ASSERT_EQ(
+      KODI::VIDEO::GetVideoColorProcessingInvalidReason(policy.processing),
+      KODI::VIDEO::VideoColorProcessingInvalidReason::NONE);
+
+  reservation = manager.ReservePresentation(picture.identity);
+  ASSERT_TRUE(reservation);
+
+  outcome = manager.AddVideoPicture(
+      picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+      CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
+
+  ASSERT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+  EXPECT_EQ(renderer.submissionCalls, 1);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 1);
+
+  ASSERT_TRUE(renderer.submittedColorRequest);
+  EXPECT_EQ(renderer.submittedColorRequest->identity, picture.identity);
+  EXPECT_EQ(renderer.submittedColorRequest->handle, reservation->handle);
+  EXPECT_EQ(renderer.submittedColorRequest->scanMode,
+            KODI::VIDEO::SourceScanMode::INTERLACED);
+  EXPECT_EQ(renderer.submittedColorRequest->fieldRequirement.deinterlace,
+            KODI::VIDEO::VideoScanDeinterlaceIntent::NONE);
+  EXPECT_TRUE(renderer.submittedColorRequest->IsGenerationQualified());
+  EXPECT_DOUBLE_EQ(
+      renderer.submittedColorRequest->processing.colorMap.toneMapParameter, 1.0);
+
+  const auto queued =
+      CTestRenderManagerFlushAccess::Queued(manager, reservation->handle);
+  ASSERT_TRUE(queued);
+  EXPECT_EQ(queued->identity, picture.identity);
+
+  GTEST_LOG_(INFO)
+      << "R310-INTERLACED-NONE accepted exact qualified processing";
 }
 
 TEST(TestRenderManagerColorState, AlternatingHdr10PlusPayloadsPreserveRendererAndPresentations)
@@ -13445,7 +13525,7 @@ TEST(TestRenderManagerLifecycle, PresentationResetImmediatelyDeliversExactRetire
 }
 
 TEST(TestRenderManagerLifecycle,
-     PlatformPresentationResetRetainsCoordinatorWithoutGrantingPhysicalAuthority)
+     PlatformPresentationResetDiscardsCoordinatorWithoutActivePhysicalTarget)
 {
   {
     CRecordingOutputCommandWinSystem winSystem;
@@ -13457,18 +13537,20 @@ TEST(TestRenderManagerLifecycle,
     ASSERT_EQ(CTestRenderManagerFlushAccess::AdoptSdrGuiBaseline(manager).code,
               KODI::VIDEO::OutputCoordinatorResultCode::ADOPTED_BASELINE);
     ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active)
-        << "coordinator-only adoption is not proof of a physically ACTIVE presentation target";
+    const auto targets = CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager);
+    ASSERT_FALSE(targets.active);
+    ASSERT_FALSE(targets.preparing);
+    ASSERT_FALSE(targets.retiring);
 
     manager.ResetPresentation();
 
     EXPECT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active);
-    EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowHasActive(manager))
-        << "the logical predecessor is retained only as requalification state";
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager))
+        << "no physical predecessor or outstanding target exists to retain";
     EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager));
     EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
     EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
-    EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowRequiresRequalification(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowRequiresRequalification(manager));
     EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
   }
 
@@ -13490,7 +13572,10 @@ TEST(TestRenderManagerLifecycle,
     ASSERT_EQ(CTestRenderManagerFlushAccess::ShadowPending(manager)->authorization.handle,
               frame.handle);
     EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
-    ASSERT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active);
+    const auto targets = CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager);
+    ASSERT_FALSE(targets.active);
+    ASSERT_FALSE(targets.preparing);
+    ASSERT_FALSE(targets.retiring);
 
     manager.ResetPresentation();
 
@@ -13498,14 +13583,10 @@ TEST(TestRenderManagerLifecycle,
     EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager));
     EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
     EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
-    EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowRequiresRequalification(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowRequiresRequalification(manager));
     EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
-    const auto retainedPending = CTestRenderManagerFlushAccess::ShadowPending(manager);
-    ASSERT_TRUE(retainedPending)
-        << "reset may retain the logical REQUESTED predecessor while requalification is pending";
-    EXPECT_EQ(retainedPending->state, KODI::VIDEO::PendingOutputState::REQUESTED);
-    EXPECT_EQ(retainedPending->authorization.handle, frame.handle)
-        << "the retained request is still tied to its original frame, not a new authorization";
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager))
+        << "reset without a physical target discards the obsolete REQUESTED predecessor";
   }
 }
 

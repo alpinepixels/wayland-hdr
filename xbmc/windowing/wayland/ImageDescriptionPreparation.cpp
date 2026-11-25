@@ -227,7 +227,8 @@ public:
     return m_completion;
   }
 
-  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment()
+  [[nodiscard]] WaylandImageDescriptionAttachmentResult RequestAttachment(
+      std::function<void()> ownerCompletionWake)
   {
     const auto self = shared_from_this();
     {
@@ -245,7 +246,8 @@ public:
 
     const auto submission = m_executor->Enqueue(
         {[self] { self->AttachOnOwnerThread(); },
-         [self] { self->ReconcileAttachmentFailure(); }, 2});
+         [self] { self->ReconcileAttachmentFailure(); }, 2,
+         std::move(ownerCompletionWake)});
 
     if (submission != WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED)
     {
@@ -633,7 +635,8 @@ WaylandCandidateImageDescriptionSnapshot CWaylandCandidateImageDescriptionOwner:
 }
 
 WaylandImageDescriptionAttachmentResult
-CWaylandCandidateImageDescriptionOwner::RequestAttachment()
+CWaylandCandidateImageDescriptionOwner::RequestAttachment(
+    std::function<void()> ownerCompletionWake)
 {
   {
     std::unique_lock lock(m_mutex);
@@ -645,7 +648,7 @@ CWaylandCandidateImageDescriptionOwner::RequestAttachment()
     return preparation.state == WaylandImageDescriptionPreparationState::PREPARING
                ? WaylandImageDescriptionAttachmentResult::NOT_READY
                : WaylandImageDescriptionAttachmentResult::STALE;
-  return m_preparation->RequestAttachment();
+  return m_preparation->RequestAttachment(std::move(ownerCompletionWake));
 }
 
 bool CWaylandCandidateImageDescriptionOwner::IsCurrent(
@@ -794,7 +797,8 @@ CWaylandImageDescriptionPreparation::GetPhysicalCompletionRecord() const
   return m_completionRecord;
 }
 
-WaylandImageDescriptionAttachmentResult CWaylandImageDescriptionPreparation::RequestAttachment()
+WaylandImageDescriptionAttachmentResult CWaylandImageDescriptionPreparation::RequestAttachment(
+    std::function<void()> ownerCompletionWake)
 {
   std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> lifetime;
   {
@@ -805,7 +809,8 @@ WaylandImageDescriptionAttachmentResult CWaylandImageDescriptionPreparation::Req
                  : WaylandImageDescriptionAttachmentResult::STALE;
     lifetime = m_physicalLifetime;
   }
-  return lifetime ? lifetime->RequestAttachment() : WaylandImageDescriptionAttachmentResult::STALE;
+  return lifetime ? lifetime->RequestAttachment(std::move(ownerCompletionWake))
+                  : WaylandImageDescriptionAttachmentResult::STALE;
 }
 
 WaylandCandidateImageDescriptionAttachmentState

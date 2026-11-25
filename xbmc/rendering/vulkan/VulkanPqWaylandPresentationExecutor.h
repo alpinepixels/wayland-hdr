@@ -44,6 +44,10 @@ public:
   {
     return m_acquired;
   }
+  [[nodiscard]] const std::optional<VulkanWaylandPresentOperation>& PresentOperation() const noexcept
+  {
+    return m_presentOperation;
+  }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
   [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationPermit>& Permit() const noexcept
   {
@@ -74,6 +78,9 @@ public:
   //! to the WSI. The executor is then an inert terminal record; its graph owner must drop it so a
   //! later publication can be presented. A failed image release keeps this false (fail-closed).
   [[nodiscard]] bool HasReleasedOwnership() const noexcept { return m_ownershipReleased; }
+  //! Safe only before queue submission and while the lifecycle contains no unrelated or
+  //! submitted WSI ownership. The owned output/permit remain alive until cancellation completes.
+  [[nodiscard]] bool CanCancelBeforeNativeSubmission() const noexcept;
   //! Revoke an unsubmitted request; acquired WSI state remains owned until exact release.
   [[nodiscard]] VulkanWaylandPresentationStatus CancelAcquireRequest() noexcept;
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
@@ -108,6 +115,7 @@ private:
   std::optional<KODI::VIDEO::VideoPresentationPermit> m_permit;
   KODI::VIDEO::VideoPresentationPermitCallbacks m_permitCallbacks;
   VulkanWaylandAcquiredImage m_acquired;
+  std::optional<VulkanWaylandPresentOperation> m_presentOperation;
   VulkanCompletionToken m_token;
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;

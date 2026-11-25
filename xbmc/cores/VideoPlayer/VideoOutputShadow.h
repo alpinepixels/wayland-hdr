@@ -417,6 +417,11 @@ struct OutputExistingPhysicalBaselineFacts
   uint64_t swapchainGeneration{0};
   uint64_t executionContextGeneration{0};
   OutputSurfacePreparationProducerFacts surface;
+  // Realized drawable extent. Required by geometry-only replacement so the coordinator adopts
+  // the dimensions that were built for this exact native target, rather than caller-selected
+  // dimensions that merely happen to differ from its predecessor.
+  uint32_t drawableWidth{0};
+  uint32_t drawableHeight{0};
 
   [[nodiscard]] bool IsValid() const
   {
@@ -430,6 +435,22 @@ struct OutputExistingPhysicalBaselineFacts
 // the new GUI-only SDR swapchain received its own PRESENTED acknowledgement. This
 // is a narrow semantic-replacement input, not a video-output transition ticket.
 struct OutputPresentedGuiSdrPredecessor
+{
+  PresentationTargetUseCorrelation targetUse;
+  OutputOwnerInstanceIdentity runtimeOwner;
+  uint64_t runtimeGeneration{0};
+  uint64_t swapchainGeneration{0};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return targetUse.IsValid() && runtimeOwner.IsValid() && runtimeGeneration != 0 &&
+           swapchainGeneration != 0;
+  }
+};
+
+// Exact predecessor evidence for a GUI-only SDR handoff where the new target differs only by
+// drawable generation. Kept distinct so the same-drawable replacement contract stays strict.
+struct OutputPresentedGuiGeometryPredecessor
 {
   PresentationTargetUseCorrelation targetUse;
   OutputOwnerInstanceIdentity runtimeOwner;
@@ -577,6 +598,8 @@ enum class VideoOutputShadowReason
   CONTRACT_BUILD_REJECTED,
   COORDINATOR_REJECTED,
   GENERATION_EXHAUSTED,
+  STALE_CANDIDATE_PRESENTATION_TARGET,
+  ROUTINE_PREDECESSOR_FRAME_DEFERRED,
 };
 
 struct VideoOutputShadowObservation
@@ -806,7 +829,8 @@ public:
                                                          exactActiveTarget = std::nullopt);
   [[nodiscard]] VideoOutputShadowObservation CommitPrepared(
       const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration,
-      std::optional<PresentationTargetUseCorrelation> exactActiveTarget = std::nullopt);
+      std::optional<PresentationTargetUseCorrelation> exactActiveTarget = std::nullopt,
+      std::optional<PresentationTargetUseCorrelation> exactCurrentCandidateTarget = std::nullopt);
   [[nodiscard]] VideoOutputCoordinator& Coordinator() { return m_coordinator; }
   [[nodiscard]] const VideoOutputCoordinator& Coordinator() const { return m_coordinator; }
   [[nodiscard]] uint64_t OwnerBindingRevision() const noexcept { return m_ownerBindingRevision; }
@@ -838,6 +862,10 @@ public:
   // successor PRESENTED. Old physical tokens enter normal owner retirement.
   [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiSdrReplacement(
       const OutputPresentedGuiSdrPredecessor& predecessor,
+      const OutputExistingPhysicalBaselineFacts& successor,
+      const VideoOutputContracts& contracts) noexcept;
+  [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiGeometryReplacement(
+      const OutputPresentedGuiGeometryPredecessor& predecessor,
       const OutputExistingPhysicalBaselineFacts& successor,
       const VideoOutputContracts& contracts) noexcept;
   [[nodiscard]] OutputCoordinatorResult BeginCoordinatorDestructiveActivation(
@@ -889,6 +917,9 @@ public:
       std::optional<GuiCompositeResourceIdentity> directGuiOwner = std::nullopt);
   [[nodiscard]] OutputOwnerBindingStatus CancelRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity ownerIdentity) noexcept;
+  [[nodiscard]] OutputOwnerBindingStatus CancelUnsubmittedPqVideoGuiCandidate(
+      const OutputCoordinatorActivationReservation& reservation,
       OutputOwnerInstanceIdentity ownerIdentity) noexcept;
   [[nodiscard]] const OutputOwnerResourceBinding* MetadataOwnerBinding() const
   {
@@ -951,6 +982,15 @@ private:
   friend class VideoOutputTransitionService;
   friend class VideoOutputShadowTestAccess;
   friend class ::CTestRenderManagerFlushAccess;
+
+  [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiReplacement(
+      const PresentationTargetUseCorrelation& predecessorTargetUse,
+      OutputOwnerInstanceIdentity predecessorRuntimeOwner,
+      uint64_t predecessorRuntimeGeneration,
+      uint64_t predecessorSwapchainGeneration,
+      const OutputExistingPhysicalBaselineFacts& successor,
+      const VideoOutputContracts& contracts,
+      bool geometryOnly) noexcept;
 
   [[nodiscard]] uint64_t NextObservationGeneration();
   [[nodiscard]] OutputOwnerBindingStatus ReportOwnerReady(
@@ -1017,6 +1057,8 @@ private:
   // owner bindings and their exact qualification remain authoritative.
   std::array<uint64_t, 6> m_lastCoordinatorReadinessDiagnosticKey{};
   bool m_lastCoordinatorReadinessDiagnosticKeyValid{};
+  std::array<uint64_t, 7> m_lastRuntimeOwnerRegistrationFailureKey{};
+  bool m_lastRuntimeOwnerRegistrationFailureKeyValid{};
 };
 
 // Application-presentation-lifetime owner for the existing output transition
@@ -1125,6 +1167,10 @@ public:
       const VideoOutputContracts& contracts);
   [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiSdrReplacement(
       const OutputPresentedGuiSdrPredecessor& predecessor,
+      const OutputExistingPhysicalBaselineFacts& successor,
+      const VideoOutputContracts& contracts);
+  [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiGeometryReplacement(
+      const OutputPresentedGuiGeometryPredecessor& predecessor,
       const OutputExistingPhysicalBaselineFacts& successor,
       const VideoOutputContracts& contracts);
   //! Called only after final window destruction closes owner admission. Binds the exact active

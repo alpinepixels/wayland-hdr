@@ -3,6 +3,7 @@ set(SOURCES TestAppParamParser.cpp
             TestApplicationRendererStartup.cpp
             TestApplicationPresentationPolicy.cpp
             TestAutoSwitch.cpp
+            TestDisplayAdaptation.cpp
             TestDisplayPresentationTransition.cpp
             TestBasicEnvironment.cpp
             TestCueDocument.cpp
@@ -38,6 +39,7 @@ if("wayland" IN_LIST CORE_PLATFORM_NAME_LC)
                       ../windowing/wayland/test/TestQualifiedOutputSurfaceTransition.cpp
                       ../windowing/wayland/test/TestDisplayOutputSnapshot.cpp
                       ../windowing/wayland/test/TestDisplayOutputAuthority.cpp
+                      ../windowing/wayland/test/TestKWinPhysicalModeCatalogue.cpp
                       ../windowing/wayland/test/TestWaylandGraphicsDeviceFeedback.cpp
                       ../windowing/wayland/test/TestPresentationFeedbackTiming.cpp
                       ../windowing/wayland/test/TestOpenGLContextLifetime.cpp

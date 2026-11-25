@@ -187,14 +187,20 @@ public:
                             source,
                             rendererGeneration,
                             runtimeGeneration,
-                            available.publicationGeneration};
+                            available.publicationGeneration,
+                            {},
+                            0,
+                            0,
+                            0,
+                            0,
+                            0};
     renderer.m_outputPreparationPublicationIdentity = identity;
     return identity;
   }
 
   static void RetirePreparationIfCurrent(Renderer& renderer, const OutputIdentity& expected)
   {
-    renderer.RetireOutputPreparationTargetIfCurrent(expected);
+    renderer.RetireOutputPreparationTargetIfCurrent(expected, 0, "TEST", 1);
   }
 };
 

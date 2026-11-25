@@ -506,6 +506,23 @@ bool HasSameVideoOutputContracts(const VideoOutputContracts& left,
          HasSameGuiCompositeContract(left.gui, right.gui);
 }
 
+bool HasSameGuiGeometryReplacementContracts(const VideoOutputContracts& predecessor,
+                                            const VideoOutputContracts& successor)
+{
+  // Geometry is the sole semantic difference admitted by this path. Its caller has already
+  // established exact, PRESENTED-backed drawable succession; keep every colour, metadata,
+  // participant, target requirement, and execution-context field identical.
+  return predecessor.participants == OutputParticipantComposition::GUI_ONLY &&
+         successor.participants == OutputParticipantComposition::GUI_ONLY &&
+         !predecessor.videoRenderTargetRequired && !successor.videoRenderTargetRequired &&
+         predecessor.outputWidth != 0 && predecessor.outputHeight != 0 &&
+         successor.outputWidth != 0 && successor.outputHeight != 0 &&
+         HasSamePhysicalOutputSurfaceContract(predecessor.surface, successor.surface) &&
+         HasSameOutputImageDescriptionContract(predecessor.metadata, successor.metadata) &&
+         predecessor.executionContextGeneration == successor.executionContextGeneration &&
+         HasSameGuiCompositeContract(predecessor.gui, successor.gui);
+}
+
 VideoOutputContractChangePlan ClassifyVideoOutputContractChange(
     const VideoOutputContracts& active, const VideoOutputContracts& requested)
 {
@@ -1121,6 +1138,25 @@ OutputCoordinatorResult VideoOutputCoordinator::ReplacePresentedGuiSdrBaseline(
     const VideoOutputContracts& contracts,
     const OutputResourceTokens& resources)
 {
+  return ReplacePresentedGuiBaseline(predecessor, successor, contracts, resources, false);
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::ReplacePresentedGuiGeometryBaseline(
+    PresentationTargetUseCorrelation predecessor,
+    PresentationTargetUseCorrelation successor,
+    const VideoOutputContracts& contracts,
+    const OutputResourceTokens& resources)
+{
+  return ReplacePresentedGuiBaseline(predecessor, successor, contracts, resources, true);
+}
+
+OutputCoordinatorResult VideoOutputCoordinator::ReplacePresentedGuiBaseline(
+    PresentationTargetUseCorrelation predecessor,
+    PresentationTargetUseCorrelation successor,
+    const VideoOutputContracts& contracts,
+    const OutputResourceTokens& resources,
+    bool geometryOnly)
+{
   // Only semantic ownership changes here. The host independently committed exact
   // physical PTA promotion from the successor's own PRESENTED acknowledgement.
   // A prepared correlated activation or destructive candidate must not be displaced.
@@ -1148,16 +1184,25 @@ OutputCoordinatorResult VideoOutputCoordinator::ReplacePresentedGuiSdrBaseline(
   if (m_physicalActivationPlan && !staleDiscardedPlan)
     return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
   const auto& oldOutput = predecessor.targetIdentity.output;
+  auto expectedSuccessorIdentity = predecessor.targetIdentity;
+  if (geometryOnly)
+    expectedSuccessorIdentity.drawable = successor.targetIdentity.drawable;
+  const bool exactTargetRelation =
+      geometryOnly
+          ? predecessor.targetIdentity.drawable != successor.targetIdentity.drawable &&
+                expectedSuccessorIdentity == successor.targetIdentity
+          : predecessor.targetIdentity == successor.targetIdentity;
   if (!predecessor.IsValid() || !successor.IsValid() || predecessor == successor ||
       predecessor.targetGeneration == successor.targetGeneration ||
-      predecessor.targetIdentity != successor.targetIdentity ||
+      !exactTargetRelation ||
       oldOutput.surfaceEncoding != OutputSurfaceEncoding::SDR ||
       oldOutput.targetEncoding != OutputEncoding::SDR_BT709 ||
       old.contracts.participants != OutputParticipantComposition::GUI_ONLY ||
       old.contracts.videoRenderTargetRequired ||
       contracts.participants != OutputParticipantComposition::GUI_ONLY ||
       contracts.videoRenderTargetRequired || !ValidContracts(contracts) ||
-      !HasSameVideoOutputContracts(old.contracts, contracts))
+      !(geometryOnly ? HasSameGuiGeometryReplacementContracts(old.contracts, contracts)
+                     : HasSameVideoOutputContracts(old.contracts, contracts)))
     return {OutputCoordinatorResultCode::INVALID_CONTRACT};
 
   if (!resources.surface || !resources.surface->IsValid() ||
@@ -1209,8 +1254,12 @@ OutputCoordinatorResult VideoOutputCoordinator::ReplacePresentedGuiSdrBaseline(
   m_active = std::move(replacement);
   if (staleDiscardedPlan)
     m_physicalActivationPlan.reset();
-  LogStateMutation("presented-gui-sdr-baseline-replacement", std::nullopt,
-                   "ADOPTED_GUI_SDR_REPLACEMENT", before,
+  LogStateMutation(geometryOnly ? "presented-gui-sdr-geometry-baseline-replacement"
+                                : "presented-gui-sdr-baseline-replacement",
+                   std::nullopt,
+                   geometryOnly ? "ADOPTED_GUI_SDR_GEOMETRY_REPLACEMENT"
+                                : "ADOPTED_GUI_SDR_REPLACEMENT",
+                   before,
                    SnapshotState(m_active, m_pending));
   return {OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT, 0, *generation};
 }
