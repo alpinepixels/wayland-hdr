@@ -172,6 +172,7 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
     result.toneMappingParameter = unavailable;
     result.deinterlace = unavailable;
     result.scalingMethod = unavailable;
+    result.deband = unavailable;
     result.viewMode = unavailable;
     result.zoom = unavailable;
     result.verticalShift = unavailable;
@@ -418,6 +419,21 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
     result.contrast = legacy(RENDERFEATURE_CONTRAST);
   }
   result.gamma = legacy(RENDERFEATURE_GAMMA);
+  // Debanding is reconstruction: it applies wherever the renderer executes the picture itself,
+  // DIRECT included, and never on opaque native-platform presentation.
+  const bool debandRenderer =
+      presentation.rendererCapabilities.rendererExecutionGeneration != 0 &&
+      presentation.rendererCapabilities.colorCapabilities &&
+      presentation.rendererCapabilities.colorCapabilities->debanding;
+  if (!debandRenderer)
+    result.deband = Hidden(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
+  else if (!colorValid || !HasCurrentPolicy(presentation))
+    result.deband = incomplete;
+  else if (presentation.colorPolicy.processing.path == ProcessingPath::NATIVE_PLATFORM ||
+           presentation.colorPolicy.processing.path == ProcessingPath::NONE)
+    result.deband = Unavailable(VideoSettingApplicabilityReason::NOT_MEANINGFUL_FOR_CURRENT_EXECUTION);
+  else
+    result.deband = Available();
   result.postProcessing = legacy(RENDERFEATURE_POSTPROCESS);
   result.noiseReduction = legacy(RENDERFEATURE_NOISE);
   result.sharpness = legacy(RENDERFEATURE_SHARPNESS);

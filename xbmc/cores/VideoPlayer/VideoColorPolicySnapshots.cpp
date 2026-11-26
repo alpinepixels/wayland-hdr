@@ -71,6 +71,7 @@ bool HasSameRendererColorCapabilities(const RendererColorCapabilities& left,
          left.peakDetection == right.peakDetection &&
          left.scalerPresets == right.scalerPresets &&
          left.pictureAdjustments == right.pictureAdjustments &&
+         left.debanding == right.debanding &&
          left.nativePlatformPresentation == right.nativePlatformPresentation;
 }
 
@@ -147,7 +148,7 @@ bool HasSameVideoColorPolicySettings(const VideoColorPolicySettings& left,
 bool HasSameVideoProcessingPreferences(const VideoColorPolicySettings& left,
                                        const VideoColorPolicySettings& right)
 {
-  return left.scalerPreset == right.scalerPreset &&
+  return left.scalerPreset == right.scalerPreset && left.debandPreset == right.debandPreset &&
          left.pictureAdjustment == right.pictureAdjustment;
 }
 

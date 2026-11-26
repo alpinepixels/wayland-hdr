@@ -23055,7 +23055,49 @@ msgctxt "#36646"
 msgid "HDR"
 msgstr ""
 
-#empty strings from id 36647 to 36898
+#. Tone mapping method option
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#36647"
+msgid "Spline"
+msgstr ""
+
+#. Tone mapping method option
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#36648"
+msgid "BT.2390"
+msgstr ""
+
+#. Video setting option
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#36649"
+msgid "Debanding"
+msgstr ""
+
+#. Debanding strength option
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#36650"
+msgid "Off"
+msgstr ""
+
+#. Debanding strength option
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#36651"
+msgid "Low"
+msgstr ""
+
+#. Debanding strength option
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#36652"
+msgid "Medium"
+msgstr ""
+
+#. Debanding strength option
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#36653"
+msgid "High"
+msgstr ""
+
+#empty strings from id 36654 to 36898
 
 #. Description of setting with label #729 "Enable SSL"
 #: system/settings/settings.xml

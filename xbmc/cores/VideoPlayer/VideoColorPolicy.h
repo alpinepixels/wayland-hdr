@@ -245,6 +245,9 @@ enum class VideoToneMapMethod
   REINHARD,
   ACES,
   HABLE,
+  // libplacebo's piecewise-polynomial curve and the ITU-R BT.2390 EETF.
+  SPLINE,
+  BT2390,
 };
 
 // libplacebo v7.387.0's Reinhard control descriptor is [.001, .99], with .50
@@ -265,6 +268,8 @@ enum class VideoToneMapMethodCapability : uint8_t
   NONE = 0,
   REINHARD = 1U << 0,
   HABLE = 1U << 1,
+  SPLINE = 1U << 2,
+  BT2390 = 1U << 3,
 };
 
 [[nodiscard]] constexpr VideoToneMapMethodCapability operator|(
@@ -479,6 +484,8 @@ struct RendererColorCapabilities
   bool scalerPresets{false};
   // The renderer executes Kodi's brightness and contrast as libplacebo's colour adjustment.
   bool pictureAdjustments{false};
+  // The renderer executes Kodi's debanding presets as grain-free libplacebo debanding.
+  bool debanding{false};
   bool nativePlatformPresentation{false};
   std::optional<VideoToneMapMethodCapability> toneMapMethods;
 };
@@ -538,6 +545,22 @@ enum class VideoScalerPreset
   return preset == VideoScalerPreset::DEFAULT || preset == VideoScalerPreset::BILINEAR ||
          preset == VideoScalerPreset::MITCHELL || preset == VideoScalerPreset::CATMULL_ROM ||
          preset == VideoScalerPreset::SPLINE36 || preset == VideoScalerPreset::LANCZOS;
+}
+
+// Debanding strength. Executed without grain: the smoothing is a weighted average of real source
+// samples, so it stays inside the source signal envelope; added grain would not.
+enum class VideoDebandPreset
+{
+  OFF,
+  LOW,
+  MEDIUM,
+  HIGH,
+};
+
+[[nodiscard]] constexpr bool IsVideoDebandPresetValid(VideoDebandPreset preset) noexcept
+{
+  return preset == VideoDebandPreset::OFF || preset == VideoDebandPreset::LOW ||
+         preset == VideoDebandPreset::MEDIUM || preset == VideoDebandPreset::HIGH;
 }
 
 // Kodi's per-file brightness and contrast sliders (0..100, 50 is neutral), as the user set them.
@@ -607,6 +630,9 @@ struct VideoColorPolicySettings
   // Raw user preference. Policy grants it only to a renderer that executes
   // and qualifies scaler presets.
   VideoScalerPreset scalerPreset{VideoScalerPreset::DEFAULT};
+  // Raw user preference. Policy grants it to a renderer that executes debanding, on any route
+  // it executes itself, like the scaler.
+  VideoDebandPreset debandPreset{VideoDebandPreset::OFF};
   // Raw user preference. Policy grants it only where the route already processes colour.
   VideoPictureAdjustmentPreference pictureAdjustment;
 };
@@ -636,6 +662,7 @@ struct VideoColorMapState
 struct VideoReconstructionState
 {
   VideoScalerPreset scaler{VideoScalerPreset::DEFAULT};
+  VideoDebandPreset deband{VideoDebandPreset::OFF};
 };
 
 struct VideoProcessingColorState

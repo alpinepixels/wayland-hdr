@@ -160,6 +160,8 @@ enum ETONEMAPMETHOD
   VS_TONEMAPMETHOD_REINHARD = 1,
   VS_TONEMAPMETHOD_ACES = 2,
   VS_TONEMAPMETHOD_HABLE = 3,
+  VS_TONEMAPMETHOD_SPLINE = 4,
+  VS_TONEMAPMETHOD_BT2390 = 5,
   VS_TONEMAPMETHOD_MAX
 };
 
@@ -189,6 +191,8 @@ private:
       {VS_TONEMAPMETHOD_REINHARD, "reinhard"},
       {VS_TONEMAPMETHOD_ACES, "aces"},
       {VS_TONEMAPMETHOD_HABLE, "hable"},
+      {VS_TONEMAPMETHOD_SPLINE, "spline"},
+      {VS_TONEMAPMETHOD_BT2390, "bt2390"},
   });
 
   static_assert(VS_TONEMAPMETHOD_MAX == tonemapMethodMap.size(),
@@ -202,6 +206,15 @@ enum EPEAKDETECTIONPREFERENCE
   VS_PEAKDETECTION_AUTO,
   VS_PEAKDETECTION_ON,
   VS_PEAKDETECTION_MAX
+};
+
+enum EDEBANDPRESET
+{
+  VS_DEBAND_OFF = 0,
+  VS_DEBAND_LOW,
+  VS_DEBAND_MEDIUM,
+  VS_DEBAND_HIGH,
+  VS_DEBAND_MAX
 };
 
 enum ViewMode
@@ -254,6 +267,7 @@ public:
   ETONEMAPMETHOD m_ToneMapMethod;
   float m_ToneMapParam;
   EPEAKDETECTIONPREFERENCE m_PeakDetectionPreference;
+  EDEBANDPRESET m_DebandPreset;
   int m_Orientation;
   int m_CenterMixLevel; // relative to metadata or default
   std::optional<bool>

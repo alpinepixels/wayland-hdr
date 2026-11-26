@@ -70,7 +70,8 @@ VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
   if (state.colorMap.peakDetection != VideoPeakDetectionMode::DISABLED &&
       state.colorMap.peakDetection != VideoPeakDetectionMode::ENABLED)
     return VideoColorProcessingInvalidReason::INVALID_PEAK_DETECTION_MODE;
-  if (!IsVideoScalerPresetValid(state.reconstruction.scaler))
+  if (!IsVideoScalerPresetValid(state.reconstruction.scaler) ||
+      !IsVideoDebandPresetValid(state.reconstruction.deband))
     return VideoColorProcessingInvalidReason::INVALID_SCALER_PRESET;
   if (!IsVideoPictureAdjustmentStateValid(state.pictureAdjustment) ||
       (!state.pictureAdjustment.IsNeutral() &&
@@ -80,11 +81,15 @@ VideoColorProcessingInvalidReason GetVideoColorProcessingInvalidReason(
   if (state.colorMap.toneMapMethod != VideoToneMapMethod::OFF &&
       state.colorMap.toneMapMethod != VideoToneMapMethod::REINHARD &&
       state.colorMap.toneMapMethod != VideoToneMapMethod::ACES &&
-      state.colorMap.toneMapMethod != VideoToneMapMethod::HABLE)
+      state.colorMap.toneMapMethod != VideoToneMapMethod::HABLE &&
+      state.colorMap.toneMapMethod != VideoToneMapMethod::SPLINE &&
+      state.colorMap.toneMapMethod != VideoToneMapMethod::BT2390)
     return VideoColorProcessingInvalidReason::INVALID_TONE_MAP_METHOD;
   if (state.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
       (state.colorMap.toneMapMethod == VideoToneMapMethod::REINHARD ||
-       state.colorMap.toneMapMethod == VideoToneMapMethod::HABLE) &&
+       state.colorMap.toneMapMethod == VideoToneMapMethod::HABLE ||
+       state.colorMap.toneMapMethod == VideoToneMapMethod::SPLINE ||
+       state.colorMap.toneMapMethod == VideoToneMapMethod::BT2390) &&
       !IsVideoToneMapParameterValid(state.colorMap.toneMapMethod,
                                     state.colorMap.toneMapParameter))
     return VideoColorProcessingInvalidReason::UNSUPPORTED_TONE_MAP_PARAMETER;

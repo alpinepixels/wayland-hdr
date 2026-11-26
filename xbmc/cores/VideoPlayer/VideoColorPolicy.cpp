@@ -35,6 +35,12 @@ bool IsVideoToneMapMethodSupported(const RendererColorCapabilities& renderer,
     case VideoToneMapMethod::HABLE:
       return HasToneMapMethodCapability(*renderer.toneMapMethods,
                                         VideoToneMapMethodCapability::HABLE);
+    case VideoToneMapMethod::SPLINE:
+      return HasToneMapMethodCapability(*renderer.toneMapMethods,
+                                        VideoToneMapMethodCapability::SPLINE);
+    case VideoToneMapMethod::BT2390:
+      return HasToneMapMethodCapability(*renderer.toneMapMethods,
+                                        VideoToneMapMethodCapability::BT2390);
     case VideoToneMapMethod::OFF:
     case VideoToneMapMethod::ACES:
       return false;
@@ -51,6 +57,9 @@ bool IsVideoToneMapParameterValid(VideoToneMapMethod method, double parameter) n
   {
     case VideoToneMapMethod::OFF:
     case VideoToneMapMethod::HABLE:
+    // Spline and BT.2390 execute with libplacebo's default curve constants.
+    case VideoToneMapMethod::SPLINE:
+    case VideoToneMapMethod::BT2390:
       return parameter == 1.0;
     case VideoToneMapMethod::REINHARD:
       return parameter >= VIDEO_REINHARD_CONTRAST_MIN &&
@@ -77,7 +86,9 @@ bool IsVideoToneMapSelectionSupported(const RendererColorCapabilities& renderer,
 bool HasSupportedVideoToneMapMethod(const RendererColorCapabilities& renderer) noexcept
 {
   return IsVideoToneMapMethodSupported(renderer, VideoToneMapMethod::REINHARD) ||
-         IsVideoToneMapMethodSupported(renderer, VideoToneMapMethod::HABLE);
+         IsVideoToneMapMethodSupported(renderer, VideoToneMapMethod::HABLE) ||
+         IsVideoToneMapMethodSupported(renderer, VideoToneMapMethod::SPLINE) ||
+         IsVideoToneMapMethodSupported(renderer, VideoToneMapMethod::BT2390);
 }
 
 DolbyVisionReshapePreference ParseP81RouteOverride(std::string_view value) noexcept
@@ -184,6 +195,12 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
       result.processing.path != ProcessingPath::NONE &&
       IsVideoScalerPresetValid(settings.scalerPreset))
     result.processing.reconstruction.scaler = settings.scalerPreset;
+  // Debanding is grain-free smoothing of the decoded samples: reconstruction like the scaler, so
+  // granted on the same routes.
+  if (renderer.debanding && result.processing.path != ProcessingPath::NATIVE_PLATFORM &&
+      result.processing.path != ProcessingPath::NONE &&
+      IsVideoDebandPresetValid(settings.debandPreset))
+    result.processing.reconstruction.deband = settings.debandPreset;
   // Brightness and contrast are a colour transform on the source-encoded signal, so they execute
   // only where this route already processes colour. DIRECT keeps its no-transform contract.
   result.pictureAdjustmentEligible =

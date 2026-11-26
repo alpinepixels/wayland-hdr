@@ -49,6 +49,7 @@ struct VideoSettingsCapabilities
   VideoSettingApplicability toneMapping;
   VideoSettingApplicability deinterlace;
   VideoSettingApplicability scalingMethod;
+  VideoSettingApplicability deband;
   VideoSettingApplicability viewMode;
   VideoSettingApplicability zoom;
   VideoSettingApplicability verticalShift;

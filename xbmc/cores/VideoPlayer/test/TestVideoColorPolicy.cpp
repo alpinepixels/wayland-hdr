@@ -557,6 +557,68 @@ TEST(TestVideoColorPolicy, ScalerPresetIsGrantedOnlyToAPresetRendererOnAnyExecut
   EXPECT_EQ(invalid.processing.reconstruction.scaler, VideoScalerPreset::DEFAULT);
 }
 
+TEST(TestVideoColorPolicy, DebandPresetIsGrantedOnlyToADebandingRendererOnAnyExecutedRoute)
+{
+  auto settings = Settings();
+  settings.debandPreset = VideoDebandPreset::MEDIUM;
+
+  auto plain = Resolve(Source(VideoSourceClassification::SDR), Renderer(), SdrDisplay(), settings);
+  ASSERT_EQ(plain.execution, ColorExecutionDisposition::DIRECT);
+  EXPECT_EQ(plain.processing.reconstruction.deband, VideoDebandPreset::OFF);
+
+  auto renderer = Renderer();
+  renderer.debanding = true;
+  // Grain-free debanding is reconstruction, not a colour transform: DIRECT carries it.
+  auto direct = Resolve(Source(VideoSourceClassification::SDR), renderer, SdrDisplay(), settings);
+  ASSERT_EQ(direct.execution, ColorExecutionDisposition::DIRECT);
+  EXPECT_EQ(direct.processing.reconstruction.deband, VideoDebandPreset::MEDIUM);
+
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  settings.toneMapMethod = VideoToneMapMethod::HABLE;
+  settings.toneMapParameter = 1.0F;
+  auto processed =
+      Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  ASSERT_EQ(processed.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(processed.processing.reconstruction.deband, VideoDebandPreset::MEDIUM);
+
+  settings = Settings();
+  settings.debandPreset = static_cast<VideoDebandPreset>(99);
+  auto invalid = Resolve(Source(VideoSourceClassification::SDR), renderer, SdrDisplay(), settings);
+  EXPECT_EQ(invalid.processing.reconstruction.deband, VideoDebandPreset::OFF);
+}
+
+TEST(TestVideoColorPolicy, SplineAndBt2390RequireTheRendererToAdvertiseThem)
+{
+  auto settings = Settings();
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  settings.toneMapParameter = 1.0F;
+
+  auto renderer = Renderer();
+  renderer.toneMapMethods = VideoToneMapMethodCapability::REINHARD |
+                            VideoToneMapMethodCapability::HABLE |
+                            VideoToneMapMethodCapability::SPLINE |
+                            VideoToneMapMethodCapability::BT2390;
+  for (const auto method : {VideoToneMapMethod::SPLINE, VideoToneMapMethod::BT2390})
+  {
+    settings.toneMapMethod = method;
+    EXPECT_TRUE(IsVideoToneMapSelectionSupported(renderer, method, 1.0F));
+    EXPECT_FALSE(IsVideoToneMapSelectionSupported(renderer, method, 0.5F))
+        << "both execute with libplacebo's default curve constants only";
+    const auto result =
+        Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+    ASSERT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+    EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
+    EXPECT_EQ(result.processing.colorMap.toneMapMethod, method);
+  }
+
+  // The established default capability set (no refinement) still means Reinhard and Hable only,
+  // so the GL and Windows renderers are never granted a curve they cannot execute.
+  EXPECT_FALSE(IsVideoToneMapMethodSupported(Renderer(), VideoToneMapMethod::SPLINE));
+  EXPECT_FALSE(IsVideoToneMapMethodSupported(Renderer(), VideoToneMapMethod::BT2390));
+  renderer.toneMapMethods = VideoToneMapMethodCapability::REINHARD;
+  EXPECT_FALSE(IsVideoToneMapMethodSupported(renderer, VideoToneMapMethod::SPLINE));
+}
+
 TEST(TestVideoColorPolicy, PictureAdjustmentIsGrantedOnlyWhereTheRouteProcessesColour)
 {
   auto settings = Settings();

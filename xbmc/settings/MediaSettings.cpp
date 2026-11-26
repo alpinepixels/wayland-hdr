@@ -122,6 +122,12 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
         case VS_TONEMAPMETHOD_ACES:
           method = KODI::VIDEO::VideoToneMapMethod::ACES;
           break;
+        case VS_TONEMAPMETHOD_SPLINE:
+          method = KODI::VIDEO::VideoToneMapMethod::SPLINE;
+          break;
+        case VS_TONEMAPMETHOD_BT2390:
+          method = KODI::VIDEO::VideoToneMapMethod::BT2390;
+          break;
         case VS_TONEMAPMETHOD_OFF:
         default:
           method = KODI::VIDEO::VideoToneMapMethod::OFF;
@@ -149,6 +155,11 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
 
     m_defaultVideoSettings.m_PeakDetectionPreference =
         static_cast<EPEAKDETECTIONPREFERENCE>(peakDetectionPreference);
+
+    int debandPreset;
+    if (!XMLUtils::GetInt(pElement, "deband", debandPreset, VS_DEBAND_OFF, VS_DEBAND_HIGH))
+      debandPreset = VS_DEBAND_OFF;
+    m_defaultVideoSettings.m_DebandPreset = static_cast<EDEBANDPRESET>(debandPreset);
   }
 
   m_defaultGameSettings.Reset();
@@ -265,6 +276,7 @@ bool CMediaSettings::Save(TiXmlNode *settings) const
   XMLUtils::SetFloat(pNode, "tonemapparam", m_defaultVideoSettings.m_ToneMapParam);
   XMLUtils::SetInt(pNode, "peakdetection",
                    static_cast<int>(m_defaultVideoSettings.m_PeakDetectionPreference));
+  XMLUtils::SetInt(pNode, "deband", static_cast<int>(m_defaultVideoSettings.m_DebandPreset));
 
   // default audio settings for dsp addons
   TiXmlElement audioSettingsNode("defaultaudiosettings");

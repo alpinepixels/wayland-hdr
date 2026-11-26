@@ -155,8 +155,15 @@ private:
     m_params.color_adjustment = m_colorAdjustment.get();
   }
 
+  void AttachDeband(std::unique_ptr<pl_deband_params> deband)
+  {
+    m_deband = std::move(deband);
+    m_params.deband_params = m_deband.get();
+  }
+
   std::unique_ptr<pl_color_map_params> m_colorMap;
   std::unique_ptr<pl_color_adjustment> m_colorAdjustment;
+  std::unique_ptr<pl_deband_params> m_deband;
   std::unique_ptr<pl_peak_detect_params> m_peakDetect;
   std::unique_ptr<pl_deinterlace_params> m_deinterlace;
   std::unique_ptr<ContainmentState> m_containmentState;

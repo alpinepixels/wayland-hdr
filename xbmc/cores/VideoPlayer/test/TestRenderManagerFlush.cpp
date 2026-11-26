@@ -22605,7 +22605,8 @@ struct SuccessorReexecutionFixture
   CRenderManager manager{clock, nullptr};
   CTestSubmissionRenderer renderer{RendererSubmissionStatus::ACCEPTED,
                                    RendererSubmissionCapacity::AVAILABLE};
-  CRenderManager::PresentationFrame frame;
+  // PresentationFrame is protected; take its type from the friend access helper.
+  decltype(CTestRenderManagerFlushAccess::MakeFrame(1, 1)) frame;
   KODI::VIDEO::VideoPresentationWorkTicket predecessor;
 
   SuccessorReexecutionFixture()

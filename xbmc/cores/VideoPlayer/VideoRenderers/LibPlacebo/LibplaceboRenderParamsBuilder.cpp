@@ -439,6 +439,38 @@ KODI::VIDEO::VideoReconstructionGainQualification GenerateSamplerFamilyEvidence(
   return {familyGain, identity, true};
 }
 
+// Kodi's debanding presets: libplacebo's debanding with grain forced to zero (see
+// SamplerFamilyConfigurationFailure). OFF builds nothing.
+std::unique_ptr<pl_deband_params> MakeDebandParams(KODI::VIDEO::VideoDebandPreset preset)
+{
+  using KODI::VIDEO::VideoDebandPreset;
+  if (preset == VideoDebandPreset::OFF || !KODI::VIDEO::IsVideoDebandPresetValid(preset))
+    return {};
+  auto deband = std::make_unique<pl_deband_params>(pl_deband_default_params);
+  deband->grain = 0.0F;
+  switch (preset)
+  {
+    case VideoDebandPreset::LOW:
+      deband->iterations = 1;
+      deband->threshold = 3.0F;
+      deband->radius = 16.0F;
+      break;
+    case VideoDebandPreset::MEDIUM:
+      deband->iterations = 2;
+      deband->threshold = 4.0F;
+      deband->radius = 16.0F;
+      break;
+    case VideoDebandPreset::HIGH:
+      deband->iterations = 4;
+      deband->threshold = 6.0F;
+      deband->radius = 20.0F;
+      break;
+    case VideoDebandPreset::OFF:
+      break;
+  }
+  return deband;
+}
+
 KODI::VIDEO::LIBPLACEBO::LibplaceboSamplerFamilyFailure
 SamplerFamilyConfigurationFailure(const pl_render_params& params)
 {
@@ -457,7 +489,9 @@ SamplerFamilyConfigurationFailure(const pl_render_params& params)
     return Failure::PLANE_DOWNSCALER_CONFIGURATION;
   if (params.antiringing_strength != pl_render_default_params.antiringing_strength)
     return Failure::ANTIRINGING_CONFIGURATION;
-  if (params.deband_params != nullptr)
+  // Grain-free debanding outputs a weighted average of real source samples, so the one-to-one
+  // envelope bound still holds; grain adds noise that could leave it.
+  if (params.deband_params != nullptr && params.deband_params->grain != 0.0F)
     return Failure::DEBANDING_ENABLED;
   if (params.sigmoid_params != pl_render_default_params.sigmoid_params)
     return Failure::SIGMOID_CONFIGURATION;
@@ -613,6 +647,16 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
             return {LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
           colorMap->tone_mapping_function = &pl_tone_map_hable;
           break;
+        case VideoToneMapMethod::SPLINE:
+          if (request.processing.colorMap.toneMapParameter != 1.0)
+            return {LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
+          colorMap->tone_mapping_function = &pl_tone_map_spline;
+          break;
+        case VideoToneMapMethod::BT2390:
+          if (request.processing.colorMap.toneMapParameter != 1.0)
+            return {LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
+          colorMap->tone_mapping_function = &pl_tone_map_bt2390;
+          break;
         case VideoToneMapMethod::ACES:
           return {LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
         default:
@@ -736,6 +780,8 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
       std::move(containmentHook), std::move(hookArray), params};
   if (colorAdjustment)
     prepared.AttachColorAdjustment(std::move(colorAdjustment));
+  if (auto deband = MakeDebandParams(request.processing.reconstruction.deband))
+    prepared.AttachDeband(std::move(deband));
   return {LibplaceboRenderParamsBuildStatus::SUCCESS, std::move(prepared)};
 }
 
@@ -808,10 +854,12 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildDirect(
   if (params.upscaler == nullptr)
     return {LibplaceboRenderParamsBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
 
-  return {LibplaceboRenderParamsBuildStatus::SUCCESS,
-          LibplaceboPreparedRenderParams{
-              nullptr, nullptr, std::move(deinterlace), nullptr, nullptr, nullptr, nullptr,
-              params}};
+  LibplaceboPreparedRenderParams prepared{
+      nullptr, nullptr, std::move(deinterlace), nullptr, nullptr, nullptr, nullptr, params};
+  // Debanding is reconstruction, like the scaler, so DIRECT executes it too.
+  if (auto deband = MakeDebandParams(authorization.processing.reconstruction.deband))
+    prepared.AttachDeband(std::move(deband));
+  return {LibplaceboRenderParamsBuildStatus::SUCCESS, std::move(prepared)};
 }
 
 KODI::VIDEO::VideoReconstructionGainQualification

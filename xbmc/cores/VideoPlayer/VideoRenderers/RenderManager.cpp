@@ -1976,6 +1976,7 @@ bool HasSameProcessingPreferences(const KODI::VIDEO::VideoProcessingColorState& 
                                   const KODI::VIDEO::VideoProcessingColorState& right)
 {
   return left.reconstruction.scaler == right.reconstruction.scaler &&
+         left.reconstruction.deband == right.reconstruction.deband &&
          left.pictureAdjustment == right.pictureAdjustment;
 }
 } // namespace
@@ -12480,6 +12481,12 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
     case VS_TONEMAPMETHOD_HABLE:
       candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::HABLE;
       break;
+    case VS_TONEMAPMETHOD_SPLINE:
+      candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::SPLINE;
+      break;
+    case VS_TONEMAPMETHOD_BT2390:
+      candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::BT2390;
+      break;
     case VS_TONEMAPMETHOD_OFF:
     default:
       candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::OFF;
@@ -12512,6 +12519,22 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
       KODI::VIDEO::LIBPLACEBO::ScalerPresetForScalingMethod(videoSettings.m_ScalingMethod);
   // The per-file brightness and contrast sliders. Policy decides whether the route executes them.
   candidate.settings.pictureAdjustment = {videoSettings.m_Brightness, videoSettings.m_Contrast};
+  switch (videoSettings.m_DebandPreset)
+  {
+    case VS_DEBAND_LOW:
+      candidate.settings.debandPreset = KODI::VIDEO::VideoDebandPreset::LOW;
+      break;
+    case VS_DEBAND_MEDIUM:
+      candidate.settings.debandPreset = KODI::VIDEO::VideoDebandPreset::MEDIUM;
+      break;
+    case VS_DEBAND_HIGH:
+      candidate.settings.debandPreset = KODI::VIDEO::VideoDebandPreset::HIGH;
+      break;
+    case VS_DEBAND_OFF:
+    default:
+      candidate.settings.debandPreset = KODI::VIDEO::VideoDebandPreset::OFF;
+      break;
+  }
 
   if (!winSystem)
   {

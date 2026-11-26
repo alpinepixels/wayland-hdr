@@ -62,6 +62,7 @@
 
 #define SETTING_VIDEO_INTERLACEMETHOD     "video.interlacemethod"
 #define SETTING_VIDEO_SCALINGMETHOD       "video.scalingmethod"
+#define SETTING_VIDEO_DEBAND              "video.deband"
 
 #define SETTING_VIDEO_STEREOSCOPICMODE    "video.stereoscopicmode"
 #define SETTING_VIDEO_STEREOSCOPICINVERT  "video.stereoscopicinvert"
@@ -347,6 +348,7 @@ void CGUIDialogVideoSettings::ApplyVideoSettingsApplicability(
   apply(SETTING_VIDEO_STREAM, capabilities.videoStreamSelection);
   apply(SETTING_VIDEO_INTERLACEMETHOD, capabilities.deinterlace);
   apply(SETTING_VIDEO_SCALINGMETHOD, capabilities.scalingMethod);
+  apply(SETTING_VIDEO_DEBAND, capabilities.deband);
   apply(SETTING_VIDEO_VIEW_MODE, capabilities.viewMode);
   apply(SETTING_VIDEO_ZOOM, capabilities.zoom);
   apply(SETTING_VIDEO_VERTICAL_SHIFT, capabilities.verticalShift);
@@ -493,6 +495,13 @@ void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSett
   {
     CVideoSettings vs = appPlayer->GetVideoSettings();
     vs.m_ScalingMethod = static_cast<ESCALINGMETHOD>(std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
+    appPlayer->SetVideoSettings(vs);
+  }
+  else if (settingId == SETTING_VIDEO_DEBAND)
+  {
+    CVideoSettings vs = appPlayer->GetVideoSettings();
+    vs.m_DebandPreset = static_cast<EDEBANDPRESET>(
+        std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
     appPlayer->SetVideoSettings(vs);
   }
   else if (settingId == SETTING_VIDEO_STREAM)
@@ -875,6 +884,15 @@ void CGUIDialogVideoSettings::InitializeSettings()
   }
   AddSpinner(groupVideo, SETTING_VIDEO_SCALINGMETHOD, 16300, SettingLevel::Basic, scalingValue,
              scalingOptions);
+  {
+    TranslatableIntegerSettingOptions debandEntries;
+    debandEntries.emplace_back(36650, VS_DEBAND_OFF);
+    debandEntries.emplace_back(36651, VS_DEBAND_LOW);
+    debandEntries.emplace_back(36652, VS_DEBAND_MEDIUM);
+    debandEntries.emplace_back(36653, VS_DEBAND_HIGH);
+    AddSpinner(groupVideo, SETTING_VIDEO_DEBAND, 36649, SettingLevel::Basic,
+               static_cast<int>(videoSettings.m_DebandPreset), debandEntries);
+  }
 
   AddVideoStreams(groupVideoStream, SETTING_VIDEO_STREAM);
 
@@ -924,11 +942,13 @@ void CGUIDialogVideoSettings::InitializeSettings()
 
     const auto videoSettings = appPlayer->GetVideoSettings();
     const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
-    const std::array<std::pair<int, KODI::VIDEO::VideoToneMapMethod>, 4> entries{{
+    const std::array<std::pair<int, KODI::VIDEO::VideoToneMapMethod>, 6> entries{{
         {36554, KODI::VIDEO::VideoToneMapMethod::OFF},
+        {36647, KODI::VIDEO::VideoToneMapMethod::SPLINE},
+        {36648, KODI::VIDEO::VideoToneMapMethod::BT2390},
         {36555, KODI::VIDEO::VideoToneMapMethod::REINHARD},
-        {36557, KODI::VIDEO::VideoToneMapMethod::ACES},
         {36558, KODI::VIDEO::VideoToneMapMethod::HABLE},
+        {36557, KODI::VIDEO::VideoToneMapMethod::ACES},
     }};
     bool currentMethodKnown = false;
     for (const auto& [labelId, method] : entries)

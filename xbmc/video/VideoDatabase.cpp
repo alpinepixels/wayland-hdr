@@ -90,7 +90,8 @@ using namespace std::chrono_literals;
 
 namespace
 {
-constexpr int DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION{1};
+// 1: peak-detection preference. 2: debanding preference.
+constexpr int DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION{2};
 constexpr std::string_view DOWNSTREAM_SCHEMA_COMPONENT{"video_settings"};
 constexpr std::string_view DOWNSTREAM_SCHEMA_TABLE{"kodi_wayland_hdr_schema"};
 constexpr std::string_view DOWNSTREAM_VIDEO_SETTINGS_TABLE{"kodi_wayland_hdr_video_settings"};
@@ -179,7 +180,7 @@ bool CVideoDatabase::EnsureDownstreamVideoSettingsSchema()
         DOWNSTREAM_SCHEMA_TABLE));
     m_pDS->exec(StringUtils::Format(
         "CREATE TABLE IF NOT EXISTS {} (idFile INTEGER PRIMARY KEY, "
-        "peakDetection INTEGER NOT NULL DEFAULT 1)",
+        "peakDetection INTEGER NOT NULL DEFAULT 1, deband INTEGER NOT NULL DEFAULT 0)",
         DOWNSTREAM_VIDEO_SETTINGS_TABLE));
 
     const int schemaVersion{GetSingleValueInt(
@@ -206,7 +207,17 @@ bool CVideoDatabase::EnsureDownstreamVideoSettingsSchema()
             "SELECT idFile, PeakDetection FROM settings WHERE idFile IS NOT NULL",
             DOWNSTREAM_VIDEO_SETTINGS_TABLE));
       }
-
+    }
+    if (schemaVersion < 2 &&
+        !HasColumn(*m_pDS, std::string{DOWNSTREAM_VIDEO_SETTINGS_TABLE}, "deband"))
+    {
+      // A table created by version 1 predates the debanding preference.
+      m_pDS->exec(StringUtils::Format(
+          "ALTER TABLE {} ADD COLUMN deband INTEGER NOT NULL DEFAULT 0",
+          DOWNSTREAM_VIDEO_SETTINGS_TABLE));
+    }
+    if (schemaVersion < DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION)
+    {
       m_pDS->exec(PrepareSQL("REPLACE INTO %s (component, schemaVersion) VALUES ('%s', %i)",
                              DOWNSTREAM_SCHEMA_TABLE.data(), DOWNSTREAM_SCHEMA_COMPONENT.data(),
                              DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION));
@@ -5569,9 +5580,10 @@ bool CVideoDatabase::GetVideoSettings(int idFile, CVideoSettings &settings)
       m_pDS->close();
 
       settings.m_PeakDetectionPreference = VS_PEAKDETECTION_AUTO;
+      settings.m_DebandPreset = VS_DEBAND_OFF;
       try
       {
-        strSQL = PrepareSQL("SELECT peakDetection FROM %s WHERE idFile=%i",
+        strSQL = PrepareSQL("SELECT peakDetection, deband FROM %s WHERE idFile=%i",
                             DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), idFile);
         m_pDS->query(strSQL);
         if (m_pDS->num_rows() > 0)
@@ -5583,6 +5595,9 @@ bool CVideoDatabase::GetVideoSettings(int idFile, CVideoSettings &settings)
             settings.m_PeakDetectionPreference =
                 static_cast<EPEAKDETECTIONPREFERENCE>(peakDetectionPreference);
           }
+          const int debandPreset = m_pDS->fv("deband").get_asInt();
+          if (debandPreset >= VS_DEBAND_OFF && debandPreset < VS_DEBAND_MAX)
+            settings.m_DebandPreset = static_cast<EDEBANDPRESET>(debandPreset);
         }
         m_pDS->close();
       }
@@ -5691,9 +5706,11 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
 
     try
     {
-      m_pDS->exec(PrepareSQL("REPLACE INTO %s (idFile, peakDetection) VALUES (%i, %i)",
-                             DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), idFile,
-                             static_cast<int>(setting.m_PeakDetectionPreference)));
+      m_pDS->exec(PrepareSQL(
+          "REPLACE INTO %s (idFile, peakDetection, deband) VALUES (%i, %i, %i)",
+          DOWNSTREAM_VIDEO_SETTINGS_TABLE.data(), idFile,
+          static_cast<int>(setting.m_PeakDetectionPreference),
+          static_cast<int>(setting.m_DebandPreset)));
     }
     catch (...)
     {

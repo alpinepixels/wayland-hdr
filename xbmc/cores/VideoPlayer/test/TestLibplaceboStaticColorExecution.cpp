@@ -616,6 +616,55 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
   aces.processing.colorMap.toneMapMethod = VideoToneMapMethod::ACES;
   EXPECT_EQ(builder.Build(aces).status,
             LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING);
+
+  auto spline = hable;
+  spline.processing.colorMap.toneMapMethod = VideoToneMapMethod::SPLINE;
+  spline.processing.colorMap.toneMapParameter = 1.0;
+  auto splineParams = builder.Build(spline);
+  ASSERT_TRUE(splineParams.IsSuccess());
+  EXPECT_EQ(splineParams.prepared->Params().color_map_params->tone_mapping_function,
+            &pl_tone_map_spline);
+
+  auto bt2390 = spline;
+  bt2390.processing.colorMap.toneMapMethod = VideoToneMapMethod::BT2390;
+  auto bt2390Params = builder.Build(bt2390);
+  ASSERT_TRUE(bt2390Params.IsSuccess());
+  EXPECT_EQ(bt2390Params.prepared->Params().color_map_params->tone_mapping_function,
+            &pl_tone_map_bt2390);
+  bt2390.processing.colorMap.toneMapParameter = 0.5;
+  EXPECT_NE(builder.Build(bt2390).status, LibplaceboRenderParamsBuildStatus::SUCCESS);
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, DebandIsGrainFreeAndKeepsTheSamplerFamilyQualified)
+{
+  CLibplaceboRenderParamsBuilder builder;
+  auto plain = builder.Build(Request());
+  ASSERT_TRUE(plain.IsSuccess());
+  EXPECT_EQ(plain.prepared->Params().deband_params, nullptr) << "OFF builds no debanding";
+
+  for (const auto preset :
+       {VideoDebandPreset::LOW, VideoDebandPreset::MEDIUM, VideoDebandPreset::HIGH})
+  {
+    auto request = Request();
+    request.processing.reconstruction.deband = preset;
+    auto prepared = builder.Build(request);
+    ASSERT_TRUE(prepared.IsSuccess());
+    const auto* const deband = prepared.prepared->Params().deband_params;
+    ASSERT_NE(deband, nullptr);
+    EXPECT_EQ(deband->grain, 0.0F);
+    EXPECT_GT(deband->iterations, 0);
+    EXPECT_EQ(builder.DiagnoseOneToOneSamplerFamily(prepared.prepared->Params()).failure,
+              builder.DiagnoseOneToOneSamplerFamily(plain.prepared->Params()).failure)
+        << "grain-free debanding leaves the one-to-one envelope qualification unchanged";
+
+    // Grain would add noise outside the source envelope; it stays unqualified.
+    pl_deband_params grainy = *deband;
+    grainy.grain = 6.0F;
+    pl_render_params withGrain = prepared.prepared->Params();
+    withGrain.deband_params = &grainy;
+    EXPECT_EQ(builder.DiagnoseOneToOneSamplerFamily(withGrain).failure,
+              LibplaceboSamplerFamilyFailure::DEBANDING_ENABLED);
+  }
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest,

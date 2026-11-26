@@ -2170,6 +2170,12 @@ bool CApplication::OnAction(const CAction& action)
         case VS_TONEMAPMETHOD_HABLE:
           code = 36558;
           break;
+        case VS_TONEMAPMETHOD_SPLINE:
+          code = 36647;
+          break;
+        case VS_TONEMAPMETHOD_BT2390:
+          code = 36648;
+          break;
         default:
           throw std::logic_error("Tonemapping method not found. Did you forget to add a mapping?");
       }

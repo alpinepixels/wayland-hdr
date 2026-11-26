@@ -67,7 +67,61 @@ TEST_F(TestVideoDatabaseDownstreamSchema, FreshDatabaseKeepsOfficialSchemaLineag
   EXPECT_EQ(m_database.GetSingleValueInt(
                 "SELECT schemaVersion FROM kodi_wayland_hdr_schema "
                 "WHERE component='video_settings'"),
+            2);
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, VersionOneTableGainsDebandColumnAndKeepsValues)
+{
+  // Exactly what a version-1 build created.
+  ASSERT_TRUE(m_database.ExecuteQuery(
+      "CREATE TABLE kodi_wayland_hdr_schema "
+      "(component VARCHAR(64) PRIMARY KEY, schemaVersion INTEGER NOT NULL)"));
+  ASSERT_TRUE(m_database.ExecuteQuery(
+      "INSERT INTO kodi_wayland_hdr_schema VALUES ('video_settings', 1)"));
+  ASSERT_TRUE(m_database.ExecuteQuery(
+      "CREATE TABLE kodi_wayland_hdr_video_settings "
+      "(idFile INTEGER PRIMARY KEY, peakDetection INTEGER NOT NULL DEFAULT 1)"));
+  ASSERT_TRUE(m_database.ExecuteQuery("INSERT INTO settings (idFile) VALUES (42)"));
+  ASSERT_TRUE(m_database.ExecuteQuery(
+      "INSERT INTO kodi_wayland_hdr_video_settings (idFile, peakDetection) VALUES (42, 0)"));
+
+  ASSERT_TRUE(m_database.EnsureDownstreamVideoSettingsSchema());
+  EXPECT_EQ(m_database.GetSingleValueInt(
+                "SELECT COUNT(*) FROM pragma_table_info('kodi_wayland_hdr_video_settings') "
+                "WHERE name='deband'"),
             1);
+  EXPECT_EQ(m_database.GetSingleValueInt(
+                "SELECT peakDetection FROM kodi_wayland_hdr_video_settings WHERE idFile=42"),
+            0);
+  EXPECT_EQ(m_database.GetSingleValueInt(
+                "SELECT deband FROM kodi_wayland_hdr_video_settings WHERE idFile=42"),
+            0);
+  EXPECT_EQ(m_database.GetSingleValueInt(
+                "SELECT schemaVersion FROM kodi_wayland_hdr_schema "
+                "WHERE component='video_settings'"),
+            2);
+  // Idempotent: a second open neither fails nor adds the column again.
+  EXPECT_TRUE(m_database.EnsureDownstreamVideoSettingsSchema());
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, DebandPresetRoundTripsAndInvalidFallsBackToOff)
+{
+  ASSERT_TRUE(m_database.EnsureDownstreamVideoSettingsSchema());
+
+  CVideoSettings written;
+  written.m_DebandPreset = VS_DEBAND_HIGH;
+  written.m_PeakDetectionPreference = VS_PEAKDETECTION_OFF;
+  m_database.SetVideoSettings(42, written);
+
+  CVideoSettings read;
+  ASSERT_TRUE(m_database.GetVideoSettings(42, read));
+  EXPECT_EQ(read.m_DebandPreset, VS_DEBAND_HIGH);
+  EXPECT_EQ(read.m_PeakDetectionPreference, VS_PEAKDETECTION_OFF);
+
+  ASSERT_TRUE(m_database.ExecuteQuery(
+      "UPDATE kodi_wayland_hdr_video_settings SET deband=99 WHERE idFile=42"));
+  ASSERT_TRUE(m_database.GetVideoSettings(42, read));
+  EXPECT_EQ(read.m_DebandPreset, VS_DEBAND_OFF);
 }
 
 TEST_F(TestVideoDatabaseDownstreamSchema, MigratesLegacyPeakDetectionOnce)
@@ -142,7 +196,7 @@ TEST_F(TestVideoDatabaseDownstreamSchema, NewerDownstreamSchemaFailsClosed)
       "CREATE TABLE kodi_wayland_hdr_schema "
       "(component VARCHAR(64) PRIMARY KEY, schemaVersion INTEGER NOT NULL)"));
   ASSERT_TRUE(m_database.ExecuteQuery(
-      "INSERT INTO kodi_wayland_hdr_schema VALUES ('video_settings', 2)"));
+      "INSERT INTO kodi_wayland_hdr_schema VALUES ('video_settings', 3)"));
 
   EXPECT_FALSE(m_database.EnsureDownstreamVideoSettingsSchema());
 }

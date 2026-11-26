@@ -672,9 +672,10 @@ bool VulkanRuntimeVideoGraph::RequestProcessingReexecution(
     executionProcessing = &direct->processing;
   if (!executionProcessing)
     return false;
-  executionProcessing->reconstruction.scaler = processing.reconstruction.scaler;
+  // Reconstruction (scaler, debanding) and picture adjustment are the processing preferences.
+  executionProcessing->reconstruction = processing.reconstruction;
   executionProcessing->pictureAdjustment = processing.pictureAdjustment;
-  pending->color.processing.reconstruction.scaler = processing.reconstruction.scaler;
+  pending->color.processing.reconstruction = processing.reconstruction;
   pending->color.processing.pictureAdjustment = processing.pictureAdjustment;
   pending->execution.contributors.presentationWorkTicket = successor;
   if (!pending->execution.IsGenerationQualified())

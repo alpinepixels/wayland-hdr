@@ -3078,12 +3078,15 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
   capabilities.pqToneMapping = true;
   capabilities.toneMapMethods =
       KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
-      KODI::VIDEO::VideoToneMapMethodCapability::HABLE;
+      KODI::VIDEO::VideoToneMapMethodCapability::HABLE |
+      KODI::VIDEO::VideoToneMapMethodCapability::SPLINE |
+      KODI::VIDEO::VideoToneMapMethodCapability::BT2390;
   capabilities.peakDetection =
       KODI::VIDEO::LIBPLACEBO::CanExecuteLibplaceboPeakDetection(
           m_graph->backend->Snapshot().gpu);
   capabilities.scalerPresets = true;
   capabilities.pictureAdjustments = true;
+  capabilities.debanding = true;
   return capabilities;
 }
 

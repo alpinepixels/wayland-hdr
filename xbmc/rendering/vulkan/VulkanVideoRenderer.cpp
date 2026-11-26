@@ -1135,7 +1135,9 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
           KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
   capabilities.toneMapMethods = capabilities.pqToneMapping
                                     ? KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
-                                          KODI::VIDEO::VideoToneMapMethodCapability::HABLE
+                                          KODI::VIDEO::VideoToneMapMethodCapability::HABLE |
+                                          KODI::VIDEO::VideoToneMapMethodCapability::SPLINE |
+                                          KODI::VIDEO::VideoToneMapMethodCapability::BT2390
                                     : KODI::VIDEO::VideoToneMapMethodCapability::NONE;
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
   capabilities.dolbyVision = graph->DolbyVisionCapability();
@@ -1146,6 +1148,8 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
   // The same builder executes brightness and contrast as libplacebo's colour adjustment where
   // policy grants them.
   capabilities.pictureAdjustments = true;
+  // The builder also executes the debanding presets, grain-free.
+  capabilities.debanding = true;
   return capabilities;
 }
 
