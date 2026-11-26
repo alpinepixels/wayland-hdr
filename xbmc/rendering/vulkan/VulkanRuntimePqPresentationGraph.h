@@ -48,7 +48,8 @@ public:
       uint64_t timeoutNanoseconds = 0,
       std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
       KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
-      uint64_t presentationFeedbackId = 0) noexcept;
+      uint64_t presentationFeedbackId = 0,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile() noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus CancelPendingAcquire() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;

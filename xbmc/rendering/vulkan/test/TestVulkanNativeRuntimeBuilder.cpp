@@ -1672,6 +1672,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.presents, 0U);
   EXPECT_EQ(presentation.presentation,
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::WAITING_FOR_FRAME_CALLBACK);
+  EXPECT_FALSE(presentation.nativePresentOperation);
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
   EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
 }
@@ -2143,6 +2144,66 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.pqOutputDrawCalls, 1U);
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1aNativePresentReceiptPreservesEnqueueDisposition)
+{
+  using Disposition = VulkanWaylandPresentEnqueueDisposition;
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  struct Case
+  {
+    VkResult result;
+    Disposition enqueue;
+  };
+  const Case cases[]{
+      {VK_SUCCESS, Disposition::ENQUEUED},
+      {VK_ERROR_OUT_OF_DATE_KHR, Disposition::ENQUEUED},
+      {VK_ERROR_OUT_OF_HOST_MEMORY, Disposition::NOT_ENQUEUED},
+      {VK_ERROR_DEVICE_LOST, Disposition::UNKNOWN},
+  };
+  for (bool pq : {false, true})
+  {
+    for (const auto& test : cases)
+    {
+      SCOPED_TRACE(::testing::Message() << "pq=" << pq << " result=" << test.result);
+      TEST::NativeGraphState state;
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+      auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                      : TEST::BuildGuiOnlyRuntime(state);
+      ASSERT_TRUE(built.Succeeded());
+      auto& bundle = *built.bundle;
+      ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+      ASSERT_TRUE(bundle.Activate());
+      ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+      auto input = GuiOnlyFrameInput(bundle);
+      if (pq)
+      {
+        input.outputTransform = bundle.OutputTransform();
+        input.outputTransformGeneration = bundle.OutputTransformGeneration();
+      }
+      state.autoComplete = false;
+      ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
+                VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      CompleteTimeline(state);
+      static_cast<void>(bundle.ProgressNativeFrameWork(
+          VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+      ASSERT_TRUE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                     : bundle.OutputGraph()->Publication().Current().has_value());
+      state.queuePresentResult = test.result;
+      const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+          {bundle.OutputPresentationTargetGeneration()},
+          bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0);
+      ASSERT_EQ(state.presents, 1U);
+      ASSERT_TRUE(receipt.nativePresentOperation);
+      EXPECT_EQ(receipt.nativePresentOperation->result, test.result);
+      EXPECT_EQ(receipt.nativePresentOperation->enqueue, test.enqueue);
+      EXPECT_EQ(receipt.nativePresentOperation->identity.IsValid(),
+                test.enqueue != Disposition::NOT_ENQUEUED);
+      EXPECT_EQ(receipt.presentation,
+                test.result == VK_SUCCESS ? NativeDisposition::SUBMITTED
+                                          : NativeDisposition::FAILED);
+    }
+  }
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
      GuiOnlyPqPublicationFromRendererOwnerUsesExactTargetPresenterWithoutPresentOpportunity)
 {
@@ -2254,6 +2315,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0);
   EXPECT_NE(duplicate.presentation,
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  EXPECT_FALSE(duplicate.nativePresentOperation);
   EXPECT_EQ(state.presents, 1U);
   EXPECT_FALSE(bundle.PqOutputGraph()->Publication().HasCurrent());
   ASSERT_NE(bundle.PqPresentationGraph()->SubmittedOutput(), nullptr);

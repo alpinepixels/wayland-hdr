@@ -155,6 +155,8 @@ struct VulkanSdrWaylandPresentationReceipt
   bool successorRequested{};
   VulkanSdrPresentationBlocker diagnosticBlocker{VulkanSdrPresentationBlocker::NONE};
   uint64_t diagnosticOpportunityIdentity{};
+  // Per-invocation WSI result, independent of the command submission receipt.
+  std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
 };
 
 //! True only for the existing SDR source/swapchain representation and signal contract.

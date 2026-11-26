@@ -4270,7 +4270,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     const auto outputCompletionBeforePresentation =
         outputBeforePresentation ? outputBeforePresentation->completion.timelineValue : 0;
     const auto status = m_native.pqPresentation->PresentCompletedOutput(
-        0, 0, std::move(permit), permitCallbacks, presentationFeedbackId);
+        0, 0, std::move(permit), permitCallbacks, presentationFeedbackId,
+        &result.nativePresentOperation);
     if (KODI::UTILS::FlightRecorderIsEnabled())
     {
       KODI::UTILS::RecordFlightEvent(
@@ -4479,6 +4480,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   const auto sdrOutputHandle = output.view.handle;
   const auto sdrOutputTransformGeneration = output.outputTransformGeneration;
   const auto receipt = presentation->Present(request);
+  result.nativePresentOperation = receipt.nativePresentOperation;
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::SDR_OUTPUT_LIFECYCLE,

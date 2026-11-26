@@ -142,8 +142,11 @@ void VulkanWaylandPresentationExecutor::Contain(bool submitted) noexcept
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     uint32_t semaphoreIndex, uint64_t timeout,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-        beforeNativePresent) noexcept
+        beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   m_acquireAttempted = false;
   const ExecutorFlightResult flightResult(*this, 304);
   if (m_state != VulkanWaylandPresentationStatus::COMPLETE &&
@@ -401,6 +404,8 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
                                             m_acquired, presentOperation,
                                             m_diagnosticOpportunityIdentity,
                                             beforeNativePresent);
+  if (nativePresentOperation)
+    *nativePresentOperation = presentOperation;
   const auto* presentedOutput =
       m_publication && m_publication->Current() ? &*m_publication->Current() : nullptr;
   if (KODI::UTILS::FlightRecorderIsEnabled() && presentedOutput && m_read.IsValid() &&

@@ -261,6 +261,9 @@ public:
     bool submittedSourceLessPqOutput{};
     uint64_t submittedPqPublicationGeneration{};
     VulkanOutputTargetHandle submittedPqOutputHandle{};
+    // Exact receipt of this invocation's lifecycle Present call, if reached.
+    // A missing receipt is not an asynchronous completion or presentation permit.
+    std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
   };
 
   enum class NativeCreateStatus

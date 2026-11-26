@@ -237,11 +237,14 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
   const auto executorStateBefore = m_executor ? m_executor->Status()
                                                : VulkanWaylandPresentationStatus::COMPLETE;
   bool executeCalled{};
+  std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
   const auto finish = [this, &request, executorExistedBefore, executorPendingBefore,
-                       waitingReleaseBefore, executorStateBefore, &executeCalled](VulkanSdrWaylandPresentationReceipt receipt,
+                       waitingReleaseBefore, executorStateBefore, &executeCalled,
+                       &nativePresentOperation](VulkanSdrWaylandPresentationReceipt receipt,
                                                VulkanSdrPresentationBlocker blocker) noexcept {
     receipt.diagnosticBlocker = blocker;
     receipt.diagnosticOpportunityIdentity = request.diagnosticOpportunityIdentity;
+    receipt.nativePresentOperation = nativePresentOperation;
     if (KODI::UTILS::FlightRecorderIsEnabled())
     {
       const auto acquired = m_executor ? m_executor->AcquiredImage()
@@ -346,7 +349,8 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
   m_executor->SetPresentationFeedbackIdentity(request.presentationFeedbackId);
   executeCalled = true;
   const auto status = m_executor->Execute(request.semaphoreIndex, 0,
-                                          request.beforeNativePresent);
+                                          request.beforeNativePresent,
+                                          &nativePresentOperation);
   m_lastReceipt.executorStatus = status;
   m_lastReceipt.executorInvalidInput = m_executor->InvalidInputReason();
   m_lastReceipt.executorStatusValid = true;

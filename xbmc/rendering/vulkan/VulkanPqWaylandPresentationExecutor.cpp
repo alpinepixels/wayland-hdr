@@ -189,8 +189,11 @@ VulkanPqWaylandPresentationExecutor::AdvanceAcquireCancellation() noexcept
 }
 
 VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
-    uint32_t semaphoreIndex, uint64_t timeout) noexcept
+    uint32_t semaphoreIndex, uint64_t timeout,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   if (m_state != VulkanWaylandPresentationStatus::COMPLETE &&
       m_state != VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::STATE);
@@ -542,6 +545,8 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
   }
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
                                             m_acquired, presentOperation);
+  if (nativePresentOperation)
+    *nativePresentOperation = presentOperation;
   // Bind the source-authorized attempt to the exact WSI image/operation returned by
   // vkQueuePresentKHR. This is a diagnostic join key, not a compositor commit ID: Vulkan does
   // not expose the Wayland wl_surface commit serial created inside the WSI implementation.
