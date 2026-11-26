@@ -1771,13 +1771,14 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
             : idleFeedbackBoundMs;
     // Input and messages interrupt the same generation-based work signal. Keep a bounded
     // maintenance poll for skin timers and input sources that do not signal the port.
-    // Only clean, non-playing Home may relax the original refresh-bound wait.
-    constexpr float SETTLED_HOME_BOUND_MS = 1000.0f / 60.0f;
-    const bool cleanHome = pass.settledGui && !guiActive &&
-        m_lastProcessedActiveWindow == WINDOW_HOME &&
+    // Only a clean, processed, non-playing qualified window may relax the refresh-bound wait.
+    constexpr float SETTLED_GUI_BOUND_MS = 1000.0f / 60.0f;
+    const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+    const bool cleanWindow = pass.settledGui && !guiActive &&
+        m_lastProcessedActiveWindow == windowManager.GetActiveWindow() &&
         !GetComponent<CApplicationPlayer>()->IsPlaying() &&
-        CServiceBroker::GetGUI()->GetWindowManager().CanRetainGuiOnlyHome();
-    const float settledGuiBoundMs = cleanHome ? SETTLED_HOME_BOUND_MS : idleFeedbackBoundMs;
+        windowManager.CanRetainGuiOnlyWindow();
+    const float settledGuiBoundMs = cleanWindow ? SETTLED_GUI_BOUND_MS : idleFeedbackBoundMs;
     const float remainingMs =
         frameCallbackPending
             ? deadlineMs
@@ -2084,16 +2085,16 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
          probe.EvaluatedMask(), probe.PassedMask(), probe.FirstFailedPredicate(), retainedGui,
          fullscreenVideo, static_cast<uint64_t>(windowManager.GetActiveWindow()), guiWillRender,
          forceGuiReconstruction, nativeVulkanRetention});
-  // B2c: settled Home may retain its independently completed GUI publication.
+  // A qualified settled window may retain its independently completed GUI publication.
   // Keep normal GUI processing, video progression and presentation opportunities.
   // The existing retention switch also controls this initial GUI-only pilot.
   const auto advancedSettings =
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
 
-  const bool retainedHome =
+  const bool retainedWindow =
       !retainedGui && guiWillRender && !forceGuiReconstruction &&
       retainedOsdEnabled && nativeVulkanRetention &&
-      !fullscreenVideo && activeWindow == WINDOW_HOME &&
+      !fullscreenVideo &&
       !appPlayer->IsPlaying() &&
       !appPlayer->IsRenderingVideo() &&
       !appPlayer->IsRenderingVideoLayer() &&
@@ -2101,10 +2102,10 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
       !advancedSettings->m_guiVisualizeDirtyRegions &&
       !advancedSettings->m_guiSmartRedraw &&
-      windowManager.CanRetainGuiOnlyHome() &&
+      windowManager.CanRetainGuiOnlyWindow() &&
       winSystem->TryBeginRetainedGuiOnlyComposite();
 
-  if (retainedGui || retainedHome)
+  if (retainedGui || retainedWindow)
     guiWillRender = false;
   else
     guiCompositeDisposition = winSystem->BeginGuiComposite(guiWillRender);

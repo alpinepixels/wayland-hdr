@@ -1232,7 +1232,7 @@ TEST(TestGUIWindowTransition, DormantDialogsDoNotProcessButCloseAndPollingObliga
   EXPECT_FALSE(dormant->NeedsDialogProcessing());
 }
 
-TEST(TestGUIWindowTransition, GuiOnlyHomeRetentionRequiresSettledContent)
+static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 {
   class CZeroAgeWinSystem : public CTestWinSystem
   {
@@ -1243,88 +1243,123 @@ TEST(TestGUIWindowTransition, GuiOnlyHomeRetentionRequiresSettledContent)
   CZeroAgeWinSystem winSystem;
   CScopedWinSystemRegistration winRegistration(winSystem);
   CScopedGUIRegistration guiRegistration;
-  CTestGUIComponent gui;
   CScopedSettingsComponentRegistration settingsRegistration;
   CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
   auto& manager = gui.GetWindowManager();
+  struct CRegisteredWindowCleanup
+  {
+    CGUIWindowManager& manager;
+    int windowId;
+    ~CRegisteredWindowCleanup()
+    {
+      for (const int id : {WINDOW_DIALOG_VIDEO_OSD, windowId})
+      {
+        if (manager.GetWindow(id))
+          manager.Remove(id);
+      }
+    }
+  } cleanup{manager, windowId};
 
-  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
 
-  auto* home = new CTestAnimatedWindow(WINDOW_HOME);
+  auto* window = new CTestAnimatedWindow(windowId);
   auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
 
-  ASSERT_TRUE(manager.Add(home));
+  ASSERT_TRUE(manager.Add(window));
   ASSERT_TRUE(manager.Add(osd));
 
-  manager.ActivateWindow(WINDOW_HOME);
-  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
+  manager.ActivateWindow(windowId);
+  ASSERT_EQ(manager.GetActiveWindow(), windowId);
 
   // An unprocessed or newly activated window cannot qualify.
-  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
 
   unsigned int currentTime = 1;
 
-  const auto settleHome = [&]()
+  const auto settleWindow = [&]()
   {
     CDirtyRegionList regions;
 
     for (unsigned int i = 0; i < 4; ++i)
-      home->DoProcess(currentTime++, regions);
+      window->DoProcess(currentTime++, regions);
 
-    ASSERT_TRUE(home->HasProcessed());
+    ASSERT_TRUE(window->HasProcessed());
     ASSERT_TRUE(manager.Render());
 
-    for (unsigned int i = 0; i < 4 && home->IsControlDirty(); ++i)
-      home->DoProcess(currentTime++, regions);
+    for (unsigned int i = 0; i < 4 && window->IsControlDirty(); ++i)
+      window->DoProcess(currentTime++, regions);
 
-    ASSERT_FALSE(home->IsControlDirty());
+    ASSERT_FALSE(window->IsControlDirty());
     ASSERT_FALSE(manager.HasPendingInvalidation());
     ASSERT_FALSE(manager.HasDirtyRegions());
   };
 
-  settleHome();
-  ASSERT_TRUE(manager.CanRetainGuiOnlyHome());
+  settleWindow();
+  ASSERT_EQ(manager.CanRetainGuiOnlyWindow(), eligible);
+  if (!eligible)
+    return;
 
-  // Dormant OSD dirtiness is irrelevant to the Home composition.
+  // Dormant OSD dirtiness is irrelevant to the active window composition.
   osd->MarkDirtyRegion();
   ASSERT_TRUE(osd->IsControlDirty());
   ASSERT_FALSE(osd->IsDialogRunning());
 
-  EXPECT_TRUE(manager.CanRetainGuiOnlyHome());
+  EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
   EXPECT_TRUE(osd->IsControlDirty());
 
   // Dirty state appearing after Process must reject reuse.
-  home->MarkDirtyRegion();
-  ASSERT_TRUE(home->IsControlDirty());
-  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+  window->MarkDirtyRegion();
+  ASSERT_TRUE(window->IsControlDirty());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
 
-  settleHome();
-  ASSERT_TRUE(manager.CanRetainGuiOnlyHome());
+  settleWindow();
+  ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
 
   // Explicit invalidation remains an independent obligation.
   manager.MarkDirty();
   EXPECT_TRUE(manager.HasPendingInvalidation());
-  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
 
-  settleHome();
-  ASSERT_TRUE(manager.CanRetainGuiOnlyHome());
+  settleWindow();
+  ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
 
   // Dialog admission must invalidate the previous composition.
   manager.RegisterDialog(osd);
   osd->SetRunning(true);
 
-  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
 
   osd->SetRunning(false);
   manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
 
-  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
 
-  settleHome();
-  EXPECT_TRUE(manager.CanRetainGuiOnlyHome());
+  settleWindow();
+  EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
 
   manager.Remove(WINDOW_DIALOG_VIDEO_OSD);
-  manager.Remove(WINDOW_HOME);
+  manager.Remove(windowId);
 
-  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+}
+
+TEST(TestGUIWindowTransition, GuiOnlyHomeRetentionRequiresSettledContent)
+{
+  CheckGuiOnlyWindowRetention(WINDOW_HOME, true);
+}
+
+TEST(TestGUIWindowTransition, GuiOnlyPlayerSettingsRetentionRequiresSettledContent)
+{
+  CheckGuiOnlyWindowRetention(WINDOW_SETTINGS_PLAYER, true);
+}
+
+TEST(TestGUIWindowTransition, GuiOnlyVideoLibraryRetentionRequiresSettledContent)
+{
+  CheckGuiOnlyWindowRetention(WINDOW_VIDEO_NAV, true);
+}
+
+TEST(TestGUIWindowTransition, GuiOnlyUnqualifiedWindowCannotRetainEvenWhenSettled)
+{
+  CheckGuiOnlyWindowRetention(5499, false);
 }

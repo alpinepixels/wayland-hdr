@@ -115,9 +115,9 @@ public:
   // survives multiple Process calls while the backend declines admission.
   static bool IsRetainedVideoOsdEnabled();
   bool HasStableVideoOsd() const;
-  //! Owner-thread eligibility for retaining a settled Home GUI publication.
+  //! Owner-thread eligibility for retaining a settled, qualified GUI-only publication.
   //! Does not establish backend publication or presentation authority.
-  bool CanRetainGuiOnlyHome() const;
+  bool CanRetainGuiOnlyWindow() const;
   bool HasUnrenderedGuiChanges() const;
   bool HasDirtyRegions() const
   {

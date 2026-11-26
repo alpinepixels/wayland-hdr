@@ -1521,24 +1521,27 @@ bool CGUIWindowManager::HasUnrenderedGuiChanges() const
   return false;
 }
 
-bool CGUIWindowManager::CanRetainGuiOnlyHome() const
+bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
-  // Initial GUI-only qualification is restricted to settled Home.
+  // Extend the GUI-only pilot to ordinary library and player settings windows.
+  // Other windows and running dialogs retain their existing rendering policy.
   // Backend publication authority is established separately.
-  if (GetActiveWindow() != WINDOW_HOME || IsNested() ||
-      m_waitingForWindowClose || !m_pendingWindowTransitions.empty())
+  const int activeWindow = GetActiveWindow();
+  if ((activeWindow != WINDOW_HOME && activeWindow != WINDOW_VIDEO_NAV &&
+       activeWindow != WINDOW_SETTINGS_PLAYER) ||
+      IsNested() || m_waitingForWindowClose || !m_pendingWindowTransitions.empty())
     return false;
 
   if (m_unrenderedGuiChanges.load(std::memory_order_acquire) ||
       !m_dirtyregions.empty() || HasPendingInvalidation())
     return false;
 
-  auto* home = GetWindow(WINDOW_HOME);
-  if (!home || !home->HasProcessed() || home->IsControlDirty() ||
-      home->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
-      home->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+  auto* window = GetWindow(activeWindow);
+  if (!window || window->IsDialog() || window->IsCustom() || !window->HasProcessed() ||
+      window->IsControlDirty() || window->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+      window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
     return false;
 
   // Inactive dialogs do not participate in the current composition.
