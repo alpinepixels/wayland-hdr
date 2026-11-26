@@ -76,7 +76,11 @@ void CGUIFontTTFVulkan::LastEnd()
     if (it == m_buffers.end())
       continue;
 
-    const auto& vertices = it->second;
+    const auto& buffer = it->second;
+    const auto& vertices = buffer.vertices;
+    const GUIFontTTFVulkanGeometry::PreparedVertexTransform vertexTransform(
+        translated.m_transform, translated.m_translateX, translated.m_translateY,
+        translated.m_offsetX, translated.m_offsetY);
     GUITextureDrawItem item;
     item.texture = m_texture.get();
     item.diagnosticPrimitive = GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS;
@@ -91,9 +95,10 @@ void CGUIFontTTFVulkan::LastEnd()
 
     // One draw item per run of same-coloured glyphs: a label's [COLOR] runs (a coloured
     // "SIZE:" followed by a white value) must keep their own colours, as each GL glyph vertex does.
-    for (const auto& [runBegin, runEnd] : GUIFontTTFVulkanGeometry::GlyphColorRuns(vertices))
+    for (const auto& [runBegin, runEnd] : buffer.colorRuns)
     {
       item.quads.clear();
+      item.quads.reserve((runEnd - runBegin) / 4);
       item.color = GUIFontTTFVulkanGeometry::PackVertexColor(vertices[runBegin]);
       for (size_t offset = runBegin; offset + 3 < runEnd; offset += 4)
       {
@@ -102,9 +107,7 @@ void CGUIFontTTFVulkan::LastEnd()
         {
           const auto& source = vertices[offset + GUIFontTTFVulkanGeometry::VULKAN_QUAD_SOURCE_ORDER[i]];
           auto& destination = quad.vertices[i];
-          const auto finalVertex = GUIFontTTFVulkanGeometry::TransformVertex(
-              translated.m_transform, source.x, source.y, translated.m_translateX,
-              translated.m_translateY, translated.m_offsetX, translated.m_offsetY);
+          const auto finalVertex = vertexTransform.Apply(source.x, source.y);
           destination.x = finalVertex.x;
           destination.y = finalVertex.y;
           destination.z = finalVertex.z;
@@ -124,7 +127,8 @@ void CGUIFontTTFVulkan::LastEnd()
 CVertexBuffer CGUIFontTTFVulkan::CreateVertexBuffer(const std::vector<SVertex>& vertices) const
 {
   const auto handle = m_nextBuffer++;
-  m_buffers.emplace(handle, vertices);
+  m_buffers.emplace(handle, CachedGlyphBuffer{
+                                vertices, GUIFontTTFVulkanGeometry::GlyphColorRuns(vertices)});
   return CVertexBuffer(handle, vertices.size() / 4, this);
 }
 

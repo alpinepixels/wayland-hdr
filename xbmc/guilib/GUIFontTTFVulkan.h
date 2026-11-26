@@ -17,6 +17,46 @@ namespace GUIFontTTFVulkanGeometry
 // Vulkan GUI geometry buffer uses indexed-quad order TL, TR, BR, BL.
 inline constexpr std::array<size_t, 4> VULKAN_QUAD_SOURCE_ORDER{0, 2, 3, 1};
 
+// The alignment correction is constant for every vertex of a queued text draw.
+// Keep the original floating-point operation order for each glyph position.
+struct PreparedVertexTransform
+{
+  explicit PreparedVertexTransform(const GUIFontTTFTransformSnapshot& transform,
+                                   float translateX,
+                                   float translateY,
+                                   float offsetX,
+                                   float offsetY)
+    : matrix(transform.guiMatrix),
+      scaleX(transform.guiScaleX),
+      scaleY(transform.guiScaleY),
+      translationX(translateX),
+      translationY(translateY),
+      scrollX(offsetX),
+      scrollY(offsetY)
+  {
+    const float pixelX = matrix.TransformXCoord(translateX, translateY, 0.0F);
+    const float pixelY = matrix.TransformYCoord(translateX, translateY, 0.0F);
+    correctionX = -pixelX + std::round(pixelX);
+    correctionY = -pixelY + std::round(pixelY);
+  }
+
+  [[nodiscard]] GUITextureDrawVertex Apply(float sourceX, float sourceY) const
+  {
+    float x = (sourceX + correctionX) * scaleX + translationX + scrollX;
+    float y = (sourceY + correctionY) * scaleY + translationY + scrollY;
+    float z = 0.0F;
+    matrix.TransformPosition(x, y, z);
+    return {x, y, z};
+  }
+
+private:
+  TransformMatrix matrix;
+  float scaleX, scaleY;
+  float translationX, translationY;
+  float scrollX, scrollY;
+  float correctionX{}, correctionY{};
+};
+
 [[nodiscard]] inline GUITextureDrawVertex TransformVertex(
     const GUIFontTTFTransformSnapshot& transform,
     float sourceX,
@@ -26,24 +66,8 @@ inline constexpr std::array<size_t, 4> VULKAN_QUAD_SOURCE_ORDER{0, 2, 3, 1};
     float offsetX,
     float offsetY)
 {
-  // Match the GL/GLES font matrix chain:
-  // GUI * scroll-offset * text-translation * GUI-scale * pixel-alignment.
-  // TransformMatrix uses column-vector composition, so apply pixel alignment
-  // and the inverse GUI scale correction to the glyph-local mesh first.
-  const float translatedPixelX =
-      transform.guiMatrix.TransformXCoord(translateX, translateY, 0.0F);
-  const float translatedPixelY =
-      transform.guiMatrix.TransformYCoord(translateX, translateY, 0.0F);
-  const float correctionX =
-      -translatedPixelX + std::round(translatedPixelX);
-  const float correctionY =
-      -translatedPixelY + std::round(translatedPixelY);
-
-  float x = (sourceX + correctionX) * transform.guiScaleX + translateX + offsetX;
-  float y = (sourceY + correctionY) * transform.guiScaleY + translateY + offsetY;
-  float z = 0.0F;
-  transform.guiMatrix.TransformPosition(x, y, z);
-  return {x, y, z};
+  return PreparedVertexTransform(transform, translateX, translateY, offsetX, offsetY)
+      .Apply(sourceX, sourceY);
 }
 
 [[nodiscard]] inline CRect TransformClip(const GUIFontTTFTransformSnapshot& transform,
@@ -135,7 +159,14 @@ private:
   bool FirstBegin() override;
   void LastEnd() override;
 
-  mutable std::unordered_map<unsigned int, std::vector<SVertex>> m_buffers;
+  // Colour runs are derived from immutable glyph-local vertices and have the
+  // same lifetime as the existing font-cache buffer handle.
+  struct CachedGlyphBuffer
+  {
+    std::vector<SVertex> vertices;
+    std::vector<std::pair<size_t, size_t>> colorRuns;
+  };
+  mutable std::unordered_map<unsigned int, CachedGlyphBuffer> m_buffers;
   mutable unsigned int m_nextBuffer{1};
   bool m_textureReady{};
 };
