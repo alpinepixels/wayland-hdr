@@ -394,6 +394,10 @@ enum class FlightPreparationPredicate : uint16_t
 // Exact Vulkan vkQueueSubmit observations. SUBMIT records are emitted only while the
 // opt-in recorder is enabled. Header facts identify queue order and command provenance;
 // WAIT/SIGNAL records serialize each semaphore dependency without packing away values/stages.
+// COMMAND_STAGE_ASSOCIATION facts are recording instance, FlightVulkanCommandStage, owner,
+// runtime generation, execution-context generation, queue sequence, slot, queue family/index,
+// queue handle, completion timeline value (zero when unavailable), and marker sequence. SUBMIT
+// means native queue submission succeeded; REJECT means it did not. This record is diagnostic.
 enum class FlightVulkanSubmitReason : uint16_t
 {
   HEADER = 1,
@@ -417,6 +421,24 @@ enum class FlightVulkanSubmitReason : uint16_t
   // maximum interval between poll starts, packed queue family/index. Event mono_ns is
   // completion observation.
   COMPLETION_POLL_SUMMARY = 13,
+  COMMAND_STAGE_ASSOCIATION = 14,
+};
+
+// Typed stage attached to the exact VulkanCommandRecording identity. Zero is deliberately
+// unclassified; stages are diagnostic labels and never grant execution or retirement authority.
+enum class FlightVulkanCommandStage : uint8_t
+{
+  UNCLASSIFIED = 0,
+  COMPOSITION = 1,
+  GUI_FRAME_TARGET = 2,
+  GUI_OFFSCREEN_DRAW = 3,
+  GUI_TEXTURE_UPLOAD = 4,
+  GUI_PIXEL_PROBE = 5,
+  SDR_OUTPUT = 6,
+  PQ_OUTPUT = 7,
+  NATIVE_PRESENTATION = 8,
+  OFFSCREEN_TARGET = 9,
+  OFFSCREEN_DRAW = 10,
 };
 // GUI_ONLY composition -> SDR output dependent-read lifecycle. These are observations of
 // existing command/lease ownership; they grant no scheduling or release authority.
@@ -584,6 +606,13 @@ enum class FlightRecorderProfile : uint32_t
   AV_STARTUP_QUALIFICATION = 9,
   GUI_CAUSALITY = 10,
 };
+
+[[nodiscard]] constexpr bool FlightRecorderProfileIncludesGuiNavigation(
+    FlightRecorderProfile profile) noexcept
+{
+  return profile == FlightRecorderProfile::FULL ||
+         profile == FlightRecorderProfile::GUI_NAVIGATION;
+}
 
 // Shared A/V startup diagnostics. These reason IDs use existing playback timeline, packet,
 // stream, output-generation and physical-receipt identities; they do not create authority.

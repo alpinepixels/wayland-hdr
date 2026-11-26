@@ -358,10 +358,14 @@ KODI_PID=
 DRM_SNAPSHOT_PID=
 METRICS_PID=
 PERF_PID=
+GPU_TELEMETRY_PID=
 RECORDER_RUNTIME_DIR=
 RECORDER_SIDECAR_ACTIVE=
 METRICS_ACTIVE=
 PERF_ACTIVE=
+GPU_TELEMETRY_ACTIVE=
+GPU_TELEMETRY_STATUS_ACTIVE=
+GPU_TELEMETRY_ERROR_ACTIVE=
 STORAGE_COPY_OK=1
 RAW_ARCHIVE_CREATED=0
 RECORDER_STORAGE_PREPARED=0
@@ -385,6 +389,23 @@ stop_capture_monitors()
   done
   METRICS_PID=
   PERF_PID=
+  local telemetry_exit_status=0 telemetry_state=STOPPED telemetry_samples=0
+  if [[ -n "${GPU_TELEMETRY_PID:-}" ]]; then
+    kill -TERM "$GPU_TELEMETRY_PID" 2>/dev/null || true
+    wait "$GPU_TELEMETRY_PID" 2>/dev/null || telemetry_exit_status=$?
+    GPU_TELEMETRY_PID=
+  fi
+  if (( telemetry_exit_status != 0 && telemetry_exit_status != 143 )); then
+    telemetry_state=FAILED
+  fi
+  if [[ -n "${GPU_TELEMETRY_ACTIVE:-}" && -f "$GPU_TELEMETRY_ACTIVE" ]]; then
+    telemetry_samples=$(wc -l < "$GPU_TELEMETRY_ACTIVE")
+  fi
+  if [[ -n "${GPU_TELEMETRY_STATUS_ACTIVE:-}" ]]; then
+    printf '{"provider":"sample-gpu.py","status":"%s","exit_status":%s,"sample_count":%s,"pci_identity":"BDF_VENDOR_DEVICE","sample_interval_ns":250000000,"process_sample_interval_ns":1000000000}\n' \
+      "$telemetry_state" "$telemetry_exit_status" "$telemetry_samples" \
+      > "$GPU_TELEMETRY_STATUS_ACTIVE"
+  fi
 }
 copy_recorder_artifacts()
 {
@@ -409,6 +430,9 @@ copy_recorder_artifacts()
   for pair in \
     "$RECORDER_SIDECAR_ACTIVE|$OUT/kodi/vulkan-flight.jsonl.flightbin" \
     "$METRICS_ACTIVE|$OUT/system/recorder-metrics.jsonl" \
+    "$GPU_TELEMETRY_ACTIVE|$OUT/system/gpu-telemetry.jsonl" \
+    "$GPU_TELEMETRY_STATUS_ACTIVE|$OUT/system/gpu-telemetry-status.json" \
+    "$GPU_TELEMETRY_ERROR_ACTIVE|$OUT/system/gpu-telemetry-error.log" \
     "$PERF_ACTIVE|$OUT/system/perf.data" \
     "$RECORDER_RUNTIME_DIR/perf-tracepoint-schemas.txt|$OUT/system/perf-tracepoint-schemas.txt" \
     "$RECORDER_RUNTIME_DIR/perf-status.json|$OUT/system/perf-status.json" \
@@ -487,10 +511,16 @@ prepare_recorder_storage()
       "$OUT/kodi/flight-recorder-storage.json")
     METRICS_ACTIVE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metrics_active_path"])' \
       "$OUT/kodi/flight-recorder-storage.json")
+    GPU_TELEMETRY_ACTIVE="$RECORDER_RUNTIME_DIR/gpu-telemetry.jsonl"
+    GPU_TELEMETRY_STATUS_ACTIVE="$RECORDER_RUNTIME_DIR/gpu-telemetry-status.json"
+    GPU_TELEMETRY_ERROR_ACTIVE="$RECORDER_RUNTIME_DIR/gpu-telemetry-error.log"
     PERF_ACTIVE="$RECORDER_RUNTIME_DIR/perf.data"
   else
     RECORDER_SIDECAR_ACTIVE="$OUT/kodi/vulkan-flight.jsonl.flightbin"
     METRICS_ACTIVE="$OUT/system/recorder-metrics.jsonl"
+    GPU_TELEMETRY_ACTIVE="$OUT/system/gpu-telemetry.jsonl"
+    GPU_TELEMETRY_STATUS_ACTIVE="$OUT/system/gpu-telemetry-status.json"
+    GPU_TELEMETRY_ERROR_ACTIVE="$OUT/system/gpu-telemetry-error.log"
     PERF_ACTIVE="$OUT/system/perf.data"
     RECORDER_RUNTIME_DIR=
     cat > "$OUT/kodi/flight-recorder-storage.json" <<EOF
@@ -505,6 +535,8 @@ EOF
     printf 'jsonl_active_path=%s\n' "$KODI_VULKAN_FLIGHT_RECORDER"
     printf 'sidecar_active_path=%s\n' "$RECORDER_SIDECAR_ACTIVE"
     printf 'metrics_active_path=%s\n' "$METRICS_ACTIVE"
+    printf 'gpu_telemetry_active_path=%s\n' "$GPU_TELEMETRY_ACTIVE"
+    printf 'gpu_telemetry_interval_seconds=0.25\nprocess_sample_interval_seconds=1.0\n'
     printf 'capacity=%s\n' "$RECORDER_CAPACITY"
     printf 'jsonl_filesystem=%s\n' "$(stat -f -c %T "$OUT")"
     printf 'jsonl_mount=%s\n' "$(findmnt -n -o TARGET -T "$OUT" 2>/dev/null || printf unavailable)"
@@ -845,6 +877,11 @@ python3 "$SCRIPT_DIR/record_capture_metrics.py" --pid "$KODI_PID" \
   --output "$METRICS_ACTIVE" --sidecar "$RECORDER_SIDECAR_ACTIVE" \
   --runtime-dir "${RECORDER_RUNTIME_DIR:-$OUT}" --interval 1 &
 METRICS_PID=$!
+python3 "$SCRIPT_DIR/sample-gpu.py" --interval 0.25 \
+  > "$GPU_TELEMETRY_ACTIVE" 2> "$GPU_TELEMETRY_ERROR_ACTIVE" &
+GPU_TELEMETRY_PID=$!
+printf '{"provider":"sample-gpu.py","status":"STARTED","pci_identity":"BDF_VENDOR_DEVICE","sample_interval_ns":250000000,"process_sample_interval_ns":1000000000}\n' \
+  > "$GPU_TELEMETRY_STATUS_ACTIVE"
 if [[ "$PERF_KERNEL" == 1 ]]; then
   python3 "$SCRIPT_DIR/capture_optional_perf.py" --pid "$KODI_PID" \
     --output "$PERF_ACTIVE" --status "${RECORDER_RUNTIME_DIR:-$OUT}/perf-status.json" \

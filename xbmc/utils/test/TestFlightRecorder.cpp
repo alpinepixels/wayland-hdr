@@ -194,6 +194,31 @@ TEST(TestFlightRecorder, FocusedProfilesAreStableAndKeepRejectEvidence)
                                           FlightEvent::SPAN_BEGIN, 4));
 }
 
+TEST(TestFlightRecorder, FullAndGuiNavigationProfilesRetainNavigationAndCommandStageEvents)
+{
+  using namespace KODI::UTILS;
+  const auto stageReason = static_cast<uint16_t>(
+      FlightVulkanSubmitReason::COMMAND_STAGE_ASSOCIATION);
+  EXPECT_TRUE(FlightRecorderProfileIncludesGuiNavigation(FlightRecorderProfile::FULL));
+  EXPECT_TRUE(FlightRecorderProfileIncludesGuiNavigation(FlightRecorderProfile::GUI_NAVIGATION));
+  EXPECT_FALSE(FlightRecorderProfileIncludesGuiNavigation(
+      FlightRecorderProfile::VULKAN_PRESENTATION));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
+                                          FlightComponent::GUI_APPLICATION,
+                                          FlightEvent::STATE,
+                                          static_cast<uint16_t>(
+                                              FlightGuiPathReason::GUI_NAVIGATION_MUTATION)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::GUI_NAVIGATION,
+                                          FlightComponent::VULKAN_SUBMISSION,
+                                          FlightEvent::SUBMIT, stageReason));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::GUI_NAVIGATION,
+                                          FlightComponent::VULKAN_SUBMISSION,
+                                          FlightEvent::REJECT, stageReason));
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::OWNER_PROGRESS,
+                                           FlightComponent::VULKAN_SUBMISSION,
+                                           FlightEvent::SUBMIT, stageReason));
+}
+
 TEST(TestFlightRecorder, GuiCausalityProfileKeepsOnlyAssignedInstrumentation)
 {
   using namespace KODI::UTILS;

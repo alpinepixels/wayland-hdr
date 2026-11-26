@@ -233,7 +233,8 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
     return VulkanSdrOutputExecutorStatus::OUTPUT_NOT_AVAILABLE;
   }
 
-  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::SDR_OUTPUT) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     ReleasePreIssue();

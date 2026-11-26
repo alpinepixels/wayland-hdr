@@ -276,7 +276,8 @@ VulkanPqOutputExecutorStatus VulkanPqOutputExecutor::Execute(
 
   KODI::UTILS::FlightVideoSpan commandRecordSpan{
       KODI::UTILS::FlightVideoStage::PQ_COMMAND_RECORD, traceIdentity};
-  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::PQ_OUTPUT) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     ReleasePreIssue();

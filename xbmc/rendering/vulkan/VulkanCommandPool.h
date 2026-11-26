@@ -3,6 +3,7 @@
 #include "VulkanCompletionAuthority.h"
 #include "VulkanDevice.h"
 #include "VulkanQueueAuthority.h"
+#include "utils/FlightRecorder.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -130,6 +131,8 @@ struct VulkanCommandRecording
   GraphicsExecutionContextIdentity executionContext;
   VulkanCommandRecordingIdentity instance;
   VulkanCommandOrigin origin;
+  KODI::UTILS::FlightVulkanCommandStage stage{
+      KODI::UTILS::FlightVulkanCommandStage::UNCLASSIFIED};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -302,6 +305,11 @@ public:
       VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity,
       const VulkanCommandOrigin& origin) noexcept;
+  [[nodiscard]] VulkanCommandBeginStatus Begin(
+      VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      const VulkanCommandOrigin& origin,
+      KODI::UTILS::FlightVulkanCommandStage stage) noexcept;
   [[nodiscard]] VulkanCommandEndStatus End(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
@@ -370,6 +378,8 @@ private:
     VulkanCommandSlotState state{VulkanCommandSlotState::FREE};
     VulkanCommandRecordingIdentity instance;
     VulkanCommandOrigin origin;
+    KODI::UTILS::FlightVulkanCommandStage stage{
+        KODI::UTILS::FlightVulkanCommandStage::UNCLASSIFIED};
     VulkanCompletionToken completion;
     VulkanCommandShutdownFailureProvenance failure;
     bool firstCompletionPollRecorded{};

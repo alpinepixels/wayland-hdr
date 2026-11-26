@@ -171,6 +171,11 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue((evidence / "kodi/vulkan-flight.jsonl.flightbin").is_file())
         self.assertIn("storage_mode=disk", (evidence / "kodi/flight-recorder-storage.txt").read_text())
         self.assertTrue((evidence / "system/recorder-metrics.jsonl").is_file())
+        self.assertTrue((evidence / "system/gpu-telemetry.jsonl").is_file())
+        gpu_status = json.loads((evidence / "system/gpu-telemetry-status.json").read_text())
+        self.assertEqual(gpu_status["provider"], "sample-gpu.py")
+        self.assertIn(gpu_status["status"], {"STOPPED", "FAILED"})
+        self.assertGreaterEqual(gpu_status["sample_count"], 0)
         self.assertIn("SKIPPED (KODI_FLIGHT_SKIP_BUILD=1", (evidence / "build/build.log").read_text())
         binary_identity = dict(
             line.split("=", 1) for line in (evidence / "binary-identity.txt").read_text().splitlines()

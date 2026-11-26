@@ -477,6 +477,30 @@ TEST_F(VulkanCommandPoolTest, InvalidTimelineDependencyIsRejectedBeforeQueueSubm
   EXPECT_EQ(command.submitCalls, 0);
 }
 
+TEST_F(VulkanCommandPoolTest, CommandStageIdentityIsResetOnAbortAndSlotReuse)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin origin{21, 7, Identity(), true};
+  VulkanCommandRecording canceled;
+  ASSERT_EQ(pool->Begin(canceled, Identity(), origin,
+                        KODI::UTILS::FlightVulkanCommandStage::GUI_TEXTURE_UPLOAD),
+            VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(canceled.stage, KODI::UTILS::FlightVulkanCommandStage::GUI_TEXTURE_UPLOAD);
+  ASSERT_EQ(pool->Abort(canceled, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  EXPECT_EQ(command.submitCalls, 0);
+
+  VulkanCommandRecording reused;
+  ASSERT_EQ(pool->Begin(reused, Identity(), origin,
+                        KODI::UTILS::FlightVulkanCommandStage::GUI_PIXEL_PROBE),
+            VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_NE(reused.instance, canceled.instance);
+  EXPECT_EQ(reused.slot, canceled.slot);
+  EXPECT_EQ(reused.stage, KODI::UTILS::FlightVulkanCommandStage::GUI_PIXEL_PROBE);
+  EXPECT_EQ(pool->Abort(reused, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  EXPECT_EQ(command.submitCalls, 0);
+}
+
 TEST_F(VulkanCommandPoolTest, PendingDoesNotReclaimAndCompleteDoes)
 {
   auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);

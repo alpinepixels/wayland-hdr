@@ -122,7 +122,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
                             1, 0, false);
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   }
-  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::GUI_FRAME_TARGET) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     RecordGuiExecutorReturn(104, static_cast<uint64_t>(VulkanGuiFrameStatus::COMMAND_BEGIN_FAILED),

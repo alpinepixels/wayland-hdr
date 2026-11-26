@@ -277,7 +277,8 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
 
-  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::NATIVE_PRESENTATION) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     Contain(false);

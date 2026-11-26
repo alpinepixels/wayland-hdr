@@ -187,6 +187,7 @@ VULKAN_SUBMIT_REASONS = {
     7: "SOURCE_BINDING", 8: "GPU_TIMESTAMPS", 9: "GPU_TIMESTAMP_CAPABILITY",
     10: "COMMAND_MARKER_BINDING", 11: "COMPLETION_FIRST_POLL",
     12: "COMPLETION_FIRST_PENDING", 13: "COMPLETION_POLL_SUMMARY",
+    14: "COMMAND_STAGE_ASSOCIATION",
 }
 EVENTS = {1: "admit", 2: "select", 3: "submit", 4: "complete", 5: "reject",
           6: "defer", 7: "supersede", 8: "revoke", 9: "transfer", 10: "retire",
@@ -957,8 +958,378 @@ def _percentiles(values):
             "p99": percentile(.99), "max": values[-1]}
 
 
+def build_exact_command_associations(events):
+    """Return independently qualified command associations; never join by time/owner alone.
+
+    C2A uses direct command-instance fields. Supplemental composition associations
+    join a composition completion token to its exact command marker; texture uploads
+    require a positive pending-binding admission carrying the command instance.
+    """
+    records = defaultdict(list)
+    comp_tokens = defaultdict(list)
+    marker_tokens = defaultdict(list)
+    texture_positive = defaultdict(list)
+    texture_lifecycle = defaultdict(list)
+
+    def add(command, stage, evidence, identity, status=None):
+        if command in (None, 0, ""):
+            return
+        records[(int(command), stage)].append((evidence, tuple(identity), status))
+
+    for e in events:
+        c, v, r, result, f = e['component'], e['event'], e['reason'], e['result'], e['facts']
+        if c == 21 and v == 3 and r == 27 and result == 1 and len(f) >= 10:
+            # GUI_APPLICATION / GUI_TARGET_WORK_SUBMITTED: facts[9] is recording ID.
+            add(f[9], 'GUI_TARGET_COMMAND', 'GUI_TARGET_WORK_SUBMITTED',
+                (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]))
+        if c == 24 and v == 3 and r == 11 and result == 1 and len(f) >= 12:
+            # SDR_OUTPUT_LIFECYCLE: facts[2] is the exact recording ID.
+            add(f[2], 'SDR_OUTPUT_COMMAND', 'SDR_OUTPUT_SUBMITTED',
+                (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]))
+        if c == 13 and v == 12 and r == 3 and len(f) >= 12:
+            # Existing FP16 qualified composition association.
+            add(f[6], 'FP16_COMPOSITION_COMMAND', 'FP16_COMPOSITION_SUBMITTED',
+                (f[0], f[1], f[2], f[3], f[4], f[6], f[7], f[8], f[9], f[10], f[11]))
+        if c == 13 and v == 3 and r in (1, 2, 3) and result == 0 and len(f) >= 11:
+            # Composition submit key uses owner/runtime/context/exact timeline value.
+            key = (f[7], f[8], f[9], f[10])
+            comp_tokens[key].append(e)
+        if c == 17 and v == 9 and r == 10 and result == 0 and len(f) >= 11:
+            # COMMAND_MARKER_BINDING: owner/runtime/context/value and exact command.
+            key = (f[9], f[10], f[8], f[4])
+            marker_tokens[key].append(e)
+        if c == 9 and v == 12 and r == 263 and result == 1 and len(f) >= 6:
+            texture_positive[f[5]].append(e)
+        if c == 9 and v == 12 and r == 262 and len(f) >= 12:
+            texture_lifecycle[f[11]].append(e)
+
+    token_status = {}
+    for key in set(comp_tokens) | set(marker_tokens):
+        comps, markers = comp_tokens.get(key, []), marker_tokens.get(key, [])
+        if len(comps) != 1 or len(markers) != 1:
+            join_status = 'AMBIGUOUS' if comps and markers else 'MISSING_EVIDENCE'
+            token_status[key] = join_status
+            for marker_event in markers:
+                mf = marker_event['facts']
+                add(mf[2], 'VULKAN_COMPOSITION_COMMAND', 'AMBIGUOUS_COMPOSITION_TOKEN_JOIN',
+                    key + (marker_event['seq'], mf[2]), join_status)
+            continue
+        ce, me = comps[0], markers[0]
+        # The values in this key are the shared exact runtime/context/token identity.
+        # Also require the marker's source command and queue token to be nonzero.
+        mf = me['facts']
+        if not mf[2] or not mf[4] or not mf[1]:
+            token_status[key] = 'MISSING_EVIDENCE'
+            continue
+        add(mf[2], 'VULKAN_COMPOSITION_COMMAND', 'COMPOSITION_TOKEN_TO_COMMAND_MARKER',
+            key + (mf[1], mf[2], mf[3], mf[4], mf[5], mf[6], mf[7], mf[8]))
+        token_status[key] = 'EXACT'
+
+    for command, positives in texture_positive.items():
+        if len(positives) != 1:
+            # Repeated/conflicting positive admissions are not evidence of one instance.
+            for positive in positives:
+                add(command, 'GUI_TEXTURE_UPLOAD_COMMAND', 'AMBIGUOUS_BINDING_ADMISSION',
+                    (positive['seq'], command), 'AMBIGUOUS')
+            continue
+        positive = positives[0]
+        # A matching lifecycle row corroborates identity but is optional in older captures.
+        corroborating = [e for e in texture_lifecycle.get(command, [])
+                         if len(e['facts']) >= 12 and e['facts'][11] == command]
+        f = positive['facts']
+        if len(f) >= 11:
+            add(command, 'GUI_TEXTURE_UPLOAD_COMMAND', 'POSITIVE_BINDING_ADMISSION',
+                (f[0], f[1], f[2], f[3], f[4], command, f[6], f[7], f[8], f[9], f[10],
+                 bool(corroborating)))
+
+    result = {}
+    for (command, stage), items in records.items():
+        identities = {identity for _, identity, _ in items}
+        evidence = sorted({item[0] for item in items})
+        forced_status = {status for _, _, status in items if status}
+        if 'AMBIGUOUS' in forced_status or len(identities) != 1:
+            status = 'AMBIGUOUS'
+        elif 'MISSING_EVIDENCE' in forced_status:
+            status = 'MISSING_EVIDENCE'
+        else:
+            status = 'EXACT'
+        result.setdefault(command, []).append({
+            'stage': stage, 'status': status,
+            'evidence': '|'.join(evidence),
+            'identity': next(iter(identities)) if len(identities) == 1 else (),
+            'association_count': len(items),
+        })
+    return result
+
+
+VULKAN_COMMAND_STAGE_NAMES = {
+    1: 'COMPOSITION',
+    2: 'GUI_FRAME_TARGET',
+    3: 'GUI_OFFSCREEN_DRAW',
+    4: 'GUI_TEXTURE_UPLOAD',
+    5: 'GUI_PIXEL_PROBE',
+    6: 'SDR_OUTPUT',
+    7: 'PQ_OUTPUT',
+    8: 'NATIVE_PRESENTATION',
+    9: 'OFFSCREEN_TARGET',
+    10: 'OFFSCREEN_DRAW',
+}
+
+
+def build_typed_command_stage_rows(events, gpu_timestamp_rows):
+    """Join central command-stage events to exact command instances and timing rows.
+
+    Only successful COMMAND_STAGE_ASSOCIATION submissions qualify. Rejected submissions,
+    unclassified stages, conflicts, and commands with missing event evidence stay explicit.
+    """
+    evidence = defaultdict(list)
+    for event in events:
+        if event['component'] != 17 or event['reason'] != 14 or len(event['facts']) < 12:
+            continue
+        facts = event['facts']
+        command = int(facts[0])
+        if not command:
+            continue
+        stage_id = int(facts[1])
+        stage_name = VULKAN_COMMAND_STAGE_NAMES.get(stage_id, 'UNCLASSIFIED')
+        identity = tuple(facts[:10]) + (int(facts[10]), int(facts[11]))
+        if event['event'] == 3 and event['result'] == 0:
+            disposition = 'SUBMITTED'
+        elif event['event'] == 5:
+            disposition = 'REJECTED'
+        else:
+            disposition = 'INVALID_ASSOCIATION_EVENT'
+        evidence[command].append({
+            'seq': event['seq'], 'mono_ns': event['mono_ns'], 'stage_id': stage_id,
+            'stage': stage_name, 'disposition': disposition, 'identity': identity,
+            'owner_identity': facts[2], 'runtime_generation': facts[3],
+            'execution_context_generation': facts[4], 'queue_sequence': facts[5],
+            'slot': facts[6], 'queue_family': facts[7], 'queue_index': facts[8],
+            'queue_handle': facts[9], 'completion_value': facts[10],
+            'marker_sequence': facts[11],
+        })
+
+    gpu_by_command = {int(row['command_instance']): row for row in gpu_timestamp_rows}
+    result = []
+    for command in sorted(set(evidence) | set(gpu_by_command)):
+        records = evidence.get(command, [])
+        gpu = gpu_by_command.get(command, {})
+        identities = {record['identity'] for record in records}
+        submitted = [record for record in records if record['disposition'] == 'SUBMITTED']
+        rejected = [record for record in records if record['disposition'] == 'REJECTED']
+        if len(records) > 1 and (len(identities) != 1 or len(submitted) > 1 or rejected):
+            status = 'AMBIGUOUS'
+            chosen = records[0]
+        elif rejected and not submitted:
+            status, chosen = 'REJECTED', records[0]
+        elif submitted:
+            chosen = submitted[0]
+            status = 'UNCLASSIFIED' if chosen['stage_id'] == 0 or chosen['stage'] == 'UNCLASSIFIED' else 'EXACT'
+        elif records:
+            status, chosen = 'INVALID_ASSOCIATION_EVENT', records[0]
+        else:
+            status, chosen = 'MISSING_EVIDENCE', {}
+        result.append({
+            'command_instance': command,
+            'stage': chosen.get('stage', ''), 'stage_id': chosen.get('stage_id', ''),
+            'association_status': status, 'association_seq': chosen.get('seq', ''),
+            'submit_mono_ns': chosen.get('mono_ns', gpu.get('host_submit_observation_ns', '')),
+            'owner_identity': chosen.get('owner_identity', ''),
+            'runtime_generation': chosen.get('runtime_generation', ''),
+            'execution_context_generation': chosen.get('execution_context_generation',
+                                                        gpu.get('context_generation', '')),
+            'queue_sequence': chosen.get('queue_sequence', gpu.get('queue_sequence', '')),
+            'slot': chosen.get('slot', gpu.get('command_slot', '')),
+            'queue_handle': chosen.get('queue_handle', gpu.get('queue_handle', '')),
+            'queue_family': chosen.get('queue_family', gpu.get('queue_family', '')),
+            'queue_index': chosen.get('queue_index', gpu.get('queue_index', '')),
+            'completion_value': chosen.get('completion_value', gpu.get('completion_value', '')),
+            'marker_sequence': chosen.get('marker_sequence', ''),
+            'gpu_timing_status': gpu.get('gpu_timing_status', 'NO_GPU_TIMESTAMP_ROW'),
+            'gpu_command_duration_ns': gpu.get('gpu_command_duration_ns', ''),
+        })
+    return result
+
+
+def build_typed_stage_coverage(stage_rows):
+    coverage = []
+    for stage_id, stage in sorted(VULKAN_COMMAND_STAGE_NAMES.items()):
+        rows = [row for row in stage_rows if row['stage'] == stage]
+        exact = [row for row in rows if row['association_status'] == 'EXACT']
+        matched = [row for row in exact if row['gpu_timing_status'] != 'NO_GPU_TIMESTAMP_ROW']
+        coverage.append({
+            'stage_id': stage_id, 'stage': stage,
+            'exact_submissions': len(exact),
+            'ambiguous_commands': sum(row['association_status'] == 'AMBIGUOUS' for row in rows),
+            'rejected_submissions': sum(row['association_status'] == 'REJECTED' for row in rows),
+            'missing_evidence_commands': sum(row['association_status'] == 'MISSING_EVIDENCE'
+                                             for row in rows),
+            'gpu_timestamp_rows': len(matched),
+            'valid_gpu_local_intervals': sum(row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID'
+                                             for row in matched),
+            'submissions_without_gpu_timestamp': sum(row['gpu_timing_status'] ==
+                                                    'NO_GPU_TIMESTAMP_ROW' for row in exact),
+        })
+    coverage.append({
+        'stage_id': 0, 'stage': 'UNCLASSIFIED',
+        'exact_submissions': sum(row['association_status'] == 'UNCLASSIFIED' for row in stage_rows),
+        'ambiguous_commands': sum(row['association_status'] == 'AMBIGUOUS' and
+                                  row['stage_id'] == 0 for row in stage_rows),
+        'rejected_submissions': sum(row['association_status'] == 'REJECTED' and
+                                    row['stage_id'] == 0 for row in stage_rows),
+        'missing_evidence_commands': sum(row['association_status'] == 'MISSING_EVIDENCE' and
+                                         row['stage_id'] == 0 for row in stage_rows),
+        'gpu_timestamp_rows': sum(row['association_status'] == 'UNCLASSIFIED' and
+                                  row['gpu_timing_status'] != 'NO_GPU_TIMESTAMP_ROW'
+                                  for row in stage_rows),
+        'valid_gpu_local_intervals': sum(row['association_status'] == 'UNCLASSIFIED' and
+                                         row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID'
+                                         for row in stage_rows),
+        'submissions_without_gpu_timestamp': 0,
+    })
+    missing_stage = [row for row in stage_rows
+                     if row['association_status'] == 'MISSING_EVIDENCE' and row['stage_id'] == '']
+    coverage.append({
+        'stage_id': -1, 'stage': 'NO_STAGE_EVIDENCE',
+        'exact_submissions': 0, 'ambiguous_commands': 0, 'rejected_submissions': 0,
+        'missing_evidence_commands': len(missing_stage), 'gpu_timestamp_rows': 0,
+        'valid_gpu_local_intervals': 0, 'submissions_without_gpu_timestamp': 0,
+    })
+    return coverage
+
+
+def build_typed_stage_timing_summary(stage_rows, playback_segments):
+    groups = defaultdict(list)
+    for row in stage_rows:
+        if row['association_status'] != 'EXACT' or row['gpu_timing_status'] != 'GPU_LOCAL_INTERVAL_VALID':
+            continue
+        at = row['submit_mono_ns']
+        phases = []
+        if at not in ('', None):
+            phases = [segment['state'].upper() for segment in playback_segments
+                      if segment.get('start_mono_ns') not in ('', None) and
+                      segment.get('end_mono_ns') not in ('', None) and
+                      int(segment['start_mono_ns']) <= int(at) < int(segment['end_mono_ns'])]
+        phase = phases[0] if len(phases) == 1 else (
+            'AMBIGUOUS_SUBMIT_PHASE' if len(phases) > 1 else 'UNKNOWN_SUBMIT_PHASE')
+        groups[(row['stage'], phase)].append(float(row['gpu_command_duration_ns']))
+    summary = []
+    for (stage, phase), durations in sorted(groups.items()):
+        p = _percentiles(durations)
+        summary.append({
+            'stage': stage, 'submit_phase': phase, 'command_count': len(durations),
+            'aggregate_command_duration_ns_may_overlap': sum(durations),
+            'median_ns': p['p50'], 'p95_ns': p['p95'], 'p99_ns': p['p99'],
+            'maximum_ns': p['max'],
+            'scope': 'GPU_LOCAL_WHOLE_COMMAND; PHASE_IS_HOST_SUBMIT_STATE; SUM_IS_NOT_UTILIZATION',
+        })
+    return summary
+
+
+def build_gpu_execution_overlap(rows):
+    """Adjacent same-queue overlap, only in a common, wrap-disambiguated GPU clock."""
+    queues = defaultdict(list)
+    for row in rows:
+        if row.get('gpu_timing_status') == 'GPU_LOCAL_INTERVAL_VALID' and row.get('queue_sequence') != '':
+            key = (row.get('queue_handle'), row.get('queue_family'), row.get('queue_index'),
+                   row.get('context_generation'), row.get('timestamp_valid_bits'),
+                   row.get('timestamp_period_ns'))
+            queues[key].append(row)
+    result = []
+    for key, items in queues.items():
+        items.sort(key=lambda row: int(row['queue_sequence']))
+        for previous, current in zip(items, items[1:]):
+            bits = int(current['timestamp_valid_bits'])
+            mask = (1 << bits) - 1
+            ticks = (int(current['timestamp_start']) - int(previous['timestamp_start'])) & mask
+            half = 1 << (bits - 1)
+            d0 = float(previous['gpu_command_duration_ns'])
+            d1 = float(current['gpu_command_duration_ns'])
+            status, overlap = 'ORDER_OR_WRAP_AMBIGUOUS', ''
+            if ticks < half:
+                delta = ticks * float(current['timestamp_period_ns'])
+                if delta < d0:
+                    status, overlap = 'START_INTERVALS_OVERLAP', d0 - delta
+                else:
+                    status, overlap = 'NO_START_INTERVAL_OVERLAP', 0.0
+            result.append({
+                'queue_handle': key[0], 'queue_family': key[1], 'queue_index': key[2],
+                'context_generation': key[3], 'previous_command_instance': previous['command_instance'],
+                'command_instance': current['command_instance'], 'previous_duration_ns': d0,
+                'duration_ns': d1, 'overlap_ns': overlap, 'overlap_status': status,
+                'scope': 'ADJACENT_COMMAND_INTERVALS_SAME_QUEUE_GPU_CLOCK_NOT_UTILIZATION',
+            })
+    return result
+
+
+def build_gpu_execution_stage_summaries(rows, playback_segments):
+    """Summarize command intervals by exact association and host-submit playback phase."""
+    groups = defaultdict(list)
+    for row in rows:
+        if row.get('gpu_timing_status') != 'GPU_LOCAL_INTERVAL_VALID':
+            continue
+        duration = float(row['gpu_command_duration_ns'])
+        at = row.get('host_submit_observation_ns')
+        phase = 'UNKNOWN_SUBMIT_PHASE'
+        if at not in ('', None):
+            matches = [segment['state'] for segment in playback_segments
+                       if segment.get('start_mono_ns') not in ('', None) and
+                       segment.get('end_mono_ns') not in ('', None) and
+                       int(segment['start_mono_ns']) <= int(at) < int(segment['end_mono_ns'])]
+            if len(matches) == 1:
+                phase = matches[0].upper()
+            elif len(matches) > 1:
+                phase = 'AMBIGUOUS_SUBMIT_PHASE'
+        stages = [stage for stage in row.get('all_exact_association_stages', '').split('|') if stage]
+        if not stages:
+            stage = row.get('measurement_scope') or 'UNKNOWN_COMMAND'
+            stages = ['UNRESOLVED' if stage == 'UNKNOWN_COMMAND' else stage]
+        # Stage strata may overlap by design (FP16 is a qualified subset of composition).
+        for stage in stages:
+            groups[(stage, phase)].append(duration)
+    summaries = []
+    for (stage, phase), values in sorted(groups.items()):
+        p = _percentiles(values)
+        summaries.append({
+            'stage': stage, 'submit_phase': phase, 'command_count': len(values),
+            'aggregate_command_duration_ns_may_overlap': sum(values),
+            'median_ns': p['p50'], 'p95_ns': p['p95'], 'p99_ns': p['p99'],
+            'maximum_ns': p['max'],
+            'scope': 'GPU_LOCAL_WHOLE_COMMAND; PHASE_IS_HOST_SUBMIT_STATE; SUM_IS_NOT_UTILIZATION',
+        })
+    return summaries
+
+
+def build_gpu_exact_attribution_coverage(events, gpu_timestamp_rows):
+    associations = build_exact_command_associations(events)
+    timestamp_by_command = {int(row['command_instance']): row for row in gpu_timestamp_rows}
+    stages = ('GUI_TARGET_COMMAND', 'SDR_OUTPUT_COMMAND', 'FP16_COMPOSITION_COMMAND',
+              'VULKAN_COMPOSITION_COMMAND', 'GUI_TEXTURE_UPLOAD_COMMAND')
+    output = []
+    for stage in stages:
+        commands = {command for command, items in associations.items()
+                    if any(item['stage'] == stage and item['status'] == 'EXACT' for item in items)}
+        ambiguous = {command for command, items in associations.items()
+                     if any(item['stage'] == stage and item['status'] == 'AMBIGUOUS' for item in items)}
+        missing = {command for command, items in associations.items()
+                   if any(item['stage'] == stage and item['status'] == 'MISSING_EVIDENCE' for item in items)}
+        matched = commands & set(timestamp_by_command)
+        output.append({
+            'stage': stage, 'exact_association_commands': len(commands),
+            'ambiguous_commands': len(ambiguous), 'missing_evidence_commands': len(missing),
+            'commands_with_gpu_timestamp_row': len(matched),
+            'valid_gpu_local_intervals': sum(timestamp_by_command[c]['gpu_timing_status'] ==
+                                             'GPU_LOCAL_INTERVAL_VALID' for c in matched),
+            'associated_commands_without_timestamp_row': len(commands - set(timestamp_by_command)),
+            'capture_completeness': 'COMPLETE' if len(commands) == len(matched) and not ambiguous and not missing
+                                    else 'INCOMPLETE_OR_AMBIGUOUS',
+        })
+    return output
+
+
 def build_source_gpu_timing(events):
     """Exact command joins. GPU-local intervals never imply a CPU/GPU clock mapping."""
+    exact_associations = build_exact_command_associations(events)
     headers, begins, observed, bindings, conflicts, markers = {}, {}, {}, {}, set(), {}
     dispositions = defaultdict(list)
     def bind(command, identity):
@@ -1026,6 +1397,17 @@ def build_source_gpu_timing(events):
                         mf[9:11] == h['facts'][5:7])
                     if not exact_marker:
                         status, elapsed = 'COMPLETION_TOKEN_MISMATCH', ''
+        associations = exact_associations.get(command, [])
+        exact_assoc = [a for a in associations if a['status'] == 'EXACT']
+        # Keep the pre-existing source/output scope authoritative. New execution
+        # stages are exposed separately and never overwrite an FP16/PQ/native-copy bind.
+        assoc_stage = ''
+        if exact_assoc:
+            priority = ('FP16_COMPOSITION_COMMAND', 'GUI_TARGET_COMMAND',
+                        'SDR_OUTPUT_COMMAND', 'VULKAN_COMPOSITION_COMMAND',
+                        'GUI_TEXTURE_UPLOAD_COMMAND')
+            assoc_stage = next((stage for stage in priority
+                                if any(a['stage'] == stage for a in exact_assoc)), '')
         row = {
             'seq': e['seq'], 'mono_ns': e['mono_ns'], 'command_instance': command,
             'queue_sequence': h['facts'][0] if h else '',
@@ -1036,6 +1418,17 @@ def build_source_gpu_timing(events):
             'gpu_command_duration_ns': elapsed, 'query_result': e['result'],
             'gpu_timing_status': status,
             'measurement_scope': binding[10] if binding else 'UNKNOWN_COMMAND',
+            'c2a_gui_target_status': next((a['status'] for a in associations
+                                           if a['stage'] == 'GUI_TARGET_COMMAND'), 'MISSING_EVIDENCE'),
+            'c2a_sdr_output_status': next((a['status'] for a in associations
+                                           if a['stage'] == 'SDR_OUTPUT_COMMAND'), 'MISSING_EVIDENCE'),
+            'c2a_fp16_composition_status': next((a['status'] for a in associations
+                                                 if a['stage'] == 'FP16_COMPOSITION_COMMAND'), 'MISSING_EVIDENCE'),
+            'supplemental_attribution_stage': assoc_stage,
+            'supplemental_association_status': 'EXACT' if assoc_stage else 'UNRESOLVED',
+            'supplemental_association_evidence': '|'.join(a['evidence'] for a in exact_assoc
+                                                           if a['stage'] == assoc_stage),
+            'all_exact_association_stages': '|'.join(sorted(a['stage'] for a in exact_assoc)),
             'source_join_status': 'CONFLICTING_BINDINGS' if command in conflicts else
                                   'EXACT_COMMAND_BINDING' if binding else 'UNBOUND',
             'host_recording_observation_ns': b['mono_ns'] if b else '',
@@ -9783,6 +10176,69 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
                "end_mono_ns", "end_source", "scheduler_snapshot_count",
                "start_media_clock_units", "end_media_clock_units", "playback_speed",
                "boundary"])
+    gpu_associations = build_exact_command_associations(events)
+    c2a_stages = ('GUI_TARGET_COMMAND', 'SDR_OUTPUT_COMMAND', 'FP16_COMPOSITION_COMMAND')
+    supplemental_stages = ('VULKAN_COMPOSITION_COMMAND', 'GUI_TEXTURE_UPLOAD_COMMAND')
+    association_coverage = build_gpu_exact_attribution_coverage(events, gpu_timestamp_rows)
+    c2a_union = set()
+    for stage in c2a_stages:
+        c2a_union.update(command for command, items in gpu_associations.items()
+                         if any(item['stage'] == stage and item['status'] == 'EXACT' for item in items))
+    attributed_union = set()
+    for stage in c2a_stages + supplemental_stages:
+        attributed_union.update(command for command, items in gpu_associations.items()
+                                if any(item['stage'] == stage and item['status'] == 'EXACT'
+                                       for item in items))
+    write_csv(outdir / 'gpu_exact_attribution_coverage.csv', association_coverage,
+              ['stage', 'exact_association_commands', 'ambiguous_commands',
+               'missing_evidence_commands',
+               'commands_with_gpu_timestamp_row', 'valid_gpu_local_intervals',
+               'associated_commands_without_timestamp_row', 'capture_completeness'])
+    unresolved_rows = [{
+        'command_instance': row['command_instance'],
+        'c2a_status': 'EXACT' if int(row['command_instance']) in c2a_union else 'UNRESOLVED',
+        'supplemental_status': 'EXACT' if int(row['command_instance']) in attributed_union - c2a_union
+                              else 'NOT_EXACTLY_ASSOCIATED',
+        'measurement_scope': row['measurement_scope'],
+        'gpu_timing_status': row['gpu_timing_status'],
+        'host_submit_observation_ns': row['host_submit_observation_ns'],
+        'queue_handle': row['queue_handle'], 'queue_family': row['queue_family'],
+        'queue_index': row['queue_index'],
+    } for row in gpu_timestamp_rows if int(row['command_instance']) not in attributed_union]
+    write_csv(outdir / 'gpu_unresolved_command_instances.csv', unresolved_rows,
+              ['command_instance', 'c2a_status', 'supplemental_status', 'measurement_scope',
+               'gpu_timing_status', 'host_submit_observation_ns', 'queue_handle',
+               'queue_family', 'queue_index'])
+    stage_summaries = build_gpu_execution_stage_summaries(gpu_timestamp_rows, playback_segments)
+    write_csv(outdir / 'gpu_execution_stage_summary.csv', stage_summaries,
+              ['stage', 'submit_phase', 'command_count',
+               'aggregate_command_duration_ns_may_overlap', 'median_ns', 'p95_ns',
+               'p99_ns', 'maximum_ns', 'scope'])
+    overlap_rows = build_gpu_execution_overlap(gpu_timestamp_rows)
+    write_csv(outdir / 'gpu_execution_overlap.csv', overlap_rows,
+              ['queue_handle', 'queue_family', 'queue_index', 'context_generation',
+               'previous_command_instance', 'command_instance', 'previous_duration_ns',
+               'duration_ns', 'overlap_ns', 'overlap_status', 'scope'])
+    typed_stage_rows = build_typed_command_stage_rows(events, gpu_timestamp_rows)
+    typed_stage_coverage = build_typed_stage_coverage(typed_stage_rows)
+    typed_stage_summaries = build_typed_stage_timing_summary(
+        typed_stage_rows, playback_segments)
+    typed_stage_fields = ['command_instance', 'stage', 'stage_id', 'association_status',
+                          'association_seq', 'submit_mono_ns', 'owner_identity',
+                          'runtime_generation', 'execution_context_generation',
+                          'queue_sequence', 'slot', 'queue_handle', 'queue_family',
+                          'queue_index', 'completion_value', 'marker_sequence',
+                          'gpu_timing_status', 'gpu_command_duration_ns']
+    write_csv(outdir / 'gpu_typed_command_stages.csv', typed_stage_rows, typed_stage_fields)
+    write_csv(outdir / 'gpu_typed_stage_coverage.csv', typed_stage_coverage,
+              ['stage_id', 'stage', 'exact_submissions', 'ambiguous_commands',
+               'rejected_submissions', 'missing_evidence_commands', 'gpu_timestamp_rows',
+               'valid_gpu_local_intervals',
+               'submissions_without_gpu_timestamp'])
+    write_csv(outdir / 'gpu_typed_stage_timing_summary.csv', typed_stage_summaries,
+              ['stage', 'submit_phase', 'command_count',
+               'aggregate_command_duration_ns_may_overlap', 'median_ns', 'p95_ns',
+               'p99_ns', 'maximum_ns', 'scope'])
 
     coordinator_rows = []
     for e in events:
@@ -10033,6 +10489,26 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
         "vulkan_submission_dependencies_csv": "vulkan_submission_dependencies.csv",
         "vulkan_gpu_timestamps_csv": "vulkan_gpu_timestamps.csv",
         "vulkan_gpu_timestamp_samples": len(gpu_timestamp_rows),
+        "gpu_exact_attribution": {
+            "coverage": association_coverage,
+            "c2a_distinct_exact_commands": len(c2a_union),
+            "c2a_unresolved_timestamp_intervals": sum(
+                int(row['command_instance']) not in c2a_union for row in gpu_timestamp_rows),
+            "all_exact_distinct_commands": len(attributed_union),
+            "all_exact_unresolved_timestamp_intervals": len(unresolved_rows),
+            "coverage_csv": "gpu_exact_attribution_coverage.csv",
+            "unresolved_commands_csv": "gpu_unresolved_command_instances.csv",
+            "stage_summary_csv": "gpu_execution_stage_summary.csv",
+            "overlap_csv": "gpu_execution_overlap.csv",
+            "summed_gpu_duration_is_not_utilization": True,
+            "typed_stage_exact_submissions": sum(
+                row['association_status'] == 'EXACT' for row in typed_stage_rows),
+            "typed_stage_missing_evidence_intervals": sum(
+                row['association_status'] == 'MISSING_EVIDENCE' for row in typed_stage_rows),
+            "typed_stage_coverage_csv": "gpu_typed_stage_coverage.csv",
+            "typed_stage_summary_csv": "gpu_typed_stage_timing_summary.csv",
+            "typed_command_rows_csv": "gpu_typed_command_stages.csv",
+        },
         "cadence_timing_breakdown": {
             "source_rows": len(cadence_rows),
             "csv": "cadence_timing_breakdown.csv",

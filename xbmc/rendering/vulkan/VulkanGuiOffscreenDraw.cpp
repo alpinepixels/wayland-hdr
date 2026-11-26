@@ -84,7 +84,8 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
   }
 
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_identity, m_commandOrigin) !=
+  if (m_commandPool->Begin(recording, m_identity, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::GUI_OFFSCREEN_DRAW) !=
       VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiOffscreenDrawStatus::COMMAND_BEGIN_FAILED;
   const auto initialLayout = m_target->Image()->Layout();

@@ -192,7 +192,8 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::BeginUpload() noexcept
     return VulkanGuiTextureUploadStatus::INVALID_REQUEST;
 
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_request.executionContext, m_commandOrigin) !=
+  if (m_commandPool->Begin(recording, m_request.executionContext, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::GUI_TEXTURE_UPLOAD) !=
       VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiTextureUploadStatus::COMMAND_BEGIN_FAILED;
 

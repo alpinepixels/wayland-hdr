@@ -524,6 +524,9 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
   // ownership families: GUI navigation samples are already bounded per exact watermark.
   if (profile == FlightRecorderProfile::GUI_NAVIGATION)
   {
+    if (component == FlightComponent::VULKAN_SUBMISSION)
+      return (event == FlightEvent::SUBMIT || event == FlightEvent::REJECT) &&
+             reason == static_cast<uint16_t>(FlightVulkanSubmitReason::COMMAND_STAGE_ASSOCIATION);
     if (component == FlightComponent::GUI_APPLICATION)
       return ((event == FlightEvent::SELECT || event == FlightEvent::REJECT) &&
               reason == static_cast<uint16_t>(FlightGuiPathReason::
@@ -1458,7 +1461,8 @@ bool FlightGuiNavigationSnapshotTraceEnabled() noexcept
 {
   InitializeFlightRecorder();
   const auto& state = State();
-  return state.enabled && state.profile == FlightRecorderProfile::GUI_NAVIGATION;
+  // FULL is a superset and includes the sparse, watermark-bounded navigation causal chain.
+  return state.enabled && FlightRecorderProfileIncludesGuiNavigation(state.profile);
 }
 
 void RecordFlightEvent(FlightComponent component,

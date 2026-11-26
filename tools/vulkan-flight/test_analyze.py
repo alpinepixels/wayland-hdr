@@ -21,7 +21,11 @@ from analyze import (analyze, build_frame_pipeline, build_invariants, build_play
                      build_wayland_render_callback_gate,
                      build_wayland_callback_commit_liveness,
                      build_first_presentation_liveness, read_trace)
-from analyze import build_queue_gap_analysis, build_shutdown_presentation_ownership, build_source_gpu_timing
+from analyze import (build_exact_command_associations, build_gpu_exact_attribution_coverage,
+                     build_gpu_execution_overlap, build_gpu_execution_stage_summaries,
+                     build_typed_command_stage_rows, build_typed_stage_coverage,
+                     build_typed_stage_timing_summary, build_queue_gap_analysis,
+                     build_shutdown_presentation_ownership, build_source_gpu_timing)
 from analyze import build_owner_wait_observations, build_producer_capacity_waits
 from analyze import build_sdr_output_to_present_reports
 from analyze import build_gui_only_pq_readyoutput_reports
@@ -2429,7 +2433,15 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual([event["seq"] for event in events], [0, 1])
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 115)
+            self.assertEqual(report["gpu_exact_attribution"]["c2a_unresolved_timestamp_intervals"], 0)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 122)
+            self.assertTrue((root / "out" / "gpu_exact_attribution_coverage.csv").exists())
+            self.assertTrue((root / "out" / "gpu_unresolved_command_instances.csv").exists())
+            self.assertTrue((root / "out" / "gpu_execution_stage_summary.csv").exists())
+            self.assertTrue((root / "out" / "gpu_execution_overlap.csv").exists())
+            self.assertTrue((root / "out" / "gpu_typed_command_stages.csv").exists())
+            self.assertTrue((root / "out" / "gpu_typed_stage_coverage.csv").exists())
+            self.assertTrue((root / "out" / "gpu_typed_stage_timing_summary.csv").exists())
             self.assertEqual(report["queue_gap_analysis"]["csv"], "queue_gap_analysis.csv")
             self.assertEqual(report["shutdown_presentation_ownership"]["csv"],
                              "shutdown_presentation_ownership.csv")
@@ -2800,6 +2812,125 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(row['cpu_submit_to_gpu_start_ns'], '')
         self.assertEqual(row['gpu_end_to_host_observation_ns'], '')
         self.assertEqual(row['clock_correlation'], 'UNCALIBRATED_GPU_DOMAIN_ONLY')
+
+    @staticmethod
+    def association_event(seq, component, event, reason, facts, result=0):
+        return {'seq': seq, 'mono_ns': seq * 10, 'thread': 1, 'component': component,
+                'event': event, 'reason': reason, 'result': result,
+                'facts': (facts + [0] * 12)[:12]}
+
+    def test_exact_c2a_gui_sdr_fp16_and_duplicate_direct_associations(self):
+        gui = self.association_event(1, 21, 3, 27, [1, 2, 3, 4, 5, 6, 7, 8, 9, 42], result=1)
+        sdr = self.association_event(2, 24, 3, 11, [1, 2, 43, 4, 5, 6, 7, 8, 9, 10, 11, 12], result=1)
+        fp16 = self.association_event(3, 13, 12, 3, [1, 2, 3, 4, 5, 6, 44, 8, 9, 10, 11, 12])
+        duplicate = dict(gui)
+        associations = build_exact_command_associations([gui, duplicate, sdr, fp16])
+        self.assertEqual(associations[42][0]['stage'], 'GUI_TARGET_COMMAND')
+        self.assertEqual(associations[42][0]['status'], 'EXACT')
+        self.assertEqual(associations[42][0]['association_count'], 2)
+        self.assertEqual(associations[43][0]['stage'], 'SDR_OUTPUT_COMMAND')
+        self.assertEqual(associations[44][0]['stage'], 'FP16_COMPOSITION_COMMAND')
+
+    def test_typed_command_stage_join_requires_one_successful_exact_submission(self):
+        def stage(seq, command, stage_id=2, event=3, result=0, context=7, queue_seq=11):
+            return self.association_event(
+                seq, 17, event, 14,
+                [command, stage_id, 3, 4, context, queue_seq, 1, 0, 0, 0xA0, 99, 5],
+                result=result)
+
+        timestamps = [{'command_instance': 42, 'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID',
+                       'gpu_command_duration_ns': 250, 'host_submit_observation_ns': 100,
+                       'context_generation': 7, 'queue_sequence': 11, 'command_slot': 1,
+                       'queue_handle': 0xA0, 'queue_family': 0, 'queue_index': 0,
+                       'completion_value': 99}]
+        rows = build_typed_command_stage_rows(
+            [stage(1, 42), stage(2, 43, event=5, result=1), stage(3, 44),
+             stage(4, 44), stage(5, 45, stage_id=2), stage(6, 45, stage_id=3)],
+            timestamps)
+        by_id = {row['command_instance']: row for row in rows}
+        self.assertEqual(by_id[42]['association_status'], 'EXACT')
+        self.assertEqual(by_id[42]['stage'], 'GUI_FRAME_TARGET')
+        self.assertEqual(by_id[42]['gpu_command_duration_ns'], 250)
+        self.assertEqual(by_id[43]['association_status'], 'REJECTED')
+        self.assertEqual(by_id[44]['association_status'], 'AMBIGUOUS')
+        self.assertEqual(by_id[44]['gpu_timing_status'], 'NO_GPU_TIMESTAMP_ROW')
+        self.assertEqual(by_id[45]['association_status'], 'AMBIGUOUS')
+
+    def test_typed_command_stage_missing_evidence_and_timing_summary_are_explicit(self):
+        timestamps = [{'command_instance': 90, 'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID',
+                       'gpu_command_duration_ns': 80, 'host_submit_observation_ns': 100}]
+        rows = build_typed_command_stage_rows([], timestamps)
+        self.assertEqual(rows[0]['association_status'], 'MISSING_EVIDENCE')
+        coverage = build_typed_stage_coverage(rows)
+        self.assertTrue(all(item['exact_submissions'] == 0 for item in coverage))
+        missing_stage = next(item for item in coverage if item['stage'] == 'NO_STAGE_EVIDENCE')
+        self.assertEqual(missing_stage['missing_evidence_commands'], 1)
+        self.assertEqual(build_typed_stage_timing_summary(rows, []), [])
+
+    def test_reused_command_identity_with_conflicting_gui_evidence_is_ambiguous(self):
+        first = self.association_event(1, 21, 3, 27, [1, 2, 3, 4, 5, 6, 7, 8, 9, 42], result=1)
+        reused = self.association_event(2, 21, 3, 27, [99, 2, 3, 4, 5, 6, 7, 8, 9, 42], result=1)
+        associations = build_exact_command_associations([first, reused])
+        self.assertEqual(associations[42][0]['status'], 'AMBIGUOUS')
+
+    def test_composition_token_join_requires_one_exact_marker_and_submit(self):
+        # composition key (owner, runtime, context, token value)
+        comp = self.association_event(1, 13, 3, 1,
+                                      [0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 12])
+        marker = self.association_event(2, 17, 9, 10,
+                                       [5, 0xAA, 77, 0xBB, 12, 0xAA, 3, 0, 11, 9, 10])
+        result = build_exact_command_associations([comp, marker])
+        self.assertEqual(result[77][0]['stage'], 'VULKAN_COMPOSITION_COMMAND')
+        self.assertEqual(result[77][0]['status'], 'EXACT')
+        missing = build_exact_command_associations([marker])
+        self.assertEqual(missing[77][0]['status'], 'MISSING_EVIDENCE')
+        duplicate_marker = dict(marker)
+        duplicate_marker['seq'] = 3
+        ambiguous = build_exact_command_associations([comp, marker, duplicate_marker])
+        self.assertEqual(ambiguous[77][0]['status'], 'AMBIGUOUS')
+
+    def test_texture_upload_requires_positive_binding_and_exact_command_id(self):
+        rejected = self.association_event(1, 9, 12, 263, [1, 2, 3, 4, 5, 90], result=0)
+        self.assertNotIn(90, build_exact_command_associations([rejected]))
+        accepted = self.association_event(2, 9, 12, 263,
+                                          [1, 2, 3, 4, 5, 91, 7, 8, 9, 10, 11], result=1)
+        result = build_exact_command_associations([accepted])
+        self.assertEqual(result[91][0]['stage'], 'GUI_TEXTURE_UPLOAD_COMMAND')
+
+    def test_incomplete_capture_reports_association_without_timestamp_row(self):
+        submitted = self.association_event(1, 21, 3, 27, [1, 2, 3, 4, 5, 6, 7, 8, 9, 92], result=1)
+        coverage = build_gpu_exact_attribution_coverage([submitted], [])
+        gui = next(row for row in coverage if row['stage'] == 'GUI_TARGET_COMMAND')
+        self.assertEqual(gui['exact_association_commands'], 1)
+        self.assertEqual(gui['associated_commands_without_timestamp_row'], 1)
+        self.assertEqual(gui['capture_completeness'], 'INCOMPLETE_OR_AMBIGUOUS')
+
+    def test_stage_summaries_and_overlap_keep_gpu_time_domain_and_phase_limits(self):
+        rows = [
+            {'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID', 'gpu_command_duration_ns': 20,
+             'host_submit_observation_ns': 15, 'supplemental_attribution_stage': 'GUI_TARGET_COMMAND',
+             'measurement_scope': 'UNKNOWN_COMMAND', 'all_exact_association_stages': 'GUI_TARGET_COMMAND'},
+            {'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID', 'gpu_command_duration_ns': 10,
+             'host_submit_observation_ns': '', 'supplemental_attribution_stage': '',
+             'measurement_scope': 'UNKNOWN_COMMAND', 'all_exact_association_stages': ''},
+        ]
+        segments = [{'state': 'playing', 'start_mono_ns': 10, 'end_mono_ns': 20}]
+        summary = build_gpu_execution_stage_summaries(rows, segments)
+        self.assertEqual(summary[0]['submit_phase'], 'PLAYING')
+        self.assertEqual(summary[0]['aggregate_command_duration_ns_may_overlap'], 20)
+        self.assertIn('NOT_UTILIZATION', summary[0]['scope'])
+        overlap = build_gpu_execution_overlap([
+            {'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID', 'queue_sequence': 1,
+             'queue_handle': 1, 'queue_family': 0, 'queue_index': 0, 'context_generation': 1,
+             'timestamp_valid_bits': 64, 'timestamp_period_ns': 1.0, 'timestamp_start': 100,
+             'command_instance': 1, 'gpu_command_duration_ns': 30},
+            {'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID', 'queue_sequence': 2,
+             'queue_handle': 1, 'queue_family': 0, 'queue_index': 0, 'context_generation': 1,
+             'timestamp_valid_bits': 64, 'timestamp_period_ns': 1.0, 'timestamp_start': 110,
+             'command_instance': 2, 'gpu_command_duration_ns': 20},
+        ])
+        self.assertEqual(overlap[0]['overlap_ns'], 20)
+        self.assertIn('NOT_UTILIZATION', overlap[0]['scope'])
 
     def test_gpu_timing_rejects_wrong_context_token_slot_and_unobserved_submission(self):
         for field, value, status in [(9, 6, 'CONTEXT_MISMATCH'),
