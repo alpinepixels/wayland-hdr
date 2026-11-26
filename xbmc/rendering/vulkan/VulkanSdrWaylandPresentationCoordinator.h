@@ -180,7 +180,9 @@ public:
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Present(
       const VulkanSdrWaylandPresentationRequest& request) noexcept;
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Reconcile(
-      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      uint64_t diagnosticOpportunityIdentity = 0,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
   [[nodiscard]] bool IsPending() const noexcept
   {
     return m_executor != nullptr;

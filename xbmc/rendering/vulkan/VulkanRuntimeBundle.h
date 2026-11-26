@@ -1071,7 +1071,9 @@ public:
       uint64_t diagnosticOpportunityIdentity = 0,
       const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding = nullptr,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-          beforeNativePresent = {}) noexcept;
+          beforeNativePresent = {},
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforePqNativePresent = {}) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -1201,7 +1203,9 @@ private:
       uint64_t diagnosticOpportunityIdentity = 0,
       VulkanCompletedSdrOutputPublication* candidateSdrPublication = nullptr,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-          beforeNativePresent = {}) noexcept;
+          beforeNativePresent = {},
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforePqNativePresent = {}) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   bool m_quiescenceReached{};

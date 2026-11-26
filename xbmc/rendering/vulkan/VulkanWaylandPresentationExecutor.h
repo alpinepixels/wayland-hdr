@@ -107,7 +107,11 @@ public:
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {},
       std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
-  [[nodiscard]] VulkanWaylandPresentationStatus Reconcile() noexcept;
+  //! A deferred acquire can issue native presentation. Hooks belong to this call only.
+  [[nodiscard]] VulkanWaylandPresentationStatus Reconcile(
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {},
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
   [[nodiscard]] bool IsPending() const noexcept
   {
     return m_state == VulkanWaylandPresentationStatus::PENDING ||

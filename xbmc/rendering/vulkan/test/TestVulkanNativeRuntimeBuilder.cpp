@@ -2204,6 +2204,67 @@ TEST_F(VulkanNativeRuntimeBuilderTest, G5W1aNativePresentReceiptPreservesEnqueue
   }
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1bNativeIssueHookIsExactAndSynchronous)
+{
+  using Disposition = VulkanWaylandPresentEnqueueDisposition;
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  using Hook = std::function<bool(const VulkanWaylandPresentOperationIdentity&)>;
+  for (bool pq : {false, true})
+  {
+    for (bool allow : {false, true})
+    {
+      SCOPED_TRACE(::testing::Message() << "pq=" << pq << " allow=" << allow);
+      TEST::NativeGraphState state;
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+      auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                      : TEST::BuildGuiOnlyRuntime(state);
+      ASSERT_TRUE(built.Succeeded());
+      auto& bundle = *built.bundle;
+      ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+      ASSERT_TRUE(bundle.Activate());
+      ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+      auto input = GuiOnlyFrameInput(bundle);
+      if (pq)
+      {
+        input.outputTransform = bundle.OutputTransform();
+        input.outputTransformGeneration = bundle.OutputTransformGeneration();
+      }
+      state.autoComplete = false;
+      ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
+                VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      CompleteTimeline(state);
+      static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN));
+      ASSERT_TRUE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                     : bundle.OutputGraph()->Publication().Current().has_value());
+      unsigned calls{};
+      VulkanWaylandPresentOperationIdentity witnessed;
+      const Hook selected = [&](const VulkanWaylandPresentOperationIdentity& operation) {
+        ++calls;
+        EXPECT_EQ(state.presents, 0U);
+        EXPECT_TRUE(operation.IsValid());
+        witnessed = operation;
+        return allow;
+      };
+      const Hook wrongRoute = [&](const VulkanWaylandPresentOperationIdentity&) {
+        ADD_FAILURE() << "other encoding's hook must not run";
+        return false;
+      };
+      const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+          {bundle.OutputPresentationTargetGeneration()},
+          bundle.OutputPresentationTargetIdentity(), 702, {}, {}, 0, nullptr,
+          pq ? wrongRoute : selected, pq ? selected : wrongRoute);
+      EXPECT_EQ(calls, 1U);
+      EXPECT_EQ(state.presents, allow ? 1U : 0U);
+      ASSERT_TRUE(receipt.nativePresentOperation);
+      EXPECT_EQ(receipt.nativePresentOperation->identity, witnessed);
+      EXPECT_EQ(receipt.nativePresentOperation->enqueue,
+                allow ? Disposition::ENQUEUED : Disposition::NOT_ENQUEUED);
+      EXPECT_EQ(receipt.presentation,
+                allow ? NativeDisposition::SUBMITTED : NativeDisposition::FAILED);
+    }
+  }
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
      GuiOnlyPqPublicationFromRendererOwnerUsesExactTargetPresenterWithoutPresentOpportunity)
 {

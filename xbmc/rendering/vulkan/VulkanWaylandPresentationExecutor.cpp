@@ -486,12 +486,18 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
              : VulkanWaylandPresentationStatus::SUCCESS;
 }
 
-VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile() noexcept
+VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile(
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   const ExecutorFlightResult flightResult(*this, 305);
   if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
   {
-    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout);
+    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout,
+                                beforeNativePresent, nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
         status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
       return status;

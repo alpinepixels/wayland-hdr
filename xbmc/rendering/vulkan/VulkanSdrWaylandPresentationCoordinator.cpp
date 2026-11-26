@@ -469,8 +469,11 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
 
 VulkanSdrWaylandPresentationReceipt
 VulkanSdrWaylandPresentationCoordinator::Reconcile(
-    uint64_t diagnosticOpportunityIdentity) noexcept
+    uint64_t diagnosticOpportunityIdentity,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
+  std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
   m_lastDiagnosticOpportunityIdentity = diagnosticOpportunityIdentity;
   if (m_executor)
     m_executor->SetDiagnosticOpportunityIdentity(diagnosticOpportunityIdentity);
@@ -478,10 +481,11 @@ VulkanSdrWaylandPresentationCoordinator::Reconcile(
   const auto stateBefore = m_executor ? m_executor->Status()
                                       : VulkanWaylandPresentationStatus::COMPLETE;
   const bool releaseBefore = m_executor && m_executor->IsWaitingForPresentRelease();
-  const auto finish = [this, pendingBefore, stateBefore, releaseBefore](
+  const auto finish = [this, pendingBefore, stateBefore, releaseBefore, &nativePresentOperation](
                           VulkanSdrWaylandPresentationReceipt receipt,
                           VulkanWaylandPresentationStatus executorResult) noexcept {
     receipt.diagnosticOpportunityIdentity = m_lastDiagnosticOpportunityIdentity;
+    receipt.nativePresentOperation = nativePresentOperation;
     const auto acquired = m_executor ? m_executor->AcquiredImage() : receipt.acquiredImage;
     if (KODI::UTILS::FlightRecorderIsEnabled())
       KODI::UTILS::RecordFlightEvent(
@@ -534,7 +538,7 @@ VulkanSdrWaylandPresentationCoordinator::Reconcile(
                   VulkanWaylandPresentationStatus::COMPLETE);
   if (m_executor->IsWaitingForPresentRelease())
   {
-    const auto status = m_executor->Reconcile();
+    const auto status = m_executor->Reconcile(beforeNativePresent, &nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
         status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
       return finish(MakeReceipt(VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE), status);
@@ -545,7 +549,7 @@ VulkanSdrWaylandPresentationCoordinator::Reconcile(
     m_executor.reset();
     return finish(MakeReceipt(VulkanSdrWaylandPresentationResult::COMPLETION_FAILED), status);
   }
-  const auto status = m_executor->Reconcile();
+  const auto status = m_executor->Reconcile(beforeNativePresent, &nativePresentOperation);
   if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
       status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT ||
       status == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)

@@ -327,7 +327,9 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
                                                           std::optional<KODI::VIDEO::VideoPresentationPermit> permit,
                                                           KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
     uint64_t presentationFeedbackId,
-    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
   if (nativePresentOperation)
     nativePresentOperation->reset();
@@ -494,7 +496,7 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   }
 
   const auto result = m_executor->Execute(semaphoreIndex, timeoutNanoseconds,
-                                          nativePresentOperation);
+                                          nativePresentOperation, beforeNativePresent);
   if (result == VulkanWaylandPresentationStatus::SUCCESS ||
       result == VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL)
   {
@@ -545,8 +547,13 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   return VulkanRuntimePqPresentationGraphStatus::FAILED;
 }
 
-VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconcile() noexcept
+VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconcile(
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   if (!m_executor)
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
   if (ReleaseInertExecutor())
@@ -560,7 +567,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
     return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
   if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
   {
-    const auto status = m_executor->Reconcile();
+    const auto status = m_executor->Reconcile(beforeNativePresent, nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
         status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
       return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
@@ -573,7 +580,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
   }
   if (m_executor->IsWaitingForPresentRelease())
   {
-    const auto status = m_executor->Reconcile();
+    const auto status = m_executor->Reconcile(beforeNativePresent, nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING)
       return VulkanRuntimePqPresentationGraphStatus::PENDING;
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_READY)
@@ -582,7 +589,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
   }
   if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
   {
-    const auto status = m_executor->Reconcile();
+    const auto status = m_executor->Reconcile(beforeNativePresent, nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
     {
       m_executor.reset();
@@ -607,7 +614,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
       m_executor->State() != VulkanWaylandPresentationStatus::CONTAINED)
     return VulkanRuntimePqPresentationGraphStatus::FAILED;
 
-  const auto status = m_executor->Reconcile();
+  const auto status = m_executor->Reconcile(beforeNativePresent, nativePresentOperation);
   if (status == VulkanWaylandPresentationStatus::PENDING ||
       status == VulkanWaylandPresentationStatus::CONTAINED)
     return VulkanRuntimePqPresentationGraphStatus::PENDING;

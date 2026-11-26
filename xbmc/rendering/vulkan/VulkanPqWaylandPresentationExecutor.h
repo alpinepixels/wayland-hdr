@@ -34,8 +34,14 @@ public:
 
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
       uint64_t timeout = 0,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
+  //! A deferred acquire can issue native presentation. Hooks belong to this call only.
+  [[nodiscard]] VulkanWaylandPresentationStatus Reconcile(
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {},
       std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
-  [[nodiscard]] VulkanWaylandPresentationStatus Reconcile() noexcept;
   [[nodiscard]] bool HasCompletedSource() const noexcept { return m_output.has_value(); }
   [[nodiscard]] const VulkanCompletedPqOutput* CompletedSource() const noexcept
   {

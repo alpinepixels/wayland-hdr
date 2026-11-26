@@ -190,7 +190,9 @@ VulkanPqWaylandPresentationExecutor::AdvanceAcquireCancellation() noexcept
 
 VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     uint32_t semaphoreIndex, uint64_t timeout,
-    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
   if (nativePresentOperation)
     nativePresentOperation->reset();
@@ -544,7 +546,8 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
          1}); // Native call is next; compositor feedback remains a separate later event.
   }
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
-                                            m_acquired, presentOperation);
+                                            m_acquired, presentOperation, 0,
+                                            beforeNativePresent);
   if (nativePresentOperation)
     *nativePresentOperation = presentOperation;
   // Bind the source-authorized attempt to the exact WSI image/operation returned by
@@ -670,8 +673,13 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
              : VulkanWaylandPresentationStatus::SUCCESS;
 }
 
-VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile() noexcept
+VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile(
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
     return AdvanceAcquireCancellation();
   if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED ||
@@ -679,7 +687,8 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile()
     return m_state;
   if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
   {
-    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout);
+    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout,
+                                nativePresentOperation, beforeNativePresent);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
         status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
       return status;

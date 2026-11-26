@@ -4083,7 +4083,9 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
     uint64_t diagnosticOpportunityIdentity,
     const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-        beforeNativePresent) noexcept
+        beforeNativePresent,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforePqNativePresent) noexcept
 {
   const auto recordTargetGate = [this, generation, identity, presentationFeedbackId,
                                  diagnosticOpportunityIdentity](
@@ -4184,7 +4186,7 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
   return PresentCompletedNativeFrame(NativeFrameProgressMode::PRESENTATION_OWNER,
                                      presentationFeedbackId, std::move(permit), permitCallbacks,
                                      diagnosticOpportunityIdentity, candidateSdrPublication,
-                                     beforeNativePresent);
+                                     beforeNativePresent, beforePqNativePresent);
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult
@@ -4196,7 +4198,9 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     uint64_t diagnosticOpportunityIdentity,
     VulkanCompletedSdrOutputPublication* candidateSdrPublication,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-        beforeNativePresent) noexcept
+        beforeNativePresent,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforePqNativePresent) noexcept
 {
   VulkanNativeFrameProgressResult result;
   const auto recordOwnerGate = [this, mode, presentationFeedbackId,
@@ -4271,7 +4275,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
         outputBeforePresentation ? outputBeforePresentation->completion.timelineValue : 0;
     const auto status = m_native.pqPresentation->PresentCompletedOutput(
         0, 0, std::move(permit), permitCallbacks, presentationFeedbackId,
-        &result.nativePresentOperation);
+        &result.nativePresentOperation, beforePqNativePresent);
     if (KODI::UTILS::FlightRecorderIsEnabled())
     {
       KODI::UTILS::RecordFlightEvent(

@@ -49,8 +49,13 @@ public:
       std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
       KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
       uint64_t presentationFeedbackId = 0,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
+  [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile(
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {},
       std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
-  [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile() noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus CancelPendingAcquire() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   //! Emit a read-only, exact request snapshot for a quiescence diagnostic.
