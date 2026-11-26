@@ -249,6 +249,15 @@ struct PhysicalDisplayObservationIdentity
   bool operator==(const PhysicalDisplayObservationIdentity&) const = default;
 };
 
+//! Exact enumerated native colour mode. The backend supplies its identity and HDR semantics;
+//! the shared policy does not interpret native enumeration values or infer WCG support.
+struct NativePhysicalDisplayColourMode
+{
+  BackendScopedDisplayIdentity identity;
+  bool hdrEnabled{};
+  bool operator==(const NativePhysicalDisplayColourMode&) const = default;
+};
+
 //! Native colour facts from the same completed observation as the physical mode. An absent
 //! value is unknown, not disabled or unsupported. These facts grant no presentation authority.
 struct PhysicalDisplayColourObservation
@@ -257,6 +266,69 @@ struct PhysicalDisplayColourObservation
   std::optional<bool> hdrEnabled;
   std::optional<bool> wcgSupported;
   std::optional<bool> wcgEnabled;
+
+  // Enumerated and independent-property colour witnesses are distinct contracts.
+  std::optional<NativePhysicalDisplayColourMode> nativeMode{};
+  std::vector<NativePhysicalDisplayColourMode> nativeModes{};
+  std::optional<NativePhysicalDisplayColourMode> preferredNativeSdr{};
+
+  [[nodiscard]] bool UsesNativeModes() const noexcept
+  {
+    return nativeMode.has_value() || !nativeModes.empty() || preferredNativeSdr.has_value();
+  }
+
+  [[nodiscard]] bool SupportsNativeMode(const NativePhysicalDisplayColourMode& mode) const noexcept
+  {
+    return std::find(nativeModes.begin(), nativeModes.end(), mode) != nativeModes.end();
+  }
+
+  [[nodiscard]] bool HasCompleteWitness() const noexcept
+  {
+    if (!UsesNativeModes())
+      return hdrEnabled.has_value() && wcgEnabled.has_value();
+    if (!nativeMode || !nativeMode->identity.IsValid() ||
+        hdrEnabled != std::optional{nativeMode->hdrEnabled} || wcgEnabled || wcgSupported ||
+        !SupportsNativeMode(*nativeMode))
+      return false;
+    for (std::size_t i = 0; i < nativeModes.size(); ++i)
+    {
+      if (!nativeModes[i].identity.IsValid() ||
+          nativeModes[i].identity.backend != nativeMode->identity.backend)
+        return false;
+      for (std::size_t j = i + 1; j < nativeModes.size(); ++j)
+        if (nativeModes[i].identity == nativeModes[j].identity)
+          return false;
+    }
+    const bool supportsHdr = std::any_of(nativeModes.begin(), nativeModes.end(),
+                                         [](const auto& mode) { return mode.hdrEnabled; });
+    if (hdrSupported != std::optional{supportsHdr})
+      return false;
+    if (preferredNativeSdr &&
+        (preferredNativeSdr->hdrEnabled || !SupportsNativeMode(*preferredNativeSdr)))
+      return false;
+    return true;
+  }
+
+  [[nodiscard]] std::optional<NativePhysicalDisplayColourMode> ResolveNativeHdrTarget(
+      bool hdr) const
+  {
+    if (!UsesNativeModes() || !HasCompleteWitness())
+      return std::nullopt;
+    if (nativeMode->hdrEnabled == hdr)
+      return nativeMode;
+    if (!hdr)
+      return preferredNativeSdr;
+    std::optional<NativePhysicalDisplayColourMode> result;
+    for (const auto& mode : nativeModes)
+    {
+      if (!mode.hdrEnabled)
+        continue;
+      if (result)
+        return std::nullopt; // Ambiguous native HDR target: no guessed choice.
+      result = mode;
+    }
+    return result;
+  }
 
   bool operator==(const PhysicalDisplayColourObservation&) const = default;
 };
@@ -309,6 +381,21 @@ struct PhysicalDisplayBackendCapabilities
   bool nativeWcgSubmission{};
   bool physicalWcgObservation{};
   bool physicalWcgVerification{};
+  bool nativeColourModeSubmission{};
+  bool nativeColourModeObservation{};
+  bool nativeColourModeVerification{};
+
+  [[nodiscard]] bool CanObserveColour(const PhysicalDisplayColourObservation& colour) const noexcept
+  {
+    return physicalHdrObservation && (colour.UsesNativeModes() ? nativeColourModeObservation
+                                                              : physicalWcgObservation);
+  }
+
+  [[nodiscard]] bool CanVerifyColour(const PhysicalDisplayColourObservation& colour) const noexcept
+  {
+    return physicalHdrVerification && (colour.UsesNativeModes() ? nativeColourModeVerification
+                                                                : physicalWcgVerification);
+  }
 
   [[nodiscard]] bool CanObserveModes() const noexcept
   {
@@ -1042,11 +1129,13 @@ struct PhysicalDisplayConfigurationRequirement
   std::optional<bool> hdr;
   std::optional<bool> wcg;
   bool requireColourWitness{};
+  std::optional<NativePhysicalDisplayColourMode> nativeColourMode{};
+  bool requireNativeColourWitness{};
 
   [[nodiscard]] bool IsLegacyModeOnly() const noexcept
   {
     return mode == PhysicalDisplayModeRequirement::SELECT && !hdr && !wcg &&
-           !requireColourWitness;
+           !requireColourWitness && !nativeColourMode && !requireNativeColourWitness;
   }
 };
 
@@ -1066,6 +1155,7 @@ struct PhysicalDisplayConfigurationAssessment
   bool changeMode{};
   bool changeHdr{};
   bool changeWcg{};
+  bool changeNativeColourMode{};
 };
 
 //! Desired configuration. It does not prove native submission, acknowledgement, or mutation.
@@ -1082,11 +1172,23 @@ struct PhysicalDisplayModeIntent
   std::optional<DisplayAdaptationPolicyRevision> policyRevision;
   PhysicalDisplayConfigurationRequirement configuration{};
   std::optional<PlaybackNativeColourRequirement> nativeColourRequirement;
+  // Native display ownership spans playback item boundaries. Keep the existing
+  // session field for item authorization; this is the application display session.
+  std::optional<PlaybackSessionIdentity> displaySession{};
 
   [[nodiscard]] bool IsConfigurationValid() const noexcept
   {
     if (configuration.mode != PhysicalDisplayModeRequirement::SELECT &&
         configuration.mode != PhysicalDisplayModeRequirement::RETAIN)
+      return false;
+    if (configuration.requireNativeColourWitness &&
+        (!configuration.requireColourWitness || configuration.wcg ||
+         (configuration.hdr.has_value() != configuration.nativeColourMode.has_value())))
+      return false;
+    if (configuration.nativeColourMode &&
+        (!configuration.requireNativeColourWitness ||
+         !configuration.nativeColourMode->identity.IsValid() ||
+         configuration.hdr != std::optional{configuration.nativeColourMode->hdrEnabled}))
       return false;
     if (purpose == DisplayModeRequestPurpose::EXPERIMENTAL_MODE_CHANGE &&
         configuration.mode == PhysicalDisplayModeRequirement::RETAIN &&
@@ -1095,6 +1197,12 @@ struct PhysicalDisplayModeIntent
     if (!identity.IsValid() || !output.IsValid() || !target.IsValid() ||
         target.association != output ||
         admissionDeadline == std::chrono::steady_clock::time_point{})
+      return false;
+
+    if (displaySession && (!displaySession->IsValid() ||
+        purpose == DisplayModeRequestPurpose::EXPERIMENTAL_MODE_CHANGE ||
+        (purpose == DisplayModeRequestPurpose::PLAYBACK_RESTORATION &&
+         displaySession != session)))
       return false;
 
     switch (purpose)
@@ -1167,6 +1275,29 @@ struct PhysicalDisplayModeIntent
   if (changeMode && !snapshot.CanRequestMode())
     return {Decision::DEFER};
 
+  if (!intent.configuration.IsLegacyModeOnly() &&
+      intent.configuration.requireNativeColourWitness != observed.colour.UsesNativeModes())
+    return {Decision::UNSUPPORTED};
+  if (observed.colour.UsesNativeModes())
+  {
+    if (!intent.configuration.IsLegacyModeOnly() &&
+        (!observed.colour.HasCompleteWitness() || !capabilities.CanObserveColour(observed.colour) ||
+         !capabilities.CanVerifyColour(observed.colour)))
+      return {Decision::DEFER};
+    const auto& target = intent.configuration.nativeColourMode;
+    if (target && !observed.colour.SupportsNativeMode(*target))
+      return {Decision::UNSUPPORTED};
+    const bool changeNative = target && target != observed.colour.nativeMode;
+    if (changeNative && (!capabilities.nativeColourModeSubmission ||
+                         !capabilities.physicalModeVerification))
+      return {Decision::DEFER};
+    return {changeMode || changeNative ? Decision::CHANGE_REQUIRED : Decision::NO_CHANGE,
+            changeMode, changeNative && target->hdrEnabled != *observed.colour.hdrEnabled,
+            false, changeNative};
+  }
+  if (intent.configuration.nativeColourMode)
+    return {Decision::UNSUPPORTED};
+
   const auto assessColour = [](std::optional<bool> target, std::optional<bool> supported,
                                std::optional<bool> enabled, bool canObserve, bool canSubmit,
                                bool canVerify)
@@ -1218,12 +1349,9 @@ struct PhysicalDisplayModeIntent
   const auto assessment = AssessPhysicalDisplayConfiguration(intent, snapshot, now);
   return assessment.decision == PhysicalDisplayConfigurationDecision::CHANGE_REQUIRED &&
          snapshot.capabilities.physicalModeVerification &&
-         snapshot.capabilities.physicalHdrObservation &&
-         snapshot.capabilities.physicalHdrVerification &&
-         snapshot.capabilities.physicalWcgObservation &&
-         snapshot.capabilities.physicalWcgVerification &&
-         snapshot.currentObservation && snapshot.currentObservation->colour.hdrEnabled.has_value() &&
-         snapshot.currentObservation->colour.wcgEnabled.has_value();
+         snapshot.currentObservation && snapshot.currentObservation->colour.HasCompleteWitness() &&
+         snapshot.capabilities.CanObserveColour(snapshot.currentObservation->colour) &&
+         snapshot.capabilities.CanVerifyColour(snapshot.currentObservation->colour);
 }
 
 //! Application-side publication qualification. Native permission is an independent backend fact;
@@ -1394,8 +1522,7 @@ struct PhysicalDisplayTransactionConfigurationBaseline
     return transaction.IsValid() && transaction == expected &&
            observation.IsStructurallyValid() &&
            observation.state == DisplayQualificationState::CURRENT && observation.currentMode &&
-           observation.currentNativeModeIdentity && observation.colour.hdrEnabled.has_value() &&
-           observation.colour.wcgEnabled.has_value();
+           observation.currentNativeModeIdentity && observation.colour.HasCompleteWitness();
   }
 
   [[nodiscard]] bool IsNewerObservation(const PhysicalDisplayModeObservation& current) const noexcept
@@ -1466,8 +1593,7 @@ struct PhysicalDisplayResolutionEvidence
                (physicalObservation->IsStructurallyValid() &&
                 physicalObservation->state == DisplayQualificationState::CURRENT &&
                 physicalObservation->currentMode && physicalObservation->currentNativeModeIdentity &&
-                physicalObservation->colour.hdrEnabled.has_value() &&
-                physicalObservation->colour.wcgEnabled.has_value() &&
+                physicalObservation->colour.HasCompleteWitness() &&
                 physicalObservation->observedAt > terminalCallbackAt);
       case PhysicalDisplayResolutionEvidenceKind::NATIVE_FAILURE_CALLBACK:
         return !physicalObservation;
@@ -1645,8 +1771,7 @@ struct PhysicalDisplayTransactionOutcome
         return false;
       if (configurationBaseline &&
           (!configurationBaseline->IsNewerObservation(*verifiedPhysicalState) ||
-           !verifiedPhysicalState->colour.hdrEnabled.has_value() ||
-           !verifiedPhysicalState->colour.wcgEnabled.has_value()))
+           !verifiedPhysicalState->colour.HasCompleteWitness()))
         return false;
     }
     else if (verifiedPhysicalState)
@@ -1731,7 +1856,7 @@ struct PlaybackSessionTransactionIdentity
 };
 
 //! The session chooses its restoration scope before the first native mutation. Colour-aware
-//! sessions must know both HDR and WCG, including the property that is only being preserved.
+//! sessions must know the complete independent properties or exact native colour mode.
 //! Legacy mode-only sessions deliberately retain R69 semantics.
 enum class PhysicalDisplayRestorationScope
 {
@@ -1751,7 +1876,7 @@ enum class PhysicalDisplayRestorationScope
     case PhysicalDisplayRestorationScope::MODE_ONLY:
       return true;
     case PhysicalDisplayRestorationScope::MODE_AND_COLOUR:
-      return observation.colour.hdrEnabled.has_value() && observation.colour.wcgEnabled.has_value();
+      return observation.colour.HasCompleteWitness();
   }
   return false;
 }
@@ -1790,9 +1915,18 @@ BuildPlaybackConfigurationRequirement(PhysicalDisplayRestorationScope scope,
                                 : PhysicalDisplayModeRequirement::RETAIN;
   // Preserve unrequested colours at native preparation; do not turn an observation into
   // a stale explicit target. The witness scope is independent of the requested mutations.
-  if (desiredHdr != current.colour.hdrEnabled)
+  if (desiredHdr && desiredHdr != current.colour.hdrEnabled)
+  {
+    if (current.colour.UsesNativeModes())
+    {
+      requirement.nativeColourMode = current.colour.ResolveNativeHdrTarget(*desiredHdr);
+      if (!requirement.nativeColourMode)
+        return std::nullopt;
+    }
     requirement.hdr = desiredHdr;
+  }
   requirement.requireColourWitness = true;
+  requirement.requireNativeColourWitness = current.colour.UsesNativeModes();
   return requirement;
 }
 
@@ -1814,14 +1948,26 @@ enum class PhysicalDisplayConfigurationComparison
   if (!HasPhysicalConfigurationEvidence(current, scope) ||
       !HasPhysicalConfigurationEvidence(reference, scope))
     return Comparison::UNKNOWN;
+  if (scope == PhysicalDisplayRestorationScope::MODE_AND_COLOUR &&
+      current.colour.UsesNativeModes() != reference.colour.UsesNativeModes())
+    return Comparison::UNKNOWN;
   if (!current.association.output.IsSamePhysicalDisplay(reference.association.output) ||
       current.currentNativeModeIdentity != reference.currentNativeModeIdentity ||
       !current.currentMode->Equivalent(*reference.currentMode))
     return Comparison::MISMATCH;
-  if (scope == PhysicalDisplayRestorationScope::MODE_AND_COLOUR &&
-      (current.colour.hdrEnabled != reference.colour.hdrEnabled ||
-       current.colour.wcgEnabled != reference.colour.wcgEnabled))
-    return Comparison::MISMATCH;
+  if (scope == PhysicalDisplayRestorationScope::MODE_AND_COLOUR)
+  {
+    if (current.colour.UsesNativeModes())
+    {
+      if (current.colour.nativeMode->identity.backend != reference.colour.nativeMode->identity.backend)
+        return Comparison::UNKNOWN;
+      if (current.colour.nativeMode != reference.colour.nativeMode)
+        return Comparison::MISMATCH;
+    }
+    else if (current.colour.hdrEnabled != reference.colour.hdrEnabled ||
+             current.colour.wcgEnabled != reference.colour.wcgEnabled)
+      return Comparison::MISMATCH;
+  }
   return Comparison::MATCH;
 }
 
@@ -1859,6 +2005,30 @@ enum class PhysicalDisplayConfigurationEffect
   if (intent.configuration.mode == PhysicalDisplayModeRequirement::RETAIN &&
       (submittedBaseline.currentNativeModeIdentity != intent.target.nativeModeIdentity ||
        !submittedBaseline.currentMode->Equivalent(intent.target.mode)))
+    return Effect::UNKNOWN;
+
+  if (intent.configuration.requireNativeColourWitness != submittedBaseline.colour.UsesNativeModes() ||
+      submittedBaseline.colour.UsesNativeModes() != observed.colour.UsesNativeModes())
+    return Effect::UNKNOWN;
+  if (submittedBaseline.colour.UsesNativeModes())
+  {
+    if (intent.configuration.wcg ||
+        (intent.configuration.hdr && !intent.configuration.nativeColourMode) ||
+        submittedBaseline.colour.nativeMode->identity.backend !=
+            observed.colour.nativeMode->identity.backend)
+      return Effect::UNKNOWN;
+    const auto& expected = intent.configuration.nativeColourMode ? intent.configuration.nativeColourMode
+                                                                : submittedBaseline.colour.nativeMode;
+    if (!submittedBaseline.colour.SupportsNativeMode(*expected))
+      return Effect::UNKNOWN;
+    if (observed.currentMode->Equivalent(intent.target.mode) &&
+        observed.currentNativeModeIdentity == intent.target.nativeModeIdentity &&
+        observed.colour.nativeMode == expected)
+      return Effect::TARGET_SATISFIED;
+    return ComparePhysicalDisplayConfiguration(observed, submittedBaseline, scope) == Comparison::MATCH
+               ? Effect::BASELINE_UNCHANGED : Effect::DIVERGED;
+  }
+  if (intent.configuration.nativeColourMode)
     return Effect::UNKNOWN;
 
   const auto expectedHdr = intent.configuration.hdr ? intent.configuration.hdr
@@ -1936,6 +2106,10 @@ AssessTerminalColourConfigurationEffect(const PhysicalDisplayTransactionOutcome&
         outcome.configurationBaseline->observation.association != intent.output)
       return false;
     const auto& baseline = outcome.configurationBaseline->observation;
+    if (intent.configuration.requireNativeColourWitness != baseline.colour.UsesNativeModes() ||
+        (intent.configuration.nativeColourMode &&
+         !baseline.colour.SupportsNativeMode(*intent.configuration.nativeColourMode)))
+      return false;
     if (intent.configuration.mode == PhysicalDisplayModeRequirement::RETAIN &&
         (baseline.currentNativeModeIdentity != intent.target.nativeModeIdentity ||
          !baseline.currentMode->Equivalent(intent.target.mode)))
@@ -2071,8 +2245,8 @@ struct PlaybackDisplayRestorationAssessment
 
   const bool colourAware = scope == PhysicalDisplayRestorationScope::MODE_AND_COLOUR;
   const auto& capabilities = snapshot->capabilities;
-  if (colourAware && (!capabilities.CanObserveModes() || !capabilities.physicalHdrObservation ||
-                      !capabilities.physicalWcgObservation))
+  if (colourAware && (!capabilities.CanObserveModes() || !capabilities.CanObserveColour(current.colour) ||
+                      current.colour.UsesNativeModes() != original->colour.UsesNativeModes()))
     return {Disposition::AUTHORITY_TEMPORARILY_UNAVAILABLE, std::nullopt};
 
   // Even an apparently restored baseline must not be certified using a replay older than the
@@ -2100,6 +2274,23 @@ struct PlaybackDisplayRestorationAssessment
                                                           !colourAware || changeMode);
   if (!qualified.target || !colourAware)
     return {qualified.disposition, qualified.target};
+
+  if (current.colour.UsesNativeModes())
+  {
+    const auto& targetColour = original->colour.nativeMode;
+    if (!capabilities.physicalModeVerification || !capabilities.CanVerifyColour(current.colour) ||
+        !current.colour.SupportsNativeMode(*targetColour) ||
+        (targetColour != current.colour.nativeMode && !capabilities.nativeColourModeSubmission))
+      return {Disposition::AUTHORITY_TEMPORARILY_UNAVAILABLE, std::nullopt};
+    PhysicalDisplayConfigurationRequirement configuration;
+    configuration.mode = changeMode ? PhysicalDisplayModeRequirement::SELECT
+                                    : PhysicalDisplayModeRequirement::RETAIN;
+    configuration.hdr = targetColour->hdrEnabled;
+    configuration.nativeColourMode = targetColour;
+    configuration.requireColourWitness = true;
+    configuration.requireNativeColourWitness = true;
+    return {qualified.disposition, qualified.target, configuration};
+  }
 
   const bool changeHdr = current.colour.hdrEnabled != original->colour.hdrEnabled;
   const bool changeWcg = current.colour.wcgEnabled != original->colour.wcgEnabled;

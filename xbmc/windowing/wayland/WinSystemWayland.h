@@ -20,6 +20,9 @@
 #include "KWinOutputTransactionLifecycle.h"
 #include "KWinPhysicalDisplayAdaptation.h"
 #include "KWinPhysicalModeCatalogue.h"
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+#include "MutterPlaybackRouting.h"
+#endif
 #include "Output.h"
 #include "PresentationGeometryPublication.h"
 #include "Seat.h"
@@ -96,6 +99,9 @@ struct ZeroSizeConfigureResolution
 };
 
 class KWinNativeConfigurationOwner;
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+class MutterProductionObservation;
+#endif
 
 class CWinSystemWayland : public CWinSystemBase,
                           public IInputHandler,
@@ -203,6 +209,14 @@ public:
   [[nodiscard]] KODI::WINDOWING::PhysicalDisplayAdaptationBackendStatus
   GetPhysicalDisplayAdaptationBackendStatus() const override
   {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterRouting.requested.load(std::memory_order_acquire))
+    {
+      std::lock_guard lock{m_mutterRouting.mutex};
+      if (m_mutterRouting.selected)
+        return m_mutterRouting.Status();
+    }
+#endif
     const auto availability = m_kwinPhysicalDisplayAdaptation.Availability();
     const auto snapshot = m_kwinPhysicalDisplayAdaptation.Snapshot();
     const bool supported = HasNativePhysicalDisplayAdaptationCapability(
@@ -219,6 +233,14 @@ public:
   [[nodiscard]] KODI::WINDOWING::PhysicalDisplayIntentPublicationResult
   PublishPlaybackDisplayModeIntent(PhysicalDisplayModeIntent intent) override
   {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterRouting.requested.load(std::memory_order_acquire))
+    {
+      std::lock_guard lock{m_mutterRouting.mutex};
+      if (m_mutterRouting.selected)
+        return m_mutterRouting.Publish(std::move(intent), std::chrono::steady_clock::now());
+    }
+#endif
     const auto status = m_kwinPhysicalDisplayAdaptation.Availability();
     if (!status.physicalOutputAvailable || !status.currentModeExecutable ||
         !status.capabilities.CanRequestAndVerifyModes())
@@ -249,16 +271,41 @@ public:
   WithdrawPlaybackDisplayModeIntent(
       const DisplayModeRequestIdentity& identity) override
   {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterRouting.requested.load(std::memory_order_acquire))
+    {
+      std::lock_guard lock{m_mutterRouting.mutex};
+      if (m_mutterRouting.selected)
+        return m_mutterRouting.Withdraw(identity);
+    }
+#endif
     return m_kwinPhysicalDisplayAdaptation.WithdrawIntent(identity);
   }
   void PublishPlaybackDisplayModeAuthorization(
       KODI::WINDOWING::PlaybackDisplayModeAuthorization authorization) override
   {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterRouting.requested.load(std::memory_order_acquire))
+    {
+      std::lock_guard lock{m_mutterRouting.mutex};
+      m_mutterRouting.Authorize(authorization);
+      if (m_mutterRouting.selected)
+        return;
+    }
+#endif
     m_kwinPhysicalDisplayAdaptation.PublishPlaybackAuthorization(std::move(authorization));
   }
   [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot>
   GetQualifiedPhysicalDisplaySnapshot() const override
   {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterRouting.requested.load(std::memory_order_acquire))
+    {
+      std::lock_guard lock{m_mutterRouting.mutex};
+      if (m_mutterRouting.selected)
+        return m_mutterRouting.snapshot;
+    }
+#endif
     return m_kwinPhysicalDisplayAdaptation.Snapshot();
   }
   [[nodiscard]] KWinDisplayAdaptationAvailability GetPhysicalDisplayAdaptationAvailability() const
@@ -273,6 +320,14 @@ public:
   [[nodiscard]] std::optional<PhysicalDisplayTransactionOutcome>
   GetPlaybackDisplayModeOutcome(const DisplayModeRequestIdentity& identity) const override
   {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterRouting.requested.load(std::memory_order_acquire))
+    {
+      std::lock_guard lock{m_mutterRouting.mutex};
+      if (m_mutterRouting.selected)
+        return m_mutterRouting.Outcome(identity);
+    }
+#endif
     return m_kwinPhysicalDisplayAdaptation.Outcome(identity);
   }
   [[nodiscard]] std::optional<PhysicalDisplayTransactionOutcome>
@@ -283,8 +338,34 @@ public:
   [[nodiscard]] std::optional<PhysicalDisplayTransactionOutcome>
   ConsumePlaybackDisplayModeOutcome(const DisplayModeRequestIdentity& identity) override
   {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterRouting.requested.load(std::memory_order_acquire))
+    {
+      std::lock_guard lock{m_mutterRouting.mutex};
+      if (m_mutterRouting.selected)
+        return m_mutterRouting.Consume(identity);
+    }
+#endif
     return m_kwinPhysicalDisplayAdaptation.ConsumeTerminalOutcome(identity);
   }
+
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  void ReleasePlaybackDisplaySession(PlaybackSessionIdentity session) override
+  {
+    if (!m_mutterRouting.requested.load(std::memory_order_acquire))
+      return;
+    std::lock_guard lock{m_mutterRouting.mutex};
+    if (m_mutterRouting.selected && session.IsValid() && !m_mutterRouting.Outstanding())
+      m_mutterRouting.releaseSession = session;
+  }
+  [[nodiscard]] bool RequiresDisplayAdaptationPoll() const override
+  {
+    if (!m_mutterRouting.requested.load(std::memory_order_acquire))
+      return false;
+    std::lock_guard lock{m_mutterRouting.mutex};
+    return m_mutterRouting.PollNeeded();
+  }
+#endif
 
   //! Exact wl_output global selected by the current main-surface output authority, or zero when
   //! no unique entered output is authoritative. Global names are connection-local diagnostics.
@@ -658,6 +739,11 @@ private:
   // Globals
   // -------
   std::unique_ptr<CConnection> m_connection;
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  // Value-only synchronized playback ingress outlives the D-Bus owner.
+  MUTTER::MutterPlaybackRouting m_mutterRouting;
+  std::unique_ptr<MutterProductionObservation> m_mutterObservation;
+#endif
   std::unique_ptr<CRegistry> m_registry;
   std::unique_ptr<CGamescopeHdrControl> m_gamescopeHdrControl;
   std::unique_ptr<CWaylandGraphicsDeviceFeedback> m_graphicsDeviceFeedback;

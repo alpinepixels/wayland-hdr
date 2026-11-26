@@ -7,6 +7,11 @@
  */
 
 #include "KWinNativeConfigurationOwner.h"
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+#include "MutterDisplayConfigDiscovery.h"
+#include "MutterSharedDisplaySnapshot.h"
+#include <wayland-client-core.h>
+#endif
 #include "WinSystemWayland.h"
 #include "KWinOutputPolicyProjection.h"
 #include "utils/FlightRecorder.h"
@@ -72,6 +77,7 @@
 #include <sys/stat.h>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 
 using namespace KODI::WINDOWING;
@@ -171,6 +177,454 @@ struct MsgConfigure
 
 }
 
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+namespace KODI::WINDOWING::WAYLAND
+{
+// Initial production binding, deliberately read-only. Wayland event callbacks
+// publish values under a short mutex; only MessagePump dispatches D-Bus.
+class MutterProductionObservation
+{
+public:
+  using Clock = std::chrono::steady_clock;
+  using Time = Clock::time_point;
+  using Kind = PhysicalDisplayTransactionOutcomeKind;
+
+  MutterProductionObservation(MUTTER::PrivateBus bus,
+                              std::uint64_t lifetime,
+                              MUTTER::PeerCredentials peer,
+                              MUTTER::MutterPlaybackRouting& routing,
+                              bool enabled)
+    : m_lifetime(lifetime), m_routing(routing), m_enabled(enabled), m_association(lifetime),
+      m_discovery(std::move(bus), lifetime, lifetime, peer, false)
+  {
+    // The routing object has not been published to worker ingress yet.
+    m_routing.observationPending = enabled && !m_discovery.Invalid();
+  }
+
+  void SetSurface(std::uint64_t surface)
+  {
+    std::scoped_lock lock{m_mutex, m_routing.mutex};
+    if (m_association.Surface() != surface)
+    {
+      m_association.SetSurface(surface);
+      m_mode.reset();
+      m_routing.InvalidateObservation();
+    }
+  }
+
+  void ObserveOutput(std::uint32_t global, const std::string& connector,
+                     std::optional<PhysicalDisplayMode> mode)
+  {
+    std::scoped_lock lock{m_mutex, m_routing.mutex};
+    const auto before = ReadEvidence();
+    m_association.Observe(global, connector);
+    m_mode = m_association.Current() ? std::move(mode) : std::nullopt;
+    if (before != ReadEvidence())
+      m_routing.InvalidateObservation();
+  }
+
+  void RemoveOutput(std::uint32_t global)
+  {
+    std::scoped_lock lock{m_mutex, m_routing.mutex};
+    const auto before = ReadEvidence();
+    m_association.Remove(global);
+    if (!m_association.Current())
+      m_mode.reset();
+    if (before != ReadEvidence())
+      m_routing.InvalidateObservation();
+  }
+
+  void Pump(wl_display* display, bool kwinPresent)
+  {
+    PumpNative(display, kwinPresent);
+    std::scoped_lock lock{m_mutex, m_routing.mutex};
+    const auto evidence = ReadEvidence();
+    // A pending discovery/read has no application wake-port notification.
+    // Do not confuse absence of an admitted write with absence of owner work.
+    m_routing.observationPending =
+        m_enabled && !m_discovery.Invalid() &&
+        (!m_discovery.Ready() ||
+         (evidence && (!m_idleObservation || m_idleEvidence != evidence)));
+  }
+
+private:
+  void PumpNative(wl_display* display, bool kwinPresent)
+  {
+    // No setting callbacks while holding the publication/possible-send lock.
+    std::optional<QualifiedPhysicalDisplaySnapshot> policySnapshot;
+    {
+      std::lock_guard lock{m_routing.mutex};
+      policySnapshot = m_routing.snapshot;
+    }
+    const auto policy = m_enabled ? CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(
+                                      policySnapshot) : std::nullopt;
+    const auto revision = policy ? std::optional{policy->revision} : std::nullopt;
+    std::scoped_lock lock{m_mutex, m_routing.mutex};
+    const auto now = Clock::now();
+    if (now < m_nextPump && !kwinPresent && !m_routing.Outstanding())
+      return;
+    m_nextPump = now + std::chrono::milliseconds(10);
+    const auto peer = display && !wl_display_get_error(display)
+                          ? MUTTER::ReadWaylandPeer(wl_display_get_fd(display)) : std::nullopt;
+    m_discovery.ObserveEnvironment(m_lifetime, m_lifetime, peer, kwinPresent);
+    const auto evidence = ReadEvidence();
+
+    // Once native ownership is selected, loss of that authority must not
+    // fall through into legacy actuation or a different compositor backend.
+    if (m_enabled && m_discovery.Gate().Current() && !kwinPresent)
+      m_routing.selected = true;
+
+    if (m_routing.outcome && (m_routing.outcome->outcome == Kind::PREPARED ||
+                             m_routing.outcome->HasOutstandingNativeReconciliation()))
+    {
+      if (m_routing.outcome->outcome == Kind::UNRESOLVED_AFTER_SUBMISSION)
+      {
+        m_routing.InvalidateObservation();
+        return; // retain unresolved possible-send evidence; no speculative recovery
+      }
+      ProgressNative(now, revision, evidence);
+      return;
+    }
+
+    m_discovery.Pump(now);
+    if (m_enabled && m_discovery.Gate().Current() && !kwinPresent)
+      m_routing.selected = true;
+    if (m_routing.releaseSession)
+    {
+      if (m_routing.releaseFailed)
+        return;
+      if (m_discovery.ReleaseBaseline(m_routing.releaseSession->value))
+        m_routing.releaseSession.reset();
+      else
+      {
+        m_routing.releaseFailed = true;
+        m_routing.InvalidateObservation();
+        return;
+      }
+    }
+    if (m_discovery.Invalid())
+    {
+      m_publisher.Invalidate();
+      m_pendingEvidence.reset();
+      m_idleObservation.reset();
+      m_routing.InvalidateObservation();
+      if (m_routing.outcome && m_routing.outcome->outcome == Kind::PENDING_ADMISSION)
+        m_routing.FinishBeforeSubmission(Kind::FAILED_BEFORE_SUBMISSION);
+      if (!m_reportedUnavailable)
+      {
+        m_reportedUnavailable = true;
+        CLog::Log(LOGDEBUG, "MUTTER-DISPLAY observation=UNAVAILABLE");
+      }
+      return;
+    }
+
+    if (!evidence)
+    {
+      m_publisher.Invalidate();
+      m_idleObservation.reset();
+      m_routing.InvalidateObservation();
+    }
+    if (m_idleObservation && (m_idleObservation->monitorRevision != m_discovery.MonitorRevision() ||
+                            m_idleObservation->permissionRevision != m_discovery.PermissionRevision()))
+    {
+      m_idleObservation.reset();
+      m_routing.InvalidateObservation();
+    }
+
+    if (m_routing.outcome && m_routing.outcome->outcome == Kind::PENDING_ADMISSION)
+    {
+      BeginNative(now, revision, evidence);
+      return;
+    }
+
+    if (auto observation = m_discovery.TakeObservation())
+    {
+      const auto* transaction = m_discovery.Transaction();
+      const bool canSubmit = m_enabled && m_discovery.CanAuthorize() &&
+          (!transaction || transaction->State() == MUTTER::NativeTransactionState::IDLE);
+      // Exact evidence at read admission and completion, including native mode.
+      if (evidence && m_pendingEvidence == evidence &&
+          PublishObservation(observation->owner, observation->state, *evidence,
+                             observation->observedAt, canSubmit))
+      {
+        m_idleObservation = std::move(observation);
+        m_idleEvidence = evidence;
+        if (m_routing.selected)
+        {
+          m_routing.snapshot = m_publisher.Current();
+          m_routing.permitted = canSubmit;
+        }
+        const auto& current = *m_publisher.Current()->currentObservation;
+        const auto key = std::make_tuple(evidence->output.associationGeneration,
+                                         current.currentNativeModeIdentity->value,
+                                         current.colour.nativeMode->identity.value,
+                                         m_discovery.Allowed());
+        if (m_lastReport != key)
+        {
+          m_lastReport = key;
+          CLog::Log(LOGDEBUG,
+                    "MUTTER-DISPLAY observation=ASSOCIATED connector={} mode={} "
+                    "nativeColour={} permission={} nativeAdaptation={}",
+                    evidence->output.connector, std::get<1>(key), std::get<2>(key),
+                    std::get<3>(key), m_enabled);
+        }
+      }
+      else
+      {
+        m_idleObservation.reset();
+        m_routing.InvalidateObservation();
+      }
+      m_pendingEvidence.reset();
+      m_nextRead = now + std::chrono::milliseconds(250);
+      return; // give the policy owner an admission opportunity before replacing this read
+    }
+
+    if (evidence && now >= m_nextRead && m_discovery.RequestSnapshot())
+    {
+      m_pendingEvidence = evidence;
+      m_idleObservation.reset();
+      m_routing.permitted = false;
+      m_nextRead = now + std::chrono::milliseconds(250);
+    }
+  }
+
+private:
+  struct Evidence
+  {
+    MUTTER::WaylandOutputEvidence output;
+    std::uint64_t surface;
+    PhysicalDisplayMode mode;
+    bool operator==(const Evidence&) const = default;
+  };
+
+  // Caller holds both the evidence and routing locks. Keeping them through
+  // ProgressTransaction's nonblocking possible-send boundary closes the client
+  // race with both worker authorization and Wayland association invalidation.
+  std::optional<Evidence> ReadEvidence() const
+  {
+    if (!m_association.Current() || !m_mode)
+      return std::nullopt;
+    return Evidence{*m_association.Current(), m_association.Surface(), *m_mode};
+  }
+
+  static bool SameAssociation(const Evidence& a, const Evidence& b)
+  {
+    return a.output == b.output && a.surface == b.surface;
+  }
+
+  bool PublishObservation(const MUTTER::NativeOwnerIdentity& owner,
+                          const MUTTER::Snapshot& state,
+                          const Evidence& evidence, Time observedAt, bool permitted)
+  {
+    const auto associated = MUTTER::AssociateMonitor(m_discovery.Gate(), owner, evidence.output,
+                                                     state);
+    if (!associated)
+      return false;
+    const auto monitor = std::find_if(state.monitors.begin(), state.monitors.end(),
+        [&](const MUTTER::Monitor& m) { return m.identity == associated->monitor; });
+    if (monitor == state.monitors.end())
+      return false;
+    const auto mode = std::find_if(monitor->modes.begin(), monitor->modes.end(),
+        [](const MUTTER::Mode& m) { return m.current; });
+    if (mode == monitor->modes.end() || !MUTTER::PositiveFinite(mode->refreshHz) ||
+        mode->refreshHz * 1000.0 > std::numeric_limits<std::int32_t>::max())
+      return false;
+    // Mutter truncates the wl_output milli-Hz value and the shared policy
+    // rounds the native double. Require agreement within that exact conversion.
+    const auto difference = std::llround(mode->refreshHz * 1000.0) -
+                            evidence.mode.refreshMilliHz;
+    if (CSizeInt{mode->width, mode->height} != evidence.mode.pixelExtent ||
+        difference < -1 || difference > 1)
+      return false;
+    if (!m_sdrEvidence || !SameAssociation(*m_sdrEvidence, evidence))
+      m_sdrPreference.reset();
+    if (monitor->colorMode && (*monitor->colorMode == 0 || *monitor->colorMode == 2))
+    {
+      m_sdrPreference = static_cast<MUTTER::NativeColorMode>(*monitor->colorMode);
+      m_sdrEvidence = evidence;
+    }
+    if (m_sdrPreference && !MUTTER::SupportsColor(*monitor, *m_sdrPreference))
+      m_sdrPreference.reset();
+    return m_publisher.Publish(m_discovery.Gate(), owner, evidence.output, evidence.surface,
+                               state, observedAt, permitted, m_sdrPreference);
+  }
+
+  void BeginNative(Time now, std::optional<DisplayAdaptationPolicyRevision> revision,
+                   const std::optional<Evidence>& evidence)
+  {
+    if (!m_routing.Authorized(now, revision))
+    {
+      m_routing.FinishBeforeSubmission(m_routing.intent->IsExpired(now)
+          ? Kind::EXPIRED_BEFORE_SUBMISSION : Kind::SUPERSEDED_BEFORE_SUBMISSION);
+      return;
+    }
+    if (!evidence || evidence != m_idleEvidence || !m_idleObservation ||
+        !m_routing.snapshot || m_routing.admitted != m_routing.snapshot->currentObservation ||
+        !m_discovery.CanAuthorize() || !m_discovery.Gate().Current())
+    {
+      m_routing.FinishBeforeSubmission(Kind::FAILED_BEFORE_SUBMISSION);
+      return;
+    }
+    auto admission = m_publisher.Project(*m_routing.intent, now, m_discovery.Gate(), true,
+                                         m_discovery.Transaction());
+    if (!admission || admission->observed != m_idleObservation->state ||
+        !m_routing.Prepare({"mutter-display-config", m_idleObservation->owner.uniqueBusOwner},
+                           m_lifetime))
+    {
+      m_routing.FinishBeforeSubmission(Kind::REJECTED);
+      return;
+    }
+    const bool restore = m_routing.intent->purpose == DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
+    const bool began = restore ? m_discovery.BeginRestoration(admission->displaySession.value,
+                                                            *m_idleObservation, now)
+                               : m_discovery.BeginTransaction(admission->displaySession.value,
+                                    std::move(admission->request), *m_idleObservation, now);
+    m_admissionEvidence = evidence;
+    m_idleObservation.reset();
+    m_routing.permitted = false;
+    m_verifyDeadline = {};
+    m_verifyReadEvidence.reset();
+    if (!began)
+      m_routing.FinishBeforeSubmission(Kind::FAILED_BEFORE_SUBMISSION);
+  }
+
+  void ProgressNative(Time now, std::optional<DisplayAdaptationPolicyRevision> revision,
+                      const std::optional<Evidence>& evidence)
+  {
+    using State = MUTTER::NativeTransactionState;
+    using Result = MUTTER::NativeTransactionResult;
+    m_discovery.ProgressTransaction(now, m_routing.Authorized(now, revision) &&
+                                         evidence && evidence == m_admissionEvidence);
+    const auto* transaction = m_discovery.Transaction();
+    if (!transaction)
+    {
+      m_routing.FinishBeforeSubmission(Kind::FAILED_BEFORE_SUBMISSION);
+      return;
+    }
+    if (transaction->MayHaveUnverifiedMutation() || transaction->Result() == Result::VERIFIED ||
+        transaction->Result() == Result::APPLY_DENIED)
+      m_routing.Submitted();
+    if (transaction->State() == State::PENDING)
+      return;
+    if (transaction->Result() == Result::APPLY_DENIED)
+    {
+      // The server rejected before mutation. Do not manufacture an unchanged
+      // physical witness from the reply: independently read and reconcile it.
+      if (m_verifyDeadline == Time{})
+        m_verifyDeadline = now + std::chrono::seconds(5);
+      const auto resolve = [&](std::optional<PhysicalDisplayModeObservation> observation) {
+        if (!m_routing.ResolveDenied(transaction->DeniedAt(), std::move(observation)))
+          m_routing.Unresolved();
+        m_routing.InvalidateObservation();
+        m_verifyReadEvidence.reset();
+        m_nextRead = now;
+      };
+      if (!evidence || !m_admissionEvidence || !SameAssociation(*evidence, *m_admissionEvidence) ||
+          !transaction->DeniedBaseline() || m_discovery.Invalid() || now >= m_verifyDeadline)
+      {
+        resolve(std::nullopt);
+        return;
+      }
+      if (auto observation = m_discovery.TakeObservation())
+      {
+        // Never rebase native restoration ownership on a different serial or
+        // an externally changed layout. Without the exact full native baseline,
+        // report a terminal denial with unattributed physical effect.
+        if (observation->owner != transaction->Identity() ||
+            observation->state != *transaction->DeniedBaseline())
+        {
+          resolve(std::nullopt);
+          return;
+        }
+        if (m_verifyReadEvidence == evidence && observation->observedAt > transaction->DeniedAt() &&
+            PublishObservation(observation->owner, observation->state, *evidence,
+                               observation->observedAt, false))
+        {
+          resolve(m_publisher.Current()->currentObservation);
+          return;
+        }
+        m_verifyReadEvidence.reset();
+      }
+      if (m_discovery.RequestSnapshot())
+        m_verifyReadEvidence = evidence;
+      return;
+    }
+    if (transaction->Result() == Result::VERIFIED)
+    {
+      if (m_verifyDeadline == Time{})
+        m_verifyDeadline = now + std::chrono::seconds(5);
+      if (!evidence || !m_admissionEvidence || !SameAssociation(*evidence, *m_admissionEvidence) ||
+          !transaction->CompletedSnapshot() || m_discovery.Invalid() || now >= m_verifyDeadline)
+      {
+        m_routing.Unresolved();
+        m_routing.InvalidateObservation();
+        return;
+      }
+      // The native owner's correlated post-apply read proves its own mutation.
+      // Obtain a second, revision-qualified idle read before publishing shared
+      // physical success: monitor events may have overtaken the native reply,
+      // or Wayland's mode publication may not have arrived yet.
+      if (auto observation = m_discovery.TakeObservation())
+      {
+        const bool exact = observation->owner == transaction->Identity() &&
+                           observation->state == *transaction->CompletedSnapshot();
+        if (!exact)
+        {
+          m_routing.Unresolved();
+          m_routing.InvalidateObservation();
+          return;
+        }
+        if (m_verifyReadEvidence == evidence &&
+            PublishObservation(observation->owner, observation->state, *evidence,
+                               observation->observedAt, false) &&
+            m_routing.Verified(*m_publisher.Current()->currentObservation))
+        {
+          m_routing.snapshot = m_publisher.Current();
+          m_routing.permitted = false;
+          m_nextRead = now;
+          m_verifyReadEvidence.reset();
+          return;
+        }
+        m_verifyReadEvidence.reset();
+      }
+      if (m_discovery.RequestSnapshot())
+        m_verifyReadEvidence = evidence;
+      return;
+    }
+    if (transaction->MayHaveUnverifiedMutation() ||
+        m_routing.outcome->HasOutstandingNativeReconciliation())
+    {
+      m_routing.Unresolved();
+      m_routing.InvalidateObservation();
+      return;
+    }
+    m_routing.FinishBeforeSubmission(transaction->Result() == Result::REVOKED
+        ? (m_routing.intent->IsExpired(now) ? Kind::EXPIRED_BEFORE_SUBMISSION
+                                           : Kind::SUPERSEDED_BEFORE_SUBMISSION)
+        : Kind::FAILED_BEFORE_SUBMISSION);
+    m_routing.InvalidateObservation();
+    m_nextRead = now;
+  }
+
+  const std::uint64_t m_lifetime;
+  MUTTER::MutterPlaybackRouting& m_routing;
+  const bool m_enabled;
+  std::mutex m_mutex;
+  MUTTER::WaylandOutputAssociationTracker m_association;
+  std::optional<PhysicalDisplayMode> m_mode;
+  MUTTER::MutterDisplayConfigDiscovery m_discovery;
+  MUTTER::MutterSharedDisplaySnapshot m_publisher;
+  std::optional<Evidence> m_pendingEvidence, m_idleEvidence, m_admissionEvidence, m_sdrEvidence;
+  std::optional<Evidence> m_verifyReadEvidence;
+  std::optional<MUTTER::MutterDisplayConfigDiscovery::Observation> m_idleObservation;
+  std::optional<MUTTER::NativeColorMode> m_sdrPreference;
+  std::optional<std::tuple<std::uint64_t, std::string, std::string, bool>> m_lastReport;
+  Time m_nextPump{}, m_nextRead{}, m_verifyDeadline{};
+  bool m_reportedUnavailable{};
+};
+} // namespace KODI::WINDOWING::WAYLAND
+#endif
+
 CWinSystemWayland::CWinSystemWayland()
 : CWinSystemBase{}, m_protocol{"WinSystemWaylandInternal"}
 {
@@ -250,6 +704,33 @@ bool CWinSystemWayland::InitWindowSystem()
   }
 
 
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  // Native mutation remains explicitly opt-in until joined production qualification.
+  // Never connect to the bus for either path on a qualified KWin session.
+  const char* mutterProbe = std::getenv("KODI_MUTTER_READ_ONLY_PROBE");
+  const char* mutterNative = std::getenv("KODI_MUTTER_NATIVE_ADAPTATION");
+  const bool mutterEnabled = mutterNative && std::string_view(mutterNative) == "1";
+  if ((mutterEnabled || (mutterProbe && std::string_view(mutterProbe) == "1")) &&
+      !m_kwinNativeConfigurationOwner)
+  {
+    auto* display = reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr());
+    const auto peer = MUTTER::ReadWaylandPeer(wl_display_get_fd(display));
+    if (peer)
+    {
+      // Connection registration can block: do this only during initialization,
+      // not from the playback/render owner pump. No service autostart is used.
+      MUTTER::PrivateBus bus(dbus_bus_get_private(DBUS_BUS_SESSION, nullptr));
+      if (bus)
+      {
+        m_mutterObservation = std::make_unique<MutterProductionObservation>(
+            std::move(bus), NextKWinDisplayAdapterLifetime(), *peer,
+            m_mutterRouting, mutterEnabled);
+        m_mutterRouting.requested.store(mutterEnabled, std::memory_order_release);
+      }
+    }
+  }
+#endif
+
   // Optional native-Gamescope report only for Kodi's Vulkan window system.
   // OpenGL/other windowing paths retain their original discovery and roundtrips.
   if (GetName() == "wayland-vulkan")
@@ -316,6 +797,16 @@ bool CWinSystemWayland::InitWindowSystem()
 
 bool CWinSystemWayland::DestroyWindowSystem()
 {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  {
+    std::lock_guard lock{m_mutterRouting.mutex};
+    if (m_mutterRouting.Outstanding())
+    {
+      CLog::Log(LOGERROR, "MUTTER-DISPLAY destruction=FAILED outstanding native work");
+      return false;
+    }
+  }
+#endif
   // DestroyWindow closes output admission and waits for every exact physical
   // preparation/retirement obligation before the color manager, surface, or
   // Wayland connection can be destroyed. A failed close is a terminal
@@ -329,6 +820,13 @@ bool CWinSystemWayland::DestroyWindowSystem()
   if (m_systemNeutralOutputCompletionLedger)
     m_systemNeutralOutputCompletionLedger->CancelPending();
   SetSystemNeutralOutputCompletionLedger({});
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  m_mutterObservation.reset();
+  {
+    std::lock_guard lock{m_mutterRouting.mutex};
+    m_mutterRouting.Reset();
+  }
+#endif
   // Destroy our optional v2 proxy before its borrowed wl_display is disconnected.
   m_gamescopeHdrControl.reset();
 
@@ -477,6 +975,10 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
   }
   m_presentationSurfaceIdentity =
       PresentationSurfaceIdentity{++m_nextPresentationSurfaceGeneration};
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  if (m_mutterObservation)
+    m_mutterObservation->SetSurface(m_presentationSurfaceIdentity->generation);
+#endif
   m_surface.on_enter() = [this](const wayland::output_t& wloutput) {
     if (auto output = FindOutputByWaylandOutput(wloutput))
     {
@@ -745,6 +1247,10 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   m_fractionalScale = wayland::fractional_scale_v1_t();
   m_surface = wayland::surface_t();
   m_presentationSurfaceIdentity.reset();
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  if (m_mutterObservation)
+    m_mutterObservation->SetSurface(0);
+#endif
   m_gamescopeVirtualOutputAssociation.Revoke();
   m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
   m_windowDecorator.reset();
@@ -3620,6 +4126,10 @@ void CWinSystemWayland::UpdateDisplayOutputAuthority()
     }
     m_displayOutputAuthorityState = selection.state;
     m_displayOutputSnapshot.reset();
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterObservation)
+      m_mutterObservation->ObserveOutput(0, {}, std::nullopt);
+#endif
     {
       std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
       m_gamescopeSelectedGlobal = 0;
@@ -3629,6 +4139,19 @@ void CWinSystemWayland::UpdateDisplayOutputAuthority()
   }
 
   auto nextSnapshot = BuildDisplayOutputSnapshot(*selection.output);
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  if (m_mutterObservation)
+  {
+    const auto global = selection.output->GetGlobalName();
+    std::unique_lock lock(m_outputsMutex);
+    const auto found = m_outputs.find(global);
+    if (found != m_outputs.end() && found->second == selection.output)
+      m_mutterObservation->ObserveOutput(global, selection.output->GetName(),
+                                        nextSnapshot.currentMode);
+    else
+      m_mutterObservation->ObserveOutput(0, {}, std::nullopt);
+  }
+#endif
   if (!m_displayOutputSnapshot ||
       !SameDisplayOutputSnapshotPayload(*m_displayOutputSnapshot, nextSnapshot))
   {
@@ -3677,6 +4200,10 @@ void CWinSystemWayland::OnOutputRemoved(std::uint32_t name)
 
   if (removed)
   {
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+    if (m_mutterObservation)
+      m_mutterObservation->RemoveOutput(name);
+#endif
     {
       std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
       if (m_gamescopeSelectedGlobal == name)
@@ -4843,6 +5370,13 @@ bool CWinSystemWayland::MessagePump()
     m_kwinNativeOwnerLifetime = m_kwinDisplayAdapterLifetime;
     CLog::Log(LOGINFO, "KWOUTPUT-NATIVE-OWNER lifecycle=CREATED configuration=false submitted=false");
   }
+
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  if (m_mutterObservation)
+    m_mutterObservation->Pump(
+        m_connection ? reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr()) : nullptr,
+        m_kwinNativeConfigurationOwner != nullptr);
+#endif
 
   // Consume completed KWin evidence against the exact current surface/output
   // association. This is read-only and does not affect the existing resolution

@@ -349,6 +349,8 @@ KWinManualConfiguration(const KWinManualModeRequest& request)
 [[nodiscard]] inline bool IsKWinNativeIntentAdmissible(const PhysicalDisplayModeIntent& intent,
                                                        bool playbackColourPermitted = false)
 {
+  if (intent.configuration.requireNativeColourWitness || intent.configuration.nativeColourMode)
+    return false; // This adapter only implements independent HDR/WCG properties.
   return intent.IsValid() ||
          (intent.IsConfigurationValid() && !intent.configuration.IsLegacyModeOnly() &&
           (intent.origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL ||

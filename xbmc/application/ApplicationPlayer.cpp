@@ -622,6 +622,7 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
       m_originalPhysicalBaseline.reset();
       m_lastKodiVerifiedMode.reset();
       m_hasKodiOwnedModeChange = false;
+      winSystem->ReleasePlaybackDisplaySession(m_displaySessionIdentity);
       m_displaySessionIdentity = {};
     }
     return;
@@ -697,6 +698,7 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     intent.origin = DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION;
     intent.purpose = DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
     intent.session = m_displaySessionIdentity;
+    intent.displaySession = m_displaySessionIdentity;
     intent.output = snapshot->inventory.association;
     intent.target = *assessment.target;
     intent.configuration = assessment.configuration;
@@ -769,6 +771,7 @@ finish_display_session:
     m_originalPhysicalBaseline.reset();
     m_lastKodiVerifiedMode.reset();
     m_hasKodiOwnedModeChange = false;
+    winSystem->ReleasePlaybackDisplaySession(m_displaySessionIdentity);
     m_displaySessionIdentity = {};
     m_externalOwnershipSuperseded = false;
   }
@@ -1005,6 +1008,7 @@ finish_display_session:
   intent.origin = DisplayModeRequestOrigin::PLAYBACK_POLICY;
   intent.purpose = DisplayModeRequestPurpose::PLAYBACK_ADAPTATION;
   intent.session = evidence.session;
+  intent.displaySession = m_displaySessionIdentity;
   intent.output = snapshot->inventory.association;
   intent.target = selectedMode;
   intent.configuration = *configuration;

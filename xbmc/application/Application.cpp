@@ -1709,12 +1709,14 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
             ? static_cast<float>(CServiceBroker::GetWinSystem()->IdlePresentReleaseDelayNs()) /
                   1'000'000.0f
             : 0.0f;
-    const float remainingMs =
+    float remainingMs =
         frameCallbackPending
             ? deadlineMs
             : std::min(deadlineMs, idleAwaitingOutput    ? IDLE_OUTPUT_POLL_MS
                                    : idleAwaitingRelease ? releaseMs
                                                          : idleFeedbackBoundMs);
+    if (CServiceBroker::GetWinSystem()->RequiresDisplayAdaptationPoll())
+      remainingMs = std::min(remainingMs, 10.0f);
     const uint64_t waitStartNs =
         KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     if (waitStartNs != 0)
@@ -3357,7 +3359,9 @@ bool CApplication::DrainPlaybackDisplayAdaptationForShutdown()
       return false;
     }
 
-    const auto remaining = deadline - now;
+    auto remaining = deadline - now;
+    if (winSystem && winSystem->RequiresDisplayAdaptationPoll())
+      remaining = std::min(remaining, std::chrono::steady_clock::duration{10ms});
     const auto wake = m_pMsgHandling->WorkAvailable().WaitForChangeForDetailed(
         wakeGeneration, remaining);
     if (wake.closedAtReturn)

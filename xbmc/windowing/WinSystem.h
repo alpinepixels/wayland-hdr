@@ -210,6 +210,15 @@ public:
     return std::nullopt;
   }
 
+  //! Explicit end of a playback display session with no remaining restoration obligation.
+  virtual void ReleasePlaybackDisplaySession(KODI::WINDOWING::PlaybackSessionIdentity session)
+  {
+    static_cast<void>(session);
+  }
+
+  //! Only a backend with owner-polled native work needs a bounded application wait.
+  [[nodiscard]] virtual bool RequiresDisplayAdaptationPoll() const { return false; }
+
   //! Called on the application owner thread after asynchronous output preparation becomes READY.
   //! Backends without owner-thread output progression intentionally do nothing.
   virtual void OnOutputPreparationReady() noexcept {}
