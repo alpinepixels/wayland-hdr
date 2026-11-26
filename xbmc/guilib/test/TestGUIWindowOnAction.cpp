@@ -16,6 +16,7 @@
 #include "guilib/GUIControlGroup.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIFont.h"
+#include "guilib/IDirtyRegionSolver.h"
 #include "guilib/IWindowManagerCallback.h"
 #include "GUIInfoManager.h"
 #include "guilib/GUIWindow.h"
@@ -49,6 +50,8 @@ constexpr int DEFAULT_CONTROL_ID = 5003;
 class CTestRenderSystem : public CRenderSystemBase
 {
 public:
+  RenderBackend backend{RenderBackend::UNKNOWN};
+  RenderBackend GetRenderBackend() const override { return backend; }
   bool InitRenderSystem() override { return true; }
   bool DestroyRenderSystem() override { return true; }
   bool ResetRenderSystem(int width, int height) override { return true; }
@@ -1338,6 +1341,124 @@ TEST(TestGUIWindowTransition, ProcessingSnapshotSurvivesDialogReplacement)
 
   manager.Process(6);
   EXPECT_EQ(replacementCalls, 2u);
+}
+
+TEST(TestGUIWindowTransition, QualifiedGuiDepthIsPreparedOnlyForActualRendering)
+{
+  class CDepthWinSystem : public CTestWinSystem
+  {
+  public:
+    CDepthWinSystem()
+    {
+      static_cast<CTestRenderSystem*>(GetRenderSystem())->backend = RenderBackend::VULKAN;
+    }
+    const std::string GetName() override { return "wayland-vulkan"; }
+    int GetBufferAge() override { return bufferAge; }
+    int bufferAge{1};
+  };
+
+  class CDepthWindow : public CTestAnimatedWindow
+  {
+  public:
+    CDepthWindow() : CTestAnimatedWindow(WINDOW_HOME, true) {}
+    void AssignDepth() override
+    {
+      ++assignments;
+      layer = CServiceBroker::GetWinSystem()->GetGfxContext().GetDepth();
+    }
+    void ClearBackground() override {}
+    void DoRender() override
+    {
+      ++draws;
+      normalized = CServiceBroker::GetWinSystem()->GetGfxContext().GetNormalizedDepth(layer);
+    }
+    unsigned int assignments{0};
+    unsigned int draws{0};
+    uint32_t layer{0};
+    float normalized{0.0f};
+  };
+
+  CDepthWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  settings->m_guiSmartRedraw = false;
+  settings->m_guiVisualizeDirtyRegions = false;
+  settings->m_guiFrontToBackRendering = false;
+  settings->m_guiAlgorithmDirtyRegions = DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE;
+
+  struct CRegisteredWindowCleanup
+  {
+    CGUIWindowManager& manager;
+    ~CRegisteredWindowCleanup()
+    {
+      if (manager.GetWindow(WINDOW_HOME))
+        manager.Remove(WINDOW_HOME);
+    }
+  } cleanup{manager};
+
+  auto* window = new CDepthWindow();
+  ASSERT_TRUE(manager.Add(window));
+  manager.ActivateWindow(WINDOW_HOME);
+  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
+
+  manager.Process(1);
+  ASSERT_TRUE(window->HasProcessed());
+  ASSERT_TRUE(window->CanRetainGuiOnlyControl());
+  // Ignore any eager work during initial invalidation. Every subsequent
+  // qualified Process pass must leave the assignment count unchanged.
+  const auto initial = window->assignments;
+  manager.Process(2);
+  manager.Process(3);
+  manager.Process(4);
+  EXPECT_EQ(window->assignments, initial);
+
+  // No tracker solver is installed in this fixture, so positive buffer age
+  // and on-change rendering must produce no actual pass.
+  EXPECT_FALSE(manager.Render());
+  EXPECT_EQ(window->assignments, initial);
+  EXPECT_EQ(window->draws, 0u);
+
+  // Force reconstruction without another Process. Depth must be prepared
+  // from a fresh range before the actual draw.
+  winSystem.bufferAge = 0;
+  ASSERT_TRUE(manager.Render());
+  EXPECT_EQ(window->assignments, initial + 1);
+  EXPECT_EQ(window->draws, 1u);
+  EXPECT_EQ(window->layer, 2u);
+  EXPECT_FLOAT_EQ(window->normalized, 0.0f);
+  manager.AfterRender();
+
+  manager.Process(5);
+  manager.Process(6);
+  EXPECT_EQ(window->assignments, initial + 1);
+  ASSERT_TRUE(manager.Render());
+  EXPECT_EQ(window->assignments, initial + 2);
+  EXPECT_EQ(window->draws, 2u);
+  EXPECT_EQ(window->layer, 2u);
+  EXPECT_FLOAT_EQ(window->normalized, 0.0f);
+  manager.AfterRender();
+
+  // Unknown/custom window semantics and non-Vulkan backends retain the
+  // eager lifecycle. Transitioning away from deferral resets its depth range.
+  window->SetCustom(true);
+  manager.Process(7);
+  EXPECT_EQ(window->assignments, initial + 3);
+  EXPECT_EQ(window->layer, 2u);
+  ASSERT_TRUE(manager.Render());
+  EXPECT_EQ(window->assignments, initial + 3);
+  manager.AfterRender();
+  window->SetCustom(false);
+  static_cast<CTestRenderSystem*>(winSystem.GetRenderSystem())->backend = RenderBackend::OPENGL;
+  manager.Process(8);
+  EXPECT_EQ(window->assignments, initial + 4);
+  ASSERT_TRUE(manager.Render());
+  EXPECT_EQ(window->assignments, initial + 4);
+  manager.AfterRender();
 }
 
 static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)

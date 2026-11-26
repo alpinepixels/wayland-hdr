@@ -1628,6 +1628,50 @@ bool CGUIWindowManager::HasStableVideoOsd() const
   return foundOsd || foundMediaInfo;
 }
 
+bool CGUIWindowManager::CanDeferRenderDepth(const CGUIWindow* window) const
+{
+  // Keep the existing processing lifecycle on other backends and special GUI
+  // paths. Some depth overrides (e.g. the PVR grid) also maintain resources.
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto* renderSystem = winSystem->GetRenderSystem();
+  if (!renderSystem || renderSystem->GetRenderBackend() != RenderBackend::VULKAN ||
+      winSystem->GetName() != "wayland-vulkan" ||
+      winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
+      IsNested() || m_waitingForWindowClose || !m_pendingWindowTransitions.empty() ||
+      CGUIControlProfiler::IsRunning())
+    return false;
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  if (settings->m_guiSmartRedraw || settings->m_guiVisualizeDirtyRegions || !window ||
+      window->IsCustom() || window->IsDialog() || !window->SupportsGuiOnlyRetention() ||
+      !window->HasProcessed())
+    return false;
+
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (dialog->IsDialogRunning())
+      return false;
+  }
+
+  // The ordinary control contract excludes independently rendered and
+  // unqualified controls, including the PVR grid and RSS reader.
+  return window->CanRetainGuiOnlyControl();
+}
+
+void CGUIWindowManager::AssignRenderDepth(CGUIWindow* window)
+{
+  if (window)
+    window->AssignDepth();
+
+  auto activeDialogs = m_activeDialogs;
+  stable_sort(activeDialogs.begin(), activeDialogs.end(), RenderOrderSortFunction);
+  for (const auto& dialog : activeDialogs)
+  {
+    if (dialog->IsDialogRunning())
+      dialog->AssignDepth();
+  }
+}
+
 void CGUIWindowManager::Process(unsigned int currentTime)
 {
   KODI::UTILS::FlightDiagnosticSpan processSpan(
@@ -1736,18 +1780,16 @@ void CGUIWindowManager::Process(unsigned int currentTime)
          inactiveDialogZeroContributionCalls, inactiveDialogContributingCalls,
          inactiveDialogDirtyRegions, 0, 0, 0, 0, 0, 0});
 
-  // assign depth values to all active controls
-  if (pWindow)
-    pWindow->AssignDepth();
-
-  auto activeDialogs = m_activeDialogs;
-  stable_sort(activeDialogs.begin(), activeDialogs.end(), RenderOrderSortFunction);
-
-  for (const auto& window : activeDialogs)
+  // Processing and reconstruction need not run at the same frequency.
+  // Keep the original eager path for anything outside the qualified contract.
+  const bool deferDepth = pWindow == GetWindow(GetActiveWindow()) && CanDeferRenderDepth(pWindow);
+  if (!deferDepth)
   {
-    if (window->IsDialogRunning())
-      window->AssignDepth();
+    if (m_renderDepthDeferred)
+      CServiceBroker::GetWinSystem()->GetGfxContext().ResetDepth();
+    AssignRenderDepth(pWindow);
   }
+  m_renderDepthDeferred = deferDepth;
 
   if (!m_dirtyregions.empty())
   {
@@ -1977,20 +2019,33 @@ bool CGUIWindowManager::Render()
   const bool previouslyUnrendered =
       m_unrenderedGuiChanges.exchange(false, std::memory_order_acq_rel);
   bool hasRendered = false;
+  const auto renderPreparedPass = [&]()
+  {
+    if (!hasRendered && m_renderDepthDeferred)
+    {
+      // Use the current window/dialog order and a fresh depth range. A retained
+      // or refused pass must not consume layers for a future reconstruction.
+      auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
+      std::unique_lock depthLock(context);
+      context.ResetDepth();
+      AssignRenderDepth(GetWindow(GetActiveWindow()));
+    }
+    RenderPass();
+  };
   // If we visualize the regions we will always render the entire viewport
   // If the buffer age is zero, the current content is undefined and has to be rendered
   if (visualizeDirtyRegions || bufferAge == 0 ||
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions ==
           DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS)
   {
-    RenderPass();
+    renderPreparedPass();
     hasRendered = true;
   }
   else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions == DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE)
   {
     if (!dirtyRegions.empty())
     {
-      RenderPass();
+      renderPreparedPass();
       hasRendered = true;
     }
   }
@@ -2005,7 +2060,7 @@ bool CGUIWindowManager::Render()
         CServiceBroker::GetWinSystem()->SetDirtyRegions(dirtyRegions);
 
       CServiceBroker::GetWinSystem()->GetGfxContext().SetScissors(i);
-      RenderPass();
+      renderPreparedPass();
       hasRendered = true;
     }
     CServiceBroker::GetWinSystem()->GetGfxContext().ResetScissors();
@@ -2243,6 +2298,7 @@ void CGUIWindowManager::DeInitialize()
   m_pendingWindowTransitions.clear();
   m_waitingForWindowClose = false;
   m_dispatchingWindowTransition = false;
+  m_renderDepthDeferred = false;
 
   m_initialized = false;
 }

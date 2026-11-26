@@ -274,6 +274,8 @@ public:
   void DumpTextureUse();
 #endif
 private:
+  bool CanDeferRenderDepth(const CGUIWindow* window) const;
+  void AssignRenderDepth(CGUIWindow* window);
   void RenderPass() const;
   /*! \brief Render in one back to front pass.
    */
@@ -358,6 +360,9 @@ private:
   mutable bool m_touchGestureActive{false};
   mutable bool m_inhibitTouchGestureEvents{false};
 
+  // Owner-thread state: the last Process pass deferred depth preparation.
+  // A render-only pass must also prepare fresh depth when this is set.
+  bool m_renderDepthDeferred{false};
   CDirtyRegionList m_dirtyregions;
   std::atomic_bool m_unrenderedGuiChanges{true};
   CDirtyRegionTracker m_tracker;
