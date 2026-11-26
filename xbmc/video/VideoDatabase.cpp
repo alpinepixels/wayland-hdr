@@ -90,8 +90,9 @@ using namespace std::chrono_literals;
 
 namespace
 {
-// 1: peak-detection preference. 2: debanding preference.
-constexpr int DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION{2};
+// The version records incompatible layout changes only. Additive, defaulted columns (deband) are
+// detected by presence instead, so older builds sharing the same profile keep opening it.
+constexpr int DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION{1};
 constexpr std::string_view DOWNSTREAM_SCHEMA_COMPONENT{"video_settings"};
 constexpr std::string_view DOWNSTREAM_SCHEMA_TABLE{"kodi_wayland_hdr_schema"};
 constexpr std::string_view DOWNSTREAM_VIDEO_SETTINGS_TABLE{"kodi_wayland_hdr_video_settings"};
@@ -208,10 +209,10 @@ bool CVideoDatabase::EnsureDownstreamVideoSettingsSchema()
             DOWNSTREAM_VIDEO_SETTINGS_TABLE));
       }
     }
-    if (schemaVersion < 2 &&
-        !HasColumn(*m_pDS, std::string{DOWNSTREAM_VIDEO_SETTINGS_TABLE}, "deband"))
+    if (!HasColumn(*m_pDS, std::string{DOWNSTREAM_VIDEO_SETTINGS_TABLE}, "deband"))
     {
-      // A table created by version 1 predates the debanding preference.
+      // An additive, defaulted column: version-1 readers and writers remain compatible with it,
+      // so it never raises the schema version.
       m_pDS->exec(StringUtils::Format(
           "ALTER TABLE {} ADD COLUMN deband INTEGER NOT NULL DEFAULT 0",
           DOWNSTREAM_VIDEO_SETTINGS_TABLE));

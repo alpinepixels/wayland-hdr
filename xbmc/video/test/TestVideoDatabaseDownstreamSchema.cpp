@@ -67,10 +67,10 @@ TEST_F(TestVideoDatabaseDownstreamSchema, FreshDatabaseKeepsOfficialSchemaLineag
   EXPECT_EQ(m_database.GetSingleValueInt(
                 "SELECT schemaVersion FROM kodi_wayland_hdr_schema "
                 "WHERE component='video_settings'"),
-            2);
+            1);
 }
 
-TEST_F(TestVideoDatabaseDownstreamSchema, VersionOneTableGainsDebandColumnAndKeepsValues)
+TEST_F(TestVideoDatabaseDownstreamSchema, VersionOneTableGainsDebandColumnWithoutRaisingTheVersion)
 {
   // Exactly what a version-1 build created.
   ASSERT_TRUE(m_database.ExecuteQuery(
@@ -99,7 +99,7 @@ TEST_F(TestVideoDatabaseDownstreamSchema, VersionOneTableGainsDebandColumnAndKee
   EXPECT_EQ(m_database.GetSingleValueInt(
                 "SELECT schemaVersion FROM kodi_wayland_hdr_schema "
                 "WHERE component='video_settings'"),
-            2);
+            1);
   // Idempotent: a second open neither fails nor adds the column again.
   EXPECT_TRUE(m_database.EnsureDownstreamVideoSettingsSchema());
 }
@@ -196,7 +196,7 @@ TEST_F(TestVideoDatabaseDownstreamSchema, NewerDownstreamSchemaFailsClosed)
       "CREATE TABLE kodi_wayland_hdr_schema "
       "(component VARCHAR(64) PRIMARY KEY, schemaVersion INTEGER NOT NULL)"));
   ASSERT_TRUE(m_database.ExecuteQuery(
-      "INSERT INTO kodi_wayland_hdr_schema VALUES ('video_settings', 3)"));
+      "INSERT INTO kodi_wayland_hdr_schema VALUES ('video_settings', 2)"));
 
   EXPECT_FALSE(m_database.EnsureDownstreamVideoSettingsSchema());
 }
