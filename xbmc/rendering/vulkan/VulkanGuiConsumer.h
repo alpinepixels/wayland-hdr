@@ -46,9 +46,9 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus BeginInitialMaterializationFrame(
       VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem&) noexcept;
-  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb) noexcept
+  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb, bool guiOnlyClearPolicy = false) noexcept
   {
-    return m_frame.RecordClear(argb);
+    return m_frame.RecordClear(argb, guiOnlyClearPolicy);
   }
   [[nodiscard]] bool HasRecordedClear() const noexcept { return m_frame.HasRecordedClear(); }
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;

@@ -1326,6 +1326,112 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       G5B2bGuiOnlyRetentionRequiresCompletedQualifiedClear)
+{
+  TEST::NativeGraphState state;
+  TEST::ScopedVulkanGuiTextureTestServices guiServices;
+
+  auto recipe = TEST::GuiOnlyRecipe();
+
+  recipe.guiDrawApi.clearAttachments =
+      +[](VkCommandBuffer, uint32_t, const VkClearAttachment*,
+          uint32_t, const VkClearRect*) {};
+
+  auto result = TEST::BuildGuiOnlyRuntime(state, 1, recipe);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  auto& bundle = *result.bundle;
+
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+
+  struct DetachHost
+  {
+    CRenderSystemVulkan& host;
+    ~DetachHost() { host.DetachRuntimeBundle(); }
+  } detach{renderSystem};
+
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(bundle.GuiGraph());
+
+  auto& bridge = bundle.GuiGraph()->Frame();
+  auto& pool = bundle.GuiGraph()->Targets();
+
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  ASSERT_TRUE(pool.CurrentContentIdentity());
+  EXPECT_FALSE(pool.HasQualifiedGuiOnlyContent());
+
+  static_cast<void>(bridge.ConsumeFullReconstructionRequest());
+
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(false, std::nullopt));
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+  EXPECT_TRUE(renderSystem.ConsumeGuiReconstructionRequest());
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.ClearBuffers(
+      static_cast<KODI::UTILS::COLOR::Color>(0xff000000)));
+
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+
+  CompleteTimeline(state);
+  ASSERT_EQ(bridge.Poll(), VulkanGuiConsumerStatus::RECORDED);
+
+  static_cast<void>(bridge.ConsumeFullReconstructionRequest());
+  static_cast<void>(renderSystem.ConsumeGuiReconstructionRequest());
+
+  ASSERT_TRUE(pool.HasQualifiedGuiOnlyContent());
+
+  const auto original = pool.CurrentContentIdentity();
+  ASSERT_TRUE(original);
+
+  EXPECT_TRUE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+  EXPECT_EQ(pool.CurrentContentIdentity(), original);
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
+
+  auto reader = bridge.AcquireCurrentLease();
+  ASSERT_TRUE(reader);
+  ASSERT_TRUE(reader->IsValid());
+
+  EXPECT_TRUE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+  ASSERT_EQ(pool.ReleaseUnconsumed(*reader),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.ClearBuffers(
+      static_cast<KODI::UTILS::COLOR::Color>(0xff000000)));
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+
+  // Change the participant mode before the submitted frame completes.
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(false, std::nullopt));
+
+  CompleteTimeline(state);
+  ASSERT_EQ(bridge.Poll(), VulkanGuiConsumerStatus::RECORDED);
+
+  static_cast<void>(bridge.ConsumeFullReconstructionRequest());
+  static_cast<void>(renderSystem.ConsumeGuiReconstructionRequest());
+
+  ASSERT_TRUE(pool.CurrentContentIdentity());
+  EXPECT_FALSE(pool.HasQualifiedGuiOnlyContent());
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+
+  ASSERT_TRUE(renderSystem.EndRender());
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, G5A1ObservationDoesNotCrossRuntimeInstances)
 {
   VulkanRuntimeBundle::NativeVideoAdmissionObservation admission;

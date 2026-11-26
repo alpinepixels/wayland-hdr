@@ -565,6 +565,12 @@ bool VulkanGuiTargetPool::HasCurrentContent() const noexcept
          VulkanGuiWorkingTargetContract::Matches(*slot.target);
 }
 
+bool VulkanGuiTargetPool::HasQualifiedGuiOnlyContent() const noexcept
+{
+  return !m_fullReconstructionRequest && HasCurrentContent() &&
+         m_slots[*m_currentContentSlot].guiOnlyClearPolicy;
+}
+
 std::optional<VulkanGuiCurrentContentIdentity>
 VulkanGuiTargetPool::CurrentContentIdentity() const noexcept
 {
@@ -851,6 +857,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
     }
     const uint64_t previousContentGeneration = slot.contentGeneration;
     slot.contentGeneration = m_nextContentGeneration++;
+    slot.guiOnlyClearPolicy = transaction.guiOnlyClearPolicy;
     slot.navigationMutationIdentity = transaction.navigationMutationIdentity;
     slot.inputIdentity = transaction.inputIdentity;
     slot.applicationIteration = transaction.applicationIteration;

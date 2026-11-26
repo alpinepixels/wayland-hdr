@@ -28,9 +28,9 @@ public:
   //! Returns NO_WORK when valid current content already exists.
   [[nodiscard]] VulkanGuiFrameStatus MaterializeInitialContent() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem& item) noexcept;
-  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb) noexcept
+  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb, bool guiOnlyClearPolicy = false) noexcept
   {
-    return m_consumer ? m_consumer->RecordClear(argb) : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+    return m_consumer ? m_consumer->RecordClear(argb, guiOnlyClearPolicy) : VulkanGuiFrameStatus::INVALID_EXECUTOR;
   }
   [[nodiscard]] bool HasRecordedClear() const noexcept
   {

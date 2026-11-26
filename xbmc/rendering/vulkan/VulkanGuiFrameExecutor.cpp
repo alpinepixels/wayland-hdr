@@ -164,6 +164,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
   m_pendingDependencyLeases.clear();
   m_geometryDrawCount = 0;
   m_clearRecorded = false;
+  m_guiOnlyClearPolicy = false;
   m_allowEmptyFrame = allowEmpty;
   const auto navigation = KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled()
                               ? KODI::UTILS::CurrentFlightGuiNavigationProvenance()
@@ -188,7 +189,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
   return VulkanGuiFrameStatus::SUCCESS;
 }
 
-VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordClear(uint32_t argb) noexcept
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordClear(
+    uint32_t argb, bool guiOnlyClearPolicy) noexcept
 {
   if (m_state != VulkanGuiFrameExecutorState::RECORDING || !m_target ||
       !m_recording.IsValid() || !m_target->Image() || !m_api.clearAttachments)
@@ -213,6 +215,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordClear(uint32_t argb) noexcept
   // clear/draw ordering without discarding the existing GUI target ownership.
   m_api.clearAttachments(m_recording.commandBuffer, 1, &attachment, 1, &rect);
   m_clearRecorded = true;
+  m_guiOnlyClearPolicy = guiOnlyClearPolicy;
   return VulkanGuiFrameStatus::SUCCESS;
 }
 
@@ -487,7 +490,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
                completionToken, m_navigationMutationIdentity, m_inputIdentity,
                m_applicationIteration, m_navigationCoalescedFromMutationIdentity,
                m_navigationCoalescedMutationCount, m_navigationEventWatermark,
-               m_watermarkInputIdentity, m_watermarkApplicationIteration};
+               m_watermarkInputIdentity, m_watermarkApplicationIteration,
+               m_guiOnlyClearPolicy};
   for (auto& arena : m_geometryArenas)
     arena->CommitSubmission(completionToken);
   transaction = m_pending;
@@ -530,6 +534,7 @@ bool VulkanGuiFrameExecutor::CancelFrame() noexcept
     arena->CancelUnsubmitted();
   m_geometryDrawCount = 0;
   m_clearRecorded = false;
+  m_guiOnlyClearPolicy = false;
   m_pending = {};
   m_contentValid = false;
   m_state = VulkanGuiFrameExecutorState::READY;

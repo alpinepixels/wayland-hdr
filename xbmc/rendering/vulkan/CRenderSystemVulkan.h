@@ -60,6 +60,7 @@ public:
   //! Observe reusable completed GUI content without acquiring ownership.
   //! Valid only within the current deferred GUI admission opportunity.
   [[nodiscard]] bool CanReuseCurrentGuiPublication() const noexcept;
+  [[nodiscard]] bool CanReuseCurrentGuiOnlyPublication() const noexcept;
   void SetGuiAdmissionDeferred(bool deferred) noexcept { m_guiAdmissionDeferred = deferred; }
   void PresentRender(bool rendered, bool videoLayer) override;
   void InvalidateColorBuffer() override;
@@ -104,6 +105,8 @@ public:
   [[nodiscard]] bool IsFrameOpen() const noexcept { return m_state.frameOpen; }
 
 private:
+  [[nodiscard]] bool CanReuseCurrentGuiPublicationForMode(
+      bool videoExpected) const noexcept;
   [[nodiscard]] bool FlushPendingGuiClear() noexcept;
   [[nodiscard]] bool ShouldSuppressGuiRendering() const noexcept;
   void SubmitGuiTextureDrawItem(const GUITextureDrawItem& item,

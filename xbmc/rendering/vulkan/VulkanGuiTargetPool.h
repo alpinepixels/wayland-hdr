@@ -226,6 +226,7 @@ public:
   // content while its slot is owned by GUI recording or an in-flight reader.
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentContentLease() noexcept;
   [[nodiscard]] bool HasCurrentContent() const noexcept;
+  [[nodiscard]] bool HasQualifiedGuiOnlyContent() const noexcept;
   [[nodiscard]] std::optional<VulkanGuiCurrentContentIdentity> CurrentContentIdentity() const noexcept;
   //! True while a valid completed image exists, including while leased to a consumer.
   [[nodiscard]] bool HasDefinedContent() const noexcept;
@@ -313,6 +314,7 @@ private:
     uint64_t guiSequence{};
     std::vector<ConsumerUse> consumers;
     bool contentValid{};
+    bool guiOnlyClearPolicy{};
     bool navigationSnapshotSelected{};
     std::unique_ptr<VulkanGuiPixelProbe> pixelProbe;
     std::optional<VulkanGuiPixelProbeSelection> pixelProbeSelection;
