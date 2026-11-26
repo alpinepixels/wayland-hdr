@@ -30,6 +30,15 @@ struct KWinManualModeRequest
   std::int32_t height{};
   std::int32_t refreshMilliHz{};
 
+  bool retainMode{};
+  std::optional<bool> hdr{};
+  std::optional<bool> wcg{};
+
+  [[nodiscard]] bool HasColourConfiguration() const noexcept
+  {
+    return retainMode || hdr.has_value() || wcg.has_value();
+  }
+
   bool operator==(const KWinManualModeRequest&) const = default;
 };
 
@@ -49,10 +58,18 @@ enum class KWinManualModeRequestStatus
   return value && std::string_view(value) == "QUALIFIED_MANUAL_REQUESTS";
 }
 
+//! Explicit qualification permission, independent of playback auto-adaptation.
+[[nodiscard]] inline bool KWinManualColourPermissionEnabled(
+    bool manualPermission, bool protocolSupported, const char* colourGate)
+{
+  return manualPermission && protocolSupported && colourGate &&
+         std::string_view(colourGate) == "QUALIFIED_MANUAL_COLOUR_REQUESTS";
+}
+
 [[nodiscard]] inline std::optional<KWinManualModeRequest> ParseKWinManualModeRequest(
     std::string_view line)
 {
-  std::array<std::string_view, 11> tokens{};
+  std::array<std::string_view, 14> tokens{};
   std::size_t count = 0;
   std::size_t cursor = 0;
   while (cursor < line.size())
@@ -91,7 +108,7 @@ enum class KWinManualModeRequestStatus
 
   std::uint64_t values[9]{};
   constexpr std::array<std::size_t, 9> numericTokenIndices{0, 1, 2, 3, 6, 7, 8, 9, 10};
-  bool numericValid = count == tokens.size();
+  bool numericValid = count == 11 || count == tokens.size();
   for (std::size_t i = 0; numericValid && i < numericTokenIndices.size(); ++i)
     numericValid = parseUnsigned(numericTokenIndices[i], values[i]);
   if (!numericValid || !identityTokenValid(tokens[4]) || !identityTokenValid(tokens[5]) ||
@@ -103,12 +120,30 @@ enum class KWinManualModeRequestStatus
       values[7] > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
       values[8] > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
     return std::nullopt;
-  return KWinManualModeRequest{values[0], values[1], static_cast<std::uint32_t>(values[2]),
+  KWinManualModeRequest result{values[0], values[1], static_cast<std::uint32_t>(values[2]),
                                values[3], std::string(tokens[4]), std::string(tokens[5]),
                                values[4], values[5],
                                static_cast<std::int32_t>(values[6]),
                                static_cast<std::int32_t>(values[7]),
                                static_cast<std::int32_t>(values[8])};
+  if (count == tokens.size())
+  {
+    if (tokens[11] != "retain" && tokens[11] != "select")
+      return std::nullopt;
+    result.retainMode = tokens[11] == "retain";
+    const auto parseColour = [](std::string_view token, std::optional<bool>& value) {
+      if (token == "keep")
+        return true;
+      if (token != "on" && token != "off")
+        return false;
+      value = token == "on";
+      return true;
+    };
+    if (!parseColour(tokens[12], result.hdr) || !parseColour(tokens[13], result.wcg) ||
+        (!result.hdr && !result.wcg))
+      return std::nullopt;
+  }
+  return result;
 }
 
 [[nodiscard]] inline bool KWinRequestSequenceIsNew(const KWinManualModeRequest& request,
@@ -118,10 +153,11 @@ enum class KWinManualModeRequestStatus
 }
 
 [[nodiscard]] inline bool KWinOutputCanBeChangedIndependently(
-    const KWinQualifiedPhysicalModeCatalogue& catalogue,
+    std::string_view uuid, std::uint64_t lifetime, bool replicationSourceKnown,
+    std::string_view replicationSourceUuid,
     const std::vector<KWinOutputDeviceEvidence>& devices)
 {
-  if (!catalogue.replicationSourceKnown || !catalogue.replicationSourceUuid.empty())
+  if (!replicationSourceKnown || !replicationSourceUuid.empty())
     return false;
 
   std::size_t selectedMatches = 0;
@@ -129,16 +165,25 @@ enum class KWinManualModeRequestStatus
   {
     if (!device.complete || !device.replicationSourceKnown)
       return false;
-    if (device.deviceLifetime == catalogue.deviceLifetime && device.uuid == catalogue.uuid)
+    if (device.deviceLifetime == lifetime && device.uuid == uuid)
     {
       ++selectedMatches;
       if (!device.replicationSourceUuid.empty())
         return false;
     }
-    else if (device.replicationSourceUuid == catalogue.uuid)
+    else if (device.replicationSourceUuid == uuid)
       return false;
   }
   return selectedMatches == 1;
+}
+
+[[nodiscard]] inline bool KWinOutputCanBeChangedIndependently(
+    const KWinQualifiedPhysicalModeCatalogue& catalogue,
+    const std::vector<KWinOutputDeviceEvidence>& devices)
+{
+  return KWinOutputCanBeChangedIndependently(catalogue.uuid, catalogue.deviceLifetime,
+                                             catalogue.replicationSourceKnown,
+                                             catalogue.replicationSourceUuid, devices);
 }
 
 [[nodiscard]] inline KWinManualModeRequestStatus ValidateKWinManualModeRequest(

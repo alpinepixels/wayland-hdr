@@ -1930,6 +1930,17 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
     outcome.request = m_kwinTransactionRequestIdentity;
     outcome.outcome = kind;
     outcome.transaction = m_kwinSharedTransactionIdentity;
+    if (m_kwinTransactionSharedIntent &&
+        !m_kwinTransactionSharedIntent->configuration.IsLegacyModeOnly())
+    {
+      if (!m_kwinTransactionBaseline)
+        return false;
+      outcome.configurationBaseline = BuildKWinConfigurationBaseline(
+          *m_kwinSharedTransactionIdentity, *m_kwinTransactionSharedIntent,
+          *m_kwinTransactionBaseline);
+      if (!outcome.configurationBaseline)
+        return false;
+    }
     outcome.nativeConfiguration = nativeState;
     outcome.verifiedPhysicalState = std::move(verified);
     outcome.resolutionEvidence = std::move(evidence);
@@ -2162,20 +2173,17 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                                                  ? m_kwinTransactionIntent->targetNativeModeIdentity
                                                  : 0) ||
               desired.presentationSurfaceGeneration != baseline.presentationSurfaceGeneration ||
-              desired.waylandOutputGlobal != baseline.waylandOutputGlobal;
+              desired.waylandOutputGlobal != baseline.waylandOutputGlobal ||
+              desired.HasColourConfiguration() ||
+              (m_kwinTransactionSharedIntent &&
+               !m_kwinTransactionSharedIntent->configuration.IsLegacyModeOnly());
         }
         else if (pendingRequest->intent)
         {
           const auto& desired = *pendingRequest->intent;
-          newerRequestSupersedes =
-              desired.target.nativeModeIdentity !=
-                  KWinNativeModeContractIdentity(
-                      baseline.identity.deviceLifetime,
-                      m_kwinTransactionIntent ? m_kwinTransactionIntent->targetNativeModeIdentity
-                                              : 0) ||
-              desired.output.presentationSurfaceIdentity.value !=
-                  std::to_string(baseline.presentationSurfaceGeneration) ||
-              desired.output.output.outputLifetime != baseline.identity.deviceLifetime;
+          newerRequestSupersedes = !m_kwinTransactionSharedIntent ||
+                                   !SameKWinDesiredConfiguration(
+                                       desired, *m_kwinTransactionSharedIntent);
         }
       }
       if (changedSurface || changedOutput || changedCatalogue || newerRequestSupersedes)
@@ -2227,6 +2235,9 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
         physical.height = exactDevice->height;
         physical.refreshMilliHz = exactDevice->refreshMilliHz;
         physical.hdr = exactDevice->hdrEnabled;
+        physical.hdrSupported = exactDevice->hdrSupported;
+        physical.wcgSupported = exactDevice->wcgSupported;
+        physical.wcgEnabled = exactDevice->wcgEnabled;
         physical.currentModeIdentity = exactDevice->currentModeIdentity;
         physical.observedAt = exactDevice->completedAt;
         const auto sharedPhysicalObservation =
@@ -2251,7 +2262,7 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                     "KWOUTPUT-MODE-TXN state=PHYSICAL_OBSERVATION transaction={} "
                     "verified={} phase={} uuid={} edid={} deviceLifetime={} deviceGeneration={} "
                     "surface={} outputGlobal={} catalogue={} mode={}x{}@{}mHz "
-                    "currentModeIdentity={} targetModeIdentity={} timedOut={} superseded={}",
+                    "currentModeIdentity={} targetModeIdentity={} timedOut={} superseded={} hdr={} wcg={}",
                     m_kwinTransactionToken, verified, static_cast<int>(owner.Phase()),
                     physical.identity.uuid, physical.identity.edidDigest,
                     physical.identity.deviceLifetime, physical.deviceGeneration,
@@ -2259,7 +2270,8 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                     physical.catalogueGeneration, physical.width, physical.height,
                     physical.refreshMilliHz, physical.currentModeIdentity,
                     m_kwinTransactionIntent ? m_kwinTransactionIntent->targetNativeModeIdentity : 0,
-                    owner.TimedOut(), owner.Superseded());
+                    owner.TimedOut(), owner.Superseded(), physical.hdr,
+                    physical.wcgEnabled ? static_cast<int>(*physical.wcgEnabled) : -1);
         }
       }
 
@@ -2278,6 +2290,14 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
               NativeConfigurationReleaseState::OWNED);
         }
       }
+      // Terminal callback plus a fresh exact completed batch (or a bounded explicit
+      // unknown-effect result) may resolve native ownership. A timeout alone cannot.
+      if (m_kwinTransactionIntent && m_kwinTransactionIntent->RequiresColourWitness())
+        (void)owner.ResolveColourTerminal(
+            m_kwinTransactionToken, now,
+            exactMatches == 1 && exactDevice && exactDevice->complete
+                ? std::optional{exactDevice->completedGeneration}
+                : std::nullopt);
     }
 
     const auto phaseAfter = owner.Phase();
@@ -2341,7 +2361,16 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
       }
       else if (phaseAfter == Phase::FAILED && m_kwinTransactionWasSubmitted)
       {
-        if (!m_kwinTransactionResolutionEvidence && m_kwinSharedTransactionIdentity)
+        if (!m_kwinTransactionResolutionEvidence && m_kwinSharedTransactionIdentity &&
+            m_kwinTransactionIntent && m_kwinTransactionIntent->RequiresColourWitness())
+        {
+          const auto terminal = owner.ColourTerminalResolution(m_kwinTransactionToken);
+          if (terminal && m_kwinTransactionSharedIntent && m_kwinTransactionBaseline)
+            m_kwinTransactionResolutionEvidence = BuildKWinColourTerminalResolutionEvidence(
+                *m_kwinSharedTransactionIdentity, *m_kwinTransactionSharedIntent,
+                *m_kwinTransactionBaseline, *terminal);
+        }
+        else if (!m_kwinTransactionResolutionEvidence && m_kwinSharedTransactionIdentity)
         {
           // FAILED can only be produced by the token-bound native `failed` callback or by
           // the exact post-ACK observation path above. The latter records its physical
@@ -2372,9 +2401,10 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
         // Keep the already published PREPARED/OWNED record until the owner's release succeeds.
         if (m_kwinTransactionWasSubmitted)
         {
-          (void)publishCurrentTransactionOutcome(*terminalOutcome,
-                                                 NativeConfigurationReleaseState::OWNED,
-                                                 verifiedObservation, resolutionEvidence);
+          if (!publishCurrentTransactionOutcome(*terminalOutcome,
+                                                NativeConfigurationReleaseState::OWNED,
+                                                verifiedObservation, resolutionEvidence))
+            return;
         }
         const bool released = owner.ReleaseConfiguration();
         const bool expectedPreSubmissionWait = !m_kwinTransactionWasSubmitted && !released;
@@ -2384,11 +2414,12 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                   m_kwinTransactionToken, static_cast<int>(phaseAfter), released);
         if (released)
         {
+          if (!publishCurrentTransactionOutcome(*terminalOutcome,
+                                                NativeConfigurationReleaseState::RELEASED,
+                                                verifiedObservation, resolutionEvidence))
+            return;
           (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(
               m_kwinTransactionRequestIdentity);
-          (void)publishCurrentTransactionOutcome(*terminalOutcome,
-                                                 NativeConfigurationReleaseState::RELEASED,
-                                                 verifiedObservation, resolutionEvidence);
           m_kwinTransactionBaseline.reset();
           m_kwinTransactionIntent.reset();
           m_kwinTransactionSharedIntent.reset();
@@ -2435,6 +2466,14 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                                      : KWinPlaybackModeRequestPermissionEnabled(
                                            nativeExecutionAvailable,
                                            getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+  const bool colourRequest = pendingRequest->manualIngress &&
+                             pendingRequest->manualIngress->HasColourConfiguration();
+  const auto colourPermission = [&] {
+    return KWinManualColourPermissionEnabled(
+        KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE")),
+        m_kwinManagementObserver && m_kwinManagementObserver->CanCreateConfiguration(4),
+        getenv("KODI_W3_KWIN_COLOUR_TRANSACTION_ENABLE"));
+  };
   const auto rejectPending = [&](const char* reason)
   {
     if (!m_kwinPhysicalDisplayAdaptation.ClearPending(requestIdentity))
@@ -2443,7 +2482,7 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
               requestIdentity.sequence, reason);
     publishPreSubmission(requestIdentity, PhysicalDisplayTransactionOutcomeKind::REJECTED);
   };
-  if (!requestPermission)
+  if (!requestPermission || (colourRequest && !colourPermission()))
   {
     rejectPending("REQUEST_PERMISSION_REVOKED");
     return;
@@ -2558,8 +2597,7 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
   }
 
   if (!sharedIntent ||
-      !sharedIntent->IsQualifiedBy(*sharedSnapshot, std::chrono::steady_clock::now(),
-                                   KWIN_MAX_PHYSICAL_OBSERVATION_AGE))
+      !IsKWinNativeIntentQualified(*sharedIntent, *sharedSnapshot, std::chrono::steady_clock::now()))
   {
     if (sharedIntent && (!sharedSnapshot->HasQualifiedCurrentMode() ||
                          !sharedSnapshot->capabilities.CanRequestAndVerifyModes()))
@@ -2650,24 +2688,19 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
     return;
 
   const auto& device = *observation.device;
-  KWinOutputRequest request;
-  request.expectedUuid = device.uuid;
-  request.expectedEdidDigest = device.edidDigest;
-  request.expectedDeviceLifetime = device.deviceLifetime;
-  request.expectedSelectedGeneration = observation.selectedOutputGeneration;
-  request.expectedDeviceGeneration = device.completedGeneration;
-  request.expectedPublicationGeneration = observation.publicationGeneration;
-  request.expectedCatalogueGeneration = catalogue->catalogueGeneration;
-  request.expectedPresentationSurfaceGeneration =
-      catalogue->presentationSurfaceGeneration;
-  request.expectedWaylandOutputGlobal = catalogue->waylandOutputGlobal;
-  request.changeMode = true;
-  request.changeHdr = false;
-  request.targetMode = {targetMode->width, targetMode->height,
-                        targetMode->refreshMilliHz, targetMode->nativeModeIdentity};
+  const auto projectedRequest = BuildKWinOutputConfigurationRequest(
+      *sharedIntent, *sharedSnapshot, *catalogue, observation, m_kwinDisplayAdapterLifetime,
+      std::chrono::steady_clock::now());
+  if (!projectedRequest)
+  {
+    rejectPending("SHARED_CONFIGURATION_PROJECTION_REJECTED");
+    return;
+  }
+  const auto& request = *projectedRequest;
 
+  const bool colourControlSupported = colourRequest && colourPermission();
   const auto proposal = ResolveKWinObservedRequest(
-      observation, *catalogue, request, false, false);
+      observation, *catalogue, request, colourControlSupported, false, colourControlSupported);
   if (proposal.decision != KWinOutputRequestDecision::PROPOSED)
   {
     CLog::Log(LOGDEBUG,
@@ -2707,6 +2740,35 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
     return;
   }
 
+  KWinTransactionOutput baseline;
+  baseline.identity = {device.uuid, device.edidDigest, device.deviceLifetime};
+  baseline.deviceGeneration = device.completedGeneration;
+  baseline.publicationGeneration = device.completedGeneration;
+  baseline.catalogueGeneration = catalogue->catalogueGeneration;
+  baseline.presentationSurfaceGeneration = catalogue->presentationSurfaceGeneration;
+  baseline.waylandOutputGlobal = catalogue->waylandOutputGlobal;
+  baseline.currentModeIdentity = device.currentModeIdentity;
+  baseline.width = device.width;
+  baseline.height = device.height;
+  baseline.refreshMilliHz = device.refreshMilliHz;
+  baseline.hdr = device.hdrEnabled;
+  baseline.hdrSupported = device.hdrSupported;
+  baseline.wcgSupported = device.wcgSupported;
+  baseline.wcgEnabled = device.wcgEnabled;
+  baseline.observedAt = device.completedAt;
+
+  std::optional<PhysicalDisplayTransactionConfigurationBaseline> configurationBaseline;
+  if (!sharedIntent->configuration.IsLegacyModeOnly())
+  {
+    configurationBaseline = BuildKWinConfigurationBaseline(sharedTransaction, *sharedIntent,
+                                                           baseline);
+    if (!configurationBaseline)
+    {
+      rejectPending("NATIVE_CONFIGURATION_BASELINE_REJECTED");
+      return;
+    }
+  }
+
   const auto publishRequestOutcome =
       [&](PhysicalDisplayTransactionOutcomeKind kind, NativeConfigurationReleaseState nativeState,
           bool hasTransaction, std::optional<PhysicalDisplayModeObservation> verified = {},
@@ -2721,7 +2783,10 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
     outcome.outcome = kind;
     outcome.nativeConfiguration = nativeState;
     if (hasTransaction)
+    {
       outcome.transaction = sharedTransaction;
+      outcome.configurationBaseline = configurationBaseline;
+    }
     outcome.verifiedPhysicalState = std::move(verified);
     outcome.resolutionEvidence = std::move(evidence);
     if (publishOutcome(std::move(outcome)) && hasTransaction &&
@@ -2732,28 +2797,13 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
     }
   };
 
-  KWinTransactionOutput baseline;
-  baseline.identity = {device.uuid, device.edidDigest, device.deviceLifetime};
-  baseline.deviceGeneration = device.completedGeneration;
-  baseline.publicationGeneration = device.completedGeneration;
-  baseline.catalogueGeneration = catalogue->catalogueGeneration;
-  baseline.presentationSurfaceGeneration = catalogue->presentationSurfaceGeneration;
-  baseline.waylandOutputGlobal = catalogue->waylandOutputGlobal;
-  baseline.currentModeIdentity = device.currentModeIdentity;
-  baseline.width = device.width;
-  baseline.height = device.height;
-  baseline.refreshMilliHz = device.refreshMilliHz;
-  baseline.hdr = device.hdrEnabled;
-  baseline.observedAt = device.completedAt;
-
-  KWinTransactionIntent intent;
-  intent.changeMode = true;
-  intent.width = targetMode->width;
-  intent.height = targetMode->height;
-  intent.refreshMilliHz = targetMode->refreshMilliHz;
-  intent.changeHdr = false;
-  intent.hdr = baseline.hdr;
-  intent.targetNativeModeIdentity = targetMode->nativeModeIdentity;
+  const auto nativeIntent = BuildKWinConfigurationTransactionIntent(proposal);
+  if (!nativeIntent)
+  {
+    rejectPending("NATIVE_CONFIGURATION_INTENT_REJECTED");
+    return;
+  }
+  const auto& intent = *nativeIntent;
 
   auto configuration = m_kwinManagementObserver->CreateConfiguration();
   if (!configuration)
@@ -2897,15 +2947,19 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                                finalTargetMode->refreshMilliHz == targetMode->refreshMilliHz;
   const auto finalProposal =
       finalAuthority == RequestStatus::ACCEPT && sameTargetFacts && finalCatalogue
-          ? ResolveKWinObservedRequest(observation, *finalCatalogue, request, false, false)
+          ? ResolveKWinObservedRequest(observation, *finalCatalogue, request,
+                                       colourControlSupported && colourPermission(), false,
+                                       colourControlSupported && colourPermission())
           : KWinOutputRequestResult{};
+  const auto finalNativeIntent = BuildKWinConfigurationTransactionIntent(finalProposal);
   const auto finalNativeValidation =
       finalProposal.decision == KWinOutputRequestDecision::PROPOSED
           ? m_kwinOutputObserver->ValidateNative(observation, request, finalProposal)
           : KWinNativeValidation::NOT_READY;
   if (finalAuthority != RequestStatus::ACCEPT || !sameTargetFacts ||
       finalProposal.decision != KWinOutputRequestDecision::PROPOSED ||
-      finalNativeValidation != KWinNativeValidation::ACCEPT)
+      finalNativeValidation != KWinNativeValidation::ACCEPT ||
+      !finalNativeIntent || *finalNativeIntent != intent)
   {
     const bool cancelled = owner.CancelPrepared(token);
     m_kwinPreSubmissionOutcome = classifyUnsubmittedRequest(
@@ -2963,7 +3017,8 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
       [&](const wayland::kde_output_device_v2_t& nativeDevice,
           const wayland::kde_output_device_mode_v2_t* nativeMode) {
         callbackInvoked = true;
-        nativeModeValid = nativeMode && static_cast<bool>(*nativeMode);
+        nativeModeValid = !finalProposal.changeMode ||
+                          (nativeMode && static_cast<bool>(*nativeMode));
         if (std::chrono::steady_clock::now() >= admissionDeadline)
         {
           CLog::Log(LOGDEBUG,
@@ -2984,6 +3039,8 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                                     : KWinPlaybackModeRequestPermissionEnabled(
                                           currentNativeExecutionAvailable,
                                           getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+        if (colourRequest && !colourPermission())
+          submitPermissionValid = false;
         if (!submitPermissionValid)
         {
           CLog::Log(LOGDEBUG,
@@ -3000,7 +3057,7 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
           {
             submissionClaimed = true;
             requestClaimedNativeBoundary = true;
-            submitResult = owner.SubmitMode(token, nativeDevice, *nativeMode);
+            submitResult = owner.SubmitConfiguration(token, nativeDevice, nativeMode);
             if (submitResult != KWinNativeSubmitResult::REJECTED)
             {
               (void)m_kwinPhysicalDisplayAdaptation.FinishNativeSubmission(requestIdentity);
@@ -3096,13 +3153,16 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
   CLog::Log(LOGDEBUG,
             "KWOUTPUT-MODE-TXN state={} transaction={} requestSequence={} owner={} "
             "surface={} outputGlobal={} catalogue={} deviceLifetime={} "
-            "targetModeIdentity={} target={}x{}@{}mHz callbackInvoked={} nativeModeValid={}",
+            "targetModeIdentity={} target={}x{}@{}mHz callbackInvoked={} nativeModeValid={} "
+            "changeMode={} changeHdr={} hdr={} wcgMutation={} baselineHdr={} baselineWcg={}",
             submitResult == KWinNativeSubmitResult::SUBMITTED ? "SUBMITTED" : "ISSUE_UNCERTAIN",
             token, manualRequest.requestSequence, static_cast<int>(owner.Phase()),
             baseline.presentationSurfaceGeneration, baseline.waylandOutputGlobal,
             baseline.catalogueGeneration, baseline.identity.deviceLifetime,
             intent.targetNativeModeIdentity, intent.width, intent.height, intent.refreshMilliHz,
-            callbackInvoked, nativeModeValid);
+            callbackInvoked, nativeModeValid, intent.changeMode, intent.changeHdr, intent.hdr,
+            intent.targetWcg ? static_cast<int>(*intent.targetWcg) : -1, baseline.hdr,
+            baseline.wcgEnabled ? static_cast<int>(*baseline.wcgEnabled) : -1);
 }
 
 std::optional<CSizeInt> CWinSystemWayland::FullscreenOutputExtent()
@@ -4843,6 +4903,21 @@ bool CWinSystemWayland::MessagePump()
         observed.device->completedAt != std::chrono::steady_clock::time_point{};
     sharedCapabilities.physicalModeVerification =
         m_kwinOutputObserver && m_kwinNativeConfigurationOwner;
+    // R70-C3C qualification-only capability. Automatic colour requests remain
+    // rejected by the shared playback ingress; both explicit manual gates are required.
+    sharedCapabilities.physicalHdrObservation = sharedCapabilities.physicalModeObservation;
+    sharedCapabilities.physicalWcgObservation =
+        sharedCapabilities.physicalModeObservation && observed.device->wcgEnabled.has_value();
+
+    const bool manualColourPermission = KWinManualColourPermissionEnabled(
+        KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE")),
+        sharedCapabilities.nativeModeSubmission && m_kwinManagementObserver->CanCreateConfiguration(4),
+        getenv("KODI_W3_KWIN_COLOUR_TRANSACTION_ENABLE"));
+    sharedCapabilities.nativeHdrSubmission = manualColourPermission;
+    sharedCapabilities.nativeWcgSubmission = manualColourPermission;
+    sharedCapabilities.physicalHdrVerification = manualColourPermission &&
+                                                 sharedCapabilities.physicalModeVerification;
+    sharedCapabilities.physicalWcgVerification = sharedCapabilities.physicalHdrVerification;
 
     auto sharedSnapshot =
         qualifiedCatalogue
@@ -4863,6 +4938,7 @@ bool CWinSystemWayland::MessagePump()
     sharedAvailability.currentModeExecutable =
         sharedSnapshot && sharedSnapshot->CanRequestMode(now, KWIN_MAX_PHYSICAL_OBSERVATION_AGE);
     sharedAvailability.manualRequestPermitted = manualPermission;
+    sharedAvailability.manualColourRequestPermitted = manualColourPermission;
     sharedAvailability.internalRequestPermitted = internalPermission;
     sharedAvailability.nativeTransactionOutstanding =
         m_kwinTransactionBaseline.has_value() ||

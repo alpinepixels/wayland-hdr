@@ -45,6 +45,11 @@ struct KWinOutputDeviceEvidence
   std::string replicationSourceUuid{};
   //! Monotonic time at which the protocol owner's complete `done` batch was observed.
   std::chrono::steady_clock::time_point completedAt{};
+  // Optional facts from this same completed device batch. Missing is not false.
+  // hdrEnabled above is already mandatory for a complete R69 observation.
+  std::optional<bool> hdrSupported{};
+  std::optional<bool> wcgSupported{};
+  std::optional<bool> wcgEnabled{};
 };
 
 // Independent canonical selection projection. Do not use KDE device order to
@@ -189,7 +194,9 @@ private:
            a->edidDigest == b->edidDigest && a->width == b->width &&
            a->height == b->height && a->refreshMilliHz == b->refreshMilliHz &&
            a->hdrEnabled == b->hdrEnabled && a->deviceLifetime == b->deviceLifetime &&
-           a->completedGeneration == b->completedGeneration;
+           a->completedGeneration == b->completedGeneration &&
+           a->hdrSupported == b->hdrSupported && a->wcgSupported == b->wcgSupported &&
+           a->wcgEnabled == b->wcgEnabled;
   }
   static bool SamePayload(const KWinSelectedOutputObservation& a,
                           const KWinSelectedOutputObservation& b)

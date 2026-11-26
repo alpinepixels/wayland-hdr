@@ -31,6 +31,9 @@ int main()
       "HDMI-A-1", "uuid-1", "edid-1",
       3840, 2160, 144000, true, 3, 5, true};
   observation.device->currentModeIdentity = 1;
+  observation.device->replicationSourceKnown = true;
+  observation.device->hdrSupported = true;
+  observation.device->wcgEnabled = false;
 
   observation.device->availableModes = {
       {3840, 2160, 144000, 1},
@@ -41,6 +44,10 @@ int main()
 
   KWinQualifiedPhysicalModeCatalogue physicalCatalogue;
   physicalCatalogue.catalogueGeneration = 9;
+  physicalCatalogue.selectedOutputGeneration = 4;
+  physicalCatalogue.resolverPublicationGeneration = 5;
+  physicalCatalogue.connectorName = "HDMI-A-1";
+  physicalCatalogue.replicationSourceKnown = true;
   physicalCatalogue.presentationSurfaceGeneration = 7;
   physicalCatalogue.waylandOutputGlobal = 42;
   physicalCatalogue.deviceLifetime = 3;
@@ -107,11 +114,13 @@ int main()
   check(resolve().decision == D::IDENTITY_MISMATCH);
   request.expectedUuid = "uuid-1";
 
-  // HDR-only transition: catalogue completeness is independent.
+  // HDR-only transition still requires a complete physical catalogue.
   request.changeMode = false;
   request.changeHdr = true;
   request.targetHdr = false;
   observation.device->modeCatalogueComplete = false;
+  check(resolve().decision == D::NOT_READY);
+  observation.device->modeCatalogueComplete = true;
 
   check(resolve().decision == D::PROPOSED);
   check(resolve().changeHdr);
@@ -119,7 +128,10 @@ int main()
 
   check(ResolveKWinObservedRequest(
       observation, request, false, false).decision ==
-      D::UNSUPPORTED);
+      D::NOT_READY);
+
+  check(ResolveKWinObservedRequest(
+      observation, physicalCatalogue, request, false, false).decision == D::UNSUPPORTED);
 
   // Re-published HDR state, unchanged selected-output generation.
   observation.device->hdrEnabled = false;
@@ -130,6 +142,9 @@ int main()
 
   request.expectedDeviceGeneration = 6;
   request.expectedPublicationGeneration = 6;
+  check(resolve().decision == D::NOT_READY);
+  physicalCatalogue.deviceCompletedGeneration = 6;
+  physicalCatalogue.resolverPublicationGeneration = 6;
   check(resolve().decision == D::NO_CHANGE_REQUIRED);
   check(observation.selectedOutputGeneration == 4);
 

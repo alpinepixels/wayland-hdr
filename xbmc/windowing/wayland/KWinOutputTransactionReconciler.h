@@ -9,6 +9,15 @@
 namespace KODI::WINDOWING::WAYLAND
 {
 
+//! A terminal protocol callback resolves native execution, not physical attribution.
+struct KWinColourTerminalResolution
+{
+  std::uint64_t token{};
+  bool applied{};
+  std::chrono::steady_clock::time_point callbackAt{};
+  std::optional<KWinTransactionOutput> observation;
+};
+
 // B2-J4: value-only reconciliation of compositor acknowledgements
 // against independently completed KWin output observations.
 //
@@ -57,6 +66,9 @@ public:
     m_baseline = baseline;
     m_latest.reset();
     m_appliedAt = {};
+    m_failedAt = {};
+    m_colourAware = intent.RequiresColourWitness();
+    m_colourTerminal.reset();
     return true;
   }
 
@@ -130,6 +142,18 @@ public:
       return verified;
     }
 
+    // For colour-aware requests, a replacement must not become cached evidence for
+    // the original device. It also cannot resolve the native request without a callback.
+    if (m_colourAware &&
+        (observation.identity.uuid != m_baseline.identity.uuid ||
+         observation.identity.edidDigest != m_baseline.identity.edidDigest ||
+         observation.identity.deviceLifetime != m_baseline.identity.deviceLifetime))
+    {
+      (void)m_lifecycle.Observe(token, observation, false);
+      m_latest.reset();
+      return false;
+    }
+
     // In SUBMITTED, inspect identity first, including replacement.
     // Observe() is deliberately unable to verify pre-ACK.
     (void)m_lifecycle.Observe(token, observation, false);
@@ -163,7 +187,7 @@ public:
   // Returns true if the ACK was accepted, NOT if it was verified.
   [[nodiscard]] bool OnApplied(std::uint64_t token)
   {
-    if (!m_lifecycle.Applied(token))
+    if (m_failedAt != std::chrono::steady_clock::time_point{} || !m_lifecycle.Applied(token))
       return false;
     m_appliedAt = std::chrono::steady_clock::now();
 
@@ -177,12 +201,63 @@ public:
 
   [[nodiscard]] bool OnFailed(std::uint64_t token)
   {
+    if (m_colourAware)
+    {
+      if (token != m_lifecycle.Token() || m_lifecycle.Phase() != KWinTransactionPhase::SUBMITTED ||
+          m_failedAt != std::chrono::steady_clock::time_point{})
+        return false;
+      // Do not turn the failed callback into a physical no-change assertion. Keep the
+      // observation watermark; only a completed batch after the callback may resolve effect.
+      m_failedAt = std::chrono::steady_clock::now();
+      return true;
+    }
     if (!m_lifecycle.Failed(token))
       return false;
 
     m_latest.reset();
     m_appliedAt = {};
     return true;
+  }
+
+  //! The caller supplies the current complete exact-device generation, or nullopt if
+  //! unavailable. A cached historical batch must not become a terminal physical witness.
+  //! A missing callback cannot be resolved by time alone. Once a terminal callback has
+  //! arrived, allow a bounded observation interval, then report unknown effect explicitly.
+  [[nodiscard]] bool ResolveColourTerminal(
+      std::uint64_t token,
+      std::chrono::steady_clock::time_point now,
+      std::optional<std::uint64_t> currentDeviceGeneration)
+  {
+    if (!m_colourAware || token != m_lifecycle.Token() || !m_lifecycle.Active())
+      return false;
+    const bool applied = m_lifecycle.Phase() == KWinTransactionPhase::ACKED;
+    const auto callbackAt = applied ? m_appliedAt : m_failedAt;
+    if (callbackAt == std::chrono::steady_clock::time_point{} || now < callbackAt)
+      return false;
+    std::optional<KWinTransactionOutput> witness;
+    if (m_latest && currentDeviceGeneration == std::optional{m_latest->deviceGeneration} &&
+        m_latest->observedAt > callbackAt && m_latest->observedAt <= now &&
+        m_latest->width > 0 && m_latest->height > 0 && m_latest->refreshMilliHz > 0 &&
+        m_latest->currentModeIdentity != 0 && m_latest->wcgEnabled.has_value())
+      witness = m_latest;
+
+    // A failed callback plus fresh complete evidence is sufficient to classify physical
+    // effect. An ACK mismatch may still converge, so give it the full observation interval.
+    if ((applied || !witness) &&
+        (!m_lifecycle.TimedOut() || now - callbackAt < std::chrono::seconds{20}))
+      return false;
+    if (!m_lifecycle.Failed(token))
+      return false;
+    m_colourTerminal = KWinColourTerminalResolution{token, applied, callbackAt, witness};
+    return true;
+  }
+
+  [[nodiscard]] std::optional<KWinColourTerminalResolution> ColourTerminalResolution(
+      std::uint64_t token) const
+  {
+    if (token != m_lifecycle.Token() || m_lifecycle.Phase() != KWinTransactionPhase::FAILED)
+      return std::nullopt;
+    return m_colourTerminal;
   }
 
   [[nodiscard]] bool OnAuthorityLost(std::uint64_t token)
@@ -221,6 +296,9 @@ private:
   KWinTransactionOutput m_baseline;
   std::optional<KWinTransactionOutput> m_latest;
   std::chrono::steady_clock::time_point m_appliedAt{};
+  std::chrono::steady_clock::time_point m_failedAt{};
+  bool m_colourAware{};
+  std::optional<KWinColourTerminalResolution> m_colourTerminal;
 };
 
 } // namespace KODI::WINDOWING::WAYLAND

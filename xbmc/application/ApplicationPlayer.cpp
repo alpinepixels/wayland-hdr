@@ -245,6 +245,12 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
 
   // Reconcile all exact requests, including work whose playback item has ended. Outcome reads
   // and consumption happen on the application owner, outside the evidence mailbox lock.
+  const auto restorationScope =
+      m_displaySessionContract && m_displaySessionContract->Session() == m_displaySessionIdentity
+          ? m_displaySessionContract->RestorationScope()
+          : PhysicalDisplayRestorationScope::MODE_ONLY;
+  using ConfigurationComparison = PhysicalDisplayConfigurationComparison;
+
   for (auto request = m_trackedAdaptationRequests.begin();
        request != m_trackedAdaptationRequests.end();)
   {
@@ -255,13 +261,15 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
       continue;
     }
     if (!outcome->IsValid() || outcome->request != request->intent.identity ||
-        outcome->origin != request->intent.origin || !outcome->MatchesIntent(request->intent))
+        outcome->origin != request->intent.origin ||
+        !MatchesPlaybackDisplayConfigurationOutcome(*outcome, request->intent))
     {
       CLog::Log(LOGERROR,
                 "DISPLAY-ADAPTATION invalid outcome issuer={} sequence={} outcomeValid={} "
                 "matchesIntent={}",
                 request->intent.identity.issuerLifetime, request->intent.identity.sequence,
-                outcome->IsValid(), outcome->MatchesIntent(request->intent));
+                outcome->IsValid(),
+                MatchesPlaybackDisplayConfigurationOutcome(*outcome, request->intent));
       ++request;
       continue;
     }
@@ -292,20 +300,18 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     std::optional<KodiVerifiedPhysicalDisplayMode> verified;
     if (outcome->IsPhysicallyVerified() && outcome->transaction && outcome->verifiedPhysicalState)
     {
-      KodiVerifiedPhysicalDisplayMode record{request->session, request->intent.target,
-                                             *outcome->transaction,
-                                             *outcome->verifiedPhysicalState};
-      record.session =
-          request->displaySession.IsValid() ? request->displaySession : request->session;
-      if (record.IsValid())
+      const auto record = MakeKodiVerifiedPhysicalConfiguration(
+          *outcome, request->intent,
+          request->displaySession.IsValid() ? request->displaySession : request->session,
+          restorationScope);
+      if (record)
       {
-        verified = record;
-        m_lastKodiVerifiedMode = record;
-        const bool equalsOriginal = m_originalPhysicalBaseline &&
-                                    outcome->verifiedPhysicalState->currentNativeModeIdentity ==
-                                        m_originalPhysicalBaseline->currentNativeModeIdentity &&
-                                    outcome->verifiedPhysicalState->currentMode->Equivalent(
-                                        *m_originalPhysicalBaseline->currentMode);
+        verified = *record;
+        m_lastKodiVerifiedMode = *record;
+        const bool equalsOriginal =
+            m_originalPhysicalBaseline &&
+            ComparePhysicalDisplayConfiguration(record->observation, *m_originalPhysicalBaseline,
+                                                restorationScope) == ConfigurationComparison::MATCH;
         m_hasKodiOwnedModeChange =
             request->intent.purpose != DisplayModeRequestPurpose::PLAYBACK_RESTORATION &&
             !equalsOriginal;
@@ -318,7 +324,7 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
             m_displaySessionContract->Session() == request->displaySession)
         {
           auto progress = m_displaySessionContract->Progress();
-          progress.lastKodiVerifiedMode = record;
+          progress.lastKodiVerifiedMode = *record;
           progress.pendingRequest.reset();
           progress.submittedTransaction.reset();
           progress.restorationObligation =
@@ -334,6 +340,8 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
                   "DISPLAY-ADAPTATION physical verification did not match exact request "
                   "issuer={} sequence={}",
                   request->intent.identity.issuerLifetime, request->intent.identity.sequence);
+        ++request;
+        continue;
       }
     }
 
@@ -354,19 +362,46 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     if (outcome->CanStartAnotherNativeTransaction())
     {
       auto consumed = winSystem->ConsumePlaybackDisplayModeOutcome(request->intent.identity);
-      if (consumed && consumed->IsValid() && consumed->MatchesIntent(request->intent) &&
+      if (consumed && consumed->IsValid() &&
+          MatchesPlaybackDisplayConfigurationOutcome(*consumed, request->intent) &&
           consumed->CanStartAnotherNativeTransaction())
       {
         const bool restorationRequest =
             request->intent.purpose == DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
         const bool restorationVerified =
             restorationRequest && consumed->IsPhysicallyVerified() && m_originalPhysicalBaseline &&
-            consumed->verifiedPhysicalState->currentNativeModeIdentity ==
-                m_originalPhysicalBaseline->currentNativeModeIdentity &&
-            consumed->verifiedPhysicalState->currentMode->Equivalent(
-                *m_originalPhysicalBaseline->currentMode);
+            ComparePhysicalDisplayConfiguration(*consumed->verifiedPhysicalState,
+                                                *m_originalPhysicalBaseline, restorationScope) ==
+                ConfigurationComparison::MATCH;
+        const auto colourEffect = AssessTerminalColourConfigurationEffect(*consumed, request->intent);
+        const bool unattributedColourEffect =
+            colourEffect && *colourEffect != PhysicalDisplayConfigurationEffect::BASELINE_UNCHANGED;
         m_lastReconciledOutcome = std::move(consumed);
-        if (restorationVerified)
+        if (unattributedColourEffect)
+        {
+          // The native callback is terminal, but this is not a Kodi-owned physical result.
+          // Preserve the original obligation and historical owner; do not write over an
+          // unattributed configuration. Shutdown will report terminal unrestorability.
+          m_restorationObligation = true;
+          m_hasKodiOwnedModeChange = false;
+          m_restorationDisposition =
+              PlaybackDisplayRestorationDisposition::COLOUR_EFFECT_UNATTRIBUTED;
+          CLog::Log(LOGWARNING,
+                    "DISPLAY-ADAPTATION terminal colour effect unattributed session={} effect={}",
+                    request->displaySession.value, static_cast<int>(*colourEffect));
+        }
+        else if (colourEffect && restorationRequest)
+        {
+          // The failed restoration left its transaction baseline unchanged. Retain the
+          // verified owner and report the failed restoration rather than retry forever.
+          m_restorationObligation = true;
+          m_restorationDisposition =
+              PlaybackDisplayRestorationDisposition::COLOUR_RESTORATION_FAILED;
+          CLog::Log(LOGWARNING,
+                    "DISPLAY-ADAPTATION terminal colour restoration failed session={}",
+                    request->displaySession.value);
+        }
+        else if (restorationVerified)
         {
           m_restorationObligation = false;
           m_restorationDisposition =
@@ -411,6 +446,19 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
   const bool fullscreenRoot = graphicsContext.IsFullScreenRoot();
   const bool fullscreenVideo = graphicsContext.IsFullScreenVideo();
   const bool queuedNextItem = m_nextItem.pItem != nullptr;
+
+  // A terminal protocol result with unattributed physical effect must never be converted
+  // into a fresh adaptation or restoration attempt within the same display session.
+  if (m_restorationDisposition == PlaybackDisplayRestorationDisposition::COLOUR_EFFECT_UNATTRIBUTED ||
+      m_restorationDisposition == PlaybackDisplayRestorationDisposition::COLOUR_RESTORATION_FAILED)
+  {
+    WithdrawUnsubmittedPlaybackIntent();
+    WithdrawUnsubmittedRestorationIntent();
+    if (m_adaptationPlaybackStopped && !queuedNextItem && m_trackedAdaptationRequests.empty() &&
+        !backend.transactionOutstanding)
+      m_displaySessionIdentity = {};
+    return;
+  }
 
   const auto snapshot = winSystem->GetQualifiedPhysicalDisplaySnapshot();
   PhysicalAuthorityKey authority;
@@ -512,7 +560,8 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
         [&](const auto& tracked)
         {
           const auto outcome = winSystem->GetPlaybackDisplayModeOutcome(tracked.intent.identity);
-          if (!outcome || !outcome->IsValid() || !outcome->CanStartAnotherNativeTransaction())
+          if (!outcome || !MatchesPlaybackDisplayConfigurationOutcome(*outcome, tracked.intent) ||
+              !outcome->CanStartAnotherNativeTransaction())
             return true;
           return outcome->outcome == PhysicalDisplayTransactionOutcomeKind::PENDING_ADMISSION;
         });
@@ -529,13 +578,14 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     const auto& verified = m_lastKodiVerifiedMode->observation;
     const bool newerObservation = current.identity.publisher != verified.identity.publisher ||
                                   current.identity.generation > verified.identity.generation;
-    if (newerObservation && !IsCurrentKodiVerifiedPhysicalMode(current, *m_lastKodiVerifiedMode))
+    const auto comparison =
+        CompareCurrentKodiVerifiedConfiguration(current, *m_lastKodiVerifiedMode);
+    if (newerObservation && comparison == ConfigurationComparison::MISMATCH)
     {
       const bool alreadyAtOriginal =
-          m_originalPhysicalBaseline && current.currentMode &&
-          current.currentNativeModeIdentity ==
-              m_originalPhysicalBaseline->currentNativeModeIdentity &&
-          current.currentMode->Equivalent(*m_originalPhysicalBaseline->currentMode);
+          m_originalPhysicalBaseline &&
+          ComparePhysicalDisplayConfiguration(current, *m_originalPhysicalBaseline,
+                                              restorationScope) == ConfigurationComparison::MATCH;
       m_externalOwnershipSuperseded = true;
       m_hasKodiOwnedModeChange = false;
       m_restorationObligation = false;
@@ -586,7 +636,7 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     }
     const auto assessment = AssessPlaybackDisplayRestoration(
         m_originalPhysicalBaseline, m_lastKodiVerifiedMode, snapshot,
-        backend.physicalOutputAvailable, hasUnresolvedNativeWork());
+        backend.physicalOutputAvailable, hasUnresolvedNativeWork(), restorationScope);
     m_restorationDisposition = assessment.disposition;
     if (assessment.disposition == PlaybackDisplayRestorationDisposition::ALREADY_AT_ORIGINAL_MODE)
     {
@@ -640,6 +690,7 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     intent.session = m_displaySessionIdentity;
     intent.output = snapshot->inventory.association;
     intent.target = *assessment.target;
+    intent.configuration = assessment.configuration;
     intent.admissionDeadline = std::chrono::steady_clock::now() + MODE_INTENT_ADMISSION_WINDOW;
     intent.policyRevision = policy->revision;
     if (!intent.IsQualifiedBy(*snapshot, std::chrono::steady_clock::now(),
@@ -839,7 +890,7 @@ finish_display_session:
           [&](const auto& tracked)
           {
             const auto outcome = winSystem->GetPlaybackDisplayModeOutcome(tracked.intent.identity);
-            if (!outcome || !outcome->IsValid())
+            if (!outcome || !MatchesPlaybackDisplayConfigurationOutcome(*outcome, tracked.intent))
               return true;
             switch (outcome->outcome)
             {

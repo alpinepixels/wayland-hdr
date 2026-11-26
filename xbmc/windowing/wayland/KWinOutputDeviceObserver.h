@@ -7,6 +7,7 @@
 #include "KWinEdidDigest.h"
 #include "KWinKdeOutputProtocol.h"
 #include "KWinModeCatalogue.h"
+#include "KWinManualModeRequest.h"
 #include "KWinNativeProxyRevalidation.h"
 #include "KWinOutputObservation.h"
 #include "Registry.h"
@@ -52,6 +53,9 @@ class CKWinOutputDeviceObserver
     std::string edid;
     std::uint32_t hdr{};
     bool hasHdr{};
+    std::optional<bool> hdrSupported;
+    std::optional<bool> wcgSupported;
+    std::optional<bool> wcgEnabled;
     std::string replicationSourceUuid;
     bool hasReplicationSource{};
     bool removed{};
@@ -406,7 +410,7 @@ public:
 
     const wayland::kde_output_device_mode_v2_t* target = nullptr;
 
-    if (request.changeMode)
+    if (proposal.changeMode)
     {
       std::uint32_t modeMatches = 0;
 
@@ -432,6 +436,25 @@ public:
       // proxies advertise the same numerical mode.
       if (modeMatches != 1 || !target)
         return KWinNativeValidation::NOT_READY;
+    }
+
+    // Recheck cross-output replication under the same lock as the native callback.
+    // Another output may have become a replica since the preceding inventory read.
+    if (request.RequiresColourWitness())
+    {
+      std::vector<KWinOutputDeviceEvidence> inventory;
+      inventory.reserve(state->devices.size());
+      for (const auto& [id, device] : state->devices)
+      {
+        (void)id;
+        if (!device || device->removed || !device->published.complete)
+          return KWinNativeValidation::NOT_READY;
+        inventory.push_back(device->published);
+      }
+      if (!KWinOutputCanBeChangedIndependently(expected.uuid, expected.deviceLifetime,
+                                               expected.replicationSourceKnown,
+                                               expected.replicationSourceUuid, inventory))
+        return KWinNativeValidation::STALE;
     }
 
     // No native reference escapes this synchronous call.
@@ -555,6 +578,19 @@ private:
     device->proxy.on_high_dynamic_range() = [weak, weakDevice](std::uint32_t hdr) {
       Update(weak, weakDevice, [&](Device& d){d.hdr = hdr; d.hasHdr = hdr <= 1;});
     };
+    device->proxy.on_capabilities() = [weak, weakDevice](wayland::kde_output_device_v2_capability caps) {
+      Update(weak, weakDevice, [&](Device& d) {
+        const bool hdrSupported = caps & wayland::kde_output_device_v2_capability::high_dynamic_range;
+        const bool wcgSupported = caps & wayland::kde_output_device_v2_capability::wide_color_gamut;
+        d.hdrSupported = hdrSupported;
+        d.wcgSupported = wcgSupported;
+      });
+    };
+    device->proxy.on_wide_color_gamut() = [weak, weakDevice](std::uint32_t wcg) {
+      Update(weak, weakDevice, [&](Device& d) {
+        d.wcgEnabled = wcg <= 1 ? std::optional<bool>{wcg != 0} : std::nullopt;
+      });
+    };
     device->proxy.on_replication_source() = [weak, weakDevice](std::string sourceUuid) {
       Update(weak, weakDevice, [&](Device& d) {
         d.replicationSourceUuid = std::move(sourceUuid);
@@ -636,6 +672,9 @@ private:
                                 it->second->width, it->second->height, it->second->refresh,
                                 d->hdr != 0, d->lifetime, d->completedGeneration, true};
                 d->published.completedAt = std::chrono::steady_clock::now();
+                d->published.hdrSupported = d->hdrSupported;
+                d->published.wcgSupported = d->wcgSupported;
+                d->published.wcgEnabled = d->wcgEnabled;
                 d->published.availableModes = std::move(catalogue.modes);
                 d->published.modeCatalogueComplete = catalogue.complete;
                 d->published.currentModeIdentity = catalogue.currentModeIdentity;

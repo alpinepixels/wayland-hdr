@@ -51,7 +51,7 @@ enum class KWinNativeValidation
   using R = KWinNativeValidation;
 
   if (proposal.decision != KWinOutputRequestDecision::PROPOSED ||
-      (!proposal.changeMode && !proposal.changeHdr))
+      (!proposal.changeMode && !proposal.changeHdr && !proposal.targetWcg))
     return R::POLICY_MISMATCH;
 
   if (proposal.changeMode &&
@@ -65,13 +65,10 @@ enum class KWinNativeValidation
   if (observation.status != KWinOutputObservationStatus::CURRENT ||
       !observation.device || observation.publicationGeneration == 0 ||
       observation.selectedOutputGeneration == 0 ||
-      (proposal.changeMode &&
-       (observation.presentationSurfaceGeneration == 0 ||
-        observation.waylandOutputGlobal == 0 ||
-        request.expectedPresentationSurfaceGeneration !=
-            observation.presentationSurfaceGeneration ||
-        request.expectedWaylandOutputGlobal != observation.waylandOutputGlobal ||
-        request.expectedCatalogueGeneration == 0)))
+      observation.presentationSurfaceGeneration == 0 || observation.waylandOutputGlobal == 0 ||
+      request.expectedPresentationSurfaceGeneration != observation.presentationSurfaceGeneration ||
+      request.expectedWaylandOutputGlobal != observation.waylandOutputGlobal ||
+      request.expectedCatalogueGeneration == 0)
     return R::NOT_READY;
 
   const auto& expected = *observation.device;
@@ -121,29 +118,27 @@ enum class KWinNativeValidation
       expected.hdrEnabled != actual.hdrEnabled)
     return R::STALE;
 
-  if (proposal.changeMode != request.changeMode &&
-      !request.changeMode)
+  const auto sameExact = [&](const KWinPolicyMode& a, const KWinPolicyMode& b) {
+    return same(a, b) && a.nativeModeIdentity == b.nativeModeIdentity;
+  };
+  const bool modeChange = request.changeMode && !sameExact(request.targetMode, observedMode);
+  const bool hdrChange = request.changeHdr && request.targetHdr != expected.hdrEnabled;
+  const bool wcgChange = request.targetWcg && request.targetWcg != expected.wcgEnabled;
+  const auto targetWcg = wcgChange ? request.targetWcg : std::nullopt;
+  const bool colourAware = request.RequiresColourWitness();
+
+  if (proposal.changeMode != modeChange || proposal.changeHdr != hdrChange ||
+      proposal.targetWcg != targetWcg || proposal.requireColourWitness != colourAware ||
+      !sameExact(proposal.mode, modeChange ? request.targetMode : observedMode) ||
+      proposal.hdrEnabled != (hdrChange ? request.targetHdr : expected.hdrEnabled))
     return R::POLICY_MISMATCH;
 
-  if (proposal.changeMode &&
-      (!request.changeMode ||
-       !same(proposal.mode, request.targetMode) ||
-       proposal.mode.nativeModeIdentity == expected.currentModeIdentity))
-    return R::POLICY_MISMATCH;
-
-  if (!proposal.changeMode &&
-      !same(proposal.mode, observedMode))
-    return R::POLICY_MISMATCH;
-
-  if (proposal.changeHdr &&
-      (!request.changeHdr ||
-       proposal.hdrEnabled != request.targetHdr ||
-       proposal.hdrEnabled == expected.hdrEnabled))
-    return R::POLICY_MISMATCH;
-
-  if (!proposal.changeHdr &&
-      proposal.hdrEnabled != expected.hdrEnabled)
-    return R::POLICY_MISMATCH;
+  if (colourAware &&
+      (!expected.wcgEnabled || !expected.replicationSourceKnown ||
+       !expected.replicationSourceUuid.empty() || expected.currentModeIdentity == 0 ||
+       (hdrChange && expected.hdrSupported != std::optional{true}) ||
+       (wcgChange && expected.wcgSupported != std::optional{true})))
+    return R::NOT_READY;
 
   // Every proposal, including HDR-only, depends on the exact
   // completed physical-output evidence used by the policy.
@@ -154,6 +149,11 @@ enum class KWinNativeValidation
       actual.height != expected.height ||
       actual.refreshMilliHz != expected.refreshMilliHz ||
       actual.hdrEnabled != expected.hdrEnabled ||
+      actual.hdrSupported != expected.hdrSupported ||
+      actual.wcgSupported != expected.wcgSupported ||
+      actual.wcgEnabled != expected.wcgEnabled ||
+      actual.replicationSourceKnown != expected.replicationSourceKnown ||
+      actual.replicationSourceUuid != expected.replicationSourceUuid ||
       actual.deviceLifetime != expected.deviceLifetime ||
       actual.completedGeneration != expected.completedGeneration ||
       actual.modeCatalogueComplete != expected.modeCatalogueComplete ||
@@ -173,7 +173,6 @@ enum class KWinNativeValidation
 
   // Compare the complete published catalogue to the exact live
   // native mode set. Mode order is not an identity.
-  if (proposal.changeMode || proposal.changeHdr)
   {
     if (!expected.modeCatalogueComplete ||
         !actual.modeCatalogueComplete)
@@ -263,15 +262,22 @@ enum class KWinNativeValidation
     }
 
     unsigned matches = 0;
+    unsigned currentMatches = 0;
 
     for (const auto& mode : native.modes)
     {
-      if (!mode.removed && mode.proxyValid &&
-          mode.nativeModeIdentity == request.targetMode.nativeModeIdentity &&
+      if (mode.removed || !mode.proxyValid)
+        continue;
+      if (mode.nativeModeIdentity == proposal.mode.nativeModeIdentity &&
           same(mode.mode, proposal.mode))
         ++matches;
+      if (mode.nativeModeIdentity == observedMode.nativeModeIdentity &&
+          same(mode.mode, observedMode))
+        ++currentMatches;
     }
 
+    if (colourAware && currentMatches != 1)
+      return R::MODE_UNAVAILABLE;
     if (matches == 0)
       return R::MODE_UNAVAILABLE;
     if (matches != 1)

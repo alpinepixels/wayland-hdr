@@ -171,7 +171,7 @@ public:
            " stopped=" + std::to_string(state->stopped);
   }
 
-  [[nodiscard]] bool CanCreateConfiguration() const
+  [[nodiscard]] bool CanCreateConfiguration(std::uint32_t minimumVersion = 1) const
   {
     std::shared_ptr<State> state;
     {
@@ -183,7 +183,7 @@ public:
       return false;
 
     std::lock_guard lock(state->mutex);
-    return !state->stopped && state->bound && !state->ambiguous && state->negotiatedVersion >= 1 &&
+    return !state->stopped && state->bound && !state->ambiguous && state->negotiatedVersion >= minimumVersion &&
            static_cast<bool>(state->management);
   }
 

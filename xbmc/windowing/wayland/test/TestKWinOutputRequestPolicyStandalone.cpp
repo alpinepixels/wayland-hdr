@@ -30,6 +30,10 @@ int main()
       "HDMI-A-1", "uuid-1", "edid-1",
       3840, 2160, 144000, true, 3, 5, true};
   observation.device->currentModeIdentity = 1;
+  observation.device->modeCatalogueComplete = true;
+  observation.device->replicationSourceKnown = true;
+  observation.device->hdrSupported = true;
+  observation.device->wcgEnabled = false;
 
   KWinPolicyModeCatalogue catalogue{
       "uuid-1", "edid-1", 3, 5, true,
@@ -156,9 +160,9 @@ int main()
       observation, catalogue, request, false, false).decision ==
       D::UNSUPPORTED);
 
-  // HDR-only policy does not require a mode catalogue.
+  // HDR-only policy needs the same exact catalogue authority.
   catalogue.complete = false;
-  check(resolve().decision == D::PROPOSED);
+  check(resolve().decision == D::NOT_READY);
   catalogue.complete = true;
 
   observation.device->hdrEnabled = false;
@@ -172,6 +176,8 @@ int main()
   check(resolve().decision == D::NOT_READY);
 
   request.expectedPublicationGeneration = 6;
+  check(resolve().decision == D::NOT_READY);
+  catalogue.completedGeneration = 6;
   check(resolve().decision == D::NO_CHANGE_REQUIRED);
 
   // Existing selected-output generation remains at 4.
@@ -179,6 +185,7 @@ int main()
 
   request.changeMode = true;
   request.targetMode = {3840,2160,23976,5};
+  catalogue.completedGeneration = 5;
   check(resolve().decision == D::NOT_READY);
 
   catalogue.completedGeneration = 6;

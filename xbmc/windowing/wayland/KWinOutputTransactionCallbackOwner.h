@@ -150,6 +150,31 @@ public:
     return state->reconciler.VerifiedObservation(token);
   }
 
+  [[nodiscard]] bool ResolveColourTerminal(
+      std::uint64_t token,
+      std::chrono::steady_clock::time_point now,
+      std::optional<std::uint64_t> currentDeviceGeneration)
+  {
+    auto state = AcquireState();
+    if (!state)
+      return false;
+    std::lock_guard lock(state->mutex);
+    return !state->stopped &&
+           state->reconciler.ResolveColourTerminal(token, now, currentDeviceGeneration);
+  }
+
+  [[nodiscard]] std::optional<KWinColourTerminalResolution> ColourTerminalResolution(
+      std::uint64_t token) const
+  {
+    auto state = AcquireState();
+    if (!state)
+      return std::nullopt;
+    std::lock_guard lock(state->mutex);
+    if (state->stopped)
+      return std::nullopt;
+    return state->reconciler.ColourTerminalResolution(token);
+  }
+
   [[nodiscard]] bool Cancel(std::uint64_t token)
   {
     auto state = AcquireState();

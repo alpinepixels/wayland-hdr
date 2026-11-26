@@ -3,6 +3,7 @@
 #include "KWinKdeOutputProtocol.h"
 #include "KWinKdeOutputManagementProtocol.h"
 #include "KWinOutputTransactionCallbackOwner.h"
+#include "KWinNativeConfigurationSubmission.h"
 
 #include <cstdint>
 #include <exception>
@@ -17,18 +18,8 @@
 namespace KODI::WINDOWING::WAYLAND
 {
 
-enum class KWinNativeSubmitResult
-{
-  REJECTED,
-  SUBMITTED,
-  UNCERTAIN
-};
-
-// Native configuration ownership, without configuration creation,
-// output-property requests or apply().
-//
-// All methods controlling the native proxy execute on one owner
-// sequence. Callback closures retain only weak value-only state.
+// Native configuration ownership on one Wayland owner sequence.
+// Callback closures retain only weak value-only state.
 class KWinNativeConfigurationOwner
 {
   struct ReasonState
@@ -75,6 +66,7 @@ public:
       return false;
 
     m_token = token;
+    m_preparedIntent = intent;
     m_applyIssued = false;
 
     {
@@ -136,61 +128,36 @@ public:
   }
 
 
-  // J6E1: token-bound one-shot native mode submission.
-  //
-  // The device and mode references must originate from the
-  // synchronous WithValidatedNative() callback while its observer
-  // lock remains held. Never retain either reference.
-  //
-  // This method is not called by the J6E1 runtime.
+  // Proxy references are borrowed only during the synchronous validated native
+  // callback. The immutable intent is the one admitted by Begin(), not a second
+  // caller-supplied property payload.
+  [[nodiscard]] KWinNativeSubmitResult SubmitConfiguration(
+      std::uint64_t token,
+      const wayland::kde_output_device_v2_t& device,
+      const wayland::kde_output_device_mode_v2_t* mode)
+  {
+    if (!OnOwnerThread() || m_stopped || !m_configuration ||
+        token == 0 || token != m_token || m_applyIssued ||
+        m_callbacks.Phase() != KWinTransactionPhase::PREPARED)
+      return KWinNativeSubmitResult::REJECTED;
+
+    return SubmitKWinPreparedConfiguration(
+        *m_configuration, device, mode, m_preparedIntent, m_applyIssued,
+        [&] { return m_callbacks.MarkSubmitted(token); },
+        [&] { (void)m_callbacks.Cancel(token); });
+  }
+
+  // Preserve the existing mode-only ingress until combined native authority
+  // and restoration admission are wired. Never silently discard colour intent.
   [[nodiscard]] KWinNativeSubmitResult SubmitMode(
       std::uint64_t token,
       const wayland::kde_output_device_v2_t& device,
       const wayland::kde_output_device_mode_v2_t& mode)
   {
-    if (!OnOwnerThread() || m_stopped ||
-        !m_configuration || !*m_configuration ||
-        !device || !mode ||
-        token == 0 || token != m_token ||
-        m_applyIssued ||
-        m_callbacks.Phase() != KWinTransactionPhase::PREPARED)
+    if (!OnOwnerThread() || !m_preparedIntent.changeMode ||
+        m_preparedIntent.changeHdr || m_preparedIntent.targetWcg)
       return KWinNativeSubmitResult::REJECTED;
-
-    // A property request alone does not apply a configuration.
-    // Do not transition to SUBMITTED until the mode request
-    // has been marshalled successfully.
-    try
-    {
-      m_configuration->mode(device, mode);
-    }
-    catch (...)
-    {
-      (void)m_callbacks.Cancel(token);
-      return KWinNativeSubmitResult::REJECTED;
-    }
-
-    if (!m_callbacks.MarkSubmitted(token))
-      return KWinNativeSubmitResult::REJECTED;
-
-    // Record one-shot admission before marshalling apply().
-    // KWin's applied callback must observe SUBMITTED.
-    m_applyIssued = true;
-
-    try
-    {
-      m_configuration->apply();
-    }
-    catch (...)
-    {
-      // apply() may have marshalled before reporting an error. Preserve the
-      // unresolved transaction and its callback/configuration ownership until
-      // KWin acknowledgement or exact physical observation resolves it.
-      return KWinNativeSubmitResult::UNCERTAIN;
-    }
-
-    // This is a submitted request, not KWin acknowledgement
-    // and not independently verified physical output.
-    return KWinNativeSubmitResult::SUBMITTED;
+    return SubmitConfiguration(token, device, &mode);
   }
 
   [[nodiscard]] bool CancelPrepared(std::uint64_t token)
@@ -245,6 +212,23 @@ public:
     if (!OnOwnerThread() || m_stopped || token != m_token)
       return std::nullopt;
     return m_callbacks.VerifiedObservation(token);
+  }
+
+  [[nodiscard]] bool ResolveColourTerminal(
+      std::uint64_t token,
+      std::chrono::steady_clock::time_point now,
+      std::optional<std::uint64_t> currentDeviceGeneration)
+  {
+    return OnOwnerThread() && !m_stopped && token == m_token &&
+           m_callbacks.ResolveColourTerminal(token, now, currentDeviceGeneration);
+  }
+
+  [[nodiscard]] std::optional<KWinColourTerminalResolution> ColourTerminalResolution(
+      std::uint64_t token) const
+  {
+    if (!OnOwnerThread() || m_stopped || token != m_token)
+      return std::nullopt;
+    return m_callbacks.ColourTerminalResolution(token);
   }
 
   [[nodiscard]] std::string FailureReason() const
@@ -315,6 +299,7 @@ private:
   std::optional<wayland::kde_output_configuration_v2_t>
       m_configuration;
 
+  KWinTransactionIntent m_preparedIntent;
   std::uint64_t m_token{};
   bool m_applyIssued{};
   bool m_stopped{};
