@@ -1164,6 +1164,30 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_FEEDBACK, feedback.feedbackId);
 }
 
+void CWinSystemWaylandVulkan::SetOwnerAwaitingPresentationFeedback(bool awaiting) noexcept
+{
+  if (!awaiting)
+  {
+    m_ownerAwaitingPresentationFeedback.store(false, std::memory_order_release);
+    return;
+  }
+
+  uint64_t queuedFeedbackId{};
+  {
+    // Serialize arming the wait with the callback's inbox insertion and wake decision.
+    // The application snapshots its wake generation before the pass, so a notification
+    // here also covers feedback queued after the last consume but before the wait was armed.
+    std::lock_guard lock(m_firstPresentationFeedbackMutex);
+    m_ownerAwaitingPresentationFeedback.store(true, std::memory_order_release);
+    if (!m_pendingNativePresentationFeedback.empty())
+      queuedFeedbackId = m_pendingNativePresentationFeedback.front().feedbackId;
+  }
+  // Wake only; consumption and all presentation authority remain on the runtime owner.
+  if (queuedFeedbackId != 0)
+    if (const auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_FEEDBACK, queuedFeedbackId);
+}
+
 void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
@@ -6919,8 +6943,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       m_idlePresentRender == IdlePresentWait::PRESENTATION_RELEASE
           ? static_cast<uint64_t>(std::max<int64_t>(m_latchWindowReleaseDelayNs, 0))
           : 0;
-  m_ownerAwaitingPresentationFeedback.store(
-      m_idlePresentRender == IdlePresentWait::PRESENTATION_FEEDBACK, std::memory_order_release);
+  SetOwnerAwaitingPresentationFeedback(
+      m_idlePresentRender == IdlePresentWait::PRESENTATION_FEEDBACK);
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.

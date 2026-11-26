@@ -480,6 +480,7 @@ private:
       KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe) noexcept;
   void HandleNativePresentationFeedback(
       const CWinSystemWayland::NativePresentationFeedback& feedback) noexcept;
+  void SetOwnerAwaitingPresentationFeedback(bool awaiting) noexcept;
   void ConsumeNativePresentationFeedback() noexcept;
   [[nodiscard]] bool CancelRuntimePresentationFeedback(uint64_t feedbackId,
                                                        uint64_t authorityIdentity) noexcept;
@@ -635,8 +636,9 @@ private:
   //! With IdlePresentWait::PRESENTATION_RELEASE: time from the end of that pass to the release.
   uint64_t m_idlePresentReleaseDelayNs{0};
   //! Whether the owner's latest pass is waiting for presentation feedback before it may submit
-  //! again. Written by the owner thread, read by the Wayland event thread to decide whether a
-  //! feedback handoff must wake the owner.
+  //! again. The true transition and inbox recheck share the callback's inbox mutex;
+  //! false transitions need no inbox inspection. Read by the Wayland event thread to
+  //! decide whether a feedback handoff must wake the owner.
   std::atomic<bool> m_ownerAwaitingPresentationFeedback{false};
   //! Owner thread: the release delay computed by the latest latch-window hold.
   int64_t m_latchWindowReleaseDelayNs{0};

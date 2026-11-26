@@ -576,6 +576,11 @@ public:
     system.HandleNativePresentationFeedback(feedback);
   }
 
+  static void SetOwnerAwaitingPresentationFeedback(CWinSystemWaylandVulkan& system, bool awaiting)
+  {
+    system.SetOwnerAwaitingPresentationFeedback(awaiting);
+  }
+
   static size_t PendingNativePresentationFeedbackCount(
       CWinSystemWaylandVulkan& system)
   {
