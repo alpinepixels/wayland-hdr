@@ -15,6 +15,7 @@
 #include "guilib/GUIControl.h"
 #include "guilib/GUIControlGroup.h"
 #include "guilib/GUIDialog.h"
+#include "guilib/GUIFont.h"
 #include "guilib/IWindowManagerCallback.h"
 #include "GUIInfoManager.h"
 #include "guilib/GUIWindow.h"
@@ -1385,4 +1386,77 @@ TEST(TestGUIWindowTransition, GuiOnlyVideoLibraryRetentionRequiresSettledContent
 TEST(TestGUIWindowTransition, GuiOnlyUnqualifiedWindowCannotRetainEvenWhenSettled)
 {
   CheckGuiOnlyWindowRetention(5499, false);
+}
+
+
+TEST(TestGUIFontScroll, InitialDelayOnlyInvalidatesScrollingModeTransition)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+
+  CGUIFont font("test", 0, 0, 0, 1.0f, 1.0f, nullptr);
+  const vecText text{'A'};
+
+  for (const int speed : {60, -60})
+  {
+    SCOPED_TRACE(speed);
+
+    CScrollInfo scroll(50, 0, speed);
+    const float initialPosition = scroll.m_pixelPos;
+
+    for (unsigned int remaining = 49; remaining > 0; --remaining)
+    {
+      EXPECT_FALSE(font.UpdateScrollInfo(text, scroll));
+      EXPECT_EQ(remaining, scroll.m_waitTime);
+      EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
+    }
+
+    // The final step changes the font's rendering mode.
+    EXPECT_TRUE(font.UpdateScrollInfo(text, scroll));
+    EXPECT_EQ(0u, scroll.m_waitTime);
+    EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
+
+    // Supply measured-width equivalents without requiring a GPU font.
+    scroll.m_widthValid = true;
+    scroll.m_textWidth = 80.0f;
+    scroll.m_totalWidth = 100.0f;
+
+    // Genuine scrolling movement must continue to invalidate.
+    EXPECT_TRUE(font.UpdateScrollInfo(text, scroll));
+    EXPECT_GT(scroll.m_pixelPos, initialPosition);
+
+    // A new scrolling cycle restores the original delay.
+    scroll.Reset();
+    EXPECT_EQ(50u, scroll.m_waitTime);
+    EXPECT_FALSE(font.UpdateScrollInfo(text, scroll));
+    EXPECT_EQ(49u, scroll.m_waitTime);
+  }
+}
+
+TEST(TestGUIFontScroll, StationaryTextDoesNotInvalidateDuringScrollDelay)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+
+  CGUIFont font("test", 0, 0, 0, 1.0f, 1.0f, nullptr);
+  const vecText text{'A'};
+
+  CScrollInfo scroll(3, 0, 60);
+  scroll.SetSpeed(0);
+
+  const float initialPosition = scroll.m_pixelPos;
+
+  for (unsigned int remaining = 3; remaining > 0; --remaining)
+  {
+    EXPECT_FALSE(font.UpdateScrollInfo(text, scroll));
+    EXPECT_EQ(remaining - 1, scroll.m_waitTime);
+    EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
+  }
+
+  scroll.m_widthValid = true;
+  scroll.m_textWidth = 80.0f;
+  scroll.m_totalWidth = 100.0f;
+
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll));
+  EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
 }

@@ -153,8 +153,11 @@ bool CGUIFont::UpdateScrollInfo(std::span<const character_t> text, CScrollInfo& 
   //
   if (scrollInfo.m_waitTime)
   {
-    scrollInfo.m_waitTime--;
-    return true;
+    --scrollInfo.m_waitTime;
+
+    // The initial delay does not change the rendered text. Only
+    // its final step can switch the font into scrolling mode.
+    return scrollInfo.m_waitTime == 0 && scrollInfo.m_pixelSpeed != 0.0f;
   }
 
   if (text.empty())
