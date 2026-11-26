@@ -25,4 +25,24 @@ inline float RetainedGuiFeedbackWaitBoundMs(float ordinaryBoundMs,
   return std::min({1000.0f / refreshHz, maximumBoundMs,
                    static_cast<float>(*selectionStepDelayNs) / 1'000'000.0f});
 }
+//! Only a currently certified clean GUI pass may relax the historical activity hold.
+inline float SettledGuiWaitBoundMs(float ordinaryBoundMs,
+                                   bool cleanWindow,
+                                   bool guiActive,
+                                   float refreshHz)
+{
+  if (!cleanWindow)
+    return ordinaryBoundMs;
+
+  constexpr float MAINTENANCE_BOUND_MS = 1000.0f / 60.0f;
+  if (!guiActive)
+    return MAINTENANCE_BOUND_MS;
+
+  // Recent rendering can signal intermittent animation. Recheck within one
+  // refresh, without imposing a one-millisecond poll on already settled work.
+  if (!std::isfinite(refreshHz) || refreshHz <= 0.0f)
+    return ordinaryBoundMs;
+
+  return std::max(ordinaryBoundMs, std::min(1000.0f / refreshHz, MAINTENANCE_BOUND_MS));
+}
 } // namespace KODI::APPLICATION

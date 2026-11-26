@@ -7,6 +7,7 @@
  */
 
 #include "ServiceBroker.h"
+#include "application/ApplicationRenderWaitPolicy.h"
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "guilib/GUIComponent.h"
@@ -1352,6 +1353,28 @@ TEST(TestGUIWindowTransition, GuiOnlyHomeRetentionRequiresSettledContent)
 TEST(TestGUIWindowTransition, GuiOnlyPlayerSettingsRetentionRequiresSettledContent)
 {
   CheckGuiOnlyWindowRetention(WINDOW_SETTINGS_PLAYER, true);
+}
+
+TEST(TestGUIWindowTransition, GuiOnlySettingsMenuRetentionRequiresSettledContent)
+{
+  CheckGuiOnlyWindowRetention(WINDOW_SETTINGS_MENU, true);
+}
+
+TEST(TestGUIWindowTransition, GuiOnlySystemSettingsRetentionRequiresSettledContent)
+{
+  CheckGuiOnlyWindowRetention(WINDOW_SETTINGS_SYSTEM, true);
+}
+
+TEST(TestGUIWindowTransition, CertifiedSettledGuiWaitPreservesActiveAndMaintenanceBounds)
+{
+  using KODI::APPLICATION::SettledGuiWaitBoundMs;
+  EXPECT_FLOAT_EQ(SettledGuiWaitBoundMs(1.0f, false, true, 144.0f), 1.0f);
+  EXPECT_FLOAT_EQ(SettledGuiWaitBoundMs(6.0f, false, false, 144.0f), 6.0f);
+  EXPECT_FLOAT_EQ(SettledGuiWaitBoundMs(1.0f, true, true, 144.0f), 1000.0f / 144.0f);
+  EXPECT_FLOAT_EQ(SettledGuiWaitBoundMs(1.0f, true, true, 240.0f), 1000.0f / 240.0f);
+  EXPECT_FLOAT_EQ(SettledGuiWaitBoundMs(1.0f, true, true, 30.0f), 1000.0f / 60.0f);
+  EXPECT_FLOAT_EQ(SettledGuiWaitBoundMs(1.0f, true, true, 0.0f), 1.0f);
+  EXPECT_FLOAT_EQ(SettledGuiWaitBoundMs(1.0f, true, false, 144.0f), 1000.0f / 60.0f);
 }
 
 TEST(TestGUIWindowTransition, GuiOnlyVideoLibraryRetentionRequiresSettledContent)

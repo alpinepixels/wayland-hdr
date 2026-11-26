@@ -1772,13 +1772,13 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
     // Input and messages interrupt the same generation-based work signal. Keep a bounded
     // maintenance poll for skin timers and input sources that do not signal the port.
     // Only a clean, processed, non-playing qualified window may relax the refresh-bound wait.
-    constexpr float SETTLED_GUI_BOUND_MS = 1000.0f / 60.0f;
     const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
-    const bool cleanWindow = pass.settledGui && !guiActive &&
+    const bool cleanWindow = pass.settledGui &&
         m_lastProcessedActiveWindow == windowManager.GetActiveWindow() &&
         !GetComponent<CApplicationPlayer>()->IsPlaying() &&
         windowManager.CanRetainGuiOnlyWindow();
-    const float settledGuiBoundMs = cleanWindow ? SETTLED_GUI_BOUND_MS : idleFeedbackBoundMs;
+    const float settledGuiBoundMs = KODI::APPLICATION::SettledGuiWaitBoundMs(
+        idleFeedbackBoundMs, cleanWindow, guiActive, displayRefreshHz);
     const float remainingMs =
         frameCallbackPending
             ? deadlineMs

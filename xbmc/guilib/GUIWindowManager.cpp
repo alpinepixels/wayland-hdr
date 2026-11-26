@@ -1525,12 +1525,13 @@ bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
-  // Extend the GUI-only pilot to ordinary library and player settings windows.
+  // Qualify ordinary library and settings windows for GUI-only retention.
   // Other windows and running dialogs retain their existing rendering policy.
   // Backend publication authority is established separately.
   const int activeWindow = GetActiveWindow();
   if ((activeWindow != WINDOW_HOME && activeWindow != WINDOW_VIDEO_NAV &&
-       activeWindow != WINDOW_SETTINGS_PLAYER) ||
+       activeWindow != WINDOW_SETTINGS_PLAYER && activeWindow != WINDOW_SETTINGS_MENU &&
+       activeWindow != WINDOW_SETTINGS_SYSTEM) ||
       IsNested() || m_waitingForWindowClose || !m_pendingWindowTransitions.empty())
     return false;
 
