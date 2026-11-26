@@ -14,7 +14,13 @@
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 
+#include <atomic>
 #include <utility>
+
+namespace
+{
+std::atomic<uint64_t> g_layoutMaterializationRevision{0};
+} // namespace
 
 bool CGUIListItem::CaseInsensitiveCompare::operator()(const std::string_view& s1,
                                                       const std::string_view& s2) const
@@ -321,9 +327,17 @@ void CGUIListItem::FreeMemory(bool immediately)
   }
 }
 
+uint64_t CGUIListItem::GetLayoutMaterializationRevision()
+{
+  return g_layoutMaterializationRevision.load(std::memory_order_relaxed);
+}
+
 void CGUIListItem::SetLayout(std::unique_ptr<CGUIListItemLayout> layout)
 {
+  const bool materialized = layout && !m_layout && !m_focusedLayout;
   m_layout = std::move(layout);
+  if (materialized)
+    g_layoutMaterializationRevision.fetch_add(1, std::memory_order_relaxed);
 }
 
 CGUIListItemLayout *CGUIListItem::GetLayout()
@@ -333,7 +347,10 @@ CGUIListItemLayout *CGUIListItem::GetLayout()
 
 void CGUIListItem::SetFocusedLayout(std::unique_ptr<CGUIListItemLayout> layout)
 {
+  const bool materialized = layout && !m_layout && !m_focusedLayout;
   m_focusedLayout = std::move(layout);
+  if (materialized)
+    g_layoutMaterializationRevision.fetch_add(1, std::memory_order_relaxed);
 }
 
 CGUIListItemLayout *CGUIListItem::GetFocusedLayout()

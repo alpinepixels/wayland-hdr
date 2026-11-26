@@ -17,6 +17,7 @@
 #include "IGUIContainer.h"
 #include "utils/Stopwatch.h"
 
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <optional>
@@ -165,6 +166,12 @@ protected:
   int ScrollCorrectionRange() const;
   inline float Size() const;
   void FreeMemory(int keepStart, int keepEnd);
+  // Invalidate before changing membership or order of m_items.
+  void InvalidateMaterializedItems();
+  const std::vector<int>& GetMaterializedItemIndices();
+  void CreateItemLayout(CGUIListItem& item, const CGUIListItemLayout& layout, bool focused);
+  // Current for additions; released layouts are pruned on lookup.
+  bool HasCurrentMaterializedItemIndex() const;
   void GetCurrentLayouts();
   CGUIListItemLayout *GetFocusedLayout() const;
 
@@ -182,6 +189,13 @@ protected:
   float m_screenEnd;
 
   std::vector<std::shared_ptr<CGUIListItem>> m_items;
+  // An ordered, non-owning index; never prolong item or layout lifetime.
+  // The original scan is cheaper for short lists.
+  static constexpr size_t MATERIALIZED_INDEX_MIN_ITEMS = 128;
+  std::vector<int> m_materializedItemIndices;
+  std::optional<uint64_t> m_materializedRevision;
+  std::optional<bool> m_materializedItemsUnique;
+  size_t m_materializedItemCount{0};
   typedef std::vector<std::shared_ptr<CGUIListItem>>::iterator iItems;
   std::shared_ptr<CGUIListItem> m_lastItem;
 

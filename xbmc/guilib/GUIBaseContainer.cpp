@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <unordered_set>
 
 #include <tinyxml.h>
 
@@ -257,7 +258,7 @@ void CGUIBaseContainer::ProcessItem(float posX,
   {
     if (!item->GetFocusedLayout())
     {
-      item->SetFocusedLayout(std::make_unique<CGUIListItemLayout>(*m_focusedLayout, this));
+      CreateItemLayout(*item, *m_focusedLayout, true);
     }
     if (item->GetFocusedLayout())
     {
@@ -283,8 +284,7 @@ void CGUIBaseContainer::ProcessItem(float posX,
       item->GetFocusedLayout()->SetFocusedItem(0);  // focus is not set
     if (!item->GetLayout())
     {
-      auto layout = std::make_unique<CGUIListItemLayout>(*m_layout, this);
-      item->SetLayout(std::move(layout));
+      CreateItemLayout(*item, *m_layout, false);
     }
     if (item->GetFocusedLayout() && item->GetFocusedLayout()->IsAnimating(ANIM_TYPE_UNFOCUS))
       item->GetFocusedLayout()->Process(item.get(), m_parentID, currentTime, dirtyregions);
@@ -1208,10 +1208,9 @@ void CGUIBaseContainer::UpdateVisibility(const CGUIListItem *item)
 void CGUIBaseContainer::AssignDepth()
 {
   std::shared_ptr<CGUIListItem> focusedItem = nullptr;
-  int32_t current = 0;
-
-  for (const auto& item : m_items)
+  const auto assignItemDepth = [&](int current)
   {
+    const auto& item = m_items[current];
     bool focused = (current == GetOffset() + GetCursor());
     if (focused)
     {
@@ -1224,7 +1223,17 @@ void CGUIBaseContainer::AssignDepth()
       if (item->GetLayout())
         item->GetLayout()->AssignDepth();
     }
-    current++;
+  };
+
+  if (m_items.size() < MATERIALIZED_INDEX_MIN_ITEMS)
+  {
+    for (int current = 0; current < static_cast<int>(m_items.size()); ++current)
+      assignItemDepth(current);
+  }
+  else
+  {
+    for (int current : GetMaterializedItemIndices())
+      assignItemDepth(current);
   }
 
   if (focusedItem)
@@ -1467,6 +1476,7 @@ void CGUIBaseContainer::Reset()
 {
   ResetHeldNavigation();
   m_wasReset = true;
+  InvalidateMaterializedItems();
   for (const auto& item : m_items)
     item->FreeMemory();
   m_items.clear();
@@ -1518,8 +1528,113 @@ void CGUIBaseContainer::SetRenderOffset(const CPoint &offset)
   m_renderOffset = offset;
 }
 
+void CGUIBaseContainer::InvalidateMaterializedItems()
+{
+  m_materializedItemIndices.clear();
+  m_materializedRevision.reset();
+  m_materializedItemsUnique.reset();
+  m_materializedItemCount = 0;
+}
+
+bool CGUIBaseContainer::HasCurrentMaterializedItemIndex() const
+{
+  return m_materializedItemCount == m_items.size() &&
+         m_materializedRevision == CGUIListItem::GetLayoutMaterializationRevision();
+}
+
+const std::vector<int>& CGUIBaseContainer::GetMaterializedItemIndices()
+{
+  if (m_materializedItemCount != m_items.size())
+    InvalidateMaterializedItems();
+
+  const auto revision = CGUIListItem::GetLayoutMaterializationRevision();
+  if (m_materializedRevision != revision)
+  {
+    // A shared item may have gained a layout outside this container. Reconcile
+    // with the complete membership before relying on the sparse index.
+    m_materializedItemIndices.clear();
+    std::unordered_set<const CGUIListItem*> identities;
+    if (!m_materializedItemsUnique.has_value())
+      identities.reserve(m_items.size());
+    bool unique = true;
+    for (int index = 0; index < static_cast<int>(m_items.size()); ++index)
+    {
+      const auto& item = m_items[index];
+      if (!m_materializedItemsUnique.has_value() && !identities.insert(item.get()).second)
+        unique = false;
+      if (item->GetLayout() || item->GetFocusedLayout())
+        m_materializedItemIndices.emplace_back(index);
+    }
+    if (!m_materializedItemsUnique.has_value())
+      m_materializedItemsUnique = unique;
+    m_materializedItemCount = m_items.size();
+    m_materializedRevision = revision;
+  }
+  else
+  {
+    // Removal does not require a full rescan. Items can release their layouts
+    // independently of a container, so discard stale entries before use.
+    std::erase_if(m_materializedItemIndices,
+                  [this](int index)
+                  {
+                    return !m_items[index]->GetLayout() && !m_items[index]->GetFocusedLayout();
+                  });
+  }
+  return m_materializedItemIndices;
+}
+
+void CGUIBaseContainer::CreateItemLayout(CGUIListItem& item,
+                                         const CGUIListItemLayout& layout,
+                                         bool focused)
+{
+  const auto revision = CGUIListItem::GetLayoutMaterializationRevision();
+  const auto position = item.GetCurrentItem(); // one-based, set before ProcessItem
+  const bool track = m_materializedItemsUnique.value_or(false) &&
+                     m_materializedItemCount == m_items.size() &&
+                     m_materializedRevision == revision && position > 0 &&
+                     position <= m_items.size() && m_items[position - 1].get() == &item &&
+                     !item.GetLayout() && !item.GetFocusedLayout();
+
+  auto created = std::make_unique<CGUIListItemLayout>(layout, this);
+  if (focused)
+    item.SetFocusedLayout(std::move(created));
+  else
+    item.SetLayout(std::move(created));
+
+  // Account for our own first materialization without scanning the full list.
+  // Duplicate identities or any intervening materialization elsewhere leave
+  // the revision stale and force reconciliation on the next lookup.
+  if (track && m_materializedItemsUnique.value_or(false) && m_materializedRevision == revision &&
+      m_materializedItemCount == m_items.size() && position <= m_items.size() &&
+      m_items[position - 1].get() == &item &&
+      CGUIListItem::GetLayoutMaterializationRevision() == revision + 1)
+  {
+    const int index = static_cast<int>(position - 1);
+    const auto it = std::lower_bound(m_materializedItemIndices.begin(),
+                                     m_materializedItemIndices.end(), index);
+    if (it == m_materializedItemIndices.end() || *it != index)
+      m_materializedItemIndices.insert(it, index);
+    m_materializedRevision = revision + 1;
+  }
+}
+
 void CGUIBaseContainer::FreeMemory(int keepStart, int keepEnd)
 {
+  if (m_items.size() >= MATERIALIZED_INDEX_MIN_ITEMS)
+  {
+    // Preserve the original inclusive keep range (including wrapping) and
+    // list order. A shared item occurring outside the range is released even
+    // if another occurrence is inside it, as in the original full scan.
+    for (int index : GetMaterializedItemIndices())
+    {
+      const bool release = keepStart < keepEnd ? index < keepStart || index > keepEnd
+                                              : index > keepEnd && index < keepStart;
+      if (release)
+        m_items[index]->FreeMemory();
+    }
+    return;
+  }
+
   if (keepStart < keepEnd)
   { // remove before keepStart and after keepEnd
     for (int i = 0; i < keepStart && i < (int)m_items.size(); ++i)
