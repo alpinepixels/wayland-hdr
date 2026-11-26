@@ -4202,11 +4202,19 @@ void CVideoPlayer::HandleMessages()
 
       m_playSpeed = speed;
 
+      const bool wasBuffering =
+          m_caching == CACHESTATE_INIT || m_caching == CACHESTATE_FULL;
+
       m_caching = CACHESTATE_DONE;
       m_clock.SetSpeed(speed);
       m_VideoPlayerAudio->SetSpeed(speed);
       m_VideoPlayerVideo->SetSpeed(speed);
       m_streamPlayerSpeed = speed;
+
+      // Speed commands can complete caching without passing through
+      // SetCaching(). Publish the same buffering-exit notification.
+      if (wasBuffering)
+        m_callback.OnPlayBackBuffering(false);
 
       CLog::Log(LOGWARNING,
                 "PLAYSPEED applied current={} caching={} streamSpeed={} "
