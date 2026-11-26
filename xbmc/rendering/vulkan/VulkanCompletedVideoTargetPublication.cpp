@@ -573,13 +573,74 @@ bool VulkanCompletedVideoTargetPublication::RetireOutput(
 const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindExact(
     const VideoPictureIdentity& source) const noexcept
 {
-  const auto retained = std::find_if(m_retained.cbegin(), m_retained.cend(),
+  // Publications are retained in completion order. With a successor-ticket re-execution a
+  // source can briefly hold two progressive publications; the source-only accessor names the
+  // newest, matching CURRENT.
+  const auto retained = std::find_if(m_retained.crbegin(), m_retained.crend(),
                                      [&](const RetainedPublication& entry)
                                      {
                                        return SameSource(entry.target.source, source) &&
                                               !entry.target.fieldOutputOperation;
                                      });
-  return retained == m_retained.cend() ? nullptr : &retained->target;
+  return retained == m_retained.crend() ? nullptr : &retained->target;
+}
+
+const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindExactForTicket(
+    const VideoPictureIdentity& source,
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket) const noexcept
+{
+  const auto retained = std::find_if(m_retained.crbegin(), m_retained.crend(),
+                                     [&](const RetainedPublication& entry)
+                                     {
+                                       return SameSource(entry.target.source, source) &&
+                                              !entry.target.fieldOutputOperation &&
+                                              entry.target.workTicket == ticket;
+                                     });
+  return retained == m_retained.crend() ? nullptr : &retained->target;
+}
+
+bool VulkanCompletedVideoTargetPublication::RetireSupersededSourceWork(
+    const VideoPictureIdentity& source,
+    const KODI::VIDEO::VideoPresentationWorkTicket& retainedTicket)
+{
+  if (!retainedTicket.IsValid() || retainedTicket.source != source)
+    return false;
+  const auto kept = std::find_if(m_retained.crbegin(), m_retained.crend(),
+                                 [&](const RetainedPublication& entry)
+                                 {
+                                   return SameSource(entry.target.source, source) &&
+                                          !entry.target.fieldOutputOperation &&
+                                          entry.target.workTicket == std::optional{retainedTicket};
+                                 });
+  if (kept == m_retained.crend())
+    return false;
+  // Superseded means older: only publications completed before the retained one retire. A
+  // newer publication of the source is never retired in favour of an older ticket.
+  const auto keptPublicationIdentity = kept->target.publicationIdentity;
+  bool retired = false;
+  for (auto retained = m_retained.begin(); retained != m_retained.end();)
+  {
+    if (retained->target.publicationIdentity == keptPublicationIdentity)
+      break;
+    if (!SameSource(retained->target.source, source) || retained->target.fieldOutputOperation ||
+        retained->target.workTicket == std::optional{retainedTicket})
+    {
+      ++retained;
+      continue;
+    }
+    if (retained->pool)
+      retained->pool->InvalidateStable(retained->work);
+    retained = m_retained.erase(retained);
+    retired = true;
+  }
+  if (retired && m_current && SameSource(m_current->source, source) &&
+      !m_current->fieldOutputOperation && m_current->workTicket != std::optional{retainedTicket})
+  {
+    const auto* const kept = FindExactForTicket(source, retainedTicket);
+    m_current = kept ? std::optional{*kept} : std::nullopt;
+  }
+  ClearPoolIfUnowned();
+  return retired;
 }
 
 const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindExact(
@@ -658,13 +719,17 @@ VulkanCompletedVideoTargetPublication::ObserveExactCurrent(
 {
   if (!current.IsCurrent() || !current.workTicket)
     return std::nullopt;
-  auto snapshot = ObserveExact(current.identity, std::nullopt, runtimeGeneration,
-                              current.workTicket
-                                  ? current.workTicket->rendererExecutionGeneration
-                                  : current.rendererExecution
-                                        ? current.rendererExecution->rendererExecutionGeneration
-                                        : 0);
-  return snapshot && snapshot->key.workTicket == current.workTicket ? snapshot : std::nullopt;
+  const auto* const target = FindExactForTicket(current.identity, current.workTicket);
+  if (!target)
+    return std::nullopt;
+  auto snapshot = MakeVulkanCompletedVideoTargetSnapshot(
+      *target, runtimeGeneration,
+      current.workTicket ? current.workTicket->rendererExecutionGeneration
+      : current.rendererExecution ? current.rendererExecution->rendererExecutionGeneration
+                                  : 0);
+  return snapshot.IsStructurallyValid() && snapshot.key.workTicket == current.workTicket
+             ? std::optional{std::move(snapshot)}
+             : std::nullopt;
 }
 
 std::optional<VulkanCompletedVideoTargetSnapshot>
@@ -690,13 +755,17 @@ VulkanCompletedVideoTargetPublication::ObserveExactCurrentSource(
 {
   if (!current.IsCurrent())
     return std::nullopt;
-  auto snapshot = ObserveExact(current.identity, std::nullopt, runtimeGeneration,
-                              current.workTicket
-                                  ? current.workTicket->rendererExecutionGeneration
-                                  : current.rendererExecution
-                                        ? current.rendererExecution->rendererExecutionGeneration
-                                        : 0);
-  return snapshot && snapshot->key.workTicket == current.workTicket ? snapshot : std::nullopt;
+  const auto* const target = FindExactForTicket(current.identity, current.workTicket);
+  if (!target)
+    return std::nullopt;
+  auto snapshot = MakeVulkanCompletedVideoTargetSnapshot(
+      *target, runtimeGeneration,
+      current.workTicket ? current.workTicket->rendererExecutionGeneration
+      : current.rendererExecution ? current.rendererExecution->rendererExecutionGeneration
+                                  : 0);
+  return snapshot.IsStructurallyValid() && snapshot.key.workTicket == current.workTicket
+             ? std::optional{std::move(snapshot)}
+             : std::nullopt;
 }
 
 VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::AcquireStableRead(

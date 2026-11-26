@@ -581,6 +581,208 @@ struct VulkanRuntimeVideoGraph::PendingBobOperation
   }
 };
 
+struct VulkanRuntimeVideoGraph::ProcessingReexecutionInputs
+{
+  VideoPicture picture;
+  KODI::VIDEO::QualifiedVideoExecution execution;
+  KODI::VIDEO::VideoColorRenderRequest color;
+  uint32_t width{};
+  uint32_t height{};
+
+  ProcessingReexecutionInputs(const VideoPicture& pictureIn,
+                              const KODI::VIDEO::QualifiedVideoExecution& executionIn,
+                              const KODI::VIDEO::VideoColorRenderRequest& colorIn,
+                              uint32_t widthIn,
+                              uint32_t heightIn)
+    : execution(executionIn), color(colorIn), width(widthIn), height(heightIn)
+  {
+    picture.CopyRef(pictureIn);
+  }
+};
+
+struct VulkanRuntimeVideoGraph::PendingProcessingReexecution
+{
+  std::shared_ptr<const ProcessingReexecutionInputs> inputs;
+  KODI::VIDEO::QualifiedVideoExecution execution;
+  KODI::VIDEO::VideoColorRenderRequest color;
+  KODI::VIDEO::VideoPresentationWorkTicket predecessor;
+  KODI::VIDEO::VideoPresentationWorkTicket successor;
+};
+
+std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs>
+VulkanRuntimeVideoGraph::MakeProcessingReexecutionInputs(
+    const VideoPicture& picture,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    const KODI::VIDEO::VideoColorRenderRequest& color,
+    uint32_t width,
+    uint32_t height) noexcept
+{
+  // v1: single-primary progressive processing only (FEL/layered and Bob keep today's path).
+  if (!execution.ProcessRequest() || execution.contributors.enhancement ||
+      !execution.contributors.presentationWorkTicket ||
+      color.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+    return {};
+  try
+  {
+    return std::make_shared<const ProcessingReexecutionInputs>(picture, execution, color, width,
+                                                               height);
+  }
+  catch (...)
+  {
+    return {};
+  }
+}
+
+bool VulkanRuntimeVideoGraph::RequestProcessingReexecution(
+    std::shared_ptr<const ProcessingReexecutionInputs> inputs,
+    const KODI::VIDEO::VideoPresentationWorkTicket& predecessor,
+    const KODI::VIDEO::VideoPresentationWorkTicket& successor,
+    const KODI::VIDEO::VideoProcessingColorState& processing) noexcept
+{
+  // The predecessor is the admitted ticket or a promoted successor of it; either way the same
+  // picture and handle. Its exact live publication is checked when the owner pass submits.
+  const auto& admitted = inputs ? inputs->execution.contributors.presentationWorkTicket
+                                : std::optional<KODI::VIDEO::VideoPresentationWorkTicket>{};
+  if (!inputs || !admitted || !predecessor.IsValid() || !successor.IsValid() ||
+      admitted->source != predecessor.source || admitted->handle != predecessor.handle ||
+      successor.source != predecessor.source || successor.handle != predecessor.handle ||
+      successor.identity == predecessor.identity ||
+      successor.runtimeGeneration != m_runtimeGeneration)
+    return false;
+  std::shared_ptr<PendingProcessingReexecution> pending;
+  try
+  {
+    pending = std::make_shared<PendingProcessingReexecution>(PendingProcessingReexecution{
+        inputs, inputs->execution, inputs->color, predecessor, successor});
+  }
+  catch (...)
+  {
+    return false;
+  }
+  // Same admission, new execution identity and new processing preferences only.
+  auto* request = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(&pending->execution.value);
+  if (!request)
+    return false;
+  request->processing.reconstruction.scaler = processing.reconstruction.scaler;
+  request->processing.pictureAdjustment = processing.pictureAdjustment;
+  pending->color.processing.reconstruction.scaler = processing.reconstruction.scaler;
+  pending->color.processing.pictureAdjustment = processing.pictureAdjustment;
+  pending->execution.contributors.presentationWorkTicket = successor;
+  if (!pending->execution.IsGenerationQualified())
+    return false;
+  std::lock_guard lock(m_processingReexecutionMutex);
+  m_requestedProcessingReexecution = std::move(pending);
+  return true;
+}
+
+RendererProcessingReexecutionStatus VulkanRuntimeVideoGraph::ObserveProcessingReexecution(
+    const VideoPictureIdentity& source,
+    const KODI::VIDEO::VideoPresentationWorkTicket& successor) noexcept
+{
+  {
+    std::lock_guard lock(m_processingReexecutionMutex);
+    if (m_requestedProcessingReexecution &&
+        m_requestedProcessingReexecution->successor == successor)
+      return RendererProcessingReexecutionStatus::PENDING;
+  }
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer)
+    return RendererProcessingReexecutionStatus::PENDING;
+  if (m_producer->Publication().FindExactForTicket(source, successor))
+    return RendererProcessingReexecutionStatus::PUBLISHED;
+  if (m_submittedProcessingReexecution == std::optional{successor} &&
+      (m_pendingSubmission || m_producer->HasActiveTransaction()))
+    return RendererProcessingReexecutionStatus::PENDING;
+  return RendererProcessingReexecutionStatus::NOT_PENDING;
+}
+
+void VulkanRuntimeVideoGraph::RequestSupersededProcessingRetirement(
+    const VideoPictureIdentity& source,
+    const KODI::VIDEO::VideoPresentationWorkTicket& successor) noexcept
+{
+  std::lock_guard lock(m_processingReexecutionMutex);
+  m_requestedSupersededRetirement.emplace(source, successor);
+}
+
+void VulkanRuntimeVideoGraph::ProgressProcessingReexecutionOwned(OperationClaim& claim) noexcept
+{
+  using KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
+  if (!claim.IsFor(*this) || !m_producer)
+    return;
+  std::shared_ptr<PendingProcessingReexecution> pending;
+  std::optional<std::pair<VideoPictureIdentity, KODI::VIDEO::VideoPresentationWorkTicket>>
+      retirement;
+  {
+    std::lock_guard lock(m_processingReexecutionMutex);
+    retirement = std::exchange(m_requestedSupersededRetirement, std::nullopt);
+    if (!m_pendingSubmission && !m_pendingBobOperation && !m_producer->HasActiveTransaction())
+      pending = std::exchange(m_requestedProcessingReexecution, nullptr);
+  }
+  if (retirement &&
+      m_producer->Publication().RetireSupersededSourceWork(retirement->first, retirement->second))
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                                "VULKAN-VIDEO-REEXECUTION superseded=RETIRED source={}:{}:{} "
+                                "ticket={}",
+                                retirement->first.epoch, retirement->first.sequence,
+                                retirement->first.timelineGeneration,
+                                retirement->second.identity.value);
+  if (!pending)
+    return;
+
+  const auto& source = pending->inputs->picture.identity;
+  std::optional<::VideoSourceLifetimeIdentity> canonicalLifetime;
+  {
+    std::lock_guard lifetimeLock(m_sourceLifetimeMutex);
+    canonicalLifetime = m_canonicalSourceLifetimeAuthority;
+  }
+  const bool lifetimeCurrent = canonicalLifetime && canonicalLifetime->IsValid() &&
+                               canonicalLifetime->epoch == source.epoch &&
+                               canonicalLifetime->timelineGeneration == source.timelineGeneration;
+  // The predecessor's output must still be live: re-execution replaces a presented picture,
+  // it never resurrects a retired one.
+  if (!lifetimeCurrent || pending->successor.runtimeGeneration != m_runtimeGeneration ||
+      !m_producer->Publication().FindExactForTicket(source, pending->predecessor))
+  {
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                                "VULKAN-VIDEO-REEXECUTION result=DROPPED source={}:{}:{} "
+                                "lifetimeCurrent={} successor={}",
+                                source.epoch, source.sequence, source.timelineGeneration,
+                                lifetimeCurrent, pending->successor.identity.value);
+    return;
+  }
+  const auto result =
+      SubmitOperation(claim, pending->inputs->picture, pending->execution,
+                      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity{}, pending->color,
+                      pending->inputs->width, pending->inputs->height);
+  if (result.status == LibplaceboOperationStatus::SUCCESS)
+  {
+    m_submittedProcessingReexecution = pending->successor;
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                                "VULKAN-VIDEO-REEXECUTION result=SUBMITTED source={}:{}:{} "
+                                "predecessor={} successor={}",
+                                source.epoch, source.sequence, source.timelineGeneration,
+                                pending->predecessor.identity.value,
+                                pending->successor.identity.value);
+    return;
+  }
+  if (result.status == LibplaceboOperationStatus::RETRY_LATER ||
+      result.status == LibplaceboOperationStatus::CPU_BUSY)
+  {
+    // Not consumed: hand it back unless a newer request superseded it meanwhile.
+    std::lock_guard lock(m_processingReexecutionMutex);
+    if (!m_requestedProcessingReexecution)
+      m_requestedProcessingReexecution = std::move(pending);
+    return;
+  }
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
+                              "VULKAN-VIDEO-REEXECUTION result=REJECTED source={}:{}:{} "
+                              "successor={} status={} predicate={}",
+                              source.epoch, source.sequence, source.timelineGeneration,
+                              pending->successor.identity.value, static_cast<int>(result.status),
+                              result.rejectionPredicate.empty() ? "NONE"
+                                                                : result.rejectionPredicate);
+}
+
 KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* VulkanRuntimeVideoGraph::ImporterFor(
     const VideoPicture& picture) noexcept
 {
@@ -955,6 +1157,7 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(OperationClaim& claim) 
   // Progress their exact completion records on every normal owner pass; otherwise the final
   // consumer of a source can remain retained indefinitely after its completion is signalled.
   m_producer->ProgressReadCompletions();
+  ProgressProcessingReexecutionOwned(claim);
   if (!m_pendingSubmission)
     return ProgressPendingBobOperation(claim);
 

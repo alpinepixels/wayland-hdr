@@ -1010,6 +1010,21 @@ protected:
   uint64_t m_schedulerLifecycleGeneration{1}; // m_presentlock
   uint64_t m_videoWorkTicketAuthorityGeneration{1}; // m_presentlock
   uint64_t m_nextVideoWorkTicketIdentity{}; // m_presentlock
+
+  // Successor work tickets: re-execution of the PRESENT_CURRENT picture under unchanged
+  // generations. All require m_presentlock to be NOT held by the caller.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  IssueSuccessorVideoPresentationWorkTicket(
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoColorPolicyResult* successorColorPolicy = nullptr);
+  // Owner-thread (FrameMove) progression of a paused processing-preference repaint.
+  void ProgressProcessingReexecution();
+  // A processing-preference change was published; FrameMove decides whether it repaints.
+  std::atomic_bool m_processingReexecutionRequested{false};
+  [[nodiscard]] bool PromoteSuccessorVideoPresentationWorkTicket(
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor);
+  [[nodiscard]] bool AbandonSuccessorVideoPresentationWorkTicket(
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor);
   uint64_t m_videoPresentationPermitAuthorityGeneration{1}; // m_presentlock
   uint64_t m_nextVideoPresentationPermitIdentity{}; // m_presentlock
   uint64_t m_nextVideoPermitDiagnosticRequest{}; // m_presentlock; trace correlation only
@@ -1064,6 +1079,13 @@ protected:
     KODI::VIDEO::VideoDecoderRoute decoderRoute{KODI::VIDEO::VideoDecoderRoute::UNKNOWN};
     RenderFrameHandle handle;
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+    // A PRESENT_CURRENT slot may hold one issued successor ticket for re-executing the same
+    // picture with new processing preferences (same generations, new identity). It is ISSUED
+    // while pending; workTicket stays the presentable ticket until the successor is promoted,
+    // at which point the predecessor becomes TERMINAL by derivation.
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> successorWorkTicket;
+    // The colour policy the successor executes; becomes colorPolicy on promotion.
+    std::optional<KODI::VIDEO::VideoColorPolicyResult> successorColorPolicy;
     // Captured after rendering this exact slot. Retaining it with the slot lets
     // asynchronous producer completion consume the original source semantics
     // after scheduler-current advances, without reconstructing them from the

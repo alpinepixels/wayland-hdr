@@ -1851,14 +1851,230 @@ KODI::VIDEO::VideoPresentationWorkTicketState CRenderManager::GetVideoPresentati
     return State::TERMINAL;
 
   const auto& frame = *slot.presentation;
-  if (frame.handle != ticket.handle || frame.identity != ticket.source || !frame.workTicket ||
-      *frame.workTicket != ticket)
+  if (frame.handle != ticket.handle || frame.identity != ticket.source || !frame.workTicket)
+    return State::TERMINAL;
+  if (frame.successorWorkTicket && *frame.successorWorkTicket == ticket)
+  {
+    if (frame.workTicketRevoked)
+      return State::REVOKED;
+    return slot.state == RenderSlotState::PRESENT_CURRENT ? State::ISSUED : State::TERMINAL;
+  }
+  if (*frame.workTicket != ticket)
     return State::TERMINAL;
   if (frame.workTicketRevoked)
     return State::REVOKED;
   if (slot.state == RenderSlotState::SUBMITTING)
     return State::ISSUED;
   return State::VALID;
+}
+
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+CRenderManager::IssueSuccessorVideoPresentationWorkTicket(
+    const RenderFrameHandle& handle,
+    const KODI::VIDEO::VideoColorPolicyResult* successorColorPolicy)
+{
+  std::unique_lock lock(m_presentlock);
+  if (handle.index <= 0 || handle.index >= m_QueueSize ||
+      m_nextVideoWorkTicketIdentity == std::numeric_limits<uint64_t>::max())
+    return std::nullopt;
+  auto& slot = m_slots[handle.index];
+  if (slot.state != RenderSlotState::PRESENT_CURRENT || !slot.presentation)
+    return std::nullopt;
+  auto& frame = *slot.presentation;
+  if (frame.handle != handle || !frame.workTicket || frame.workTicketRevoked ||
+      frame.successorWorkTicket || !frame.workTicket->IsValid() ||
+      frame.workTicket->handle != handle || frame.workTicket->source != frame.identity ||
+      frame.workTicket->identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
+      frame.workTicket->schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
+      frame.workTicket->timelineGeneration != m_dvdClock.GetTimelineGeneration())
+    return std::nullopt;
+
+  // Same admission, same generations: only the identity of the execution is new.
+  auto successor = *frame.workTicket;
+  successor.identity = {m_videoWorkTicketAuthorityGeneration, ++m_nextVideoWorkTicketIdentity};
+  if (!successor.IsValid())
+    return std::nullopt;
+  frame.successorWorkTicket = successor;
+  if (successorColorPolicy)
+    frame.successorColorPolicy = *successorColorPolicy;
+  return successor;
+}
+
+bool CRenderManager::PromoteSuccessorVideoPresentationWorkTicket(
+    const KODI::VIDEO::VideoPresentationWorkTicket& successor)
+{
+  std::unique_lock lock(m_presentlock);
+  if (successor.handle.index <= 0 || successor.handle.index >= m_QueueSize)
+    return false;
+  auto& slot = m_slots[successor.handle.index];
+  if (slot.state != RenderSlotState::PRESENT_CURRENT || !slot.presentation)
+    return false;
+  auto& frame = *slot.presentation;
+  if (frame.handle != successor.handle || frame.workTicketRevoked || !frame.workTicket ||
+      !frame.successorWorkTicket || *frame.successorWorkTicket != successor)
+    return false;
+  // A permit still being issued belongs to the predecessor's output; promote only once that
+  // exact issue has resolved so its ticket cannot become TERMINAL underneath it.
+  if (frame.presentationPermit)
+  {
+    const auto permit = m_videoPresentationPermits.find(frame.presentationPermit->identity.value);
+    if (permit != m_videoPresentationPermits.end() &&
+        (permit->second.state == KODI::VIDEO::VideoPresentationPermitState::RESERVED ||
+         permit->second.state == KODI::VIDEO::VideoPresentationPermitState::ISSUING))
+      return false;
+  }
+  frame.workTicket = successor;
+  frame.successorWorkTicket.reset();
+  if (frame.successorColorPolicy)
+    frame.colorPolicy = std::move(*frame.successorColorPolicy);
+  frame.successorColorPolicy.reset();
+  frame.presentationPermit.reset();
+  return true;
+}
+
+bool CRenderManager::AbandonSuccessorVideoPresentationWorkTicket(
+    const KODI::VIDEO::VideoPresentationWorkTicket& successor)
+{
+  std::unique_lock lock(m_presentlock);
+  if (successor.handle.index <= 0 || successor.handle.index >= m_QueueSize)
+    return false;
+  auto& slot = m_slots[successor.handle.index];
+  if (!slot.presentation || !slot.presentation->successorWorkTicket ||
+      *slot.presentation->successorWorkTicket != successor)
+    return false;
+  slot.presentation->successorWorkTicket.reset();
+  slot.presentation->successorColorPolicy.reset();
+  return true;
+}
+
+namespace
+{
+// A successor re-execution may change only the processing preferences. Every generation and
+// every route/output decision must be the one the predecessor ticket was admitted under.
+bool IsProcessingPreferenceOnlyChange(const KODI::VIDEO::VideoColorPolicyResult& admitted,
+                                      const KODI::VIDEO::VideoColorPolicyResult& resolved)
+{
+  const auto& a = admitted;
+  const auto& r = resolved;
+  return a.rendererGeneration == r.rendererGeneration &&
+         a.displayGeneration == r.displayGeneration &&
+         a.settingsGeneration == r.settingsGeneration && a.disposition == r.disposition &&
+         a.execution == r.execution && a.safeFallbackExecution == r.safeFallbackExecution &&
+         a.reason == r.reason && a.processing.path == r.processing.path &&
+         a.processing.dolbyVisionReshape == r.processing.dolbyVisionReshape &&
+         a.processing.toneMap == r.processing.toneMap &&
+         a.processing.dynamicMetadata == r.processing.dynamicMetadata &&
+         a.processing.colorMap.mode == r.processing.colorMap.mode &&
+         a.processing.colorMap.peakDetection == r.processing.colorMap.peakDetection &&
+         a.desiredOutput.encoding == r.desiredOutput.encoding &&
+         a.desiredOutput.mode == r.desiredOutput.mode &&
+         a.pictureAdjustmentEligible == r.pictureAdjustmentEligible &&
+         a.outputProcessingIntent.has_value() == r.outputProcessingIntent.has_value();
+}
+
+bool HasSameProcessingPreferences(const KODI::VIDEO::VideoProcessingColorState& left,
+                                  const KODI::VIDEO::VideoProcessingColorState& right)
+{
+  return left.reconstruction.scaler == right.reconstruction.scaler &&
+         left.pictureAdjustment == right.pictureAdjustment;
+}
+} // namespace
+
+void CRenderManager::ProgressProcessingReexecution()
+{
+  using KODI::VIDEO::PresentationPlaybackMode;
+  std::optional<PresentationFrame> current;
+  bool paused = false;
+  {
+    std::unique_lock lock(m_presentlock);
+    if (m_current.QueueIndexValid(m_QueueSize))
+      current = GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
+    paused = GetPlaybackModeLocked(m_dvdClock.GetTimingSnapshot()) ==
+             PresentationPlaybackMode::PAUSED_HOLD;
+  }
+  if (!current || !current->workTicket || !m_pRenderer)
+    return;
+
+  // 1. One successor at a time: resolve the outstanding one before considering a newer request.
+  if (current->successorWorkTicket)
+  {
+    const auto successor = *current->successorWorkTicket;
+    const auto status = m_pRenderer->ObserveProcessingReexecution(current->handle, successor);
+    if (status == RendererProcessingReexecutionStatus::PENDING)
+      return;
+    if (status == RendererProcessingReexecutionStatus::PUBLISHED &&
+        PromoteSuccessorVideoPresentationWorkTicket(successor))
+    {
+      m_pRenderer->RetireSupersededProcessingOutputs(current->handle, successor);
+      CLog::Log(LOGINFO,
+                "VIDEO-PROCESSING-REEXECUTION result=PROMOTED source={}:{}:{} ticket={}",
+                current->identity.epoch, current->identity.sequence,
+                current->identity.timelineGeneration, successor.identity.value);
+      current->workTicket = successor;
+      if (current->successorColorPolicy)
+        current->colorPolicy = *current->successorColorPolicy;
+    }
+    else if (status != RendererProcessingReexecutionStatus::PUBLISHED)
+    {
+      static_cast<void>(AbandonSuccessorVideoPresentationWorkTicket(successor));
+      CLog::Log(LOGINFO,
+                "VIDEO-PROCESSING-REEXECUTION result=ABANDONED source={}:{}:{} ticket={}",
+                current->identity.epoch, current->identity.sequence,
+                current->identity.timelineGeneration, successor.identity.value);
+    }
+    else
+      return; // Published, but promotion must wait for the predecessor's permit to resolve.
+    current->successorWorkTicket.reset();
+    current->successorColorPolicy.reset();
+  }
+
+  // 2. A pending processing change. Outside a paused hold the next submitted picture already
+  // carries it, so the request is simply consumed.
+  if (!m_processingReexecutionRequested.exchange(false))
+    return;
+  if (!paused || current->presentMethod == PRESENT_METHOD_BOB)
+    return;
+
+  VideoPicture picture;
+  picture.identity = current->identity;
+  picture.sourceColorState = current->sourceColorState;
+  picture.executionScanState = current->executionScanState;
+  const auto resolved = ResolveColorPolicy(picture);
+  if (!IsProcessingPreferenceOnlyChange(current->colorPolicy, resolved) ||
+      resolved.rendererGeneration != current->workTicket->rendererPolicyGeneration ||
+      resolved.displayGeneration != current->workTicket->displayPolicyGeneration ||
+      resolved.settingsGeneration != current->workTicket->settingsPolicyGeneration)
+  {
+    // Not a processing-only change: requalification has its own owner.
+    CLog::Log(LOGINFO,
+              "VIDEO-PROCESSING-REEXECUTION result=DECLINED reason=NOT_PROCESSING_ONLY "
+              "source={}:{}:{}",
+              current->identity.epoch, current->identity.sequence,
+              current->identity.timelineGeneration);
+    return;
+  }
+  if (HasSameProcessingPreferences(current->colorPolicy.processing, resolved.processing))
+    return;
+
+  const auto successor = IssueSuccessorVideoPresentationWorkTicket(current->handle, &resolved);
+  if (!successor)
+    return;
+  if (!m_pRenderer->RequestProcessingReexecution(current->handle, *current->workTicket,
+                                                 *successor, resolved.processing))
+  {
+    static_cast<void>(AbandonSuccessorVideoPresentationWorkTicket(*successor));
+    CLog::Log(LOGINFO,
+              "VIDEO-PROCESSING-REEXECUTION result=DECLINED reason=RENDERER source={}:{}:{}",
+              current->identity.epoch, current->identity.sequence,
+              current->identity.timelineGeneration);
+    return;
+  }
+  CLog::Log(LOGINFO,
+            "VIDEO-PROCESSING-REEXECUTION result=REQUESTED source={}:{}:{} predecessor={} "
+            "successor={}",
+            current->identity.epoch, current->identity.sequence,
+            current->identity.timelineGeneration, current->workTicket->identity.value,
+            successor->identity.value);
 }
 
 bool CRenderManager::ValidateVideoPresentationWorkTicket(
@@ -3359,11 +3575,15 @@ void CRenderManager::ObserveVideoRuntimeQualification(
 
 void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
 {
-  std::unique_lock lock(m_statelock);
-  if (m_pRenderer)
   {
-    m_pRenderer->SetVideoSettings(settings);
+    std::unique_lock lock(m_statelock);
+    if (m_pRenderer)
+    {
+      m_pRenderer->SetVideoSettings(settings);
+    }
   }
+  // The owner thread decides on its next FrameMove whether this repaints a paused picture.
+  m_processingReexecutionRequested.store(true, std::memory_order_release);
 }
 
 KODI::VIDEO::OutputPreparationPublicationResult
@@ -7340,6 +7560,10 @@ void CRenderManager::FrameMove()
     }
 
     CheckEnableClockSync();
+    // Renderer stays stable under m_statelock; this owner pass nests m_presentlock beneath it,
+    // the established order of this function.
+    if (m_renderState == STATE_CONFIGURED)
+      ProgressProcessingReexecution();
   }
   struct RendererReleaseAttempt
   {

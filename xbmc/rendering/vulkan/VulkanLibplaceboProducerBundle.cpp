@@ -843,9 +843,20 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   const auto retainedExecutionForField =
       m_slots->FindRetainedExecution(*execution.Handle(), snapshot.executionContext,
                                      &retainedSlot);
+  // A FRAME pass whose handle already holds a retained execution under a different work ticket
+  // is a RenderManager successor-ticket re-execution of the same picture (new processing
+  // preferences only). It executes from the same retained slot and import, exactly like FIELD1.
+  const bool frameReexecutionFromRetainedSlot =
+      field.pass == RendererFieldPass::FRAME && !layeredResources && !mandatoryFel &&
+      retainedExecutionForField.has_value() &&
+      retainedExecutionForField->contributors.presentationWorkTicket &&
+      execution.contributors.presentationWorkTicket &&
+      retainedExecutionForField->contributors.presentationWorkTicket->identity !=
+          execution.contributors.presentationWorkTicket->identity;
   const bool successorFieldFromRetainedSlot =
-      field.pass == RendererFieldPass::FIELD1 && !layeredResources && !mandatoryFel &&
-      retainedExecutionForField.has_value();
+      (field.pass == RendererFieldPass::FIELD1 && !layeredResources && !mandatoryFel &&
+       retainedExecutionForField.has_value()) ||
+      frameReexecutionFromRetainedSlot;
 
   RendererSlotAcquireResult staged;
   std::optional<LibplaceboImportedResourceLayout> importedLayoutSource;
@@ -882,8 +893,9 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     traceIdentity.slotIndex = staged.handle.index;
     traceIdentity.slotGeneration = staged.handle.generation;
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=RETAINED_SLOT status=ACCEPTED pass=FIELD1 "
+               "VULKAN-VIDEO-SUBMIT stage=RETAINED_SLOT status=ACCEPTED pass={} "
                "frame={}:{}:{} slot={}/{}",
+               frameReexecutionFromRetainedSlot ? "FRAME_REEXECUTION" : "FIELD1",
                picture.identity.epoch, picture.identity.sequence,
                picture.identity.timelineGeneration, staged.handle.index,
                staged.handle.generation);

@@ -103,6 +103,17 @@ public:
 // Only RELEASED normally establishes terminal physical completion for the
 // requested handle. All other results retain logical ownership until exact
 // completion can be established independently.
+// Progress of one successor-ticket re-execution of an already-executed picture.
+enum class RendererProcessingReexecutionStatus
+{
+  // The renderer still owns the exact request; observe again on a later owner pass.
+  PENDING,
+  // The successor ticket's completed output is published and presentable.
+  PUBLISHED,
+  // The renderer does not hold (or no longer holds) the request; abandon the successor.
+  NOT_PENDING,
+};
+
 enum class RendererReleaseStatus
 {
   // The exact handle still owns physical renderer/backend resources.
@@ -717,6 +728,30 @@ public:
   {
     static_cast<void>(admission);
     return SubmitVideoPicture(picture, handle, execution);
+  }
+  // Re-execute the exact picture already executed for handle under predecessor, with only its
+  // processing preferences replaced, as the RenderManager-issued successor ticket. The renderer
+  // re-executes from the resources it already retains for handle; it never re-acquires the
+  // decoded picture. Renderers without that capability decline.
+  virtual bool RequestProcessingReexecution(
+      const RenderFrameHandle& /*handle*/,
+      const KODI::VIDEO::VideoPresentationWorkTicket& /*predecessor*/,
+      const KODI::VIDEO::VideoPresentationWorkTicket& /*successor*/,
+      const KODI::VIDEO::VideoProcessingColorState& /*processing*/)
+  {
+    return false;
+  }
+  virtual RendererProcessingReexecutionStatus ObserveProcessingReexecution(
+      const RenderFrameHandle& /*handle*/,
+      const KODI::VIDEO::VideoPresentationWorkTicket& /*successor*/)
+  {
+    return RendererProcessingReexecutionStatus::NOT_PENDING;
+  }
+  // After RenderManager promoted successor, retire the outputs it superseded for handle.
+  virtual void RetireSupersededProcessingOutputs(
+      const RenderFrameHandle& /*handle*/,
+      const KODI::VIDEO::VideoPresentationWorkTicket& /*successor*/)
+  {
   }
   // RenderManager supplies the current decoded-source lifetime independently
   // of presentation selection. Backends may use it to validate asynchronous

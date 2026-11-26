@@ -376,6 +376,30 @@ public:
   [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot>
   ObserveForOutputPreparation(const VideoPictureIdentity& source,
                              uint64_t rendererExecutionGeneration = 0) const noexcept;
+
+  // Exact inputs of one executed single-primary FRAME operation, retained by the frame's owner
+  // for its slot lifetime so the same picture can be re-executed with new processing.
+  struct ProcessingReexecutionInputs;
+  [[nodiscard]] static std::shared_ptr<const ProcessingReexecutionInputs>
+  MakeProcessingReexecutionInputs(const VideoPicture& picture,
+                                  const KODI::VIDEO::QualifiedVideoExecution& execution,
+                                  const KODI::VIDEO::VideoColorRenderRequest& color,
+                                  uint32_t width,
+                                  uint32_t height) noexcept;
+  // Queue a re-execution of inputs (executed under predecessor) as successor with processing.
+  // Latest request wins; the graph's owner pass submits it.
+  [[nodiscard]] bool RequestProcessingReexecution(
+      std::shared_ptr<const ProcessingReexecutionInputs> inputs,
+      const KODI::VIDEO::VideoPresentationWorkTicket& predecessor,
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor,
+      const KODI::VIDEO::VideoProcessingColorState& processing) noexcept;
+  [[nodiscard]] RendererProcessingReexecutionStatus ObserveProcessingReexecution(
+      const VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor) noexcept;
+  // Retire, on the next owner pass, every publication of source older than successor's.
+  void RequestSupersededProcessingRetirement(
+      const VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrent(
       const KODI::VIDEO::VideoPresentationInfo& current) const noexcept;
   [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrent(
@@ -504,6 +528,8 @@ private:
   struct PendingBobOperation;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
   ProgressPendingBobOperation(OperationClaim& claim) noexcept;
+  struct PendingProcessingReexecution;
+  void ProgressProcessingReexecutionOwned(OperationClaim& claim) noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult SubmitOperation(
       OperationClaim& claim,
       const VideoPicture& picture,
@@ -601,6 +627,12 @@ private:
   };
   std::optional<PendingSubmission> m_pendingSubmission;
   std::shared_ptr<PendingBobOperation> m_pendingBobOperation;
+  // Processing re-execution mailbox (any thread) and its claim-owned progression.
+  std::mutex m_processingReexecutionMutex;
+  std::shared_ptr<PendingProcessingReexecution> m_requestedProcessingReexecution;
+  std::optional<std::pair<VideoPictureIdentity, KODI::VIDEO::VideoPresentationWorkTicket>>
+      m_requestedSupersededRetirement;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_submittedProcessingReexecution;
   // Presentation-source context is distinct from the canonical source-lifetime
   // commit mutex. This protects only the optional snapshot; graph transaction
   // ordering remains the responsibility of the C4 operation reservation.

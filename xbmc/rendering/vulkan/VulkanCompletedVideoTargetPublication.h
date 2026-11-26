@@ -236,6 +236,16 @@ public:
   [[nodiscard]] bool RetireSource(const VideoPictureIdentity& source);
   [[nodiscard]] bool RetireOutput(
       const KODI::VIDEO::VideoFieldOutputOperationIdentity& operation);
+  // Retire every progressive publication of source whose work ticket is not retainedTicket.
+  // A successor-ticket re-execution leaves its predecessor's publication retained until the
+  // successor is promoted; the predecessor retires here, exactly like a retired source.
+  [[nodiscard]] bool RetireSupersededSourceWork(
+      const VideoPictureIdentity& source,
+      const KODI::VIDEO::VideoPresentationWorkTicket& retainedTicket);
+  // Progressive publication of source made under exactly ticket (newest first).
+  [[nodiscard]] const VulkanCompletedVideoTarget* FindExactForTicket(
+      const VideoPictureIdentity& source,
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket) const noexcept;
 
   [[nodiscard]] const VulkanCompletedVideoTarget* FindExact(
       const VideoPictureIdentity& source) const noexcept;
@@ -278,9 +288,8 @@ public:
   {
     if (!current.IsCurrent() || !current.workTicket)
       return nullptr;
-    const auto* const target = FindExact(current.identity);
-    return target && target->IsStructurallyValid() && target->source == current.identity &&
-                   target->workTicket == current.workTicket
+    const auto* const target = FindExactForTicket(current.identity, current.workTicket);
+    return target && target->IsStructurallyValid() && target->source == current.identity
                ? target
                : nullptr;
   }
@@ -310,9 +319,8 @@ public:
   {
     if (!current.IsCurrent())
       return nullptr;
-    const auto* const target = FindExact(current.identity);
-    return target && target->IsStructurallyValid() && target->source == current.identity &&
-                   target->workTicket == current.workTicket
+    const auto* const target = FindExactForTicket(current.identity, current.workTicket);
+    return target && target->IsStructurallyValid() && target->source == current.identity
                ? target
                : nullptr;
   }

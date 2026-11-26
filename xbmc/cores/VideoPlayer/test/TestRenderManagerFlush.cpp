@@ -735,6 +735,37 @@ public:
   bool SupportsMultiPassRendering() override { return false; }
   bool Supports(ESCALINGMETHOD) const override { return false; }
 
+  bool RequestProcessingReexecution(const RenderFrameHandle&,
+                                    const KODI::VIDEO::VideoPresentationWorkTicket&,
+                                    const KODI::VIDEO::VideoPresentationWorkTicket& successor,
+                                    const KODI::VIDEO::VideoProcessingColorState&) override
+  {
+    m_reexecutionRequests.push_back(successor);
+    return m_acceptReexecution;
+  }
+  RendererProcessingReexecutionStatus ObserveProcessingReexecution(
+      const RenderFrameHandle&, const KODI::VIDEO::VideoPresentationWorkTicket&) override
+  {
+    ++m_reexecutionObservations;
+    return m_reexecutionStatus;
+  }
+  void RetireSupersededProcessingOutputs(
+      const RenderFrameHandle&, const KODI::VIDEO::VideoPresentationWorkTicket& successor) override
+  {
+    m_supersededRetirements.push_back(successor);
+  }
+  void SetReexecutionStatus(RendererProcessingReexecutionStatus status)
+  {
+    m_reexecutionStatus = status;
+  }
+  void SetAcceptReexecution(bool accept) { m_acceptReexecution = accept; }
+  std::vector<KODI::VIDEO::VideoPresentationWorkTicket> m_reexecutionRequests;
+  std::vector<KODI::VIDEO::VideoPresentationWorkTicket> m_supersededRetirements;
+  int m_reexecutionObservations{0};
+  RendererProcessingReexecutionStatus m_reexecutionStatus{
+      RendererProcessingReexecutionStatus::PENDING};
+  bool m_acceptReexecution{true};
+
   void SetPresentationGeometry(const CRect& source, const CRect& destination, const CRect& view,
                                unsigned int orientation)
   {
@@ -2228,6 +2259,60 @@ public:
     manager.m_slots[frame.handle.index].presentation = std::move(selected);
     manager.m_backendHandles[frame.handle.index] = frame.handle;
     manager.m_current = frame.handle;
+  }
+
+  static std::optional<KODI::VIDEO::VideoPresentationWorkTicket> IssueSuccessorTicket(
+      CRenderManager& manager, const RenderFrameHandle& handle)
+  {
+    return manager.IssueSuccessorVideoPresentationWorkTicket(handle);
+  }
+
+  static bool PromoteSuccessorTicket(CRenderManager& manager,
+                                     const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
+  {
+    return manager.PromoteSuccessorVideoPresentationWorkTicket(ticket);
+  }
+
+  static bool AbandonSuccessorTicket(CRenderManager& manager,
+                                     const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
+  {
+    return manager.AbandonSuccessorVideoPresentationWorkTicket(ticket);
+  }
+
+  static void SetSlotPresentCurrent(CRenderManager& manager,
+                                    const RenderFrameHandle& handle,
+                                    bool presentCurrent)
+  {
+    manager.m_slots[handle.index].state = presentCurrent
+                                              ? CRenderManager::RenderSlotState::PRESENT_CURRENT
+                                              : CRenderManager::RenderSlotState::PRESENT_PAST;
+  }
+
+  static void ProgressProcessingReexecution(CRenderManager& manager)
+  {
+    manager.ProgressProcessingReexecution();
+  }
+
+  static void RequestProcessingReexecution(CRenderManager& manager)
+  {
+    manager.m_processingReexecutionRequested.store(true);
+  }
+
+  static bool ProcessingReexecutionRequested(const CRenderManager& manager)
+  {
+    return manager.m_processingReexecutionRequested.load();
+  }
+
+  static void SetCurrentColorPolicy(CRenderManager& manager,
+                                    const RenderFrameHandle& handle,
+                                    const KODI::VIDEO::VideoColorPolicyResult& policy)
+  {
+    manager.m_slots[handle.index].presentation->colorPolicy = policy;
+  }
+
+  static void SetNextTicketIdentity(CRenderManager& manager, uint64_t value)
+  {
+    manager.m_nextVideoWorkTicketIdentity = value;
   }
 
   static void SetBobFieldPresentStep(CRenderManager& manager, uint8_t ordinal)
@@ -22419,4 +22504,204 @@ TEST(TestRendererFallbackPolicy,
                 Requirement::REQUIRED)),
         Action::FAIL_CLOSED);
   }
+}
+
+TEST(TestRenderManagerSuccessorWorkTicket,
+     SuccessorIsIssuedWhilePendingAndPromotionTerminatesThePredecessor)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 61);
+  const auto predecessor = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, frame, 5);
+  ASSERT_TRUE(predecessor.IsValid());
+  frame.workTicket = predecessor;
+  CTestRenderManagerFlushAccess::SetNextTicketIdentity(manager, 5);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+  ASSERT_EQ(manager.GetVideoPresentationWorkTicketState(predecessor),
+            VideoPresentationWorkTicketState::VALID);
+
+  const auto successor = CTestRenderManagerFlushAccess::IssueSuccessorTicket(manager, frame.handle);
+  ASSERT_TRUE(successor);
+  EXPECT_TRUE(successor->IsValid());
+  EXPECT_NE(successor->identity, predecessor.identity);
+  auto sameAdmission = *successor;
+  sameAdmission.identity = predecessor.identity;
+  EXPECT_EQ(sameAdmission, predecessor) << "only the execution identity is new";
+
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(predecessor),
+            VideoPresentationWorkTicketState::VALID)
+      << "the predecessor stays presentable while the successor is pending";
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(*successor),
+            VideoPresentationWorkTicketState::ISSUED);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IssueSuccessorTicket(manager, frame.handle))
+      << "one pending successor per slot";
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Current(manager).workTicket, std::optional{predecessor});
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::PromoteSuccessorTicket(manager, predecessor));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PromoteSuccessorTicket(manager, *successor));
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(*successor),
+            VideoPresentationWorkTicketState::VALID);
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(predecessor),
+            VideoPresentationWorkTicketState::TERMINAL);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Current(manager).workTicket, successor);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::PromoteSuccessorTicket(manager, *successor))
+      << "promotion happens exactly once";
+
+  const auto next = CTestRenderManagerFlushAccess::IssueSuccessorTicket(manager, frame.handle);
+  ASSERT_TRUE(next) << "a promoted ticket can itself be superseded";
+  EXPECT_GT(next->identity.value, successor->identity.value);
+}
+
+TEST(TestRenderManagerSuccessorWorkTicket, AbandonAndSlotLifecycleEndTheSuccessor)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 62);
+  const auto predecessor = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, frame, 7);
+  frame.workTicket = predecessor;
+  CTestRenderManagerFlushAccess::SetNextTicketIdentity(manager, 7);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  const auto abandoned = CTestRenderManagerFlushAccess::IssueSuccessorTicket(manager, frame.handle);
+  ASSERT_TRUE(abandoned);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AbandonSuccessorTicket(manager, *abandoned));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AbandonSuccessorTicket(manager, *abandoned));
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(*abandoned),
+            VideoPresentationWorkTicketState::TERMINAL);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::PromoteSuccessorTicket(manager, *abandoned));
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(predecessor),
+            VideoPresentationWorkTicketState::VALID);
+
+  // A successor exists only for the PRESENT_CURRENT picture.
+  const auto pending = CTestRenderManagerFlushAccess::IssueSuccessorTicket(manager, frame.handle);
+  ASSERT_TRUE(pending);
+  CTestRenderManagerFlushAccess::SetSlotPresentCurrent(manager, frame.handle, false);
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(*pending),
+            VideoPresentationWorkTicketState::TERMINAL);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::PromoteSuccessorTicket(manager, *pending));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IssueSuccessorTicket(manager, frame.handle));
+
+  // Timeline revocation revokes the successor with its predecessor.
+  CTestRenderManagerFlushAccess::SetSlotPresentCurrent(manager, frame.handle, true);
+  clock.SetTimelineGeneration(2);
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(*pending),
+            VideoPresentationWorkTicketState::REVOKED);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IssueSuccessorTicket(manager, frame.handle));
+}
+
+namespace
+{
+struct SuccessorReexecutionFixture
+{
+  CDVDClock clock;
+  CRenderManager manager{clock, nullptr};
+  CTestSubmissionRenderer renderer{RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE};
+  CRenderManager::PresentationFrame frame;
+  KODI::VIDEO::VideoPresentationWorkTicket predecessor;
+
+  SuccessorReexecutionFixture()
+  {
+    clock.SetTimelineGeneration(1);
+    CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+    frame = CTestRenderManagerFlushAccess::MakeFrame(1, 71);
+    predecessor = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, frame, 9);
+    frame.workTicket = predecessor;
+    CTestRenderManagerFlushAccess::SetNextTicketIdentity(manager, 9);
+    CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+    static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  }
+  ~SuccessorReexecutionFixture()
+  {
+    static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+  }
+};
+} // namespace
+
+TEST(TestRenderManagerProcessingReexecution, PublishedSuccessorIsPromotedAndSupersededRetired)
+{
+  using namespace KODI::VIDEO;
+  SuccessorReexecutionFixture f;
+  ASSERT_TRUE(f.manager.GetVideoPresentationWorkTicketState(f.predecessor) ==
+              VideoPresentationWorkTicketState::VALID);
+  const auto successor = CTestRenderManagerFlushAccess::IssueSuccessorTicket(f.manager,
+                                                                             f.frame.handle);
+  ASSERT_TRUE(successor);
+
+  f.renderer.SetReexecutionStatus(RendererProcessingReexecutionStatus::PENDING);
+  CTestRenderManagerFlushAccess::ProgressProcessingReexecution(f.manager);
+  EXPECT_EQ(f.renderer.m_reexecutionObservations, 1);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Current(f.manager).workTicket,
+            std::optional{f.predecessor})
+      << "a pending successor never replaces the presented ticket";
+  EXPECT_TRUE(f.renderer.m_supersededRetirements.empty());
+
+  f.renderer.SetReexecutionStatus(RendererProcessingReexecutionStatus::PUBLISHED);
+  CTestRenderManagerFlushAccess::ProgressProcessingReexecution(f.manager);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Current(f.manager).workTicket, successor);
+  EXPECT_EQ(f.manager.GetVideoPresentationWorkTicketState(f.predecessor),
+            VideoPresentationWorkTicketState::TERMINAL);
+  ASSERT_EQ(f.renderer.m_supersededRetirements.size(), 1U);
+  EXPECT_EQ(f.renderer.m_supersededRetirements.front(), *successor);
+
+  // Nothing pending and nothing requested: the owner pass does no renderer work.
+  const int observations = f.renderer.m_reexecutionObservations;
+  CTestRenderManagerFlushAccess::ProgressProcessingReexecution(f.manager);
+  EXPECT_EQ(f.renderer.m_reexecutionObservations, observations);
+  EXPECT_TRUE(f.renderer.m_reexecutionRequests.empty());
+}
+
+TEST(TestRenderManagerProcessingReexecution, RendererThatNoLongerHoldsTheRequestAbandonsIt)
+{
+  using namespace KODI::VIDEO;
+  SuccessorReexecutionFixture f;
+  const auto successor = CTestRenderManagerFlushAccess::IssueSuccessorTicket(f.manager,
+                                                                             f.frame.handle);
+  ASSERT_TRUE(successor);
+  f.renderer.SetReexecutionStatus(RendererProcessingReexecutionStatus::NOT_PENDING);
+  CTestRenderManagerFlushAccess::ProgressProcessingReexecution(f.manager);
+  EXPECT_EQ(f.manager.GetVideoPresentationWorkTicketState(*successor),
+            VideoPresentationWorkTicketState::TERMINAL);
+  EXPECT_EQ(f.manager.GetVideoPresentationWorkTicketState(f.predecessor),
+            VideoPresentationWorkTicketState::VALID);
+  EXPECT_TRUE(f.renderer.m_supersededRetirements.empty());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IssueSuccessorTicket(f.manager, f.frame.handle))
+      << "an abandoned successor frees the slot for the next request";
+}
+
+TEST(TestRenderManagerProcessingReexecution, RequestWaitsForTheOutstandingSuccessor)
+{
+  using namespace KODI::VIDEO;
+  SuccessorReexecutionFixture f;
+  f.clock.Pause(true);
+  const auto successor = CTestRenderManagerFlushAccess::IssueSuccessorTicket(f.manager,
+                                                                             f.frame.handle);
+  ASSERT_TRUE(successor);
+  CTestRenderManagerFlushAccess::RequestProcessingReexecution(f.manager);
+  f.renderer.SetReexecutionStatus(RendererProcessingReexecutionStatus::PENDING);
+  CTestRenderManagerFlushAccess::ProgressProcessingReexecution(f.manager);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::ProcessingReexecutionRequested(f.manager))
+      << "a newer change stays requested while one re-execution is in flight";
+  EXPECT_TRUE(f.renderer.m_reexecutionRequests.empty());
+}
+
+TEST(TestRenderManagerProcessingReexecution, RequestOutsidePausedHoldIsConsumedWithoutWork)
+{
+  using namespace KODI::VIDEO;
+  SuccessorReexecutionFixture f;
+  CTestRenderManagerFlushAccess::RequestProcessingReexecution(f.manager);
+  CTestRenderManagerFlushAccess::ProgressProcessingReexecution(f.manager);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::ProcessingReexecutionRequested(f.manager));
+  EXPECT_TRUE(f.renderer.m_reexecutionRequests.empty())
+      << "during playback the next submitted picture already carries the new processing";
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Current(f.manager).workTicket,
+            std::optional{f.predecessor});
 }

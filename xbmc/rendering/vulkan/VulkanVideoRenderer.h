@@ -84,6 +84,17 @@ public:
       const KODI::WINDOWING::RuntimeOutputRequest* runtimeOutputRequest) override;
   void SetCurrentSourceLifetimeAuthority(
       const ::VideoSourceLifetimeIdentity& lifetime) noexcept override;
+  bool RequestProcessingReexecution(
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoPresentationWorkTicket& predecessor,
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor,
+      const KODI::VIDEO::VideoProcessingColorState& processing) override;
+  RendererProcessingReexecutionStatus ObserveProcessingReexecution(
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor) override;
+  void RetireSupersededProcessingOutputs(
+      const RenderFrameHandle& handle,
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor) override;
   RendererRetirementNotificationStatus RetireFrame(
       const RenderFrameHandle& handle, RendererRetirementReason reason) override;
   RendererReleaseStatus TryReleaseBuffer(const RenderFrameHandle& handle) override;
@@ -297,6 +308,35 @@ private:
       outputPublicationIdentity = identity;
     }
 
+    [[nodiscard]] std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs>
+    ReexecutionInputs() const
+    {
+      std::lock_guard lock(mutex);
+      return reexecutionInputs;
+    }
+
+    // The ticket RenderManager currently presents this record under: the admitted ticket, or
+    // the most recently promoted processing successor.
+    [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket> PresentedWorkTicket()
+        const
+    {
+      std::lock_guard lock(mutex);
+      return promotedWorkTicket ? promotedWorkTicket : workTicket;
+    }
+
+    void SetPromotedWorkTicket(const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
+    {
+      std::lock_guard lock(mutex);
+      promotedWorkTicket = ticket;
+    }
+
+    void SetReexecutionInputs(
+        std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs> inputs)
+    {
+      std::lock_guard lock(mutex);
+      reexecutionInputs = std::move(inputs);
+    }
+
     void ClearOutputPreparation()
     {
       std::lock_guard lock(mutex);
@@ -316,6 +356,11 @@ private:
     mutable std::mutex mutex;
     std::optional<FrameOutputPreparationRecord> outputPreparation;
     std::optional<OutputPreparationPublicationIdentity> outputPublicationIdentity;
+    // The executed operation's inputs, for a successor-ticket re-execution while this record
+    // (the slot's backend retention) lives. Released with the record.
+    std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs>
+        reexecutionInputs;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> promotedWorkTicket;
   };
 
   using FrameExecutionRecordPtr = std::shared_ptr<FrameExecutionRecord>;

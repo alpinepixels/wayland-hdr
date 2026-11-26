@@ -1783,3 +1783,89 @@ TEST(VulkanCompletedVideoTargetPublicationTest,
 
   publication.BindOperationOrder(nullptr);
 }
+
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     SuccessorTicketPublicationCoexistsUntilThePredecessorIsRetired)
+{
+  Fixture fixture;
+  const auto source = fixture.source;
+
+  const auto reservation0 =
+      fixture.pool.Reserve(fixture.slot, source, {}, [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation0.IsAccepted());
+  const RendererWorkIdentity work0{fixture.slot, fixture.resource, 51, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation0, work0));
+  Complete(fixture, *reservation0.target, work0, source);
+
+  const auto reservation1 =
+      fixture.pool.Reserve(fixture.slot, source, {}, [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation1.IsAccepted());
+  const RendererWorkIdentity work1{fixture.slot, fixture.resource, 52, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation1, work1));
+  Complete(fixture, *reservation1.target, work1, source);
+
+  const auto predecessor = Ticket(fixture);
+  auto successor = predecessor;
+  successor.identity.value = predecessor.identity.value + 1;
+  ASSERT_TRUE(successor.IsValid());
+
+  VulkanCompletedVideoTargetPublication publication;
+  auto candidate0 = Candidate(fixture, *reservation0.target, work0, source);
+  candidate0.workTicket = predecessor;
+  ASSERT_EQ(publication.Publish(fixture.pool, *reservation0.target, candidate0,
+                                VideoSourceLifetimeIdentity::FromPicture(source)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+
+  VideoPresentationInfo current;
+  current.valid = true;
+  current.current = true;
+  current.identity = source;
+  current.handle = predecessor.handle;
+  current.workTicket = predecessor;
+  const auto* const before = publication.FindExactCurrent(current);
+  ASSERT_NE(before, nullptr);
+
+  // The successor's re-execution completes while RenderManager still presents the predecessor.
+  auto candidate1 = Candidate(fixture, *reservation1.target, work1, source);
+  candidate1.workTicket = successor;
+  candidate1.producerCompletion.timelineValue = 10;
+  ASSERT_EQ(publication.Publish(fixture.pool, *reservation1.target, candidate1,
+                                VideoSourceLifetimeIdentity::FromPicture(source)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+
+  const auto* const stillPredecessor = publication.FindExactCurrent(current);
+  ASSERT_NE(stillPredecessor, nullptr) << "a completed successor must not hide the presented one";
+  EXPECT_EQ(stillPredecessor->workTicket, std::optional{predecessor});
+  EXPECT_EQ(stillPredecessor->work, work0);
+  const auto predecessorSnapshot = publication.ObserveExactCurrent(current, 1);
+  ASSERT_TRUE(predecessorSnapshot);
+  EXPECT_EQ(predecessorSnapshot->key.work, work0);
+
+  // Promotion: RenderManager's current ticket becomes the successor.
+  current.workTicket = successor;
+  const auto* const promoted = publication.FindExactCurrent(current);
+  ASSERT_NE(promoted, nullptr);
+  EXPECT_EQ(promoted->work, work1);
+  EXPECT_NE(promoted->image, stillPredecessor->image);
+  ASSERT_TRUE(publication.Current());
+  EXPECT_EQ(publication.Current()->work, work1);
+  ASSERT_NE(publication.FindExact(source), nullptr);
+  EXPECT_EQ(publication.FindExact(source)->work, work1)
+      << "the source-only accessor names the newest publication, like CURRENT";
+
+  EXPECT_FALSE(publication.RetireSupersededSourceWork(source, predecessor))
+      << "retiring everything except the predecessor would retire the newer successor";
+  ASSERT_TRUE(publication.FindExactForTicket(source, successor));
+  EXPECT_TRUE(publication.RetireSupersededSourceWork(source, successor));
+  EXPECT_EQ(publication.FindExactForTicket(source, predecessor), nullptr);
+  ASSERT_NE(publication.FindExactCurrent(current), nullptr);
+  EXPECT_EQ(publication.FindExactCurrent(current)->work, work1);
+  EXPECT_FALSE(publication.RetireSupersededSourceWork(source, successor))
+      << "the predecessor retires exactly once";
+
+  auto unknown = successor;
+  unknown.identity.value += 7;
+  EXPECT_FALSE(publication.RetireSupersededSourceWork(source, unknown))
+      << "an unpublished ticket cannot retire the publication that is presented";
+  EXPECT_NE(publication.FindExactCurrent(current), nullptr);
+}

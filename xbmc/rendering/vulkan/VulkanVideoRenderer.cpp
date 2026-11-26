@@ -2275,6 +2275,9 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
                      "owner=runtime_graph",
              picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
              handle.ToString());
+  if (!fieldSequence->successor)
+    frameRecord->SetReexecutionInputs(VulkanRuntimeVideoGraph::MakeProcessingReexecutionInputs(
+        picture, execution, color, width, height));
   RendererSubmissionResult accepted{RendererSubmissionStatus::ACCEPTED,
                                     RendererSubmissionDisposition::BACKEND_RETAINED};
   const auto& executionContext = graph->ExecutionContext();
@@ -2286,6 +2289,43 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
       executionContext.contextGeneration,
       executionContext.physicalDevice.value};
   return accepted;
+}
+
+bool VulkanVideoRenderer::RequestProcessingReexecution(
+    const RenderFrameHandle& handle,
+    const KODI::VIDEO::VideoPresentationWorkTicket& predecessor,
+    const KODI::VIDEO::VideoPresentationWorkTicket& successor,
+    const KODI::VIDEO::VideoProcessingColorState& processing)
+{
+  const auto record = FindFrameRecord(handle);
+  auto* const graph = record ? record->GraphForExecution() : nullptr;
+  const auto inputs = record ? record->ReexecutionInputs() : nullptr;
+  if (!record || !graph || !inputs || record->PresentedWorkTicket() != std::optional{predecessor} ||
+      record->runtimeGeneration != graph->RuntimeGeneration())
+    return false;
+  return graph->RequestProcessingReexecution(inputs, predecessor, successor, processing);
+}
+
+RendererProcessingReexecutionStatus VulkanVideoRenderer::ObserveProcessingReexecution(
+    const RenderFrameHandle& handle, const KODI::VIDEO::VideoPresentationWorkTicket& successor)
+{
+  const auto record = FindFrameRecord(handle);
+  auto* const graph = record ? record->GraphForExecution() : nullptr;
+  if (!record || !graph || successor.source != record->source)
+    return RendererProcessingReexecutionStatus::NOT_PENDING;
+  return graph->ObserveProcessingReexecution(record->source, successor);
+}
+
+void VulkanVideoRenderer::RetireSupersededProcessingOutputs(
+    const RenderFrameHandle& handle, const KODI::VIDEO::VideoPresentationWorkTicket& successor)
+{
+  const auto record = FindFrameRecord(handle);
+  auto* const graph = record ? record->GraphForExecution() : nullptr;
+  if (!record || successor.source != record->source)
+    return;
+  record->SetPromotedWorkTicket(successor);
+  if (graph)
+    graph->RequestSupersededProcessingRetirement(record->source, successor);
 }
 
 void VulkanVideoRenderer::RenderUpdate(const RenderFrameHandle& handle,
