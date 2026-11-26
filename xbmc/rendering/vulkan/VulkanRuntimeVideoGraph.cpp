@@ -617,8 +617,10 @@ VulkanRuntimeVideoGraph::MakeProcessingReexecutionInputs(
     uint32_t width,
     uint32_t height) noexcept
 {
-  // v1: single-primary progressive processing only (FEL/layered and Bob keep today's path).
-  if (!execution.ProcessRequest() || execution.contributors.enhancement ||
+  // Single-primary progressive PROCESS and DIRECT executions (FEL/layered and Bob keep today's
+  // path). DIRECT carries its own processing: scaler reconstruction applies there too.
+  if ((!execution.ProcessRequest() && !execution.DirectAuthorization()) ||
+      execution.contributors.enhancement ||
       !execution.contributors.presentationWorkTicket ||
       color.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
     return {};
@@ -660,11 +662,18 @@ bool VulkanRuntimeVideoGraph::RequestProcessingReexecution(
     return false;
   }
   // Same admission, new execution identity and new processing preferences only.
-  auto* request = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(&pending->execution.value);
-  if (!request)
+  KODI::VIDEO::VideoProcessingColorState* executionProcessing = nullptr;
+  if (auto* request = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(&pending->execution.value);
+      request && pending->execution.ProcessRequest())
+    executionProcessing = &request->processing;
+  else if (auto* direct =
+               std::get_if<KODI::VIDEO::DirectVideoExecutionAuthorization>(&pending->execution.value);
+           direct && pending->execution.DirectAuthorization())
+    executionProcessing = &direct->processing;
+  if (!executionProcessing)
     return false;
-  request->processing.reconstruction.scaler = processing.reconstruction.scaler;
-  request->processing.pictureAdjustment = processing.pictureAdjustment;
+  executionProcessing->reconstruction.scaler = processing.reconstruction.scaler;
+  executionProcessing->pictureAdjustment = processing.pictureAdjustment;
   pending->color.processing.reconstruction.scaler = processing.reconstruction.scaler;
   pending->color.processing.pictureAdjustment = processing.pictureAdjustment;
   pending->execution.contributors.presentationWorkTicket = successor;

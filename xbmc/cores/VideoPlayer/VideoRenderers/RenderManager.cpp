@@ -1993,7 +1993,16 @@ void CRenderManager::ProgressProcessingReexecution()
              PresentationPlaybackMode::PAUSED_HOLD;
   }
   if (!current || !current->workTicket || !m_pRenderer)
+  {
+    if (m_processingReexecutionRequested.exchange(false))
+      CLog::Log(LOGINFO,
+                "VIDEO-PROCESSING-REEXECUTION result=SKIPPED reason={} paused={}",
+                !current ? "NO_CURRENT_FRAME"
+                : !current->workTicket ? "NO_WORK_TICKET"
+                                       : "NO_RENDERER",
+                paused);
     return;
+  }
 
   // 1. One successor at a time: resolve the outstanding one before considering a newer request.
   if (current->successorWorkTicket)
@@ -2032,8 +2041,20 @@ void CRenderManager::ProgressProcessingReexecution()
   // carries it, so the request is simply consumed.
   if (!m_processingReexecutionRequested.exchange(false))
     return;
-  if (!paused || current->presentMethod == PRESENT_METHOD_BOB)
-    return;
+  const auto skip = [&](const char* reason)
+  {
+    CLog::Log(LOGINFO,
+              "VIDEO-PROCESSING-REEXECUTION result=SKIPPED reason={} source={}:{}:{} "
+              "scaler={} adjustmentNeutral={}",
+              reason, current->identity.epoch, current->identity.sequence,
+              current->identity.timelineGeneration,
+              static_cast<int>(current->colorPolicy.processing.reconstruction.scaler),
+              current->colorPolicy.processing.pictureAdjustment.IsNeutral());
+  };
+  if (!paused)
+    return skip("NOT_PAUSED_HOLD");
+  if (current->presentMethod == PRESENT_METHOD_BOB)
+    return skip("BOB");
 
   VideoPicture picture;
   picture.identity = current->identity;
@@ -2054,11 +2075,21 @@ void CRenderManager::ProgressProcessingReexecution()
     return;
   }
   if (HasSameProcessingPreferences(current->colorPolicy.processing, resolved.processing))
+  {
+    CLog::Log(LOGINFO,
+              "VIDEO-PROCESSING-REEXECUTION result=SKIPPED reason=PROCESSING_UNCHANGED "
+              "source={}:{}:{} path={} scaler={} resolvedScaler={} adjustmentEligible={}",
+              current->identity.epoch, current->identity.sequence,
+              current->identity.timelineGeneration, static_cast<int>(resolved.processing.path),
+              static_cast<int>(current->colorPolicy.processing.reconstruction.scaler),
+              static_cast<int>(resolved.processing.reconstruction.scaler),
+              resolved.pictureAdjustmentEligible);
     return;
+  }
 
   const auto successor = IssueSuccessorVideoPresentationWorkTicket(current->handle, &resolved);
   if (!successor)
-    return;
+    return skip("SUCCESSOR_NOT_ISSUED");
   if (!m_pRenderer->RequestProcessingReexecution(current->handle, *current->workTicket,
                                                  *successor, resolved.processing))
   {
