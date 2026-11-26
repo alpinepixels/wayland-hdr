@@ -179,6 +179,7 @@ public:
   bool BeginRender() override;
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   bool TryBeginRetainedGuiComposite() override;
+  bool TryBeginRetainedGuiOnlyComposite() override;
   void EndGuiComposite() override;
   void ObserveGuiRenderExecution(bool executed) override;
   void PresentRender(bool rendered, bool videoLayer) override;
@@ -406,6 +407,8 @@ public:
 
 private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  bool TryBeginRetainedGuiCompositeForMode(bool videoExpected);
 
   enum class PqFrameReadiness
   {

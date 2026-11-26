@@ -823,6 +823,7 @@ public:
   // execute the ordinary GUI producer pass. Never infer reuse from a skipped draw.
   virtual bool CanRetainGuiForVideo() const { return false; }
   virtual bool TryBeginRetainedGuiComposite() { return false; }
+  virtual bool TryBeginRetainedGuiOnlyComposite() { return false; }
   virtual void EndGuiComposite() {}
   virtual void CompositeGui() {}
   // Observational GUI frame fact. Implementations must not use it to alter

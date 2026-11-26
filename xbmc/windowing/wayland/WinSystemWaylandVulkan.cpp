@@ -4173,6 +4173,17 @@ void CWinSystemWaylandVulkan::FailPqSurfaceActivation(
 
 bool CWinSystemWaylandVulkan::TryBeginRetainedGuiComposite()
 {
+  return TryBeginRetainedGuiCompositeForMode(true);
+}
+
+bool CWinSystemWaylandVulkan::TryBeginRetainedGuiOnlyComposite()
+{
+  return TryBeginRetainedGuiCompositeForMode(false);
+}
+
+bool CWinSystemWaylandVulkan::TryBeginRetainedGuiCompositeForMode(
+    bool videoExpected)
+{
   if (!CheckRuntimeOwnerThread() || !m_runtimeController ||
       m_guiCompositeAdmitted ||
       IsVideoOutputPresentationBlocked() ||
@@ -4214,7 +4225,10 @@ bool CWinSystemWaylandVulkan::TryBeginRetainedGuiComposite()
       *geometry->drawableGeneration != targets.active->identity.drawable)
     return false;
 
-  if (!CRenderSystemVulkan::CanReuseCurrentGuiPublication())
+  const bool reusable = videoExpected
+                            ? CRenderSystemVulkan::CanReuseCurrentGuiPublication()
+                            : CRenderSystemVulkan::CanReuseCurrentGuiOnlyPublication();
+  if (!reusable)
     return false;
 
   // Native Vulkan composition consumes the existing GUI publication.

@@ -2074,7 +2074,27 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
          probe.EvaluatedMask(), probe.PassedMask(), probe.FirstFailedPredicate(), retainedGui,
          fullscreenVideo, static_cast<uint64_t>(windowManager.GetActiveWindow()), guiWillRender,
          forceGuiReconstruction, nativeVulkanRetention});
-  if (retainedGui)
+  // B2c: settled Home may retain its independently completed GUI publication.
+  // Keep normal GUI processing, video progression and presentation opportunities.
+  // The existing retention switch also controls this initial GUI-only pilot.
+  const auto advancedSettings =
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+
+  const bool retainedHome =
+      !retainedGui && guiWillRender && !forceGuiReconstruction &&
+      retainedOsdEnabled && nativeVulkanRetention &&
+      !fullscreenVideo && activeWindow == WINDOW_HOME &&
+      !appPlayer->IsPlaying() &&
+      !appPlayer->IsRenderingVideo() &&
+      !appPlayer->IsRenderingVideoLayer() &&
+      !winSystem->IsVideoOutputPresentationBlocked() &&
+      winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+      !advancedSettings->m_guiVisualizeDirtyRegions &&
+      !advancedSettings->m_guiSmartRedraw &&
+      windowManager.CanRetainGuiOnlyHome() &&
+      winSystem->TryBeginRetainedGuiOnlyComposite();
+
+  if (retainedGui || retainedHome)
     guiWillRender = false;
   else
     guiCompositeDisposition = winSystem->BeginGuiComposite(guiWillRender);
