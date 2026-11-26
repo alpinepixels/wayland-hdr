@@ -181,3 +181,13 @@ TEST_F(TestVideoDatabaseDownstreamSchema, StreamDetails149FieldsRoundTrip)
   EXPECT_EQ(tag.m_streamDetails.GetSubtitleFlags(1), subtitleInfo.flags);
 }
 } // unnamed namespace
+
+TEST_F(TestVideoDatabaseDownstreamSchema,
+       ExternalAudioLookupOnUnopenedDatabaseReturnsFalse)
+{
+  CVideoDatabase database;
+
+  EXPECT_FALSE(
+      database.GetUseAllExternalAudioForVideo(
+          "/unavailable-database-regression/video.mkv"));
+}

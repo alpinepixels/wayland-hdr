@@ -9190,6 +9190,9 @@ ScraperPtr CVideoDatabase::GetScraperForPath(const std::string& strPath,
 
 bool CVideoDatabase::GetUseAllExternalAudioForVideo(const std::string& videoPath)
 {
+  if (nullptr == m_pDB || nullptr == m_pDS)
+    return false;
+
   // Find longest configured source path for given video path
   std::string strSQL = PrepareSQL("SELECT allAudio FROM path WHERE allAudio IS NOT NULL AND "
                                   "instr('%s', strPath) = 1 ORDER BY length(strPath) DESC LIMIT 1",

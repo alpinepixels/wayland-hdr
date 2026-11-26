@@ -2409,8 +2409,8 @@ void CUtil::ScanForExternalAudio(const std::string& videoPath, std::vector<std::
   std::vector<std::string> exts = StringUtils::Split(CServiceBroker::GetFileExtensionProvider().GetMusicExtensions(), "|");
 
   CVideoDatabase database;
-  database.Open();
-  bool useAllExternalAudio = database.GetUseAllExternalAudioForVideo(videoPath);
+  const bool useAllExternalAudio =
+      database.Open() && database.GetUseAllExternalAudioForVideo(videoPath);
 
   if (useAllExternalAudio)
   {
