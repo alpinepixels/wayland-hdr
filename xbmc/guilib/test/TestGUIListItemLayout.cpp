@@ -136,6 +136,87 @@ TEST_F(TestGUIListItemLayout, GuiOnlyRetentionQualifiesNormalAndFocusedTemplates
   EXPECT_TRUE(container.CanRetainGuiOnlyControl(true));
 }
 
+TEST_F(TestGUIListItemLayout, TemplateRetentionReusesStructureAndRequalifiesAfterMutation)
+{
+  class CCountingGroup : public CGUIControlGroup
+  {
+  public:
+    CCountingGroup() { ControlType = GUICONTROL_LISTGROUP; }
+    bool CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const override
+    {
+      ++checks;
+      return CGUIControlGroup::CanRetainGuiOnlyControl(layoutTemplate, ancestorHidden);
+    }
+    mutable unsigned int checks{0};
+  };
+  class CUnsupportedGroup : public CGUIControlGroup
+  {
+  public:
+    CUnsupportedGroup() { ControlType = GUICONTROL_UNKNOWN; }
+  };
+
+  CTestGroup ancestor;
+  CGUIListItemLayout layout;
+  layout.SetParentControl(&ancestor);
+  CXBMCTinyXML xml;
+  ASSERT_TRUE(xml.Parse(R"(<itemlayout width="100" height="20">
+    <control type="group" id="10"/>
+  </itemlayout>)"s));
+  layout.LoadLayout(xml.RootElement(), 0, false, 100, 100);
+  auto* group = dynamic_cast<CGUIControlGroup*>(ancestor.GetControl(10));
+  ASSERT_NE(group, nullptr);
+  auto* counting = new CCountingGroup;
+  group->AddControl(counting);
+
+  EXPECT_TRUE(layout.CanRetainGuiOnlyControl());
+  EXPECT_TRUE(layout.CanRetainGuiOnlyControl());
+  EXPECT_EQ(counting->checks, 1u);
+
+  // An unknown descendant must revoke the previous positive certificate.
+  auto* unsupported = new CUnsupportedGroup;
+  counting->AddControl(unsupported);
+  EXPECT_FALSE(layout.CanRetainGuiOnlyControl());
+  EXPECT_FALSE(layout.CanRetainGuiOnlyControl());
+  EXPECT_EQ(counting->checks, 2u);
+
+  ASSERT_TRUE(counting->RemoveControl(unsupported));
+  delete unsupported;
+  EXPECT_TRUE(layout.CanRetainGuiOnlyControl());
+  EXPECT_EQ(counting->checks, 3u);
+
+  counting->AddControl(new CUnsupportedGroup);
+  EXPECT_FALSE(layout.CanRetainGuiOnlyControl());
+  counting->ClearAll();
+  EXPECT_TRUE(layout.CanRetainGuiOnlyControl());
+  EXPECT_EQ(counting->checks, 5u);
+}
+
+TEST_F(TestGUIListItemLayout, NestedTemplateAdditionRevokesRetentionCertificate)
+{
+  CTestGroup ancestor;
+  CGUIListItemLayout layout;
+  layout.SetParentControl(&ancestor);
+  CXBMCTinyXML xml;
+  ASSERT_TRUE(xml.Parse(R"(<itemlayout width="100" height="20">
+    <control type="list" id="12">
+      <width>100</width><height>20</height>
+      <itemlayout width="100" height="20"><control type="group" id="13"/></itemlayout>
+    </control>
+  </itemlayout>)"s));
+  layout.LoadLayout(xml.RootElement(), 0, false, 100, 100);
+  ASSERT_TRUE(layout.CanRetainGuiOnlyControl());
+  ASSERT_TRUE(layout.CanRetainGuiOnlyControl());
+
+  auto* nested = dynamic_cast<CGUIBaseContainer*>(ancestor.GetControl(12));
+  ASSERT_NE(nested, nullptr);
+  CXBMCTinyXML appended;
+  ASSERT_TRUE(appended.Parse(R"(<control type="list">
+    <focusedlayout width="100" height="20"><control type="videowindow" id="14"/></focusedlayout>
+  </control>)"s));
+  nested->LoadLayout(appended.RootElement());
+  EXPECT_FALSE(layout.CanRetainGuiOnlyControl());
+}
+
 TEST_F(TestGUIListItemLayout, ResetReleasesRetainedItemLayouts)
 {
   auto item = std::make_shared<CFileItem>();

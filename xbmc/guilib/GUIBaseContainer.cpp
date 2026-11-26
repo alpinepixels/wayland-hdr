@@ -1484,6 +1484,7 @@ void CGUIBaseContainer::LoadLayout(TiXmlElement *layout)
     m_layouts.back().LoadLayout(itemElement, GetParentID(), false, m_width, m_height);
     itemElement = itemElement->NextSiblingElement("itemlayout");
     m_layouts.back().SetParentControl(this);
+    CGUIListItemLayout::InvalidateRetentionTemplateCache();
   }
   itemElement = layout->FirstChildElement("focusedlayout");
   while (itemElement)
@@ -1492,6 +1493,7 @@ void CGUIBaseContainer::LoadLayout(TiXmlElement *layout)
     m_focusedLayouts.back().LoadLayout(itemElement, GetParentID(), true, m_width, m_height);
     itemElement = itemElement->NextSiblingElement("focusedlayout");
     m_focusedLayouts.back().SetParentControl(this);
+    CGUIListItemLayout::InvalidateRetentionTemplateCache();
   }
 }
 

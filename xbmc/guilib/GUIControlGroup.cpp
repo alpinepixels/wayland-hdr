@@ -8,6 +8,7 @@
 
 #include "GUIControlGroup.h"
 
+#include "GUIListItemLayout.h"
 #include "GUIMessage.h"
 #include "ServiceBroker.h"
 #include "input/mouse/MouseEvent.h"
@@ -519,6 +520,7 @@ void CGUIControlGroup::AddControl(CGUIControl *control, int position /* = -1*/)
   control->SetControlStats(m_controlStats);
   control->SetPushUpdates(m_pushedUpdates);
   AddLookup(control);
+  CGUIListItemLayout::InvalidateRetentionTemplateCache();
   SetInvalid();
 }
 
@@ -562,6 +564,7 @@ bool CGUIControlGroup::RemoveControl(const CGUIControl *control)
       m_children.erase(it);
       RemoveLookup(child);
       child->SetParentControl(nullptr);
+      CGUIListItemLayout::InvalidateRetentionTemplateCache();
       SetInvalid();
       return true;
     }
@@ -580,6 +583,8 @@ void CGUIControlGroup::ClearAll()
     delete control;
   }
   m_focusedControl = 0;
+  if (!m_children.empty())
+    CGUIListItemLayout::InvalidateRetentionTemplateCache();
   m_children.clear();
   ClearLookup();
   SetInvalid();
