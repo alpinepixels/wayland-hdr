@@ -166,6 +166,7 @@ protected:
   std::unique_ptr<VulkanDecodeSession> m_vulkanDecodeSession;
   bool m_disableVulkanForOpen{false};
   bool m_integratedPlaybackSelection{false};
+  bool m_softwareOnlyConsumer{false};
   std::shared_ptr<const KODI::RENDERING::CGraphicsSessionAuthority> m_graphicsSessionAuthority;
   std::optional<KODI::RENDERING::GraphicsSessionIdentity> m_graphicsSession;
   StartupDecodeOverride m_requestedPlaybackDecodePreference{StartupDecodeOverride::AUTO};

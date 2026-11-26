@@ -463,8 +463,7 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
   CDVDVideoCodecFFmpeg* ctx = dynamic_cast<CDVDVideoCodecFFmpeg*>(cb);
   const auto appParams = CServiceBroker::GetAppParams();
   const auto decodeOverride =
-      ctx && ctx->m_integratedPlaybackSelection
-          ? ctx->m_playbackDecodePreference
+      ctx ? ctx->GetPlaybackDecodePreference()
           : (appParams ? appParams->GetDecodeOverride() : StartupDecodeOverride::AUTO);
   const bool forcedHardwareDecode =
       KODI::VIDEO::DECODE::RequiresExactHardwareCandidate(decodeOverride);
@@ -1296,7 +1295,14 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
       hints, std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr);
   const bool codecRequiresSoftware = (hints.codecOptions & CODEC_FORCE_SOFTWARE) != 0 ||
                                      m_diagnosticP7SoftwarePrimary;
-  if (KODI::VIDEO::DECODE::RequiresExactHardwareCandidate(decodeOverride) &&
+  // Format negotiation and decode-failure handling read the same per-instance answer.
+  m_softwareOnlyConsumer = !m_integratedPlaybackSelection && codecRequiresSoftware;
+  // The process-wide decode override governs playback. A non-playback consumer that always
+  // decodes in software (library thumbnail and stream-detail extraction) keeps doing so; only
+  // integrated playback treats a software-only codec under a forced hardware override as
+  // unavailable rather than silently falling back.
+  if (m_integratedPlaybackSelection &&
+      KODI::VIDEO::DECODE::RequiresExactHardwareCandidate(decodeOverride) &&
       codecRequiresSoftware)
   {
     CLog::Log(LOGERROR,
@@ -1685,6 +1691,10 @@ StartupDecodeOverride CDVDVideoCodecFFmpeg::GetPlaybackDecodePreference() const
 {
   if (m_integratedPlaybackSelection)
     return m_playbackDecodePreference;
+  // A non-playback consumer that requires software decode is not governed by the
+  // process-wide playback override.
+  if (m_softwareOnlyConsumer)
+    return StartupDecodeOverride::SOFTWARE;
 
   const auto appParams = CServiceBroker::GetAppParams();
   return appParams ? appParams->GetDecodeOverride() : StartupDecodeOverride::AUTO;
