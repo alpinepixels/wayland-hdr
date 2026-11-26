@@ -49,6 +49,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboSourceFrameBuilder.cpp
                       LibPlacebo/LibplaceboSourceFrameDescription.cpp
                       LibPlacebo/LibplaceboTargetFrameBuilder.cpp
+                      LibPlacebo/LibplaceboQualifiedColorOperation.cpp
                       LibPlacebo/LibplaceboRendererCapability.cpp
                       LibPlacebo/LibplaceboResourceQualification.cpp
                       LibPlacebo/LibplaceboResourcePreparationOwner.cpp
@@ -91,6 +92,7 @@ if(TARGET ${APP_NAME_LC}::LibPlacebo)
                       LibPlacebo/LibplaceboSourceFrameBuilder.h
                       LibPlacebo/LibplaceboSourceFrameDescription.h
                       LibPlacebo/LibplaceboTargetFrameBuilder.h
+                      LibPlacebo/LibplaceboQualifiedColorOperation.h
                       LibPlacebo/LibplaceboRendererCapability.h
                       LibPlacebo/LibplaceboResourceQualification.h
                       LibPlacebo/LibplaceboResourceIdentity.h

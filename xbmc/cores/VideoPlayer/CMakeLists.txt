@@ -84,6 +84,7 @@ set(HEADERS AudioSinkAE.h
             VideoColorRenderRequest.h
             VideoColorRenderExecution.h
             VideoColorPolicy.h
+            QualifiedColorOperation.h
             VideoColorPolicySnapshots.h
             VideoSignalEnvelopePolicy.h
             VideoColorState.h
