@@ -68,6 +68,8 @@ public:
   bool OnMessage(CGUIMessage& message) override;
   bool OnAction(const CAction& action) override;
   bool OnBack(int actionID) override;
+  // Preserve custom processing and cleanup outside the base dialog contract.
+  bool NeedsDialogProcessing() const override { return true; }
   void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
 
   virtual bool IsConfirmed() const { return m_confirmed; }

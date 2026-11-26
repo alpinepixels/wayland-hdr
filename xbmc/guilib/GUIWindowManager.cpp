@@ -1701,7 +1701,9 @@ void CGUIWindowManager::Process(unsigned int currentTime)
 
   for (const auto& window : windows)
   {
-    if (window && window->IsDialog())
+    // Evaluate eligibility at dispatch, not while taking the lifetime
+    // snapshot: an earlier dialog may open or close another dialog.
+    if (window && window->IsDialog() && window->NeedsDialogProcessing())
     {
       const size_t before = m_dirtyregions.size();
       window->DoProcess(currentTime, m_dirtyregions);

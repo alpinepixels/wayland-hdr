@@ -32,6 +32,8 @@ public:
   ~CGUIControllerWindow() override;
 
   // implementation of CGUIControl via CGUIDialog
+  // Preserve custom processing and cleanup outside the base dialog contract.
+  bool NeedsDialogProcessing() const override { return true; }
   void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
   bool OnMessage(CGUIMessage& message) override;
 

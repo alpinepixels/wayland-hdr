@@ -110,6 +110,14 @@ void CGUIDialog::OnDeinitWindow(int nextWindowID)
   CGUIWindow::OnDeinitWindow(nextWindowID);
 }
 
+bool CGUIDialog::NeedsDialogProcessing() const
+{
+  // A closed dialog still owes one pass to invalidate its previous render
+  // region. Visibility conditions and auto-close timers also require polling.
+  return m_active || IsDialogRunning() || m_wasRunning || m_closing || m_autoClosing ||
+         static_cast<bool>(m_visibleCondition);
+}
+
 void CGUIDialog::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
 {
   UpdateVisibility();

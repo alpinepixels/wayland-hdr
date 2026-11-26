@@ -35,6 +35,8 @@ public:
   void Process(unsigned int currentTime, CDirtyRegionList& regions) override;
 
 protected:
+  // Visibility is determined by an external condition even while closed.
+  bool NeedsDialogProcessing() const override { return true; }
   void UpdateVisibility() override;
   void OnInitWindow() override;
 

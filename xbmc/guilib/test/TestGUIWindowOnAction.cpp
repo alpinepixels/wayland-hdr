@@ -1116,6 +1116,122 @@ TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
   manager.Remove(WINDOW_FULLSCREEN_VIDEO);
 }
 
+TEST(TestGUIWindowTransition, DormantDialogsDoNotProcessButCloseAndPollingObligationsDo)
+{
+  class CProcessingDialog : public CGUIDialog
+  {
+  public:
+    explicit CProcessingDialog(int id) : CGUIDialog(id, "") {}
+
+    void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override
+    {
+      ++calls;
+      CGUIDialog::DoProcess(currentTime, dirtyregions);
+    }
+
+    void SetPreviouslyRunning() { m_wasRunning = true; }
+    void SetActiveForTest(bool active) { m_active = active; }
+    void SetClosingForTest(bool closing) { m_closing = closing; }
+    void InstallVisibilityCondition()
+    {
+      m_visibleCondition = CServiceBroker::GetGUI()->GetInfoManager().Register("true", GetID());
+      ASSERT_TRUE(m_visibleCondition);
+    }
+    void ClearVisibilityCondition() { m_visibleCondition.reset(); }
+
+    unsigned int calls{0};
+  };
+
+  class CPollingDialog : public CProcessingDialog
+  {
+  public:
+    using CProcessingDialog::CProcessingDialog;
+    bool NeedsDialogProcessing() const override { return true; }
+  };
+
+  // Add-on or other non-CGUIDialog implementations retain the default contract.
+  class CExternalDialog : public CGUIWindow
+  {
+  public:
+    explicit CExternalDialog(int id) : CGUIWindow(id, "") {}
+    bool IsDialog() const override { return true; }
+    void DoProcess(unsigned int, CDirtyRegionList&) override { ++calls; }
+
+    unsigned int calls{0};
+  };
+
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+
+  // Remove registered windows before GUI component teardown,
+  // including when a fatal assertion exits the test early.
+  struct CRegisteredWindowCleanup
+  {
+    CGUIWindowManager& manager;
+
+    ~CRegisteredWindowCleanup()
+    {
+      for (const int id : {5492, 5491, 5490, WINDOW_HOME})
+      {
+        if (manager.GetWindow(id))
+          manager.Remove(id);
+      }
+    }
+  } cleanup{manager};
+
+  auto* home = new CTestAnimatedWindow(WINDOW_HOME);
+  auto* dormant = new CProcessingDialog(5490);
+  auto* polling = new CPollingDialog(5491);
+  auto* external = new CExternalDialog(5492);
+  ASSERT_TRUE(manager.Add(home));
+  ASSERT_TRUE(manager.Add(dormant));
+  ASSERT_TRUE(manager.Add(polling));
+  ASSERT_TRUE(manager.Add(external));
+  manager.ActivateWindow(WINDOW_HOME);
+
+  EXPECT_FALSE(dormant->NeedsDialogProcessing());
+  dormant->SetActiveForTest(true);
+  EXPECT_TRUE(dormant->NeedsDialogProcessing());
+  dormant->SetActiveForTest(false);
+  dormant->SetClosingForTest(true);
+  EXPECT_TRUE(dormant->NeedsDialogProcessing());
+  dormant->SetClosingForTest(false);
+  dormant->SetAutoClose(100);
+  EXPECT_TRUE(dormant->NeedsDialogProcessing());
+  dormant->CancelAutoClose();
+  dormant->InstallVisibilityCondition();
+  EXPECT_TRUE(dormant->NeedsDialogProcessing());
+  dormant->ClearVisibilityCondition();
+
+  manager.Process(1);
+  EXPECT_EQ(dormant->calls, 0u);
+  EXPECT_EQ(polling->calls, 1u);
+  EXPECT_EQ(external->calls, 1u);
+
+  dormant->SetPreviouslyRunning();
+  ASSERT_TRUE(dormant->NeedsDialogProcessing());
+  manager.Process(2);
+  EXPECT_EQ(dormant->calls, 1u);
+  EXPECT_FALSE(dormant->NeedsDialogProcessing());
+
+  manager.Process(3);
+  EXPECT_EQ(dormant->calls, 1u);
+  EXPECT_EQ(polling->calls, 3u);
+  EXPECT_EQ(external->calls, 3u);
+
+  // The final inactive pass actually contributes the previous dirty region.
+  dormant->SetPreviouslyRunning();
+  CDirtyRegionList regions;
+  dormant->DoProcess(4, regions);
+  EXPECT_EQ(regions.size(), 1u);
+  EXPECT_FALSE(dormant->NeedsDialogProcessing());
+}
+
 TEST(TestGUIWindowTransition, GuiOnlyHomeRetentionRequiresSettledContent)
 {
   class CZeroAgeWinSystem : public CTestWinSystem
