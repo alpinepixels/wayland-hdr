@@ -248,6 +248,8 @@ VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(bool initialMaterialization) 
   m_recordedItems.clear();
   m_pixelProbeCandidates.clear();
   m_pixelProbeSelection.reset();
+  // Capture the entire overlap history or none of it for this frame.
+  m_capturePixelProbe = VulkanGuiPixelProbeEnabled();
   if (m_diagnosticFrameSequence != std::numeric_limits<std::uint64_t>::max())
     ++m_diagnosticFrameSequence;
   const auto result = initialMaterialization ? m_frame.BeginInitialMaterializationFrame()
@@ -521,7 +523,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
                     static_cast<int>(drawStatus));
   }
   const auto recorded = finish(VulkanGuiConsumerStatus::RECORDED);
-  if (recorded == VulkanGuiConsumerStatus::RECORDED)
+  if (recorded == VulkanGuiConsumerStatus::RECORDED && m_capturePixelProbe)
   {
     try
     {
@@ -531,7 +533,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
     {
       // Diagnostics must never alter successful draw recording.
     }
-    if (VulkanGuiPixelProbeEnabled() && item.diagnosticWindowId == 12901)
+    if (item.diagnosticWindowId == 12901)
     {
       if (item.quads.empty())
       {
@@ -612,7 +614,8 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
             "sourceUV=({}, {}) "
             "sourceExtent={}x{} targetExtent={}x{} quadCount={} textureExtent={}x{} "
             "imageExtent={}x{} format={} swizzle={} "
-            "guiResourceGeneration={} textureImageGeneration={} scaling={} mipmapped={} "
+            "bindingState={} guiResourceGeneration={} uploadGeneration={} "
+            "textureImageGeneration={} scaling={} mipmapped={} "
             "vertex0=({}, {}, {}, {}) vertex1=({}, {}, {}, {}) "
             "vertex2=({}, {}, {}, {}) vertex3=({}, {}, {}, {}) bounds=({},{}..{}, {}) "
             "hasClip={} descriptorSet={} imageView={} imageLayout={} sampling={} "
@@ -629,16 +632,26 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
             item.texture->GetTextureWidth(), item.texture->GetTextureHeight(),
             item.texture->GetWidth(), item.texture->GetHeight(),
             static_cast<int>(item.texture->GetFormat()),
-            static_cast<int>(item.texture->GetSwizzle()), resolved.lease.GuiResourceGeneration(),
-            resolved.lease.ImageGeneration(), static_cast<int>(item.texture->GetScalingMethod()),
+            static_cast<int>(item.texture->GetSwizzle()),
+            pendingDependency ? "PENDING_DEPENDENCY" : "READY",
+            pendingDependency ? 0 : resolved.lease.GuiResourceGeneration(),
+            pendingDependency ? resolved.dependencyLease.UploadGeneration() : 0,
+            pendingDependency ? resolved.dependencyLease.ImageGeneration()
+                              : resolved.lease.ImageGeneration(),
+            static_cast<int>(item.texture->GetScalingMethod()),
             item.texture->IsMipmapped(), quad.vertices[0].x, quad.vertices[0].y, quad.vertices[0].u,
             quad.vertices[0].v, quad.vertices[1].x, quad.vertices[1].y, quad.vertices[1].u,
             quad.vertices[1].v, quad.vertices[2].x, quad.vertices[2].y, quad.vertices[2].u,
             quad.vertices[2].v, quad.vertices[3].x, quad.vertices[3].y, quad.vertices[3].u,
             quad.vertices[3].v, minX, minY, maxX, maxY, item.hasClip,
-            HandleValue(resolved.lease.DescriptorSet()), HandleValue(resolved.lease.ImageView()),
-            static_cast<int>(resolved.lease.ImageLayout()),
-            static_cast<int>(resolved.lease.SamplingPolicy()));
+            HandleValue(pendingDependency ? resolved.dependencyLease.DescriptorSet()
+                                          : resolved.lease.DescriptorSet()),
+            HandleValue(pendingDependency ? resolved.dependencyLease.ImageView()
+                                          : resolved.lease.ImageView()),
+            static_cast<int>(pendingDependency ? resolved.dependencyLease.ImageLayout()
+                                               : resolved.lease.ImageLayout()),
+            static_cast<int>(pendingDependency ? resolved.dependencyLease.SamplingPolicy()
+                                               : resolved.lease.SamplingPolicy()));
 
         const bool oneQuadTextured =
             item.diagnosticPrimitive == GUITextureDrawDiagnosticPrimitive::TEXTURED_GEOMETRY &&
@@ -690,7 +703,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
           }
           try
           {
-            m_pixelProbeCandidates.push_back({selection, item});
+            m_pixelProbeCandidates.push_back({selection});
           }
           catch (...)
           {

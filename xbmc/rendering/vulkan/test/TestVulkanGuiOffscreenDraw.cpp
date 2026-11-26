@@ -24,6 +24,26 @@
 
 #include <gtest/gtest.h>
 
+namespace KODI::RENDERING::VULKAN::TEST
+{
+class VulkanGuiConsumerTestAccess
+{
+public:
+  static size_t OverlapHistorySize(const VulkanGuiConsumer& consumer)
+  {
+    return consumer.m_recordedItems.size();
+  }
+  static size_t CandidateCount(const VulkanGuiConsumer& consumer)
+  {
+    return consumer.m_pixelProbeCandidates.size();
+  }
+  static bool HasSelection(const VulkanGuiConsumer& consumer)
+  {
+    return consumer.m_pixelProbeSelection.has_value();
+  }
+};
+} // namespace KODI::RENDERING::VULKAN::TEST
+
 using namespace KODI::RENDERING;
 using namespace KODI::RENDERING::VULKAN;
 using namespace KODI::RENDERING::VULKAN::TEST;
@@ -2080,6 +2100,97 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerMapsMultiQuadItemAndSharesAssociation
   const auto completed = consumer->TakeCompletedTarget();
   ASSERT_TRUE(completed && completed->target);
   EXPECT_EQ(completed->target->State(), VulkanOffscreenTargetState::READY);
+}
+
+namespace
+{
+class ScopedConsumerPixelProbeEnvironment
+{
+public:
+  ScopedConsumerPixelProbeEnvironment()
+  {
+    if (const char* value = std::getenv("KODI_VULKAN_GUI_PIXEL_PROBE"))
+      m_previous = value;
+  }
+  ~ScopedConsumerPixelProbeEnvironment()
+  {
+    if (m_previous)
+      setenv("KODI_VULKAN_GUI_PIXEL_PROBE", m_previous->c_str(), 1);
+    else
+      unsetenv("KODI_VULKAN_GUI_PIXEL_PROBE");
+  }
+
+private:
+  std::optional<std::string> m_previous;
+};
+} // namespace
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerSkipsPixelProbeGeometryWhenDisabled)
+{
+  ScopedConsumerPixelProbeEnvironment environment;
+  ASSERT_EQ(setenv("KODI_VULKAN_GUI_PIXEL_PROBE", "0", 1), 0);
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  auto item = ConsumerItem(source, 2);
+  item.diagnosticWindowId = 12901;
+  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(VulkanGuiConsumerTestAccess::OverlapHistorySize(*consumer), 0U);
+  EXPECT_EQ(VulkanGuiConsumerTestAccess::CandidateCount(*consumer), 0U);
+  EXPECT_EQ(consumer->RecordedItemCount(), 2U);
+  EXPECT_TRUE(consumer->MaterializationComplete());
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FALSE(VulkanGuiConsumerTestAccess::HasSelection(*consumer));
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
+            4);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerPreservesPixelProbeOverlapHistoryWhenEnabled)
+{
+  ScopedConsumerPixelProbeEnvironment environment;
+  ASSERT_EQ(setenv("KODI_VULKAN_GUI_PIXEL_PROBE", "1", 1), 0);
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  auto other = ConsumerItem(source);
+  // Non-probe windows also participate in overlap rejection.
+  ASSERT_EQ(consumer->ConsumeDrawItem(other), VulkanGuiConsumerStatus::RECORDED);
+  state->command.counter = completion->LastAllocatedValue();
+  auto candidate = other;
+  candidate.diagnosticWindowId = 12901;
+  candidate.blendPolicy = GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER;
+  ASSERT_EQ(consumer->ConsumeDrawItem(candidate), VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_EQ(consumer->ConsumeDrawItem(other), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(VulkanGuiConsumerTestAccess::OverlapHistorySize(*consumer), 3U);
+  ASSERT_EQ(VulkanGuiConsumerTestAccess::CandidateCount(*consumer), 1U);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FALSE(VulkanGuiConsumerTestAccess::HasSelection(*consumer));
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"),
+            3);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerSelectsUncoveredPixelProbeWithoutSecondGeometryCopy)
+{
+  ScopedConsumerPixelProbeEnvironment environment;
+  ASSERT_EQ(setenv("KODI_VULKAN_GUI_PIXEL_PROBE", "1", 1), 0);
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  auto candidate = ConsumerItem(source);
+  candidate.diagnosticWindowId = 12901;
+  candidate.blendPolicy = GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER;
+  ASSERT_EQ(consumer->ConsumeDrawItem(candidate), VulkanGuiConsumerStatus::RECORDED);
+  ASSERT_EQ(VulkanGuiConsumerTestAccess::CandidateCount(*consumer), 1U);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_TRUE(VulkanGuiConsumerTestAccess::HasSelection(*consumer));
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, ConsumerRejectsUnknownSourceColorDomainBeforeResolution)
