@@ -21,8 +21,12 @@
 #include "input/actions/ActionIDs.h"
 #include "input/mouse/MouseEvent.h"
 #include "input/mouse/MouseStat.h"
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
+#include "guilib/WindowIDs.h"
+
+#include <cstdlib>
 
 using namespace KODI;
 using namespace GUILIB;
@@ -124,6 +128,9 @@ void CGUIControl::DynamicResourceAlloc(bool bOnOff)
 void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
 {
   CRect dirtyRegion = m_renderRegion;
+  const auto entryDirtyState = m_controlDirtyState;
+  const bool entryInvalidated = m_bInvalidated;
+  bool regionChanged = false;
 
   bool changed = (m_controlDirtyState & DIRTY_STATE_CONTROL) != 0 || (m_bInvalidated && IsVisible());
   m_controlDirtyState = 0;
@@ -155,6 +162,7 @@ void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyreg
 
     if (dirtyRegion != m_renderRegion)
     {
+      regionChanged = true;
       dirtyRegion.Union(m_renderRegion);
       changed = true;
     }
@@ -171,6 +179,22 @@ void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyreg
   if (changed)
   {
     dirtyregions.emplace_back(dirtyRegion);
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+          m_controlDirtyState,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_CONTROL_PROCESS_CAUSE),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           KODI::UTILS::CurrentFlightApplicationIteration(),
+           static_cast<uint64_t>(static_cast<int64_t>(GetParentID())),
+           static_cast<uint64_t>(static_cast<int64_t>(GetID())),
+           static_cast<uint64_t>(GetControlType()), animated, cullingChanged, entryDirtyState,
+           entryInvalidated, regionChanged,
+           static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(dirtyRegion.Width()))) |
+               (static_cast<uint64_t>(static_cast<uint32_t>(
+                    static_cast<int32_t>(dirtyRegion.Height())))
+                << 32),
+           currentTime});
   }
 }
 
@@ -519,7 +543,22 @@ void CGUIControl::MarkDirtyRegion(const unsigned int dirtyState)
   if (!m_controlDirtyState && m_parentControl)
     m_parentControl->MarkDirtyRegion(DIRTY_STATE_CHILD);
 
+  const unsigned int previousState = m_controlDirtyState;
   m_controlDirtyState |= dirtyState;
+  if (previousState != m_controlDirtyState)
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+          m_controlDirtyState,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_CONTROL_DIRTY_TRANSITION),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           static_cast<uint64_t>(static_cast<int64_t>(GetParentID())),
+           static_cast<uint64_t>(static_cast<int64_t>(GetID())),
+           static_cast<uint64_t>(GetControlType()), previousState, m_controlDirtyState, dirtyState,
+           static_cast<uint64_t>(static_cast<int64_t>(m_parentControl ? m_parentControl->GetID() : 0)),
+           KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0, 0});
+  }
 }
 
 CRect CGUIControl::CalcRenderRegion() const

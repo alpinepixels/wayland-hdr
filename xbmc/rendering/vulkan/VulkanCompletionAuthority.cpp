@@ -244,8 +244,11 @@ VulkanCompletionPollStatus VulkanCompletionAuthority::Wait(
 }
 
 VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForProgress(
-    uint64_t timeoutNanoseconds) const noexcept
+    uint64_t timeoutNanoseconds,
+    VulkanCompletionProgressObservation* observation) const noexcept
 {
+  if (observation)
+    *observation = {};
   if (m_device == VK_NULL_HANDLE || m_semaphore == VK_NULL_HANDLE ||
       m_api.getSemaphoreCounterValue == nullptr || m_api.waitSemaphores == nullptr)
     return VulkanCompletionPollStatus::WAIT_FAILED;
@@ -255,11 +258,21 @@ VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForProgress(
   if (query != VK_SUCCESS)
     return query == VK_ERROR_DEVICE_LOST ? VulkanCompletionPollStatus::DEVICE_LOST
                                          : VulkanCompletionPollStatus::QUERY_FAILED;
+  if (observation)
+  {
+    observation->counterAtEntry = current;
+    observation->counterObserved = true;
+  }
   if (current == UINT64_MAX)
     return VulkanCompletionPollStatus::COMPLETE;
 
   // Progress that lands between the query and the wait satisfies the wait immediately.
   const uint64_t next = current + 1;
+  if (observation)
+  {
+    observation->awaitedCounter = next;
+    observation->waitIssued = true;
+  }
   VkSemaphoreWaitInfo waitInfo{};
   waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
   waitInfo.semaphoreCount = 1;

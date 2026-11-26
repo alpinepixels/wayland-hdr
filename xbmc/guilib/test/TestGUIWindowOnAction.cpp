@@ -13,6 +13,7 @@
 #include "guilib/GUIAudioManager.h"
 #include "guilib/GUIControl.h"
 #include "guilib/GUIControlGroup.h"
+#include "guilib/GUIDialog.h"
 #include "GUIInfoManager.h"
 #include "guilib/GUIWindow.h"
 #include "input/actions/Action.h"
@@ -239,6 +240,18 @@ private:
   int m_initializations{};
 };
 
+class CTestRunningDialog : public CGUIDialog
+{
+public:
+  explicit CTestRunningDialog(int id) : CGUIDialog(id, "") {}
+
+  bool IsDialogRunning() const override { return m_running; }
+  void SetRunning(bool running) { m_running = running; }
+
+private:
+  bool m_running{false};
+};
+
 /*! \brief A focusable control that runs a callback when it is handed an action.
  *
  * Never handles the action, so CGUIWindow::OnAction goes on to walk up the chain.
@@ -254,7 +267,8 @@ public:
 
   CCallbackControl* Clone() const override { return new CCallbackControl(*this); }
 
-  bool CanFocus() const override { return true; }
+  bool CanFocus() const override { return m_focusable; }
+  void SetFocusable(bool focusable) { m_focusable = focusable; }
 
   bool OnAction(const CAction& action) override
   {
@@ -265,6 +279,7 @@ public:
 
 private:
   std::function<void()> m_onAction;
+  bool m_focusable{true};
 };
 
 /*! \brief A group that records having been offered an action.
@@ -426,12 +441,30 @@ TEST(TestGUIWindowOnAction, DoesNotDispatchFocusToTheWindowWhenNoDefaultControlE
   auto parentOffered = std::make_shared<bool>(false);
   int childActions = 0;
   CTestWindow window(parentOffered, [&childActions]() { ++childActions; });
+  // Nothing in the window can take focus: no default control, and the last focused control
+  // is disabled. The restore must not fall back to focusing the window itself.
   window.GetControl(CHILD_ID)->SetFocus(false);
+  static_cast<CCallbackControl*>(window.GetControl(CHILD_ID))->SetFocusable(false);
 
   EXPECT_FALSE(window.OnAction(CAction(ACTION_MOVE_LEFT)));
   EXPECT_EQ(0, window.GetFocusedControlID());
   EXPECT_EQ(0, childActions);
   EXPECT_FALSE(*parentOffered);
+}
+
+TEST(TestGUIWindowOnAction, RecoversFocusToTheLastFocusedControlWithoutADefaultControl)
+{
+  // The pointer moved off the focused control onto something that cannot take focus. The next
+  // key press restores the last focused control even though the window has no default control.
+  auto parentOffered = std::make_shared<bool>(false);
+  int childActions = 0;
+  CTestWindow window(parentOffered, [&childActions]() { ++childActions; });
+  window.GetControl(CHILD_ID)->SetFocus(false);
+
+  EXPECT_FALSE(window.OnAction(CAction(ACTION_MOVE_LEFT)));
+  EXPECT_EQ(CHILD_ID, window.GetFocusedControlID());
+  EXPECT_EQ(1, childActions);
+  EXPECT_TRUE(*parentOffered);
 }
 
 TEST(TestGUIWindowOnAction, RecoversFocusToTheConfiguredDefaultControl)
@@ -582,4 +615,51 @@ TEST(TestGUIWindowTransition, ShutdownCancelsDeferredActivationWithoutStaleRepla
   manager.FrameMove();
   EXPECT_NE(manager.GetActiveWindow(), targetId);
   EXPECT_EQ(manager.GetWindow(targetId), nullptr);
+}
+
+TEST(TestGUIWindowTransition, AfterRenderPropagatesDirtyDialogToTheActiveWindow)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  auto* activeWindow = new CTestAnimatedWindow(5400);
+  auto* dialog = new CTestRunningDialog(5401);
+  ASSERT_TRUE(manager.Add(activeWindow));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(5400);
+  manager.RegisterDialog(dialog);
+  dialog->SetRunning(true);
+
+  CDirtyRegionList dirtyRegions;
+  for (unsigned int currentTime = 1; currentTime <= 4 && activeWindow->IsControlDirty();
+       ++currentTime)
+    activeWindow->DoProcess(currentTime, dirtyRegions);
+  ASSERT_FALSE(activeWindow->IsControlDirty());
+  dialog->MarkDirtyRegion();
+  ASSERT_TRUE(dialog->IsControlDirty());
+
+  manager.AfterRender();
+
+  EXPECT_TRUE(activeWindow->IsControlDirty());
+  dialog->SetRunning(false);
+  manager.Remove(5400);
+  manager.Remove(5401);
+}
+
+TEST(TestGUIWindowTransition, UnrenderedGuiWithoutFullscreenWindowRemainsRejected)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
 }

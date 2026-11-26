@@ -1,3 +1,5 @@
+#include "rendering/vulkan/CRenderSystemVulkan.h"
+
 #include "VulkanNativeRuntimeTestSupport.h"
 
 TEST_F(VulkanNativeRuntimeBuilderTest, AcceptedGuiCompletesAndDrainsAfterQuiesceBegins)
@@ -884,11 +886,22 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().Current());
   EXPECT_NE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().Current()->source.sequence,
             requestedSource.sequence);
-  ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
 
   const auto compositionSubmissions = bundle.CompositionGraph()->Executor().SubmissionCount();
-  static_cast<void>(bundle.ProgressNativeFrameWork(
-      VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI, 11802));
+  VulkanRuntimeBundle::NativeVideoAdmissionObservation runtimeAdmission;
+  EXPECT_FALSE(bundle.ProgressNativeFrameWork(
+      VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI, 11802,
+      &runtimeAdmission));
+  EXPECT_EQ(runtimeAdmission.runtimeOwner, bundle.OwnerInstanceIdentity().value);
+  EXPECT_EQ(runtimeAdmission.runtimeGeneration, bundle.Generation());
+  EXPECT_EQ(runtimeAdmission.origin,
+            VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI);
+  EXPECT_EQ(runtimeAdmission.diagnosticOpportunityIdentity, 11802u);
+  EXPECT_EQ(runtimeAdmission.admission.rejection,
+            VulkanVideoAdmissionRejection::PUBLICATION_SOURCE_MISMATCH);
+  EXPECT_EQ(runtimeAdmission.admission.source, std::optional{requestedSource});
+  EXPECT_EQ(runtimeAdmission.admission.workTicket, requestedFrame.workTicket);
   EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), compositionSubmissions)
       << "source-mismatched T cannot start late NORMAL composition";
   static_cast<void>(bundle.ProgressNativeFrameWork());
@@ -913,8 +926,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   nextInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
   nextInput.videoExpected = true;
   nextInput.videoFrame = nextFrame;
-  EXPECT_EQ(bundle.FrameCoordinator()->Advance(nextInput),
+  auto admission = runtimeAdmission.admission;
+  EXPECT_EQ(bundle.FrameCoordinator()->ProgressAccepted(nextInput, 11803, &admission),
             VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_EQ(admission.rejection, VulkanVideoAdmissionRejection::NONE);
+  EXPECT_FALSE(admission.source);
+  EXPECT_FALSE(admission.workTicket);
   EXPECT_EQ(bundle.FrameCoordinator()->LastAcceptedCompositionMode(),
             VulkanCompositionMode::VIDEO_GUI);
   EXPECT_EQ(bundle.CompositionGraph()->Executor().State(), VulkanCompositionFrameStatus::PENDING);
@@ -1034,8 +1051,22 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 
   const auto pendingToken = bundle.CompositionGraph()->Executor().PendingCompletionValue();
   const auto submissionsWhilePending = bundle.CompositionGraph()->Executor().SubmissionCount();
+  VulkanRuntimeBundle::NativeVideoAdmissionObservation admission;
+  admission.runtimeOwner = bundle.OwnerInstanceIdentity().value;
+  admission.runtimeGeneration = bundle.Generation();
+  admission.origin = VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI;
+  admission.diagnosticOpportunityIdentity = 12001;
+  admission.admission.rejection = VulkanVideoAdmissionRejection::PUBLICATION_SOURCE_MISMATCH;
+  admission.admission.source = source;
   EXPECT_FALSE(bundle.ProgressNativeFrameWork(
-      VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI, 12002));
+      VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI, 12002, &admission));
+  EXPECT_EQ(admission.runtimeOwner, 0u);
+  EXPECT_EQ(admission.runtimeGeneration, 0u);
+  EXPECT_EQ(admission.diagnosticOpportunityIdentity, 0u);
+  EXPECT_EQ(admission.origin, VulkanNativeProgressOrigin::UNSPECIFIED);
+  EXPECT_EQ(admission.admission.rejection, VulkanVideoAdmissionRejection::NONE);
+  EXPECT_FALSE(admission.admission.source);
+  EXPECT_FALSE(admission.admission.workTicket);
   EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissionsWhilePending)
       << "a PENDING coordinator is never started twice";
   EXPECT_EQ(bundle.CompositionGraph()->Executor().PendingCompletionValue(), pendingToken);
@@ -1107,10 +1138,27 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
   const auto compositionSubmissions = bundle.CompositionGraph()->Executor().SubmissionCount();
   const auto outputDraws = state.outputDrawCalls;
-  static_cast<void>(bundle.ProgressNativeFrameWork(
-      VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI, 11801));
+  VulkanRuntimeBundle::NativeVideoAdmissionObservation runtimeAdmission;
+  EXPECT_FALSE(bundle.ProgressNativeFrameWork(
+      VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI, 11801,
+      &runtimeAdmission));
+  EXPECT_EQ(runtimeAdmission.runtimeOwner, bundle.OwnerInstanceIdentity().value);
+  EXPECT_EQ(runtimeAdmission.runtimeGeneration, bundle.Generation());
+  EXPECT_EQ(runtimeAdmission.origin,
+            VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI);
+  EXPECT_EQ(runtimeAdmission.diagnosticOpportunityIdentity, 11801u);
+  EXPECT_EQ(runtimeAdmission.admission.rejection, VulkanVideoAdmissionRejection::NO_VIDEO_FRAME);
+  EXPECT_FALSE(runtimeAdmission.admission.source);
+  EXPECT_FALSE(runtimeAdmission.admission.workTicket);
   EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), compositionSubmissions)
       << "missing exact T remains fail-closed on the NORMAL late owner path";
+  VulkanVideoAdmissionObservation admission;
+  EXPECT_EQ(bundle.FrameCoordinator()->ProgressAccepted(input, 11802, &admission),
+            VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE);
+  EXPECT_EQ(admission.rejection, VulkanVideoAdmissionRejection::NO_VIDEO_FRAME);
+  EXPECT_FALSE(admission.source);
+  EXPECT_FALSE(admission.workTicket);
+  // Existing callers need not request an observation.
   EXPECT_EQ(bundle.FrameCoordinator()->Advance(input),
             VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE);
   EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
@@ -1124,10 +1172,196 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   auto guiOnlyInput = GuiOnlyFrameInput(bundle);
   guiOnlyInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
   guiOnlyInput.videoExpected = false;
-  EXPECT_EQ(bundle.FrameCoordinator()->Advance(guiOnlyInput),
+  EXPECT_EQ(bundle.FrameCoordinator()->ProgressAccepted(guiOnlyInput, 11803, &admission),
             VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_EQ(admission.rejection, VulkanVideoAdmissionRejection::NONE);
+  EXPECT_FALSE(admission.source);
+  EXPECT_FALSE(admission.workTicket);
   EXPECT_EQ(bundle.FrameCoordinator()->LastAcceptedCompositionMode(),
             VulkanCompositionMode::GUI_ONLY);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+     G5A1MissingPublicationPreservesExactRejectedInput)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_TRUE(bundle.Activate());
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  ASSERT_TRUE(bundle.VideoGraph());
+
+  const VideoPictureIdentity source{8, 93, 4};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 93, 0));
+  const auto frame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(frame.IsValid());
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, frame));
+
+  // Keep the selected canonical input while revoking its publication. This is
+  // fixture setup only; the admission decision below uses the real coordinator.
+  auto& publication = TEST::VulkanRuntimeVideoGraphTestAccess::Producer(
+      *bundle.VideoGraph()).Publication();
+  publication.Invalidate();
+  ASSERT_FALSE(publication.Current());
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = frame;
+  const auto submissions = bundle.CompositionGraph()->Executor().SubmissionCount();
+  VulkanVideoAdmissionObservation admission;
+  EXPECT_EQ(bundle.FrameCoordinator()->ProgressAccepted(input, 11811, &admission),
+            VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE);
+  EXPECT_EQ(admission.rejection, VulkanVideoAdmissionRejection::PUBLICATION_CURRENT_ABSENT);
+  EXPECT_EQ(admission.source, std::optional{source});
+  EXPECT_EQ(admission.workTicket, frame.workTicket);
+  EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions);
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+
+  ASSERT_FALSE(bundle.FrameCoordinator()->HasEligibleCurrentGuiRefresh(input));
+  EXPECT_EQ(bundle.FrameCoordinator()->ProgressCurrentGuiRefresh(input, 11812, &admission),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(admission.rejection, VulkanVideoAdmissionRejection::NONE);
+  EXPECT_FALSE(admission.source);
+  EXPECT_FALSE(admission.workTicket);
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions);
+
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       G5A5CompletedNativeGuiPublicationCanBeReused)
+{
+  TEST::NativeGraphState state;
+  TEST::ScopedVulkanGuiTextureTestServices guiServices;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  auto& bundle = *result.bundle;
+
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+
+  struct DetachHost
+  {
+    CRenderSystemVulkan& host;
+    ~DetachHost() { host.DetachRuntimeBundle(); }
+  } detach{renderSystem};
+
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(bundle.GuiGraph());
+
+  auto& bridge = bundle.GuiGraph()->Frame();
+  auto& pool = bundle.GuiGraph()->Targets();
+
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
+
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  ASSERT_TRUE(pool.CurrentContentIdentity());
+
+  EXPECT_EQ(bridge.State(),
+            VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE);
+  ASSERT_TRUE(bridge.MaterializationComplete());
+
+  // The fixture materialized content directly through the native graph.
+  // Acknowledge its pool-side reconstruction request before testing the
+  // independent host-side reconstruction request.
+  static_cast<void>(bridge.ConsumeFullReconstructionRequest());
+
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
+
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication())
+      << "The activation reconstruction request must prevent reuse";
+
+  EXPECT_TRUE(renderSystem.ConsumeGuiReconstructionRequest())
+      << "Observing reuse eligibility must not consume reconstruction";
+
+  const auto original = pool.CurrentContentIdentity();
+  ASSERT_TRUE(original);
+
+  EXPECT_TRUE(renderSystem.CanReuseCurrentGuiPublication());
+  EXPECT_TRUE(renderSystem.CanReuseCurrentGuiPublication());
+  EXPECT_EQ(pool.CurrentContentIdentity(), original);
+
+  auto reader = bridge.AcquireCurrentLease();
+  ASSERT_TRUE(reader);
+  ASSERT_TRUE(reader->IsValid());
+
+  const auto borrowed = pool.CurrentContentIdentity();
+  ASSERT_TRUE(borrowed);
+
+  EXPECT_EQ(borrowed->contentGeneration, original->contentGeneration);
+  EXPECT_EQ(borrowed->imageGeneration, original->imageGeneration);
+
+  EXPECT_TRUE(renderSystem.CanReuseCurrentGuiPublication())
+      << "An independent consumer must not prevent immutable GUI reuse";
+
+  EXPECT_EQ(pool.CurrentContentIdentity(), borrowed);
+  EXPECT_TRUE(reader->IsValid());
+
+  ASSERT_EQ(pool.ReleaseUnconsumed(*reader),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  EXPECT_TRUE(renderSystem.CanReuseCurrentGuiPublication());
+
+  ASSERT_TRUE(renderSystem.ClearBuffers(
+      static_cast<KODI::UTILS::COLOR::Color>(0)));
+
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication())
+      << "A pending clear requires a legitimate GUI producer transaction";
+
+  ASSERT_TRUE(renderSystem.EndRender());
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, G5A1ObservationDoesNotCrossRuntimeInstances)
+{
+  VulkanRuntimeBundle::NativeVideoAdmissionObservation admission;
+  uint64_t previousOwner{};
+  for (uint64_t generation : {1u, 2u})
+  {
+    TEST::NativeGraphState state;
+    auto result = TEST::BuildGuiOnlyRuntime(state, generation);
+    ASSERT_TRUE(result.Succeeded());
+    auto& bundle = *result.bundle;
+
+    // A new, not-yet-active runtime must clear a caller's prior observation
+    // even when progression returns before making any admission attempt.
+    EXPECT_FALSE(bundle.ProgressNativeFrameWork(
+        VulkanNativeProgressOrigin::RENDERER_BEGIN, 11820 + generation, &admission));
+    EXPECT_EQ(admission.runtimeOwner, 0u);
+    EXPECT_EQ(admission.runtimeGeneration, 0u);
+    EXPECT_EQ(admission.diagnosticOpportunityIdentity, 0u);
+    EXPECT_EQ(admission.admission.rejection, VulkanVideoAdmissionRejection::NONE);
+    EXPECT_FALSE(admission.admission.source);
+    EXPECT_FALSE(admission.admission.workTicket);
+
+    ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+    ASSERT_TRUE(bundle.Activate());
+    ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+    ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
+    EXPECT_FALSE(bundle.ProgressNativeFrameWork(
+        VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI,
+        11830 + generation, &admission));
+    EXPECT_EQ(admission.runtimeOwner, bundle.OwnerInstanceIdentity().value);
+    EXPECT_NE(admission.runtimeOwner, previousOwner);
+    EXPECT_EQ(admission.runtimeGeneration, bundle.Generation());
+    EXPECT_EQ(admission.diagnosticOpportunityIdentity, 11830 + generation);
+    EXPECT_EQ(admission.admission.rejection, VulkanVideoAdmissionRejection::NO_VIDEO_FRAME);
+    previousOwner = admission.runtimeOwner;
+  }
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,

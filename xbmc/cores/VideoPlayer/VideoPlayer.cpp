@@ -6877,6 +6877,11 @@ bool CVideoPlayer::IsRenderingVideo() const
   return m_renderManager.IsConfigured();
 }
 
+bool CVideoPlayer::CanSkipPlayerGuiPassForRetainedVideo() const
+{
+  return m_renderManager.CanSkipPlayerGuiPassForRetainedVideo();
+}
+
 bool CVideoPlayer::HasVisibleOverlay() const
 {
   return m_renderManager.HasVisibleOverlay();

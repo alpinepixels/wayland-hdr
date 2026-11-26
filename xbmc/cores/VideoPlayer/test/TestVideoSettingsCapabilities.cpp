@@ -593,6 +593,17 @@ TEST(TestVideoSettingsCapabilities, ScalerPresetRendererShowsScalingWhereTheFilt
   info.scale.relationship = VideoScaleRelationship::DOWNSCALE;
   EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
             VideoSettingAvailability::HIDDEN);
+
+  // The Vulkan renderer publishes no explicit render method; its exact-current
+  // colour capabilities are the evidence that the presets execute.
+  info.rendererCapabilities.activeRenderMethod.reset();
+  info.scale.relationship = VideoScaleRelationship::UPSCALE;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::AVAILABLE);
+  chroma = {true, 1, 1};
+  info.scale.relationship = VideoScaleRelationship::ONE_TO_ONE;
+  EXPECT_EQ(ResolveVideoSettingsCapabilities(info).scalingMethod.availability,
+            VideoSettingAvailability::AVAILABLE);
 }
 
 TEST(TestVideoSettingsCapabilities, ScalingUsesScaleWithoutSourceValidity)

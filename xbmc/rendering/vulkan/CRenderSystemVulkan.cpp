@@ -395,6 +395,31 @@ bool CRenderSystemVulkan::FlushPendingGuiClear() noexcept
   return true;
 }
 
+bool CRenderSystemVulkan::CanReuseCurrentGuiPublication() const noexcept
+{
+  if (!m_bRenderCreated || !m_bundle || !m_guiBridge ||
+      !m_bundle->IsActive() || !m_bundle->HasNativeGraph() ||
+      !m_bundle->IsVideoFrameExpected() ||
+      !m_state.frameOpen || !m_guiAdmissionDeferred ||
+      m_state.runtimeGeneration != m_bundle->Generation() ||
+      m_preparedHostActivation || m_guiFrameSuppressed ||
+      ShouldSuppressGuiRendering() || m_state.clearRequested ||
+      m_guiReconstructionRequested.load(std::memory_order_acquire))
+    return false;
+
+  auto* gui = m_bundle->GuiGraph();
+  if (!gui || &gui->Frame() != m_guiBridge ||
+      // A completed native GUI target has returned to the pool.
+      // The producer no longer owns a target in this steady state.
+      m_guiBridge->State() != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE ||
+      !m_guiBridge->MaterializationComplete())
+    return false;
+
+  // The existing pool validates the exact completed content identity.
+  // Existing composition readers do not prevent reuse.
+  return gui->Targets().CurrentContentIdentity().has_value();
+}
+
 bool CRenderSystemVulkan::HasRecordedGuiClear() const noexcept
 {
   return m_guiBridge && m_guiBridge->State() == VulkanGuiFrameExecutorState::RECORDING &&

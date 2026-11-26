@@ -2195,10 +2195,12 @@ void VulkanRuntimeBundle::LogVideoGuiCompositionState(
 }
 
 bool VulkanRuntimeBundle::ProgressNativeFrameWork(
-    VulkanNativeProgressOrigin origin, uint64_t diagnosticOpportunityIdentity) noexcept
+    VulkanNativeProgressOrigin origin,
+    uint64_t diagnosticOpportunityIdentity,
+    NativeVideoAdmissionObservation* admission) noexcept
 {
   return ProgressNativeFrameWork(NativeFrameProgressMode::NORMAL, origin,
-                                 diagnosticOpportunityIdentity);
+                                 diagnosticOpportunityIdentity, admission);
 }
 
 std::optional<VulkanRuntimeFrameCoordinatorStatus>
@@ -2297,10 +2299,14 @@ void VulkanRuntimeBundle::ProgressNativeVideoGraphDetach() noexcept
                           VulkanNativeProgressOrigin::VIDEO_GRAPH_DETACH);
 }
 
-bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
-                                                  VulkanNativeProgressOrigin origin,
-                                                  uint64_t diagnosticOpportunityIdentity) noexcept
+bool VulkanRuntimeBundle::ProgressNativeFrameWork(
+    NativeFrameProgressMode mode,
+    VulkanNativeProgressOrigin origin,
+    uint64_t diagnosticOpportunityIdentity,
+    NativeVideoAdmissionObservation* admission) noexcept
 {
+  if (admission)
+    *admission = {};
   if (m_frameCoordinator)
     m_frameCoordinator->ProgressFirstCandidateSdrCancellation();
   struct PqPublicationIdentity
@@ -3611,11 +3617,19 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
           m_native.pqOutput && !videoOnly &&
           !m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input) &&
           m_frameCoordinator->HasEligibleCurrentGuiRefresh(input);
+      VulkanVideoAdmissionObservation startAdmission;
+      auto* const observation = admission ? &startAdmission : nullptr;
       const auto status =
           currentGuiRefresh
               ? m_frameCoordinator->ProgressCurrentGuiRefresh(
-                    input, diagnosticOpportunityIdentity)
-              : m_frameCoordinator->ProgressAccepted(input, diagnosticOpportunityIdentity);
+                    input, diagnosticOpportunityIdentity, observation)
+              : m_frameCoordinator->ProgressAccepted(input, diagnosticOpportunityIdentity,
+                                                     observation);
+      if (admission && startAdmission.rejection != VulkanVideoAdmissionRejection::NONE)
+      {
+        *admission = {m_ownerInstanceIdentity.value, m_generation, origin,
+                      diagnosticOpportunityIdentity, std::move(startAdmission)};
+      }
       if (progressFlightEnabled)
       {
         progressFlags |= uint64_t{1} << 11;

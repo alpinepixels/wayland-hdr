@@ -57,6 +57,9 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus EndGuiFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelGuiFrame() noexcept;
   [[nodiscard]] bool HasRecordedGuiClear() const noexcept;
+  //! Observe reusable completed GUI content without acquiring ownership.
+  //! Valid only within the current deferred GUI admission opportunity.
+  [[nodiscard]] bool CanReuseCurrentGuiPublication() const noexcept;
   void SetGuiAdmissionDeferred(bool deferred) noexcept { m_guiAdmissionDeferred = deferred; }
   void PresentRender(bool rendered, bool videoLayer) override;
   void InvalidateColorBuffer() override;

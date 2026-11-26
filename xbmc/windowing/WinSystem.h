@@ -114,6 +114,9 @@ enum class IdlePresentWait
   //! selected for. Nothing notifies the application port at that time: wait for at most
   //! IdlePresentReleaseDelayNs().
   PRESENTATION_RELEASE,
+  //! No actionable video input or outstanding runtime work was observed.
+  //! Producer publication notifies the application work signal.
+  VIDEO_ADMISSION,
 };
 
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
@@ -125,6 +128,21 @@ enum class IdlePresentProgressWait
   PROGRESSED,
   //! The bound expired with no GPU progress.
   TIMED_OUT,
+};
+
+//! Exact runtime/timeline witness for an existing idle GPU progress wait.
+struct IdlePresentProgressObservation
+{
+  uint64_t runtimeOwner{};
+  uint64_t runtimeGeneration{};
+  uint64_t executionContextGeneration{};
+  uint64_t queueFamily{};
+  uint64_t queueIndex{};
+  uint64_t completionCounterAtEntry{};
+  uint64_t awaitedCompletionCounter{};
+  uint64_t backendWaitDurationNs{};
+  bool completionCounterObserved{};
+  bool waitIssued{};
 };
 
 class CWinSystemBase
@@ -180,7 +198,8 @@ public:
   //! publishes the next output ends in GPU completion, which no thread reports to the
   //! application port. This grants no rendering permission.
   [[nodiscard]] virtual IdlePresentProgressWait WaitForIdlePresentProgress(
-      uint64_t /*boundNanoseconds*/) noexcept
+      uint64_t /*boundNanoseconds*/,
+      IdlePresentProgressObservation* /*observation*/ = nullptr) noexcept
   {
     return IdlePresentProgressWait::UNAVAILABLE;
   }
@@ -800,6 +819,10 @@ public:
   {
     return GuiCompositeRenderDisposition::DIRECT;
   }
+  // Optional exact-resource retained GUI path. False leaves the caller to
+  // execute the ordinary GUI producer pass. Never infer reuse from a skipped draw.
+  virtual bool CanRetainGuiForVideo() const { return false; }
+  virtual bool TryBeginRetainedGuiComposite() { return false; }
   virtual void EndGuiComposite() {}
   virtual void CompositeGui() {}
   // Observational GUI frame fact. Implementations must not use it to alter

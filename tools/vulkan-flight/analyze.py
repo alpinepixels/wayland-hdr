@@ -144,6 +144,8 @@ GUI_PATH_REASONS = {
     37: "INPUT_MANAGER_KEY_EVENT_STAGE",
     38: "INPUT_MANAGER_KEY_HANDLER_REGISTRATION", 39: "OWNER_WAIT_BOUNDARY",
     40: "OWNER_WAKE_NOTIFICATION", 41: "APPLICATION_PROCESS_OPERATION",
+    77: "GUI_DIALOG_AFTER_RENDER_PROPAGATION", 78: "GUI_UNRENDERED_CHECK",
+    79: "GUI_INACTIVE_DIALOG_PROCESS_SUMMARY",
 }
 APPLICATION_PROCESS_OPERATIONS = {
     1: "WINDOW_MANAGER_THREAD_MESSAGES", 2: "MESSENGER_WINDOW_MESSAGES",
@@ -490,7 +492,7 @@ def read_trace(path):
                        3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
                        5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
                        7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
-                       9: "AV_STARTUP_QUALIFICATION"}.get(profile_code, "UNKNOWN")
+                       9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         elif version == 4:
             (magic, version, record_bytes, capacity, session, selected, overwritten,
@@ -501,7 +503,7 @@ def read_trace(path):
                        3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
                        5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
                        7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
-                       9: "AV_STARTUP_QUALIFICATION"}.get(profile_code, "UNKNOWN")
+                       9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         events = []
         for slot in range(capacity):
@@ -1717,6 +1719,586 @@ def build_gui_snapshot_presentation_correlations(events):
                 "output_target_matches_wsi": 0,
             })
     return rows
+
+
+def build_gui_causality_reports(events, outdir=None):
+    """Decode additive schema-4 GUI causality events without inventing absent evidence."""
+    origins = []
+    propagation = []
+    manager_propagation = []
+    latch_lifecycle = []
+    inactive_dialog_summaries = []
+    unrendered_checks = []
+    contributions = defaultdict(lambda: {"total_processing_calls": 0,
+                                         "zero_contribution_calls": 0,
+                                         "calls_contributing_dirty_regions": 0,
+                                         "dirty_regions": 0})
+    retention = []
+    predicate_totals = defaultdict(lambda: {"passed": 0, "rejected": 0, "unevaluated": 0})
+    reconstruction = []
+    content_generations = {}
+    composition_reuse = defaultdict(lambda: {"composition_transactions": 0,
+                                              "content_generations": set(),
+                                              "application_iterations": set()})
+    composition_rejections = defaultdict(lambda: {"rejected_attempts": 0,
+                                                   "application_iterations": set()})
+    predicate_names = [
+        "gui_scheduled", "no_forced_reconstruction", "fullscreen_video", "retention_enabled",
+        "video_rendering", "not_player_menu", "no_player_gui_work",
+        "no_previous_player_gui_work", "output_not_blocked", "no_unrendered_gui_changes",
+        "stable_osd", "stereo_off", "dirty_visualization_off", "smart_redraw_off",
+        "video_layer", "backend_retained_composite",
+    ]
+    for event in events:
+        if event["component"] == 21:
+            reason = event["reason"]
+            facts = event["facts"]
+            if reason in (16, 67, 68):
+                if reason == 67:
+                    row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                           "application_iteration": facts[8],
+                           "origin": "CONTROL_DIRTY_STATE_TRANSITION", "window_id": facts[1],
+                           "source_window_id": "NOT_APPLICABLE",
+                           "destination_window_id": facts[1], "control_id": facts[2],
+                           "control_type": facts[3], "previous_dirty_bits": facts[4],
+                           "resulting_dirty_bits": facts[5], "requested_dirty_bits": facts[6],
+                           "parent_control_id": facts[7], "cause": "MARK_DIRTY_REGION"}
+                elif reason == 16:
+                    row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                           "origin": "EXPLICIT_WINDOW_MANAGER_INVALIDATION",
+                           "window_id": facts[2], "control_id": "NOT_APPLICABLE",
+                           "source_window_id": "NOT_APPLICABLE",
+                           "destination_window_id": facts[2],
+                           "control_type": "NOT_APPLICABLE",
+                           "previous_dirty_bits": "NOT_INSTRUMENTED",
+                           "resulting_dirty_bits": "NOT_INSTRUMENTED",
+                           "requested_dirty_bits": "NOT_INSTRUMENTED",
+                           "parent_control_id": "NOT_APPLICABLE",
+                           "cause": "WINDOW_MANAGER_MARK_DIRTY",
+                           "application_iteration": facts[1], "input_identity": facts[3]}
+                elif facts[11] != 0x47554950524f50:
+                    row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                           "origin": "CONTROL_PROCESS_CAUSE", "window_id": facts[2],
+                           "source_window_id": "NOT_APPLICABLE",
+                           "destination_window_id": facts[2],
+                           "control_id": facts[3], "control_type": facts[4],
+                           "previous_dirty_bits": facts[7], "resulting_dirty_bits": event["result"],
+                           "requested_dirty_bits": "NOT_APPLICABLE", "parent_control_id": facts[2],
+                           "cause": "ANIMATION_CULLING_INVALIDATION_OR_REGION_CHANGE",
+                           "application_iteration": facts[1], "process_time_ms": facts[11],
+                           "region_width": facts[10] & 0xffffffff,
+                           "region_height": facts[10] >> 32,
+                           "animated": facts[5], "culling_changed": facts[6],
+                           "entry_invalidated": facts[8], "render_region_changed": facts[9]}
+                else:
+                    destination = facts[2] if facts[3] else facts[1]
+                    row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                           "origin": "WINDOW_MANAGER_MARK_DIRTY_PROPAGATION",
+                           "window_id": destination, "source_window_id": "WINDOW_MANAGER",
+                           "destination_window_id": destination, "control_id": "NOT_APPLICABLE",
+                           "control_type": "NOT_INSTRUMENTED",
+                           "previous_dirty_bits": "NOT_INSTRUMENTED",
+                           "resulting_dirty_bits": "NOT_INSTRUMENTED",
+                           "requested_dirty_bits": "NOT_INSTRUMENTED",
+                           "parent_control_id": facts[2],
+                           "cause": "MARK_DIRTY_TO_DIALOG" if facts[3] else
+                                    "MARK_DIRTY_TO_ACTIVE_WINDOW",
+                           "application_iteration": facts[8],
+                           "rect_x1": facts[4], "rect_y1": facts[5],
+                           "rect_x2": facts[6], "rect_y2": facts[7]}
+                    manager_propagation.append(row)
+                origins.append(row)
+            elif reason == 69:
+                window = facts[2]
+                contributions[window]["total_processing_calls"] += 1
+                if event["result"] == 0:
+                    contributions[window]["zero_contribution_calls"] += 1
+                else:
+                    contributions[window]["calls_contributing_dirty_regions"] += 1
+                contributions[window]["dirty_regions"] += event["result"]
+                contributions[window]["dialog_running"] = facts[3]
+                contributions[window].setdefault("application_iterations", set()).add(facts[11])
+            elif reason == 70:
+                latch_kinds = {1: "UNRENDERED_GUI", 2: "PENDING_INVALIDATION"}
+                transitions = {0: "CONSUME", 1: "SET"}
+                sources = {1: "DIALOG_REGISTRATION", 2: "DIRTY_GUI_PROCESS",
+                           3: "EXPLICIT_MARK_DIRTY", 4: "RENDER_CONSUME",
+                           5: "RECONSTRUCTION_RESTORE"}
+                latch_lifecycle.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                    "application_iteration": facts[1],
+                    "latch_kind": latch_kinds.get(facts[2], f"UNKNOWN_{facts[2]}"),
+                    "transition": transitions.get(facts[3], f"UNKNOWN_{facts[3]}"),
+                    "source": sources.get(facts[4], f"UNKNOWN_{facts[4]}"),
+                    "window_id": facts[5], "dirty_region_count": facts[6],
+                    "rect_x1": facts[7], "rect_y1": facts[8],
+                    "rect_x2": facts[9], "rect_y2": facts[10],
+                    "event_value": event["result"]})
+            elif reason == 77:
+                row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                       "origin": "DIALOG_AFTER_RENDER_TO_ACTIVE_WINDOW",
+                       "source_window_id": facts[2], "destination_window_id": facts[3],
+                       "source_dirty_bits": facts[4], "destination_dirty_bits_after": facts[5],
+                       "application_iteration": facts[1],
+                       "destination_is_fullscreen_video": int(facts[3] == 12005)}
+                propagation.append(row)
+                origins.append({**row, "window_id": facts[3],
+                                "control_id": "NOT_INSTRUMENTED",
+                                "control_type": "NOT_INSTRUMENTED",
+                                "previous_dirty_bits": facts[4],
+                                "resulting_dirty_bits": facts[5],
+                                "requested_dirty_bits": "NOT_INSTRUMENTED",
+                                "parent_control_id": "NOT_APPLICABLE",
+                                "cause": "DIALOG_AFTER_RENDER_INVALIDATION"})
+            elif reason == 78:
+                authority_names = {0: "CLEAN", 1: "UNRENDERED_LATCH",
+                    2: "DIRTY_REGION_LIST", 3: "PENDING_INVALIDATION",
+                    4: "MISSING_FULLSCREEN_WINDOW", 5: "MISSING_STANDARD_OSD_WINDOW",
+                    6: "FULLSCREEN_WINDOW_DIRTY", 7: "STANDARD_OSD_DIRTY",
+                    8: "COMPANION_DIALOG_DIRTY"}
+                unrendered_checks.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                    "application_iteration": facts[1],
+                    "authority": authority_names.get(facts[2], f"UNKNOWN_{facts[2]}"),
+                    "rejecting_window_id": facts[3], "evaluated_mask": facts[4],
+                    "pending_invalidation": facts[5], "unrendered_latch": facts[6],
+                    "dirty_region_count": facts[7], "fullscreen_state": facts[8],
+                    "standard_osd_state": facts[9], "companion_dialog_state": facts[10],
+                    "companion_dialogs_examined": facts[11], "returned_unrendered": event["result"]})
+            elif reason == 79:
+                inactive_dialog_summaries.append({"seq": event["seq"],
+                    "mono_ns": event["mono_ns"], "application_iteration": facts[1],
+                    "processing_calls": facts[2], "zero_contribution_calls": facts[3],
+                    "calls_contributing_dirty_regions": facts[4],
+                    "dirty_regions": facts[5]})
+            elif reason == 72:
+                reconstruction.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                                       "application_iteration": facts[1],
+                                       "previously_unrendered": facts[2], "rendered": facts[3],
+                                       "unrendered_restored": facts[4], "buffer_age": facts[5],
+                                       "dirty_region_count": facts[6], "active_window": facts[7],
+                                       "video_osd_visible": facts[8]})
+            elif reason == 73:
+                evaluated, passed = facts[3], facts[4]
+                failed = facts[5]
+                row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                       "application_iteration": facts[1], "retention_enabled": facts[2],
+                       "evaluated_mask": evaluated, "passed_mask": passed,
+                       "first_failed_predicate": (predicate_names[failed]
+                                                   if failed < len(predicate_names) else
+                                                   "NONE_OR_UNKNOWN"),
+                       "retained": facts[6], "fullscreen_video": facts[7],
+                       "active_window": facts[8], "gui_scheduled": facts[9],
+                       "forced_reconstruction": facts[10], "native_vulkan_retention": facts[11]}
+                retention.append(row)
+                for bit, name in enumerate(predicate_names):
+                    mask = 1 << bit
+                    if not evaluated & mask:
+                        predicate_totals[name]["unevaluated"] += 1
+                    elif passed & mask:
+                        predicate_totals[name]["passed"] += 1
+                    else:
+                        predicate_totals[name]["rejected"] += 1
+            elif reason == 25:
+                f = event["facts"]
+                key = (f[3], f[4], f[10], f[5])
+                content_generations[key] = f[7]
+        elif event["component"] == 13 and event["reason"] == 310 and event["event"] == 1:
+            f = event["facts"]
+            key = (f[7], f[8], f[9], f[10])
+            item = composition_reuse[key]
+            item["composition_transactions"] += 1
+            item["application_iterations"].add(f[0])
+            if key in content_generations:
+                item["content_generations"].add(content_generations[key])
+        elif event["component"] == 13 and event["reason"] == 310 and event["event"] == 5:
+            f = event["facts"]
+            key = (f[7], f[8], f[9], f[10])
+            item = composition_rejections[key]
+            item["rejected_attempts"] += 1
+            item["application_iterations"].add(f[0])
+    origin_summary = defaultdict(int)
+    for row in origins:
+        origin_summary[(row["window_id"], row["control_id"], row["cause"])] += 1
+    origin_groups = [{"window_id": key[0], "control_id": key[1], "cause": key[2],
+                      "origin_count": count} for key, count in sorted(origin_summary.items(),
+                                                                        key=lambda pair: str(pair[0]))]
+    contribution_rows = [{"window_id": window,
+                          **{key: value for key, value in values.items()
+                             if key != "application_iterations"},
+                          "application_iterations": len(values.get("application_iterations", set())),
+                          "application_iteration_ids": ":".join(str(iteration) for iteration in
+                              sorted(values.get("application_iterations", set())))}
+                         for window, values in sorted(contributions.items(), key=lambda pair: str(pair[0]))]
+    inactive_dialog_summary = {"summary_events": len(inactive_dialog_summaries),
+        "processing_calls": sum(row["processing_calls"] for row in inactive_dialog_summaries),
+        "zero_contribution_calls": sum(row["zero_contribution_calls"] for row in inactive_dialog_summaries),
+        "calls_contributing_dirty_regions": sum(row["calls_contributing_dirty_regions"]
+                                                 for row in inactive_dialog_summaries),
+        "dirty_regions": sum(row["dirty_regions"] for row in inactive_dialog_summaries)}
+    predicate_rows = [{"predicate": name, **predicate_totals[name]}
+                      for name in predicate_names]
+    reuse_rows = [{"gui_publication_identity": ":".join(map(str, key)),
+                   "successful_composition_admissions": value["composition_transactions"],
+                   "distinct_correlated_content_generations": len(value["content_generations"]),
+                   "distinct_application_iterations": len(value["application_iterations"]),
+                   "reuse_observed": len(value["application_iterations"]) > 1}
+                  for key, value in sorted(composition_reuse.items(), key=lambda pair: pair[0])]
+    rejection_rows = [{"gui_publication_identity": ":".join(map(str, key)),
+                       "rejected_attempts": value["rejected_attempts"],
+                       "distinct_application_iterations": len(value["application_iterations"])}
+                      for key, value in sorted(composition_rejections.items(), key=lambda pair: pair[0])]
+    fullscreen_propagation = [row for row in propagation
+                              if row["destination_is_fullscreen_video"]]
+    reports = {
+        "gui_invalidation_origins": origins,
+        "gui_invalidation_origin_groups": origin_groups,
+        "gui_dialog_fullscreen_propagation": fullscreen_propagation,
+        "gui_dialog_to_active_window_propagation": propagation,
+        "gui_window_manager_mark_dirty_propagation": manager_propagation,
+        "gui_window_dirty_contributions": contribution_rows,
+        "gui_inactive_dialog_contribution_summary": inactive_dialog_summaries,
+        "gui_inactive_dialog_contribution_totals": inactive_dialog_summary,
+        "gui_invalidation_latch_lifecycle": latch_lifecycle,
+        "gui_unrendered_gui_checks": unrendered_checks,
+        "gui_retention_eligibility": retention,
+        "gui_retention_predicates": predicate_rows,
+        "gui_reconstruction_disposition": reconstruction,
+        "gui_publication_reuse": reuse_rows,
+        "gui_composition_rejections": rejection_rows,
+    }
+    if outdir is not None:
+        specs = {
+            "gui_invalidation_origins": (origins, ["seq", "mono_ns", "origin", "window_id",
+                "source_window_id", "destination_window_id", "control_id", "control_type",
+                "previous_dirty_bits", "resulting_dirty_bits",
+                "requested_dirty_bits", "parent_control_id", "cause", "application_iteration",
+                "process_time_ms", "region_width", "region_height", "animated",
+                "culling_changed", "entry_invalidated", "render_region_changed", "rect_x1",
+                "rect_y1", "rect_x2", "rect_y2"]),
+            "gui_invalidation_origin_groups": (origin_groups,
+                ["window_id", "control_id", "cause", "origin_count"]),
+            "gui_dialog_fullscreen_propagation": (fullscreen_propagation,
+                ["seq", "mono_ns", "origin", "source_window_id", "destination_window_id",
+                 "source_dirty_bits", "destination_dirty_bits_after", "application_iteration",
+                 "destination_is_fullscreen_video"]),
+            "gui_dialog_to_active_window_propagation": (propagation, ["seq", "mono_ns", "origin",
+                "source_window_id", "destination_window_id", "source_dirty_bits",
+                "destination_dirty_bits_after", "application_iteration",
+                "destination_is_fullscreen_video"]),
+            "gui_window_manager_mark_dirty_propagation": (manager_propagation,
+                ["seq", "mono_ns", "origin", "source_window_id", "destination_window_id",
+                 "cause", "application_iteration", "rect_x1", "rect_y1", "rect_x2", "rect_y2"]),
+            "gui_window_dirty_contributions": (contribution_rows,
+                ["window_id", "total_processing_calls", "zero_contribution_calls",
+                 "calls_contributing_dirty_regions", "dirty_regions", "dialog_running",
+                 "application_iterations", "application_iteration_ids"]),
+            "gui_inactive_dialog_contribution_summary": (inactive_dialog_summaries,
+                ["seq", "mono_ns", "application_iteration", "processing_calls",
+                 "zero_contribution_calls", "calls_contributing_dirty_regions", "dirty_regions"]),
+            "gui_invalidation_latch_lifecycle": (latch_lifecycle,
+                ["seq", "mono_ns", "application_iteration", "latch_kind", "transition",
+                 "source", "window_id", "dirty_region_count", "rect_x1", "rect_y1",
+                 "rect_x2", "rect_y2", "event_value"]),
+            "gui_unrendered_gui_checks": (unrendered_checks,
+                ["seq", "mono_ns", "application_iteration", "authority", "rejecting_window_id",
+                 "evaluated_mask", "pending_invalidation", "unrendered_latch",
+                 "dirty_region_count", "fullscreen_state", "standard_osd_state",
+                 "companion_dialog_state", "companion_dialogs_examined", "returned_unrendered"]),
+            "gui_retention_eligibility": (retention, ["seq", "mono_ns", "application_iteration",
+                "retention_enabled", "evaluated_mask", "passed_mask", "first_failed_predicate",
+                "retained", "fullscreen_video", "active_window", "gui_scheduled",
+                "forced_reconstruction", "native_vulkan_retention"]),
+            "gui_retention_predicates": (predicate_rows,
+                ["predicate", "passed", "rejected", "unevaluated"]),
+            "gui_reconstruction_disposition": (reconstruction, ["seq", "mono_ns",
+                "application_iteration", "previously_unrendered", "rendered", "unrendered_restored",
+                "buffer_age", "dirty_region_count", "active_window", "video_osd_visible"]),
+            "gui_publication_reuse": (reuse_rows, ["gui_publication_identity",
+                "successful_composition_admissions", "distinct_correlated_content_generations",
+                "distinct_application_iterations", "reuse_observed"]),
+            "gui_composition_rejections": (rejection_rows,
+                ["gui_publication_identity", "rejected_attempts",
+                 "distinct_application_iterations"]),
+        }
+        for name, (rows, fields) in specs.items():
+            write_csv(outdir / f"{name}.csv", rows, fields)
+        with (outdir / "gui_causality_coverage.json").open("w", encoding="utf-8") as output:
+            json.dump({"status": "INSTRUMENTED" if retention else "MISSING_INSTRUMENTATION",
+                       "retention_event_count": len(retention),
+                       "origin_event_count": len(origins),
+                       "dirty_contribution_processing_calls": sum(
+                           row["total_processing_calls"] for row in contribution_rows),
+                       "inactive_dialog_processing_calls": inactive_dialog_summary["processing_calls"],
+                       "invalidation_latch_event_count": len(latch_lifecycle),
+                       "unrendered_check_event_count": len(unrendered_checks),
+                       "zero_counts_are_distinct_from_missing": True,
+                       "zero_counts_are_distinct_from_missing": True,
+                       "unrendered_rejection_event_count": sum(
+                           row["first_failed_predicate"] == "no_unrendered_gui_changes"
+                           for row in retention)}, output, indent=2)
+    return reports
+
+
+def build_gui_application_causality(events, outdir=None, timeline_iterations=None,
+                                   retention_rejection_reason=None):
+    """Join scheduler decisions, signal generations and exact output progress waits."""
+    wake_notifications = []
+    for event in events:
+        if event["component"] == 21 and event["reason"] == 40:
+            f = event["facts"]
+            wake_notifications.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                                       "reason_code": event["result"],
+                                       "generation_before": f[0], "generation_after": f[1],
+                                       "related_identity": f[2], "issued_ns": f[3],
+                                       "signal_identity": f[4]})
+    wake_rows = []
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 75:
+            continue
+        f = event["facts"]
+        joined = [item for item in wake_notifications
+                  if item["signal_identity"] == f[9] and
+                  item["generation_before"] >= f[1] and
+                  item["generation_after"] <= f[2]]
+        reason_codes = sorted({item["reason_code"] for item in joined})
+        reasons = {0: "UNSPECIFIED", 1: "APP_INPUT", 2: "GUI_STATE", 3: "MESSAGE",
+                   4: "WAYLAND_INPUT", 5: "FRAME_CALLBACK", 6: "CALLBACK_INVALIDATED",
+                   7: "OUTPUT_ENVIRONMENT", 8: "CLOSE", 9: "PRESENTATION_FEEDBACK",
+                   10: "VIDEO_ADMISSION"}
+        flags = f[7]
+        wake_rows.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                          "application_iteration": f[0],
+                          "wake_generation_before": f[1], "wake_generation_after": f[2],
+                          "notified": f[3], "closed_at_return": f[4],
+                          "elapsed_ns": f[5], "requested_wait_ns": f[6],
+                          "wait_flags": flags,
+                          "wait_mode": ("VIDEO_ADMISSION" if flags & 1 else
+                                        "OUTPUT" if flags & 2 else
+                                        "PRESENTATION_RELEASE" if flags & 4 else
+                                        "FRAME_CALLBACK" if flags & 8 else
+                                        "PRESENTATION_FEEDBACK_OR_IDLE"),
+                          "joined_notification_count": len(joined),
+                          "joined_wake_causes": ",".join(reasons.get(code, f"UNKNOWN_{code}")
+                                                       for code in reason_codes) if joined else
+                                                ("NO_NOTIFICATION" if not f[3] else
+                                                 "NOT_INSTRUMENTED_OR_LOST"),
+                          "cause_attribution": "ALL_GENERATION_MATCHES_NO_SINGLE_CAUSE_INFERRED",
+                          "pending_frame_callback_identity": f[8],
+                          "signal_identity": f[9]})
+
+    producer_rows = []
+    producer_state_by_iteration = {}
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 74:
+            continue
+        f = event["facts"]
+        if event["event"] == 12:
+            producer_state_by_iteration[f[0]] = {
+                "producer_observation_status": "ACQUIRED" if event["result"] == 0 else
+                                              "BUSY" if event["result"] == 1 else
+                                              f"UNKNOWN_{event['result']}",
+                "producer_source": f"{f[3]}:{f[4]}:{f[5]}",
+                "pending_ticket": f"{f[6]}:{f[7]}" if f[6] or f[7] else "NONE",
+                "producer_work_generation": f[8], "producer_state_flags": f[9],
+                "execution_context_generation": f[10], "target_generation": f[11]}
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 74 or event["event"] not in (1, 5):
+            continue
+        f = event["facts"]
+        if event["event"] in (1, 5):
+            evaluated, passed, failed = f[4], f[5], f[6]
+            producer_observation_status = (
+                "NOT_EVALUATED" if not (evaluated & (1 << 13)) else
+                "ACQUIRED" if f[9] == 0 and passed & (1 << 13) else
+                "BUSY_OR_UNAVAILABLE" if f[9] == 1 else
+                f"UNKNOWN_{f[9]}")
+            if event["result"]:
+                classification = "WAIT_ADMITTED"
+            elif failed == 9:
+                classification = "SCHEDULER_REJECTED"
+            elif failed in (0, 8, 10, 11, 12, 13, 14, 23, 24, 27, 28, 29, 30):
+                classification = "RUNTIME_REJECTED"
+            else:
+                classification = "OWNER_OR_RUNTIME_WORK_PENDING"
+            producer_rows.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                                 "application_iteration": f[1],
+                                 "decision": "ADMIT" if event["result"] else "REJECT",
+                                 "classification": classification,
+                                 "runtime_owner": f[2], "runtime_generation": f[3],
+                                 "evaluated_mask": evaluated, "passed_mask": passed,
+                                 "first_failed_predicate": failed,
+                                 "presentation_feedback_identity": f[7],
+                                 "progression_calls": f[8],
+                                 "producer_observation_status": producer_observation_status,
+                                 "producer_work_generation": f[10],
+                                 "producer_source_sequence": f[11],
+                                 "predicate_state": producer_state_by_iteration.get(f[1], {})})
+
+    output_starts = {}
+    output_rows = []
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 76:
+            continue
+        f = event["facts"]
+        if event["event"] == 13:
+            output_starts[f[0]] = event
+        elif event["event"] == 14:
+            begin = output_starts.pop(f[0], None)
+            flags = begin["facts"][3] if begin else "NOT_OBSERVED"
+            output_rows.append({"span_identity": f[0], "application_iteration": f[1],
+                                "start_seq": begin["seq"] if begin else "",
+                                "end_seq": event["seq"],
+                                "requested_wait_ns": f[2], "actual_wait_ns": f[3],
+                                "backend_wait_ns": f[4],
+                                "outcome": {0: "UNAVAILABLE", 1: "PROGRESSED",
+                                            2: "TIMED_OUT"}.get(event["result"],
+                                                               f"UNKNOWN_{event['result']}"),
+                                "wait_flags": flags, "runtime_owner": f[5],
+                                "runtime_generation": f[6],
+                                "execution_context_generation": f[7],
+                                "queue_coordinate": f"{f[8] >> 32}:{f[8] & 0xffffffff}",
+                                "completion_counter_at_entry": f[9],
+                                "awaited_completion_counter": f[10],
+                                "wait_issued": f[11],
+                                "runtime_identity_status": "EXACT" if f[5] and f[6] else
+                                                          "NOT_OBSERVED"})
+    output_summary = []
+    output_groups = defaultdict(list)
+    for row in output_rows:
+        output_groups[row["outcome"]].append(row)
+    for outcome, rows in sorted(output_groups.items()):
+        durations = sorted(row["actual_wait_ns"] for row in rows)
+        output_summary.append({"outcome": outcome, "wait_count": len(rows),
+                               "min_actual_wait_ns": durations[0],
+                               "median_actual_wait_ns": durations[len(durations) // 2],
+                               "max_actual_wait_ns": durations[-1],
+                               "mean_actual_wait_ns": sum(durations) // len(durations)})
+
+    iteration_candidates = []
+    for row in producer_rows:
+        iteration_candidates.append((row["seq"], row["application_iteration"]))
+    rejection_names = [
+        "gui_scheduled", "no_forced_reconstruction", "fullscreen_video", "retention_enabled",
+        "video_rendering", "not_player_menu", "no_player_gui_work",
+        "no_previous_player_gui_work", "output_not_blocked", "no_unrendered_gui_changes",
+        "stable_osd", "stereo_off", "dirty_visualization_off", "smart_redraw_off",
+        "video_layer", "backend_retained_composite",
+    ]
+    selected_iterations = list(dict.fromkeys(int(value) for value in (timeline_iterations or [])))
+    rejection_reason_name = None
+    if retention_rejection_reason is not None:
+        if isinstance(retention_rejection_reason, int) or str(retention_rejection_reason).isdigit():
+            rejection_id = int(retention_rejection_reason)
+            if rejection_id < 0 or rejection_id >= len(rejection_names):
+                raise ValueError(f"unknown GUI retention rejection predicate id: {rejection_id}")
+            rejection_reason_name = rejection_names[rejection_id]
+        else:
+            rejection_reason_name = str(retention_rejection_reason).strip().lower()
+            if rejection_reason_name not in rejection_names:
+                raise ValueError(f"unknown GUI retention rejection reason: {retention_rejection_reason}")
+    for event in events:
+        if event["component"] == 21 and event["reason"] == 73:
+            iteration = event["facts"][1]
+            iteration_candidates.append((event["seq"], iteration))
+            failed = event["facts"][5]
+            failed_name = rejection_names[failed] if failed < len(rejection_names) else "NONE_OR_UNKNOWN"
+            if rejection_reason_name is not None and failed_name == rejection_reason_name:
+                if iteration not in selected_iterations:
+                    selected_iterations.append(iteration)
+    if timeline_iterations is None and rejection_reason_name is None:
+        selected_iterations = []
+        for _, iteration in sorted(iteration_candidates):
+            if iteration not in selected_iterations:
+                selected_iterations.append(iteration)
+            if len(selected_iterations) == 20:
+                break
+    selected = set(selected_iterations)
+    timeline_rows = []
+    for event in events:
+        if event["component"] == 21:
+            reason = event["reason"]
+            f = event["facts"]
+            if reason in (16, 72, 73, 77, 78, 79):
+                iteration = f[1]
+            elif reason == 67:
+                iteration = f[8]
+            elif reason == 68:
+                iteration = f[8] if f[11] == 0x47554950524f50 else f[1]
+            elif reason == 69:
+                iteration = f[11]
+            elif reason == 70:
+                iteration = f[1]
+            elif reason == 71:
+                iteration = f[5]
+            elif reason == 74:
+                iteration = f[0] if event["event"] == 12 else f[1]
+            elif reason in (75, 76):
+                iteration = f[0] if reason == 75 else f[1]
+            elif reason in (25, 28):
+                iteration = f[1]
+            else:
+                continue
+            if iteration in selected:
+                timeline_rows.append({"application_iteration": iteration,
+                                      "seq": event["seq"], "mono_ns": event["mono_ns"],
+                                      "component": COMPONENTS.get(event["component"], "unknown"),
+                                      "event": EVENTS.get(event["event"], "unknown"),
+                                      "reason": event["reason"], "result": event["result"],
+                                      "facts": ":".join(map(str, f))})
+        elif event["component"] == 13 and event["reason"] == 310:
+            iteration = event["facts"][0]
+            if iteration in selected:
+                timeline_rows.append({"application_iteration": iteration,
+                                      "seq": event["seq"], "mono_ns": event["mono_ns"],
+                                      "component": COMPONENTS.get(event["component"], "unknown"),
+                                      "event": EVENTS.get(event["event"], "unknown"),
+                                      "reason": event["reason"], "result": event["result"],
+                                      "facts": ":".join(map(str, event["facts"]))})
+    reports = {"application_wake_attribution": wake_rows,
+               "producer_wait_decisions": producer_rows,
+               "application_output_waits": output_rows,
+               "application_output_wait_summary": output_summary,
+               "gui_application_iteration_timeline": timeline_rows,
+               "selected_application_iterations": selected_iterations,
+               "timeline_selection": {
+                   "mode": ("EXPLICIT_ITERATIONS_AND_OR_REJECTION_REASON"
+                            if timeline_iterations is not None or rejection_reason_name is not None
+                            else "DEFAULT_FIRST_20_RELEVANT_ITERATIONS"),
+                   "requested_iterations": list(timeline_iterations or []),
+                   "retention_rejection_reason": rejection_reason_name,
+                   "selected_iterations": selected_iterations,
+                   "default_limit_applied": timeline_iterations is None and
+                                            rejection_reason_name is None}}
+    if outdir is not None:
+        specs = {
+            "application_wake_attribution": (wake_rows, ["seq", "mono_ns", "application_iteration",
+                "wake_generation_before", "wake_generation_after", "notified", "closed_at_return",
+                "elapsed_ns", "requested_wait_ns", "wait_flags", "wait_mode",
+                "joined_notification_count", "joined_wake_causes", "cause_attribution",
+                "pending_frame_callback_identity", "signal_identity"]),
+            "producer_wait_decisions": (producer_rows, ["seq", "mono_ns", "application_iteration",
+                "decision", "classification", "runtime_owner", "runtime_generation",
+                "evaluated_mask", "passed_mask", "first_failed_predicate",
+                "presentation_feedback_identity", "progression_calls",
+                "producer_observation_status", "producer_work_generation",
+                "producer_source_sequence", "predicate_state"]),
+            "application_output_waits": (output_rows, ["span_identity", "application_iteration",
+                "start_seq", "end_seq", "requested_wait_ns", "actual_wait_ns", "backend_wait_ns",
+                "outcome", "wait_flags", "runtime_owner", "runtime_generation",
+                "execution_context_generation", "queue_coordinate", "completion_counter_at_entry",
+                "awaited_completion_counter", "wait_issued", "runtime_identity_status"]),
+            "application_output_wait_summary": (output_summary, ["outcome", "wait_count",
+                "min_actual_wait_ns", "median_actual_wait_ns", "max_actual_wait_ns",
+                "mean_actual_wait_ns"]),
+            "gui_application_iteration_timeline": (timeline_rows, ["application_iteration", "seq",
+                "mono_ns", "component", "event", "reason", "result", "facts"]),
+        }
+        for name, (rows, fields) in specs.items():
+            write_csv(outdir / f"{name}.csv", rows, fields)
+        with (outdir / "gui_application_timeline_selection.json").open(
+                "w", encoding="utf-8") as output:
+            json.dump({**reports["timeline_selection"],
+                       "missing_instrumentation_is_not_zero": True}, output, indent=2)
+    return reports
 
 
 def build_gui_progression_reports(events, native_attempts):
@@ -7857,9 +8439,13 @@ def build_resource_admission_reports(events, outdir):
     return attempt_rows, slot_rows, summary, owner_states
 
 
-def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None):
+def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
+            gui_timeline_iterations=None, gui_retention_rejection_reason=None):
     header, events = read_trace(trace)
     outdir.mkdir(parents=True, exist_ok=True)
+    gui_causality_reports = build_gui_causality_reports(events, outdir)
+    gui_application_causality = build_gui_application_causality(
+        events, outdir, gui_timeline_iterations, gui_retention_rejection_reason)
     admission_attempt_rows, admission_slot_rows, admission_summary_rows, admission_owner_rows = \
         build_resource_admission_reports(events, outdir)
     write_pq_pending_composition_reports(events, outdir)
@@ -9282,6 +9868,8 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
                             header.get("recorded"))),
         "row_count_matches_header": row_count_matches_header,
         "ordering": "timeline sorted by source monotonic clock; seq is recorder reservation order",
+        "gui_causality": gui_causality_reports,
+        "gui_application_causality": gui_application_causality,
         "event_count": len(events), "first_reject_or_defer": failures[0] if failures else None,
         "last_progress": progress[-1] if progress else None,
         "invariants": build_invariants(events),
@@ -9646,9 +10234,15 @@ def main():
                         help="optional inclusive monotonic start for physical-presentation summary")
     parser.add_argument("--presentation-end-ns", type=int,
                         help="optional exclusive monotonic end for physical-presentation summary")
+    parser.add_argument("--gui-timeline-iteration", type=int, action="append",
+                        dest="gui_timeline_iterations",
+                        help="include this application iteration in the GUI causal timeline; repeatable")
+    parser.add_argument("--gui-timeline-rejection-reason",
+                        help="select GUI causal iterations rejected by predicate name or numeric ID")
     args = parser.parse_args()
     result = analyze(args.trace, args.out, args.presentation_start_ns,
-                     args.presentation_end_ns)
+                     args.presentation_end_ns, args.gui_timeline_iterations,
+                     args.gui_timeline_rejection_reason)
     print(json.dumps({k: result[k] for k in (
         "schema", "recorder_schema", "session", "event_count", "profile", "profile_valid",
         "attempted", "selected", "recorded", "overwritten", "uncommitted", "write_failures", "filtered", "highest_occupancy", "dropped",

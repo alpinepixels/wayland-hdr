@@ -131,8 +131,12 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Advance(
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccepted(
-    const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity) noexcept
+    const VulkanRuntimeFrameInput& input,
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionObservation* admission) noexcept
 {
+  if (admission)
+    *admission = {};
   if (!diagnosticOpportunityIdentity)
     diagnosticOpportunityIdentity = KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity();
   if (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
@@ -147,19 +151,33 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccep
   }
   if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
     return m_state;
-  return Start(input, diagnosticOpportunityIdentity);
+  return Start(input, diagnosticOpportunityIdentity, admission);
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
-    const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity) noexcept
+    const VulkanRuntimeFrameInput& input,
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionObservation* admission) noexcept
 {
+  if (admission)
+    *admission = {};
   if (!diagnosticOpportunityIdentity)
     diagnosticOpportunityIdentity = KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity();
   m_diagnosticTransactionIdentity = KODI::UTILS::FlightRecorderIsEnabled()
                                         ? KODI::UTILS::NextFlightDiagnosticIdentity()
                                         : 0;
   const auto stateBefore = m_state;
-  const auto result = StartImpl(input, diagnosticOpportunityIdentity);
+  auto rejection = VulkanVideoAdmissionRejection::NONE;
+  const auto result = StartImpl(input, diagnosticOpportunityIdentity, rejection);
+  if (admission && result == VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE)
+  {
+    admission->rejection = rejection;
+    if (input.videoFrame)
+    {
+      admission->source = input.videoFrame->source;
+      admission->workTicket = input.videoFrame->workTicket;
+    }
+  }
   if (KODI::UTILS::FlightRecorderIsEnabled())
   {
     const auto* frame = input.videoFrame ? &*input.videoFrame : nullptr;
@@ -741,18 +759,23 @@ bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressCurrentGuiRefresh(
-    const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity) noexcept
+    const VulkanRuntimeFrameInput& input,
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionObservation* admission) noexcept
 {
+  if (admission)
+    *admission = {};
   if (!HasEligibleCurrentGuiRefresh(input))
     return m_state;
   // StartImpl retains all nine GUI provenance fields and uses the original
   // completed-video stable read, composition and PQ output-lease contracts.
-  return ProgressAccepted(input, diagnosticOpportunityIdentity);
+  return ProgressAccepted(input, diagnosticOpportunityIdentity, admission);
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     const VulkanRuntimeFrameInput& input,
-    uint64_t diagnosticOpportunityIdentity) noexcept
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionRejection& rejection) noexcept
 {
   auto compositionMode = input.compositionMode;
   auto effectiveInput = input;
@@ -776,42 +799,42 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     const char* reason = "EXACT_VIDEO_PUBLICATION";
     if (!input.videoExpected)
     {
-      decision = 1;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::VIDEO_NOT_EXPECTED);
       reason = "VIDEO_NOT_EXPECTED";
     }
     else if (!frame)
     {
-      decision = 2;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::NO_VIDEO_FRAME);
       reason = "NO_VIDEO_FRAME";
     }
     else if (!frame->source.IsPresentationAdmissible())
     {
-      decision = 3;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::INVALID_SOURCE_IDENTITY);
       reason = "INVALID_SOURCE_IDENTITY";
     }
     else if (!frame->IsValid())
     {
-      decision = 4;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::CANONICAL_GEOMETRY_CONTRACT_INVALID);
       reason = "CANONICAL_GEOMETRY_CONTRACT_INVALID";
     }
     else if (!frame->placement.IsStructurallyValid())
     {
-      decision = 5;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::INVALID_PLACEMENT);
       reason = "INVALID_PLACEMENT";
     }
     else if (frame->rendererExecutionGeneration == 0)
     {
-      decision = 6;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::MISSING_RENDERER_EXECUTION_GENERATION);
       reason = "MISSING_RENDERER_EXECUTION_GENERATION";
     }
     else if (frame->runtimeGeneration == 0)
     {
-      decision = 7;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::MISSING_RUNTIME_GENERATION);
       reason = "MISSING_RUNTIME_GENERATION";
     }
     else if (!m_video)
     {
-      decision = 8;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::VIDEO_GRAPH_UNAVAILABLE);
       reason = "VIDEO_GRAPH_UNAVAILABLE";
     }
     else
@@ -829,26 +852,27 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
       current = publications.exact;
       if (!current)
       {
-        decision = latest ? 9 : 10;
+        decision = static_cast<int>(latest ? VulkanVideoAdmissionRejection::PUBLICATION_SOURCE_MISMATCH
+                                           : VulkanVideoAdmissionRejection::PUBLICATION_CURRENT_ABSENT);
         reason = latest ? "PUBLICATION_SOURCE_MISMATCH" : "PUBLICATION_CURRENT_ABSENT";
       }
       else if (!current->IsStructurallyValid())
       {
         current.reset();
-        decision = 11;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::PUBLICATION_CURRENT_INVALID);
         reason = "PUBLICATION_CURRENT_INVALID";
       }
       else if (current->key.executionContext != m_composition->ExecutionContext())
       {
         current.reset();
-        decision = 12;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::PUBLICATION_CONTEXT_MISMATCH);
         reason = "PUBLICATION_CONTEXT_MISMATCH";
       }
       else if (current->extent.width != frame->geometry->compositionResourceExtent.width ||
                current->extent.height != frame->geometry->compositionResourceExtent.height)
       {
         current.reset();
-        decision = 13;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::COMPOSITION_RESOURCE_EXTENT_MISMATCH);
         reason = "COMPOSITION_RESOURCE_EXTENT_MISMATCH";
       }
       else if (current->key.targetGeneration !=
@@ -857,14 +881,14 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                    frame->geometry->compositionResourceIdentity.imageGeneration)
       {
         current.reset();
-        decision = 14;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::COMPOSITION_RESOURCE_IDENTITY_MISMATCH);
         reason = "COMPOSITION_RESOURCE_IDENTITY_MISMATCH";
       }
       else if (m_composition->Targets().Extent().width != frame->geometry->targetExtent.width ||
                m_composition->Targets().Extent().height != frame->geometry->targetExtent.height)
       {
         current.reset();
-        decision = 15;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::EXECUTION_TARGET_EXTENT_MISMATCH);
         reason = "EXECUTION_TARGET_EXTENT_MISMATCH";
       }
       else if (!(frame->fieldOperation
@@ -877,13 +901,13 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                                              current->key.imageGeneration)))
       {
         current.reset();
-        decision = 16;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::PUBLICATION_NOT_CURRENT);
         reason = "PUBLICATION_NOT_CURRENT";
       }
       else if (current->key.workTicket != frame->workTicket)
       {
         current.reset();
-        decision = 17;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::WORK_TICKET_MISMATCH);
         reason = "WORK_TICKET_MISMATCH";
       }
     }
@@ -914,6 +938,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
         // RenderManager supplies an exact current frame and completed T. Explicit GUI_ONLY
         // requests remain independent and continue through the normal path. No target, lease,
         // composition or presentation authority is acquired on this branch.
+        rejection = static_cast<VulkanVideoAdmissionRejection>(decision);
         return VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
       }
       compositionMode = VulkanCompositionMode::GUI_ONLY;
@@ -1100,7 +1125,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
   if (IsVideoCompositionMode(compositionMode))
   {
     if (!current || !m_video)
+    {
+      rejection = VulkanVideoAdmissionRejection::EXACT_PUBLICATION_LOST;
       return m_state = VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
+    }
     exactVideoLease.emplace();
     const auto acquired = m_video->AcquireExactRead(
         *current, m_composition->CompletionAuthority(), *exactVideoLease);
@@ -1129,6 +1157,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
         // COMPLETE so the existing runtime owner retries this same exact snapshot.
         return VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY;
       }
+      rejection = VulkanVideoAdmissionRejection::READ_LEASE_REJECTED;
       return m_state = VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
     }
     videoView = exactVideoLease->View();
@@ -1157,6 +1186,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     {
       static_cast<void>(exactVideoLease->ReleaseUnconsumed());
       exactVideoLease.reset();
+      rejection = VulkanVideoAdmissionRejection::READ_LEASE_OWNERSHIP_OR_IDENTITY_MISMATCH;
       return m_state = VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
     }
   }
@@ -1289,6 +1319,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
       // Gate 22 is the executor's own observation of producer contention.
       if (reject->failedGate == 22)
         return VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY;
+      if (IsVideoCompositionMode(compositionMode))
+        rejection = VulkanVideoAdmissionRejection::EXECUTOR_REJECTED;
       return IsVideoCompositionMode(compositionMode)
                  ? VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE
                  : VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;

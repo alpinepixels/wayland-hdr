@@ -210,6 +210,18 @@ bool CWinSystemWayland::InitWindowSystem()
 
   m_registry->Bind();
 
+  // wp_presentation.clock_id is an initial event. Install its listener before any
+  // optional discovery probe can dispatch events on this display.
+  if (m_presentation)
+  {
+    m_presentation.on_clock_id() = [this](std::uint32_t clockId)
+    {
+      CLog::Log(LOGINFO, "Wayland presentation clock: {}", clockId);
+      m_presentationClock = static_cast<clockid_t> (clockId);
+      m_presentationClockKnown = true;
+    };
+  }
+
   // Optional native-Gamescope report only for Kodi's Vulkan window system.
   // OpenGL/other windowing paths retain their original discovery and roundtrips.
   if (GetName() == "wayland-vulkan")
@@ -222,16 +234,6 @@ bool CWinSystemWayland::InitWindowSystem()
       m_gamescopeHdrControl.reset();
       CLog::Log(LOGWARNING, "GAMESCOPE-CONTROL initial observation unavailable");
     }
-  }
-
-  if (m_presentation)
-  {
-    m_presentation.on_clock_id() = [this](std::uint32_t clockId)
-    {
-      CLog::Log(LOGINFO, "Wayland presentation clock: {}", clockId);
-      m_presentationClock = static_cast<clockid_t> (clockId);
-      m_presentationClockKnown = true;
-    };
   }
 
   // Do another roundtrip to get initial wl_output information

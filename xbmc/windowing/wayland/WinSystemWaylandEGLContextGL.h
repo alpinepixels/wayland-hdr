@@ -178,6 +178,9 @@ public:
   [[nodiscard]] static KODI::VIDEO::GuiCompositeEncoding
   ResolveOutputPreparationGuiEncoding(bool hdrComposite);
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
+  bool CanRetainGuiForVideo() const override;
+  bool TryBeginRetainedGuiComposite() override;
+  int GetBufferAge() override;
   void EndGuiComposite() override;
   void CompositeGui() override;
   void ObserveGuiRenderExecution(bool executed) override;
@@ -276,6 +279,7 @@ protected:
      int height{0};
      bool clean{false};
      bool guiWillRender{true};
+     bool retainContentThisPass{false};
      KODI::VIDEO::GuiSemanticState semantics;
      std::optional<KODI::VIDEO::GuiContentValidity> contentValidity;
      std::optional<KODI::VIDEO::GuiProducerCompletion> producerCompletion;
@@ -350,7 +354,7 @@ protected:
 
    [[nodiscard]] bool BeginModernGuiComposite(
        const KODI::VIDEO::GuiCompositePreparationRequest& request,
-       bool guiWillRender);
+       bool guiWillRender, bool retainContent = false);
    void EndModernGuiComposite();
    [[nodiscard]] bool CaptureGuiRenderPassGlState();
    void RestoreGuiRenderPassGlState();

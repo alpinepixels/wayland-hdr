@@ -111,6 +111,11 @@ public:
   //! (MarkDirty) has not yet been consumed by Render. Removing content (a dialog closing, a window
   //! with nothing to draw replacing another) is reported only through MarkDirty, so callers that
   //! skip clean GUI frames must see it too.
+  // Experimental, owner-thread-only retained OSD scheduling. The dirty latch
+  // survives multiple Process calls while the backend declines admission.
+  static bool IsRetainedVideoOsdEnabled();
+  bool HasStableVideoOsd() const;
+  bool HasUnrenderedGuiChanges() const;
   bool HasDirtyRegions() const
   {
     return !m_dirtyregions.empty() || HasPendingInvalidation();
@@ -345,6 +350,7 @@ private:
   mutable bool m_inhibitTouchGestureEvents{false};
 
   CDirtyRegionList m_dirtyregions;
+  std::atomic_bool m_unrenderedGuiChanges{true};
   CDirtyRegionTracker m_tracker;
   //! Set by MarkDirty and by input reaching OnAction, cleared when Render consumes the tracker.
   //! Mutable because OnAction is const.

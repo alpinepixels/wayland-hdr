@@ -480,6 +480,13 @@ public:
     return true;
   }
   bool IsConfigured() override { return true; }
+  bool IsGuiLayer() override { return !independentPlayerGuiReuse; }
+  bool HasVideoPlane() override { return independentPlayerGuiReuse; }
+  bool SupportsIndependentPlayerGuiReuse() const override
+  {
+    return independentPlayerGuiReuse;
+  }
+  bool independentPlayerGuiReuse{false};
   void AddVideoPicture(const VideoPicture&, int) override {}
   RendererSubmissionResult SubmitVideoPicture(const VideoPicture&,
                                               const RenderFrameHandle& handle) override
@@ -2798,6 +2805,29 @@ public:
   static CRenderManager::PresentationFrame Past(const CRenderManager& manager)
   {
     return manager.GetPastPresentation();
+  }
+
+  static void SetRetainedGuiPlayerFacts(CRenderManager& manager,
+                                       bool showVideo,
+                                       bool debugEnabled,
+                                       bool debugPreviouslyRendered,
+                                       bool resolutionPending)
+  {
+    std::unique_lock lock(manager.m_statelock);
+    manager.m_showVideo.store(showVideo);
+    manager.m_renderDebug = debugEnabled;
+    manager.m_renderedDebugOverlay = debugPreviouslyRendered;
+    manager.m_bTriggerUpdateResolution = resolutionPending;
+  }
+
+  static void SetRetainedGuiAdmissionFaults(CRenderManager& manager,
+                                          bool invariantFailed,
+                                          bool revocationPending)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
+    manager.m_ownershipInvariantFailed = invariantFailed;
+    manager.m_admissionClosurePendingRevocation = revocationPending;
   }
 
   static void SetConfigured(CRenderManager& manager, bool configured)
@@ -7745,6 +7775,18 @@ TEST(TestRenderManagerConfigure, PublishesConfiguredRendererMethodWithExecutionL
 TEST(TestRenderManagerConfigure,
      ReplacementRendererInheritsUnchangedCanonicalSourceLifetimeBeforePublication)
 {
+  struct AppPortScope
+  {
+    std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+    std::shared_ptr<CAppInboundProtocol> port{
+        std::make_shared<CAppInboundProtocol>(g_application)};
+    AppPortScope() { CServiceBroker::RegisterAppPort(port); }
+    ~AppPortScope()
+    {
+      CServiceBroker::RegisterAppPort(previous);
+      port->Close();
+    }
+  } app;
   // Scoped: a process-thread mark left on the global messenger leaks into later tests.
   CScopedProcessThreadMessenger processThreadMessenger;
   CDVDClock clock;
@@ -7774,9 +7816,11 @@ TEST(TestRenderManagerConfigure,
   // Force a renderer replacement without changing the canonical epoch or
   // timeline. The caller waits for the render-thread configure transaction,
   // which this test drives explicitly, just as the real render loop does.
+  const auto wakeBeforeConfigure = app.port->WorkAvailable().Snapshot();
   auto callerConfigure = std::async(std::launch::async,
                                     [&manager, &picture]()
                                     { return manager.Configure(picture, 24.0F, 1, 3); });
+  EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(wakeBeforeConfigure, 500ms));
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
   while (!CTestRenderManagerFlushAccess::RenderThreadConfigurePending(manager) &&
          callerConfigure.wait_for(0ms) != std::future_status::ready &&
@@ -8167,6 +8211,18 @@ TEST(TestRenderManagerSubmission, CancellationAllowsAbsentBackendIdentity)
 
 TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState)
 {
+  struct AppPortScope
+  {
+    std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+    std::shared_ptr<CAppInboundProtocol> port{
+        std::make_shared<CAppInboundProtocol>(g_application)};
+    AppPortScope() { CServiceBroker::RegisterAppPort(port); }
+    ~AppPortScope()
+    {
+      CServiceBroker::RegisterAppPort(previous);
+      port->Close();
+    }
+  } app;
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
@@ -8223,10 +8279,13 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
                                 KODI::VIDEO::VideoColorFallbackTrigger::RENDER_FAILURE};
   policy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
   policy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  const auto wakeBeforeSubmission = app.port->WorkAvailable().Snapshot();
   const auto outcome = manager.AddVideoPicture(
       picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
       CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
   ASSERT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+  EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(wakeBeforeSubmission, 0ms));
+  EXPECT_EQ(app.port->WorkAvailable().Snapshot(), wakeBeforeSubmission + 1);
 
   const auto queued = CTestRenderManagerFlushAccess::Queued(manager, reservation->handle);
   ASSERT_TRUE(queued.has_value());
@@ -8280,11 +8339,13 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   const auto repeatedReservation = manager.ReservePresentation(repeatedPicture.identity);
   ASSERT_TRUE(repeatedReservation);
   const int submissionsBeforeRejectedBob = renderer.submissionCalls;
+  const auto wakeBeforeRejection = app.port->WorkAvailable().Snapshot();
   const auto repeatedOutcome = manager.AddVideoPicture(
       repeatedPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
       CRenderManager::PresentationRequestType::NORMAL, *repeatedReservation, policy);
   EXPECT_EQ(repeatedOutcome.result,
             CRenderManager::PictureSubmissionResult::FIELD_EXECUTION_UNQUALIFIED);
+  EXPECT_EQ(app.port->WorkAvailable().Snapshot(), wakeBeforeRejection);
   EXPECT_EQ(renderer.submissionCalls, submissionsBeforeRejectedBob)
       << "incomplete field timing must be rejected before backend ownership is acquired";
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, repeatedReservation->handle.index));
@@ -13294,6 +13355,203 @@ TEST(TestRenderManagerFrameAdvance, PausedSatisfiedWaitHonorsStop)
   EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::STOPPED);
   EXPECT_FALSE(outcome.reservation.IsValid());
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
+}
+
+TEST(TestRenderManagerQueueAdmission,
+     G5A5BPlayerGuiReuseRequiresQualifiedCurrentPresentation)
+{
+  CScopedProcessThreadMessenger processThreadMessenger;
+  ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+
+  using Access = CTestRenderManagerFlushAccess;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+
+  Access::ConfigurePool(manager, 4);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+
+  struct DetachRenderer
+  {
+    CRenderManager& manager;
+    ~DetachRenderer() { Access::SetRenderer(manager, nullptr); }
+  } detach{manager};
+
+  Access::SetConfigured(manager, true);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  renderer.independentPlayerGuiReuse = true;
+
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo())
+      << "An empty scheduler must not qualify player GUI reuse";
+
+  const auto frame = Access::MakeFrame(1, 101);
+  Access::SetCurrent(manager, frame);
+
+  ASSERT_EQ(Access::Current(manager).handle, frame.handle);
+  ASSERT_FALSE(Access::ShadowPending(manager));
+  ASSERT_TRUE(Access::ShadowRetiringOutputs(manager).empty());
+  ASSERT_EQ(Access::OutputAuthorizationPendingCount(manager), 0U);
+
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  EXPECT_EQ(Access::Current(manager).handle, frame.handle);
+  EXPECT_EQ(Access::Current(manager).identity, frame.identity);
+
+  renderer.independentPlayerGuiReuse = false;
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  renderer.independentPlayerGuiReuse = true;
+
+  Access::SetConfigured(manager, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  Access::SetConfigured(manager, true);
+
+  Access::SetRetainedGuiPlayerFacts(manager, false, false, false, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, true, false, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, true, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, true);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiAdmissionFaults(manager, true, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiAdmissionFaults(manager, false, true);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiAdmissionFaults(manager, false, false);
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetTerminalShutdownPending(manager, true);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  Access::SetTerminalShutdownPending(manager, false);
+
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo())
+      << "The previously selected picture no longer belongs to the current timeline";
+}
+
+TEST(TestRenderManagerQueueAdmission,
+     G5A5BPlayerGuiReusePreservesOutputMailboxObligations)
+{
+  CScopedProcessThreadMessenger processThreadMessenger;
+  ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+
+  Access::ConfigurePool(manager, 4);
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+
+  struct DetachRenderer
+  {
+    CRenderManager& manager;
+    ~DetachRenderer() { Access::SetRenderer(manager, nullptr); }
+  } detach{manager};
+
+  renderer.independentPlayerGuiReuse = true;
+  Access::SetConfigured(manager, true);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+
+  const auto frame = Access::MakeFrame(
+      1, 102, 0.0, FS_NONE, Access::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      Access::SourceState(), AuthoritativeOutputPolicy(manager));
+
+  Access::SetCurrent(manager, frame);
+
+  ASSERT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  const OutputTransitionCorrelation deferral{{91}, 4};
+  ASSERT_TRUE(Access::BeginOutputActivationDeferral(manager, deferral));
+
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  ASSERT_TRUE(Access::EndOutputActivationDeferral(manager, deferral));
+
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  const auto authorization = Access::OutputAuthorization(manager, frame, 1);
+  ASSERT_TRUE(authorization);
+  ASSERT_TRUE(Access::PublishOutputCommand(manager, *authorization));
+
+  const auto pendingCount = Access::OutputAuthorizationPendingCount(manager);
+  ASSERT_GT(pendingCount, 0U);
+
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  EXPECT_EQ(Access::OutputAuthorizationPendingCount(manager), pendingCount)
+      << "Reuse observation must not drain or consume output authorization";
+  EXPECT_EQ(Access::Current(manager).handle, frame.handle);
+}
+
+TEST(TestRenderManagerQueueAdmission, G5A3AProducerWaitRequiresEmptyRunningScheduler)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  // An empty pool alone does not qualify a producer wait.
+  EXPECT_FALSE(manager.CanWaitForVideoProducer());
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+
+  EXPECT_TRUE(manager.CanWaitForVideoProducer());
+
+  // Forced presentation remains owner work even with an empty queue.
+  CTestRenderManagerFlushAccess::SetForceNext(manager, true);
+  EXPECT_FALSE(manager.CanWaitForVideoProducer());
+  CTestRenderManagerFlushAccess::SetForceNext(manager, false);
+  EXPECT_TRUE(manager.CanWaitForVideoProducer());
+
+  // A reserved producer slot excludes the externally idle classification.
+  const auto reservation = manager.ReservePresentation({1, 1, 1});
+  EXPECT_TRUE(reservation.has_value());
+  if (reservation)
+  {
+    EXPECT_FALSE(manager.CanWaitForVideoProducer());
+    EXPECT_TRUE(manager.CancelPresentation(*reservation));
+    EXPECT_TRUE(manager.CanWaitForVideoProducer());
+  }
+
+  // Configuration loss must revoke the wait qualification.
+  CTestRenderManagerFlushAccess::SetConfigured(manager, false);
+  EXPECT_FALSE(manager.CanWaitForVideoProducer());
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+  EXPECT_FALSE(manager.CanWaitForVideoProducer());
 }
 
 TEST(TestRenderManagerQueueAdmission, ReorderedDecoderOutputIsQueuedByPresentationTime)

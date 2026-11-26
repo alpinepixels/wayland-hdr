@@ -7,6 +7,7 @@
  */
 
 #include "RenderManager.h"
+#include "utils/RenderEligibilityDiagnostics.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboScalerPresets.h"
 #include "utils/VulkanDiagnosticControl.h"
 #include "utils/VulkanBackgroundVideoTrace.h"
@@ -29,6 +30,7 @@
 #include "PresentationCadenceTrace.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationPresentationPolicy.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
@@ -5681,6 +5683,11 @@ bool CRenderManager::Configure(const VideoPicture& picture,
         picture.sourceContributorIdentity.timelineGeneration);
   }
 
+  // Configuration is now published for the owner. Notify outside both scheduler locks.
+  if (const auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::VIDEO_ADMISSION,
+                              picture.sourceContributorIdentity.packetSequence);
+
   if (!m_stateEvent.Wait(1000ms))
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
@@ -6507,6 +6514,35 @@ void CRenderManager::SetConfigurationResult(bool configured)
   m_renderState = configured ? STATE_CONFIGURED : STATE_UNCONFIGURED;
   m_pConfigPicture.reset();
   m_stateEvent.Set();
+}
+
+bool CRenderManager::CanWaitForVideoProducer() const
+{
+  KODI::UTILS::RenderEligibilityProbe probe;
+  const bool eligible = [&]()
+  {
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+
+    return probe.Check(static_cast<bool>(m_renderState == STATE_CONFIGURED), "not-configured") &&
+        probe.Check(static_cast<bool>(m_pRenderer), "no-renderer") &&
+        probe.Check(static_cast<bool>(m_acceptingPresentations), "admission-closed") &&
+        probe.Check(static_cast<bool>(!m_ownershipInvariantFailed), "ownership-fault") &&
+        probe.Check(static_cast<bool>(!m_admissionClosurePendingRevocation), "revocation-pending") &&
+        probe.Check(static_cast<bool>(m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING), "scheduler-not-running") &&
+        probe.Check(static_cast<bool>(m_presentstep == PRESENT_IDLE), "presentation-not-idle") &&
+        probe.Check(static_cast<bool>(!m_forceNext), "forced-next") &&
+        probe.Check(static_cast<bool>(m_queued.empty()), "queue-not-empty") &&
+        probe.Check(static_cast<bool>(m_current == RenderFrameHandle::ReservedPresentation()), "current-frame-owned") &&
+        probe.Check(static_cast<bool>(m_past == RenderFrameHandle{}), "past-frame-owned") &&
+        probe.Check(static_cast<bool>(m_QueueSize > 1), "insufficient-capacity") &&
+        probe.Check(static_cast<bool>(CountSlots(RenderSlotState::FREE) == m_QueueSize - 1), "slots-not-free");
+  }();
+
+  static thread_local KODI::UTILS::RenderEligibilityCounters
+      schedulerEligibility{"producer-scheduler"};
+  schedulerEligibility.Record(probe.Reason());
+  return eligible;
 }
 
 bool CRenderManager::IsConfigured() const
@@ -10256,6 +10292,46 @@ CRenderManager::PresentationSnapshot CRenderManager::GetPresentationSnapshot() c
   return {GetCurrentPresentation(), m_past, m_presentstep};
 }
 
+bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo() const
+{
+  if (!ValidateRendererLifecycleThread())
+    return false;
+
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer ||
+      !m_pRenderer->SupportsIndependentPlayerGuiReuse() ||
+      m_pRenderer->IsGuiLayer() || !m_pRenderer->HasVideoPlane() ||
+      !m_acceptingPresentations || m_terminalShutdownPending ||
+      m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      !m_showVideo.load() || m_renderDebug || m_renderedDebugOverlay ||
+      m_bTriggerUpdateResolution)
+    return false;
+
+  const auto current = GetCurrentPresentation();
+  if (!current.handle.QueueIndexValid(m_QueueSize) ||
+      !current.handle.HasGeneration() ||
+      !current.identity.IsPresentationAdmissible() ||
+      current.identity.timelineGeneration != m_dvdClock.GetTimelineGeneration())
+    return false;
+
+  if (m_overlays.HasVisibleOverlay(current.handle.index))
+    return false;
+
+  // Preserve the GUI-side output-preparation collector whenever the
+  // output shadow has unresolved transition or mailbox obligations.
+  // Existing lock order: state -> presentation -> output shadow.
+  std::lock_guard shadowLock(m_outputShadowMutex);
+  const auto& coordinator = m_outputShadowObserver.Coordinator();
+
+  return !coordinator.GetPending() &&
+         coordinator.GetRetiring().empty() &&
+         m_outputAuthorizationMailbox.PendingCount() == 0 &&
+         !m_outputAuthorizationMailbox.ActivationDeferral();
+}
+
 bool CRenderManager::HasVisibleOverlay() const
 {
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
@@ -13560,7 +13636,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
        std::bit_cast<uint64_t>(m_dvdClock.GetClock()),
        std::bit_cast<uint64_t>(m_dvdClock.GetClockSpeed())});
 
-  return {PictureSubmissionResult::ACCEPTED, GetResourceSnapshotLocked()};
+  // Preserve the accepted outcome under the presentation lock. Every successful queue
+  // insertion can change the owner's next selection, even when PRESENT_READY was already set.
+  const PictureSubmissionOutcome outcome{PictureSubmissionResult::ACCEPTED,
+                                         GetResourceSnapshotLocked()};
+  lock.unlock();
+  if (const auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::VIDEO_ADMISSION, picture.identity.sequence);
+  return outcome;
 }
 
 void CRenderManager::AddOverlay(std::shared_ptr<CDVDOverlay> o,

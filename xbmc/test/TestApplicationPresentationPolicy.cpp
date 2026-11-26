@@ -4,6 +4,7 @@
  */
 
 #include "application/ApplicationPresentationPolicy.h"
+#include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 
 #include <memory>
@@ -239,4 +240,26 @@ TEST(TestApplicationPresentationPolicy, FailedCandidateLedgerIsCancelledAndRepla
   retiredLedger.reset();
   EXPECT_TRUE(retiredLedgerWeak.expired());
   EXPECT_EQ(queuedCompletion(retiredCommand), LedgerResult::STALE);
+}
+
+TEST(TestApplicationPresentationPolicy, RetainedFeedbackWaitRespectsRefreshAndSelection)
+{
+  using KODI::APPLICATION::RetainedGuiFeedbackWaitBoundMs;
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 20'000'000),
+                  1000.0f / 144.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 3'000'000), 3.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 250'000), 0.25f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 60.0f, 50.0f, 40'000'000),
+                  1000.0f / 60.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 10.0f, 50.0f, 90'000'000), 50.0f);
+}
+
+TEST(TestApplicationPresentationPolicy, RetainedFeedbackWaitFallsBackWithoutQualifiedTiming)
+{
+  using KODI::APPLICATION::RetainedGuiFeedbackWaitBoundMs;
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, std::nullopt), 1.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(6.0f, 144.0f, 50.0f, std::nullopt), 6.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 0), 1.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 0.0f, 50.0f, 5'000'000), 1.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, -1.0f, 50.0f, 5'000'000), 1.0f);
 }

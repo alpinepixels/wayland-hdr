@@ -45,9 +45,153 @@ from analyze import build_gui_snapshot_presentation_correlations
 from analyze import build_wayland_output_routes
 from analyze import build_video_color_policy_decisions
 from analyze import build_wayland_image_description_presentations
+from analyze import build_gui_causality_reports, build_gui_application_causality
 
 
 class FlightAnalyzerTest(unittest.TestCase):
+    def test_gui_causality_reports_distinguish_rejected_unevaluated_and_missing(self):
+        facts = [11, 90, 1, 0x3ff, 0x1ff, 9, 0, 1, 100, 1, 0, 0]
+        reports = build_gui_causality_reports([
+            {"seq": 1, "mono_ns": 1000, "component": 21, "event": 12,
+             "reason": 73, "result": 0, "facts": facts},
+            {"seq": 2, "mono_ns": 2000, "component": 21, "event": 12,
+             "reason": 73, "result": 0,
+             "facts": [12, 91, 1, 0x1ff, 0x1ff, 0xff, 0, 1, 100, 1, 0, 0]},
+        ])
+        self.assertEqual("no_unrendered_gui_changes",
+                         reports["gui_retention_eligibility"][0]["first_failed_predicate"])
+        self.assertEqual("NONE_OR_UNKNOWN",
+                         reports["gui_retention_eligibility"][1]["first_failed_predicate"])
+        predicates = {row["predicate"]: row for row in reports["gui_retention_predicates"]}
+        self.assertEqual(1, predicates["no_unrendered_gui_changes"]["rejected"])
+        self.assertEqual(2, predicates["backend_retained_composite"]["unevaluated"])
+        empty = build_gui_causality_reports([])
+        self.assertEqual([], empty["gui_retention_eligibility"])
+        self.assertEqual([], empty["gui_invalidation_origins"])
+
+    def test_application_causality_joins_all_wakes_and_decodes_wait_boundaries(self):
+        def event(seq, component, kind, reason, result, facts):
+            return {"seq": seq, "mono_ns": seq * 1000, "component": component,
+                    "event": kind, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        events = [
+            event(1, 21, 12, 40, 10, [4, 5, 100, 1100, 77]),
+            event(2, 21, 12, 75, 1, [31, 4, 5, 1, 0, 500, 2000, 1, 0, 77]),
+            event(3, 21, 5, 74, 0, [1, 32, 8, 9, (1 << 0) | (1 << 8),
+                                   1, 8, 0, 0, 0, 0, 0]),
+            event(4, 21, 5, 74, 0, [2, 33, 8, 9, (1 << 9), 0, 9, 0, 0, 0, 0, 0]),
+            event(5, 21, 13, 76, 0, [55, 34, 1000, 2, 0]),
+            event(6, 21, 14, 76, 1, [55, 34, 1000, 900, 800, 8, 9, 10,
+                                   (2 << 32) | 3, 20, 21, 1]),
+        ]
+        reports = build_gui_application_causality(events)
+        self.assertEqual("VIDEO_ADMISSION", reports["application_wake_attribution"][0]["wait_mode"])
+        self.assertEqual("VIDEO_ADMISSION",
+                         reports["application_wake_attribution"][0]["joined_wake_causes"])
+        self.assertEqual("RUNTIME_REJECTED", reports["producer_wait_decisions"][0]["classification"])
+        self.assertEqual("SCHEDULER_REJECTED", reports["producer_wait_decisions"][1]["classification"])
+        self.assertEqual("NOT_EVALUATED",
+                         reports["producer_wait_decisions"][0]["producer_observation_status"])
+        observed = event(7, 21, 5, 74, 1,
+                         [3, 35, 8, 9, (1 << 13) | (1 << 14),
+                          (1 << 13) | (1 << 14), 255, 0, 0, 0, 10, 20])
+        detail = event(8, 21, 12, 74, 0, [35, 8, 9, 1, 20, 2, 0, 0, 30, 0, 40, 50])
+        observed_report = build_gui_application_causality([observed, detail])
+        self.assertEqual("ACQUIRED", observed_report["producer_wait_decisions"][0]
+                         ["producer_observation_status"])
+        self.assertEqual("ACQUIRED", observed_report["producer_wait_decisions"][0]
+                         ["predicate_state"]["producer_observation_status"])
+        self.assertEqual("PROGRESSED", reports["application_output_waits"][0]["outcome"])
+        self.assertEqual("2:3", reports["application_output_waits"][0]["queue_coordinate"])
+
+    def test_gui_causality_separates_manager_and_dialog_propagation_and_decodes_latches(self):
+        marker = 0x47554950524f50
+        events = [
+            {"seq": 1, "mono_ns": 10, "component": 21, "event": 12,
+             "reason": 68, "result": 1,
+             "facts": [1, 12005, 12901, 1, 2, 3, 40, 50, 8, 0, 0, marker]},
+            {"seq": 2, "mono_ns": 20, "component": 21, "event": 12,
+             "reason": 77, "result": 1,
+             "facts": [2, 9, 12901, 12005, 3, 1, 0, 0, 0, 0, 0, 0]},
+            {"seq": 3, "mono_ns": 30, "component": 21, "event": 12,
+             "reason": 70, "result": 1,
+             "facts": [3, 9, 1, 1, 2, 12005, 4, 1, 2, 3, 4, 0]},
+            {"seq": 4, "mono_ns": 40, "component": 21, "event": 12,
+             "reason": 70, "result": 0,
+             "facts": [4, 10, 1, 0, 4, 12005, 0, 0, 0, 0, 0, 0]},
+            {"seq": 5, "mono_ns": 50, "component": 21, "event": 12,
+             "reason": 69, "result": 0,
+             "facts": [5, 11, 12901, 0, 0, 0, 0, 0, 0, 0, 0, 21]},
+            {"seq": 6, "mono_ns": 60, "component": 21, "event": 12,
+             "reason": 69, "result": 2,
+             "facts": [6, 12, 12901, 1, 0, 2, 0, 0, 10, 10, 0, 22]},
+            {"seq": 7, "mono_ns": 70, "component": 21, "event": 12,
+             "reason": 79, "result": 3,
+             "facts": [7, 22, 3, 2, 1, 2, 0, 0, 0, 0, 0, 0]},
+            {"seq": 8, "mono_ns": 80, "component": 21, "event": 12,
+             "reason": 78, "result": 8,
+             "facts": [8, 22, 8, 13007, 255, 0, 0, 0, 1, 1, 1, 3]},
+        ]
+        reports = build_gui_causality_reports(events)
+        self.assertEqual("WINDOW_MANAGER", reports["gui_invalidation_origins"][0]
+                         ["source_window_id"])
+        self.assertEqual("MARK_DIRTY_TO_DIALOG", reports["gui_window_manager_mark_dirty_propagation"][0]
+                         ["cause"])
+        self.assertEqual([12901], [row["source_window_id"]
+                                   for row in reports["gui_dialog_to_active_window_propagation"]])
+        self.assertEqual(1, len(reports["gui_dialog_fullscreen_propagation"]))
+        self.assertEqual(["SET", "CONSUME"], [row["transition"]
+                                               for row in reports["gui_invalidation_latch_lifecycle"]])
+        contribution = reports["gui_window_dirty_contributions"][0]
+        self.assertEqual(2, contribution["total_processing_calls"])
+        self.assertEqual(1, contribution["zero_contribution_calls"])
+        self.assertEqual(1, contribution["calls_contributing_dirty_regions"])
+        self.assertEqual("21:22", contribution["application_iteration_ids"])
+        self.assertEqual(2, reports["gui_inactive_dialog_contribution_totals"]
+                         ["zero_contribution_calls"])
+        self.assertEqual("COMPANION_DIALOG_DIRTY", reports["gui_unrendered_gui_checks"][0]
+                         ["authority"])
+        self.assertEqual(13007, reports["gui_unrendered_gui_checks"][0]
+                         ["rejecting_window_id"])
+        authority_events = [{"seq": 20 + authority, "mono_ns": 100 + authority,
+            "component": 21, "event": 12, "reason": 78, "result": authority,
+            "facts": [1, 30 + authority, authority, 0, 0, 2, 2, 0, 3, 3, 3, 0]}
+            for authority in range(9)]
+        self.assertEqual(["CLEAN", "UNRENDERED_LATCH", "DIRTY_REGION_LIST",
+                          "PENDING_INVALIDATION", "MISSING_FULLSCREEN_WINDOW",
+                          "MISSING_STANDARD_OSD_WINDOW", "FULLSCREEN_WINDOW_DIRTY",
+                          "STANDARD_OSD_DIRTY", "COMPANION_DIALOG_DIRTY"],
+                         [row["authority"] for row in
+                          build_gui_causality_reports(authority_events)["gui_unrendered_gui_checks"]])
+
+    def test_gui_publication_reuse_uses_admissions_only(self):
+        def composition(seq, event_kind, iteration):
+            return {"seq": seq, "mono_ns": seq * 100, "component": 13,
+                    "event": event_kind, "reason": 310, "result": event_kind,
+                    "facts": [iteration, 0, 0, 0, 0, 0, 0, 4, 5, 6, 7, 0]}
+
+        reports = build_gui_causality_reports([
+            composition(1, 1, 50), composition(2, 5, 51), composition(3, 1, 52)])
+        self.assertEqual(2, reports["gui_publication_reuse"][0]
+                         ["successful_composition_admissions"])
+        self.assertTrue(reports["gui_publication_reuse"][0]["reuse_observed"])
+        self.assertEqual(1, reports["gui_composition_rejections"][0]["rejected_attempts"])
+
+    def test_gui_causal_timeline_selects_iterations_and_rejection_reason_without_default_cap(self):
+        events = []
+        for index in range(24):
+            events.append({"seq": index + 1, "mono_ns": index + 100,
+                           "component": 21, "event": 12, "reason": 73, "result": 0,
+                           "facts": [index + 1, 1000 + index, 1, 0xffff, 0x1ff, 9,
+                                     0, 1, 12005, 1, 0, 1]})
+        by_reason = build_gui_application_causality(
+            events, retention_rejection_reason="no_unrendered_gui_changes")
+        self.assertEqual(24, len(by_reason["selected_application_iterations"]))
+        self.assertEqual(24, len(by_reason["gui_application_iteration_timeline"]))
+        by_iteration = build_gui_application_causality(events, timeline_iterations=[1017])
+        self.assertEqual([1017], by_iteration["selected_application_iterations"])
+
     def test_policy_decisions_decode_exact_inputs_without_inference(self):
         def event(seq, identity, preference, hdr_enabled, tone_method, sdr_requested,
                   can_tone_map, output, processing):
@@ -2285,10 +2429,18 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual([event["seq"] for event in events], [0, 1])
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 96)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 115)
             self.assertEqual(report["queue_gap_analysis"]["csv"], "queue_gap_analysis.csv")
             self.assertEqual(report["shutdown_presentation_ownership"]["csv"],
                              "shutdown_presentation_ownership.csv")
+            selected_report = analyze(trace, root / "out-selected",
+                                      gui_timeline_iterations=[42])
+            self.assertEqual([42], selected_report["gui_application_causality"]
+                             ["selected_application_iterations"])
+            selection = json.loads((root / "out-selected" /
+                                    "gui_application_timeline_selection.json").read_text())
+            self.assertEqual("EXPLICIT_ITERATIONS_AND_OR_REJECTION_REASON", selection["mode"])
+            self.assertEqual([42], selection["selected_iterations"])
             for name in ("queue_gap_analysis.csv", "shutdown_presentation_ownership.csv",
                          "wayland_output_routing.csv",
                          "video_color_policy_decisions.csv",
@@ -2309,6 +2461,16 @@ class FlightAnalyzerTest(unittest.TestCase):
                          "gui_navigation_target_chain.csv",
                          "gui_navigation_snapshot_bindings.csv",
                          "gui_snapshot_presentation_correlations.csv",
+                         "gui_dialog_to_active_window_propagation.csv",
+                         "gui_window_manager_mark_dirty_propagation.csv",
+                         "gui_inactive_dialog_contribution_summary.csv",
+                         "gui_invalidation_latch_lifecycle.csv",
+                         "gui_unrendered_gui_checks.csv",
+                         "gui_composition_rejections.csv",
+                         "application_wake_attribution.csv",
+                         "producer_wait_decisions.csv", "application_output_waits.csv",
+                         "application_output_wait_summary.csv",
+                         "gui_application_iteration_timeline.csv",
                          "producer_target_ownership.csv", "producer_capacity_exhaustion.csv",
                          "owner_pacing.csv",
                          "gui_transaction_lifecycle.csv", "wayland_gui_presentation.csv",

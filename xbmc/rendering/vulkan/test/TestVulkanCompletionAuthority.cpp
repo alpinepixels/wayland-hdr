@@ -216,6 +216,33 @@ TEST_F(VulkanCompletionAuthorityTest, GraphicsQueueCoordinate)
   EXPECT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, ProgressWaitObservationUsesItsExistingCounterQuery)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  state.counter = 12;
+  VulkanCompletionProgressObservation observation;
+  EXPECT_EQ(completion->WaitForProgress(5000, &observation),
+            VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(state.waitCalls, 1);
+  EXPECT_EQ(state.waitedValue, 13);
+  EXPECT_TRUE(observation.counterObserved);
+  EXPECT_TRUE(observation.waitIssued);
+  EXPECT_EQ(observation.counterAtEntry, 12);
+  EXPECT_EQ(observation.awaitedCounter, 13);
+
+  state.waitResult = VK_TIMEOUT;
+  state.counter = 31;
+  EXPECT_EQ(completion->WaitForProgress(7000, &observation),
+            VulkanCompletionPollStatus::PENDING);
+  EXPECT_EQ(state.queryCalls, 2);
+  EXPECT_EQ(state.waitCalls, 2);
+  EXPECT_EQ(observation.counterAtEntry, 31);
+  EXPECT_EQ(observation.awaitedCounter, 32);
+  EXPECT_TRUE(observation.waitIssued);
+}
+
 TEST_F(VulkanCompletionAuthorityTest, MarkerSubmitZeroCommandBuffers)
 {
   auto completion = Make();

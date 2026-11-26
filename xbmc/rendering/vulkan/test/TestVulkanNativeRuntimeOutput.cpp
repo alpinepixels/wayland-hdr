@@ -3380,10 +3380,29 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
           source, std::nullopt, videoFrame.rendererExecutionGeneration);
       ASSERT_TRUE(exactBefore);
       const auto signalsBeforeBusyRead = state.timelineSignals.size();
+      // This canonical publication fixture is ticketless.
+      ASSERT_FALSE(videoFrame.workTicket);
+      auto invalid = input;
+      invalid.videoFrame->source = {};
+      VulkanVideoAdmissionObservation rejected;
+      EXPECT_EQ(bundle.FrameCoordinator()->ProgressAccepted(invalid, 0, &rejected),
+                VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE);
+      EXPECT_EQ(rejected.rejection, VulkanVideoAdmissionRejection::INVALID_SOURCE_IDENTITY);
+      EXPECT_EQ(rejected.source, std::optional{invalid.videoFrame->source});
+      EXPECT_EQ(rejected.workTicket, videoFrame.workTicket);
+      EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+      EXPECT_EQ(state.timelineSignals.size(), signalsBeforeBusyRead);
       TEST::VulkanRuntimeVideoGraphTestAccess::SetNextExactReadStatusForTesting(
           *bundle.VideoGraph(), VulkanCompletedVideoTargetReadStatus::CPU_BUSY);
 
-      const auto busy = bundle.FrameCoordinator()->Advance(input);
+      VulkanVideoAdmissionObservation admission;
+      admission.rejection = VulkanVideoAdmissionRejection::NO_VIDEO_FRAME;
+      admission.source = source;
+      admission.workTicket = videoFrame.workTicket;
+      const auto busy = bundle.FrameCoordinator()->ProgressAccepted(input, 0, &admission);
+      EXPECT_EQ(admission.rejection, VulkanVideoAdmissionRejection::NONE);
+      EXPECT_FALSE(admission.source);
+      EXPECT_FALSE(admission.workTicket);
       EXPECT_EQ(busy, VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY);
       EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
           << "CPU contention must leave the coordinator at its retryable state";
@@ -3405,7 +3424,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
         VulkanRuntimeVideoGraph::OperationClaim graphOperation;
         ASSERT_EQ(bundle.VideoGraph()->TryAcquireOperationClaim(graphOperation),
                   VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED);
-        contended = bundle.FrameCoordinator()->Advance(input);
+        admission.rejection = VulkanVideoAdmissionRejection::PUBLICATION_CURRENT_ABSENT;
+        admission.source = source;
+        admission.workTicket = videoFrame.workTicket;
+        contended = bundle.FrameCoordinator()->ProgressAccepted(input, 0, &admission);
+        EXPECT_EQ(admission.rejection, VulkanVideoAdmissionRejection::NONE);
+        EXPECT_FALSE(admission.source);
+        EXPECT_FALSE(admission.workTicket);
         EXPECT_EQ(contended, VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY);
         EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
             << "real graph-operation contention must leave composition retryable";

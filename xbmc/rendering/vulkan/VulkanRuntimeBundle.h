@@ -1020,11 +1020,22 @@ public:
   }
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
+  //! Observation belongs to this exact progression call and runtime, never a wait permit.
+  struct NativeVideoAdmissionObservation
+  {
+    uint64_t runtimeOwner{};
+    uint64_t runtimeGeneration{};
+    VulkanNativeProgressOrigin origin{VulkanNativeProgressOrigin::UNSPECIFIED};
+    uint64_t diagnosticOpportunityIdentity{};
+    VulkanVideoAdmissionObservation admission;
+  };
+
   //! Progresses existing work and publishes completed output, but never initiates SDR WSI
   //! presentation. The legacy return is false; target-qualified PresentRender owns admission.
   bool ProgressNativeFrameWork(
       VulkanNativeProgressOrigin origin = VulkanNativeProgressOrigin::UNSPECIFIED,
-      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      uint64_t diagnosticOpportunityIdentity = 0,
+      NativeVideoAdmissionObservation* admission = nullptr) noexcept;
   //! Performs one nonblocking completion observation for exact active NORMAL SDR GUI-only work.
   //! Does not admit work or touch WSI; PresentRender retains callback and native-issue authority.
   [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
@@ -1174,7 +1185,8 @@ private:
   bool ProgressNativeFrameWork(
       NativeFrameProgressMode mode,
       VulkanNativeProgressOrigin origin = VulkanNativeProgressOrigin::UNSPECIFIED,
-      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      uint64_t diagnosticOpportunityIdentity = 0,
+      NativeVideoAdmissionObservation* admission = nullptr) noexcept;
   void LogVideoGuiCompositionState(uint8_t phase,
                                    int operationResult = -1,
                                    const VideoPictureIdentity* compositionSource = nullptr) noexcept;

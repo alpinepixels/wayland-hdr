@@ -998,6 +998,12 @@ public:
   //! with a retained GUI target. Published as the player's video-layer state, which lets the
   //! GUI skip clean frames. Capture is decided by VideoBypassesFramebuffer(), not by this.
   virtual bool HasVideoPlane() { return VideoBypassesFramebuffer(); }
+  //! True when steady-state video execution does not require the player GUI pass.
+  //! This is not GUI resource reuse authority or framebuffer capture policy.
+  [[nodiscard]] virtual bool SupportsIndependentPlayerGuiReuse() const
+  {
+    return false;
+  }
   //! \brief Render this renderer's video frame for screencap into result.
   //! Overridden by renderers whose VideoBypassesFramebuffer() is true.
   //! Default: capture unavailable.

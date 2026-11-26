@@ -59,6 +59,14 @@ struct VulkanCompletionToken
   bool operator==(const VulkanCompletionToken&) const = default;
 };
 
+struct VulkanCompletionProgressObservation
+{
+  uint64_t counterAtEntry{};
+  uint64_t awaitedCounter{};
+  bool counterObserved{};
+  bool waitIssued{};
+};
+
 //! Immutable proof that a completion token was minted for an accepted submission.
 //! Only the completion authority and the exact producer-owner pool can create one.
 class VulkanGpuCompletionDependency final
@@ -123,7 +131,8 @@ public:
   // COMPLETE means progress was observed, PENDING means the timeout expired. It reads only the
   // semaphore, never the allocation counter, so it is safe beside markers issued on other threads.
   [[nodiscard]] VulkanCompletionPollStatus WaitForProgress(
-      uint64_t timeoutNanoseconds) const noexcept;
+      uint64_t timeoutNanoseconds,
+      VulkanCompletionProgressObservation* observation = nullptr) const noexcept;
 
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {

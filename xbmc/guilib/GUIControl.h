@@ -188,6 +188,7 @@ public:
 
   void MarkDirtyRegion(const unsigned int dirtyState = DIRTY_STATE_CONTROL);
   bool IsControlDirty() const { return m_controlDirtyState != 0; }
+  unsigned int GetControlDirtyState() const { return m_controlDirtyState; }
 
   /*! \brief return the render region in screen coordinates of this control
    */

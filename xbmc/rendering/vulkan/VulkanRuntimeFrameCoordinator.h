@@ -31,6 +31,43 @@ enum class VulkanRuntimeFrameCoordinatorStatus
   WAITING_FOR_REALIZATION,
 };
 
+//! Reason for an actual rejected video composition start, not permission to wait.
+//! Values 1-17 match the existing composition decision diagnostic codes.
+enum class VulkanVideoAdmissionRejection
+{
+  NONE = 0,
+  VIDEO_NOT_EXPECTED = 1,
+  NO_VIDEO_FRAME = 2,
+  INVALID_SOURCE_IDENTITY = 3,
+  CANONICAL_GEOMETRY_CONTRACT_INVALID = 4,
+  INVALID_PLACEMENT = 5,
+  MISSING_RENDERER_EXECUTION_GENERATION = 6,
+  MISSING_RUNTIME_GENERATION = 7,
+  VIDEO_GRAPH_UNAVAILABLE = 8,
+  PUBLICATION_SOURCE_MISMATCH = 9,
+  PUBLICATION_CURRENT_ABSENT = 10,
+  PUBLICATION_CURRENT_INVALID = 11,
+  PUBLICATION_CONTEXT_MISMATCH = 12,
+  COMPOSITION_RESOURCE_EXTENT_MISMATCH = 13,
+  COMPOSITION_RESOURCE_IDENTITY_MISMATCH = 14,
+  EXECUTION_TARGET_EXTENT_MISMATCH = 15,
+  PUBLICATION_NOT_CURRENT = 16,
+  WORK_TICKET_MISMATCH = 17,
+  EXACT_PUBLICATION_LOST = 18,
+  READ_LEASE_REJECTED = 19,
+  READ_LEASE_OWNERSHIP_OR_IDENTITY_MISMATCH = 20,
+  EXECUTOR_REJECTED = 21,
+};
+
+//! Caller-owned, single-call observation. NONE includes calls which only reconcile
+//! existing work. Source and ticket describe the rejected input, not an accepted lease.
+struct VulkanVideoAdmissionObservation
+{
+  VulkanVideoAdmissionRejection rejection{VulkanVideoAdmissionRejection::NONE};
+  std::optional<VideoPictureIdentity> source;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+};
+
 [[nodiscard]] constexpr bool IsVideoCompositionExpected(bool renderManagerConfigured,
                                                        bool playerPlayingVideo) noexcept
 {
@@ -235,7 +272,9 @@ public:
   //! may consume a completed GUI lease and create downstream composition or
   //! output work, but it never begins a producer frame or admits source work.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressAccepted(
-      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      const VulkanRuntimeFrameInput& input,
+      uint64_t diagnosticOpportunityIdentity = 0,
+      VulkanVideoAdmissionObservation* admission = nullptr) noexcept;
   //! True if input carries a valid VIDEO_GUI frame identity that has not yet
   //! been accepted by this coordinator. Stable GUI content is intentionally not
   //! an admission token.
@@ -250,7 +289,9 @@ public:
   //! Start only a gate-qualified same-video GUI refresh. Ordinary video, candidate and
   //! drain admissions continue through ProgressAccepted without changing their meaning.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressCurrentGuiRefresh(
-      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      const VulkanRuntimeFrameInput& input,
+      uint64_t diagnosticOpportunityIdentity = 0,
+      VulkanVideoAdmissionObservation* admission = nullptr) noexcept;
   //! Read-only source/ticket provenance for a completed VIDEO_GUI transaction. A queued
   //! preparation becomes the accepted baseline at adoption, even though StartImpl is skipped.
   [[nodiscard]] bool HasExactVideoGuiBaselineForDiagnostics(
@@ -489,10 +530,13 @@ private:
   };
 
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Start(
-      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      const VulkanRuntimeFrameInput& input,
+      uint64_t diagnosticOpportunityIdentity = 0,
+      VulkanVideoAdmissionObservation* admission = nullptr) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus StartImpl(
       const VulkanRuntimeFrameInput& input,
-      uint64_t diagnosticOpportunityIdentity) noexcept;
+      uint64_t diagnosticOpportunityIdentity,
+      VulkanVideoAdmissionRejection& rejection) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileImpl(
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileComposition(

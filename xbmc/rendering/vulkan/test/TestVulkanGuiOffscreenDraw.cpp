@@ -2348,6 +2348,40 @@ TEST_F(VulkanGuiOffscreenDrawTest, IncompletePoolFrameInvalidatesRetainedContent
   EXPECT_EQ(targetPool->ReleaseUnconsumed(*completeLease), VulkanGuiTargetPoolStatus::ACQUIRED);
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, RetainedGuiRequiresExactNativePublication)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  VulkanRuntimeBundle bundle;
+  VulkanRuntimeCapabilities capabilities;
+  capabilities.vendor = "test-vendor";
+  capabilities.renderer = "test-renderer";
+  capabilities.version = "1.3-test";
+  capabilities.versionMajor = 1;
+  capabilities.versionMinor = 3;
+  capabilities.maxTextureSize = 8192;
+  ASSERT_TRUE(bundle.MarkReady(capabilities));
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
+
+  CRenderSystemVulkan renderSystem;
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
+
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(renderSystem.AttachGuiFrameBridge(*bridge));
+
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
+  EXPECT_TRUE(renderSystem.ConsumeGuiReconstructionRequest());
+  EXPECT_FALSE(renderSystem.ConsumeGuiReconstructionRequest());
+
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
+
+  ASSERT_TRUE(renderSystem.EndRender());
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
+  renderSystem.DetachGuiFrameBridge();
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, IncompleteFrameCoalescesReconstructionRequest)
 {
   ScopedVulkanGuiTextureTestServices services;

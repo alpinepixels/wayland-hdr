@@ -161,7 +161,8 @@ public:
     return m_idlePresentReleaseDelayNs;
   }
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
-      uint64_t boundNanoseconds) noexcept override;
+      uint64_t boundNanoseconds,
+      IdlePresentProgressObservation* observation = nullptr) noexcept override;
   [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept override
   {
     const IdlePresentWait idle = m_idlePresentRender;
@@ -177,6 +178,7 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate) const noexcept override;
   bool BeginRender() override;
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
+  bool TryBeginRetainedGuiComposite() override;
   void EndGuiComposite() override;
   void ObserveGuiRenderExecution(bool executed) override;
   void PresentRender(bool rendered, bool videoLayer) override;

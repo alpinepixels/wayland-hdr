@@ -363,6 +363,9 @@ public:
   void UpdateSourceLifetimeTimeline(uint64_t timelineGeneration, std::string_view reason);
   void UpdateSourceLifetimeEpoch(uint32_t epoch, std::string_view reason);
   bool IsConfigured() const;
+  //! True only for an empty, running scheduler with no outstanding slot ownership.
+  //! Observation only: grants neither presentation authority nor permission to sleep.
+  [[nodiscard]] bool CanWaitForVideoProducer() const;
   void ToggleDebug();
   void ToggleDebugVideo();
 
@@ -674,6 +677,10 @@ public:
    *  (which calls PrepareOverlays). Reads cached state; cheap.
    */
   bool HasVisibleOverlay() const;
+
+  //! Render-owner observation after FrameMove. Does not authorize GUI
+  //! resource reuse, consume invalidation, or progress presentation.
+  [[nodiscard]] bool CanSkipPlayerGuiPassForRetainedVideo() const;
 
   /**
    * If player uses buffering it has to wait for a buffer before it calls

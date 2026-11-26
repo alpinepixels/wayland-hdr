@@ -5632,6 +5632,50 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                        << targetAfterExplicitPreparation.facts.executionContextGeneration;
       RenderFrame(renderManager, false);
       CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      // T is sealed once, and only after the candidate compositor admitted this exact frame:
+      // sealing it on an earlier rendered frame let the first accepted composition overtake T.
+      // The render above produced the candidate video output; T must still be absent here.
+      {
+        const auto scopeBeforeAdmission =
+            system.GetVideoOutputPreparationAuthority().CandidateScope();
+        ASSERT_TRUE(scopeBeforeAdmission);
+        const auto componentsBeforeAdmission =
+            system.GetVideoOutputPreparationAuthority().CandidateStoredComponentMask(
+                *scopeBeforeAdmission);
+        ASSERT_TRUE(componentsBeforeAdmission);
+        EXPECT_EQ(static_cast<uint8_t>(*componentsBeforeAdmission) & 0x04U, 0U)
+            << "T must wait for the candidate compositor to admit the exact frame";
+      }
+      // The runtime owner's candidate execution passes retire the completed GUI_ONLY output and
+      // admit the exact frame once its producer T has completed; the next ordinary render of the
+      // same current frame then publishes T.
+      ASSERT_TRUE(mutableHdrCandidate->FrameCoordinator());
+      for (unsigned int progression = 0;
+           progression < 16 &&
+           !mutableHdrCandidate->FrameCoordinator()->HasAcceptedVideoCompositionSource(
+               nextHdrPicture.identity);
+           ++progression)
+      {
+        CompleteTimeline(state);
+        static_cast<void>(WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(
+            system));
+      }
+      ASSERT_TRUE(mutableHdrCandidate->FrameCoordinator()->HasAcceptedVideoCompositionSource(
+          nextHdrPicture.identity))
+          << "candidate execution must admit the exact current frame; coordinator="
+          << static_cast<int>(mutableHdrCandidate->FrameCoordinator()->State()) << " lastMode="
+          << static_cast<int>(
+                 mutableHdrCandidate->FrameCoordinator()->LastAcceptedCompositionMode())
+          << " executionReady=" << mutableHdrCandidate->IsCandidateVideoExecutionReady()
+          << " videoPending=" << mutableHdrCandidate->VideoGraph()->HasPendingSubmission()
+          << " completedTimeline=" << state.completedValue
+          << " lastTimelineSignal=" << state.lastTimelineSignalValue
+          << " controllerFailure="
+          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
+                 system);
+      CTestVulkanNativeTransportAccess::CollectOutputPreparationProducerSnapshotsForCurrentFrame(
+          renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
       const auto candidateOutputTarget =
           renderer->GetOutputPreparationRenderTargetSnapshot();
       const auto* const submittedExactTarget =
@@ -20828,8 +20872,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionUsesQualifiedFakeProd
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoOnlyDiagnosticRunsJoinedVideoPqAndPresentedPromotionPath)
 {
-  ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
-      << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
+  // The diagnostic mode is fixed for the process, so these run in their own kodi-test process.
+  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::VIDEO_ONLY)
+    GTEST_SKIP() << "run in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -20841,8 +20886,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoOnlyStartupAdmissionKeepsExactSourceTicketThroughPqPresentation)
 {
-  ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
-      << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
+  // The diagnostic mode is fixed for the process, so these run in their own kodi-test process.
+  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::VIDEO_ONLY)
+    GTEST_SKIP() << "run in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
   // Exercise the existing startup-native-video admission seam as well as the joined PQ/native
   // path. VIDEO_ONLY composition-mode and source/ticket assertions live at the exact production
   // coordinator/output boundaries in the shared fixture.
@@ -20903,8 +20949,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest, VideoRuntimePqTargetCapacityIsModeScoped)
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoOnlyCurrentTCompletedAfterBeginProgressesAtPresentRenderBoundary)
 {
-  ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
-      << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
+  // The diagnostic mode is fixed for the process, so these run in their own kodi-test process.
+  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::VIDEO_ONLY)
+    GTEST_SKIP() << "run in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -20925,8 +20972,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoOnlyAlreadyPublishedExactCurrentTProgressesAtPresentRenderBoundary)
 {
-  ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
-      << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
+  // The diagnostic mode is fixed for the process, so these run in their own kodi-test process.
+  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::VIDEO_ONLY)
+    GTEST_SKIP() << "run in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -20948,8 +20996,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoOnlyPendingCurrentTRemainsBlockedAtPresentRenderBoundary)
 {
-  ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
-      << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
+  // The diagnostic mode is fixed for the process, so these run in their own kodi-test process.
+  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::VIDEO_ONLY)
+    GTEST_SKIP() << "run in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -20999,8 +21048,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoOnlyLateTPresentRenderContinuationIsExcludedDuringSdrToHdrReplacement)
 {
-  ASSERT_EQ(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY)
-      << "run this test in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
+  // The diagnostic mode is fixed for the process, so these run in their own kodi-test process.
+  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::VIDEO_ONLY)
+    GTEST_SKIP() << "run in its own process with KODI_VULKAN_VIDEO_MODE=VIDEO_ONLY";
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
