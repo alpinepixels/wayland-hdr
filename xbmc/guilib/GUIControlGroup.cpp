@@ -138,6 +138,26 @@ void CGUIControlGroup::Render()
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
 }
 
+bool CGUIControlGroup::CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const
+{
+  const auto type = GetControlType();
+  if (type != GUICONTROL_GROUP && type != GUICONTROL_GROUPLIST && type != GUICONTROL_LISTGROUP)
+    return false;
+
+  const bool hidden = ancestorHidden || !IsVisible();
+  if (!layoutTemplate && !hidden && (!HasProcessed() || m_bInvalidated))
+    return false;
+
+  // Still examine hidden subtrees: an unknown child is not certified by its
+  // parent's visibility. Normal hidden video backgrounds remain eligible.
+  for (const auto* control : m_children)
+  {
+    if (!control || !control->CanRetainGuiOnlyControl(layoutTemplate, hidden))
+      return false;
+  }
+  return true;
+}
+
 void CGUIControlGroup::RenderEx()
 {
   for (auto *control : m_children)

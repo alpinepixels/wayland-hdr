@@ -15,6 +15,8 @@ class CSettings;
 class CGUIWindowSettingsCategory : public CGUIDialogSettingsManagerBase
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowSettingsCategory();
   ~CGUIWindowSettingsCategory() override;
 

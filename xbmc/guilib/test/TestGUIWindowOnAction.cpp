@@ -205,7 +205,11 @@ private:
 class CTestAnimatedWindow : public CGUIWindow
 {
 public:
-  explicit CTestAnimatedWindow(int id) : CGUIWindow(id, "") {}
+  explicit CTestAnimatedWindow(int id, bool supportsRetention = false)
+    : CGUIWindow(id, ""), m_supportsRetention(supportsRetention)
+  {
+  }
+  bool SupportsGuiOnlyRetention() const override { return m_supportsRetention; }
 
   bool HasAnimation(ANIMATION_TYPE type) override
   {
@@ -244,6 +248,7 @@ private:
   int m_frameMoves{};
   int m_actions{};
   int m_initializations{};
+  bool m_supportsRetention{false};
 };
 
 class CTestNestedRenderCallback : public IWindowManagerCallback
@@ -1265,7 +1270,7 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
 
-  auto* window = new CTestAnimatedWindow(windowId);
+  auto* window = new CTestAnimatedWindow(windowId, eligible);
   auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
 
   ASSERT_TRUE(manager.Add(window));
@@ -1317,6 +1322,17 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 
   settleWindow();
   ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
+
+  // SetInvalid may arrive after Process without setting the dirty-state bit.
+  window->SetInvalid();
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  settleWindow();
+  ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
+
+  window->SetCustom(true);
+  EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  window->SetCustom(false);
+  EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
 
   // Explicit invalidation remains an independent obligation.
   manager.MarkDirty();
@@ -1386,6 +1402,61 @@ TEST(TestGUIWindowTransition, GuiOnlyVideoLibraryRetentionRequiresSettledContent
 TEST(TestGUIWindowTransition, GuiOnlyUnqualifiedWindowCannotRetainEvenWhenSettled)
 {
   CheckGuiOnlyWindowRetention(5499, false);
+}
+
+TEST(TestGUIWindowTransition, GuiOnlyQualifiedWindowDoesNotRequireKnownId)
+{
+  CheckGuiOnlyWindowRetention(5499, true);
+}
+
+TEST(TestGUIWindowTransition, GuiOnlyKnownIdDoesNotQualifyUnknownImplementation)
+{
+  CheckGuiOnlyWindowRetention(WINDOW_HOME, false);
+}
+
+TEST(TestGUIWindowTransition, GuiOnlyControlTreeRejectsExternalAndUnprocessedContent)
+{
+  class CRetentionControl : public CGUIControl
+  {
+  public:
+    explicit CRetentionControl(GUICONTROLTYPES type) { ControlType = type; }
+    CRetentionControl* Clone() const override { return new CRetentionControl(*this); }
+    void SetProcessedForTest()
+    {
+      m_hasProcessed = true;
+      m_bInvalidated = false;
+    }
+  };
+
+  CRetentionControl label(CGUIControl::GUICONTROL_LABEL);
+  EXPECT_FALSE(label.CanRetainGuiOnlyControl());
+  EXPECT_TRUE(label.CanRetainGuiOnlyControl(true));
+  label.SetProcessedForTest();
+  EXPECT_TRUE(label.CanRetainGuiOnlyControl());
+  label.SetInvalid();
+  EXPECT_FALSE(label.CanRetainGuiOnlyControl());
+
+  CRetentionControl video(CGUIControl::GUICONTROL_VIDEO);
+  video.SetProcessedForTest();
+  EXPECT_FALSE(video.CanRetainGuiOnlyControl());
+  video.SetVisible(false);
+  EXPECT_TRUE(video.CanRetainGuiOnlyControl());
+  EXPECT_FALSE(video.CanRetainGuiOnlyControl(true));
+
+  CRetentionControl unknown(CGUIControl::GUICONTROL_UNKNOWN);
+  unknown.SetProcessedForTest();
+  EXPECT_FALSE(unknown.CanRetainGuiOnlyControl());
+
+  // Nested, anonymous controls must be checked even when absent from the ID lookup.
+  CGUIControlGroup group;
+  auto* nested = new CGUIControlGroup;
+  group.AddControl(nested);
+  nested->AddControl(new CRetentionControl(CGUIControl::GUICONTROL_LABEL));
+  EXPECT_TRUE(group.CanRetainGuiOnlyControl(true));
+  nested->AddControl(new CRetentionControl(CGUIControl::GUICONTROL_RENDERADDON));
+  EXPECT_FALSE(group.CanRetainGuiOnlyControl(true));
+  group.SetVisible(false);
+  EXPECT_FALSE(group.CanRetainGuiOnlyControl());
 }
 
 

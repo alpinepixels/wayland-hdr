@@ -13,6 +13,8 @@
 class CGUIWindowEventLog : public CGUIMediaWindow
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowEventLog();
   ~CGUIWindowEventLog() override;
 

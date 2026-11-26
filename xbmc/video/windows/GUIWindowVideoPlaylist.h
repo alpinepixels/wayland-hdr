@@ -13,6 +13,8 @@
 class CGUIWindowVideoPlaylist : public CGUIWindowVideoBase
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowVideoPlaylist(void);
   ~CGUIWindowVideoPlaylist(void) override;
 

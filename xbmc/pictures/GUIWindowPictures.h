@@ -16,6 +16,8 @@ class CGUIDialogProgress;
 class CGUIWindowPictures : public CGUIMediaWindow, public IBackgroundLoaderObserver
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowPictures(void);
   ~CGUIWindowPictures(void) override;
   bool OnMessage(CGUIMessage& message) override;

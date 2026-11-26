@@ -155,6 +155,21 @@ void CGUIRSSControl::Process(unsigned int currentTime, CDirtyRegionList &dirtyre
   CGUIControl::Process(currentTime, dirtyregions);
 }
 
+bool CGUIRSSControl::CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const
+{
+  // Render() services reader updates, independently of dirty-region changes.
+  if (layoutTemplate)
+    return false;
+  if (ancestorHidden || !IsVisible())
+    return true;
+  if (!HasProcessed() || m_bInvalidated)
+    return false;
+  const auto settings = CServiceBroker::GetSettingsComponent();
+  return settings && settings->GetSettings() &&
+         (!settings->GetSettings()->GetBool(CSettings::SETTING_LOOKANDFEEL_ENABLERSSFEEDS) ||
+          !CRssManager::GetInstance().IsActive());
+}
+
 void CGUIRSSControl::Render()
 {
   // only render the control if they are enabled

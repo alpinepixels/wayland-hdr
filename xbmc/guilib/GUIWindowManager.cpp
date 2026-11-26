@@ -11,6 +11,7 @@
 #include "utils/VulkanBackgroundVideoTrace.h"
 
 #include "GUIAudioManager.h"
+#include "GUIControlProfiler.h"
 #include "GUIDialog.h"
 #include "GUIInfoManager.h"
 #include "GUIPassword.h"
@@ -1525,14 +1526,11 @@ bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
-  // Qualify ordinary library and settings windows for GUI-only retention.
-  // Other windows and running dialogs retain their existing rendering policy.
-  // Backend publication authority is established separately.
+  // Window rendering capability and the current control tree replace the ID allowlist.
+  // Backend publication authority remains an independent requirement.
   const int activeWindow = GetActiveWindow();
-  if ((activeWindow != WINDOW_HOME && activeWindow != WINDOW_VIDEO_NAV &&
-       activeWindow != WINDOW_SETTINGS_PLAYER && activeWindow != WINDOW_SETTINGS_MENU &&
-       activeWindow != WINDOW_SETTINGS_SYSTEM) ||
-      IsNested() || m_waitingForWindowClose || !m_pendingWindowTransitions.empty())
+  if (IsNested() || m_waitingForWindowClose || !m_pendingWindowTransitions.empty() ||
+      CGUIControlProfiler::IsRunning())
     return false;
 
   if (m_unrenderedGuiChanges.load(std::memory_order_acquire) ||
@@ -1540,7 +1538,8 @@ bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
     return false;
 
   auto* window = GetWindow(activeWindow);
-  if (!window || window->IsDialog() || window->IsCustom() || !window->HasProcessed() ||
+  if (!window || window->IsDialog() || window->IsCustom() ||
+      !window->SupportsGuiOnlyRetention() || !window->HasProcessed() ||
       window->IsControlDirty() || window->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
       window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
     return false;
@@ -1553,7 +1552,7 @@ bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
       return false;
   }
 
-  return true;
+  return window->CanRetainGuiOnlyControl();
 }
 
 bool CGUIWindowManager::HasStableVideoOsd() const

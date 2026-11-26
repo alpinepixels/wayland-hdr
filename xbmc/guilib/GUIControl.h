@@ -97,6 +97,10 @@ public:
   // non GUI rendering operations
   virtual void RenderEx() {}
 
+  // GUI-only reuse must not suppress drawing with an independent render obligation.
+  // Layout templates have no authoritative visibility or processed state.
+  virtual bool CanRetainGuiOnlyControl(bool layoutTemplate = false, bool ancestorHidden = false) const;
+
   /*! \brief Returns whether or not we have processed */
   bool HasProcessed() const { return m_hasProcessed; }
 

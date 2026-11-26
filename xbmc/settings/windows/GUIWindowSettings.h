@@ -14,6 +14,8 @@ class CGUIWindowSettings :
       public CGUIWindow
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowSettings();
   ~CGUIWindowSettings() override;
 };

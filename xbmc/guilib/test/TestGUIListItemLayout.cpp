@@ -129,6 +129,13 @@ private:
 };
 } // namespace
 
+TEST_F(TestGUIListItemLayout, GuiOnlyRetentionQualifiesNormalAndFocusedTemplates)
+{
+  CTestContainer container;
+  LoadLayouts(container);
+  EXPECT_TRUE(container.CanRetainGuiOnlyControl(true));
+}
+
 TEST_F(TestGUIListItemLayout, ResetReleasesRetainedItemLayouts)
 {
   auto item = std::make_shared<CFileItem>();

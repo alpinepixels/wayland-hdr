@@ -16,6 +16,8 @@ class CGUIWindowPrograms :
       public CGUIMediaWindow, public IBackgroundLoaderObserver
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowPrograms(void);
   ~CGUIWindowPrograms(void) override;
   bool OnMessage(CGUIMessage& message) override;

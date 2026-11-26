@@ -205,6 +205,46 @@ void CGUIControl::Process(unsigned int currentTime, CDirtyRegionList &dirtyregio
   m_hasProcessed = true;
 }
 
+bool CGUIControl::CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const
+{
+  const bool visible = !ancestorHidden && IsVisible();
+  if (!layoutTemplate && visible && (!HasProcessed() || m_bInvalidated))
+    return false;
+
+  // Only known controls whose drawing is represented by the processing/dirty contract
+  // qualify. Composite controls must independently certify their descendants/layouts.
+  switch (GetControlType())
+  {
+    case GUICONTROL_BORDEREDIMAGE:
+    case GUICONTROL_BUTTON:
+    case GUICONTROL_COLORBUTTON:
+    case GUICONTROL_EDIT:
+    case GUICONTROL_FADELABEL:
+    case GUICONTROL_IMAGE:
+    case GUICONTROL_LABEL:
+    case GUICONTROL_LISTLABEL:
+    case GUICONTROL_MULTI_IMAGE:
+    case GUICONTROL_PROGRESS:
+    case GUICONTROL_RADIO:
+    case GUICONTROL_RANGES:
+    case GUICONTROL_SCROLLBAR:
+    case GUICONTROL_SETTINGS_SLIDER:
+    case GUICONTROL_SLIDER:
+    case GUICONTROL_SPIN:
+    case GUICONTROL_SPINEX:
+    case GUICONTROL_TEXTBOX:
+    case GUICONTROL_TOGGLEBUTTON:
+      return true;
+    case GUICONTROL_VIDEO:
+    case GUICONTROL_VISUALISATION:
+      // Estuary includes these in ordinary backgrounds. Hidden controls do not
+      // draw GUI content; RenderEx and application playback gates stay independent.
+      return !layoutTemplate && !visible;
+    default:
+      return false;
+  }
+}
+
 // the main render routine.
 // 1. set the animation transform
 // 2. if visible, paint

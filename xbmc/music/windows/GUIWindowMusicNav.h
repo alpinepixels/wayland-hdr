@@ -16,6 +16,8 @@ class CFileItemList;
 class CGUIWindowMusicNav : public CGUIWindowMusicBase
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
 
   CGUIWindowMusicNav(void);
   ~CGUIWindowMusicNav(void) override;

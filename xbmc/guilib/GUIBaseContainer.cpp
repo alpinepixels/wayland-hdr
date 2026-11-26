@@ -295,6 +295,26 @@ void CGUIBaseContainer::ProcessItem(float posX,
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
 }
 
+bool CGUIBaseContainer::CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const
+{
+  const auto type = GetControlType();
+  if (type != GUICONTAINER_LIST && type != GUICONTAINER_FIXEDLIST &&
+      type != GUICONTAINER_PANEL && type != GUICONTAINER_WRAPLIST)
+    return false;
+
+  if (!layoutTemplate && !ancestorHidden && IsVisible() &&
+      (!HasProcessed() || m_bInvalidated))
+    return false;
+
+  // Item visibility is data-dependent. Qualify every possible normal and focused
+  // template, not only the selected template or the currently visible items.
+  // Production item layouts are cloned from these templates by ProcessItem.
+  const auto qualified = [](const CGUIListItemLayout& layout)
+  { return layout.CanRetainGuiOnlyControl(); };
+  return std::all_of(m_layouts.begin(), m_layouts.end(), qualified) &&
+         std::all_of(m_focusedLayouts.begin(), m_focusedLayouts.end(), qualified);
+}
+
 void CGUIBaseContainer::Render()
 {
   if (!m_layout || !m_focusedLayout) return;
