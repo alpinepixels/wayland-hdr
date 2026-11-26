@@ -487,7 +487,10 @@ public:
                                            PresentationRequestType request,
                                            const PresentationReservation& reservation,
                                            const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
-  KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(const VideoPicture& picture);
+  KODI::VIDEO::VideoColorPolicyResult ResolveColorPolicy(
+      const VideoPicture& picture,
+      KODI::WINDOWING::PlaybackVideoContentEvidence* adaptationEvidence = nullptr);
+  bool IsDecodedDisplayAdaptationSourceCurrent(const VideoPictureIdentity& picture);
   //! Publish application-level content participation only for a structurally valid, transportable
   //! source/output policy. The window system receives an immutable generation-qualified value.
   void PublishQualifiedRuntimeContentRequirement(
@@ -1558,6 +1561,7 @@ protected:
   VideoPicture m_picture{};
 
   float m_fps = 0.0;
+  VideoSourceLifetimeIdentity m_configuredCadenceSourceLifetime;
   unsigned int m_orientation = 0;
   int m_NumberBuffers = 0;
   int m_lateframes = -1;

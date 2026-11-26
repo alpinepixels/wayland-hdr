@@ -109,6 +109,7 @@ public:
 
   const std::string GetName() override { return "wayland-vulkan"; }
   CRenderSystemBase* GetRenderSystem() override { return this; }
+  [[nodiscard]] bool UsesCompositorManagedHdrOutput() const noexcept override { return true; }
 
   bool InitWindowSystem() override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;

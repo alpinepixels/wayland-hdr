@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace KODI::WINDOWING::WAYLAND
@@ -31,6 +32,10 @@ struct KWinTransactionOutput
   bool hdr{};
   // Timestamp copied from the same immutable completed KWin device batch.
   std::chrono::steady_clock::time_point observedAt{};
+  // Read-only colour facts from the exact same batch as hdr and current mode.
+  std::optional<bool> hdrSupported{};
+  std::optional<bool> wcgSupported{};
+  std::optional<bool> wcgEnabled{};
 };
 
 struct KWinTransactionIntent
@@ -42,6 +47,17 @@ struct KWinTransactionIntent
   int refreshMilliHz{};
   bool hdr{};
   std::uint64_t targetNativeModeIdentity{};
+  // nullopt preserves WCG; false explicitly requests SDR gamut configuration.
+  std::optional<bool> targetWcg{};
+  // Also allows a mode-only operation inside a colour-aware display session.
+  bool requireColourWitness{};
+
+  bool operator==(const KWinTransactionIntent&) const = default;
+
+  [[nodiscard]] bool RequiresColourWitness() const noexcept
+  {
+    return requireColourWitness || changeHdr || targetWcg.has_value();
+  }
 };
 
 enum class KWinTransactionPhase
@@ -90,7 +106,7 @@ public:
         baseline.identity.deviceLifetime == 0 ||
         baseline.deviceGeneration == 0 ||
         baseline.publicationGeneration == 0 ||
-        (!intent.changeMode && !intent.changeHdr))
+        (!intent.changeMode && !intent.changeHdr && !intent.targetWcg))
       return false;
 
     if (intent.changeMode &&
@@ -99,6 +115,17 @@ public:
          baseline.catalogueGeneration == 0 ||
          baseline.presentationSurfaceGeneration == 0 ||
          baseline.waylandOutputGlobal == 0 || baseline.currentModeIdentity == 0))
+      return false;
+
+    if (intent.RequiresColourWitness() &&
+        (baseline.width <= 0 || baseline.height <= 0 || baseline.refreshMilliHz <= 0 ||
+         baseline.currentModeIdentity == 0 || baseline.catalogueGeneration == 0 ||
+         baseline.presentationSurfaceGeneration == 0 || baseline.waylandOutputGlobal == 0 ||
+         !baseline.wcgEnabled ||
+         (intent.changeHdr && (baseline.hdrSupported != std::optional{true} ||
+                               baseline.hdr == intent.hdr)) ||
+         (intent.targetWcg && (baseline.wcgSupported != std::optional{true} ||
+                               baseline.wcgEnabled == intent.targetWcg))))
       return false;
 
     m_token = token;
@@ -204,7 +231,10 @@ public:
 
     if (!SameIdentity(observed.identity, m_baseline.identity))
     {
-      m_phase = KWinTransactionPhase::CANCELLED;
+      if (m_intent.RequiresColourWitness() && m_phase != KWinTransactionPhase::PREPARED)
+        m_superseded = true;
+      else
+        m_phase = KWinTransactionPhase::CANCELLED;
       return false;
     }
 
@@ -219,6 +249,10 @@ public:
             m_baseline.deviceGeneration)
       return false;
 
+    // A colour-aware mismatch may be a partially applied configuration. Do not resolve it
+    // through the legacy mode-only failure path: that would permit native release without
+    // a complete configuration-effect/ownership assessment. Keep reconciliation outstanding
+    // until exact verification or separately qualified resolution evidence.
     if (m_intent.changeMode)
     {
       const bool exactTarget = observed.width == m_intent.width &&
@@ -228,7 +262,8 @@ public:
                                    m_intent.targetNativeModeIdentity;
       if (!exactTarget)
       {
-        if (postAcknowledgementEvidence && m_phase == KWinTransactionPhase::ACKED)
+        if (postAcknowledgementEvidence && m_phase == KWinTransactionPhase::ACKED &&
+            !m_intent.RequiresColourWitness())
           m_phase = KWinTransactionPhase::FAILED;
         return false;
       }
@@ -248,10 +283,20 @@ public:
 
     if (!m_intent.changeHdr && observed.hdr != m_baseline.hdr)
     {
-      if (postAcknowledgementEvidence && m_phase == KWinTransactionPhase::ACKED)
+      if (postAcknowledgementEvidence && m_phase == KWinTransactionPhase::ACKED &&
+          !m_intent.RequiresColourWitness())
         m_phase = KWinTransactionPhase::FAILED;
       return false;
     }
+
+    // Colour-aware verification must account for both colour properties.
+    // An incomplete or mismatched WCG observation cannot discharge the request.
+    // Retain the legacy mode-only verification behaviour for R69 callers.
+    if (m_intent.RequiresColourWitness() &&
+        (!observed.wcgEnabled ||
+         observed.wcgEnabled != (m_intent.targetWcg ? m_intent.targetWcg
+                                                  : m_baseline.wcgEnabled)))
+      return false;
 
     m_phase = KWinTransactionPhase::VERIFIED;
     return true;

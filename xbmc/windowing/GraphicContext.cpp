@@ -320,6 +320,10 @@ void CGraphicContext::SetViewWindow(float left, float top, float right, float bo
 
 void CGraphicContext::SetFullScreenVideo(bool bOnOff)
 {
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  const bool nativeAdaptation =
+      winSystem && KODI::WINDOWING::UsesNativePlaybackDisplayAdaptation(
+                       winSystem->GetPhysicalDisplayAdaptationBackendStatus());
   std::unique_lock lock(*this);
 
   m_bFullScreenVideo = bOnOff;
@@ -350,7 +354,8 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff)
       targetResolutionOnStop = CDisplaySettings::GetInstance().GetCurrentResolution();
     }
 
-    if (allowResolutionChangeOnStop && !bTriggerUpdateRes)
+    if (allowResolutionChangeOnStop && !bTriggerUpdateRes &&
+        (!nativeAdaptation || targetResolutionOnStop < RES_DESKTOP))
     {
       SetVideoResolution(targetResolutionOnStop, false);
     }

@@ -110,10 +110,30 @@
           </constraints>
           <control type="list" format="string" />
         </setting>
+        <setting id="videoplayer.automatichdr" type="boolean" label="13436" help="40806">
+          <dependencies>
+            <dependency type="visible" on="property" name="compositormanagedhdr" />
+          </dependencies>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="videoplayer.automaticsdr" type="boolean" label="40807" help="40808">
+          <dependencies>
+            <dependency type="visible" on="property" name="compositormanagedhdr" />
+          </dependencies>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <!-- Compatibility platforms only. Modern Wayland never reads this stored preference. -->
         <setting id="winsystem.ishdrdisplay" type="boolean" label="13436" help="36299">
           <dependencies>
             <dependency type="visible">
-              <condition on="property" name="ishdrdisplay" />
+              <and>
+                <condition on="property" name="ishdrdisplay" />
+                <condition on="property" name="compositormanagedhdr" operator="!is" />
+              </and>
             </dependency>
           </dependencies>
           <level>2</level>

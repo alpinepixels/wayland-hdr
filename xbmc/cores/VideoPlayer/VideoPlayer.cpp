@@ -71,8 +71,25 @@
 #include "windowing/Signals.h"
 #include "windowing/WinSystem.h"
 
+#include <limits>
+#include <optional>
+
 namespace
 {
+std::atomic<std::uint64_t> g_displayAdaptationSessionSequence{0};
+
+KODI::WINDOWING::PlaybackSessionIdentity NextDisplayAdaptationSession()
+{
+  auto value = g_displayAdaptationSessionSequence.load(std::memory_order_relaxed);
+  while (value != std::numeric_limits<std::uint64_t>::max())
+  {
+    if (g_displayAdaptationSessionSequence.compare_exchange_weak(
+            value, value + 1, std::memory_order_relaxed))
+      return {value + 1};
+  }
+  return {};
+}
+
 bool RequestIdleOutputTransition(CRenderManager& renderManager)
 {
   auto* const winSystem = CServiceBroker::GetWinSystem();
@@ -176,6 +193,7 @@ struct CVideoPlayer::PlatformAuthorityInvalidationRegistration
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <ranges>
 #include <string_view>
 #include <utility>
@@ -1231,6 +1249,13 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options
 
   m_item = file;
   m_playerOptions = options;
+  const auto session = NextDisplayAdaptationSession();
+  if (session.IsValid())
+  {
+    m_displayAdaptationSession = session;
+    m_displayAdaptationContentRevision = 1;
+    PublishDisplayAdaptationEvidence(nullptr, true);
+  }
 
   m_processInfo->SetPlayTimes(0, 0, 0, 0);
   m_bAbortRequest = false;
@@ -1252,6 +1277,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options
         "return=0 preInitEntered=1 prepareEntered=see_render_manager_diagnostic "
         "createRendererAttempted=see_render_manager_diagnostic threadCreated=0",
         attempt);
+    PublishDisplayAdaptationEvidence(nullptr, false, true);
     return false;
   }
 
@@ -3643,6 +3669,8 @@ void CVideoPlayer::OnExit()
         else
           cb->OnPlayBackEnded();
       });
+
+  PublishDisplayAdaptationEvidence(nullptr, false, true);
 }
 
 void CVideoPlayer::HandleMessages()
@@ -3676,6 +3704,9 @@ void CVideoPlayer::HandleMessages()
 
       m_item = msg.GetItem();
       m_playerOptions = msg.GetOptions();
+      if (m_displayAdaptationContentRevision != std::numeric_limits<std::uint64_t>::max())
+        ++m_displayAdaptationContentRevision;
+      PublishDisplayAdaptationEvidence(nullptr, true);
 
       m_processInfo->SetPlayTimes(0, 0, 0, 0);
 
@@ -4286,11 +4317,54 @@ void CVideoPlayer::HandleMessages()
       if (std::static_pointer_cast<CDVDMsgGeneralSynchronize>(pMsg)->Wait(100ms, SYNCSOURCE_PLAYER))
         CLog::Log(LOGDEBUG, "CVideoPlayer - CDVDMsg::GENERAL_SYNCHRONIZE");
     }
+    else if (pMsg->IsType(CDVDMsg::PLAYER_DECODED_DISPLAY_ADAPTATION_EVIDENCE))
+    {
+      const auto& decoded =
+          std::static_pointer_cast<CDVDMsgType<DecodedDisplayAdaptationEvidence>>(pMsg)->m_value;
+      if (m_CurrentVideo.id >= 0 && decoded.content.IsValid() &&
+          decoded.content.session == m_displayAdaptationSession &&
+          decoded.content.contentRevision.value == m_displayAdaptationContentRevision &&
+          m_renderManager.IsDecodedDisplayAdaptationSourceCurrent(decoded.picture))
+      {
+        m_decodedDisplayAdaptationEvidence = decoded;
+        const auto& route = decoded.content.nativeColourRequirement;
+        CLog::Log(LOGDEBUG,
+                  "DISPLAY-ADAPTATION prospective session={} contentRevision={} "
+                  "epoch={} timeline={} route={} cadenceQualified={}",
+                  decoded.content.session.value, decoded.content.contentRevision.value,
+                  decoded.picture.epoch, decoded.picture.timelineGeneration,
+                  route.value ? static_cast<int>(*route.value) : -1,
+                  decoded.content.effectivePresentationCadence.IsQualified());
+        m_callback.OnPlaybackDisplayAdaptationEvidence(decoded.content, false, false);
+      }
+    }
     else if (pMsg->IsType(CDVDMsg::PLAYER_AVCHANGE))
     {
       CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
       CServiceBroker::GetDataCacheCore().SignalVideoInfoChange();
       CServiceBroker::GetDataCacheCore().SignalSubtitleInfoChange();
+      const auto presentation = m_renderManager.GetVideoPresentationInfo();
+      std::optional<KODI::WINDOWING::VideoScanType> decodedSourceScan;
+      std::optional<KODI::WINDOWING::VideoScanType> executionScan;
+      if (presentation.IsCurrent() && presentation.source.HasQualifiedScan())
+      {
+        using KODI::VIDEO::VideoSourceScanType;
+        if (presentation.source.scan.scan == VideoSourceScanType::PROGRESSIVE)
+          decodedSourceScan = KODI::WINDOWING::VideoScanType::PROGRESSIVE;
+        else if (presentation.source.scan.scan == VideoSourceScanType::INTERLACED)
+          decodedSourceScan = KODI::WINDOWING::VideoScanType::INTERLACED;
+        if (presentation.executionScanState.IsScanQualified())
+        {
+          if (presentation.executionScanState.scan == VideoSourceScanType::PROGRESSIVE)
+            executionScan = KODI::WINDOWING::VideoScanType::PROGRESSIVE;
+          else if (presentation.executionScanState.scan == VideoSourceScanType::INTERLACED)
+            executionScan = KODI::WINDOWING::VideoScanType::INTERLACED;
+        }
+      }
+      if (m_CurrentVideo.id >= 0)
+        PublishDisplayAdaptationEvidence(&m_CurrentVideo.hint, false, false, true,
+                                         decodedSourceScan, executionScan,
+                                         presentation.configuredPresentationCadence);
       IPlayerCallback* cb = &m_callback;
       m_outboundEvents->Submit([=]() { cb->OnAVChange(); });
     }
@@ -5108,6 +5182,11 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
 
 bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
 {
+  if (m_displayAdaptationContentRevision != std::numeric_limits<std::uint64_t>::max())
+    ++m_displayAdaptationContentRevision;
+  PublishDisplayAdaptationEvidence(
+      &hint, false, false, false,
+      hint.interlaced ? std::optional{KODI::WINDOWING::VideoScanType::INTERLACED} : std::nullopt);
   m_syncStartPtsWait.reset();
   m_CurrentVideo.starttimePending = false;
   if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
@@ -5172,9 +5251,13 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
                                                    (double)DVD_TIME_BASE * hint.fpsscale /
                                                    (hint.fpsrate * (hint.interlaced ? 2 : 1)));
 
-      RESOLUTION res = CResolutionUtils::ChooseBestResolution(
-          static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty());
-      CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
+      const auto backend = CServiceBroker::GetWinSystem()->GetPhysicalDisplayAdaptationBackendStatus();
+      if (!KODI::WINDOWING::UsesNativePlaybackDisplayAdaptation(backend))
+      {
+        RESOLUTION res = CResolutionUtils::ChooseBestResolution(
+            static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty());
+        CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
+      }
       m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
     }
   }
@@ -5183,6 +5266,9 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
   if (player == nullptr)
     return false;
 
+  hint.displayAdaptationContent = {
+      m_displayAdaptationSession,
+      KODI::WINDOWING::PlaybackContentRevision{m_displayAdaptationContentRevision}};
   if (m_CurrentVideo.id < 0 || m_CurrentVideo.hint != hint)
   {
     if (hint.codec == AV_CODEC_ID_MPEG2VIDEO || hint.codec == AV_CODEC_ID_H264)
@@ -5215,13 +5301,21 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
     m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_STARTING;
     m_CurrentVideo.packets = 0;
   }
-  else if (reset)
-    player->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_RESET), 0);
+  else
+  {
+    if (reset)
+      player->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_RESET), 0);
+    player->SendMessage(
+        std::make_shared<CDVDMsgType<KODI::WINDOWING::PlaybackDisplayContentIdentity>>(
+            CDVDMsg::VIDEO_DISPLAY_ADAPTATION_CONTEXT, hint.displayAdaptationContent), 0);
+  }
 
   m_HasVideo = true;
 
   static_cast<IDVDStreamPlayerVideo*>(player)->SendMessage(
       std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_REQUEST_STATE), 1);
+
+  PublishDisplayAdaptationEvidence(&hint, false, false, true);
 
   // open CC demuxer if video is mpeg2
   if ((hint.codec == AV_CODEC_ID_MPEG2VIDEO || hint.codec == AV_CODEC_ID_H264) && !m_pCCDemuxer)
@@ -5232,6 +5326,45 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
   }
 
   return true;
+}
+
+void CVideoPlayer::PublishDisplayAdaptationEvidence(
+    const CDVDStreamInfo* hint,
+    bool itemBoundary,
+    bool stopped,
+    bool configured,
+    std::optional<KODI::WINDOWING::VideoScanType> decodedScan,
+    std::optional<KODI::WINDOWING::VideoScanType> executionScan,
+    std::optional<KODI::WINDOWING::ExactPositiveRational> configuredPresentationCadence)
+{
+  if (!m_displayAdaptationSession.IsValid() || m_displayAdaptationContentRevision == 0)
+    return;
+
+  auto evidence = KODI::WINDOWING::MakePlaybackVideoContentEvidence(
+      m_displayAdaptationSession,
+      KODI::WINDOWING::PlaybackContentRevision{m_displayAdaptationContentRevision},
+      hint ? hint->width : 0, hint ? hint->height : 0, hint ? hint->fpsrate : 0,
+      hint ? hint->fpsscale : 0, hint && hint->vfr, hint && hint->stills, configured,
+      decodedScan, executionScan, configuredPresentationCadence);
+  if (itemBoundary || stopped ||
+      (m_decodedDisplayAdaptationEvidence &&
+       (m_decodedDisplayAdaptationEvidence->content.session != evidence.session ||
+        m_decodedDisplayAdaptationEvidence->content.contentRevision != evidence.contentRevision)))
+    m_decodedDisplayAdaptationEvidence.reset();
+  if (m_decodedDisplayAdaptationEvidence &&
+      m_renderManager.IsDecodedDisplayAdaptationSourceCurrent(
+          m_decodedDisplayAdaptationEvidence->picture))
+  {
+    const auto& decoded = m_decodedDisplayAdaptationEvidence->content;
+    if (KODI::WINDOWING::MergePlaybackNativeColourEvidence(evidence, decoded) &&
+        !evidence.effectivePresentationCadence.IsQualified() &&
+        decoded.effectivePresentationCadence.IsQualified())
+    {
+      evidence.effectivePresentationCadence = decoded.effectivePresentationCadence;
+      evidence.scanType = decoded.scanType;
+    }
+  }
+  m_callback.OnPlaybackDisplayAdaptationEvidence(std::move(evidence), itemBoundary, stopped);
 }
 
 bool CVideoPlayer::OpenSubtitleStream(const CDVDStreamInfo& hint)

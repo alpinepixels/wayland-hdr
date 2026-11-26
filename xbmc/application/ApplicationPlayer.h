@@ -8,19 +8,22 @@
 
 #pragma once
 
-#include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
-#include "cores/VideoPlayer/VideoPresentationInfo.h"
-
 #include "SeekHandler.h"
 #include "application/IApplicationComponent.h"
 #include "cores/IPlayer.h"
 #include "cores/MenuType.h"
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
+#include "cores/VideoPlayer/VideoSettingsPlaybackState.h"
 #include "playlists/PlayListTypes.h"
 #include "threads/CriticalSection.h"
 #include "threads/SystemClock.h"
+#include "windowing/DisplayAdaptation.h"
 
+#include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,7 +40,7 @@ struct TextCacheStruct_t;
 class CApplicationPlayer : public IApplicationComponent
 {
 public:
-  CApplicationPlayer() = default;
+  CApplicationPlayer();
 
   // player management
   void ClosePlayer();
@@ -55,6 +58,13 @@ public:
   void FrameAdvance(int frames);
 
   void FrameMove();
+  //! Shutdown-only progression on the application owner, followed by an exact drain assessment.
+  [[nodiscard]] KODI::WINDOWING::PlaybackDisplayShutdownAssessment
+  ProgressPlaybackDisplayAdaptationForShutdown();
+  //! Worker-safe value publication; selection and native intent publication run in FrameMove.
+  void PublishPlaybackDisplayAdaptationEvidence(
+      KODI::WINDOWING::PlaybackVideoContentEvidence evidence, bool itemBoundary, bool stopped);
+  void RequestPlaybackDisplayAdaptationEvaluation() noexcept;
   void Render(bool clear, uint32_t alpha = 255, bool gui = true);
   bool FlushRenderer(bool saveBuffers = true);
   bool FlushRenderer(const RenderFlushRequest& request);
@@ -222,6 +232,42 @@ public:
   bool IsTrayEmpty() const;
 
 private:
+  struct AdaptationMailboxEntry
+  {
+    KODI::WINDOWING::PlaybackVideoContentEvidence evidence;
+    bool itemBoundary{};
+    bool stopped{};
+  };
+  struct LatestPublishedAdaptationIdentity
+  {
+    KODI::WINDOWING::PlaybackSessionIdentity session;
+    KODI::WINDOWING::PlaybackContentRevision contentRevision;
+  };
+  struct TrackedAdaptationRequest
+  {
+    KODI::WINDOWING::PhysicalDisplayModeIntent intent;
+    KODI::WINDOWING::PlaybackSessionIdentity session;
+    KODI::WINDOWING::PlaybackSessionIdentity displaySession;
+    bool restorationRequired{};
+    std::optional<KODI::WINDOWING::PhysicalDisplayTransactionOutcomeKind> lastObservedOutcome;
+    KODI::WINDOWING::PlaybackEvidenceFact<KODI::WINDOWING::ExactPositiveRational> cadence;
+    bool initialRefreshOpportunityConsumed{};
+  };
+  struct PhysicalAuthorityKey
+  {
+    std::optional<KODI::WINDOWING::PhysicalOutputSurfaceAssociation> association;
+    std::optional<KODI::WINDOWING::PhysicalModeCatalogueIdentity> catalogue;
+    std::optional<KODI::WINDOWING::PhysicalDisplayObservationIdentity> observation;
+    std::optional<KODI::WINDOWING::PhysicalDisplayMode> mode;
+    std::optional<KODI::WINDOWING::BackendScopedDisplayIdentity> nativeMode;
+    KODI::WINDOWING::DisplayQualificationState state{
+        KODI::WINDOWING::DisplayQualificationState::UNKNOWN};
+    bool operator==(const PhysicalAuthorityKey&) const = default;
+  };
+  void ProgressPlaybackDisplayAdaptation();
+  void WithdrawUnsubmittedPlaybackIntent();
+  void WithdrawUnsubmittedRestorationIntent();
+
   std::shared_ptr<const IPlayer> GetInternal() const;
   std::shared_ptr<IPlayer> GetInternal();
   void CreatePlayer(const CPlayerCoreFactory &factory, const std::string &player, IPlayerCallback& callback);
@@ -246,4 +292,48 @@ private:
     std::string playerName;
     IPlayerCallback *callback = nullptr;
   } m_nextItem;
+
+  // The application-player component is the long-lived owner. Player and video workers publish
+  // only immutable value snapshots through this mailbox.
+  mutable std::mutex m_adaptationMailboxMutex;
+  std::optional<AdaptationMailboxEntry> m_adaptationMailbox;
+  LatestPublishedAdaptationIdentity m_latestPublishedAdaptationIdentity;
+  bool m_latestPublishedAdaptationStopped{};
+  std::atomic<bool> m_adaptationEvaluationRequested{false};
+  std::optional<KODI::WINDOWING::PlaybackVideoContentEvidence> m_adaptationEvidence;
+  KODI::WINDOWING::PlaybackSessionIdentity m_adaptationSession{};
+  KODI::WINDOWING::PlaybackContentRevision m_adaptationItemStartRevision{};
+  bool m_adaptationItemStartPending{};
+  bool m_adaptationPlaybackStopped{};
+  bool m_lastAdaptationPlaybackStopped{};
+  bool m_lastQueuedNextItem{};
+  bool m_lastRestorationObligation{};
+  KODI::WINDOWING::PlaybackDisplayRestorationDisposition m_lastRestorationDisposition{
+      KODI::WINDOWING::PlaybackDisplayRestorationDisposition::NOT_REQUIRED};
+  std::optional<KODI::WINDOWING::DisplayAdaptationPolicyRevision> m_lastAdaptationPolicyRevision;
+  std::optional<PhysicalAuthorityKey> m_lastAdaptationAuthority;
+  std::optional<KODI::WINDOWING::PhysicalDisplayAdaptationBackendStatus>
+      m_lastAdaptationBackendStatus;
+  std::optional<KODI::WINDOWING::PlaybackVideoContentEvidence> m_lastAdaptationEvidence;
+  bool m_lastItemStartPending{};
+  bool m_lastFullscreenVideo{};
+  bool m_lastFullscreenRoot{};
+  std::optional<KODI::WINDOWING::PhysicalDisplayModeSelectionDecision> m_lastAdaptationDecision;
+  std::optional<KODI::WINDOWING::PhysicalDisplayTransactionOutcome> m_lastReconciledOutcome;
+  std::optional<KODI::WINDOWING::DisplayModeRequestIdentity> m_pendingAdaptationRequest;
+  std::vector<TrackedAdaptationRequest> m_trackedAdaptationRequests;
+  std::uint64_t m_adaptationIssuerLifetime{};
+  std::uint64_t m_adaptationRequestSequence{};
+  std::uint64_t m_restorationIssuerLifetime{};
+  std::uint64_t m_restorationRequestSequence{};
+  KODI::WINDOWING::PlaybackSessionIdentity m_displaySessionIdentity{};
+  std::optional<KODI::WINDOWING::DisplayModeRequestIdentity> m_pendingRestorationRequest;
+  std::optional<KODI::WINDOWING::PhysicalDisplayModeObservation> m_originalPhysicalBaseline;
+  std::optional<KODI::WINDOWING::KodiVerifiedPhysicalDisplayMode> m_lastKodiVerifiedMode;
+  std::optional<KODI::WINDOWING::PlaybackDisplaySessionContract> m_displaySessionContract;
+  bool m_restorationObligation{};
+  bool m_hasKodiOwnedModeChange{};
+  bool m_externalOwnershipSuperseded{};
+  KODI::WINDOWING::PlaybackDisplayRestorationDisposition m_restorationDisposition{
+      KODI::WINDOWING::PlaybackDisplayRestorationDisposition::NOT_REQUIRED};
 };

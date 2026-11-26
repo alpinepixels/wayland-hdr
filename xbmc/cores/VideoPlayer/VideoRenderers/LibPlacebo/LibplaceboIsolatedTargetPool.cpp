@@ -89,9 +89,11 @@ IsolatedTargetReservation CLibplaceboIsolatedTargetPool::Reserve(
     const RendererSlotHandle& slot,
     const VideoPictureIdentity& presentation,
     RendererFieldRealizationIdentity field,
-    const TargetFactory& factory)
+    const TargetFactory& factory,
+    std::optional<PresentationTargetUseCorrelation> targetUse)
 {
-  if (!slot.IsValid() || !presentation.IsPresentationAdmissible() || !field.IsValid() || !factory)
+  if (!slot.IsValid() || !presentation.IsPresentationAdmissible() || !field.IsValid() || !factory ||
+      (targetUse && !targetUse->IsValid()))
     return {};
   auto entry = std::find_if(m_entries.begin(), m_entries.end(),
                             [](const Entry& value) { return value.state == State::FREE; });
@@ -128,6 +130,7 @@ IsolatedTargetReservation CLibplaceboIsolatedTargetPool::Reserve(
   entry->slot = slot;
   entry->presentation = presentation;
   entry->field = field;
+  entry->targetUse = targetUse;
   entry->work.reset();
   entry->presentationSubmitted = false;
   entry->releaseRequested = false;
@@ -140,7 +143,7 @@ IsolatedTargetReservation CLibplaceboIsolatedTargetPool::Reserve(
                        entry->slot, entry->presentation, entry->work, entry->targetIdentity,
                        entry->target.get());
   return {IsolatedTargetReservationStatus::ACCEPTED, entry->targetIdentity, entry->target.get(), slot,
-          presentation, field};
+          presentation, field, targetUse};
 }
 
 void CLibplaceboIsolatedTargetPool::MarkPresentationUse(const RendererWorkIdentity& work)
@@ -187,7 +190,8 @@ CLibplaceboIsolatedTargetPool::Entry* CLibplaceboIsolatedTargetPool::FindReserva
                                   entry.targetIdentity == reservation.targetIdentity &&
                                   entry.slot == reservation.slot &&
                                   SamePresentation(entry.presentation, reservation.presentation) &&
-                                  entry.field == reservation.field; });
+                                  entry.field == reservation.field &&
+                                  entry.targetUse == reservation.targetUse; });
   return it == m_entries.end() ? nullptr : &*it;
 }
 
@@ -280,6 +284,23 @@ void CLibplaceboIsolatedTargetPool::Cancel(const IsolatedTargetReservation& rese
   {
     const auto index = static_cast<uint64_t>(std::distance(m_entries.data(), entry));
     const auto previousState = entry->state;
+    if (entry->targetUse && entry->target &&
+        (entry->target->CurrentContent() || entry->target->BorrowCount() != 0 ||
+         entry->target->OutstandingUseCount() != 0))
+    {
+      // Cancellation is not physical completion. Retain the generation tag
+      // and, if native work was published, its exact resolver identity.
+      if (const auto& content = entry->target->CurrentContent();
+          content && content->identity.renderedWork.IsValid())
+        entry->work = content->identity.renderedWork;
+      entry->state = State::RELEASE_REQUESTED;
+      RecordPoolTransition(m_diagnosticIdentity, index,
+                           static_cast<uint16_t>(KODI::UTILS::FlightProducerTargetReason::RELEASE_REQUEST),
+                           static_cast<uint8_t>(previousState), static_cast<uint8_t>(entry->state),
+                           entry->slot, entry->presentation, entry->work, entry->targetIdentity,
+                           entry->target.get());
+      return;
+    }
     RecordPoolTransition(m_diagnosticIdentity, index,
                          static_cast<uint16_t>(KODI::UTILS::FlightProducerTargetReason::CANCEL),
                          static_cast<uint8_t>(previousState), static_cast<uint8_t>(State::FREE),
@@ -289,6 +310,7 @@ void CLibplaceboIsolatedTargetPool::Cancel(const IsolatedTargetReservation& rese
     entry->slot = {};
     entry->presentation = {};
     entry->field = {};
+    entry->targetUse.reset();
     entry->releaseRequested = false;
   }
 }
@@ -338,6 +360,46 @@ void CLibplaceboIsolatedTargetPool::RequestReleaseAll()
   }
 }
 
+void CLibplaceboIsolatedTargetPool::RequestReleaseForTarget(
+    const PresentationTargetUseCorrelation& target)
+{
+  for (std::size_t index = 0; index < m_entries.size(); ++index)
+  {
+    auto& entry = m_entries[index];
+    if (entry.state != State::FREE && entry.state != State::RELEASE_REQUESTED &&
+        entry.targetUse == target)
+    {
+      const auto previousState = entry.state;
+      entry.state = State::RELEASE_REQUESTED;
+      RecordPoolTransition(m_diagnosticIdentity, index,
+                           static_cast<uint16_t>(KODI::UTILS::FlightProducerTargetReason::RELEASE_REQUEST),
+                           static_cast<uint8_t>(previousState), static_cast<uint8_t>(entry.state),
+                           entry.slot, entry.presentation, entry.work, entry.targetIdentity,
+                           entry.target.get());
+    }
+  }
+}
+
+bool CLibplaceboIsolatedTargetPool::HasUnresolvedForTarget(
+    const PresentationTargetUseCorrelation& target) const
+{
+  return !target.IsValid() ||
+         std::any_of(m_entries.cbegin(), m_entries.cend(), [&target](const Entry& entry)
+         {
+           return entry.state != State::FREE && (!entry.targetUse || entry.targetUse == target);
+         });
+}
+
+bool CLibplaceboIsolatedTargetPool::MatchesTargetUse(
+    const RendererWorkIdentity& work, const PresentationTargetUseCorrelation& target) const
+{
+  return std::any_of(m_entries.cbegin(), m_entries.cend(), [&](const Entry& entry)
+  {
+    return (entry.state == State::CANDIDATE || entry.state == State::STABLE) &&
+           entry.work == work && entry.targetUse == target;
+  });
+}
+
 void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdentity& context)
 {
   for (std::size_t index = 0; index < m_entries.size(); ++index)
@@ -385,6 +447,7 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
     entry.slot = {};
     entry.presentation = {};
     entry.field = {};
+    entry.targetUse.reset();
     entry.work.reset();
     entry.presentationSubmitted = false;
     entry.releaseRequested = false;
@@ -413,7 +476,8 @@ std::optional<IsolatedTargetRepeatView> CLibplaceboIsolatedTargetPool::FindRepea
     const RendererSlotHandle& slot,
     const RenderFrameHandle& frame,
     const VideoPictureIdentity& presentation,
-    RendererFieldRealizationIdentity field) const
+    RendererFieldRealizationIdentity field,
+    std::optional<PresentationTargetUseCorrelation> targetUse) const
 {
   const auto it = std::find_if(
       m_entries.cbegin(), m_entries.cend(),
@@ -422,7 +486,7 @@ std::optional<IsolatedTargetRepeatView> CLibplaceboIsolatedTargetPool::FindRepea
         if ((entry.state != State::CANDIDATE && entry.state != State::STABLE) ||
             entry.releaseRequested || entry.slot != slot ||
             !SamePresentation(entry.presentation, presentation) ||
-            entry.field != field || !entry.work || !entry.target ||
+            entry.field != field || entry.targetUse != targetUse || !entry.work || !entry.target ||
             !entry.target->CurrentContent())
         {
           return false;
@@ -499,5 +563,170 @@ CLibplaceboIsolatedTargetPool::ObserveRealizations(
                                       entry.state != State::RELEASE_REQUESTED});
   }
   return observations;
+}
+namespace
+{
+PresentationTargetUseCorrelation Correlation(const PresentationTargetRealizationBinding& binding)
+{
+  return {binding.targetGeneration, binding.targetIdentity};
+}
+
+bool MatchesRole(const std::optional<PresentationTargetInstance>& role,
+                 const PresentationTargetUseCorrelation& target)
+{
+  return role && role->generation == target.targetGeneration &&
+         role->identity == target.targetIdentity;
+}
+
+bool IsLiveRole(const PresentationTargetCoordinatorSnapshot& roles,
+                const PresentationTargetUseCorrelation& target)
+{
+  return MatchesRole(roles.active, target) || MatchesRole(roles.preparing, target) ||
+         MatchesRole(roles.retiring, target);
+}
+} // namespace
+
+void CStandalonePresentationRealizations::Bind(
+    const PresentationTargetRealizationBinding& binding,
+    const PresentationTargetCoordinatorSnapshot& roles)
+{
+  const auto target = Correlation(binding);
+  if (!binding.IsStructurallyValid() ||
+      (!MatchesRole(roles.active, target) && !MatchesRole(roles.preparing, target)))
+    return;
+
+  std::lock_guard lock(m_mutex);
+  // A cancelled PREPARING target has never admitted native work. A formerly
+  // admitted target can disappear only after its exact completion witness.
+  std::erase_if(m_entries, [&](const Entry& entry)
+  {
+    return !IsLiveRole(roles, Correlation(entry.binding)) &&
+           (!entry.admitted || entry.complete);
+  });
+  auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
+                         { return Correlation(entry.binding) == target; });
+  if (it == m_entries.end())
+  {
+    m_entries.push_back({binding});
+  }
+  else
+  {
+    if (it->requested)
+      return; // An exact retired generation cannot be reopened.
+    // The seed is a readiness descriptor, not a per-frame execution target.
+    // Physical extent replacement drains the old pool before changing it.
+    it->binding = binding;
+  }
+  m_current = target;
+}
+
+std::optional<PresentationTargetRealizationBinding> CStandalonePresentationRealizations::Current() const
+{
+  std::lock_guard lock(m_mutex);
+  const auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
+                              { return m_current == Correlation(entry.binding); });
+  if (it == m_entries.end())
+    return std::nullopt;
+  return it->binding;
+}
+
+bool CStandalonePresentationRealizations::Admit(
+    const PresentationTargetUseCorrelation& target,
+    const PresentationTargetCoordinatorSnapshot& roles)
+{
+  if (!MatchesRole(roles.active, target) || !roles.active->AdmitsNewUse())
+    return false;
+  std::lock_guard lock(m_mutex);
+  if (!target.IsValid() || m_current != target)
+    return false;
+  const auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
+                              { return Correlation(entry.binding) == target; });
+  if (it == m_entries.end() || it->requested)
+    return false;
+  it->admitted = true;
+  return true;
+}
+
+bool CStandalonePresentationRealizations::IsOpen(const PresentationTargetUseCorrelation& target) const
+{
+  std::lock_guard lock(m_mutex);
+  return m_current == target && std::any_of(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
+  { return Correlation(entry.binding) == target && !entry.requested; });
+}
+
+PresentationTargetRealizationRetirementRequestResult CStandalonePresentationRealizations::Request(
+    const PresentationTargetUseCorrelation& target,
+    const PresentationTargetCoordinatorSnapshot& roles)
+{
+  using Result = PresentationTargetRealizationRetirementRequestResult;
+  if (!target.IsValid())
+    return Result::INVALID_REQUEST;
+  if ((!MatchesRole(roles.retiring, target) ||
+       roles.retiring->useAdmission != PresentationTargetUseAdmission::CLOSED) &&
+      !MatchesRole(roles.terminal, target))
+    return Result::STALE_TARGET;
+  std::lock_guard lock(m_mutex);
+  const auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
+                              { return Correlation(entry.binding) == target; });
+  if (it == m_entries.end())
+    return Result::STALE_TARGET;
+  if (it->requested)
+    return Result::ALREADY_REQUESTED;
+  it->requested = true;
+  // Preparation publishes seed facts but is forbidden from issuing GPU work.
+  it->complete = !it->admitted;
+  return Result::REQUESTED;
+}
+
+std::vector<PresentationTargetUseCorrelation> CStandalonePresentationRealizations::Pending() const
+{
+  std::lock_guard lock(m_mutex);
+  std::vector<PresentationTargetUseCorrelation> pending;
+  for (const auto& entry : m_entries)
+    if (entry.requested && !entry.complete)
+      pending.push_back(Correlation(entry.binding));
+  return pending;
+}
+
+void CStandalonePresentationRealizations::ObserveDrained(
+    const PresentationTargetUseCorrelation& target, const CLibplaceboIsolatedTargetPool& pool)
+{
+  if (pool.HasUnresolvedForTarget(target))
+    return;
+  std::lock_guard lock(m_mutex);
+  for (auto& entry : m_entries)
+    if (Correlation(entry.binding) == target && entry.requested)
+      entry.complete = true;
+}
+
+PresentationTargetRealizationRetirementObservation CStandalonePresentationRealizations::Observe(
+    const PresentationTargetUseCorrelation& target) const
+{
+  std::lock_guard lock(m_mutex);
+  PresentationTargetRealizationRetirementObservation result{target.targetGeneration,
+                                                             target.targetIdentity, {}};
+  const auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
+                              { return Correlation(entry.binding) == target; });
+  if (it != m_entries.end())
+  {
+    const auto lifecycle = it->complete ? PresentationTargetRealizationLifecycle::TERMINAL
+                          : it->requested ? PresentationTargetRealizationLifecycle::RETIRING
+                                          : PresentationTargetRealizationLifecycle::READY;
+    result.realizations.push_back({it->binding, lifecycle, false});
+  }
+  return result;
+}
+
+std::vector<PresentationTargetRealizationBinding> CStandalonePresentationRealizations::Bindings(
+    const PresentationTargetCoordinatorSnapshot& roles) const
+{
+  std::lock_guard lock(m_mutex);
+  std::vector<PresentationTargetRealizationBinding> result;
+  for (const auto& entry : m_entries)
+  {
+    if (IsLiveRole(roles, Correlation(entry.binding)) || (entry.admitted && !entry.complete))
+      result.push_back(entry.binding);
+  }
+  return result;
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

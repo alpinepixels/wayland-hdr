@@ -386,6 +386,7 @@ protected:
   CDVDMessageQueue m_messageQueue;
   CDVDMessageQueue& m_messageParent;
   CDVDStreamInfo m_hints;
+  std::optional<DecodedDisplayAdaptationEvidence> m_lastDecodedAdaptationEvidence;
   std::unique_ptr<CDVDVideoCodec> m_pVideoCodec;
   CPtsTracker m_ptsTracker;
   CDroppingStats m_droppingStats;

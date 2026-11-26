@@ -163,6 +163,53 @@ public:
     return std::nullopt;
   }
 
+  //! Legacy backends report unsupported and retain their existing synchronous resolution path.
+  //! A supported-but-unavailable backend must not be mistaken for an unsupported one.
+  [[nodiscard]] virtual KODI::WINDOWING::PhysicalDisplayAdaptationBackendStatus
+  GetPhysicalDisplayAdaptationBackendStatus() const
+  {
+    return {};
+  }
+
+  [[nodiscard]] virtual KODI::WINDOWING::PhysicalDisplayIntentPublicationResult
+  PublishPlaybackDisplayModeIntent(KODI::WINDOWING::PhysicalDisplayModeIntent intent)
+  {
+    static_cast<void>(intent);
+    return KODI::WINDOWING::PhysicalDisplayIntentPublicationResult::UNSUPPORTED;
+  }
+
+  [[nodiscard]] virtual KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult
+  WithdrawPlaybackDisplayModeIntent(
+      const KODI::WINDOWING::DisplayModeRequestIdentity& identity)
+  {
+    static_cast<void>(identity);
+    return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::UNSUPPORTED;
+  }
+
+  //! Worker-published playback context revokes only unsubmitted playback intents. This copies
+  //! immutable identity facts into the backend owner; it does not perform platform operations.
+  virtual void PublishPlaybackDisplayModeAuthorization(
+      KODI::WINDOWING::PlaybackDisplayModeAuthorization authorization)
+  {
+    static_cast<void>(authorization);
+  }
+
+  [[nodiscard]] virtual std::optional<KODI::WINDOWING::PhysicalDisplayTransactionOutcome>
+  GetPlaybackDisplayModeOutcome(
+      const KODI::WINDOWING::DisplayModeRequestIdentity& identity) const
+  {
+    static_cast<void>(identity);
+    return std::nullopt;
+  }
+
+  [[nodiscard]] virtual std::optional<KODI::WINDOWING::PhysicalDisplayTransactionOutcome>
+  ConsumePlaybackDisplayModeOutcome(
+      const KODI::WINDOWING::DisplayModeRequestIdentity& identity)
+  {
+    static_cast<void>(identity);
+    return std::nullopt;
+  }
+
   //! Called on the application owner thread after asynchronous output preparation becomes READY.
   //! Backends without owner-thread output progression intentionally do nothing.
   virtual void OnOutputPreparationReady() noexcept {}
@@ -324,6 +371,15 @@ public:
   //! True when a platform/runtime transaction, rather than RenderManager post-render, commits
   //! physical presentation-target role changes. This is backend-neutral: it carries no WSI data.
   [[nodiscard]] virtual bool UsesPlatformPresentationActivation() const noexcept { return false; }
+  // A compatibility platform may preserve a valid GUI drawable across video
+  // detach without owning native Vulkan-style presentation activation.
+  [[nodiscard]] virtual bool PreservesPresentationTargetOnVideoDetach() const noexcept
+  {
+    return false;
+  }
+  //! Application-owner progress for GUI-only or fully detached retiring targets.
+  //! Never terminalizes a registered live renderer without exact transferred proof.
+  void ProgressDetachedPresentationTargetRetirement();
 
   virtual const std::string GetName() { return "platform default"; }
 
@@ -402,7 +458,12 @@ public:
   //! creation. Implementations must publish no partial context on failure.
   virtual bool PrepareVideoRenderer(CRenderManager& renderManager)
   {
-    static_cast<void>(renderManager);
+    if (PreservesPresentationTargetOnVideoDetach())
+    {
+      if (m_compatibilityVideoParticipant && m_compatibilityVideoParticipant != &renderManager)
+        return false;
+      m_compatibilityVideoParticipant = &renderManager;
+    }
     return true;
   }
   enum class InitialVideoPlaybackReadiness
@@ -697,7 +758,11 @@ public:
   //! Revoke an exact non-owning RenderManager publication at its terminal
   //! ownership boundary. Window systems that do not retain RenderManager
   //! state need no special handling.
-  virtual void DetachVideoRenderManager(CRenderManager& renderManager) {}
+  virtual void DetachVideoRenderManager(CRenderManager& renderManager)
+  {
+    if (m_compatibilityVideoParticipant == &renderManager)
+      m_compatibilityVideoParticipant = nullptr;
+  }
 
   // A backend may retain an application-control presentation surface while a
   // qualified video-output transaction is terminally rejected. This query
@@ -721,6 +786,9 @@ public:
   virtual KODI::VIDEO::ColorOutputSignalSubmissionStatus SetColorOutputSignal(
       const KODI::VIDEO::VideoOutputColorState& output);
   virtual bool IsHDRDisplay() { return false; }
+  //! Modern compositor-managed surface output is qualified independently of permission
+  //! to change the physical display HDR mode. Legacy backends retain their own switch.
+  [[nodiscard]] virtual bool UsesCompositorManagedHdrOutput() const noexcept { return false; }
   //! True only when this selected backend has a qualified HDR/PQ GUI output route.
   [[nodiscard]] virtual bool SupportsHDRGuiOutput() { return false; }
   //! Tri-state form used during startup: missing authoritative facts are not unsupported.
@@ -848,7 +916,8 @@ public:
   }
 
   /*!
-   * \brief Return true when HDR display is available and enabled in settings
+   * \brief Return the automatic HDR switching preference (legacy display switch on
+   * compatibility backends). This is not presentation authority on compositor-managed backends.
    *
    */
   bool IsHDRDisplaySettingEnabled();
@@ -891,6 +960,8 @@ public:
   virtual bool HasContext() { return false; }
 
 protected:
+  // Process-thread admission/detachment token, never dereferenced.
+  CRenderManager* m_compatibilityVideoParticipant{};
   std::shared_ptr<KODI::VIDEO::SystemNeutralOutputCompletionLedger>
       m_systemNeutralOutputCompletionLedger;
 

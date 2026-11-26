@@ -9,6 +9,7 @@
 #pragma once
 
 #include "VideoSettings.h"
+#include "windowing/DisplayAdaptation.h"
 
 #include <stdint.h>
 
@@ -35,4 +36,14 @@ public:
   virtual void OnAVStarted(const CFileItem& file) {}
   virtual void RequestVideoSettings(const CFileItem& fileItem) {}
   virtual void StoreVideoSettings(const CFileItem& fileItem, const CVideoSettings& vs) {}
+  //! Thread-safe value notification. The application owner performs all policy and native work.
+  virtual void OnPlaybackDisplayAdaptationEvidence(
+      KODI::WINDOWING::PlaybackVideoContentEvidence evidence,
+      bool itemBoundary,
+      bool stopped)
+  {
+    static_cast<void>(evidence);
+    static_cast<void>(itemBoundary);
+    static_cast<void>(stopped);
+  }
 };

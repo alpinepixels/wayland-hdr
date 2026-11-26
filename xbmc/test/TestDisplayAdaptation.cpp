@@ -133,7 +133,7 @@ PhysicalDisplayModeIntent AdaptationIntent(const PhysicalOutputSurfaceAssociatio
           target,
           kNow + std::chrono::seconds{5},
           PlaybackContentRevision{4},
-          DisplayAdaptationPolicyRevision{6}};
+          DisplayAdaptationPolicyRevision{6}, {}, std::nullopt};
 }
 
 PhysicalDisplayTransactionIdentity Transaction(DisplayModeRequestIdentity request)
@@ -440,6 +440,70 @@ TEST(TestDisplayAdaptation, DuplicateWhitelistRetainsExactCurrentNativeIdentity)
   const auto intent = AdaptationIntent(association, *decision.selectedMode);
   EXPECT_EQ(intent.target.nativeModeIdentity.value, "13");
   EXPECT_TRUE(intent.IsQualifiedBy(snapshot, kNow, kMaxAge));
+}
+
+TEST(TestDisplayAdaptation, UnrestrictedDuplicateNativeModesRequireCurrentOrUniquePreferredIdentity)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional");
+  const auto first = Mode(association, 8, 3840, 2160, 60000, "opaque-12");
+  const auto second = Mode(association, 8, 3840, 2160, 60000, "opaque-13");
+  auto snapshot =
+      SnapshotWithModes(association, {current, first, second}, 143976, "current-fractional");
+  auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(60), Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::DEFER);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::AMBIGUOUS_NATIVE_MODE_IDENTITY);
+
+  snapshot.inventory.modes[1].mode.preferred = true;
+  decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(60), Policy(), kNow);
+  ASSERT_EQ(decision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+  ASSERT_TRUE(decision.selectedMode);
+  EXPECT_EQ(decision.selectedMode->nativeModeIdentity.value, "opaque-12");
+}
+
+TEST(TestDisplayAdaptation, AdvancedOverrideCannotSelectAmbiguousOpaqueNativeIdentity)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional");
+  const auto first = Mode(association, 8, 3840, 2160, 60000, "opaque-12");
+  const auto second = Mode(association, 8, 3840, 2160, 60000, "opaque-13");
+  const auto snapshot =
+      SnapshotWithModes(association, {current, first, second}, 143976, "current-fractional");
+  auto policy = Policy();
+  policy.advancedOverrides.push_back({24.0f, 26.0f, 59.0f, 61.0f, false});
+  auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(25), policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::DEFER);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::AMBIGUOUS_NATIVE_MODE_IDENTITY);
+
+  policy.advancedOverrides.front().fallback = true;
+  policy.advancedOverrides.front().frameRateMinimum = 0.0f;
+  policy.advancedOverrides.front().frameRateMaximum = 0.0f;
+  decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(25), policy, kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::DEFER);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::AMBIGUOUS_NATIVE_MODE_IDENTITY);
+}
+
+TEST(TestDisplayAdaptation, ResolvedWhitelistDeduplicatesDifferentStringsWithSameNumericalKey)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 143976, "current-fractional");
+  const auto permitted = Mode(association, 8, 3840, 2160, 60000, "native-60");
+  const auto snapshot =
+      SnapshotWithModes(association, {current, permitted}, 143976, "current-fractional");
+  auto canonical = FormatLegacyPhysicalModeValue(permitted.mode);
+  ASSERT_TRUE(canonical);
+  auto roundedEquivalent = *canonical;
+  roundedEquivalent.replace(14, 5, "00049");
+  ASSERT_NE(roundedEquivalent, *canonical);
+
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*canonical, roundedEquivalent};
+  const auto policy = BuildDisplayAdaptationPolicy(settings, {6}, snapshot);
+  ASSERT_TRUE(policy);
+  ASSERT_TRUE(policy->IsValid());
+  ASSERT_EQ(policy->explicitWhitelistModeGroups.size(), 1u);
+  EXPECT_EQ(policy->unresolvedWhitelistEntryCount, 0u);
+  EXPECT_EQ(settings.resolutionWhitelist.size(), 2u);
 }
 
 TEST(TestDisplayAdaptation, AmbiguousNoncurrentWhitelistIdentityDefersSelection)
@@ -837,6 +901,23 @@ TEST(TestDisplayAdaptation, UnqualifiedContentAndStalePhysicalAuthorityDeferSele
   EXPECT_EQ(decision.reason, DisplayModeSelectionReason::INSUFFICIENT_PHYSICAL_DISPLAY_AUTHORITY);
 }
 
+TEST(TestDisplayAdaptation, EventQualifiedCurrentModeDoesNotExpireWithoutInvalidatingEvent)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 120000, "current-120");
+  auto snapshot = SnapshotWithModes(association, {current}, 120000, "current-120");
+  snapshot.currentObservation->observedAt = kNow - std::chrono::hours{48};
+  EXPECT_FALSE(snapshot.HasFreshCurrentMode(kNow, kMaxAge));
+  EXPECT_TRUE(snapshot.HasQualifiedCurrentMode());
+  EXPECT_TRUE(snapshot.CanRequestMode(kNow, kMaxAge));
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24), Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+
+  snapshot.currentObservation->state = DisplayQualificationState::STALE;
+  EXPECT_FALSE(snapshot.HasQualifiedCurrentMode());
+  EXPECT_FALSE(snapshot.CanRequestMode(kNow, kMaxAge));
+}
+
 TEST(TestDisplayAdaptation, SelectionIsIndependentOfInventoryEnumerationOrder)
 {
   const auto association = Association();
@@ -1040,6 +1121,267 @@ TEST(TestDisplayAdaptation, SessionProgressCannotReplaceOriginalPhysicalBaseline
   EXPECT_FALSE(session->WithProgress(progress));
 }
 
+TEST(TestDisplayAdaptation, ShutdownWithoutDisplayAdaptationObligationCompletes)
+{
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, false, PlaybackDisplayRestorationDisposition::NOT_REQUIRED),
+            PlaybackDisplayShutdownProgress::COMPLETE);
+}
+
+TEST(TestDisplayAdaptation, ShutdownWaitsForPlaybackStopAndAcceptedRequests)
+{
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                true, false, true,
+                PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_PLAYBACK_STOP);
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, true, false,
+                PlaybackDisplayRestorationDisposition::NOT_REQUIRED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, PhysicalVerificationDoesNotReplaceNativeConfigurationRelease)
+{
+  // A physically verified result can still have an owned native configuration. The shutdown
+  // assessment receives that owner state as outstanding work and must keep the owner alive.
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, true, true,
+                PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, ResolvedAdaptationWaitsForRestorationRequest)
+{
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, true,
+                PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_RESTORATION);
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, true,
+                PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_RESTORATION);
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, true, true,
+                PlaybackDisplayRestorationDisposition::RESTORATION_REQUESTED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, ShutdownCompletesOnlyAfterRestorationIsReleased)
+{
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, false,
+                PlaybackDisplayRestorationDisposition::RESTORATION_VERIFIED_AND_RELEASED),
+            PlaybackDisplayShutdownProgress::COMPLETE);
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, false, false,
+                PlaybackDisplayRestorationDisposition::ALREADY_AT_ORIGINAL_MODE),
+            PlaybackDisplayShutdownProgress::COMPLETE);
+}
+
+TEST(TestDisplayAdaptation, ShutdownReportsTerminalUnrestorableAuthorityExplicitly)
+{
+  for (const auto disposition : {PlaybackDisplayRestorationDisposition::OUTPUT_REMOVED,
+                                 PlaybackDisplayRestorationDisposition::OUTPUT_IDENTITY_MISMATCH,
+                                 PlaybackDisplayRestorationDisposition::ORIGINAL_MODE_UNAVAILABLE,
+                                 PlaybackDisplayRestorationDisposition::EXTERNAL_OWNERSHIP_SUPERSEDED})
+  {
+    EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(false, false, true, disposition),
+              PlaybackDisplayShutdownProgress::TERMINAL_UNRESTORABLE);
+  }
+
+  // Authority loss does not make a still-owned or unresolved native transaction terminal.
+  EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(
+                false, true, true,
+                PlaybackDisplayRestorationDisposition::OUTPUT_REMOVED),
+            PlaybackDisplayShutdownProgress::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, RestorationRequalifiesOnlyOriginalNativeModeOnSamePhysicalDisplay)
+{
+  const auto originalAssociation = Association(2, 5);
+  const auto original = Observation(originalAssociation, 143976, 21, "native-original");
+
+  auto reboundAssociation = originalAssociation;
+  reboundAssociation.output.backendOutputIdentity = {"test-backend", "rebound-output"};
+  reboundAssociation.output.outputLifetime = 7;
+  reboundAssociation.presentationSurfaceIdentity = {"test-backend", "rebound-surface"};
+  reboundAssociation.associationGeneration = 9;
+  const auto reboundMode = Mode(reboundAssociation, 12, 3840, 2160, 143976, "native-original");
+  const auto adjustedMode =
+      Mode(reboundAssociation, 12, 3840, 2160, 120000, "native-adjusted", true);
+  const QualifiedPhysicalDisplaySnapshot reboundSnapshot{
+      Inventory(reboundAssociation, {reboundMode, adjustedMode}, 12),
+      Observation(reboundAssociation, 120000, 30, "native-adjusted"), Capabilities()};
+
+  const KodiVerifiedPhysicalDisplayMode lastOwnedMode{
+      {44},
+      adjustedMode,
+      Transaction({7, 12}),
+      Observation(reboundAssociation, 120000, 30, "native-adjusted")};
+  const auto qualified =
+      AssessPlaybackDisplayRestoration(original, lastOwnedMode, reboundSnapshot, true, false);
+  ASSERT_TRUE(qualified.target);
+  EXPECT_EQ(qualified.disposition, PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED);
+  EXPECT_EQ(qualified.target->nativeModeIdentity.value, "native-original");
+  EXPECT_EQ(qualified.target->association, reboundAssociation);
+
+  const PhysicalDisplayModeIntent restoration{
+      {19, 1},
+      DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION,
+      DisplayModeRequestPurpose::PLAYBACK_RESTORATION,
+      PlaybackSessionIdentity{44},
+      reboundAssociation,
+      *qualified.target,
+      kNow + std::chrono::seconds{5},
+      std::nullopt,
+      DisplayAdaptationPolicyRevision{6}, {}, std::nullopt};
+  EXPECT_TRUE(restoration.IsValid());
+  EXPECT_TRUE(restoration.IsQualifiedBy(reboundSnapshot, kNow, kMaxAge));
+}
+
+TEST(TestDisplayAdaptation, RestorationRejectsNumericalAliasForMissingOriginalNativeIdentity)
+{
+  const auto originalAssociation = Association(2, 5);
+  const auto original = Observation(originalAssociation, 143976, 21, "native-original");
+  const auto currentAssociation = Association(2, 8);
+  const auto numericalAlias = Mode(currentAssociation, 11, 3840, 2160, 143976, "native-alias");
+  const auto adjustedMode =
+      Mode(currentAssociation, 11, 3840, 2160, 120000, "native-adjusted", true);
+  const QualifiedPhysicalDisplaySnapshot snapshot{
+      Inventory(currentAssociation, {numericalAlias, adjustedMode}, 11),
+      Observation(currentAssociation, 120000, 30, "native-adjusted"), Capabilities()};
+
+  const KodiVerifiedPhysicalDisplayMode lastOwnedMode{
+      {44},
+      adjustedMode,
+      Transaction({7, 12}),
+      Observation(currentAssociation, 120000, 30, "native-adjusted")};
+  const auto result =
+      AssessPlaybackDisplayRestoration(original, lastOwnedMode, snapshot, true, false);
+  EXPECT_FALSE(result.target);
+  EXPECT_EQ(result.disposition, PlaybackDisplayRestorationDisposition::ORIGINAL_MODE_UNAVAILABLE);
+}
+
+TEST(TestDisplayAdaptation, RestorationDoesNotRedirectToAnotherPhysicalOutput)
+{
+  const auto originalAssociation = Association(2, 5);
+  const auto original = Observation(originalAssociation);
+  auto unrelatedAssociation = Association(3, 8);
+  unrelatedAssociation.output.stablePhysicalIdentity =
+      BackendScopedDisplayIdentity{"edid-provider", "other-panel"};
+  const auto unrelatedMode = Mode(unrelatedAssociation, 11);
+  const QualifiedPhysicalDisplaySnapshot snapshot{
+      Inventory(unrelatedAssociation, {unrelatedMode}, 11), Observation(unrelatedAssociation),
+      Capabilities()};
+
+  const auto result =
+      AssessPlaybackDisplayRestoration(original, std::nullopt, snapshot, true, false);
+  EXPECT_FALSE(result.target);
+  EXPECT_EQ(result.disposition, PlaybackDisplayRestorationDisposition::OUTPUT_IDENTITY_MISMATCH);
+}
+
+TEST(TestDisplayAdaptation, RestorationWaitsForCurrentNativeAuthority)
+{
+  const auto association = Association();
+  const auto original = Observation(association);
+  auto unavailableCapabilities = Capabilities();
+  unavailableCapabilities.nativeModeSubmission = false;
+  const auto adjustedMode = Mode(association, 8, 3840, 2160, 120000, "native-adjusted", true);
+  auto snapshot = SnapshotWithModes(association, {Mode(association), adjustedMode}, 120000,
+                                    "native-adjusted", 8, unavailableCapabilities);
+  const KodiVerifiedPhysicalDisplayMode lastOwnedMode{
+      {9},
+      adjustedMode,
+      Transaction({7, 12}),
+      Observation(association, 120000, 22, "native-adjusted")};
+  const auto result =
+      AssessPlaybackDisplayRestoration(original, lastOwnedMode, snapshot, true, false);
+  EXPECT_FALSE(result.target);
+  EXPECT_EQ(result.disposition,
+            PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+}
+
+TEST(TestDisplayAdaptation, RestorationAssessmentRetainsEveryNonterminalDisposition)
+{
+  const auto association = Association();
+  const auto original = Observation(association, 143976, 21, "native-mode-23");
+  const auto adjusted = Mode(association, 8, 3840, 2160, 120000, "native-adjusted", true);
+  const auto adjustedSnapshot =
+      SnapshotWithModes(association, {Mode(association), adjusted}, 120000, "native-adjusted");
+  const KodiVerifiedPhysicalDisplayMode owned{
+      {9}, adjusted, Transaction({7, 12}), Observation(association, 120000, 22, "native-adjusted")};
+
+  auto assessment = AssessPlaybackDisplayRestoration(original, owned, adjustedSnapshot, true, true);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::WAITING_FOR_NATIVE_RESOLUTION);
+  EXPECT_FALSE(assessment.target);
+
+  assessment = AssessPlaybackDisplayRestoration(original, owned, std::nullopt, false, false);
+  EXPECT_EQ(assessment.disposition, PlaybackDisplayRestorationDisposition::OUTPUT_REMOVED);
+  assessment = AssessPlaybackDisplayRestoration(original, owned, std::nullopt, true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+  auto invalidSnapshot = adjustedSnapshot;
+  invalidSnapshot.currentObservation.reset();
+  assessment = AssessPlaybackDisplayRestoration(original, owned, invalidSnapshot, true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+  assessment = AssessPlaybackDisplayRestoration(std::nullopt, owned, adjustedSnapshot, true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::ORIGINAL_MODE_UNAVAILABLE);
+
+  const auto externallyChanged = SnapshotWithModes(
+      association,
+      {Mode(association), Mode(association, 8, 3840, 2160, 90000, "external-mode", true)}, 90000,
+      "external-mode");
+  assessment = AssessPlaybackDisplayRestoration(original, owned, externallyChanged, true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::EXTERNAL_OWNERSHIP_SUPERSEDED);
+
+  assessment = AssessPlaybackDisplayRestoration(original, owned, QualifiedSnapshot(association),
+                                                true, false);
+  EXPECT_EQ(assessment.disposition,
+            PlaybackDisplayRestorationDisposition::ALREADY_AT_ORIGINAL_MODE);
+  EXPECT_FALSE(assessment.target);
+}
+
+TEST(TestDisplayAdaptation, RestorationSettingsAndPlaylistLifecycleGateAreExact)
+{
+  EXPECT_FALSE(RequiresPlaybackModeRestoration(DisplayRefreshAdjustmentMode::OFF));
+  EXPECT_FALSE(RequiresPlaybackModeRestoration(DisplayRefreshAdjustmentMode::ON_START));
+  EXPECT_TRUE(RequiresPlaybackModeRestoration(DisplayRefreshAdjustmentMode::ON_START_STOP));
+  EXPECT_TRUE(RequiresPlaybackModeRestoration(DisplayRefreshAdjustmentMode::ALWAYS));
+
+  EXPECT_FALSE(ShouldBeginPlaybackModeRestoration(false, false, true));
+  EXPECT_FALSE(ShouldBeginPlaybackModeRestoration(true, true, true));
+  EXPECT_FALSE(ShouldBeginPlaybackModeRestoration(true, false, false));
+  EXPECT_TRUE(ShouldBeginPlaybackModeRestoration(true, false, true));
+}
+
+TEST(TestDisplayAdaptation, DisplaySessionIdentitySurvivesPerItemRequestProgress)
+{
+  const auto association = Association();
+  const auto original = Observation(association);
+  const PlaybackSessionIdentity displaySession{52};
+  const PlaybackSessionIdentity itemSession{9};
+  auto session =
+      PlaybackDisplaySessionContract::Begin(displaySession, original, {4}, kNow, kMaxAge);
+  ASSERT_TRUE(session);
+
+  PlaybackDisplaySessionProgress progress;
+  progress.contentRevision = {8};
+  progress.pendingRequest = PlaybackSessionRequestIdentity{displaySession, {7, 14}};
+  progress.restorationObligation = true;
+  progress.restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUIRED;
+  const auto updated = session->WithProgress(progress);
+  ASSERT_TRUE(updated);
+  EXPECT_EQ(updated->Session(), displaySession);
+  EXPECT_NE(updated->Session(), itemSession);
+  EXPECT_EQ(updated->OriginalPhysicalState(), original);
+  EXPECT_EQ(updated->Progress().pendingRequest->session, displaySession);
+  EXPECT_TRUE(updated->Progress().restorationObligation);
+}
+
 TEST(TestDisplayAdaptation, SessionProgressRequiresSamePhysicalDisplayAcrossSurfaceRebind)
 {
   const auto originalAssociation = Association();
@@ -1100,4 +1442,969 @@ TEST(TestDisplayAdaptation, SessionCannotCaptureAnUnqualifiedOrStaleBaseline)
   missingNativeModeIdentity.currentNativeModeIdentity.reset();
   EXPECT_FALSE(
       PlaybackDisplaySessionContract::Begin({9}, missingNativeModeIdentity, {4}, kNow, kMaxAge));
+}
+
+TEST(TestDisplayAdaptation,
+     PlaybackEvidenceKeepsHintsProvisionalAndRequiresDecodedProgressiveCadence)
+{
+  auto hint =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, false, false, false);
+  ASSERT_TRUE(hint.IsValid());
+  EXPECT_TRUE(hint.dimensions.IsProvisional());
+  EXPECT_TRUE(hint.frameRate.IsProvisional());
+  EXPECT_FALSE(hint.effectivePresentationCadence.IsQualified());
+  EXPECT_EQ(SelectQualifiedPhysicalDisplayMode(QualifiedSnapshot(Association()), hint, Policy(),
+                                               kNow, kMaxAge)
+                .reason,
+            DisplayModeSelectionReason::INSUFFICIENT_QUALIFIED_CONTENT_EVIDENCE);
+
+  auto configuredWithoutDecodedScan =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, false, false, true);
+  ASSERT_TRUE(configuredWithoutDecodedScan.IsValid());
+  EXPECT_TRUE(configuredWithoutDecodedScan.dimensions.IsQualified());
+  EXPECT_TRUE(configuredWithoutDecodedScan.frameRate.IsQualified());
+  EXPECT_FALSE(configuredWithoutDecodedScan.scanType.value);
+  EXPECT_FALSE(configuredWithoutDecodedScan.effectivePresentationCadence.IsQualified());
+
+  auto progressive =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, false, false, true,
+                                       VideoScanType::PROGRESSIVE, VideoScanType::PROGRESSIVE,
+                                       ExactPositiveRational{24000, 1001});
+  ASSERT_TRUE(progressive.IsValid());
+  EXPECT_EQ(*progressive.effectivePresentationCadence.value, (ExactPositiveRational{24000, 1001}));
+  EXPECT_EQ(progressive.effectivePresentationCadence.provenance,
+            PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION);
+
+  const auto progressiveWithoutConfiguredRate = MakePlaybackVideoContentEvidence(
+      {9}, {4}, 1920, 1080, 24000, 1001, false, false, true,
+      VideoScanType::PROGRESSIVE, VideoScanType::PROGRESSIVE);
+  EXPECT_FALSE(progressiveWithoutConfiguredRate.effectivePresentationCadence.IsQualified());
+
+  auto interlaced =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 25, 1, false, false, true,
+                                       VideoScanType::INTERLACED, VideoScanType::PROGRESSIVE);
+  ASSERT_TRUE(interlaced.IsValid());
+  EXPECT_FALSE(interlaced.effectivePresentationCadence.IsQualified());
+
+  auto mismatchedScan =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, false, false, true,
+                                       VideoScanType::PROGRESSIVE, VideoScanType::INTERLACED);
+  EXPECT_FALSE(mismatchedScan.effectivePresentationCadence.IsQualified());
+
+  auto variableRate =
+      MakePlaybackVideoContentEvidence({9}, {4}, 1920, 1080, 24000, 1001, true, false, true,
+                                       VideoScanType::PROGRESSIVE, VideoScanType::PROGRESSIVE);
+  EXPECT_FALSE(variableRate.frameDurationNanoseconds.value);
+  EXPECT_FALSE(variableRate.effectivePresentationCadence.IsQualified());
+}
+
+TEST(TestDisplayAdaptation, InitialOnlyAcceptedRequestSurvivesTemporaryOwnerDeferral)
+{
+  for (const auto mode : {DisplayRefreshAdjustmentMode::ON_START,
+                          DisplayRefreshAdjustmentMode::ON_START_STOP})
+  {
+    EXPECT_TRUE(IsInitialOnlyPlaybackRequestEligible(mode, true, {4}, {4}, false));
+    EXPECT_TRUE(IsInitialOnlyPlaybackRequestEligible(mode, false, {4}, {4}, true));
+    EXPECT_FALSE(IsInitialOnlyPlaybackRequestEligible(mode, false, {4}, {5}, false));
+    EXPECT_FALSE(IsInitialOnlyPlaybackRequestEligible(mode, false, {}, {4}, false));
+    EXPECT_TRUE(IsInitialOnlyPlaybackRequestEligible(DisplayRefreshAdjustmentMode::ALWAYS,
+                                                     false, {}, {5}, false));
+  }
+}
+
+TEST(TestDisplayAdaptation, ConfiguredPresentationRateUsesExactRenderManagerFloatValue)
+{
+  const auto configured = ExactPositiveRationalFromFloat(59.94f);
+  ASSERT_TRUE(configured);
+  EXPECT_TRUE(configured->IsValid());
+  const auto reconstructed = static_cast<float>(static_cast<double>(configured->numerator) /
+                                                static_cast<double>(configured->denominator));
+  EXPECT_EQ(reconstructed, 59.94f);
+  EXPECT_FALSE(ExactPositiveRationalFromFloat(0.0f));
+  EXPECT_FALSE(ExactPositiveRationalFromFloat(std::numeric_limits<float>::infinity()));
+}
+
+TEST(TestDisplayAdaptation, PhysicalAdjustmentRequiresFullscreenVideoAndFullscreenRoot)
+{
+  EXPECT_FALSE(IsPlaybackDisplayAdaptationEligible(false, false));
+  EXPECT_FALSE(IsPlaybackDisplayAdaptationEligible(false, true));
+  EXPECT_FALSE(IsPlaybackDisplayAdaptationEligible(true, false));
+  EXPECT_TRUE(IsPlaybackDisplayAdaptationEligible(true, true));
+}
+
+TEST(TestDisplayAdaptation, SupportedNativeBackendNeverFallsBackForTransientOrDisabledAuthority)
+{
+  PhysicalDisplayAdaptationBackendStatus status;
+  EXPECT_FALSE(UsesNativePlaybackDisplayAdaptation(status));
+
+  status.supported = true;
+  status.nativeExecutionAvailable = true;
+  status.physicalOutputAvailable = false;
+  EXPECT_TRUE(UsesNativePlaybackDisplayAdaptation(status));
+  EXPECT_EQ(status.State(), PhysicalDisplayAdaptationBackendState::TEMPORARILY_UNAVAILABLE);
+
+  status.physicalOutputAvailable = true;
+  status.currentModeQualified = true;
+  status.newRequestsPermitted = false;
+  EXPECT_TRUE(UsesNativePlaybackDisplayAdaptation(status));
+  EXPECT_EQ(status.State(), PhysicalDisplayAdaptationBackendState::DISABLED);
+
+  status.newRequestsPermitted = true;
+  status.transactionOutstanding = true;
+  EXPECT_TRUE(UsesNativePlaybackDisplayAdaptation(status));
+  EXPECT_EQ(status.State(), PhysicalDisplayAdaptationBackendState::BUSY);
+}
+
+TEST(TestDisplayAdaptation, NativeBackendSupportRequiresBothKWinProtocolCapabilities)
+{
+  EXPECT_FALSE(HasNativePhysicalDisplayAdaptationCapability(false, false));
+  EXPECT_FALSE(HasNativePhysicalDisplayAdaptationCapability(true, false));
+  EXPECT_FALSE(HasNativePhysicalDisplayAdaptationCapability(false, true));
+  EXPECT_TRUE(HasNativePhysicalDisplayAdaptationCapability(true, true));
+}
+
+namespace
+{
+using ConfigurationDecision = PhysicalDisplayConfigurationDecision;
+
+QualifiedPhysicalDisplaySnapshot ColourSnapshot()
+{
+  auto snapshot = QualifiedSnapshot(Association());
+  snapshot.currentObservation->colour = {true, false, true, false};
+  snapshot.capabilities.nativeHdrSubmission = true;
+  snapshot.capabilities.physicalHdrObservation = true;
+  snapshot.capabilities.physicalHdrVerification = true;
+  snapshot.capabilities.nativeWcgSubmission = true;
+  snapshot.capabilities.physicalWcgObservation = true;
+  snapshot.capabilities.physicalWcgVerification = true;
+  return snapshot;
+}
+
+PhysicalDisplayModeIntent HdrOnlyIntent(bool enabled = true)
+{
+  auto intent = AdaptationIntent(Association(), Mode(Association()));
+  intent.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+  intent.configuration.hdr = enabled;
+  return intent;
+}
+} // namespace
+
+TEST(TestDisplayAdaptation, R70LegacyModeOnlyStillQualifiesWithoutColourEvidence)
+{
+  const auto snapshot = QualifiedSnapshot(Association());
+  const auto intent = AdaptationIntent(
+      Association(), Mode(Association(), 8, 3840, 2160, 120000, "native-mode-60"));
+  ASSERT_TRUE(intent.IsValid());
+  EXPECT_TRUE(intent.IsQualifiedBy(snapshot, kNow, kMaxAge));
+  const auto assessed = AssessPhysicalDisplayConfiguration(intent, snapshot, kNow);
+  EXPECT_EQ(assessed.decision, ConfigurationDecision::CHANGE_REQUIRED);
+  EXPECT_TRUE(assessed.changeMode);
+  EXPECT_FALSE(assessed.changeHdr);
+  EXPECT_FALSE(assessed.changeWcg);
+}
+
+TEST(TestDisplayAdaptation, R70HdrOnlyIsProspectiveAndCannotEnterLegacyIngress)
+{
+  auto snapshot = ColourSnapshot();
+  snapshot.capabilities.nativeModeSubmission = false;
+  const auto intent = HdrOnlyIntent();
+  EXPECT_TRUE(intent.IsConfigurationValid());
+  EXPECT_FALSE(intent.IsValid());
+  EXPECT_FALSE(intent.IsQualifiedBy(snapshot, kNow, kMaxAge));
+  const auto assessed = AssessPhysicalDisplayConfiguration(intent, snapshot, kNow);
+  EXPECT_EQ(assessed.decision, ConfigurationDecision::CHANGE_REQUIRED);
+  EXPECT_FALSE(assessed.changeMode);
+  EXPECT_TRUE(assessed.changeHdr);
+  EXPECT_FALSE(assessed.changeWcg);
+  EXPECT_EQ(snapshot.currentObservation->colour.hdrEnabled, std::optional{false});
+}
+
+TEST(TestDisplayAdaptation, R70PlaybackConfigurationQualificationRequiresColourPermission)
+{
+  auto snapshot = ColourSnapshot();
+  PhysicalDisplayAdaptationBackendStatus backend;
+  auto intent = HdrOnlyIntent();
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  backend.colourRequestsPermitted = true;
+  EXPECT_TRUE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  // HDR-only changes still require a WCG preservation witness.
+  snapshot.currentObservation->colour.wcgEnabled.reset();
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  snapshot = ColourSnapshot();
+  snapshot.capabilities.physicalWcgVerification = false;
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  snapshot = ColourSnapshot();
+  intent.origin = DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION;
+  intent.purpose = DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
+  intent.contentRevision.reset();
+  EXPECT_TRUE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  backend.colourRequestsPermitted = false;
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  backend.colourRequestsPermitted = true;
+  intent.origin = DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
+  intent.purpose = DisplayModeRequestPurpose::EXPERIMENTAL_MODE_CHANGE;
+  intent.session.reset();
+  intent.policyRevision.reset();
+  ASSERT_TRUE(intent.IsConfigurationValid());
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+}
+
+TEST(TestDisplayAdaptation, R70MissingHdrEvidenceIsNotSdr)
+{
+  auto snapshot = ColourSnapshot();
+  snapshot.currentObservation->colour.hdrEnabled.reset();
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(HdrOnlyIntent(), snapshot, kNow).decision,
+            ConfigurationDecision::DEFER);
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(HdrOnlyIntent(false), snapshot, kNow).decision,
+            ConfigurationDecision::DEFER);
+}
+
+TEST(TestDisplayAdaptation, R70UnknownSupportDiffersFromUnsupported)
+{
+  auto snapshot = ColourSnapshot();
+  snapshot.currentObservation->colour.hdrSupported.reset();
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(HdrOnlyIntent(), snapshot, kNow).decision,
+            ConfigurationDecision::DEFER);
+  snapshot.currentObservation->colour.hdrSupported = false;
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(HdrOnlyIntent(), snapshot, kNow).decision,
+            ConfigurationDecision::UNSUPPORTED);
+}
+
+TEST(TestDisplayAdaptation, R70HdrMutationNeedsObservationSubmissionAndVerification)
+{
+  const auto intent = HdrOnlyIntent();
+  for (const auto capability : {&PhysicalDisplayBackendCapabilities::physicalHdrObservation,
+                               &PhysicalDisplayBackendCapabilities::nativeHdrSubmission,
+                               &PhysicalDisplayBackendCapabilities::physicalHdrVerification,
+                               &PhysicalDisplayBackendCapabilities::physicalModeVerification})
+  {
+    auto snapshot = ColourSnapshot();
+    snapshot.capabilities.*capability = false;
+    const auto assessed = AssessPhysicalDisplayConfiguration(intent, snapshot, kNow);
+    EXPECT_EQ(assessed.decision, ConfigurationDecision::DEFER);
+    EXPECT_FALSE(assessed.changeHdr);
+  }
+}
+
+TEST(TestDisplayAdaptation, R70CombinedConfigurationQualifiesAllRequestedProperties)
+{
+  auto snapshot = ColourSnapshot();
+  auto intent = AdaptationIntent(
+      Association(), Mode(Association(), 8, 3840, 2160, 120000, "native-mode-60"));
+  intent.configuration.hdr = true;
+  const auto assessed = AssessPhysicalDisplayConfiguration(intent, snapshot, kNow);
+  EXPECT_EQ(assessed.decision, ConfigurationDecision::CHANGE_REQUIRED);
+  EXPECT_TRUE(assessed.changeMode);
+  EXPECT_TRUE(assessed.changeHdr);
+  EXPECT_FALSE(assessed.changeWcg);
+  EXPECT_FALSE(intent.IsQualifiedBy(snapshot, kNow, kMaxAge));
+
+  snapshot.currentObservation->colour.hdrEnabled.reset();
+  const auto incomplete = AssessPhysicalDisplayConfiguration(intent, snapshot, kNow);
+  EXPECT_EQ(incomplete.decision, ConfigurationDecision::DEFER);
+  EXPECT_FALSE(incomplete.changeMode);
+  EXPECT_FALSE(incomplete.changeHdr);
+}
+
+TEST(TestDisplayAdaptation, R70AlreadySatisfiedColourRequiresNoMutation)
+{
+  auto snapshot = ColourSnapshot();
+  snapshot.currentObservation->colour.hdrEnabled = true;
+  snapshot.capabilities.nativeHdrSubmission = false;
+  const auto assessed = AssessPhysicalDisplayConfiguration(HdrOnlyIntent(), snapshot, kNow);
+  EXPECT_EQ(assessed.decision, ConfigurationDecision::NO_CHANGE);
+  EXPECT_FALSE(assessed.changeMode);
+  EXPECT_FALSE(assessed.changeHdr);
+  const auto disable = AssessPhysicalDisplayConfiguration(HdrOnlyIntent(false), snapshot, kNow);
+  EXPECT_EQ(disable.decision, ConfigurationDecision::DEFER);
+  snapshot.capabilities.nativeHdrSubmission = true;
+  const auto enabled = AssessPhysicalDisplayConfiguration(HdrOnlyIntent(false), snapshot, kNow);
+  EXPECT_EQ(enabled.decision, ConfigurationDecision::CHANGE_REQUIRED);
+  EXPECT_TRUE(enabled.changeHdr);
+}
+
+TEST(TestDisplayAdaptation, R70WcgIsIndependentAndPreservedUnlessRequested)
+{
+  auto snapshot = ColourSnapshot();
+  auto intent = HdrOnlyIntent();
+  snapshot.currentObservation->colour.wcgEnabled = true;
+  EXPECT_FALSE(AssessPhysicalDisplayConfiguration(intent, snapshot, kNow).changeWcg);
+  intent.configuration.wcg = false;
+  const auto assessed = AssessPhysicalDisplayConfiguration(intent, snapshot, kNow);
+  EXPECT_EQ(assessed.decision, ConfigurationDecision::CHANGE_REQUIRED);
+  EXPECT_TRUE(assessed.changeHdr);
+  EXPECT_TRUE(assessed.changeWcg);
+  snapshot.currentObservation->colour.wcgEnabled.reset();
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(intent, snapshot, kNow).decision,
+            ConfigurationDecision::DEFER);
+}
+
+TEST(TestDisplayAdaptation, R70RetainedModeRequiresExactCurrentWitness)
+{
+  auto snapshot = ColourSnapshot();
+  snapshot.currentObservation = Observation(Association(), 120000, 22, "native-mode-60");
+  snapshot.currentObservation->colour = {true, false, true, false};
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(HdrOnlyIntent(), snapshot, kNow).decision,
+            ConfigurationDecision::INVALID);
+  snapshot.currentObservation->currentNativeModeIdentity.reset();
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(HdrOnlyIntent(), snapshot, kNow).decision,
+            ConfigurationDecision::DEFER);
+}
+
+TEST(TestDisplayAdaptation, R70RejectsStaleOutputAndCatalogueAuthority)
+{
+  const auto intent = HdrOnlyIntent();
+  const auto other = QualifiedSnapshot(Association(4, 5));
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(intent, other, kNow).decision,
+            ConfigurationDecision::INVALID);
+  auto snapshot = ColourSnapshot();
+  snapshot.inventory = Inventory(Association(), {Mode(Association(), 9)}, 9);
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(intent, snapshot, kNow).decision,
+            ConfigurationDecision::INVALID);
+  snapshot = ColourSnapshot();
+  snapshot.currentObservation->state = DisplayQualificationState::STALE;
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(intent, snapshot, kNow).decision,
+            ConfigurationDecision::DEFER);
+}
+
+TEST(TestDisplayAdaptation, R70RequiresPlaybackIdentityRevisionAndLiveDeadline)
+{
+  const auto snapshot = ColourSnapshot();
+  auto intent = HdrOnlyIntent();
+  intent.contentRevision.reset();
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(intent, snapshot, kNow).decision,
+            ConfigurationDecision::INVALID);
+  intent = HdrOnlyIntent();
+  intent.policyRevision = DisplayAdaptationPolicyRevision{};
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(intent, snapshot, kNow).decision,
+            ConfigurationDecision::INVALID);
+  intent = HdrOnlyIntent();
+  EXPECT_TRUE(intent.IsExpired(intent.admissionDeadline));
+  EXPECT_EQ(AssessPhysicalDisplayConfiguration(intent, snapshot, intent.admissionDeadline).decision,
+            ConfigurationDecision::INVALID);
+}
+
+TEST(TestDisplayAdaptation, R70LegacyModeVerificationCannotCertifyColourIntent)
+{
+  const auto intent = HdrOnlyIntent();
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = intent.identity;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+  outcome.transaction = Transaction(intent.identity);
+  outcome.verifiedPhysicalState = Observation(Association());
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  ASSERT_TRUE(outcome.IsValid());
+  EXPECT_FALSE(outcome.MatchesIntent(intent));
+}
+
+namespace
+{
+using RestorationScope = PhysicalDisplayRestorationScope;
+using RestorationDisposition = PlaybackDisplayRestorationDisposition;
+using ConfigurationComparison = PhysicalDisplayConfigurationComparison;
+constexpr auto kColourScope = RestorationScope::MODE_AND_COLOUR;
+
+KodiVerifiedPhysicalDisplayMode ColourOwner(const QualifiedPhysicalDisplaySnapshot& snapshot)
+{
+  const auto& observation = *snapshot.currentObservation;
+  const auto found = std::find_if(snapshot.inventory.modes.begin(), snapshot.inventory.modes.end(),
+                                  [&](const auto& mode)
+                                  {
+                                    return mode.nativeModeIdentity ==
+                                           observation.currentNativeModeIdentity;
+                                  });
+  return {{9}, *found, Transaction({7, 12}), observation, kColourScope};
+}
+
+QualifiedPhysicalDisplaySnapshot HdrAdjustedSnapshot()
+{
+  auto snapshot = ColourSnapshot();
+  snapshot.currentObservation->identity.generation++;
+  snapshot.currentObservation->colour.hdrEnabled = true;
+  return snapshot;
+}
+} // namespace
+
+TEST(TestDisplayAdaptation, R70RestorationHdrOnlyRetainsExactMode)
+{
+  const auto original = ColourSnapshot().currentObservation;
+  auto snapshot = HdrAdjustedSnapshot();
+  snapshot.capabilities.nativeModeSubmission = false;
+  const auto owner = ColourOwner(snapshot);
+  ASSERT_TRUE(owner.IsValid());
+  const auto assessed =
+      AssessPlaybackDisplayRestoration(original, owner, snapshot, true, false, kColourScope);
+  ASSERT_TRUE(assessed.target);
+  EXPECT_EQ(assessed.disposition, RestorationDisposition::RESTORATION_REQUIRED);
+  EXPECT_EQ(assessed.configuration.mode, PhysicalDisplayModeRequirement::RETAIN);
+  EXPECT_EQ(assessed.configuration.hdr, std::optional{false});
+  EXPECT_EQ(assessed.configuration.wcg, std::optional{false});
+  EXPECT_EQ(assessed.target->nativeModeIdentity, original->currentNativeModeIdentity);
+}
+
+TEST(TestDisplayAdaptation, R70RestorationCombinedModeHdrAndWcg)
+{
+  auto original = ColourSnapshot().currentObservation;
+  original->colour.wcgEnabled = true;
+  auto snapshot = HdrAdjustedSnapshot();
+  snapshot.currentObservation->currentMode = snapshot.inventory.modes[1].mode;
+  snapshot.currentObservation->currentNativeModeIdentity = snapshot.inventory.modes[1].nativeModeIdentity;
+  const auto owner = ColourOwner(snapshot);
+  ASSERT_TRUE(owner.IsValid());
+  const auto assessed =
+      AssessPlaybackDisplayRestoration(original, owner, snapshot, true, false, kColourScope);
+  ASSERT_TRUE(assessed.target);
+  EXPECT_EQ(assessed.configuration.mode, PhysicalDisplayModeRequirement::SELECT);
+  EXPECT_EQ(assessed.configuration.hdr, std::optional{false});
+  EXPECT_EQ(assessed.configuration.wcg, std::optional{true});
+  EXPECT_EQ(assessed.target->nativeModeIdentity, original->currentNativeModeIdentity);
+  snapshot.capabilities.nativeWcgSubmission = false;
+  EXPECT_FALSE(AssessPlaybackDisplayRestoration(original, owner, snapshot, true, false,
+                                               kColourScope).target);
+  snapshot.capabilities.nativeWcgSubmission = true;
+  snapshot.capabilities.nativeModeSubmission = false;
+  EXPECT_FALSE(AssessPlaybackDisplayRestoration(original, owner, snapshot, true, false,
+                                               kColourScope).target);
+}
+
+TEST(TestDisplayAdaptation, R70RestorationExternalHdrOrWcgChangeSupersedesOwnership)
+{
+  auto original = ColourSnapshot().currentObservation;
+  original->colour.wcgEnabled = true;
+  const auto adjusted = HdrAdjustedSnapshot();
+  const auto owner = ColourOwner(adjusted);
+  for (const auto field : {&PhysicalDisplayColourObservation::hdrEnabled,
+                           &PhysicalDisplayColourObservation::wcgEnabled})
+  {
+    auto external = adjusted;
+    external.currentObservation->identity.generation++;
+    auto& colour = external.currentObservation->colour;
+    colour.*field = !*(colour.*field);
+    EXPECT_EQ(CompareCurrentKodiVerifiedConfiguration(*external.currentObservation, owner),
+              ConfigurationComparison::MISMATCH);
+    const auto assessed = AssessPlaybackDisplayRestoration(original, owner, external, true, false,
+                                                           kColourScope);
+    EXPECT_EQ(assessed.disposition, RestorationDisposition::EXTERNAL_OWNERSHIP_SUPERSEDED);
+    EXPECT_FALSE(assessed.target);
+  }
+}
+
+TEST(TestDisplayAdaptation, R70RestorationAlreadyAtExactOriginalConfiguration)
+{
+  const auto original = ColourSnapshot().currentObservation;
+  const auto adjusted = HdrAdjustedSnapshot();
+  const auto owner = ColourOwner(adjusted);
+  auto restored = ColourSnapshot();
+  restored.currentObservation->identity.generation = owner.observation.identity.generation + 1;
+  const auto assessed =
+      AssessPlaybackDisplayRestoration(original, owner, restored, true, false, kColourScope);
+  EXPECT_EQ(assessed.disposition, RestorationDisposition::ALREADY_AT_ORIGINAL_MODE);
+  EXPECT_FALSE(assessed.target);
+}
+
+TEST(TestDisplayAdaptation, R70RestorationUnknownColourDefersWithoutRevokingOwner)
+{
+  const auto original = ColourSnapshot().currentObservation;
+  const auto adjusted = HdrAdjustedSnapshot();
+  const auto owner = ColourOwner(adjusted);
+  for (const auto field : {&PhysicalDisplayColourObservation::hdrEnabled,
+                           &PhysicalDisplayColourObservation::wcgEnabled})
+  {
+    auto incomplete = adjusted;
+    incomplete.currentObservation->identity.generation++;
+    (incomplete.currentObservation->colour.*field).reset();
+    EXPECT_EQ(CompareCurrentKodiVerifiedConfiguration(*incomplete.currentObservation, owner),
+              ConfigurationComparison::UNKNOWN);
+    const auto assessed = AssessPlaybackDisplayRestoration(original, owner, incomplete, true,
+                                                           false, kColourScope);
+    EXPECT_EQ(assessed.disposition, RestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+    EXPECT_FALSE(assessed.target);
+  }
+}
+
+TEST(TestDisplayAdaptation, R70RestorationNeedsVerificationAndChangedPropertyCapability)
+{
+  const auto original = ColourSnapshot().currentObservation;
+  const auto adjusted = HdrAdjustedSnapshot();
+  const auto owner = ColourOwner(adjusted);
+  for (const auto capability : {&PhysicalDisplayBackendCapabilities::physicalModeObservation,
+                                &PhysicalDisplayBackendCapabilities::physicalHdrObservation,
+                                &PhysicalDisplayBackendCapabilities::physicalWcgObservation,
+                                &PhysicalDisplayBackendCapabilities::physicalModeVerification,
+                                &PhysicalDisplayBackendCapabilities::nativeHdrSubmission,
+                                &PhysicalDisplayBackendCapabilities::physicalHdrVerification,
+                                &PhysicalDisplayBackendCapabilities::physicalWcgVerification})
+  {
+    auto incomplete = adjusted;
+    incomplete.capabilities.*capability = false;
+    const auto assessed = AssessPlaybackDisplayRestoration(original, owner, incomplete, true,
+                                                           false, kColourScope);
+    EXPECT_EQ(assessed.disposition, RestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+    EXPECT_FALSE(assessed.target);
+  }
+  auto unsupported = adjusted;
+  unsupported.currentObservation->colour.hdrSupported = false;
+  EXPECT_FALSE(AssessPlaybackDisplayRestoration(original, owner, unsupported, true, false,
+                                               kColourScope).target);
+}
+
+TEST(TestDisplayAdaptation, R70RestorationStaleObservationCannotDischargeObligation)
+{
+  const auto original = ColourSnapshot().currentObservation;
+  const auto adjusted = HdrAdjustedSnapshot();
+  const auto owner = ColourOwner(adjusted);
+  auto replay = ColourSnapshot();
+  for (auto generation : {owner.observation.identity.generation - 1,
+                          owner.observation.identity.generation})
+  {
+    replay.currentObservation->identity.generation = generation;
+    const auto assessed =
+        AssessPlaybackDisplayRestoration(original, owner, replay, true, false, kColourScope);
+    EXPECT_EQ(assessed.disposition, RestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+    EXPECT_FALSE(assessed.target);
+  }
+  EXPECT_EQ(AssessPlaybackDisplayRestoration(original, owner, adjusted, true, true, kColourScope)
+                .disposition,
+            RestorationDisposition::WAITING_FOR_NATIVE_RESOLUTION);
+}
+
+TEST(TestDisplayAdaptation, R70ColourSessionBaselineAndScopeRemainImmutable)
+{
+  const auto original = *ColourSnapshot().currentObservation;
+  const auto session = PlaybackDisplaySessionContract::Begin({9}, original, {4}, kNow, kMaxAge,
+                                                              kColourScope);
+  ASSERT_TRUE(session);
+  auto progress = session->Progress();
+  progress.contentRevision = {5};
+  progress.lastKodiVerifiedMode = ColourOwner(HdrAdjustedSnapshot());
+  progress.restorationObligation = true;
+  const auto advanced = session->WithProgress(progress);
+  ASSERT_TRUE(advanced);
+  EXPECT_EQ(advanced->OriginalPhysicalState(), original);
+  EXPECT_EQ(advanced->RestorationScope(), kColourScope);
+  progress.lastKodiVerifiedMode->scope = RestorationScope::MODE_ONLY;
+  EXPECT_FALSE(session->WithProgress(progress));
+  auto missing = original;
+  missing.colour.wcgEnabled.reset();
+  EXPECT_FALSE(PlaybackDisplaySessionContract::Begin({9}, missing, {4}, kNow, kMaxAge,
+                                                     kColourScope));
+  EXPECT_TRUE(PlaybackDisplaySessionContract::Begin({9}, missing, {4}, kNow, kMaxAge));
+}
+
+TEST(TestDisplayAdaptation, R70RestorationLegacyIngressCannotDowngradeColourScope)
+{
+  const auto original = ColourSnapshot().currentObservation;
+  const auto snapshot = HdrAdjustedSnapshot();
+  auto owner = ColourOwner(snapshot);
+  const auto legacy = AssessPlaybackDisplayRestoration(original, owner, snapshot, true, false);
+  EXPECT_EQ(legacy.disposition, RestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE);
+  EXPECT_FALSE(legacy.target);
+  owner.scope = RestorationScope::MODE_ONLY;
+  EXPECT_FALSE(AssessPlaybackDisplayRestoration(original, owner, snapshot, true, false,
+                                               kColourScope).target);
+  EXPECT_EQ(AssessPlaybackDisplayRestoration(original, owner, snapshot, true, false).disposition,
+            RestorationDisposition::ALREADY_AT_ORIGINAL_MODE);
+}
+
+TEST(TestDisplayAdaptation, R70ConfigurationEffectDistinguishesBaselineTargetAndDivergence)
+{
+  using Effect = PhysicalDisplayConfigurationEffect;
+  const auto snapshot = ColourSnapshot();
+  const auto baseline = *snapshot.currentObservation;
+  auto intent = AdaptationIntent(Association(), snapshot.inventory.modes[1]);
+  intent.configuration.hdr = true;
+  intent.configuration.wcg = true;
+  auto observed = baseline;
+  ++observed.identity.generation;
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed),
+            Effect::BASELINE_UNCHANGED);
+  observed.colour.hdrEnabled = true;
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::DIVERGED);
+  observed.currentMode = intent.target.mode;
+  observed.currentNativeModeIdentity = intent.target.nativeModeIdentity;
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::DIVERGED);
+  observed.colour.wcgEnabled = true;
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed),
+            Effect::TARGET_SATISFIED);
+}
+
+TEST(TestDisplayAdaptation, R70ConfigurationEffectRejectsIncompleteOrStaleWitness)
+{
+  using Effect = PhysicalDisplayConfigurationEffect;
+  const auto baseline = *ColourSnapshot().currentObservation;
+  const auto intent = HdrOnlyIntent();
+  auto observed = baseline;
+  observed.colour.hdrEnabled = true;
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::UNKNOWN);
+  ++observed.identity.generation;
+  observed.colour.wcgEnabled.reset();
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::UNKNOWN);
+  observed.colour.wcgEnabled = false;
+  observed.identity.publisher.value = "different-publisher";
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::UNKNOWN);
+  observed.identity.publisher = baseline.identity.publisher;
+  observed.observedAt = baseline.observedAt - std::chrono::seconds{1};
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::UNKNOWN);
+  observed.observedAt = baseline.observedAt;
+  observed.association = Association(3);
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::UNKNOWN);
+  observed.association = baseline.association;
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed),
+            Effect::TARGET_SATISFIED);
+}
+
+TEST(TestDisplayAdaptation, R70ConfigurationEffectPreservesRetainedModeAndUnrequestedWcg)
+{
+  using Effect = PhysicalDisplayConfigurationEffect;
+  auto baseline = *ColourSnapshot().currentObservation;
+  baseline.colour.hdrEnabled = true;
+  baseline.colour.wcgEnabled = true;
+  const auto intent = HdrOnlyIntent(false);
+  auto observed = baseline;
+  ++observed.identity.generation;
+  observed.colour.hdrEnabled = false;
+  observed.colour.wcgEnabled = false;
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::DIVERGED);
+  observed.colour.wcgEnabled = true;
+  observed.currentNativeModeIdentity->value = "native-alias";
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::DIVERGED);
+  observed.currentNativeModeIdentity = baseline.currentNativeModeIdentity;
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed),
+            Effect::TARGET_SATISFIED);
+  baseline.currentNativeModeIdentity->value = "different-baseline-mode";
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(intent, baseline, observed), Effect::UNKNOWN);
+}
+
+TEST(TestDisplayAdaptation, R70VerifiedConfigurationOutcomeRequiresCompleteExactWitness)
+{
+  const auto intent = HdrOnlyIntent();
+  const auto baseline = *ColourSnapshot().currentObservation;
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = intent.identity;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+  outcome.transaction = Transaction(intent.identity);
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  outcome.verifiedPhysicalState = baseline;
+  ++outcome.verifiedPhysicalState->identity.generation;
+  EXPECT_FALSE(MatchesVerifiedPhysicalConfigurationOutcome(outcome, intent));
+  outcome.verifiedPhysicalState->colour.hdrEnabled = true;
+  EXPECT_FALSE(MatchesVerifiedPhysicalConfigurationOutcome(outcome, intent));
+  outcome.configurationBaseline = PhysicalDisplayTransactionConfigurationBaseline{
+      *outcome.transaction, baseline};
+  EXPECT_TRUE(MatchesVerifiedPhysicalConfigurationOutcome(outcome, intent));
+  EXPECT_FALSE(outcome.CanStartAnotherNativeTransaction());
+  EXPECT_FALSE(outcome.MatchesIntent(intent)); // Legacy ingress remains gated.
+  outcome.verifiedPhysicalState->colour.wcgEnabled = true;
+  EXPECT_FALSE(MatchesVerifiedPhysicalConfigurationOutcome(outcome, intent));
+  outcome.verifiedPhysicalState->colour.wcgEnabled = false;
+  outcome.request.sequence++;
+  outcome.transaction = Transaction(outcome.request);
+  EXPECT_FALSE(MatchesVerifiedPhysicalConfigurationOutcome(outcome, intent));
+}
+
+TEST(TestDisplayAdaptation, R70BoundConfigurationBaselineRejectsForeignTransaction)
+{
+  const auto intent = HdrOnlyIntent();
+  auto baseline = *ColourSnapshot().currentObservation;
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = intent.identity;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+  outcome.transaction = Transaction(intent.identity);
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  outcome.verifiedPhysicalState = baseline;
+  ++outcome.verifiedPhysicalState->identity.generation;
+  outcome.verifiedPhysicalState->colour.hdrEnabled = true;
+  outcome.configurationBaseline = PhysicalDisplayTransactionConfigurationBaseline{
+      *outcome.transaction, baseline};
+  ASSERT_TRUE(MatchesVerifiedPhysicalConfigurationOutcome(outcome, intent));
+  auto foreign = outcome;
+  ++foreign.configurationBaseline->transaction.sequence;
+  EXPECT_FALSE(foreign.IsValid());
+  EXPECT_FALSE(MatchesVerifiedPhysicalConfigurationOutcome(foreign, intent));
+  auto stale = outcome;
+  stale.configurationBaseline->observation.identity.generation =
+      stale.verifiedPhysicalState->identity.generation;
+  EXPECT_FALSE(stale.IsValid());
+  auto unrelated = outcome;
+  unrelated.configurationBaseline->observation.identity.publisher.value = "other-publisher";
+  EXPECT_FALSE(unrelated.IsValid());
+  auto unknown = outcome;
+  unknown.configurationBaseline->observation.colour.wcgEnabled.reset();
+  EXPECT_FALSE(unknown.IsValid());
+  auto legacy = intent;
+  legacy.configuration = {};
+  EXPECT_FALSE(outcome.MatchesIntent(legacy));
+}
+
+TEST(TestDisplayAdaptation, R70PlaybackTracksColourTransactionOnlyWithBoundBaseline)
+{
+  using O = PhysicalDisplayTransactionOutcomeKind;
+  const auto intent = HdrOnlyIntent();
+  const auto baseline = *ColourSnapshot().currentObservation;
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = intent.identity;
+  outcome.outcome = O::PENDING_ADMISSION;
+  EXPECT_TRUE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  outcome.transaction = Transaction(intent.identity);
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  for (const auto phase : {O::PREPARED, O::SUBMITTED, O::ACKNOWLEDGED,
+                           O::UNRESOLVED_AFTER_SUBMISSION})
+  {
+    outcome.outcome = phase;
+    outcome.configurationBaseline.reset();
+    EXPECT_FALSE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+    outcome.configurationBaseline = PhysicalDisplayTransactionConfigurationBaseline{
+        *outcome.transaction, baseline};
+    EXPECT_TRUE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+    EXPECT_FALSE(MakeKodiVerifiedPhysicalConfiguration(
+        outcome, intent, {9}, PhysicalDisplayRestorationScope::MODE_AND_COLOUR));
+    outcome.configurationBaseline->observation.currentNativeModeIdentity->value = "wrong-mode";
+    EXPECT_FALSE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  }
+}
+
+TEST(TestDisplayAdaptation, R70PlaybackCannotConsumeUnqualifiedColourFailure)
+{
+  const auto intent = HdrOnlyIntent();
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = intent.identity;
+  outcome.transaction = Transaction(intent.identity);
+  outcome.configurationBaseline = PhysicalDisplayTransactionConfigurationBaseline{
+      *outcome.transaction, *ColourSnapshot().currentObservation};
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED;
+  outcome.resolutionEvidence = PhysicalDisplayResolutionEvidence{
+      PhysicalDisplayResolutionEvidenceKind::NATIVE_FAILURE_CALLBACK, *outcome.transaction, {}};
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  ASSERT_TRUE(outcome.IsValid());
+  EXPECT_FALSE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  EXPECT_FALSE(MakeKodiVerifiedPhysicalConfiguration(
+      outcome, intent, {9}, PhysicalDisplayRestorationScope::MODE_AND_COLOUR));
+}
+
+TEST(TestDisplayAdaptation, R70PlaybackVerifiedHdrOnlyChangeCreatesColourOwner)
+{
+  using Scope = PhysicalDisplayRestorationScope;
+  using Comparison = PhysicalDisplayConfigurationComparison;
+  const auto intent = HdrOnlyIntent();
+  auto snapshot = ColourSnapshot();
+  const auto baseline = *snapshot.currentObservation;
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = intent.identity;
+  outcome.transaction = Transaction(intent.identity);
+  outcome.configurationBaseline = PhysicalDisplayTransactionConfigurationBaseline{
+      *outcome.transaction, baseline};
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  outcome.verifiedPhysicalState = baseline;
+  ++outcome.verifiedPhysicalState->identity.generation;
+  outcome.verifiedPhysicalState->colour.hdrEnabled = true;
+  ASSERT_TRUE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  EXPECT_FALSE(MakeKodiVerifiedPhysicalConfiguration(outcome, intent, {9}, Scope::MODE_ONLY));
+  const auto owner =
+      MakeKodiVerifiedPhysicalConfiguration(outcome, intent, {9}, Scope::MODE_AND_COLOUR);
+  ASSERT_TRUE(owner);
+  EXPECT_EQ(owner->scope, Scope::MODE_AND_COLOUR);
+  EXPECT_EQ(ComparePhysicalDisplayConfiguration(owner->observation, baseline, Scope::MODE_ONLY),
+            Comparison::MATCH);
+  EXPECT_EQ(ComparePhysicalDisplayConfiguration(owner->observation, baseline, owner->scope),
+            Comparison::MISMATCH);
+  EXPECT_FALSE(outcome.CanStartAnotherNativeTransaction());
+  snapshot.currentObservation = owner->observation;
+  const auto restore =
+      AssessPlaybackDisplayRestoration(baseline, owner, snapshot, true, false, owner->scope);
+  ASSERT_TRUE(restore.target);
+  EXPECT_EQ(restore.configuration.mode, PhysicalDisplayModeRequirement::RETAIN);
+  EXPECT_EQ(restore.configuration.hdr, std::optional{false});
+  EXPECT_EQ(restore.configuration.wcg, std::optional{false});
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  EXPECT_TRUE(outcome.CanStartAnotherNativeTransaction());
+  outcome.verifiedPhysicalState->colour.wcgEnabled = true;
+  EXPECT_FALSE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  EXPECT_FALSE(MakeKodiVerifiedPhysicalConfiguration(outcome, intent, {9}, Scope::MODE_AND_COLOUR));
+}
+
+TEST(TestDisplayAdaptation, R70TerminalColourEffectRequiresBoundPostCallbackEvidence)
+{
+  using Kind = PhysicalDisplayResolutionEvidenceKind;
+  using Effect = PhysicalDisplayConfigurationEffect;
+  const auto intent = HdrOnlyIntent();
+  const auto baseline = *ColourSnapshot().currentObservation;
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = intent.identity;
+  outcome.transaction = Transaction(intent.identity);
+  outcome.configurationBaseline = PhysicalDisplayTransactionConfigurationBaseline{
+      *outcome.transaction, baseline};
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  const auto callback = baseline.observedAt + std::chrono::milliseconds{1};
+  outcome.resolutionEvidence = PhysicalDisplayResolutionEvidence{
+      Kind::COLOUR_FAILED_CALLBACK_RECONCILED, *outcome.transaction, {}, callback};
+  ASSERT_TRUE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  EXPECT_EQ(AssessTerminalColourConfigurationEffect(outcome, intent),
+            std::optional{Effect::UNKNOWN});
+  EXPECT_FALSE(outcome.CanStartAnotherNativeTransaction());
+  auto observed = baseline;
+  ++observed.identity.generation;
+  observed.observedAt = callback;
+  outcome.resolutionEvidence->physicalObservation = observed;
+  EXPECT_FALSE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  observed.observedAt += std::chrono::milliseconds{1};
+  outcome.resolutionEvidence->physicalObservation = observed;
+  EXPECT_EQ(AssessTerminalColourConfigurationEffect(outcome, intent),
+            std::optional{Effect::BASELINE_UNCHANGED});
+  outcome.resolutionEvidence->physicalObservation->colour.wcgEnabled = true;
+  EXPECT_EQ(AssessTerminalColourConfigurationEffect(outcome, intent),
+            std::optional{Effect::DIVERGED});
+  outcome.resolutionEvidence->physicalObservation->colour.wcgEnabled.reset();
+  EXPECT_FALSE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  outcome.resolutionEvidence->physicalObservation = observed;
+  outcome.resolutionEvidence->physicalObservation->colour.hdrEnabled = true;
+  EXPECT_EQ(AssessTerminalColourConfigurationEffect(outcome, intent),
+            std::optional{Effect::TARGET_SATISFIED});
+  EXPECT_FALSE(MakeKodiVerifiedPhysicalConfiguration(
+      outcome, intent, {9}, PhysicalDisplayRestorationScope::MODE_AND_COLOUR));
+  outcome.resolutionEvidence->kind = Kind::COLOUR_ACKNOWLEDGED_UNVERIFIED;
+  EXPECT_FALSE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  outcome.resolutionEvidence->physicalObservation = observed;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  EXPECT_TRUE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+  EXPECT_TRUE(outcome.CanStartAnotherNativeTransaction());
+  ++outcome.resolutionEvidence->transaction.sequence;
+  EXPECT_FALSE(MatchesPlaybackDisplayConfigurationOutcome(outcome, intent));
+}
+
+TEST(TestDisplayAdaptation, R70TerminalColourShutdownReportsUnrestorableAfterRelease)
+{
+  using Disposition = PlaybackDisplayRestorationDisposition;
+  using Progress = PlaybackDisplayShutdownProgress;
+  for (const auto disposition : {Disposition::COLOUR_EFFECT_UNATTRIBUTED,
+                                 Disposition::COLOUR_RESTORATION_FAILED})
+  {
+    EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(true, false, true, disposition),
+              Progress::WAITING_FOR_PLAYBACK_STOP);
+    EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(false, true, true, disposition),
+              Progress::WAITING_FOR_NATIVE_RESOLUTION);
+    EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(false, false, true, disposition),
+              Progress::TERMINAL_UNRESTORABLE);
+  }
+}
+
+TEST(TestDisplayAdaptation, ProspectiveColourRequiresQualifiedRendererEvidence)
+{
+  PlaybackVideoContentEvidence evidence;
+  evidence.session = {1};
+  evidence.contentRevision = {2};
+  EXPECT_TRUE(evidence.IsValid());
+  evidence.nativeColourRequirement = {
+      PlaybackNativeColourRequirement::REQUIRE_HDR, PlaybackEvidenceProvenance::DEMUXER_HINT,
+      PlaybackEvidenceQualification::PROVISIONAL};
+  EXPECT_FALSE(evidence.IsValid());
+  evidence.nativeColourRequirement = {
+      PlaybackNativeColourRequirement::REQUIRE_HDR,
+      PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+      PlaybackEvidenceQualification::QUALIFIED};
+  EXPECT_TRUE(evidence.IsValid());
+}
+
+TEST(TestDisplayAdaptation, ProspectiveColourMergeRejectsStaleContentAndSupportsRevocation)
+{
+  PlaybackVideoContentEvidence current;
+  current.session = {1};
+  current.contentRevision = {2};
+  auto decoded = current;
+  decoded.nativeColourRequirement = {
+      PlaybackNativeColourRequirement::REQUIRE_HDR,
+      PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+      PlaybackEvidenceQualification::QUALIFIED};
+  ASSERT_TRUE(MergePlaybackNativeColourEvidence(current, decoded));
+  EXPECT_EQ(current.nativeColourRequirement, decoded.nativeColourRequirement);
+  decoded.contentRevision = {1};
+  decoded.nativeColourRequirement = {};
+  EXPECT_FALSE(MergePlaybackNativeColourEvidence(current, decoded));
+  EXPECT_TRUE(current.nativeColourRequirement.IsQualified());
+  decoded.contentRevision = {2};
+  decoded.session = {3};
+  EXPECT_FALSE(MergePlaybackNativeColourEvidence(current, decoded));
+  decoded.session = {1};
+  ASSERT_TRUE(MergePlaybackNativeColourEvidence(current, decoded));
+  EXPECT_FALSE(current.nativeColourRequirement.value.has_value());
+}
+
+TEST(TestDisplayAdaptation, R70AutomaticHdrAndSdrPolicyAreIndependentOfRefresh)
+{
+  DisplayAdaptationSettingsValues values;
+  values.refreshAdjustmentSetting = 0;
+  DisplayAdaptationPolicyRevisionTracker tracker;
+  auto revision = tracker.Observe(values);
+  ASSERT_TRUE(revision);
+  auto evidence = Content(24);
+  evidence.nativeColourRequirement = {{PlaybackNativeColourRequirement::REQUIRE_HDR},
+      PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+      PlaybackEvidenceQualification::QUALIFIED};
+  auto policy = BuildDisplayAdaptationPolicy(values, *revision, std::nullopt);
+  ASSERT_TRUE(policy);
+  EXPECT_FALSE(ResolvePlaybackNativeHdrTarget(evidence, *policy));
+  values.automaticHdr = true;
+  const auto nextRevision = tracker.Observe(values);
+  ASSERT_TRUE(nextRevision);
+  EXPECT_NE(revision, nextRevision);
+  policy = BuildDisplayAdaptationPolicy(values, *nextRevision, std::nullopt);
+  ASSERT_TRUE(policy);
+  EXPECT_EQ(ResolvePlaybackNativeHdrTarget(evidence, *policy), std::optional{true});
+  evidence.nativeColourRequirement.value = PlaybackNativeColourRequirement::REQUIRE_SDR;
+  EXPECT_FALSE(ResolvePlaybackNativeHdrTarget(evidence, *policy));
+  values.automaticSdr = true;
+  policy = BuildDisplayAdaptationPolicy(values, *nextRevision, std::nullopt);
+  ASSERT_TRUE(policy);
+  EXPECT_EQ(ResolvePlaybackNativeHdrTarget(evidence, *policy), std::optional{false});
+  evidence.nativeColourRequirement = {};
+  EXPECT_FALSE(ResolvePlaybackNativeHdrTarget(evidence, *policy));
+}
+
+TEST(TestDisplayAdaptation, R70ColourAwareModeOnlyRequestPreservesBothColourProperties)
+{
+  const auto snapshot = ColourSnapshot();
+  const auto scope = PhysicalDisplayRestorationScope::MODE_AND_COLOUR;
+  auto requirement = BuildPlaybackConfigurationRequirement(scope, *snapshot.currentObservation,
+                                                            true, std::nullopt);
+  ASSERT_TRUE(requirement);
+  EXPECT_FALSE(requirement->IsLegacyModeOnly());
+  EXPECT_TRUE(requirement->requireColourWitness);
+  EXPECT_FALSE(requirement->hdr);
+  EXPECT_FALSE(requirement->wcg);
+  auto intent = AdaptationIntent(snapshot.inventory.association, snapshot.inventory.modes[1]);
+  intent.configuration = *requirement;
+  const auto assessment = AssessPhysicalDisplayConfiguration(intent, snapshot, kNow);
+  EXPECT_EQ(assessment.decision, ConfigurationDecision::CHANGE_REQUIRED);
+  EXPECT_TRUE(assessment.changeMode);
+  EXPECT_FALSE(assessment.changeHdr);
+  EXPECT_FALSE(assessment.changeWcg);
+}
+
+TEST(TestDisplayAdaptation, R70HdrOnlyAndCombinedRequirementsRetainExactScope)
+{
+  auto snapshot = ColourSnapshot();
+  const auto scope = PhysicalDisplayRestorationScope::MODE_AND_COLOUR;
+  const auto& current = *snapshot.currentObservation;
+  ASSERT_TRUE(current.colour.hdrEnabled.has_value());
+  const bool target = !*current.colour.hdrEnabled;
+  auto requirement = BuildPlaybackConfigurationRequirement(scope, current, false, target);
+  ASSERT_TRUE(requirement);
+  EXPECT_EQ(requirement->mode, PhysicalDisplayModeRequirement::RETAIN);
+  EXPECT_EQ(requirement->hdr, std::optional{target});
+  EXPECT_FALSE(requirement->wcg);
+  EXPECT_FALSE(BuildPlaybackConfigurationRequirement(scope, current, false, current.colour.hdrEnabled));
+  const auto satisfied = BuildPlaybackConfigurationRequirement(scope, current, true,
+                                                                 current.colour.hdrEnabled);
+  ASSERT_TRUE(satisfied);
+  EXPECT_FALSE(satisfied->hdr);
+  requirement = BuildPlaybackConfigurationRequirement(scope, current, true, target);
+  ASSERT_TRUE(requirement);
+  EXPECT_EQ(requirement->mode, PhysicalDisplayModeRequirement::SELECT);
+  EXPECT_EQ(requirement->hdr, std::optional{target});
+  EXPECT_FALSE(BuildPlaybackConfigurationRequirement(PhysicalDisplayRestorationScope::MODE_ONLY,
+                                                     current, true, target));
+  snapshot.currentObservation->colour.wcgEnabled.reset();
+  EXPECT_FALSE(BuildPlaybackConfigurationRequirement(scope, *snapshot.currentObservation,
+                                                     true, target));
 }

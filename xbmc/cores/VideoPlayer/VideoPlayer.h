@@ -449,6 +449,16 @@ protected:
   bool OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset = true);
   bool OpenAudioStream(CDVDStreamInfo& hint, bool reset = true);
   bool OpenVideoStream(CDVDStreamInfo& hint, bool reset = true);
+  void PublishDisplayAdaptationEvidence(const CDVDStreamInfo* hint,
+                                        bool itemBoundary,
+                                        bool stopped = false,
+                                        bool configured = false,
+                                        std::optional<KODI::WINDOWING::VideoScanType> decodedScan =
+                                            std::nullopt,
+                                        std::optional<KODI::WINDOWING::VideoScanType> executionScan =
+                                            std::nullopt,
+                                        std::optional<KODI::WINDOWING::ExactPositiveRational>
+                                            configuredPresentationCadence = std::nullopt);
   bool OpenSubtitleStream(const CDVDStreamInfo& hint);
   bool OpenTeletextStream(CDVDStreamInfo& hint);
   bool OpenRadioRDSStream(CDVDStreamInfo& hint);
@@ -684,6 +694,9 @@ protected:
   } m_timeline;
 
   uint64_t m_packetSequence{0};
+  KODI::WINDOWING::PlaybackSessionIdentity m_displayAdaptationSession{};
+  std::uint64_t m_displayAdaptationContentRevision{};
+  std::optional<DecodedDisplayAdaptationEvidence> m_decodedDisplayAdaptationEvidence;
 
   CPlaybackOutputAdmission m_outputAdmission;
 

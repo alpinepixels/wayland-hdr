@@ -10,6 +10,7 @@
 
 #include "VideoColorPolicy.h"
 #include "VideoDecoderRoute.h"
+#include "windowing/DisplayAdaptation.h"
 #include "VideoPresentationGeometry.h"
 #include "VideoExecutionScanState.h"
 #include "ImportedVideoRepresentation.h"
@@ -153,6 +154,9 @@ struct VideoPresentationInfo
   // members. PresentationFrame persists those members individually.
   QualifiedVideoSource source;
   VideoExecutionScanState executionScanState;
+  // The actual float rate accepted by RenderManager, represented exactly as its binary rational
+  // and qualified only for the source lifetime that configured it.
+  std::optional<KODI::WINDOWING::ExactPositiveRational> configuredPresentationCadence;
   std::string stereoMode;
 
   VideoColorPolicyResult colorPolicy;

@@ -26426,3 +26426,24 @@ msgstr ""
 msgctxt "#40804"
 msgid "{0:.1f} dB"
 msgstr ""
+
+#. Native display adaptation
+#: system/settings/settings.xml
+msgctxt "#40805"
+msgid "Automatically enable display HDR"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40806"
+msgid "On supported native display backends, enable physical display HDR for qualified HDR playback and restore the original display configuration when playback ends. This does not control HDR surface output to the compositor."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40807"
+msgid "Switch display to SDR for SDR playback"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40808"
+msgid "On supported native display backends, disable HDR for qualified SDR output and restore the original display configuration when playback ends."
+msgstr ""

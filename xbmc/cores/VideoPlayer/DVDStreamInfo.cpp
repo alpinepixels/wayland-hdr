@@ -71,6 +71,7 @@ void CDVDStreamInfo::Clear()
   dovi = {};
   containerAssociation.reset();
   sourceCodedFormat = {};
+  displayAdaptationContent = {};
 
   channels   = 0;
   samplerate = 0;
@@ -244,6 +245,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
   dovi = right.dovi;
   containerAssociation = right.containerAssociation;
   sourceCodedFormat = right.sourceCodedFormat;
+  displayAdaptationContent = right.displayAdaptationContent;
 
   // AUDIO
   channels      = right.channels;

@@ -12,7 +12,8 @@ namespace KODI::WINDOWING::WAYLAND
     const KWinSelectedOutputObservation& observation,
     const KWinOutputRequest& request,
     bool hdrControlSupported,
-    bool transactionPending)
+    bool transactionPending,
+    bool wcgControlSupported = false)
 {
   KWinPolicyModeCatalogue catalogue;
 
@@ -35,17 +36,18 @@ namespace KODI::WINDOWING::WAYLAND
   }
 
   return CKWinOutputRequestPolicy::Resolve(
-      observation, catalogue, request, hdrControlSupported, transactionPending);
+      observation, catalogue, request, hdrControlSupported, transactionPending, wcgControlSupported);
 }
 
-// Native mode changes require the separately published, exact physical mode
-// catalogue. HDR-only policy retains its existing observation-based contract.
+// All configuration requests require the separately published exact catalogue.
+// The observation-only overload cannot establish a catalogue generation.
 [[nodiscard]] inline KWinOutputRequestResult ResolveKWinObservedRequest(
     const KWinSelectedOutputObservation& observation,
     const KWinQualifiedPhysicalModeCatalogue& physicalCatalogue,
     const KWinOutputRequest& request,
     bool hdrControlSupported,
-    bool transactionPending)
+    bool transactionPending,
+    bool wcgControlSupported = false)
 {
   KWinPolicyModeCatalogue catalogue;
   if (observation.device)
@@ -56,6 +58,13 @@ namespace KODI::WINDOWING::WAYLAND
     catalogue.deviceLifetime = device.deviceLifetime;
     catalogue.completedGeneration = physicalCatalogue.deviceCompletedGeneration;
     catalogue.complete = device.complete && device.modeCatalogueComplete &&
+                         physicalCatalogue.selectedOutputGeneration ==
+                             observation.selectedOutputGeneration &&
+                         physicalCatalogue.resolverPublicationGeneration ==
+                             observation.publicationGeneration &&
+                         physicalCatalogue.connectorName == device.connectorName &&
+                         physicalCatalogue.replicationSourceKnown == device.replicationSourceKnown &&
+                         physicalCatalogue.replicationSourceUuid == device.replicationSourceUuid &&
                          physicalCatalogue.deviceLifetime == device.deviceLifetime &&
                          physicalCatalogue.deviceCompletedGeneration ==
                              device.completedGeneration &&
@@ -80,7 +89,7 @@ namespace KODI::WINDOWING::WAYLAND
 
   return CKWinOutputRequestPolicy::Resolve(
       observation, catalogue, request,
-      hdrControlSupported, transactionPending);
+      hdrControlSupported, transactionPending, wcgControlSupported);
 }
 
 } // namespace KODI::WINDOWING::WAYLAND

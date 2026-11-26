@@ -165,6 +165,7 @@ public:
 
   // Implementation of CWinSystemBase via CWinSystemWaylandEGLContext
   CRenderSystemBase *GetRenderSystem() override { return this; }
+  [[nodiscard]] bool UsesCompositorManagedHdrOutput() const noexcept override { return true; }
   bool InitWindowSystem() override;
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
@@ -172,6 +173,10 @@ public:
   bool SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
+  [[nodiscard]] bool PreservesPresentationTargetOnVideoDetach() const noexcept override
+  {
+    return true;
+  }
   bool SetGuiCompositing(int colorTransfer) override;
   KODI::VIDEO::GuiCompositePreparationProducerSnapshot
   GetOutputPreparationGuiSnapshot() const override;

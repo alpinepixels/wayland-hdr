@@ -10,6 +10,7 @@
 
 #include "DVDDemuxers/DVDDemux.h"
 #include "VideoSourceQualification.h"
+#include "windowing/DisplayAdaptation.h"
 
 #include <optional>
 
@@ -86,6 +87,8 @@ public:
   AVDOVIDecoderConfigurationRecord dovi{};
   std::optional<ContainerVideoStreamAssociation> containerAssociation;
   KODI::VIDEO::VideoSourceCodedFormat sourceCodedFormat;
+  // Parent-issued stream envelope identity. Not a codec compatibility or demuxer fact.
+  KODI::WINDOWING::PlaybackDisplayContentIdentity displayAdaptationContent;
 
   // AUDIO
   int channels;

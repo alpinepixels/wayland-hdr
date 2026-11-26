@@ -793,6 +793,24 @@ struct VideoColorPolicyResult
     const DisplayColorCapabilities& display,
     const VideoColorPolicySettings& settings);
 
+//! A route requirement only: no display, runtime, processing or presentation authority.
+//! REQUIRE_HDR describes the processed PQ route, not the source's original encoding.
+enum class ProspectiveNativeColourRequirement
+{
+  UNDETERMINED,
+  PRESERVE,
+  REQUIRE_SDR,
+  REQUIRE_HDR,
+};
+
+//! The caller must separately establish physical native PQ support and request permission.
+//! Active display luminance is not required here; it remains mandatory for actual PQ policy.
+[[nodiscard]] ProspectiveNativeColourRequirement ResolveProspectiveNativeColourRequirement(
+    const VideoColorPolicyInput& input,
+    const RendererColorCapabilities& renderer,
+    const VideoColorPolicySettings& settings,
+    bool nativePqRouteSupported);
+
 [[nodiscard]] ColorPolicyTransportStatus ValidateColorPolicyTransport(
     const VideoSourceColorState& source, const VideoColorPolicyResult& policy);
 

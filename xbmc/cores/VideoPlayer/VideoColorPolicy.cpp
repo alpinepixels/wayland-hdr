@@ -112,8 +112,18 @@ constexpr VideoColorFallbackTrigger ALL_EXECUTION_FAILURES =
     VideoColorFallbackTrigger::METADATA_MAPPING_FAILURE |
     VideoColorFallbackTrigger::RENDER_FAILURE | VideoColorFallbackTrigger::TARGET_RESOURCE_FAILURE;
 
-bool HasValidHdrTargetLuminance(const DisplayColorCapabilities& display)
+// An internal route probe can ask whether the decoded source and renderer have a PQ route
+// before the compositor exposes active HDR luminance. It is not a display observation and
+// must never escape as a VideoColorPolicyResult. Normal presentation retains every check.
+struct PolicyRouteDisplay : DisplayColorCapabilities
 {
+  bool prospectiveNativeConfiguration{false};
+};
+
+bool HasPqRouteLuminancePrerequisite(const PolicyRouteDisplay& display)
+{
+  if (display.prospectiveNativeConfiguration)
+    return true;
   return display.peakLuminanceNits && std::isfinite(*display.peakLuminanceNits) &&
          *display.peakLuminanceNits > 0.0F &&
          (!display.minimumLuminanceNits ||
@@ -666,7 +676,7 @@ bool IsSafeFallbackDirectValid(const VideoSourceColorState& source,
 
 VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                                        const RendererColorCapabilities& renderer,
-                                       const DisplayColorCapabilities& display,
+                                       const PolicyRouteDisplay& display,
                                        const VideoColorPolicySettings& settings,
                                        SourceScanMode scanMode,
                                        VideoProcessingColorState processing,
@@ -683,7 +693,7 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
     result.canToneMap = canToneMap;
     return result;
   };
-  if (!WantsSdr(display, settings) && display.pqBt2020 && HasValidHdrTargetLuminance(display))
+  if (!WantsSdr(display, settings) && display.pqBt2020 && HasPqRouteLuminancePrerequisite(display))
   {
     if (processing.path == ProcessingPath::NONE)
     {
@@ -753,7 +763,7 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
 
   const PolicyReason failureReason = WantsSdr(display, settings)
                                          ? PolicyReason::TONE_MAPPING_UNAVAILABLE
-                                     : display.pqBt2020 && !HasValidHdrTargetLuminance(display)
+                                     : display.pqBt2020 && !HasPqRouteLuminancePrerequisite(display)
                                          ? PolicyReason::HDR_TARGET_LUMINANCE_UNAVAILABLE
                                          : PolicyReason::HDR_DISPLAY_UNAVAILABLE;
   return withToneMapEvidence(RejectResult(source, renderer, display, settings,
@@ -762,7 +772,7 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
 
 VideoColorPolicyResult ResolveBaseLayer(const VideoSourceColorState& source,
                                         const RendererColorCapabilities& renderer,
-                                        const DisplayColorCapabilities& display,
+                                        const PolicyRouteDisplay& display,
                                         const VideoColorPolicySettings& settings,
                                         SourceScanMode scanMode,
                                         DolbyVisionReshapeMode reshape,
@@ -776,7 +786,7 @@ VideoColorPolicyResult ResolveBaseLayer(const VideoSourceColorState& source,
 
 VideoColorPolicyResult ResolveHlgBaseLayer(const VideoSourceColorState& source,
                                            const RendererColorCapabilities& renderer,
-                                           const DisplayColorCapabilities& display,
+                                           const PolicyRouteDisplay& display,
                                            const VideoColorPolicySettings& settings,
                                            SourceScanMode scanMode)
 {
@@ -821,7 +831,7 @@ VideoColorPolicyResult ResolveHlgBaseLayer(const VideoSourceColorState& source,
                    ToneMapMode::HLG_TO_SDR, DynamicMetadataMode::RETAIN_ONLY},
                   OutputEncoding::SDR_BT709);
 
-  if (!wantSdr && display.pqBt2020 && canPq && HasValidHdrTargetLuminance(display))
+  if (!wantSdr && display.pqBt2020 && canPq && HasPqRouteLuminancePrerequisite(display))
     return Result(source, renderer, display, settings, PolicyDisposition::SAFE_FALLBACK,
                   ColorExecutionDisposition::SAFE_FALLBACK,
                   SafeFallbackExecution::QUALIFIED_PROCESSING,
@@ -953,24 +963,27 @@ ColorPolicyTransportStatus ValidateColorPolicyTransport(
   return ColorPolicyTransportStatus::INVALID_SEMANTIC_DISPOSITION;
 }
 
-VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& input,
-                                               const RendererColorCapabilities& renderer,
-                                               const DisplayColorCapabilities& display,
-                                               const VideoColorPolicySettings& settings)
+static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
+    const VideoColorPolicyInput& input,
+    const RendererColorCapabilities& renderer,
+    const PolicyRouteDisplay& display,
+    const VideoColorPolicySettings& settings)
 {
   const VideoSourceColorState& source = input.source;
   const SourceScanMode scanMode = input.scanMode;
   if (!source.IsStructurallyValid())
     return RejectResult(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
                         PolicyReason::INVALID_SOURCE);
-  if (renderer.generation == 0 || display.generation == 0)
+  if (renderer.generation == 0 ||
+      (!display.prospectiveNativeConfiguration && display.generation == 0))
     return RejectResult(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
                         PolicyReason::INVALID_CAPABILITY_GENERATION);
   if (settings.generation == 0 || !std::isfinite(settings.toneMapParameter) ||
       settings.toneMapParameter <= 0.0F)
     return RejectResult(source, renderer, display, settings, PolicyDisposition::INVALID_INPUT,
                         PolicyReason::INVALID_SETTINGS_GENERATION);
-  if (display.capabilityQueryStatus != DisplayCapabilityQueryStatus::AVAILABLE &&
+  if (!display.prospectiveNativeConfiguration &&
+      display.capabilityQueryStatus != DisplayCapabilityQueryStatus::AVAILABLE &&
       display.capabilityQueryStatus != DisplayCapabilityQueryStatus::UNSUPPORTED)
     return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                         PolicyReason::DISPLAY_CAPABILITY_UNKNOWN);
@@ -1113,7 +1126,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
                       {ProcessingPath::COLOR_PROCESSOR, DolbyVisionReshapeMode::NONE,
                        ToneMapMode::HLG_TO_SDR},
                       OutputEncoding::SDR_BT709);
-      if (!wantSdr && display.pqBt2020 && canPq && HasValidHdrTargetLuminance(display))
+      if (!wantSdr && display.pqBt2020 && canPq && HasPqRouteLuminancePrerequisite(display))
         return Result(
             source, renderer, display, settings, PolicyDisposition::SUPPORTED,
             ColorExecutionDisposition::QUALIFIED, SafeFallbackExecution::NONE, PolicyReason::NONE,
@@ -1269,7 +1282,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
         if (WantsSdr(display, settings) || !display.pqBt2020)
           return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                               PolicyReason::HDR_DISPLAY_UNAVAILABLE);
-        if (!HasValidHdrTargetLuminance(display))
+        if (!HasPqRouteLuminancePrerequisite(display))
           return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                               PolicyReason::HDR_TARGET_LUMINANCE_UNAVAILABLE);
 
@@ -1415,7 +1428,7 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
             OutputEncoding::SDR_BT709);
 
       if (!wantSdr && display.pqBt2020 && canPq &&
-          HasValidHdrTargetLuminance(display))
+          HasPqRouteLuminancePrerequisite(display))
         return Result(
             source, renderer, display, settings,
             PolicyDisposition::SAFE_FALLBACK,
@@ -1474,6 +1487,61 @@ VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& inpu
 
   return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                       PolicyReason::INVALID_SOURCE);
+}
+
+VideoColorPolicyResult ResolveVideoColorPolicy(const VideoColorPolicyInput& input,
+                                               const RendererColorCapabilities& renderer,
+                                               const DisplayColorCapabilities& display,
+                                               const VideoColorPolicySettings& settings)
+{
+  return ResolveVideoColorPolicyRoute(input, renderer, {display, false}, settings);
+}
+
+ProspectiveNativeColourRequirement ResolveProspectiveNativeColourRequirement(
+    const VideoColorPolicyInput& input,
+    const RendererColorCapabilities& renderer,
+    const VideoColorPolicySettings& settings,
+    bool nativePqRouteSupported)
+{
+  using Requirement = ProspectiveNativeColourRequirement;
+  const auto& source = input.source;
+  // Unknown colour is not evidence for switching a desktop to SDR. Native opaque
+  // platform output also cannot be inferred to be a Wayland PQ route.
+  if (!source.IsStructurallyValid() || IsOpaque(source) ||
+      source.classification == VideoSourceClassification::UNKNOWN ||
+      source.classification == VideoSourceClassification::CONTRADICTORY)
+    return Requirement::UNDETERMINED;
+
+  const bool forceSdr = settings.hdrOutputPreference == HdrOutputPreference::FORCE_SDR;
+  const bool sourceSdr = source.classification == VideoSourceClassification::SDR;
+  if (settings.hdrOutputPreference != HdrOutputPreference::AUTO && !forceSdr &&
+      settings.hdrOutputPreference != HdrOutputPreference::FORCE_HDR)
+    return Requirement::UNDETERMINED;
+
+  // This deliberately carries no physical generation, luminance, native DV, native HLG,
+  // or native HDR10+ facts. Only the tested prospective route is enabled, not an output
+  // capability publication. The result below is reduced to a requirement, never submitted.
+  PolicyRouteDisplay route;
+  route.prospectiveNativeConfiguration = true;
+  const bool testPq = !forceSdr && !sourceSdr;
+  if (testPq && !nativePqRouteSupported)
+    return Requirement::UNDETERMINED;
+  route.hdrEnabled = testPq;
+  route.pqBt2020 = testPq;
+  const auto policy = ResolveVideoColorPolicyRoute(input, renderer, route, settings);
+  if (policy.execution == ColorExecutionDisposition::REJECT)
+    return Requirement::UNDETERMINED;
+
+  if (testPq && policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020)
+    return Requirement::REQUIRE_HDR;
+  if (!testPq && policy.desiredOutput.encoding == OutputEncoding::SDR_BT709)
+  {
+    // FORCE_HDR on an SDR source is not authority for an SDR desktop mutation.
+    if (sourceSdr && settings.hdrOutputPreference == HdrOutputPreference::FORCE_HDR)
+      return Requirement::PRESERVE;
+    return Requirement::REQUIRE_SDR;
+  }
+  return Requirement::UNDETERMINED;
 }
 
 DisplayColorCapabilities MakeDisplayColorCapabilities(const DisplayCapabilityQuery& query,

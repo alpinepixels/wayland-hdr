@@ -56,6 +56,18 @@ void CApplicationPlayerCallback::OnPlayBackEnded()
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 
+void CApplicationPlayerCallback::OnPlaybackDisplayAdaptationEvidence(
+    KODI::WINDOWING::PlaybackVideoContentEvidence evidence,
+    bool itemBoundary,
+    bool stopped)
+{
+  // This callback may originate on the VideoPlayer worker. ApplicationPlayer only copies the
+  // value into a bounded mailbox; policy and native work stay on the application owner.
+  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  if (appPlayer)
+    appPlayer->PublishPlaybackDisplayAdaptationEvidence(std::move(evidence), itemBoundary, stopped);
+}
+
 namespace
 {
 bool ShouldUpdateStreamDetails(const CFileItem& file)

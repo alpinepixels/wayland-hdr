@@ -207,6 +207,14 @@ bool IsHDRDisplay(const std::string& /*condition*/,
   return CServiceBroker::GetWinSystem()->IsHDRDisplay();
 }
 
+bool UsesCompositorManagedHdrOutput(const std::string& /*condition*/,
+                                    const std::string& /*value*/,
+                                    const SettingConstPtr& /*setting*/)
+{
+  const auto* system = CServiceBroker::GetWinSystem();
+  return system && system->UsesCompositorManagedHdrOutput();
+}
+
 bool SupportsHdrGuiOutput(const std::string& /*condition*/,
                           const std::string& /*value*/,
                           const SettingConstPtr& /*setting*/)
@@ -556,6 +564,7 @@ void CSettingConditions::Initialize()
   m_complexConditions.try_emplace("supportsvideosuperresolution", SupportsVideoSuperResolution);
   m_complexConditions.try_emplace("supportsdolbyvision", SupportsDolbyVision);
   m_complexConditions.try_emplace("ishdrdisplay", IsHDRDisplay);
+  m_complexConditions.try_emplace("compositormanagedhdr", UsesCompositorManagedHdrOutput);
   m_complexConditions.try_emplace("supportshdrguioutput", SupportsHdrGuiOutput);
   m_complexConditions.try_emplace("ismasteruser", IsMasterUser);
   m_complexConditions.try_emplace("hassubtitlesfontextensions", HasSubtitlesFontExtensions);

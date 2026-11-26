@@ -37,4 +37,8 @@ public:
   void OnAVStarted(const CFileItem& file) override;
   void RequestVideoSettings(const CFileItem& fileItem) override;
   void StoreVideoSettings(const CFileItem& fileItem, const CVideoSettings& vs) override;
+  void OnPlaybackDisplayAdaptationEvidence(
+      KODI::WINDOWING::PlaybackVideoContentEvidence evidence,
+      bool itemBoundary,
+      bool stopped) override;
 };

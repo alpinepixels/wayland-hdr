@@ -321,6 +321,8 @@ private:
   void RetireGraphicsSessionAuthority();
   void PrintStartupLog();
   void ResetCurrentItem();
+  [[nodiscard]] bool DrainPlaybackDisplayAdaptationForShutdown();
+  void CloseAppInboundPort();
 
   mutable CCriticalSection
       m_critSection; /*!< critical section for all changes to this class, except for changes to triggers */

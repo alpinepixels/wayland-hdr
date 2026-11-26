@@ -9,6 +9,8 @@
 #pragma once
 
 #include "KWinManualModeRequest.h"
+#include "KWinOutputRequestPolicy.h"
+#include "KWinOutputTransactionReconciler.h"
 #include "windowing/DisplayAdaptation.h"
 
 #include <algorithm>
@@ -65,6 +67,22 @@ inline constexpr auto KWIN_MAX_PHYSICAL_OBSERVATION_AGE = std::chrono::hours{24}
       return KWinInternalModeRequestGateEnabled(internalGate);
   }
   return false;
+}
+
+//! Playback policy permission is independent of the experimental manual request-file gate.
+//! The exact development token is still required; normal production actuation remains disabled.
+[[nodiscard]] inline bool KWinPlaybackModeRequestPermissionEnabled(
+    bool nativeExecutionAvailable, const char* internalGate)
+{
+  return nativeExecutionAvailable && KWinInternalModeRequestGateEnabled(internalGate);
+}
+
+//! Separate automatic-colour qualification permission; the manual file gate grants none.
+[[nodiscard]] inline bool KWinPlaybackColourRequestPermissionEnabled(
+    bool playbackPermission, bool protocolSupported, const char* colourGate)
+{
+  return playbackPermission && protocolSupported && colourGate &&
+         std::string_view(colourGate) == "QUALIFIED_INTERNAL_COLOUR_REQUESTS";
 }
 
 //! Stable mapping from the completed KWin value snapshot into the shared contract.
@@ -165,7 +183,8 @@ BuildKWinPhysicalDisplaySnapshot(const KWinQualifiedPhysicalModeCatalogue& catal
         PhysicalDisplayMode{{device.width, device.height}, device.refreshMilliHz, true, false},
         KWinNativeModeContractIdentity(device.deviceLifetime, device.currentModeIdentity),
         device.completedAt,
-        current ? DisplayQualificationState::CURRENT : DisplayQualificationState::STALE};
+        current ? DisplayQualificationState::CURRENT : DisplayQualificationState::STALE,
+        {device.hdrSupported, device.hdrEnabled, device.wcgSupported, device.wcgEnabled}};
   }
 
   if (!snapshot.IsStructurallyValid())
@@ -199,14 +218,15 @@ BuildKWinCompletedPhysicalObservation(const PhysicalOutputSurfaceAssociation& as
   observation.currentNativeModeIdentity =
       KWinNativeModeContractIdentity(device.deviceLifetime, device.currentModeIdentity);
   observation.observedAt = device.completedAt;
+  observation.colour = {device.hdrSupported, device.hdrEnabled, device.wcgSupported,
+                        device.wcgEnabled};
   observation.state = DisplayQualificationState::CURRENT;
   return observation.IsStructurallyValid() ? std::optional{std::move(observation)} : std::nullopt;
 }
 
-//! Materialise the exact observation retained by the native reconciler after it proved VERIFIED.
-//! This never reads the device observer and cannot substitute a later, unrelated snapshot.
+//! Project an immutable native transaction observation. This does not grant verification.
 [[nodiscard]] inline std::optional<PhysicalDisplayModeObservation>
-BuildKWinVerifiedPhysicalObservation(const PhysicalOutputSurfaceAssociation& association,
+BuildKWinTransactionPhysicalObservation(const PhysicalOutputSurfaceAssociation& association,
                                      const KWinTransactionOutput& verified)
 {
   if (!association.IsValid() || verified.identity.uuid.empty() ||
@@ -233,8 +253,116 @@ BuildKWinVerifiedPhysicalObservation(const PhysicalOutputSurfaceAssociation& ass
   observation.currentNativeModeIdentity = KWinNativeModeContractIdentity(
       verified.identity.deviceLifetime, verified.currentModeIdentity);
   observation.observedAt = verified.observedAt;
+  observation.colour = {verified.hdrSupported, verified.hdr, verified.wcgSupported,
+                        verified.wcgEnabled};
   observation.state = DisplayQualificationState::CURRENT;
   return observation.IsStructurallyValid() ? std::optional{std::move(observation)} : std::nullopt;
+}
+
+//! Materialise the exact observation retained by the reconciler after it proved VERIFIED.
+[[nodiscard]] inline std::optional<PhysicalDisplayModeObservation>
+BuildKWinVerifiedPhysicalObservation(const PhysicalOutputSurfaceAssociation& association,
+                                     const KWinTransactionOutput& verified)
+{
+  return BuildKWinTransactionPhysicalObservation(association, verified);
+}
+
+//! Bind the immutable preparation observation to the exact shared transaction and intent.
+//! Do not use the resolver's publication generation or the session's desktop baseline.
+[[nodiscard]] inline std::optional<KODI::WINDOWING::PhysicalDisplayTransactionConfigurationBaseline>
+BuildKWinConfigurationBaseline(const PhysicalDisplayTransactionIdentity& transaction,
+                               const PhysicalDisplayModeIntent& intent,
+                               const KWinTransactionOutput& baseline)
+{
+  if (!intent.IsConfigurationValid() || intent.configuration.IsLegacyModeOnly() ||
+      transaction.request != intent.identity ||
+      transaction.owner != BackendScopedDisplayIdentity{"kwin-native-configuration-owner",
+                                                        "singleton"} ||
+      baseline.deviceGeneration != baseline.publicationGeneration ||
+      baseline.presentationSurfaceGeneration == 0 || baseline.waylandOutputGlobal == 0 ||
+      baseline.catalogueGeneration != intent.target.catalogue.generation ||
+      intent.output.presentationSurfaceIdentity !=
+          BackendScopedDisplayIdentity{"wayland-presentation-surface",
+                                       std::to_string(baseline.presentationSurfaceGeneration)} ||
+      intent.output.output.backendOutputIdentity !=
+          BackendScopedDisplayIdentity{"kwin-wayland-output",
+                                       std::to_string(baseline.waylandOutputGlobal)})
+    return std::nullopt;
+  auto observation = BuildKWinTransactionPhysicalObservation(intent.output, baseline);
+  if (!observation)
+    return std::nullopt;
+  if (intent.configuration.mode == KODI::WINDOWING::PhysicalDisplayModeRequirement::RETAIN &&
+      (observation->currentNativeModeIdentity != intent.target.nativeModeIdentity ||
+       !observation->currentMode->Equivalent(intent.target.mode)))
+    return std::nullopt;
+  KODI::WINDOWING::PhysicalDisplayTransactionConfigurationBaseline result{
+      transaction, std::move(*observation)};
+  return result.IsValidFor(transaction) ? std::optional{std::move(result)} : std::nullopt;
+}
+
+//! Project the native terminal record without discarding a failed physical witness or
+//! rebinding it to a different transaction. Shared validation is required before release.
+[[nodiscard]] inline std::optional<KODI::WINDOWING::PhysicalDisplayResolutionEvidence>
+BuildKWinColourTerminalResolutionEvidence(
+    const PhysicalDisplayTransactionIdentity& transaction,
+    const PhysicalDisplayModeIntent& intent,
+    const KWinTransactionOutput& baseline,
+    const KWinColourTerminalResolution& terminal)
+{
+  using namespace KODI::WINDOWING;
+  if (terminal.token != transaction.sequence)
+    return std::nullopt;
+  const auto bound = BuildKWinConfigurationBaseline(transaction, intent, baseline);
+  if (!bound)
+    return std::nullopt;
+  std::optional<PhysicalDisplayModeObservation> physical;
+  if (terminal.observation)
+  {
+    physical = BuildKWinTransactionPhysicalObservation(intent.output, *terminal.observation);
+    if (!physical)
+      return std::nullopt;
+  }
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = intent.identity;
+  outcome.origin = intent.origin;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::FAILED_AFTER_SUBMISSION_RESOLVED;
+  outcome.transaction = transaction;
+  outcome.configurationBaseline = bound;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  outcome.resolutionEvidence = PhysicalDisplayResolutionEvidence{
+      terminal.applied ? PhysicalDisplayResolutionEvidenceKind::COLOUR_ACKNOWLEDGED_UNVERIFIED
+                       : PhysicalDisplayResolutionEvidenceKind::COLOUR_FAILED_CALLBACK_RECONCILED,
+      transaction, physical, terminal.callbackAt};
+  return AssessTerminalColourConfigurationEffect(outcome, intent) ? outcome.resolutionEvidence
+                                                                  : std::nullopt;
+}
+
+[[nodiscard]] inline KODI::WINDOWING::PhysicalDisplayConfigurationRequirement
+KWinManualConfiguration(const KWinManualModeRequest& request)
+{
+  using Mode = KODI::WINDOWING::PhysicalDisplayModeRequirement;
+  return {request.retainMode ? Mode::RETAIN : Mode::SELECT, request.hdr, request.wcg};
+}
+
+//! Legacy mode-only requests retain their established contract. Nonlegacy playback requires
+//! its own explicit colour permission; manual qualification does not supply that permission.
+[[nodiscard]] inline bool IsKWinNativeIntentAdmissible(const PhysicalDisplayModeIntent& intent,
+                                                       bool playbackColourPermitted = false)
+{
+  return intent.IsValid() ||
+         (intent.IsConfigurationValid() && !intent.configuration.IsLegacyModeOnly() &&
+          (intent.origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL ||
+           playbackColourPermitted));
+}
+
+[[nodiscard]] inline bool IsKWinNativeIntentQualified(
+    const PhysicalDisplayModeIntent& intent, const QualifiedPhysicalDisplaySnapshot& snapshot,
+    std::chrono::steady_clock::time_point now, bool playbackColourPermitted = false)
+{
+  if (intent.configuration.IsLegacyModeOnly())
+    return intent.IsQualifiedBy(snapshot, now, KWIN_MAX_PHYSICAL_OBSERVATION_AGE);
+  return IsKWinNativeIntentAdmissible(intent, playbackColourPermitted) &&
+         KODI::WINDOWING::IsPhysicalDisplayConfigurationChangeQualified(intent, snapshot, now);
 }
 
 [[nodiscard]] inline std::optional<PhysicalDisplayModeIntent> BuildManualPhysicalModeIntent(
@@ -275,8 +403,8 @@ BuildKWinVerifiedPhysicalObservation(const PhysicalOutputSurfaceAssociation& ass
   intent.output = snapshot.inventory.association;
   intent.target = *target;
   intent.admissionDeadline = deadline;
-  if (!intent.IsQualifiedBy(snapshot, std::chrono::steady_clock::now(),
-                            KWIN_MAX_PHYSICAL_OBSERVATION_AGE))
+  intent.configuration = KWinManualConfiguration(request);
+  if (!IsKWinNativeIntentQualified(intent, snapshot, std::chrono::steady_clock::now()))
     return std::nullopt;
   return intent;
 }
@@ -285,10 +413,11 @@ BuildKWinVerifiedPhysicalObservation(const PhysicalOutputSurfaceAssociation& ass
     const PhysicalDisplayModeIntent& intent,
     const QualifiedPhysicalDisplaySnapshot& snapshot,
     const KWinQualifiedPhysicalModeCatalogue& catalogue,
-    const KWinSelectedOutputObservation& observation)
+    const KWinSelectedOutputObservation& observation,
+    bool playbackColourPermitted = false)
 {
-  if (!intent.IsQualifiedBy(snapshot, std::chrono::steady_clock::now(),
-                            KWIN_MAX_PHYSICAL_OBSERVATION_AGE) ||
+  if (!IsKWinNativeIntentQualified(intent, snapshot, std::chrono::steady_clock::now(),
+                                  playbackColourPermitted) ||
       observation.status != KWinOutputObservationStatus::CURRENT || !observation.device ||
       intent.identity.sequence == 0)
     return std::nullopt;
@@ -316,7 +445,121 @@ BuildKWinVerifiedPhysicalObservation(const PhysicalOutputSurfaceAssociation& ass
                                nativeMode->nativeModeIdentity,
                                nativeMode->width,
                                nativeMode->height,
-                               nativeMode->refreshMilliHz};
+                               nativeMode->refreshMilliHz,
+                               intent.configuration.mode == KODI::WINDOWING::PhysicalDisplayModeRequirement::RETAIN,
+                               intent.configuration.hdr, intent.configuration.wcg};
+}
+
+//! Bind the requested configuration to the same completed native observation and catalogue
+//! that produced the shared snapshot. This is a value projection, not mailbox or native
+//! execution permission. The existing legacy ingress remains independently gated.
+[[nodiscard]] inline std::optional<KWinOutputRequest> BuildKWinOutputConfigurationRequest(
+    const PhysicalDisplayModeIntent& intent,
+    const QualifiedPhysicalDisplaySnapshot& snapshot,
+    const KWinQualifiedPhysicalModeCatalogue& catalogue,
+    const KWinSelectedOutputObservation& observation,
+    std::uint64_t adapterLifetime,
+    std::chrono::steady_clock::time_point now)
+{
+  const auto exact = BuildKWinPhysicalDisplaySnapshot(catalogue, observation,
+                                                     snapshot.capabilities, adapterLifetime);
+  if (!exact || !exact->HasQualifiedCurrentMode() ||
+      exact->inventory.catalogue != snapshot.inventory.catalogue ||
+      exact->inventory.modes != snapshot.inventory.modes ||
+      exact->currentObservation != snapshot.currentObservation)
+    return std::nullopt;
+
+  const bool legacy = intent.configuration.IsLegacyModeOnly();
+  if (legacy)
+  {
+    if (!intent.IsQualifiedBy(snapshot, now, KWIN_MAX_PHYSICAL_OBSERVATION_AGE))
+      return std::nullopt;
+  }
+  else
+  {
+    using Decision = KODI::WINDOWING::PhysicalDisplayConfigurationDecision;
+    const auto assessment = KODI::WINDOWING::AssessPhysicalDisplayConfiguration(intent, snapshot,
+                                                                                now);
+    if (assessment.decision != Decision::CHANGE_REQUIRED &&
+        assessment.decision != Decision::NO_CHANGE)
+      return std::nullopt;
+    // Even a colour-aware mode-only mutation must verify both preserved colour values.
+    if (!snapshot.capabilities.physicalHdrObservation ||
+        !snapshot.capabilities.physicalWcgObservation ||
+        !snapshot.capabilities.physicalHdrVerification ||
+        !snapshot.capabilities.physicalWcgVerification ||
+        !exact->currentObservation->colour.hdrEnabled ||
+        !exact->currentObservation->colour.wcgEnabled)
+      return std::nullopt;
+  }
+
+  const auto nativeMode = std::find_if(catalogue.modes.begin(), catalogue.modes.end(),
+                                      [&](const auto& mode)
+  {
+    return KWinNativeModeContractIdentity(catalogue.deviceLifetime, mode.nativeModeIdentity) ==
+               intent.target.nativeModeIdentity &&
+           mode.width == intent.target.mode.pixelExtent.Width() &&
+           mode.height == intent.target.mode.pixelExtent.Height() &&
+           mode.refreshMilliHz == intent.target.mode.refreshMilliHz;
+  });
+  if (nativeMode == catalogue.modes.end())
+    return std::nullopt;
+
+  const auto& device = *observation.device;
+  KWinOutputRequest request;
+  request.expectedUuid = device.uuid;
+  request.expectedEdidDigest = device.edidDigest;
+  request.expectedDeviceLifetime = device.deviceLifetime;
+  request.expectedSelectedGeneration = observation.selectedOutputGeneration;
+  request.expectedDeviceGeneration = device.completedGeneration;
+  request.expectedPublicationGeneration = observation.publicationGeneration;
+  request.expectedCatalogueGeneration = catalogue.catalogueGeneration;
+  request.expectedPresentationSurfaceGeneration = catalogue.presentationSurfaceGeneration;
+  request.expectedWaylandOutputGlobal = catalogue.waylandOutputGlobal;
+  request.changeMode =
+      intent.configuration.mode == KODI::WINDOWING::PhysicalDisplayModeRequirement::SELECT;
+  request.targetMode = {nativeMode->width, nativeMode->height, nativeMode->refreshMilliHz,
+                        nativeMode->nativeModeIdentity};
+  request.changeHdr = intent.configuration.hdr.has_value();
+  request.targetHdr = intent.configuration.hdr.value_or(device.hdrEnabled);
+  request.targetWcg = intent.configuration.wcg;
+  request.requireColourWitness = !legacy;
+  return request;
+}
+
+//! The admitted policy proposal (not the requested mutations) is the sole source of native
+//! transaction properties. In particular, a satisfied mode or colour property is not marshalled.
+[[nodiscard]] inline std::optional<KWinTransactionIntent> BuildKWinConfigurationTransactionIntent(
+    const KWinOutputRequestResult& proposal)
+{
+  if (proposal.decision != KWinOutputRequestDecision::PROPOSED ||
+      (!proposal.changeMode && !proposal.changeHdr && !proposal.targetWcg) ||
+      proposal.mode.nativeModeIdentity == 0 || proposal.mode.width <= 0 ||
+      proposal.mode.height <= 0 || proposal.mode.refreshMilliHz <= 0)
+    return std::nullopt;
+  KWinTransactionIntent intent;
+  intent.changeMode = proposal.changeMode;
+  intent.changeHdr = proposal.changeHdr;
+  intent.width = proposal.mode.width;
+  intent.height = proposal.mode.height;
+  intent.refreshMilliHz = proposal.mode.refreshMilliHz;
+  intent.hdr = proposal.hdrEnabled;
+  intent.targetNativeModeIdentity = proposal.mode.nativeModeIdentity;
+  intent.targetWcg = proposal.targetWcg;
+  intent.requireColourWitness = proposal.requireColourWitness;
+  return intent;
+}
+
+//! Compare every desired property for supersession without treating new request identities
+//! alone as a configuration change. The old native obligation is still reconciled independently.
+[[nodiscard]] inline bool SameKWinDesiredConfiguration(const PhysicalDisplayModeIntent& lhs,
+                                                       const PhysicalDisplayModeIntent& rhs)
+{
+  return lhs.output == rhs.output && lhs.target.SameMode(rhs.target) &&
+         lhs.configuration.mode == rhs.configuration.mode &&
+         lhs.configuration.hdr == rhs.configuration.hdr &&
+         lhs.configuration.wcg == rhs.configuration.wcg &&
+         lhs.configuration.requireColourWitness == rhs.configuration.requireColourWitness;
 }
 
 struct KWinDisplayAdaptationAvailability
@@ -327,6 +570,8 @@ struct KWinDisplayAdaptationAvailability
   bool manualRequestPermitted{};
   bool internalRequestPermitted{};
   bool nativeTransactionOutstanding{};
+  bool manualColourRequestPermitted{};
+  bool internalColourRequestPermitted{};
 
   [[nodiscard]] bool CanAdmitManualRequest() const noexcept
   {
@@ -348,6 +593,8 @@ struct KWinPendingPhysicalModeRequest
   std::optional<KWinManualModeRequest> manualIngress;
   std::optional<PhysicalDisplayModeIntent> intent;
   DisplayModeRequestOrigin origin{DisplayModeRequestOrigin::PLAYBACK_POLICY};
+  bool withdrawn{};
+  bool submissionClaimed{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -358,7 +605,9 @@ struct KWinPendingPhysicalModeRequest
         (origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL ||
          identity.sequence != manualIngress->requestSequence || manualIngress->requestSequence == 0))
       return false;
-    if (intent && (!intent->IsValid() || intent->identity != identity || intent->origin != origin))
+    // Structural validity is not permission. The mailbox and final submission enforce the gate.
+    if (intent && (!IsKWinNativeIntentAdmissible(*intent, true) || intent->identity != identity ||
+                   intent->origin != origin))
       return false;
     return !manualIngress || !intent || origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
   }
@@ -422,6 +671,47 @@ public:
     return m_availability;
   }
 
+  void PublishPlaybackAuthorization(
+      KODI::WINDOWING::PlaybackDisplayModeAuthorization authorization)
+  {
+    if (!authorization.IsValid())
+      return;
+    std::lock_guard lock{m_mutex};
+    if (m_playbackAuthorization)
+    {
+      const auto& current = *m_playbackAuthorization;
+      if (authorization.session.value < current.session.value ||
+          (authorization.session == current.session &&
+           (authorization.contentRevision.value < current.contentRevision.value ||
+            (current.stopped && !authorization.stopped))))
+        return;
+      if (authorization.session == current.session &&
+          authorization.contentRevision == current.contentRevision && current.IsRevoked())
+      {
+        authorization.itemBoundary = authorization.itemBoundary || current.itemBoundary;
+        authorization.stopped = authorization.stopped || current.stopped;
+      }
+    }
+    m_playbackAuthorization = authorization;
+    if (m_preparingRequest &&
+        m_preparingRequest->origin == DisplayModeRequestOrigin::PLAYBACK_POLICY &&
+        !m_preparingRequest->submissionClaimed && m_preparingRequest->intent &&
+        (m_preparingRequest->intent->session != std::optional{authorization.session} ||
+         m_preparingRequest->intent->contentRevision !=
+             std::optional{authorization.contentRevision} ||
+         (!m_preparingRequest->intent->configuration.IsLegacyModeOnly() &&
+          m_preparingRequest->intent->nativeColourRequirement != authorization.nativeColourRequirement) ||
+         authorization.IsRevoked()))
+      m_preparingRequest->withdrawn = true;
+  }
+
+  void PublishPlaybackPolicyRevision(
+      std::optional<KODI::WINDOWING::DisplayAdaptationPolicyRevision> revision)
+  {
+    std::lock_guard lock{m_mutex};
+    m_playbackPolicyRevision = revision;
+  }
+
   [[nodiscard]] KWinIntentPublishResult PublishManual(
       KWinManualModeRequest request,
       DisplayModeRequestIdentity identity,
@@ -434,11 +724,14 @@ public:
 
   [[nodiscard]] KWinIntentPublishResult PublishIntent(PhysicalDisplayModeIntent intent)
   {
-    if (!intent.IsValid() || intent.origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL)
+    if (!IsKWinNativeIntentAdmissible(intent, true) ||
+        intent.origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL)
       return KWinIntentPublishResult::INVALID;
 
     std::lock_guard lock{m_mutex};
-    if (!m_availability.internalRequestPermitted)
+    if (!m_availability.internalRequestPermitted ||
+        (!intent.configuration.IsLegacyModeOnly() &&
+         !m_availability.internalColourRequestPermitted))
       return KWinIntentPublishResult::DISABLED;
     const auto origin = intent.origin;
     KWinPendingPhysicalModeRequest next{intent.identity, intent.admissionDeadline, std::nullopt,
@@ -457,12 +750,17 @@ public:
   {
     std::lock_guard lock{m_mutex};
     if (!m_pending || m_pending->identity != identity || !m_pending->manualIngress ||
-        !intent.IsValid() || intent.identity != identity ||
+        !IsKWinNativeIntentAdmissible(intent) || intent.identity != identity ||
         intent.origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL ||
         intent.purpose != DisplayModeRequestPurpose::EXPERIMENTAL_MODE_CHANGE ||
         intent.admissionDeadline != m_pending->deadline)
       return false;
     const auto& request = *m_pending->manualIngress;
+    const auto configuration = KWinManualConfiguration(request);
+    if (intent.configuration.mode != configuration.mode ||
+        intent.configuration.hdr != configuration.hdr ||
+        intent.configuration.wcg != configuration.wcg)
+      return false;
     if (intent.output.output.outputLifetime != request.deviceLifetime ||
         intent.output.output.stablePhysicalIdentity !=
             std::optional{BackendScopedDisplayIdentity{"kwin-physical-display",
@@ -492,6 +790,47 @@ public:
     return true;
   }
 
+  //! Exact playback invalidation. A request already claimed for owner-thread native preparation
+  //! is marked so the existing final pre-submit linearization point rejects it.
+  [[nodiscard]] KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult WithdrawIntent(
+      const DisplayModeRequestIdentity& identity)
+  {
+    std::lock_guard lock{m_mutex};
+    if (m_pending && m_pending->identity == identity &&
+        m_pending->origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL)
+    {
+      m_pending.reset();
+      if (const auto found = FindOutcome(identity))
+      {
+        auto& outcome = m_outcomes[*found]->outcome;
+        if (outcome.outcome == PhysicalDisplayTransactionOutcomeKind::PENDING_ADMISSION)
+        {
+          outcome.outcome = PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION;
+          m_outcomes[*found]->terminal = true;
+        }
+      }
+      return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::WITHDRAWN_BEFORE_PREPARATION;
+    }
+    if (m_preparingRequest && m_preparingRequest->identity == identity &&
+        m_preparingRequest->origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL)
+    {
+      if (m_preparingRequest->submissionClaimed)
+        return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_SUBMITTED;
+      m_preparingRequest->withdrawn = true;
+      return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::PREPARATION_CANCELLATION_REQUESTED;
+    }
+    if (const auto found = FindOutcome(identity))
+    {
+      const auto& outcome = m_outcomes[*found]->outcome;
+      if (outcome.HasOutstandingNativeReconciliation() ||
+          outcome.HasOutstandingNativeConfiguration())
+        return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_SUBMITTED;
+      if (m_outcomes[*found]->terminal)
+        return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_TERMINAL;
+    }
+    return KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::NOT_FOUND;
+  }
+
   //! Temporarily remove one request from the replaceable mailbox while the owner thread creates
   //! and qualifies its native configuration. New publication may occupy the mailbox; the exact
   //! staged request is then cancelled before apply() at CommitNativeSubmission().
@@ -518,10 +857,36 @@ public:
     std::lock_guard lock{m_mutex};
     if (!m_preparingRequest || m_preparingRequest->identity != identity)
       return KWinPendingSubmissionResult::SUPERSEDED;
+    if (m_preparingRequest->withdrawn)
+      return KWinPendingSubmissionResult::SUPERSEDED;
+    if (m_preparingRequest->manualIngress &&
+        m_preparingRequest->manualIngress->HasColourConfiguration() &&
+        (!m_availability.manualRequestPermitted || !m_availability.manualColourRequestPermitted))
+      return KWinPendingSubmissionResult::SUPERSEDED;
+    if (m_preparingRequest->origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL &&
+        m_preparingRequest->intent &&
+        !m_preparingRequest->intent->configuration.IsLegacyModeOnly() &&
+        (!m_availability.internalRequestPermitted ||
+         !m_availability.internalColourRequestPermitted))
+      return KWinPendingSubmissionResult::SUPERSEDED;
+    if (m_preparingRequest->origin == DisplayModeRequestOrigin::PLAYBACK_POLICY)
+    {
+      const auto& intent = m_preparingRequest->intent;
+      if (!intent || !m_playbackAuthorization || m_playbackAuthorization->IsRevoked() ||
+          intent->session != std::optional{m_playbackAuthorization->session} ||
+          intent->contentRevision != std::optional{m_playbackAuthorization->contentRevision} ||
+          (!intent->configuration.IsLegacyModeOnly() &&
+           intent->nativeColourRequirement != m_playbackAuthorization->nativeColourRequirement) ||
+          !m_playbackPolicyRevision || intent->policyRevision != m_playbackPolicyRevision)
+        return KWinPendingSubmissionResult::SUPERSEDED;
+    }
     if (now >= m_preparingRequest->deadline)
       return KWinPendingSubmissionResult::EXPIRED;
     if (m_pending)
       return KWinPendingSubmissionResult::SUPERSEDED;
+    // This is the linearization point immediately before native configuration submission. A later
+    // revocation cannot withdraw a transaction that has crossed this exact boundary.
+    m_preparingRequest->submissionClaimed = true;
     return KWinPendingSubmissionResult::CLAIMED;
   }
 
@@ -533,6 +898,8 @@ public:
     std::lock_guard lock{m_mutex};
     if (m_preparingRequest && m_preparingRequest->identity == identity)
     {
+      if (m_preparingRequest->withdrawn)
+        return PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION;
       if (now >= m_preparingRequest->deadline)
         return PhysicalDisplayTransactionOutcomeKind::EXPIRED_BEFORE_SUBMISSION;
       return m_pending ? PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION
@@ -650,7 +1017,9 @@ private:
   {
     using O = PhysicalDisplayTransactionOutcomeKind;
     if (previous.request != next.request || previous.origin != next.origin ||
-        (previous.transaction && previous.transaction != next.transaction))
+        (previous.transaction &&
+         (previous.transaction != next.transaction ||
+          previous.configurationBaseline != next.configurationBaseline)))
       return false;
     const auto from = previous.outcome;
     const auto to = next.outcome;
@@ -664,6 +1033,11 @@ private:
           (to == O::REJECTED || to == O::EXPIRED_BEFORE_SUBMISSION ||
            to == O::SUPERSEDED_BEFORE_SUBMISSION || to == O::FAILED_BEFORE_SUBMISSION))
         return true;
+      // Release cannot rewrite the physical result for a configuration-bearing transaction.
+      if (previous.configurationBaseline &&
+          (previous.verifiedPhysicalState != next.verifiedPhysicalState ||
+           previous.resolutionEvidence != next.resolutionEvidence))
+        return false;
       // Terminal resolution may first be observed while native resources remain owned and
       // later be republished after the real backend release completes.
       return previous.nativeConfiguration == NativeConfigurationReleaseState::OWNED &&
@@ -705,7 +1079,9 @@ private:
   [[nodiscard]] KWinIntentPublishResult Publish(KWinPendingPhysicalModeRequest next, bool manual)
   {
     std::lock_guard lock{m_mutex};
-    if (manual && !m_availability.manualRequestPermitted)
+    if (manual && (!m_availability.manualRequestPermitted ||
+                   (next.manualIngress && next.manualIngress->HasColourConfiguration() &&
+                    !m_availability.manualColourRequestPermitted)))
       return KWinIntentPublishResult::DISABLED;
     return PublishLocked(std::move(next), manual);
   }
@@ -828,6 +1204,8 @@ private:
   KWinDisplayAdaptationAvailability m_availability;
   std::optional<KWinPendingPhysicalModeRequest> m_pending;
   std::optional<KWinPendingPhysicalModeRequest> m_preparingRequest;
+  std::optional<KODI::WINDOWING::PlaybackDisplayModeAuthorization> m_playbackAuthorization;
+  std::optional<KODI::WINDOWING::DisplayAdaptationPolicyRevision> m_playbackPolicyRevision;
   std::array<std::optional<OutcomeEntry>, MAX_RETAINED_OUTCOMES> m_outcomes{};
   std::array<IssuerHistory, MAX_TRACKED_ISSUERS> m_issuerHistory{};
   std::uint64_t m_nextOutcomeOrdinal{};

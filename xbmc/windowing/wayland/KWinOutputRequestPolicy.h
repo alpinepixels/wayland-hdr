@@ -3,6 +3,7 @@
 #include "KWinOutputObservation.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,13 @@ struct KWinOutputRequest
   std::uint64_t expectedCatalogueGeneration{};
   std::uint64_t expectedPresentationSurfaceGeneration{};
   std::uint32_t expectedWaylandOutputGlobal{};
+  std::optional<bool> targetWcg{};
+  bool requireColourWitness{};
+
+  [[nodiscard]] bool RequiresColourWitness() const noexcept
+  {
+    return requireColourWitness || changeHdr || targetWcg.has_value();
+  }
 };
 
 enum class KWinOutputRequestDecision
@@ -68,6 +76,8 @@ struct KWinOutputRequestResult
   bool changeHdr{};
   KWinPolicyMode mode;
   bool hdrEnabled{};
+  std::optional<bool> targetWcg{}; // Actual mutation only.
+  bool requireColourWitness{};
 };
 
 class CKWinOutputRequestPolicy
@@ -79,7 +89,8 @@ public:
       const KWinPolicyModeCatalogue& catalogue,
       const KWinOutputRequest& request,
       bool hdrControlSupported,
-      bool transactionPending)
+      bool transactionPending,
+      bool wcgControlSupported = false)
   {
     using D = KWinOutputRequestDecision;
 
@@ -90,6 +101,9 @@ public:
       return result;
     };
 
+    const bool colourAware = request.RequiresColourWitness();
+    const bool configurationRequested = request.changeMode || colourAware;
+
     if (transactionPending)
       return reject(D::BUSY, "physical-output transaction pending");
 
@@ -97,7 +111,7 @@ public:
         !observation.device ||
         observation.publicationGeneration == 0 ||
         observation.selectedOutputGeneration == 0 ||
-        (request.changeMode && (observation.presentationSurfaceGeneration == 0 ||
+        (configurationRequested && (observation.presentationSurfaceGeneration == 0 ||
                                 observation.waylandOutputGlobal == 0)))
       return reject(D::NOT_READY, "no qualified current observation");
 
@@ -115,7 +129,7 @@ public:
         request.expectedSelectedGeneration == 0 ||
         request.expectedDeviceGeneration == 0 ||
         request.expectedPublicationGeneration == 0 ||
-        (request.changeMode && (request.expectedPresentationSurfaceGeneration == 0 ||
+        (configurationRequested && (request.expectedPresentationSurfaceGeneration == 0 ||
                                 request.expectedWaylandOutputGlobal == 0)))
       return reject(D::NOT_READY, "request identity not established");
 
@@ -131,7 +145,7 @@ public:
         request.expectedDeviceLifetime != device.deviceLifetime ||
         request.expectedSelectedGeneration !=
             observation.selectedOutputGeneration ||
-        (request.changeMode &&
+        (configurationRequested &&
          (request.expectedPresentationSurfaceGeneration !=
               observation.presentationSurfaceGeneration ||
           request.expectedWaylandOutputGlobal != observation.waylandOutputGlobal)))
@@ -161,7 +175,7 @@ public:
                             (!same(current, request.targetMode) ||
                              current.nativeModeIdentity != request.targetMode.nativeModeIdentity);
 
-    if (request.changeMode &&
+    if (configurationRequested &&
         (request.expectedCatalogueGeneration == 0 || !catalogue.complete ||
          catalogue.catalogueGeneration != request.expectedCatalogueGeneration ||
          catalogue.presentationSurfaceGeneration != observation.presentationSurfaceGeneration ||
@@ -173,44 +187,63 @@ public:
     const bool hdrChange =
         request.changeHdr && device.hdrEnabled != request.targetHdr;
 
-    if (!modeChange && !hdrChange)
-      return reject(D::NO_CHANGE_REQUIRED,
-                    "requested state already observed");
+    if (colourAware && !device.wcgEnabled)
+      return reject(D::NOT_READY, "complete colour baseline unavailable");
 
-    if (hdrChange && !hdrControlSupported)
-      return reject(D::UNSUPPORTED,
-                    "HDR control capability not established");
+    const bool wcgChange = request.targetWcg && device.wcgEnabled != request.targetWcg;
+
+    if ((modeChange || colourAware) &&
+        (catalogue.completedGeneration == 0 || catalogue.uuid != device.uuid ||
+         catalogue.edidDigest != device.edidDigest ||
+         catalogue.completedGeneration != device.completedGeneration ||
+         catalogue.currentModeIdentity != device.currentModeIdentity))
+      return reject(D::NOT_READY, "mode catalogue does not match current evidence");
+
+    if (colourAware)
+    {
+      if (!device.modeCatalogueComplete || !device.replicationSourceKnown ||
+          !device.replicationSourceUuid.empty() || current.nativeModeIdentity == 0)
+        return reject(D::NOT_READY, "colour configuration authority unavailable");
+
+      unsigned currentMatches = 0;
+      for (const auto& mode : catalogue.modes)
+      {
+        if (mode.nativeModeIdentity == current.nativeModeIdentity)
+        {
+          if (!same(mode, current))
+            return reject(D::NOT_READY, "current native mode witness changed");
+          ++currentMatches;
+        }
+      }
+      if (currentMatches != 1)
+        return reject(D::NOT_READY, "exact current native mode witness unavailable");
+    }
+
+    if (!modeChange && !hdrChange && !wcgChange)
+      return reject(D::NO_CHANGE_REQUIRED, "requested state already observed");
+
+    if (hdrChange && (!hdrControlSupported || device.hdrSupported == std::optional{false}))
+      return reject(D::UNSUPPORTED, "HDR control capability not established");
+    if (hdrChange && !device.hdrSupported)
+      return reject(D::NOT_READY, "HDR capability unknown");
+    if (wcgChange && (!wcgControlSupported || device.wcgSupported == std::optional{false}))
+      return reject(D::UNSUPPORTED, "WCG control capability not established");
+    if (wcgChange && !device.wcgSupported)
+      return reject(D::NOT_READY, "WCG capability unknown");
 
     if (modeChange)
     {
-      if (catalogue.completedGeneration == 0 ||
-          catalogue.deviceLifetime == 0)
-        return reject(D::NOT_READY,
-                      "completed mode catalogue unavailable");
-
-      if (catalogue.uuid != device.uuid ||
-          catalogue.edidDigest != device.edidDigest ||
-          catalogue.deviceLifetime != device.deviceLifetime ||
-          catalogue.completedGeneration != device.completedGeneration)
-        return reject(D::NOT_READY,
-                      "mode catalogue does not match current evidence");
-
       unsigned int matches = 0;
-
       for (const auto& mode : catalogue.modes)
       {
         if (mode.nativeModeIdentity == request.targetMode.nativeModeIdentity &&
             same(mode, request.targetMode))
           ++matches;
       }
-
       if (matches == 0)
-        return reject(D::UNSUPPORTED,
-                      "target mode not advertised by selected device");
-
+        return reject(D::UNSUPPORTED, "target mode not advertised by selected device");
       if (matches != 1)
-        return reject(D::AMBIGUOUS_MODE,
-                      "multiple advertised modes match target");
+        return reject(D::AMBIGUOUS_MODE, "multiple advertised modes match target");
     }
 
     KWinOutputRequestResult result;
@@ -221,6 +254,8 @@ public:
     result.mode = modeChange ? request.targetMode : current;
     result.hdrEnabled =
         hdrChange ? request.targetHdr : device.hdrEnabled;
+    result.targetWcg = wcgChange ? request.targetWcg : std::nullopt;
+    result.requireColourWitness = colourAware;
     return result;
   }
 };

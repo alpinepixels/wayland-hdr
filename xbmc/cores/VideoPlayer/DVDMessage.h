@@ -10,6 +10,8 @@
 
 #include "FileItem.h"
 #include "cores/IPlayer.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+#include "windowing/DisplayAdaptation.h"
 
 #include <atomic>
 #include <cstdint>
@@ -67,7 +69,9 @@ public:
 
     // subtitle related messages
     SUBTITLE_CLUTCHANGE,
-    SUBTITLE_ADDFILE
+    SUBTITLE_ADDFILE,
+    VIDEO_DISPLAY_ADAPTATION_CONTEXT,
+    PLAYER_DECODED_DISPLAY_ADAPTATION_EVIDENCE
   };
   // clang-format on
 
@@ -177,6 +181,12 @@ typedef CDVDMsgType<bool> CDVDMsgBool;
 typedef CDVDMsgType<int> CDVDMsgInt;
 typedef CDVDMsgType<uint64_t> CDVDMsgUInt64;
 typedef CDVDMsgType<double> CDVDMsgDouble;
+
+struct DecodedDisplayAdaptationEvidence
+{
+  VideoPictureIdentity picture;
+  KODI::WINDOWING::PlaybackVideoContentEvidence content;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 //////

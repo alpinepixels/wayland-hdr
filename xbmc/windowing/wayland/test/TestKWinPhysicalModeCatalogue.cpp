@@ -5,12 +5,14 @@
 
 #include "windowing/wayland/KWinManualModeRequest.h"
 #include "windowing/wayland/KWinNativeProxyRevalidation.h"
+#include "windowing/wayland/KWinNativeConfigurationSubmission.h"
 #include "windowing/wayland/KWinOutputPolicyProjection.h"
 #include "windowing/wayland/KWinOutputTransactionCallbackOwner.h"
 #include "windowing/wayland/KWinPhysicalDisplayAdaptation.h"
 #include "windowing/wayland/KWinPhysicalModeCatalogue.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 #include <gtest/gtest.h>
 
@@ -90,7 +92,7 @@ PhysicalDisplayModeIntent MakePlaybackIntent(
           target,
           deadline,
           PlaybackContentRevision{4},
-          DisplayAdaptationPolicyRevision{6}};
+          DisplayAdaptationPolicyRevision{6}, {}, std::nullopt};
 }
 
 KWinManualModeRequest MakeManualRequest(const KWinQualifiedPhysicalModeCatalogue& catalogue,
@@ -645,6 +647,14 @@ TEST(TestKWinManualModeRequest, InternalPermissionRequiresBothOptInGates)
       "QUALIFIED_INTERNAL_REQUESTS"));
 }
 
+TEST(TestKWinManualModeRequest, PlaybackPermissionIsIndependentOfManualRequestFileGate)
+{
+  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(false, "QUALIFIED_INTERNAL_REQUESTS"));
+  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(true, nullptr));
+  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(true, "1"));
+  EXPECT_TRUE(KWinPlaybackModeRequestPermissionEnabled(true, "QUALIFIED_INTERNAL_REQUESTS"));
+}
+
 TEST(TestKWinManualModeRequest, RequiresExactAuthorityAndNativeModeFacts)
 {
   const auto request = ParseKWinManualModeRequest(
@@ -982,6 +992,112 @@ TEST(TestKWinPhysicalDisplayAdaptation, VerifiedReconcilerWitnessPreservesExactO
   EXPECT_FALSE(BuildKWinVerifiedPhysicalObservation(snapshot->inventory.association, incomplete));
 }
 
+TEST(TestKWinPhysicalDisplayAdaptation, R70ColourObservationPreservesUnknownAndDisabled)
+{
+  SharedSnapshotFixture fixture;
+  const auto initial = fixture.Snapshot();
+  ASSERT_TRUE(initial && initial->currentObservation);
+  const auto& colour = initial->currentObservation->colour;
+  EXPECT_EQ(colour.hdrEnabled, std::optional{false});
+  EXPECT_FALSE(colour.hdrSupported.has_value());
+  EXPECT_FALSE(colour.wcgSupported.has_value());
+  EXPECT_FALSE(colour.wcgEnabled.has_value());
+
+  fixture.device.hdrSupported = true;
+  fixture.device.wcgSupported = false;
+  fixture.device.wcgEnabled = false;
+  const auto completed = BuildKWinCompletedPhysicalObservation(
+      initial->inventory.association, fixture.device);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->colour.hdrSupported, std::optional{true});
+  EXPECT_EQ(completed->colour.hdrEnabled, std::optional{false});
+  EXPECT_EQ(completed->colour.wcgSupported, std::optional{false});
+  EXPECT_EQ(completed->colour.wcgEnabled, std::optional{false});
+
+  fixture.device.complete = false;
+  EXPECT_FALSE(BuildKWinCompletedPhysicalObservation(initial->inventory.association,
+                                                     fixture.device));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ColourChangeRefreshesObservationNotModeCatalogue)
+{
+  SharedSnapshotFixture fixture;
+  const auto initial = fixture.Snapshot();
+  ASSERT_TRUE(initial && initial->currentObservation);
+  const auto initialGeneration = fixture.observation.publicationGeneration;
+  fixture.device.completedGeneration++;
+  fixture.device.hdrSupported = true;
+  fixture.device.hdrEnabled = true;
+  fixture.device.wcgSupported = true;
+  fixture.device.wcgEnabled = false;
+  fixture.device.completedAt = std::chrono::steady_clock::now();
+  fixture.observation = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  EXPECT_GT(fixture.observation.publicationGeneration, initialGeneration);
+  EXPECT_EQ(fixture.cataloguePublisher.Update(fixture.observation),
+            KWinPhysicalModeCatalogueUpdate::UNCHANGED);
+  const auto next = fixture.Snapshot();
+  ASSERT_TRUE(next && next->currentObservation);
+  EXPECT_EQ(next->inventory.catalogue, initial->inventory.catalogue);
+  const auto& colour = next->currentObservation->colour;
+  EXPECT_EQ(colour.hdrSupported, std::optional{true});
+  EXPECT_EQ(colour.hdrEnabled, std::optional{true});
+  EXPECT_EQ(colour.wcgSupported, std::optional{true});
+  EXPECT_EQ(colour.wcgEnabled, std::optional{false});
+  EXPECT_FALSE(next->capabilities.nativeHdrSubmission);
+  EXPECT_FALSE(next->capabilities.nativeWcgSubmission);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ColourFactsParticipateInObservationIdentity)
+{
+  SharedSnapshotFixture fixture;
+  const auto before = fixture.observation.publicationGeneration;
+  fixture.device.wcgEnabled = false;
+  fixture.observation = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  EXPECT_GT(fixture.observation.publicationGeneration, before);
+  const auto known = fixture.observation.publicationGeneration;
+  fixture.device.wcgEnabled.reset();
+  fixture.observation = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  EXPECT_GT(fixture.observation.publicationGeneration, known);
+  fixture.device.complete = false;
+  fixture.observation = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  EXPECT_EQ(fixture.observation.status, KWinOutputObservationStatus::INCOMPLETE);
+  EXPECT_FALSE(fixture.observation.device);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70CachedVerificationCarriesObservedNotBaselineColour)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+  KWinOutputTransactionCallbackOwner owner;
+  auto baseline = MakeTransactionOutput(5, 1, 3840, 2160, 144000);
+  baseline.identity = {fixture.device.uuid, fixture.device.edidDigest,
+                       fixture.device.deviceLifetime};
+  baseline.hdrSupported = true;
+  baseline.wcgSupported = true;
+  baseline.wcgEnabled = true;
+  auto observed = MakeTransactionOutput(6, 2, 4096, 2160, 60000);
+  observed.identity = baseline.identity;
+  observed.hdrSupported = true;
+  observed.wcgSupported = true;
+  observed.wcgEnabled = false;
+  ASSERT_TRUE(owner.Begin(18, baseline, MakeModeIntent(2, 4096, 2160, 60000)));
+  ASSERT_TRUE(owner.MarkSubmitted(18));
+  EXPECT_FALSE(owner.Observe(18, observed));
+  ASSERT_TRUE(owner.MakeCallbacks(18).applied());
+  ASSERT_EQ(owner.Phase(), KWinTransactionPhase::VERIFIED);
+  const auto witness = owner.VerifiedObservation(18);
+  ASSERT_TRUE(witness);
+  const auto shared = BuildKWinVerifiedPhysicalObservation(snapshot->inventory.association,
+                                                          *witness);
+  ASSERT_TRUE(shared);
+  EXPECT_EQ(shared->colour.hdrSupported, std::optional{true});
+  EXPECT_EQ(shared->colour.hdrEnabled, std::optional{false});
+  EXPECT_EQ(shared->colour.wcgSupported, std::optional{true});
+  EXPECT_EQ(shared->colour.wcgEnabled, std::optional{false});
+  EXPECT_EQ(shared->identity.generation, observed.deviceGeneration);
+}
+
 TEST(TestKWinPhysicalDisplayAdaptation, ManualAndInternalRequestsProjectToSameNativeBoundary)
 {
   SharedSnapshotFixture fixture;
@@ -1210,6 +1326,62 @@ TEST(TestKWinPhysicalDisplayAdaptation, RequestArbitrationPrioritisesManualAndBo
   EXPECT_EQ(adapter.Pending()->identity, manualIdentity);
 }
 
+TEST(TestKWinPhysicalDisplayAdaptation,
+     PlaybackContextAndPolicyRevocationLinearizeBeforeNativeSubmission)
+{
+  SharedSnapshotFixture fixture;
+  const auto snapshot = fixture.Snapshot();
+  ASSERT_TRUE(snapshot);
+
+  const auto stage = [&](CKWinPhysicalDisplayAdaptation& adapter,
+                         const DisplayModeRequestIdentity& identity)
+  {
+    adapter.PublishSnapshot(snapshot, MakeAvailability());
+    adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+    adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
+    ASSERT_EQ(adapter.PublishIntent(
+                  MakePlaybackIntent(*snapshot, identity, snapshot->inventory.modes[1])),
+              KWinIntentPublishResult::ACCEPTED);
+    ASSERT_EQ(adapter.BeginNativePreparation(identity, std::chrono::steady_clock::now()),
+              KWinPendingSubmissionResult::CLAIMED);
+  };
+
+  CKWinPhysicalDisplayAdaptation contentRevoked;
+  const DisplayModeRequestIdentity contentIdentity{90, 31};
+  stage(contentRevoked, contentIdentity);
+  contentRevoked.PublishPlaybackAuthorization({{9}, {5}, false, false, std::nullopt});
+  EXPECT_EQ(contentRevoked.CommitNativeSubmission(contentIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::SUPERSEDED);
+  EXPECT_TRUE(contentRevoked.FinishNativeSubmission(contentIdentity));
+
+  CKWinPhysicalDisplayAdaptation boundaryRevoked;
+  const DisplayModeRequestIdentity boundaryIdentity{90, 32};
+  stage(boundaryRevoked, boundaryIdentity);
+  boundaryRevoked.PublishPlaybackAuthorization({{9}, {4}, true, false, std::nullopt});
+  EXPECT_EQ(boundaryRevoked.CommitNativeSubmission(boundaryIdentity,
+                                                    std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::SUPERSEDED);
+  EXPECT_TRUE(boundaryRevoked.FinishNativeSubmission(boundaryIdentity));
+
+  CKWinPhysicalDisplayAdaptation policyRevoked;
+  const DisplayModeRequestIdentity policyIdentity{90, 33};
+  stage(policyRevoked, policyIdentity);
+  policyRevoked.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{7});
+  EXPECT_EQ(policyRevoked.CommitNativeSubmission(policyIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::SUPERSEDED);
+  EXPECT_TRUE(policyRevoked.FinishNativeSubmission(policyIdentity));
+
+  CKWinPhysicalDisplayAdaptation claimed;
+  const DisplayModeRequestIdentity claimedIdentity{90, 34};
+  stage(claimed, claimedIdentity);
+  ASSERT_EQ(claimed.CommitNativeSubmission(claimedIdentity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+  claimed.PublishPlaybackAuthorization({{9}, {5}, true, false, std::nullopt});
+  EXPECT_EQ(claimed.WithdrawIntent(claimedIdentity),
+            KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_SUBMITTED);
+  EXPECT_TRUE(claimed.FinishNativeSubmission(claimedIdentity));
+}
+
 TEST(TestKWinPhysicalDisplayAdaptation, NewIntentDuringPreparationCancelsOnlyBeforeSubmission)
 {
   SharedSnapshotFixture fixture;
@@ -1217,6 +1389,8 @@ TEST(TestKWinPhysicalDisplayAdaptation, NewIntentDuringPreparationCancelsOnlyBef
   ASSERT_TRUE(snapshot);
   CKWinPhysicalDisplayAdaptation adapter;
   adapter.PublishSnapshot(snapshot, MakeAvailability());
+  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+  adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
 
   const DisplayModeRequestIdentity firstIdentity{90, 11};
   const DisplayModeRequestIdentity nextIdentity{90, 12};
@@ -1246,6 +1420,8 @@ TEST(TestKWinPhysicalDisplayAdaptation, SubmittedRequestSurvivesNewerPendingInte
   ASSERT_TRUE(snapshot);
   CKWinPhysicalDisplayAdaptation adapter;
   adapter.PublishSnapshot(snapshot, MakeAvailability());
+  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+  adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
 
   const DisplayModeRequestIdentity request{90, 21};
   const DisplayModeRequestIdentity nextRequest{90, 22};
@@ -1485,4 +1661,1343 @@ TEST(TestKWinPhysicalDisplayAdaptation, RequestIdentityAndTransactionIdentityRem
                                                              request.sequence + 1},
                                   std::chrono::steady_clock::now() + std::chrono::seconds{5}),
             KWinIntentPublishResult::IDENTITY_ORIGIN_COLLISION);
+}
+
+namespace
+{
+struct R70TestNativeProxy
+{
+  bool valid{true};
+  explicit operator bool() const { return valid; }
+};
+
+struct R70TestNativeConfiguration
+{
+  bool hdrAvailable{true};
+  bool wcgAvailable{true};
+  std::string failAt;
+  std::vector<std::string> events;
+  explicit operator bool() const { return true; }
+  bool can_set_high_dynamic_range() const { return hdrAvailable; }
+  bool can_set_wide_color_gamut() const { return wcgAvailable; }
+  void Record(std::string event)
+  {
+    events.push_back(event);
+    if (event == failAt)
+      throw std::runtime_error("injected marshalling failure");
+  }
+  void mode(const R70TestNativeProxy&, const R70TestNativeProxy&) { Record("mode"); }
+  void set_high_dynamic_range(const R70TestNativeProxy&, unsigned value)
+  {
+    Record(value ? "hdr-on" : "hdr-off");
+  }
+  void set_wide_color_gamut(const R70TestNativeProxy&, unsigned value)
+  {
+    Record(value ? "wcg-on" : "wcg-off");
+  }
+  void apply() { Record("apply"); }
+};
+
+struct R70NativeSubmissionFixture
+{
+  R70TestNativeConfiguration configuration;
+  R70TestNativeProxy device;
+  R70TestNativeProxy mode;
+  bool applyIssued{};
+  bool admission{true};
+  KWinNativeSubmitResult Submit(const KWinTransactionIntent& intent,
+                               const R70TestNativeProxy* nativeMode)
+  {
+    return SubmitKWinPreparedConfiguration(
+        configuration, device, nativeMode, intent, applyIssued,
+        [&] { configuration.Record("submitted"); return admission; },
+        [&] { configuration.Record("cancel"); });
+  }
+};
+
+KWinTransactionOutput R70ColourBaseline()
+{
+  auto baseline = MakeTransactionOutput(5, 1, 3840, 2160, 144000);
+  baseline.hdrSupported = true;
+  baseline.wcgSupported = true;
+  baseline.wcgEnabled = false;
+  return baseline;
+}
+} // namespace
+
+TEST(TestKWinManualModeTransaction, R70NativeHdrOnlyDoesNotMarshalMode)
+{
+  R70NativeSubmissionFixture f;
+  KWinTransactionIntent intent;
+  intent.changeHdr = true;
+  intent.hdr = true;
+  EXPECT_EQ(f.Submit(intent, nullptr), KWinNativeSubmitResult::SUBMITTED);
+  EXPECT_EQ(f.configuration.events, (std::vector<std::string>{"hdr-on", "submitted", "apply"}));
+  EXPECT_TRUE(f.applyIssued);
+  EXPECT_EQ(f.Submit(intent, nullptr), KWinNativeSubmitResult::REJECTED);
+  EXPECT_EQ(f.configuration.events.size(), 3u);
+}
+
+TEST(TestKWinManualModeTransaction, R70NativeCombinedPropertiesUseOneApply)
+{
+  R70NativeSubmissionFixture f;
+  auto intent = MakeModeIntent(2, 3840, 2160, 120000);
+  intent.changeHdr = true;
+  intent.hdr = false;
+  intent.targetWcg = false;
+  EXPECT_EQ(f.Submit(intent, &f.mode), KWinNativeSubmitResult::SUBMITTED);
+  EXPECT_EQ(f.configuration.events,
+            (std::vector<std::string>{"mode", "hdr-off", "wcg-off", "submitted", "apply"}));
+}
+
+TEST(TestKWinManualModeTransaction, R70NativePreflightRejectsBeforeAnyMarshalling)
+{
+  R70NativeSubmissionFixture f;
+  auto intent = MakeModeIntent(2, 3840, 2160, 120000);
+  intent.changeHdr = true;
+  intent.hdr = true;
+  intent.targetWcg = true;
+  f.configuration.wcgAvailable = false;
+  EXPECT_EQ(f.Submit(intent, &f.mode), KWinNativeSubmitResult::REJECTED);
+  f.configuration.wcgAvailable = true;
+  f.configuration.hdrAvailable = false;
+  EXPECT_EQ(f.Submit(intent, &f.mode), KWinNativeSubmitResult::REJECTED);
+  f.configuration.hdrAvailable = true;
+  EXPECT_EQ(f.Submit(intent, nullptr), KWinNativeSubmitResult::REJECTED);
+  EXPECT_TRUE(f.configuration.events.empty());
+  EXPECT_FALSE(f.applyIssued);
+}
+
+TEST(TestKWinManualModeTransaction, R70NativePartialPropertyFailureNeverApplies)
+{
+  R70NativeSubmissionFixture f;
+  auto intent = MakeModeIntent(2, 3840, 2160, 120000);
+  intent.changeHdr = true;
+  intent.hdr = true;
+  f.configuration.failAt = "hdr-on";
+  EXPECT_EQ(f.Submit(intent, &f.mode), KWinNativeSubmitResult::REJECTED);
+  EXPECT_EQ(f.configuration.events, (std::vector<std::string>{"mode", "hdr-on", "cancel"}));
+  EXPECT_FALSE(f.applyIssued);
+}
+
+TEST(TestKWinManualModeTransaction, R70NativeAdmissionFailureAndUncertainApplyAreDistinct)
+{
+  KWinTransactionIntent intent;
+  intent.targetWcg = true;
+  R70NativeSubmissionFixture rejected;
+  rejected.admission = false;
+  EXPECT_EQ(rejected.Submit(intent, nullptr), KWinNativeSubmitResult::REJECTED);
+  EXPECT_EQ(rejected.configuration.events,
+            (std::vector<std::string>{"wcg-on", "submitted", "cancel"}));
+  EXPECT_FALSE(rejected.applyIssued);
+  R70NativeSubmissionFixture uncertain;
+  uncertain.configuration.failAt = "apply";
+  EXPECT_EQ(uncertain.Submit(intent, nullptr), KWinNativeSubmitResult::UNCERTAIN);
+  EXPECT_TRUE(uncertain.applyIssued);
+  EXPECT_EQ(uncertain.Submit(intent, nullptr), KWinNativeSubmitResult::REJECTED);
+  EXPECT_EQ(uncertain.configuration.events,
+            (std::vector<std::string>{"wcg-on", "submitted", "apply"}));
+}
+
+TEST(TestKWinManualModeTransaction, R70NativeModeOnlyDoesNotRequireColourOperations)
+{
+  R70NativeSubmissionFixture f;
+  f.configuration.hdrAvailable = false;
+  f.configuration.wcgAvailable = false;
+  EXPECT_EQ(f.Submit(MakeModeIntent(2, 3840, 2160, 120000), &f.mode),
+            KWinNativeSubmitResult::SUBMITTED);
+  EXPECT_EQ(f.configuration.events, (std::vector<std::string>{"mode", "submitted", "apply"}));
+}
+
+TEST(TestKWinManualModeTransaction, R70ColourTransactionNeedsQualifiedRestorableBaseline)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  auto baseline = R70ColourBaseline();
+  KWinTransactionIntent intent;
+  intent.changeHdr = true;
+  intent.hdr = true;
+  baseline.wcgEnabled.reset();
+  EXPECT_FALSE(owner.Begin(50, baseline, intent));
+  baseline.wcgEnabled = false;
+  baseline.hdrSupported.reset();
+  EXPECT_FALSE(owner.Begin(50, baseline, intent));
+  baseline.hdrSupported = true;
+  baseline.currentModeIdentity = 0;
+  EXPECT_FALSE(owner.Begin(50, baseline, intent));
+  baseline.currentModeIdentity = 1;
+  EXPECT_TRUE(owner.Begin(50, baseline, intent));
+}
+
+TEST(TestKWinManualModeTransaction, R70HdrOnlyVerificationPreservesModeAndWcg)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = R70ColourBaseline();
+  KWinTransactionIntent intent;
+  intent.changeHdr = true;
+  intent.hdr = true;
+  ASSERT_TRUE(owner.Begin(51, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(51));
+  auto observed = baseline;
+  observed.deviceGeneration = observed.publicationGeneration = 6;
+  observed.hdr = true;
+  observed.wcgEnabled = true;
+  EXPECT_FALSE(owner.Observe(51, observed));
+  ASSERT_TRUE(owner.MakeCallbacks(51).applied());
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+  observed.deviceGeneration = observed.publicationGeneration = 7;
+  observed.wcgEnabled.reset();
+  EXPECT_FALSE(owner.Observe(51, observed));
+  observed.deviceGeneration = observed.publicationGeneration = 8;
+  observed.wcgEnabled = false;
+  observed.currentModeIdentity = 2;
+  EXPECT_FALSE(owner.Observe(51, observed));
+  observed.deviceGeneration = observed.publicationGeneration = 9;
+  observed.currentModeIdentity = 1;
+  EXPECT_TRUE(owner.Observe(51, observed));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::VERIFIED);
+  ASSERT_TRUE(owner.VerifiedObservation(51));
+  EXPECT_EQ(owner.VerifiedObservation(51)->wcgEnabled, std::optional{false});
+}
+
+TEST(TestKWinManualModeTransaction, R70CombinedVerificationRequiresAllRequestedProperties)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  auto baseline = R70ColourBaseline();
+  auto intent = MakeModeIntent(2, 3840, 2160, 120000);
+  intent.changeHdr = true;
+  intent.hdr = true;
+  intent.targetWcg = true;
+  ASSERT_TRUE(owner.Begin(52, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(52));
+  auto observed = baseline;
+  observed.deviceGeneration = observed.publicationGeneration = 6;
+  observed.currentModeIdentity = 2;
+  observed.refreshMilliHz = 120000;
+  observed.hdr = true;
+  EXPECT_FALSE(owner.Observe(52, observed));
+  ASSERT_TRUE(owner.MakeCallbacks(52).applied());
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+  observed.deviceGeneration = observed.publicationGeneration = 7;
+  observed.wcgEnabled = true;
+  EXPECT_TRUE(owner.Observe(52, observed));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::VERIFIED);
+}
+
+TEST(TestKWinManualModeTransaction, R70ColourAwareModeOnlyPreservesWcg)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  auto baseline = R70ColourBaseline();
+  auto intent = MakeModeIntent(2, 3840, 2160, 120000);
+  intent.requireColourWitness = true;
+  ASSERT_TRUE(owner.Begin(53, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(53));
+  auto observed = baseline;
+  observed.deviceGeneration = observed.publicationGeneration = 6;
+  observed.currentModeIdentity = 2;
+  observed.refreshMilliHz = 120000;
+  observed.wcgEnabled = true;
+  EXPECT_FALSE(owner.Observe(53, observed));
+  ASSERT_TRUE(owner.MakeCallbacks(53).applied());
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+  observed.deviceGeneration = observed.publicationGeneration = 7;
+  observed.wcgEnabled = false;
+  EXPECT_TRUE(owner.Observe(53, observed));
+}
+
+namespace
+{
+struct R70NativeRequestFixture
+{
+  KWinSelectedOutputObservation observation;
+  KWinQualifiedPhysicalModeCatalogue catalogue;
+  KWinOutputRequest request;
+  KWinNativeDeviceView native;
+
+  R70NativeRequestFixture()
+  {
+    auto device = MakeDevice("HDMI-A-1", 3, 5);
+    device.replicationSourceKnown = true;
+    device.hdrSupported = true;
+    device.wcgSupported = true;
+    device.wcgEnabled = false;
+    CKWinOutputObservationResolver resolver;
+    observation = resolver.Resolve(MakeSelection("HDMI-A-1"), {device});
+    catalogue = *BuildKWinQualifiedPhysicalModeCatalogue(observation);
+    catalogue.catalogueGeneration = 9;
+    request.expectedUuid = device.uuid;
+    request.expectedEdidDigest = device.edidDigest;
+    request.expectedDeviceLifetime = device.deviceLifetime;
+    request.expectedDeviceGeneration = device.completedGeneration;
+    request.expectedPublicationGeneration = observation.publicationGeneration;
+    request.expectedSelectedGeneration = observation.selectedOutputGeneration;
+    request.expectedPresentationSurfaceGeneration = observation.presentationSurfaceGeneration;
+    request.expectedWaylandOutputGlobal = observation.waylandOutputGlobal;
+    request.expectedCatalogueGeneration = catalogue.catalogueGeneration;
+    request.changeHdr = true;
+    request.targetHdr = true;
+    native.published = device;
+    native.proxyValid = true;
+    native.publishedComplete = true;
+    for (const auto& mode : device.availableModes)
+      native.modes.push_back({{mode.width, mode.height, mode.refreshMilliHz},
+                              true, false, true, true, mode.nativeModeIdentity});
+  }
+
+  KWinOutputRequestResult Resolve(bool hdrControl = true, bool wcgControl = true) const
+  {
+    return ResolveKWinObservedRequest(observation, catalogue, request, hdrControl, false,
+                                      wcgControl);
+  }
+
+  KWinNativeValidation Validate(const KWinOutputRequestResult& proposal) const
+  {
+    return ValidateKWinNativeView(observation, request, proposal, native);
+  }
+};
+} // namespace
+
+TEST(TestKWinPhysicalModeCatalogue, R70HdrOnlyQualifiesExactRetainedNativeMode)
+{
+  R70NativeRequestFixture f;
+  const auto proposal = f.Resolve();
+  ASSERT_EQ(proposal.decision, KWinOutputRequestDecision::PROPOSED);
+  EXPECT_FALSE(proposal.changeMode);
+  EXPECT_TRUE(proposal.changeHdr);
+  EXPECT_TRUE(proposal.requireColourWitness);
+  EXPECT_EQ(proposal.mode.nativeModeIdentity, 1u);
+  EXPECT_EQ(f.Validate(proposal), KWinNativeValidation::ACCEPT);
+  auto forged = proposal;
+  forged.mode.nativeModeIdentity = 2;
+  EXPECT_EQ(f.Validate(forged), KWinNativeValidation::POLICY_MISMATCH);
+}
+
+TEST(TestKWinPhysicalModeCatalogue, R70ColourRequestsRequireExactSurfaceAndCatalogue)
+{
+  R70NativeRequestFixture f;
+  const auto proposal = f.Resolve();
+  ASSERT_EQ(proposal.decision, KWinOutputRequestDecision::PROPOSED);
+  ++f.request.expectedPresentationSurfaceGeneration;
+  EXPECT_EQ(f.Resolve().decision, KWinOutputRequestDecision::IDENTITY_MISMATCH);
+  EXPECT_EQ(f.Validate(proposal), KWinNativeValidation::NOT_READY);
+  --f.request.expectedPresentationSurfaceGeneration;
+  ++f.request.expectedCatalogueGeneration;
+  EXPECT_EQ(f.Resolve().decision, KWinOutputRequestDecision::NOT_READY);
+  --f.request.expectedCatalogueGeneration;
+  ++f.catalogue.resolverPublicationGeneration;
+  EXPECT_EQ(f.Resolve().decision, KWinOutputRequestDecision::NOT_READY);
+  EXPECT_EQ(ResolveKWinObservedRequest(f.observation, f.request, true, false).decision,
+            KWinOutputRequestDecision::NOT_READY);
+}
+
+TEST(TestKWinPhysicalModeCatalogue, R70ColourRequestsRequireRestorableBaselineAndCapabilities)
+{
+  R70NativeRequestFixture f;
+  EXPECT_EQ(f.Resolve(false).decision, KWinOutputRequestDecision::UNSUPPORTED);
+  f.observation.device->hdrSupported = false;
+  EXPECT_EQ(f.Resolve().decision, KWinOutputRequestDecision::UNSUPPORTED);
+  f.observation.device->hdrSupported.reset();
+  EXPECT_EQ(f.Resolve().decision, KWinOutputRequestDecision::NOT_READY);
+  f.observation.device->hdrSupported = true;
+  f.observation.device->wcgEnabled.reset();
+  EXPECT_EQ(f.Resolve().decision, KWinOutputRequestDecision::NOT_READY);
+  f.observation.device->wcgEnabled = false;
+  f.observation.device->replicationSourceKnown = false;
+  f.catalogue.replicationSourceKnown = false;
+  EXPECT_EQ(f.Resolve().decision, KWinOutputRequestDecision::NOT_READY);
+}
+
+TEST(TestKWinPhysicalModeCatalogue, R70CombinedProposalCannotDropRequestedProperty)
+{
+  R70NativeRequestFixture f;
+  f.request.changeMode = true;
+  f.request.targetMode = {3840, 2160, 23976, 2};
+  f.request.targetWcg = true;
+  const auto proposal = f.Resolve();
+  ASSERT_EQ(proposal.decision, KWinOutputRequestDecision::PROPOSED);
+  EXPECT_TRUE(proposal.changeMode);
+  EXPECT_TRUE(proposal.changeHdr);
+  EXPECT_EQ(proposal.targetWcg, std::optional{true});
+  EXPECT_EQ(f.Validate(proposal), KWinNativeValidation::ACCEPT);
+  auto forged = proposal;
+  forged.changeHdr = false;
+  forged.hdrEnabled = false;
+  EXPECT_EQ(f.Validate(forged), KWinNativeValidation::POLICY_MISMATCH);
+  forged = proposal;
+  forged.targetWcg.reset();
+  EXPECT_EQ(f.Validate(forged), KWinNativeValidation::POLICY_MISMATCH);
+}
+
+TEST(TestKWinPhysicalModeCatalogue, R70WcgOnlyAndSatisfiedModeAreNotModeMutations)
+{
+  R70NativeRequestFixture f;
+  f.request.changeHdr = false;
+  f.request.changeMode = true;
+  f.request.targetMode = {3840, 2160, 144000, 1};
+  f.request.targetWcg = true;
+  EXPECT_EQ(f.Resolve(true, false).decision, KWinOutputRequestDecision::UNSUPPORTED);
+  const auto proposal = f.Resolve();
+  ASSERT_EQ(proposal.decision, KWinOutputRequestDecision::PROPOSED);
+  EXPECT_FALSE(proposal.changeMode);
+  EXPECT_FALSE(proposal.changeHdr);
+  EXPECT_EQ(proposal.targetWcg, std::optional{true});
+  EXPECT_EQ(f.Validate(proposal), KWinNativeValidation::ACCEPT);
+  f.request.targetWcg = false;
+  EXPECT_EQ(f.Resolve().decision, KWinOutputRequestDecision::NO_CHANGE_REQUIRED);
+}
+
+TEST(TestKWinPhysicalModeCatalogue, R70NativeColourRevalidationRejectsChangedEvidence)
+{
+  R70NativeRequestFixture f;
+  const auto proposal = f.Resolve();
+  ASSERT_EQ(proposal.decision, KWinOutputRequestDecision::PROPOSED);
+  f.native.published.wcgEnabled = true;
+  EXPECT_EQ(f.Validate(proposal), KWinNativeValidation::STALE);
+  f.native.published.wcgEnabled = false;
+  f.native.published.hdrSupported = false;
+  EXPECT_EQ(f.Validate(proposal), KWinNativeValidation::STALE);
+  f.native.published.hdrSupported = true;
+  f.native.published.replicationSourceUuid = "other";
+  EXPECT_EQ(f.Validate(proposal), KWinNativeValidation::STALE);
+  f.native.published.replicationSourceUuid.clear();
+  f.native.modes[0].removed = true;
+  EXPECT_EQ(f.Validate(proposal), KWinNativeValidation::STALE);
+}
+
+namespace
+{
+struct R70ConfigurationProjectionFixture : SharedSnapshotFixture
+{
+  R70ConfigurationProjectionFixture()
+  {
+    ++device.completedGeneration;
+    device.hdrSupported = true;
+    device.wcgSupported = true;
+    device.wcgEnabled = false;
+    observation = resolver.Resolve(selection, {device});
+    (void)cataloguePublisher.Update(observation);
+  }
+
+  [[nodiscard]] QualifiedPhysicalDisplaySnapshot ColourSnapshot() const
+  {
+    auto snapshot = *Snapshot();
+    snapshot.capabilities.nativeHdrSubmission = true;
+    snapshot.capabilities.physicalHdrObservation = true;
+    snapshot.capabilities.physicalHdrVerification = true;
+    snapshot.capabilities.nativeWcgSubmission = true;
+    snapshot.capabilities.physicalWcgObservation = true;
+    snapshot.capabilities.physicalWcgVerification = true;
+    return snapshot;
+  }
+
+  [[nodiscard]] std::optional<KWinOutputRequest> Request(
+      const PhysicalDisplayModeIntent& intent, const QualifiedPhysicalDisplaySnapshot& snapshot) const
+  {
+    return BuildKWinOutputConfigurationRequest(intent, snapshot, *cataloguePublisher.Get(),
+                                               observation, 13,
+                                               std::chrono::steady_clock::now());
+  }
+
+  [[nodiscard]] KWinOutputRequestResult Proposal(const KWinOutputRequest& request) const
+  {
+    return ResolveKWinObservedRequest(observation, *cataloguePublisher.Get(), request, true,
+                                      false, true);
+  }
+};
+} // namespace
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70LegacyConfigurationProjectionRemainsModeOnly)
+{
+  SharedSnapshotFixture f;
+  const auto snapshot = f.Snapshot();
+  ASSERT_TRUE(snapshot);
+  const auto shared = MakePlaybackIntent(*snapshot, {7, 1}, snapshot->inventory.modes[1]);
+  const auto request = BuildKWinOutputConfigurationRequest(
+      shared, *snapshot, *f.cataloguePublisher.Get(), f.observation, 13,
+      std::chrono::steady_clock::now());
+  ASSERT_TRUE(request);
+  EXPECT_TRUE(request->changeMode);
+  EXPECT_FALSE(request->RequiresColourWitness());
+  const auto proposal = ResolveKWinObservedRequest(f.observation, *f.cataloguePublisher.Get(),
+                                                   *request, false, false);
+  const auto native = BuildKWinConfigurationTransactionIntent(proposal);
+  ASSERT_TRUE(native);
+  EXPECT_TRUE(native->changeMode);
+  EXPECT_FALSE(native->RequiresColourWitness());
+  EXPECT_EQ(native->targetNativeModeIdentity, 2u);
+  EXPECT_EQ(native->refreshMilliHz, 23976);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70HdrOnlyProjectionRetainsExactCurrentMode)
+{
+  R70ConfigurationProjectionFixture f;
+  auto snapshot = f.ColourSnapshot();
+  snapshot.capabilities.nativeModeSubmission = false;
+  auto shared = MakePlaybackIntent(snapshot, {7, 1}, snapshot.inventory.modes[0]);
+  shared.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+  shared.configuration.hdr = true;
+  EXPECT_FALSE(shared.IsValid()); // Production ingress remains disabled.
+  const auto request = f.Request(shared, snapshot);
+  ASSERT_TRUE(request);
+  EXPECT_FALSE(request->changeMode);
+  EXPECT_TRUE(request->changeHdr);
+  EXPECT_FALSE(request->targetWcg.has_value());
+  const auto native = BuildKWinConfigurationTransactionIntent(f.Proposal(*request));
+  ASSERT_TRUE(native);
+  EXPECT_FALSE(native->changeMode);
+  EXPECT_TRUE(native->changeHdr);
+  EXPECT_TRUE(native->hdr);
+  EXPECT_TRUE(native->RequiresColourWitness());
+  EXPECT_EQ(native->targetNativeModeIdentity, f.device.currentModeIdentity);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70CombinedProjectionPreservesAllDesiredProperties)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto shared = MakePlaybackIntent(snapshot, {7, 1}, snapshot.inventory.modes[1]);
+  shared.configuration.hdr = true;
+  shared.configuration.wcg = true;
+  const auto request = f.Request(shared, snapshot);
+  ASSERT_TRUE(request);
+  EXPECT_TRUE(request->changeMode);
+  EXPECT_TRUE(request->changeHdr);
+  EXPECT_EQ(request->targetWcg, std::optional{true});
+  const auto native = BuildKWinConfigurationTransactionIntent(f.Proposal(*request));
+  ASSERT_TRUE(native);
+  EXPECT_TRUE(native->changeMode);
+  EXPECT_TRUE(native->changeHdr);
+  EXPECT_EQ(native->targetWcg, std::optional{true});
+  EXPECT_EQ(native->targetNativeModeIdentity, 2u);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70SatisfiedColourIsPreservedWithoutMutation)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto shared = MakePlaybackIntent(snapshot, {7, 1}, snapshot.inventory.modes[1]);
+  shared.configuration.hdr = false;
+  shared.configuration.wcg = false;
+  const auto request = f.Request(shared, snapshot);
+  ASSERT_TRUE(request);
+  const auto native = BuildKWinConfigurationTransactionIntent(f.Proposal(*request));
+  ASSERT_TRUE(native);
+  EXPECT_TRUE(native->changeMode);
+  EXPECT_FALSE(native->changeHdr);
+  EXPECT_FALSE(native->targetWcg.has_value());
+  EXPECT_TRUE(native->RequiresColourWitness());
+  EXPECT_FALSE(native->hdr);
+  shared.target = snapshot.inventory.modes[0];
+  const auto satisfied = f.Request(shared, snapshot);
+  ASSERT_TRUE(satisfied);
+  const auto proposal = f.Proposal(*satisfied);
+  EXPECT_EQ(proposal.decision, KWinOutputRequestDecision::NO_CHANGE_REQUIRED);
+  EXPECT_FALSE(BuildKWinConfigurationTransactionIntent(proposal));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ProjectionRejectsMixedEvidenceAndMissingVerification)
+{
+  R70ConfigurationProjectionFixture f;
+  auto snapshot = f.ColourSnapshot();
+  auto shared = MakePlaybackIntent(snapshot, {7, 1}, snapshot.inventory.modes[0]);
+  shared.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+  shared.configuration.hdr = true;
+  ASSERT_TRUE(f.Request(shared, snapshot));
+  snapshot.currentObservation->colour.wcgEnabled = true;
+  EXPECT_FALSE(f.Request(shared, snapshot));
+  snapshot = f.ColourSnapshot();
+  ++snapshot.currentObservation->identity.generation;
+  EXPECT_FALSE(f.Request(shared, snapshot));
+  snapshot = f.ColourSnapshot();
+  snapshot.capabilities.physicalWcgVerification = false;
+  EXPECT_FALSE(f.Request(shared, snapshot));
+  snapshot = f.ColourSnapshot();
+  shared.target = snapshot.inventory.modes[1];
+  EXPECT_FALSE(f.Request(shared, snapshot));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70SupersessionComparesFullDesiredConfiguration)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto old = MakePlaybackIntent(snapshot, {7, 1}, snapshot.inventory.modes[0]);
+  old.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+  old.configuration.hdr = true;
+  auto next = old;
+  ++next.identity.sequence;
+  EXPECT_TRUE(SameKWinDesiredConfiguration(old, next));
+  next.configuration.hdr = false;
+  EXPECT_FALSE(SameKWinDesiredConfiguration(old, next));
+  next = old;
+  next.configuration.wcg = false;
+  EXPECT_FALSE(SameKWinDesiredConfiguration(old, next));
+  next = old;
+  next.configuration.mode = PhysicalDisplayModeRequirement::SELECT;
+  EXPECT_FALSE(SameKWinDesiredConfiguration(old, next));
+  next = old;
+  next.target = snapshot.inventory.modes[1];
+  EXPECT_FALSE(SameKWinDesiredConfiguration(old, next));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ProjectedCombinedTransactionReconcilesExactWitness)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto shared = MakePlaybackIntent(snapshot, {7, 1}, snapshot.inventory.modes[1]);
+  shared.configuration.hdr = true;
+  shared.configuration.wcg = true;
+  const auto request = f.Request(shared, snapshot);
+  ASSERT_TRUE(request);
+  const auto proposal = f.Proposal(*request);
+  const auto intent = BuildKWinConfigurationTransactionIntent(proposal);
+  ASSERT_TRUE(intent);
+
+  KWinNativeDeviceView view;
+  view.published = *f.observation.device;
+  view.proxyValid = true;
+  view.publishedComplete = true;
+  for (const auto& mode : view.published.availableModes)
+    view.modes.push_back({{mode.width, mode.height, mode.refreshMilliHz}, true, false,
+                          true, true, mode.nativeModeIdentity});
+  ASSERT_EQ(ValidateKWinNativeView(f.observation, *request, proposal, view),
+            KWinNativeValidation::ACCEPT);
+
+  auto baseline = MakeTransactionOutput(f.device.completedGeneration, f.device.currentModeIdentity,
+                                        f.device.width, f.device.height, f.device.refreshMilliHz);
+  baseline.identity = {f.device.uuid, f.device.edidDigest, f.device.deviceLifetime};
+  baseline.catalogueGeneration = request->expectedCatalogueGeneration;
+  baseline.presentationSurfaceGeneration = request->expectedPresentationSurfaceGeneration;
+  baseline.waylandOutputGlobal = request->expectedWaylandOutputGlobal;
+  baseline.hdr = f.device.hdrEnabled;
+  baseline.hdrSupported = f.device.hdrSupported;
+  baseline.wcgSupported = f.device.wcgSupported;
+  baseline.wcgEnabled = f.device.wcgEnabled;
+  baseline.observedAt = f.device.completedAt;
+  const auto sharedBaseline = BuildKWinVerifiedPhysicalObservation(shared.output, baseline);
+  ASSERT_TRUE(sharedBaseline);
+  KWinOutputTransactionCallbackOwner owner;
+  constexpr std::uint64_t token = 71;
+  ASSERT_TRUE(owner.Begin(token, baseline, *intent));
+  R70TestNativeConfiguration configuration;
+  R70TestNativeProxy device, mode;
+  bool applyIssued = false;
+  EXPECT_EQ(SubmitKWinPreparedConfiguration(configuration, device, &mode, *intent, applyIssued,
+                                           [&] { return owner.MarkSubmitted(token); },
+                                           [&] { (void)owner.Cancel(token); }),
+            KWinNativeSubmitResult::SUBMITTED);
+  EXPECT_EQ(configuration.events,
+            (std::vector<std::string>{"mode", "hdr-on", "wcg-on", "apply"}));
+  ASSERT_TRUE(owner.MakeCallbacks(token).applied());
+  auto observed = baseline;
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.currentModeIdentity = intent->targetNativeModeIdentity;
+  observed.refreshMilliHz = intent->refreshMilliHz;
+  observed.hdr = true;
+  EXPECT_FALSE(owner.Observe(token, observed));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+  const auto partial = BuildKWinVerifiedPhysicalObservation(shared.output, observed);
+  ASSERT_TRUE(partial);
+  EXPECT_EQ(AssessPhysicalConfigurationEffect(shared, *sharedBaseline, *partial),
+            PhysicalDisplayConfigurationEffect::DIVERGED);
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.wcgEnabled = true;
+  ASSERT_TRUE(owner.Observe(token, observed));
+  const auto witness = owner.VerifiedObservation(token);
+  ASSERT_TRUE(witness);
+  const auto physical = BuildKWinVerifiedPhysicalObservation(shared.output, *witness);
+  ASSERT_TRUE(physical);
+  EXPECT_EQ(physical->currentNativeModeIdentity, std::optional{shared.target.nativeModeIdentity});
+  EXPECT_EQ(physical->colour.hdrEnabled, std::optional{true});
+  EXPECT_EQ(physical->colour.wcgEnabled, std::optional{true});
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = shared.identity;
+  outcome.origin = shared.origin;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+  outcome.transaction = MakeSharedTransaction(shared.identity, token);
+  outcome.verifiedPhysicalState = physical;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  outcome.configurationBaseline = BuildKWinConfigurationBaseline(*outcome.transaction, shared,
+                                                                  baseline);
+  ASSERT_TRUE(outcome.configurationBaseline);
+  EXPECT_EQ(outcome.configurationBaseline->observation, *sharedBaseline);
+  EXPECT_TRUE(MatchesVerifiedPhysicalConfigurationOutcome(outcome, shared));
+  EXPECT_FALSE(outcome.CanStartAnotherNativeTransaction());
+}
+
+TEST(TestKWinManualModeTransaction, R70PostAckPartialModeChangeRetainsReconciliation)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = R70ColourBaseline();
+  auto intent = MakeModeIntent(2, 3840, 2160, 120000);
+  intent.changeHdr = true;
+  intent.hdr = true;
+  ASSERT_TRUE(owner.Begin(81, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(81));
+  ASSERT_TRUE(owner.MakeCallbacks(81).applied());
+  auto observed = baseline;
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.observedAt = std::chrono::steady_clock::now() + std::chrono::milliseconds{1};
+  observed.hdr = true;
+  EXPECT_FALSE(owner.Observe(81, observed));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+  EXPECT_FALSE(owner.VerifiedObservation(81));
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.currentModeIdentity = 2;
+  observed.refreshMilliHz = 120000;
+  EXPECT_TRUE(owner.Observe(81, observed));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::VERIFIED);
+}
+
+TEST(TestKWinManualModeTransaction, R70PostAckUnexpectedHdrRetainsColourAwareReconciliation)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = R70ColourBaseline();
+  auto intent = MakeModeIntent(2, 3840, 2160, 120000);
+  intent.requireColourWitness = true;
+  ASSERT_TRUE(owner.Begin(82, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(82));
+  ASSERT_TRUE(owner.MakeCallbacks(82).applied());
+  auto observed = baseline;
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.observedAt = std::chrono::steady_clock::now() + std::chrono::milliseconds{1};
+  observed.currentModeIdentity = 2;
+  observed.refreshMilliHz = 120000;
+  observed.hdr = true;
+  EXPECT_FALSE(owner.Observe(82, observed));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::ACKED);
+  EXPECT_FALSE(owner.VerifiedObservation(82));
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.hdr = baseline.hdr;
+  EXPECT_TRUE(owner.Observe(82, observed));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::VERIFIED);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ConfigurationBaselineBindsExactNativeAuthority)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto shared = MakePlaybackIntent(snapshot, {7, 1}, snapshot.inventory.modes[0]);
+  shared.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+  shared.configuration.hdr = true;
+  const auto request = f.Request(shared, snapshot);
+  ASSERT_TRUE(request);
+  const auto transaction = MakeSharedTransaction(shared.identity, 71);
+  auto native = MakeTransactionOutput(f.device.completedGeneration, f.device.currentModeIdentity,
+                                      f.device.width, f.device.height, f.device.refreshMilliHz);
+  native.identity = {f.device.uuid, f.device.edidDigest, f.device.deviceLifetime};
+  native.catalogueGeneration = request->expectedCatalogueGeneration;
+  native.presentationSurfaceGeneration = request->expectedPresentationSurfaceGeneration;
+  native.waylandOutputGlobal = request->expectedWaylandOutputGlobal;
+  native.hdr = f.device.hdrEnabled;
+  native.hdrSupported = f.device.hdrSupported;
+  native.wcgSupported = f.device.wcgSupported;
+  native.wcgEnabled = f.device.wcgEnabled;
+  native.observedAt = f.device.completedAt;
+  const auto baseline = BuildKWinConfigurationBaseline(transaction, shared, native);
+  ASSERT_TRUE(baseline);
+  EXPECT_EQ(baseline->transaction, transaction);
+  EXPECT_EQ(baseline->observation.identity.generation, f.device.completedGeneration);
+  EXPECT_EQ(baseline->observation.identity.publisher.backend, "kwin-output-device-done");
+  auto stale = native;
+  ++stale.catalogueGeneration;
+  EXPECT_FALSE(BuildKWinConfigurationBaseline(transaction, shared, stale));
+  stale = native;
+  ++stale.presentationSurfaceGeneration;
+  EXPECT_FALSE(BuildKWinConfigurationBaseline(transaction, shared, stale));
+  stale = native;
+  ++stale.waylandOutputGlobal;
+  EXPECT_FALSE(BuildKWinConfigurationBaseline(transaction, shared, stale));
+  stale = native;
+  ++stale.currentModeIdentity;
+  EXPECT_FALSE(BuildKWinConfigurationBaseline(transaction, shared, stale));
+  stale = native;
+  stale.wcgEnabled.reset();
+  EXPECT_FALSE(BuildKWinConfigurationBaseline(transaction, shared, stale));
+  stale = native;
+  ++stale.publicationGeneration;
+  EXPECT_FALSE(BuildKWinConfigurationBaseline(transaction, shared, stale));
+  auto foreign = transaction;
+  ++foreign.request.sequence;
+  EXPECT_FALSE(BuildKWinConfigurationBaseline(foreign, shared, native));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ConfigurationBaselineAndVerifiedReleaseAreImmutable)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  const DisplayModeRequestIdentity request{91, 1};
+  const auto transaction = MakeSharedTransaction(request, 72);
+  CKWinPhysicalDisplayAdaptation adapter;
+  // Direct outcome ledger exercise; colour-bearing request ingress remains disabled.
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = request;
+  outcome.transaction = transaction;
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PREPARED;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  outcome.configurationBaseline = PhysicalDisplayTransactionConfigurationBaseline{
+      transaction, *snapshot.currentObservation};
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::SUBMITTED;
+  auto changed = outcome;
+  changed.configurationBaseline->observation.colour.hdrEnabled = true;
+  EXPECT_FALSE(adapter.PublishOutcome(changed));
+  changed = outcome;
+  changed.configurationBaseline.reset();
+  EXPECT_FALSE(adapter.PublishOutcome(changed));
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+  outcome.verifiedPhysicalState = outcome.configurationBaseline->observation;
+  ++outcome.verifiedPhysicalState->identity.generation;
+  outcome.verifiedPhysicalState->colour.hdrEnabled = true;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  EXPECT_FALSE(adapter.ConsumeTerminalOutcome(request));
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  changed = outcome;
+  ++changed.verifiedPhysicalState->identity.generation;
+  EXPECT_FALSE(adapter.PublishOutcome(changed));
+  changed = outcome;
+  changed.configurationBaseline->observation.colour.wcgEnabled = true;
+  EXPECT_FALSE(adapter.PublishOutcome(changed));
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  const auto terminal = adapter.ConsumeTerminalOutcome(request);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->configurationBaseline, outcome.configurationBaseline);
+  EXPECT_EQ(terminal->verifiedPhysicalState, outcome.verifiedPhysicalState);
+}
+
+TEST(TestKWinManualModeTransaction, R70ColourFailedCallbackRequiresFreshTerminalWitness)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = R70ColourBaseline();
+  KWinTransactionIntent intent;
+  intent.changeHdr = true;
+  intent.hdr = true;
+  ASSERT_TRUE(owner.Begin(101, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(101));
+  auto observed = baseline;
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.observedAt = std::chrono::steady_clock::now();
+  EXPECT_FALSE(owner.Observe(101, observed));
+  const auto callbacks = owner.MakeCallbacks(101);
+  ASSERT_TRUE(callbacks.failed());
+  EXPECT_FALSE(callbacks.failed());
+  EXPECT_FALSE(callbacks.applied());
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::SUBMITTED);
+  EXPECT_FALSE(owner.ResolveColourTerminal(101, std::chrono::steady_clock::now(),
+                                           observed.deviceGeneration));
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.observedAt = std::chrono::steady_clock::now() + std::chrono::milliseconds{1};
+  EXPECT_FALSE(owner.Observe(101, observed));
+  const auto now = observed.observedAt + std::chrono::milliseconds{1};
+  EXPECT_FALSE(owner.ResolveColourTerminal(100, now, observed.deviceGeneration));
+  EXPECT_FALSE(owner.ResolveColourTerminal(101, now, observed.deviceGeneration - 1));
+  ASSERT_TRUE(owner.ResolveColourTerminal(101, now, observed.deviceGeneration));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::FAILED);
+  const auto result = owner.ColourTerminalResolution(101);
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->applied);
+  ASSERT_TRUE(result->observation);
+  EXPECT_EQ(result->observation->deviceGeneration, observed.deviceGeneration);
+  EXPECT_FALSE(owner.VerifiedObservation(101));
+  EXPECT_FALSE(owner.ResolveColourTerminal(101, now, observed.deviceGeneration));
+}
+
+TEST(TestKWinManualModeTransaction, R70ColourTimeoutWithoutCallbackCannotResolve)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = R70ColourBaseline();
+  KWinTransactionIntent intent;
+  intent.changeHdr = true;
+  intent.hdr = true;
+  ASSERT_TRUE(owner.Begin(102, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(102));
+  ASSERT_TRUE(owner.MarkTimedOut(102));
+  const auto now = std::chrono::steady_clock::now();
+  EXPECT_FALSE(owner.ResolveColourTerminal(102, now + std::chrono::seconds{100}, {}));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::SUBMITTED);
+  EXPECT_FALSE(owner.ColourTerminalResolution(102));
+  ASSERT_TRUE(owner.MakeCallbacks(102).failed());
+  EXPECT_FALSE(owner.ResolveColourTerminal(102, now + std::chrono::seconds{1}, {}));
+  ASSERT_TRUE(owner.ResolveColourTerminal(102, now + std::chrono::seconds{21}, {}));
+  const auto result = owner.ColourTerminalResolution(102);
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->applied);
+  EXPECT_FALSE(result->observation);
+}
+
+TEST(TestKWinManualModeTransaction, R70ColourAckMismatchResolvesOnlyAfterObservationWindow)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = R70ColourBaseline();
+  auto intent = MakeModeIntent(2, 3840, 2160, 120000);
+  intent.changeHdr = true;
+  intent.hdr = true;
+  ASSERT_TRUE(owner.Begin(103, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(103));
+  ASSERT_TRUE(owner.MakeCallbacks(103).applied());
+  EXPECT_FALSE(owner.MakeCallbacks(103).failed());
+  auto partial = baseline;
+  ++partial.deviceGeneration;
+  ++partial.publicationGeneration;
+  partial.hdr = true;
+  partial.observedAt = std::chrono::steady_clock::now() + std::chrono::milliseconds{1};
+  EXPECT_FALSE(owner.Observe(103, partial));
+  ASSERT_TRUE(owner.MarkTimedOut(103));
+  EXPECT_FALSE(owner.ResolveColourTerminal(103, partial.observedAt,
+                                           partial.deviceGeneration));
+  ASSERT_TRUE(owner.ResolveColourTerminal(103, partial.observedAt + std::chrono::seconds{20},
+                                          partial.deviceGeneration));
+  const auto result = owner.ColourTerminalResolution(103);
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->applied);
+  ASSERT_TRUE(result->observation);
+  EXPECT_TRUE(result->observation->hdr);
+  EXPECT_EQ(result->observation->currentModeIdentity, baseline.currentModeIdentity);
+  EXPECT_FALSE(owner.VerifiedObservation(103));
+}
+
+TEST(TestKWinManualModeTransaction, R70ColourReplacementCannotCertifyOriginalEffect)
+{
+  KWinOutputTransactionCallbackOwner owner;
+  const auto baseline = R70ColourBaseline();
+  KWinTransactionIntent intent;
+  intent.changeHdr = true;
+  intent.hdr = true;
+  ASSERT_TRUE(owner.Begin(104, baseline, intent));
+  ASSERT_TRUE(owner.MarkSubmitted(104));
+  auto replacement = baseline;
+  ++replacement.identity.deviceLifetime;
+  ++replacement.deviceGeneration;
+  ++replacement.publicationGeneration;
+  replacement.observedAt = std::chrono::steady_clock::now();
+  EXPECT_FALSE(owner.Observe(104, replacement));
+  EXPECT_EQ(owner.Phase(), KWinTransactionPhase::SUBMITTED);
+  ASSERT_TRUE(owner.MarkTimedOut(104));
+  ASSERT_TRUE(owner.MakeCallbacks(104).failed());
+  EXPECT_FALSE(owner.Observe(104, replacement));
+  ASSERT_TRUE(owner.ResolveColourTerminal(104, std::chrono::steady_clock::now() +
+                                                   std::chrono::seconds{21},
+                                          replacement.deviceGeneration));
+  const auto result = owner.ColourTerminalResolution(104);
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->observation);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ColourTerminalProjectionAndReleaseRemainBound)
+{
+  using Kind = PhysicalDisplayTransactionOutcomeKind;
+  using Effect = PhysicalDisplayConfigurationEffect;
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto shared = MakePlaybackIntent(snapshot, {7, 1}, snapshot.inventory.modes[1]);
+  shared.configuration.hdr = true;
+  shared.configuration.wcg = true;
+  const auto request = f.Request(shared, snapshot);
+  ASSERT_TRUE(request);
+  const auto intent = BuildKWinConfigurationTransactionIntent(f.Proposal(*request));
+  ASSERT_TRUE(intent);
+  auto baseline = MakeTransactionOutput(f.device.completedGeneration, f.device.currentModeIdentity,
+                                        f.device.width, f.device.height, f.device.refreshMilliHz);
+  baseline.identity = {f.device.uuid, f.device.edidDigest, f.device.deviceLifetime};
+  baseline.catalogueGeneration = request->expectedCatalogueGeneration;
+  baseline.presentationSurfaceGeneration = request->expectedPresentationSurfaceGeneration;
+  baseline.waylandOutputGlobal = request->expectedWaylandOutputGlobal;
+  baseline.hdr = f.device.hdrEnabled;
+  baseline.hdrSupported = f.device.hdrSupported;
+  baseline.wcgSupported = f.device.wcgSupported;
+  baseline.wcgEnabled = f.device.wcgEnabled;
+  baseline.observedAt = f.device.completedAt;
+  constexpr std::uint64_t token = 105;
+  const auto transaction = MakeSharedTransaction(shared.identity, token);
+  KWinOutputTransactionCallbackOwner owner;
+  ASSERT_TRUE(owner.Begin(token, baseline, *intent));
+  ASSERT_TRUE(owner.MarkSubmitted(token));
+  ASSERT_TRUE(owner.MakeCallbacks(token).failed());
+  auto partial = baseline;
+  ++partial.deviceGeneration;
+  ++partial.publicationGeneration;
+  partial.hdr = true;
+  partial.observedAt = std::chrono::steady_clock::now() + std::chrono::milliseconds{1};
+  EXPECT_FALSE(owner.Observe(token, partial));
+  ASSERT_TRUE(owner.ResolveColourTerminal(token, partial.observedAt, partial.deviceGeneration));
+  const auto terminal = owner.ColourTerminalResolution(token);
+  ASSERT_TRUE(terminal);
+  auto foreign = transaction;
+  ++foreign.sequence;
+  EXPECT_FALSE(BuildKWinColourTerminalResolutionEvidence(foreign, shared, baseline, *terminal));
+  auto changed = *terminal;
+  ++changed.observation->identity.deviceLifetime;
+  EXPECT_FALSE(BuildKWinColourTerminalResolutionEvidence(transaction, shared, baseline, changed));
+
+  CKWinPhysicalDisplayAdaptation adapter;
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = shared.identity;
+  outcome.origin = shared.origin;
+  outcome.transaction = transaction;
+  outcome.configurationBaseline = BuildKWinConfigurationBaseline(transaction, shared, baseline);
+  ASSERT_TRUE(outcome.configurationBaseline);
+  outcome.outcome = Kind::PREPARED;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.outcome = Kind::SUBMITTED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  outcome.outcome = Kind::FAILED_AFTER_SUBMISSION_RESOLVED;
+  outcome.resolutionEvidence =
+      BuildKWinColourTerminalResolutionEvidence(transaction, shared, baseline, *terminal);
+  ASSERT_TRUE(outcome.resolutionEvidence);
+  EXPECT_EQ(AssessTerminalColourConfigurationEffect(outcome, shared),
+            std::optional{Effect::DIVERGED});
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  EXPECT_FALSE(adapter.ConsumeTerminalOutcome(shared.identity));
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  auto rewritten = outcome;
+  rewritten.resolutionEvidence->physicalObservation.reset();
+  EXPECT_FALSE(adapter.PublishOutcome(rewritten));
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  const auto consumed = adapter.ConsumeTerminalOutcome(shared.identity);
+  ASSERT_TRUE(consumed);
+  EXPECT_EQ(AssessTerminalColourConfigurationEffect(*consumed, shared),
+            std::optional{Effect::DIVERGED});
+  EXPECT_FALSE(MakeKodiVerifiedPhysicalConfiguration(
+      *consumed, shared, {7}, PhysicalDisplayRestorationScope::MODE_AND_COLOUR));
+}
+
+TEST(TestKWinManualModeRequest, R70ManualColourSyntaxAndExplicitPermission)
+{
+  const auto request = ParseKWinManualModeRequest(
+      "17 7 42 9 uuid-1 edid-1 3 2 4096 2160 60000 retain off on");
+  ASSERT_TRUE(request);
+  EXPECT_TRUE(request->retainMode);
+  EXPECT_EQ(request->hdr, std::optional{false});
+  EXPECT_EQ(request->wcg, std::optional{true});
+  EXPECT_TRUE(request->HasColourConfiguration());
+  const auto legacy = ParseKWinManualModeRequest(
+      "17 7 42 9 uuid-1 edid-1 3 2 4096 2160 60000");
+  ASSERT_TRUE(legacy);
+  EXPECT_FALSE(legacy->HasColourConfiguration());
+  EXPECT_FALSE(ParseKWinManualModeRequest(
+      "17 7 42 9 uuid-1 edid-1 3 2 4096 2160 60000 retain keep keep"));
+  EXPECT_FALSE(ParseKWinManualModeRequest(
+      "17 7 42 9 uuid-1 edid-1 3 2 4096 2160 60000 retain on"));
+  EXPECT_FALSE(ParseKWinManualModeRequest(
+      "17 7 42 9 uuid-1 edid-1 3 2 4096 2160 60000 retain auto off"));
+  EXPECT_FALSE(KWinManualColourPermissionEnabled(true, true, nullptr));
+  EXPECT_FALSE(KWinManualColourPermissionEnabled(true, true, "1"));
+  EXPECT_FALSE(KWinManualColourPermissionEnabled(false, true, "QUALIFIED_MANUAL_COLOUR_REQUESTS"));
+  EXPECT_FALSE(KWinManualColourPermissionEnabled(true, false, "QUALIFIED_MANUAL_COLOUR_REQUESTS"));
+  EXPECT_TRUE(KWinManualColourPermissionEnabled(true, true, "QUALIFIED_MANUAL_COLOUR_REQUESTS"));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ManualColourAdmissionPreservesExactIntent)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  const auto& catalogue = *f.cataloguePublisher.Get();
+  auto manual = MakeManualRequest(catalogue, 21, catalogue.modes[0]);
+  manual.retainMode = true;
+  manual.hdr = true;
+  manual.wcg = false;
+  const DisplayModeRequestIdentity identity{13, manual.requestSequence};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  const auto shared = BuildManualPhysicalModeIntent(manual, identity, deadline, catalogue,
+                                                    f.observation, snapshot);
+  ASSERT_TRUE(shared);
+  EXPECT_FALSE(shared->IsValid()); // No legacy or automatic ingress expansion.
+  EXPECT_TRUE(IsKWinNativeIntentQualified(*shared, snapshot, std::chrono::steady_clock::now()));
+  const auto roundtrip = ProjectKWinIntentToNativeRequest(*shared, snapshot, catalogue, f.observation);
+  ASSERT_TRUE(roundtrip);
+  EXPECT_EQ(*roundtrip, manual);
+  CKWinPhysicalDisplayAdaptation adapter;
+  auto availability = MakeAvailability();
+  adapter.PublishSnapshot(snapshot, availability);
+  EXPECT_EQ(adapter.PublishManual(manual, identity, deadline), KWinIntentPublishResult::DISABLED);
+  availability.manualColourRequestPermitted = true;
+  adapter.PublishSnapshot(snapshot, availability);
+  EXPECT_EQ(adapter.PublishManual(manual, identity, deadline), KWinIntentPublishResult::ACCEPTED);
+  auto altered = *shared;
+  altered.configuration.wcg.reset();
+  EXPECT_FALSE(adapter.SetPendingIntent(identity, altered));
+  EXPECT_TRUE(adapter.SetPendingIntent(identity, *shared));
+  auto automatic = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
+  automatic.configuration = shared->configuration;
+  EXPECT_FALSE(IsKWinNativeIntentAdmissible(automatic));
+  EXPECT_EQ(adapter.PublishIntent(automatic), KWinIntentPublishResult::DISABLED);
+  auto wrongMode = MakeManualRequest(catalogue, 21, catalogue.modes[1]);
+  wrongMode.retainMode = true;
+  wrongMode.hdr = true;
+  EXPECT_FALSE(BuildManualPhysicalModeIntent(wrongMode, identity, deadline, catalogue,
+                                             f.observation, snapshot));
+  auto missing = snapshot;
+  missing.capabilities.physicalWcgVerification = false;
+  EXPECT_FALSE(BuildManualPhysicalModeIntent(manual, identity, deadline, catalogue,
+                                             f.observation, missing));
+  const auto projected = f.Request(*shared, snapshot);
+  ASSERT_TRUE(projected);
+  const auto native = BuildKWinConfigurationTransactionIntent(f.Proposal(*projected));
+  ASSERT_TRUE(native);
+  EXPECT_FALSE(native->changeMode);
+  EXPECT_TRUE(native->changeHdr);
+  EXPECT_TRUE(native->hdr);
+  EXPECT_FALSE(native->targetWcg.has_value());
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ManualColourVerifiedReleaseDoesNotCreatePlaybackOwner)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  const auto& catalogue = *f.cataloguePublisher.Get();
+  auto manual = MakeManualRequest(catalogue, 22, catalogue.modes[0]);
+  manual.retainMode = true;
+  manual.hdr = true;
+  manual.wcg = true;
+  const DisplayModeRequestIdentity identity{13, manual.requestSequence};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  const auto shared = BuildManualPhysicalModeIntent(manual, identity, deadline, catalogue,
+                                                    f.observation, snapshot);
+  ASSERT_TRUE(shared);
+  const auto request = f.Request(*shared, snapshot);
+  ASSERT_TRUE(request);
+  const auto proposal = f.Proposal(*request);
+  const auto native = BuildKWinConfigurationTransactionIntent(proposal);
+  ASSERT_TRUE(native);
+  EXPECT_FALSE(native->changeMode);
+  auto changed = *native;
+  changed.targetWcg = false;
+  EXPECT_NE(changed, *native);
+  auto baseline = MakeTransactionOutput(f.device.completedGeneration, f.device.currentModeIdentity,
+                                        f.device.width, f.device.height, f.device.refreshMilliHz);
+  baseline.identity = {f.device.uuid, f.device.edidDigest, f.device.deviceLifetime};
+  baseline.catalogueGeneration = request->expectedCatalogueGeneration;
+  baseline.presentationSurfaceGeneration = request->expectedPresentationSurfaceGeneration;
+  baseline.waylandOutputGlobal = request->expectedWaylandOutputGlobal;
+  baseline.hdr = f.device.hdrEnabled;
+  baseline.hdrSupported = f.device.hdrSupported;
+  baseline.wcgSupported = f.device.wcgSupported;
+  baseline.wcgEnabled = f.device.wcgEnabled;
+  baseline.observedAt = f.device.completedAt;
+  constexpr std::uint64_t token = 111;
+  const auto transaction = MakeSharedTransaction(identity, token);
+  CKWinPhysicalDisplayAdaptation adapter;
+  auto availability = MakeAvailability();
+  availability.manualColourRequestPermitted = true;
+  adapter.PublishSnapshot(snapshot, availability);
+  ASSERT_EQ(adapter.PublishManual(manual, identity, deadline), KWinIntentPublishResult::ACCEPTED);
+  ASSERT_TRUE(adapter.SetPendingIntent(identity, *shared));
+  ASSERT_EQ(adapter.BeginNativePreparation(identity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+  PhysicalDisplayTransactionOutcome outcome;
+  outcome.request = identity;
+  outcome.origin = shared->origin;
+  outcome.transaction = transaction;
+  outcome.configurationBaseline = BuildKWinConfigurationBaseline(transaction, *shared, baseline);
+  ASSERT_TRUE(outcome.configurationBaseline);
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PREPARED;
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::OWNED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  ASSERT_EQ(adapter.CommitNativeSubmission(identity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+  KWinOutputTransactionCallbackOwner owner;
+  ASSERT_TRUE(owner.Begin(token, baseline, *native));
+  R70TestNativeConfiguration configuration;
+  R70TestNativeProxy device;
+  bool issued = false;
+  EXPECT_EQ(SubmitKWinPreparedConfiguration(configuration, device,
+                                           static_cast<const R70TestNativeProxy*>(nullptr),
+                                           *native, issued,
+                                           [&] { return owner.MarkSubmitted(token); },
+                                           [&] { (void)owner.Cancel(token); }),
+            KWinNativeSubmitResult::SUBMITTED);
+  EXPECT_EQ(configuration.events, (std::vector<std::string>{"hdr-on", "wcg-on", "apply"}));
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::SUBMITTED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  ASSERT_TRUE(owner.MakeCallbacks(token).applied());
+  auto observed = baseline;
+  ++observed.deviceGeneration;
+  ++observed.publicationGeneration;
+  observed.observedAt = std::chrono::steady_clock::now() + std::chrono::milliseconds{1};
+  observed.hdr = true;
+  observed.wcgEnabled = true;
+  ASSERT_TRUE(owner.Observe(token, observed));
+  ASSERT_TRUE(owner.VerifiedObservation(token));
+  outcome.verifiedPhysicalState = BuildKWinVerifiedPhysicalObservation(shared->output,
+                                                                         *owner.VerifiedObservation(token));
+  outcome.outcome = PhysicalDisplayTransactionOutcomeKind::PHYSICALLY_VERIFIED;
+  ASSERT_TRUE(MatchesVerifiedPhysicalConfigurationOutcome(outcome, *shared));
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  EXPECT_FALSE(adapter.ConsumeTerminalOutcome(identity));
+  outcome.nativeConfiguration = NativeConfigurationReleaseState::RELEASED;
+  ASSERT_TRUE(adapter.PublishOutcome(outcome));
+  ASSERT_TRUE(adapter.FinishNativeSubmission(identity));
+  const auto consumed = adapter.ConsumeTerminalOutcome(identity);
+  ASSERT_TRUE(consumed);
+  EXPECT_FALSE(MakeKodiVerifiedPhysicalConfiguration(*consumed, *shared, {7},
+                                                     PhysicalDisplayRestorationScope::MODE_AND_COLOUR));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ManualColourRevocationAndReplicationFailClosed)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  const auto& catalogue = *f.cataloguePublisher.Get();
+  auto manual = MakeManualRequest(catalogue, 23, catalogue.modes[0]);
+  manual.retainMode = true;
+  manual.hdr = true;
+  const DisplayModeRequestIdentity identity{13, manual.requestSequence};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  const auto shared = BuildManualPhysicalModeIntent(manual, identity, deadline, catalogue,
+                                                    f.observation, snapshot);
+  ASSERT_TRUE(shared);
+  CKWinPhysicalDisplayAdaptation adapter;
+  auto availability = MakeAvailability();
+  availability.manualColourRequestPermitted = true;
+  adapter.PublishSnapshot(snapshot, availability);
+  ASSERT_EQ(adapter.PublishManual(manual, identity, deadline), KWinIntentPublishResult::ACCEPTED);
+  ASSERT_TRUE(adapter.SetPendingIntent(identity, *shared));
+  ASSERT_EQ(adapter.BeginNativePreparation(identity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+  availability.manualColourRequestPermitted = false;
+  adapter.PublishSnapshot(snapshot, availability);
+  EXPECT_EQ(adapter.CommitNativeSubmission(identity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::SUPERSEDED);
+  auto other = f.device;
+  other.uuid = "other";
+  ++other.deviceLifetime;
+  other.replicationSourceKnown = true;
+  other.replicationSourceUuid.clear();
+  const auto independent = [&](const std::vector<KWinOutputDeviceEvidence>& inventory) {
+    return KWinOutputCanBeChangedIndependently(f.device.uuid, f.device.deviceLifetime,
+                                              f.device.replicationSourceKnown,
+                                              f.device.replicationSourceUuid, inventory);
+  };
+  EXPECT_TRUE(independent({f.device, other}));
+  other.replicationSourceUuid = f.device.uuid;
+  EXPECT_FALSE(independent({f.device, other}));
+  other.replicationSourceUuid.clear();
+  other.replicationSourceKnown = false;
+  EXPECT_FALSE(independent({f.device, other}));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70PlaybackColourPermissionIndependentOfManual)
+{
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(true, true, nullptr));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
+      true, true, "QUALIFIED_MANUAL_COLOUR_REQUESTS"));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
+      false, true, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
+      true, false, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
+  EXPECT_TRUE(KWinPlaybackColourRequestPermissionEnabled(
+      true, true, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
+  intent.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+  intent.configuration.hdr = true;
+  EXPECT_FALSE(IsKWinNativeIntentAdmissible(intent));
+  EXPECT_TRUE(IsKWinNativeIntentAdmissible(intent, true));
+  EXPECT_FALSE(ProjectKWinIntentToNativeRequest(intent, snapshot, *f.cataloguePublisher.Get(),
+                                                f.observation));
+  const auto native = ProjectKWinIntentToNativeRequest(intent, snapshot, *f.cataloguePublisher.Get(),
+                                                      f.observation, true);
+  ASSERT_TRUE(native);
+  EXPECT_TRUE(native->retainMode);
+  EXPECT_EQ(native->hdr, std::optional{true});
+  EXPECT_FALSE(native->wcg);
+  CKWinPhysicalDisplayAdaptation adapter;
+  auto availability = MakeAvailability(false, true);
+  adapter.PublishSnapshot(snapshot, availability);
+  EXPECT_EQ(adapter.PublishIntent(intent), KWinIntentPublishResult::DISABLED);
+  availability.internalColourRequestPermitted = true;
+  adapter.PublishSnapshot(snapshot, availability);
+  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+  adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
+  ASSERT_EQ(adapter.PublishIntent(intent), KWinIntentPublishResult::ACCEPTED);
+  ASSERT_EQ(adapter.BeginNativePreparation(intent.identity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+  EXPECT_EQ(adapter.CommitNativeSubmission(intent.identity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70PlaybackColourRevocationAtSubmitForAdaptationAndRestore)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  for (const bool restoration : {false, true})
+  {
+    auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
+    intent.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+    intent.configuration.hdr = true;
+    if (restoration)
+    {
+      intent.origin = DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION;
+      intent.purpose = DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
+      intent.contentRevision.reset();
+    }
+    CKWinPhysicalDisplayAdaptation adapter;
+    auto availability = MakeAvailability(false, true);
+    availability.internalColourRequestPermitted = true;
+    adapter.PublishSnapshot(snapshot, availability);
+    adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+    adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
+    ASSERT_EQ(adapter.PublishIntent(intent), KWinIntentPublishResult::ACCEPTED);
+    ASSERT_EQ(adapter.BeginNativePreparation(intent.identity, std::chrono::steady_clock::now()),
+              KWinPendingSubmissionResult::CLAIMED);
+    availability.internalColourRequestPermitted = false;
+    adapter.PublishSnapshot(snapshot, availability);
+    EXPECT_EQ(adapter.CommitNativeSubmission(intent.identity, std::chrono::steady_clock::now()),
+              KWinPendingSubmissionResult::SUPERSEDED);
+  }
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70NativeClaimRejectsRevokedSameContentColourRequirement)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  for (const bool revoke : {false, true})
+  {
+    auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
+    intent.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+    intent.configuration.hdr = true;
+    intent.nativeColourRequirement = PlaybackNativeColourRequirement::REQUIRE_HDR;
+    CKWinPhysicalDisplayAdaptation adapter;
+    auto availability = MakeAvailability(false, true);
+    availability.internalColourRequestPermitted = true;
+    adapter.PublishSnapshot(snapshot, availability);
+    adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, intent.nativeColourRequirement});
+    adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
+    ASSERT_EQ(adapter.PublishIntent(intent), KWinIntentPublishResult::ACCEPTED);
+    ASSERT_EQ(adapter.BeginNativePreparation(intent.identity, std::chrono::steady_clock::now()),
+              KWinPendingSubmissionResult::CLAIMED);
+    if (revoke)
+      adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+    EXPECT_EQ(adapter.CommitNativeSubmission(intent.identity, std::chrono::steady_clock::now()),
+              revoke ? KWinPendingSubmissionResult::SUPERSEDED : KWinPendingSubmissionResult::CLAIMED);
+  }
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ModeOnlyWithinColourScopeDoesNotMarshalColour)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[1]);
+  intent.configuration.requireColourWitness = true;
+  ASSERT_TRUE(IsKWinNativeIntentAdmissible(intent, true));
+  const auto request = f.Request(intent, snapshot);
+  ASSERT_TRUE(request);
+  EXPECT_TRUE(request->RequiresColourWitness());
+  EXPECT_FALSE(request->changeHdr);
+  EXPECT_FALSE(request->targetWcg);
+  const auto native = BuildKWinConfigurationTransactionIntent(f.Proposal(*request));
+  ASSERT_TRUE(native);
+  EXPECT_TRUE(native->changeMode);
+  EXPECT_TRUE(native->RequiresColourWitness());
+  EXPECT_FALSE(native->changeHdr);
+  EXPECT_FALSE(native->targetWcg);
 }
