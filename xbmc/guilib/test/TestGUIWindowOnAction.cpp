@@ -1115,3 +1115,100 @@ TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
   manager.Remove(WINDOW_DIALOG_VIDEO_OSD);
   manager.Remove(WINDOW_FULLSCREEN_VIDEO);
 }
+
+TEST(TestGUIWindowTransition, GuiOnlyHomeRetentionRequiresSettledContent)
+{
+  class CZeroAgeWinSystem : public CTestWinSystem
+  {
+  public:
+    int GetBufferAge() override { return 0; }
+  };
+
+  CZeroAgeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+
+  auto* home = new CTestAnimatedWindow(WINDOW_HOME);
+  auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
+
+  ASSERT_TRUE(manager.Add(home));
+  ASSERT_TRUE(manager.Add(osd));
+
+  manager.ActivateWindow(WINDOW_HOME);
+  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
+
+  // An unprocessed or newly activated window cannot qualify.
+  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+
+  unsigned int currentTime = 1;
+
+  const auto settleHome = [&]()
+  {
+    CDirtyRegionList regions;
+
+    for (unsigned int i = 0; i < 4; ++i)
+      home->DoProcess(currentTime++, regions);
+
+    ASSERT_TRUE(home->HasProcessed());
+    ASSERT_TRUE(manager.Render());
+
+    for (unsigned int i = 0; i < 4 && home->IsControlDirty(); ++i)
+      home->DoProcess(currentTime++, regions);
+
+    ASSERT_FALSE(home->IsControlDirty());
+    ASSERT_FALSE(manager.HasPendingInvalidation());
+    ASSERT_FALSE(manager.HasDirtyRegions());
+  };
+
+  settleHome();
+  ASSERT_TRUE(manager.CanRetainGuiOnlyHome());
+
+  // Dormant OSD dirtiness is irrelevant to the Home composition.
+  osd->MarkDirtyRegion();
+  ASSERT_TRUE(osd->IsControlDirty());
+  ASSERT_FALSE(osd->IsDialogRunning());
+
+  EXPECT_TRUE(manager.CanRetainGuiOnlyHome());
+  EXPECT_TRUE(osd->IsControlDirty());
+
+  // Dirty state appearing after Process must reject reuse.
+  home->MarkDirtyRegion();
+  ASSERT_TRUE(home->IsControlDirty());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+
+  settleHome();
+  ASSERT_TRUE(manager.CanRetainGuiOnlyHome());
+
+  // Explicit invalidation remains an independent obligation.
+  manager.MarkDirty();
+  EXPECT_TRUE(manager.HasPendingInvalidation());
+  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+
+  settleHome();
+  ASSERT_TRUE(manager.CanRetainGuiOnlyHome());
+
+  // Dialog admission must invalidate the previous composition.
+  manager.RegisterDialog(osd);
+  osd->SetRunning(true);
+
+  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+
+  osd->SetRunning(false);
+  manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
+
+  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+
+  settleHome();
+  EXPECT_TRUE(manager.CanRetainGuiOnlyHome());
+
+  manager.Remove(WINDOW_DIALOG_VIDEO_OSD);
+  manager.Remove(WINDOW_HOME);
+
+  EXPECT_FALSE(manager.CanRetainGuiOnlyHome());
+}

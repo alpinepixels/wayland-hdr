@@ -1521,6 +1521,37 @@ bool CGUIWindowManager::HasUnrenderedGuiChanges() const
   return false;
 }
 
+bool CGUIWindowManager::CanRetainGuiOnlyHome() const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+
+  // Initial GUI-only qualification is restricted to settled Home.
+  // Backend publication authority is established separately.
+  if (GetActiveWindow() != WINDOW_HOME || IsNested() ||
+      m_waitingForWindowClose || !m_pendingWindowTransitions.empty())
+    return false;
+
+  if (m_unrenderedGuiChanges.load(std::memory_order_acquire) ||
+      !m_dirtyregions.empty() || HasPendingInvalidation())
+    return false;
+
+  auto* home = GetWindow(WINDOW_HOME);
+  if (!home || !home->HasProcessed() || home->IsControlDirty() ||
+      home->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+      home->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+    return false;
+
+  // Inactive dialogs do not participate in the current composition.
+  // Running dialogs require separate qualification.
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (dialog->IsDialogRunning())
+      return false;
+  }
+
+  return true;
+}
+
 bool CGUIWindowManager::HasStableVideoOsd() const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
