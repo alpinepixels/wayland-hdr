@@ -261,7 +261,8 @@ protected:
                     const CRect& diffuse,
                     int orientation) = 0;
   virtual void End() = 0;
-  virtual void ConsumeDrawItem(const GUITextureDrawItem& item);
+  // The producer owns the item through this synchronous backend call.
+  virtual void ConsumeDrawItem(GUITextureDrawItem& item);
 
   bool m_visible;
   KODI::UTILS::COLOR::Color m_diffuseColor;

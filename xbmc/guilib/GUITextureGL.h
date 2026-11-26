@@ -40,7 +40,7 @@ protected:
   void Begin(KODI::UTILS::COLOR::Color color) override;
   void Draw(float *x, float *y, float *z, const CRect &texture, const CRect &diffuse, int orientation) override;
   void End() override;
-  void ConsumeDrawItem(const GUITextureDrawItem& item) override;
+  void ConsumeDrawItem(GUITextureDrawItem& item) override;
 
 private:
   CGUITextureGL(const CGUITextureGL& texture) = default;

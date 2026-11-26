@@ -472,7 +472,7 @@ void CGUITexture::Render(float left,
   m_drawItem->quads.push_back(quad);
 }
 
-void CGUITexture::ConsumeDrawItem(const GUITextureDrawItem& item)
+void CGUITexture::ConsumeDrawItem(GUITextureDrawItem& item)
 {
   Begin(item.color);
   for (const auto& quad : item.quads)
