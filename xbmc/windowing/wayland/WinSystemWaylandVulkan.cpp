@@ -5565,6 +5565,67 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
              (static_cast<uint64_t>(m_runtimeRecipeUpdatePending) << 9U) |
              (static_cast<uint64_t>(firstCandidatePresentation) << 10U)});
   }
+  // A settled ordinary SDR publication cannot create a native presentation opportunity.
+  // Keep this certificate owner-local; no recorder facts or inferred feedback IDs grant it.
+  // All other paths retain their existing feedback, callback and progression contracts.
+  const bool settledOrdinaryGui = [&]() {
+    if (!frameCallbackReady || rendered || videoLayer || firstCandidatePresentation ||
+        pqSelected || !runtime || sdrPresentationAttemptedDuringProgression ||
+        retryFirstCandidateAfterFrameCallback || !m_runtimeController ||
+        m_runtimeRecipeUpdatePending || m_runtimeController->ActivationPhase() ||
+        m_runtimeController->IsFirstPresentationPending() ||
+        m_runtimeController->StagedExecutionRuntime() ||
+        m_runtimeController->PendingFirstPresentationAuthority() ||
+        !m_runtimeController->FirstPresentationPromotionConsumed() ||
+        m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+        !m_runtimeController->IsActive() ||
+        m_runtimeController->LatestRequestedGeneration() != m_runtimeController->AdmittedGeneration() ||
+        runtime != m_runtimeController->CurrentExecutionRuntime() ||
+        m_pqSurfaceActivation.HasTransition() ||
+        GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+        !presentation.active || presentation.preparing || presentation.retiring ||
+        !presentationTarget ||
+        presentation.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
+        presentationTarget->identity != presentation.active->identity ||
+        presentationTarget->generation != presentation.active->generation ||
+        runtime->OutputPresentationTargetIdentity() != presentation.active->identity ||
+        runtime->OutputPresentationTargetGeneration() != presentation.active->generation.value ||
+        runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+        !runtime->IsCurrentOrdinaryGuiDemandSettled() ||
+        OutstandingNativePresentationFeedbackCount() != 0 || HasFrameCallbackTraceRequest())
+      return false;
+
+    const auto surface = GetPresentationSurfaceIdentity();
+    const auto geometry = GetPresentationGeometry();
+    if (!surface || *surface != presentation.active->identity.surface ||
+        !geometry || !geometry->drawableGeneration ||
+        *geometry->drawableGeneration != presentation.active->identity.drawable ||
+        HasOpenVulkanSdrReservation(*surface))
+      return false;
+
+    const auto* coordinator = runtime->FrameCoordinator();
+    auto* gui = runtime->GuiGraph();
+    auto* presenter = runtime->PresentationGraph();
+    const auto* lifecycle = runtime->WaylandTarget()->Target().Lifecycle();
+    if (!coordinator || !gui || !presenter || !lifecycle ||
+        coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+        coordinator->LastAcceptedCompositionMode() != VulkanCompositionMode::GUI_ONLY ||
+        coordinator->HasQueuedVideoGuiTransaction() || coordinator->HasPendingSdrOutputFlight() ||
+        coordinator->HasPendingVideoGraphAttachment() ||
+        coordinator->RetainedGuiOnlySdrHandleForDiagnostics() ||
+        gui->Frame().State() != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE ||
+        !gui->Frame().MaterializationComplete() ||
+        !gui->Targets().HasQualifiedGuiOnlyContent() || presenter->Coordinator().IsPending() ||
+        !runtime->IsSharedFoundationQuiescent())
+      return false;
+
+    const auto ownership = runtime->ObserveOutstandingOwnership();
+    // Retained GUI content and exact already-enqueued WSI release ownership are not new
+    // presentation demand. Do not suppress any unissued or uncertain native operation.
+    return !ownership.composition && !ownership.output && !ownership.video &&
+           (!ownership.presentation || lifecycle->HasOnlyKnownQueuedPresentReleases());
+  }();
+
   if (!runtime)
   {
     // Keep frame-callback pacing, but do not attach presentation feedback or submit without the
@@ -5573,13 +5634,14 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   }
   else if (!pqSelected)
   {
-    if (frameCallbackReady && !retryFirstCandidateAfterFrameCallback)
+    if (frameCallbackReady && !retryFirstCandidateAfterFrameCallback && !settledOrdinaryGui)
       presentationFeedbackId = PrepareRuntimeFramePresentation(true, false,
                                                                presentOpportunityIdentity,
                                                                !firstCandidatePresentation);
     // Give exact NORMAL SDR GUI_ONLY work one bounded nonblocking observation before the ordinary
     // presenter selects the publication and performs its existing WSI/native checks.
-    reconcileActiveNormalSdrGuiOnly();
+    if (!settledOrdinaryGui)
+      reconcileActiveNormalSdrGuiOnly();
   }
   else
   {
@@ -5648,7 +5710,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // presenter can commit its surface. If the attempt is deferred without a commit, cancel
   // this exact request below instead of waiting forever for a nonexistent wl_surface.commit.
   const bool armNativeFrameCallback =
-      frameCallbackReady && frameCallbackCanBeArmed && !retryFirstCandidateAfterFrameCallback;
+      frameCallbackReady && frameCallbackCanBeArmed && !retryFirstCandidateAfterFrameCallback &&
+      !settledOrdinaryGui;
   if (armNativeFrameCallback)
   {
     if (m_armFrameCallbackForTesting)
@@ -5675,7 +5738,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     disposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
   }
   else if (frameCallbackReady && runtime && presentationTarget &&
-           !retryFirstCandidateAfterFrameCallback &&
+           !retryFirstCandidateAfterFrameCallback && !settledOrdinaryGui &&
            !(sdrPresentationAttemptedDuringProgression && !firstCandidatePresentation &&
              !pqSelected))
   {
@@ -7057,6 +7120,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                         : latchWindowHeld    ? IdlePresentWait::PRESENTATION_RELEASE
                         : sdrOutputInFlight  ? IdlePresentWait::OUTPUT
                         : videoAdmissionIdle ? IdlePresentWait::VIDEO_ADMISSION
+                        : settledOrdinaryGui ? IdlePresentWait::SETTLED_GUI
                         : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
                                                       : IdlePresentWait::OUTPUT;
   m_idlePresentReleaseDelayNs =

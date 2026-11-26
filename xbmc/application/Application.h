@@ -285,6 +285,7 @@ private:
     //! retirement), not the next frame, so the wait is a short GPU-progress wait.
     AWAITING_RENDER_ADMISSION,
     AWAITING_VIDEO_ADMISSION,
+    AWAITING_SETTLED_GUI,
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();
@@ -300,6 +301,7 @@ private:
     uint64_t pendingFrameCallbackIdentity{0};
     bool idleAwaitingVideoAdmission{false};
     bool retainedGuiFeedback{false};
+    bool settledGui{false};
   };
   //! Idle-wait counters reported by the owner loop's periodic summary.
   struct RenderPassIdleCounters

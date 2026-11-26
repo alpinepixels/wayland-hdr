@@ -1076,6 +1076,7 @@ public:
           beforePqNativePresent = {},
       const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {},
       bool ordinaryGuiPresentation = false) noexcept;
+  [[nodiscard]] bool IsCurrentOrdinaryGuiDemandSettled() const noexcept;
   [[nodiscard]] bool ObserveOrdinaryGuiPresentationFeedback(
       uint64_t feedbackId, const KODI::WINDOWING::PresentationSurfaceIdentity& surface,
       bool presented) noexcept;

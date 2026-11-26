@@ -4277,6 +4277,17 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
                                      beforeNativePresent, beforePqNativePresent, *owner);
 }
 
+bool VulkanRuntimeBundle::IsCurrentOrdinaryGuiDemandSettled() const noexcept
+{
+  if (!IsActive() || m_videoFrameExpected || !m_frameCoordinator || !m_native.gui ||
+      !m_native.wayland || !m_native.wayland->Target().IsReady())
+    return false;
+  const auto content = m_native.gui->Frame().ObserveCurrentContent();
+  return content && m_frameCoordinator->GuiPresentationDemand().IsSettled(
+      {*content, m_native.wayland->Target().Identity(), m_outputTransformGeneration,
+       m_realizationGeneration});
+}
+
 bool VulkanRuntimeBundle::ObserveOrdinaryGuiPresentationFeedback(
     uint64_t feedbackId, const KODI::WINDOWING::PresentationSurfaceIdentity& surface,
     bool presented) noexcept

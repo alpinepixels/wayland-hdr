@@ -69,6 +69,13 @@ public:
     return demand.IsValid() && m_claim && m_claim->demand.SameDemand(demand);
   }
 
+  //! Settlement is meaningful only for the exact current content and output contract.
+  [[nodiscard]] bool IsSettled(const VulkanGuiPresentationDemandIdentity& demand) const noexcept
+  {
+    return Covers(demand) && (CurrentState() == State::PRESENTED ||
+                              CurrentState() == State::NATIVE_ACCEPTED);
+  }
+
   [[nodiscard]] bool Accept(const VulkanGuiPresentationDemandIdentity& demand,
                             const VulkanCompositionTargetIdentity& composition) noexcept
   {

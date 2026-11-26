@@ -1713,6 +1713,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndS
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
   using State = VulkanGuiPresentationDemand::State;
   ASSERT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::CLAIMED);
+  EXPECT_FALSE(bundle.IsCurrentOrdinaryGuiDemandSettled());
   const auto submissions = bundle.CompositionGraph()->Executor().SubmissionCount();
   VulkanWaylandNativeFeedbackOwner owner;
   owner.beginIssue = [](const VulkanWaylandPresentOperationIdentity&, bool& created) {
@@ -1724,6 +1725,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndS
       bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0, nullptr, {}, {}, owner, true);
   ASSERT_EQ(receipt.presentation, VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
   ASSERT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::AWAITING_FEEDBACK);
+  EXPECT_FALSE(bundle.IsCurrentOrdinaryGuiDemandSettled());
   CompleteTimeline(state);
   static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
   EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions);
@@ -1733,10 +1735,18 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndS
   EXPECT_TRUE(bundle.ObserveOrdinaryGuiPresentationFeedback(701, surface, true));
   EXPECT_FALSE(bundle.ObserveOrdinaryGuiPresentationFeedback(701, surface, false));
   EXPECT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::PRESENTED);
+  EXPECT_TRUE(bundle.IsCurrentOrdinaryGuiDemandSettled());
+  const auto content = bundle.GuiGraph()->Frame().ObserveCurrentContent();
+  ASSERT_TRUE(content);
+  const VulkanGuiPresentationDemandIdentity changedContract{
+      *content, bundle.WaylandTarget()->Target().Identity(),
+      bundle.OutputTransformGeneration() + 1, bundle.RealizationGeneration()};
+  EXPECT_FALSE(coordinator->GuiPresentationDemand().IsSettled(changedContract));
   for (int i = 0; i < 4; ++i)
     static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
   EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions);
   ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
+  EXPECT_FALSE(bundle.IsCurrentOrdinaryGuiDemandSettled());
   static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
   EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions + 1);
 }

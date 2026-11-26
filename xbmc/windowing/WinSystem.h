@@ -117,6 +117,8 @@ enum class IdlePresentWait
   //! No actionable video input or outstanding runtime work was observed.
   //! Producer publication notifies the application work signal.
   VIDEO_ADMISSION,
+  //! Exact ordinary GUI content is settled; no output or feedback work was admitted.
+  SETTLED_GUI,
 };
 
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().

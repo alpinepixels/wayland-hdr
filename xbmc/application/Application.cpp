@@ -1604,7 +1604,8 @@ CApplication::RenderPassOpportunity CApplication::ClassifyRenderPass(RenderItera
       result == RenderIterationResult::AWAITING_VIDEO_ADMISSION;
   pass.retainedGuiFeedback =
       result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI;
-  pass.idlePresentPass = pass.idleAwaitingOutput || pass.idleAwaitingRelease ||
+  pass.settledGui = result == RenderIterationResult::AWAITING_SETTLED_GUI;
+  pass.idlePresentPass = pass.settledGui || pass.idleAwaitingOutput || pass.idleAwaitingRelease ||
                          pass.idleAwaitingVideoAdmission || pass.retainedGuiFeedback ||
                          result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
   if (pass.frameCallbackPending)
@@ -1768,6 +1769,15 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                   idleFeedbackBoundMs, displayRefreshHz, IDLE_FEEDBACK_MAXIMUM_BOUND_MS,
                   CServiceBroker::GetWinSystem()->NextSelectionStepDelayNs())
             : idleFeedbackBoundMs;
+    // Input and messages interrupt the same generation-based work signal. Keep a bounded
+    // maintenance poll for skin timers and input sources that do not signal the port.
+    // Only clean, non-playing Home may relax the original refresh-bound wait.
+    constexpr float SETTLED_HOME_BOUND_MS = 1000.0f / 60.0f;
+    const bool cleanHome = pass.settledGui && !guiActive &&
+        m_lastProcessedActiveWindow == WINDOW_HOME &&
+        !GetComponent<CApplicationPlayer>()->IsPlaying() &&
+        CServiceBroker::GetGUI()->GetWindowManager().CanRetainGuiOnlyHome();
+    const float settledGuiBoundMs = cleanHome ? SETTLED_HOME_BOUND_MS : idleFeedbackBoundMs;
     const float remainingMs =
         frameCallbackPending
             ? deadlineMs
@@ -1777,7 +1787,7 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                        ? std::min(idleFeedbackBoundMs,
                                                   IDLE_OUTPUT_PROGRESS_BOUND_NS /
                                                       1'000'000.0f)
-                                       : feedbackBoundMs);
+                                       : pass.settledGui ? settledGuiBoundMs : feedbackBoundMs);
     const uint64_t waitStartNs =
         KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     if (waitStartNs != 0)
@@ -1808,7 +1818,7 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         if (workNotified)
           ++counters.idleVideoAdmissionWaitsNotified;
       }
-      else
+      else if (!pass.settledGui)
       {
         ++counters.idleFeedbackWaits;
         if (workNotified)
@@ -2251,6 +2261,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
                  : RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
     case IdlePresentWait::PRESENTATION_RELEASE:
       return RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
+    case IdlePresentWait::SETTLED_GUI:
+      return RenderIterationResult::AWAITING_SETTLED_GUI;
     case IdlePresentWait::NONE:
       break;
   }
@@ -3151,6 +3163,7 @@ int CApplication::Run()
           case RenderIterationResult::AWAITING_PRESENTATION_RELEASE:
           case RenderIterationResult::AWAITING_RENDER_ADMISSION:
           case RenderIterationResult::AWAITING_VIDEO_ADMISSION:
+          case RenderIterationResult::AWAITING_SETTLED_GUI:
             idlePassNs.Add(passNs);
             break;
           case RenderIterationResult::FRAME_CALLBACK_PENDING:
