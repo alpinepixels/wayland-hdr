@@ -412,6 +412,8 @@ public:
       noexcept override;
   [[nodiscard]] bool RetiredRuntimeResourcesTerminal(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept override;
+  void RevokeRetiringRuntimeUnpromotedGuiCandidate(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   [[nodiscard]] bool RuntimeRequiredByPresentationAuthority(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   [[nodiscard]] static bool RuntimeMatchesPresentationTarget(

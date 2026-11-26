@@ -276,6 +276,11 @@ public:
     system.m_beginBaseRenderForTesting = true;
   }
 
+  static bool UsesFakeBaseRenderForTesting(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_beginBaseRenderForTesting;
+  }
+
   static bool MarkFirstPresentationSubmitted(CWinSystemWaylandVulkan& system,
                                             uint64_t feedbackId,
                                             uint64_t feedbackProvenanceIdentity)
@@ -427,6 +432,11 @@ public:
   LastFirstCandidatePqReadinessFactsForTesting(const CWinSystemWaylandVulkan& system)
   {
     return system.m_lastFirstCandidatePqReadinessFacts;
+  }
+
+  static bool HasMainSurfaceCommitForTesting(const CWinSystemWaylandVulkan& system)
+  {
+    return static_cast<bool>(system.m_commitMainSurfaceForTesting);
   }
 
   static void SetMainSurfaceCommitForTesting(CWinSystemWaylandVulkan& system,

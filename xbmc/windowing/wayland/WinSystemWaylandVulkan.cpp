@@ -17064,6 +17064,32 @@ bool CWinSystemWaylandVulkan::ProgressRetiredRuntimeResources(
          VulkanRuntimeRetiredResourcesProgress::COMPLETE;
 }
 
+void CWinSystemWaylandVulkan::RevokeRetiringRuntimeUnpromotedGuiCandidate(
+    VulkanRuntimeBundle& runtime) noexcept
+{
+  // A retiring runtime's own GUI resource can still be the participant's READY candidate: it was
+  // prepared for that runtime's drawable and never promoted. That READY record is what keeps the
+  // runtime's GUI_COMPOSITE binding from becoming terminal, while RetireSupersededRuntime() only
+  // revokes it after the bindings are terminal. Every caller of retirement progress is retiring
+  // this runtime, so it can no longer promote the candidate: revoke exactly that unpromoted record
+  // once the runtime is locally quiescent and outside presentation authority. The GUI_COMPOSITE
+  // retirement below then completes the RETIRING record from the drained composition graph. An
+  // ACTIVE resource is never touched here.
+  // A runtime that entered presentation commit may still have a native present in flight; its
+  // READY record waits for that exact WSI ownership to be released, as the retained-runtime reap
+  // does. Commit entry alone does not make the unpromoted candidate promotable.
+  if (!runtime.IsLocallyQuiescent() ||
+      (runtime.PresentationCommitEntered() && runtime.HasOutstandingPresentationOwnership()) ||
+      RuntimeRequiredByPresentationAuthority(runtime))
+    return;
+  const KODI::VIDEO::GuiCompositeResourceIdentity ownResource{runtime.Generation(),
+                                                              runtime.OwnerInstanceIdentity()};
+  if (const auto gui = GetGuiCompositeParticipantSnapshot();
+      gui && gui->ready && gui->ready->resource == ownResource &&
+      !(gui->active && gui->active->resource == ownResource))
+    static_cast<void>(RevokeGuiCompositeCandidate(*gui->ready));
+}
+
 VulkanRuntimeRetiredResourcesProgress
 CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
     VulkanRuntimeBundle& runtime) noexcept
@@ -17071,6 +17097,7 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
   using Progress = VulkanRuntimeRetiredResourcesProgress;
   if (!CheckRuntimeOwnerThread())
     return Progress::OWNER_UNAVAILABLE;
+  RevokeRetiringRuntimeUnpromotedGuiCandidate(runtime);
 
   const auto candidateDescription = runtime.ProgressCandidateImageDescriptionRetirement();
   if (candidateDescription ==

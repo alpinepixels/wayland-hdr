@@ -5541,11 +5541,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       }
     } restoreRenderViewWindow{renderGraphicsContext, renderGraphicsContext.GetViewWindow()};
     if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor ||
-        scenario.firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor)
+        scenario.firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor ||
+        qualifyHdr10IntentAfterStartupAdmission)
     {
       // VulkanVideoRenderer derives immutable semantic geometry from Kodi's current view window.
       // The live drawable-successor case must start with the physical predecessor geometry so
-      // its selected video picture can publish the same geometry facts as production.
+      // its selected video picture can publish the same geometry facts as production. Any
+      // HDR10 candidate execution needs it too: the staged candidate resolves its first input
+      // only from a frame that carries that geometry publication, as production always has.
       renderGraphicsContext.SetViewWindow(0.0F, 0.0F, 3840.0F, 2160.0F);
     }
     WaylandVulkanOutputRealizationTestAccess::SetVideoProducerRequestForTesting(
@@ -5582,14 +5585,27 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       {
         ASSERT_TRUE(startedSourceLessGuiPass)
             << "the physically ACTIVE source-less GUI runtime must admit its normal GUI render pass";
-        ASSERT_TRUE(system.EndRender());
+        // Under the fixture's fake base begin the controller admits the pass without opening a
+        // CRenderSystemVulkan frame, so there is no base frame for EndRender() to close. Only a
+        // production base begin opens one, and then its end must succeed.
+        if (WaylandVulkanOutputRealizationTestAccess::UsesFakeBaseRenderForTesting(system))
+          static_cast<void>(system.EndRender());
+        else
+          ASSERT_TRUE(system.EndRender());
       }
       const auto ptaAfterGuiBegin = system.GetPresentationTargetAuthority().Snapshot();
       ASSERT_TRUE(ptaAfterGuiBegin.active);
       EXPECT_EQ(ptaAfterGuiBegin.active->generation, ptaBefore.active->generation);
       EXPECT_EQ(ptaAfterGuiBegin.active->identity, ptaBefore.active->identity);
       if (!skipIdleGuiPassForPqGeometry)
+      {
+        // An idle GUI pass presents no native frame, so PresentRender() takes its metadata-only
+        // main-surface commit. The joined fixture has no real wl_surface; scenarios that observe
+        // commits install their own hook, and the rest get the fixture's no-op.
+        if (!WaylandVulkanOutputRealizationTestAccess::HasMainSurfaceCommitForTesting(system))
+          WaylandVulkanOutputRealizationTestAccess::SetMainSurfaceCommitForTesting(system, [] {});
         system.PresentRender(true, false);
+      }
       const auto ptaAfterGuiPresent = system.GetPresentationTargetAuthority().Snapshot();
       ASSERT_TRUE(ptaAfterGuiPresent.active);
       EXPECT_EQ(ptaAfterGuiPresent.active->generation, ptaBefore.active->generation);
@@ -8368,8 +8384,35 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << " completedTimeline=" << state.completedValue
           << " lastTimelineSignal=" << state.lastTimelineSignalValue
           << " controllerFailure="
-          << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
-                 system);
+          << ([](const char* reason) { return reason ? reason : "NONE"; })(
+                 WaylandVulkanOutputRealizationTestAccess::
+                     RuntimeControllerLastProgressFailureReason(system))
+          << " candidateState=" << static_cast<int>(mutableHdrCandidate->State())
+          << " handoffCalls=" << hdrOutputHandoffCalls
+          << " handoffRejected=" << hdrOutputRejectedPredicate
+          << " platformHandoff=" << hdrOutputPlatformHandoffStatus
+          << " outputCommand=" << hdrOutputCommand.has_value()
+          << " pendingCorrelation="
+          << WaylandVulkanOutputRealizationTestAccess::CurrentPendingOutputCorrelation(system)
+                 .has_value()
+          << " staged="
+          << WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system)
+                 .has_value()
+          << " arm="
+          << ([&]() {
+               const auto staged =
+                   WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system);
+               return staged ? static_cast<int>(staged->armState) : -1;
+             })()
+          << " firstInput="
+          << VTEST::VulkanRuntimeBundleTestAccess::CandidateFirstVideoFramePresent(
+                 *mutableHdrCandidate)
+          << " presentedSource=" << mutableHdrCandidate->PresentedVideoSourceIdentity().has_value()
+          << " exactTargetPublished="
+          << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(
+                  *mutableHdrCandidate->VideoGraph())
+                  .Publication()
+                  .FindExact(nextHdrPicture.identity) != nullptr);
       CTestVulkanNativeTransportAccess::CollectOutputPreparationProducerSnapshotsForCurrentFrame(
           renderManager);
       CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
@@ -8558,7 +8601,33 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << admittedWorkTicket.settingsPolicyGeneration;
         EXPECT_FALSE(correlatedPending->destructiveActivation);
         ASSERT_TRUE(system.BeginRender())
-            << "the application owner must progress the exact correlated staged successor";
+            << "the application owner must progress the exact correlated staged successor"
+            << "; controllerState="
+            << static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(
+                   system))
+            << " controllerFailure="
+            << ([](const char* reason) { return reason ? reason : "NONE"; })(
+                   WaylandVulkanOutputRealizationTestAccess::
+                       RuntimeControllerLastProgressFailureReason(system))
+            << " staged="
+            << (WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system) != nullptr)
+            << " arm="
+            << ([&]() {
+                 const auto staged =
+                     WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system);
+                 return staged ? static_cast<int>(staged->armState) : -1;
+               })()
+            << " candidateState=" << static_cast<int>(mutableHdrCandidate->State())
+            << " fakeBase="
+            << WaylandVulkanOutputRealizationTestAccess::UsesFakeBaseRenderForTesting(system)
+            << " beginKey="
+            << ([&]() {
+                 std::string joined;
+                 for (const auto value : WaylandVulkanOutputRealizationTestAccess::
+                          RuntimeControllerLastBeginRenderDiagnostic(system))
+                   joined += std::to_string(value) + ",";
+                 return joined;
+               })();
         system.EndRender();
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system),
                   stagedHdrCandidate)
@@ -9803,7 +9872,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         // The renderer, producer, composition, PQ executor, coordinator and candidate activation
         // remain the production code paths.
         GuiCompositeParticipant pqSuccessorGuiParticipant;
-        std::optional<GuiCompositeParticipantSnapshot> observedPlatformGuiRequalification;
+        std::optional<GuiCompositeParticipantSnapshot> observedPlatformGuiPreparation;
         if (scenario.firstPresentation.qualifyPqVideoGuiSuccessorWithPlatformCoordinator)
         {
           // Exercise CColorManager's actual GUI participant and pending output-successor state.
@@ -9812,12 +9881,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           WaylandVulkanOutputRealizationTestAccess::SetGuiCompositePreparationForTesting(
               system, {}, {});
           WaylandVulkanOutputRealizationTestAccess::SetGuiCompositeSnapshotObserverForTesting(
-              system, [&system, &observedPlatformGuiRequalification]() {
+              system, [&system, &observedPlatformGuiPreparation]() {
                 auto snapshot =
                     WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(
                         system);
-                if (snapshot && snapshot->requalifying)
-                  observedPlatformGuiRequalification = snapshot;
+                // A drawable successor's GUI resource cannot be the predecessor's runtime-owned
+                // one (HasReusableGuiCompositePhysicalResource): capture its fresh READY state.
+                if (snapshot && snapshot->ready)
+                  observedPlatformGuiPreparation = snapshot;
                 return snapshot;
               });
         }
@@ -9858,6 +9929,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         unsigned int pqSuccessorHandoffCalls{};
         unsigned int pqSuccessorRawHandoffCalls{};
         int pqSuccessorPlatformHandoffStatus{-1};
+        // The callbacks below capture this scope's locals by reference. Uninstall them before
+        // those locals are destroyed, also when an ASSERT leaves the scope early, so a later
+        // system call can never write through a dangling reference.
+        struct ScopedPqSuccessorTestCallbacks
+        {
+          CWinSystemWaylandVulkan& system;
+          ~ScopedPqSuccessorTestCallbacks()
+          {
+            WaylandVulkanOutputRealizationTestAccess::SetOutputAuthorizationHandoffForTesting(
+                system, {});
+            WaylandVulkanOutputRealizationTestAccess::SetGuiCompositePreparationForTesting(
+                system, {}, {});
+          }
+        } scopedPqSuccessorTestCallbacks{system};
         WaylandVulkanOutputRealizationTestAccess::SetOutputAuthorizationHandoffForTesting(
             system,
             [&pqSuccessorOutputCommand, &pqSuccessorHandoffCalls,
@@ -9980,6 +10065,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         // base renderer instead of the fixture's begin-only stub.
         WaylandVulkanOutputRealizationTestAccess::UseProductionBaseRenderForTesting(system);
         bool candidateAdvanceInjected{};
+        bool candidateAdvanceRetentionCheckPending{};
         for (unsigned int pass = 0;
              pass < 48 &&
              !mutablePqGeometrySuccessor->HasCompletedVideoPqOutputForPresentation();
@@ -10043,98 +10129,116 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           };
           CompleteTimeline(state);
           logCandidateCoordinator("after-timeline");
-          if (scenario.firstPresentation
-                  .qualifyPqCandidateFrameRetentionDuringUnavailableSelection &&
-              pass == 1 && !candidateAdvanceInjected)
+          // The interval under test: the exact successor handoff holds the pending correlation,
+          // the PREPARING bundle holds the first authorized input, and that input's output has
+          // not yet been retained. With a fresh successor GUI resource the handoff lands during a
+          // pass's render rather than before it, so try both after the timeline and after the
+          // mailbox drain; a fixed pass number is not the event.
+          const auto tryInjectCandidateAdvance = [&]()
           {
-            const auto pendingCorrelationBeforeAdvance =
-                WaylandVulkanOutputRealizationTestAccess::CurrentPendingOutputCorrelation(system);
-            const auto recipeCorrelationBeforeAdvance =
-                WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeOutputTransitionCorrelation(
-                    system);
-            const unsigned int handoffsBeforeAdvance = pqSuccessorRawHandoffCalls;
-            const auto ptaBeforeAdvance =
-                WaylandVulkanOutputRealizationTestAccess::PresentationTargetSnapshot(system);
-            ASSERT_TRUE(pendingCorrelationBeforeAdvance);
-            ASSERT_TRUE(recipeCorrelationBeforeAdvance);
-            ASSERT_EQ(*pendingCorrelationBeforeAdvance, *recipeCorrelationBeforeAdvance);
-            ASSERT_TRUE(ptaBeforeAdvance.active);
-            ASSERT_TRUE(ptaBeforeAdvance.preparing);
-            ASSERT_EQ(ptaBeforeAdvance.active->generation, afterGeometry.active->generation);
-            ASSERT_EQ(ptaBeforeAdvance.active->identity, afterGeometry.active->identity);
-            ASSERT_EQ(ptaBeforeAdvance.preparing->generation, afterGeometry.preparing->generation);
-            ASSERT_EQ(ptaBeforeAdvance.preparing->identity, afterGeometry.preparing->identity);
-            ASSERT_NE(ptaBeforeAdvance.active->generation, ptaBeforeAdvance.preparing->generation);
-            EXPECT_GE(handoffsBeforeAdvance, 1U)
-                << "the exact new PREPARING PTA lease must already have created its candidate handoff";
-
-            // Reproduce the physical failure shape: after the exact successor frame has been
-            // published to the PREPARING bundle, RenderManager advances to a newer candidate
-            // ticket whose producer target has not completed. The candidate must keep the first
-            // authorized input while that later exact target is unavailable.
-            VideoPicture advancedPicture;
-            advancedPicture.SetParams(pqGeometrySuccessorPicture);
-            advancedPicture.identity.sequence = pqGeometrySuccessorPicture.identity.sequence + 1;
-            advancedPicture.sourcePacketSequence = advancedPicture.identity.sequence;
-            advancedPicture.sourceContributorIdentity = {
-                advancedPicture.identity.sequence, advancedPicture.identity.timelineGeneration};
-            advancedPicture.pts = pqGeometrySuccessorPicture.pts + 1.0 / 59.94;
-            const auto advancedPolicy = renderManager.ResolveColorPolicy(advancedPicture);
-            ASSERT_EQ(advancedPolicy.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
-            renderManager.PublishQualifiedRuntimeContentRequirement(advancedPicture,
-                                                                     advancedPolicy);
-            CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
-                renderManager, advancedPicture, 59.94F);
-            const auto advancedReservation =
-                renderManager.ReservePresentation(advancedPicture.identity);
-            ASSERT_TRUE(advancedReservation);
-            const auto advancedSubmission = renderManager.AddVideoPicture(
-                advancedPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
-                CRenderManager::PresentationRequestType::NORMAL, *advancedReservation,
-                advancedPolicy);
-            ASSERT_EQ(advancedSubmission.result,
-                      CRenderManager::PictureSubmissionResult::ACCEPTED);
-            for (unsigned int selectionPass = 0; selectionPass < 4; ++selectionPass)
+            if (scenario.firstPresentation
+                    .qualifyPqCandidateFrameRetentionDuringUnavailableSelection &&
+                pass >= 1 && !candidateAdvanceInjected &&
+                WaylandVulkanOutputRealizationTestAccess::CurrentPendingOutputCorrelation(system) &&
+                VTEST::VulkanRuntimeBundleTestAccess::CandidateFirstVideoFrameIdentity(
+                    *mutablePqGeometrySuccessor) ==
+                    std::optional{pqGeometrySuccessorPicture.identity} &&
+                !VTEST::VulkanRuntimeBundleTestAccess::CandidateFirstVideoOutputRetained(
+                    *mutablePqGeometrySuccessor))
             {
-              const auto selected = renderManager.GetVideoPresentationInfo();
-              if (selected.IsCurrent() && selected.identity == advancedPicture.identity)
-                break;
-              // Advance only RenderManager's media selection. Rendering here would run the
-              // producer for the new picture and erase the intended interval where the selected
-              // candidate ticket exists but its asynchronous target has not completed.
-              renderManager.FrameMove();
+              const auto pendingCorrelationBeforeAdvance =
+                  WaylandVulkanOutputRealizationTestAccess::CurrentPendingOutputCorrelation(system);
+              const auto recipeCorrelationBeforeAdvance =
+                  WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeOutputTransitionCorrelation(
+                      system);
+              const unsigned int handoffsBeforeAdvance = pqSuccessorRawHandoffCalls;
+              const auto ptaBeforeAdvance =
+                  WaylandVulkanOutputRealizationTestAccess::PresentationTargetSnapshot(system);
+              ASSERT_TRUE(pendingCorrelationBeforeAdvance);
+              ASSERT_TRUE(recipeCorrelationBeforeAdvance);
+              ASSERT_EQ(*pendingCorrelationBeforeAdvance, *recipeCorrelationBeforeAdvance);
+              ASSERT_TRUE(ptaBeforeAdvance.active);
+              ASSERT_TRUE(ptaBeforeAdvance.preparing);
+              ASSERT_EQ(ptaBeforeAdvance.active->generation, afterGeometry.active->generation);
+              ASSERT_EQ(ptaBeforeAdvance.active->identity, afterGeometry.active->identity);
+              ASSERT_EQ(ptaBeforeAdvance.preparing->generation, afterGeometry.preparing->generation);
+              ASSERT_EQ(ptaBeforeAdvance.preparing->identity, afterGeometry.preparing->identity);
+              ASSERT_NE(ptaBeforeAdvance.active->generation, ptaBeforeAdvance.preparing->generation);
+              EXPECT_GE(handoffsBeforeAdvance, 1U)
+                  << "the exact new PREPARING PTA lease must already have created its candidate handoff";
+
+              // Reproduce the physical failure shape: after the exact successor frame has been
+              // published to the PREPARING bundle, RenderManager advances to a newer candidate
+              // ticket whose producer target has not completed. The candidate must keep the first
+              // authorized input while that later exact target is unavailable.
+              VideoPicture advancedPicture;
+              advancedPicture.SetParams(pqGeometrySuccessorPicture);
+              advancedPicture.identity.sequence = pqGeometrySuccessorPicture.identity.sequence + 1;
+              advancedPicture.sourcePacketSequence = advancedPicture.identity.sequence;
+              advancedPicture.sourceContributorIdentity = {
+                  advancedPicture.identity.sequence, advancedPicture.identity.timelineGeneration};
+              advancedPicture.pts = pqGeometrySuccessorPicture.pts + 1.0 / 59.94;
+              const auto advancedPolicy = renderManager.ResolveColorPolicy(advancedPicture);
+              ASSERT_EQ(advancedPolicy.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+              renderManager.PublishQualifiedRuntimeContentRequirement(advancedPicture,
+                                                                       advancedPolicy);
+              CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
+                  renderManager, advancedPicture, 59.94F);
+              const auto advancedReservation =
+                  renderManager.ReservePresentation(advancedPicture.identity);
+              ASSERT_TRUE(advancedReservation);
+              const auto advancedSubmission = renderManager.AddVideoPicture(
+                  advancedPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                  CRenderManager::PresentationRequestType::NORMAL, *advancedReservation,
+                  advancedPolicy);
+              ASSERT_EQ(advancedSubmission.result,
+                        CRenderManager::PictureSubmissionResult::ACCEPTED);
+              for (unsigned int selectionPass = 0; selectionPass < 4; ++selectionPass)
+              {
+                const auto selected = renderManager.GetVideoPresentationInfo();
+                if (selected.IsCurrent() && selected.identity == advancedPicture.identity)
+                  break;
+                // Advance only RenderManager's media selection. Rendering here would run the
+                // producer for the new picture and erase the intended interval where the selected
+                // candidate ticket exists but its asynchronous target has not completed.
+                renderManager.FrameMove();
+              }
+              const auto advancedCurrent = renderManager.GetVideoPresentationInfo();
+              ASSERT_TRUE(advancedCurrent.IsCurrent());
+              ASSERT_EQ(advancedCurrent.identity, advancedPicture.identity);
+              ASSERT_TRUE(advancedCurrent.workTicket);
+              EXPECT_EQ(advancedCurrent.workTicket->runtimeOwnerIdentity,
+                        pqGeometrySuccessor->OwnerInstanceIdentity().value);
+              EXPECT_EQ(advancedCurrent.workTicket->presentationTargetGeneration,
+                        afterGeometry.preparing->generation.value);
+              const auto advancedExactTarget =
+                  mutablePqGeometrySuccessor->VideoGraph()->ObserveExactPublication(
+                      advancedCurrent.identity, std::nullopt,
+                      advancedCurrent.workTicket->rendererExecutionGeneration);
+              ASSERT_FALSE(advancedExactTarget)
+                  << "the later source has an exact candidate ticket, but its asynchronous T has not "
+                     "completed; this is the unavailable-selection interval under test";
+              EXPECT_EQ(pqSuccessorRawHandoffCalls, handoffsBeforeAdvance)
+                  << "ordinary frame advancement on the unchanged ACTIVE PTA lease must not issue "
+                     "a second output handoff";
+              EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentPendingOutputCorrelation(
+                            system),
+                        pendingCorrelationBeforeAdvance)
+                  << "ordinary frame advancement must preserve the exact candidate correlation";
+              EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeOutputTransitionCorrelation(
+                            system),
+                        recipeCorrelationBeforeAdvance);
+              EXPECT_TRUE(mutablePqGeometrySuccessor->State() == VulkanRuntimeState::PREPARING ||
+                          mutablePqGeometrySuccessor->State() == VulkanRuntimeState::READY)
+                  << "ordinary frame advancement must not retire the exact candidate runtime";
+              candidateAdvanceInjected = true;
+              candidateAdvanceRetentionCheckPending = true;
+              logCandidateCoordinator("after-source-advance");
             }
-            const auto advancedCurrent = renderManager.GetVideoPresentationInfo();
-            ASSERT_TRUE(advancedCurrent.IsCurrent());
-            ASSERT_EQ(advancedCurrent.identity, advancedPicture.identity);
-            ASSERT_TRUE(advancedCurrent.workTicket);
-            EXPECT_EQ(advancedCurrent.workTicket->runtimeOwnerIdentity,
-                      pqGeometrySuccessor->OwnerInstanceIdentity().value);
-            EXPECT_EQ(advancedCurrent.workTicket->presentationTargetGeneration,
-                      afterGeometry.preparing->generation.value);
-            const auto advancedExactTarget =
-                mutablePqGeometrySuccessor->VideoGraph()->ObserveExactPublication(
-                    advancedCurrent.identity, std::nullopt,
-                    advancedCurrent.workTicket->rendererExecutionGeneration);
-            ASSERT_FALSE(advancedExactTarget)
-                << "the later source has an exact candidate ticket, but its asynchronous T has not "
-                   "completed; this is the unavailable-selection interval under test";
-            EXPECT_EQ(pqSuccessorRawHandoffCalls, handoffsBeforeAdvance)
-                << "ordinary frame advancement on the unchanged ACTIVE PTA lease must not issue "
-                   "a second output handoff";
-            EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentPendingOutputCorrelation(
-                          system),
-                      pendingCorrelationBeforeAdvance)
-                << "ordinary frame advancement must preserve the exact candidate correlation";
-            EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeOutputTransitionCorrelation(
-                          system),
-                      recipeCorrelationBeforeAdvance);
-            EXPECT_TRUE(mutablePqGeometrySuccessor->State() == VulkanRuntimeState::PREPARING ||
-                        mutablePqGeometrySuccessor->State() == VulkanRuntimeState::READY)
-                << "ordinary frame advancement must not retire the exact candidate runtime";
-            candidateAdvanceInjected = true;
-            logCandidateCoordinator("after-source-advance");
-          }
+          };
+          tryInjectCandidateAdvance();
+          if (::testing::Test::HasFatalFailure())
+            return;
           if (pass == 0 || pass == 1 || pass == 2 || pass == 47)
           {
             const auto stagedBeforeBegin =
@@ -10323,15 +10427,27 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           }
           const bool beganCandidateFrame = system.BeginRender();
           logCandidateProgress("after-begin");
-          if (candidateAdvanceInjected && pass == 1)
+          if (candidateAdvanceRetentionCheckPending)
           {
+            candidateAdvanceRetentionCheckPending = false;
             EXPECT_EQ(mutablePqGeometrySuccessor->PresentedVideoSourceIdentity(),
                       std::optional{pqGeometrySuccessorPicture.identity})
                 << "the empty resolution of the later source must not erase the retained first "
                    "candidate input";
-            EXPECT_EQ(VTEST::VulkanRuntimeBundleTestAccess::CandidateFirstVideoFrameIdentity(
-                          *mutablePqGeometrySuccessor),
-                      std::optional{pqGeometrySuccessorPicture.identity});
+            // The first input is either still held, or it was handed back through the exact
+            // output seal: the PQ bundle keeps it until its own completed output is retained, and
+            // the host then releases the input lease with that output. Any other empty state means
+            // the later unavailable selection erased it.
+            const auto firstInput =
+                VTEST::VulkanRuntimeBundleTestAccess::CandidateFirstVideoFrameIdentity(
+                    *mutablePqGeometrySuccessor);
+            const bool firstOutputRetained =
+                VTEST::VulkanRuntimeBundleTestAccess::CandidateFirstVideoOutputRetained(
+                    *mutablePqGeometrySuccessor);
+            EXPECT_TRUE(firstInput == std::optional{pqGeometrySuccessorPicture.identity} ||
+                        (!firstInput && firstOutputRetained))
+                << "firstInputPresent=" << firstInput.has_value()
+                << " firstOutputRetained=" << firstOutputRetained;
             if (observations)
               observations->pqGeometryCandidateFrameRetainedAcrossUnavailableSelection = true;
           }
@@ -10346,8 +10462,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           RenderFrame(renderManager, false);
           CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
           logCandidateCoordinator("after-mailbox-drain");
+          tryInjectCandidateAdvance();
+          if (::testing::Test::HasFatalFailure())
+            return;
+          // A fresh successor GUI resource becomes READY a pass after the callback, so the
+          // candidate is first observed HELD_FOR_CORRELATION; keep observing until it arms.
           if (scenario.firstPresentation.qualifyPqVideoGuiSuccessorWithPlatformCoordinator &&
-              !observedPlatformArm)
+              (!observedPlatformArm ||
+               observedPlatformArm->armState != VulkanRuntimePresentationArmState::ARMED))
           {
             const auto arm =
                 WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system);
@@ -10446,22 +10568,23 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         if (scenario.firstPresentation.qualifyPqVideoGuiSuccessorWithPlatformCoordinator)
         {
           ASSERT_TRUE(pqSuccessorOutputCommand->guiPreparation);
-          ASSERT_TRUE(observedPlatformGuiRequalification)
+          ASSERT_TRUE(observedPlatformGuiPreparation)
               << "the production successor callback must observe the ColorManager participant "
-                 "after its exact request has been submitted";
-          const auto& observedGui = *observedPlatformGuiRequalification;
-          ASSERT_TRUE(observedGui.requalifying);
+                 "preparing the successor's GUI resource after its exact request was submitted";
+          const auto& observedGui = *observedPlatformGuiPreparation;
+          ASSERT_TRUE(observedGui.ready);
           EXPECT_TRUE(SameGuiCompositePreparationRequest(
-              *observedGui.requalifying, *pqSuccessorOutputCommand->guiPreparation))
-              << "the coordinator's REQUALIFIED result is bound to the successor's exact request";
+              observedGui.ready->request, *pqSuccessorOutputCommand->guiPreparation))
+              << "the READY resource is bound to the successor's exact request";
+          EXPECT_FALSE(observedGui.requalifying)
+              << "a different drawable never requalifies the runtime-owned predecessor resource";
+          EXPECT_NE(observedGui.ready->resource, *initiallyPromotedPlatformGuiResource)
+              << "the successor drawable gets its own GUI resource";
           ASSERT_TRUE(observedGui.active);
-          EXPECT_TRUE(observedGui.activePhysicalResourceAvailable);
           EXPECT_EQ(observedGui.active->resource, *initiallyPromotedPlatformGuiResource)
-              << "the callback must reuse the GUI resource that participated in initial PQ "
-                 "promotion";
-          EXPECT_TRUE(IsExactReusableActiveGuiCompositeRequalification(
-              observedGui, *pqSuccessorOutputCommand->guiPreparation))
-              << "this is the exact production guiActiveResourceReused predicate";
+              << "the predecessor's GUI resource stays active until the successor is promoted";
+          EXPECT_FALSE(IsExactReusableActiveGuiCompositeRequalification(
+              observedGui, *pqSuccessorOutputCommand->guiPreparation));
           ASSERT_TRUE(observedPlatformArm)
               << "capture the production arm after the exact output-shadow callback is processed";
           EXPECT_EQ(observedPlatformArm->candidateOwner,
@@ -11795,7 +11918,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     pqSuccessorHandoffCalls = 0;
                     pqSuccessorPlatformHandoffStatus = -1;
                     observedPlatformArm.reset();
-                    observedPlatformGuiRequalification.reset();
+                    observedPlatformGuiPreparation.reset();
                   }
                   EXPECT_EQ(attachmentCompletionWakeCount, 0U)
                       << "cancelled candidate completion remains cleanup-only";
@@ -12459,7 +12582,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                      CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
                      16666667, 1});
         WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
-        ASSERT_TRUE(system.BeginRender());
+        {
+          const bool presentedBegan = system.BeginRender();
+          const char* const presentedReason =
+              WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
+                  system);
+          ASSERT_TRUE(presentedBegan)
+              << "after exact PRESENTED: controllerState="
+              << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                      ? static_cast<int>(
+                            *WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system))
+                      : -1)
+              << " reason=" << (presentedReason ? presentedReason : "none");
+        }
         ASSERT_TRUE(system.EndRender());
         const auto ptaAfterSuccessorPresented =
             system.GetPresentationTargetAuthority().Snapshot();
@@ -26890,6 +27025,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      CurrentRenderManagerTicketAdmitsItsOwnCorrelatedReadyTransitionSuccessor)
 {
+  // The candidate's execution passes progress through BeginRender()'s native-frame entry point,
+  // which reads the current Kodi window; provide the same minimal GUI component as every other
+  // HDR10-after-startup scenario.
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
   JoinedScenarioObservations observations;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
@@ -27499,8 +27638,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
               .qualifyNativeVideoAdmissionAtStartup = true,
               .qualifyHdr10IntentAfterStartupAdmission = true,
           },
+          // A drawable successor prepares its own GUI resource in the platform's ColorManager
+          // participant, and promotion consumes that exact READY resource. A test-local
+          // participant cannot stand in for it, so this runs the production coordinator.
           .firstPresentation = {
-              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true},
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true},
       },
       &observations);
   EXPECT_TRUE(observations.callbackPacingSectionCompleted)
