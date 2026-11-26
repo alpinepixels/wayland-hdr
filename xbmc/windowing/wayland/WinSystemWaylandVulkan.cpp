@@ -17275,6 +17275,25 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
           pq && pq->HasOutstandingOwnership());
     };
 
+    // A FAILED retirement is an invariant violation that repeats unchanged on every owner pass
+    // until something else changes the binding. Report each distinct failure once.
+    const auto firstFailedBindingReport =
+        [&runtime](const char* reason, const KODI::VIDEO::OutputOwnerResourceBinding& binding)
+    {
+      const std::array<uint64_t, 6> key{
+          runtime.OwnerInstanceIdentity().value,
+          runtime.Generation(),
+          static_cast<uint64_t>(binding.kind),
+          static_cast<uint64_t>(binding.lifecycle),
+          binding.requirement.token ? binding.requirement.token->generation : 0,
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(reason))};
+      static std::array<uint64_t, 6> lastKey{};
+      if (key == lastKey)
+        return false;
+      lastKey = key;
+      return true;
+    };
+
     auto bindings = getBindings();
     if (bindings.empty())
     {
@@ -17522,15 +17541,16 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
     {
       if (!ownedByRuntime(binding))
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
-            LOGERROR,
-            "VULKAN-CANDIDATE-RETIREMENT result=FAILED reason=BINDING_PROVENANCE_MISMATCH "
-            "owner={} runtime={} correlationPresent={} bindingCorrelation={}:{} "
-            "bindingOwner={}",
-            runtime.OwnerInstanceIdentity().value, runtime.Generation(), correlation.has_value(),
-            binding.correlation ? binding.correlation->coordinatorLifetimeIdentity.value : 0,
-            binding.correlation ? binding.correlation->transitionGeneration : 0,
-            binding.ownerInstanceIdentity ? binding.ownerInstanceIdentity->value : 0);
+        if (firstFailedBindingReport("BINDING_PROVENANCE_MISMATCH", binding))
+          KODI_VULKAN_DIAGNOSTIC_LOG(
+              LOGERROR,
+              "VULKAN-CANDIDATE-RETIREMENT result=FAILED reason=BINDING_PROVENANCE_MISMATCH "
+              "owner={} runtime={} correlationPresent={} bindingCorrelation={}:{} "
+              "bindingOwner={}",
+              runtime.OwnerInstanceIdentity().value, runtime.Generation(), correlation.has_value(),
+              binding.correlation ? binding.correlation->coordinatorLifetimeIdentity.value : 0,
+              binding.correlation ? binding.correlation->transitionGeneration : 0,
+              binding.ownerInstanceIdentity ? binding.ownerInstanceIdentity->value : 0);
         return Progress::FAILED;
       }
       if (IsExactTransferredSurfaceBindingForActiveSuccessor(runtime, binding))
@@ -17541,13 +17561,14 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
           binding.lifecycle != KODI::VIDEO::OutputOwnerBindingLifecycle::RETIRING ||
           !binding.requirement.HasToken())
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
-            LOGERROR,
-            "VULKAN-CANDIDATE-RETIREMENT result=FAILED reason=BINDING_NOT_RETIRING "
-            "owner={} runtime={} kind={} lifecycle={} tokenPresent={}",
-            runtime.OwnerInstanceIdentity().value, runtime.Generation(),
-            static_cast<int>(binding.kind), static_cast<int>(binding.lifecycle),
-            binding.requirement.HasToken());
+        if (firstFailedBindingReport("BINDING_NOT_RETIRING", binding))
+          KODI_VULKAN_DIAGNOSTIC_LOG(
+              LOGERROR,
+              "VULKAN-CANDIDATE-RETIREMENT result=FAILED reason=BINDING_NOT_RETIRING "
+              "owner={} runtime={} kind={} lifecycle={} tokenPresent={}",
+              runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+              static_cast<int>(binding.kind), static_cast<int>(binding.lifecycle),
+              binding.requirement.HasToken());
         return Progress::FAILED;
       }
 
@@ -17739,13 +17760,14 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
           completed.status !=
               KODI::VIDEO::OutputOwnerRetirementStatus::TERMINAL_AFTER_COORDINATOR_INVALIDATION)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
-            LOGERROR,
-            "VULKAN-CANDIDATE-RETIREMENT result=FAILED reason=EXACT_BINDING_COMPLETION_REJECTED "
-            "owner={} runtime={} kind={} token={} completionStatus={}",
-            runtime.OwnerInstanceIdentity().value, runtime.Generation(),
-            static_cast<int>(binding.kind), binding.requirement.token->generation,
-            static_cast<int>(completed.status));
+        if (firstFailedBindingReport("EXACT_BINDING_COMPLETION_REJECTED", binding))
+          KODI_VULKAN_DIAGNOSTIC_LOG(
+              LOGERROR,
+              "VULKAN-CANDIDATE-RETIREMENT result=FAILED reason=EXACT_BINDING_COMPLETION_REJECTED "
+              "owner={} runtime={} kind={} token={} completionStatus={}",
+              runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+              static_cast<int>(binding.kind), binding.requirement.token->generation,
+              static_cast<int>(completed.status));
         return Progress::FAILED;
       }
     }

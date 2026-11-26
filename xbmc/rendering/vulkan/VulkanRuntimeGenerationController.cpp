@@ -2749,6 +2749,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       const auto retirement = ReapRetainedPredecessor();
       if (retirement == VulkanRuntimeRetiredResourcesProgress::OWNER_ADMISSION_CLOSED)
         return VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED;
+      // A failed retirement cannot complete by waiting; report it as the current runtime's does.
+      if (retirement == VulkanRuntimeRetiredResourcesProgress::FAILED)
+        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
       if (retirement != VulkanRuntimeRetiredResourcesProgress::COMPLETE)
         return VulkanRuntimeGenerationProgress::WAITING;
     }

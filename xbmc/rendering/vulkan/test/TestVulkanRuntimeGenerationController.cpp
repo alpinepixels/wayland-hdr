@@ -325,6 +325,7 @@ public:
   bool shutdownDuringNextBuild{};
   bool shutdownDuringNextHostCommit{};
   bool holdRetiredResources{};
+  const VulkanRuntimeBundle* failRetiredResourcesFor{};
   bool ownerTaskPending{};
   bool outputTransitionPending{};
   bool allowActiveSuccessorPreparation{};
@@ -526,6 +527,8 @@ public:
   {
     calls.emplace_back("retired_resources_progress");
     retiredResourceProgressOwners.push_back(&runtime);
+    if (&runtime == failRetiredResourcesFor)
+      return VulkanRuntimeRetiredResourcesProgress::FAILED;
     return holdRetiredResources ? VulkanRuntimeRetiredResourcesProgress::PENDING
                                 : VulkanRuntimeRetiredResourcesProgress::COMPLETE;
   }
@@ -4338,6 +4341,44 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   EXPECT_EQ(host.retiredCapabilityIds, (std::vector<std::string>{"1", "2"}));
   EXPECT_EQ(controller.CurrentExecutionRuntime(), nullptr);
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::NO_RUNTIME);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       ShutdownReportsFailedRetainedPredecessorRetirementInsteadOfWaiting)
+{
+  PublishInitial();
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  ASSERT_NE(predecessor, nullptr);
+  host.holdRetiredResources = true;
+  host.SetDrawableSnapshot(2);
+  bool successorPublished{false};
+  for (unsigned int attempt = 0; attempt < 16 && !successorPublished; ++attempt)
+  {
+    static_cast<void>(controller.Progress());
+    successorPublished = controller.IsActive() && controller.AdmittedGeneration() == 2;
+  }
+  ASSERT_TRUE(successorPublished);
+  ASSERT_EQ(TEST::VulkanRuntimeGenerationControllerTestAccess::RetainedPredecessorRuntime(
+                controller),
+            predecessor);
+
+  // The predecessor's owner-side retirement fails (an invariant violation, such as a binding
+  // that never entered RETIRING). Waiting cannot complete it, so shutdown must say so instead
+  // of reporting WAITING on every pass.
+  host.holdRetiredResources = false;
+  host.failRetiredResourcesFor = predecessor;
+  controller.RequestShutdown();
+  auto progress = VulkanRuntimeGenerationProgress::WAITING;
+  for (unsigned int attempt = 0;
+       attempt < 16 && progress == VulkanRuntimeGenerationProgress::WAITING; ++attempt)
+    progress = controller.Progress();
+  EXPECT_EQ(progress, VulkanRuntimeGenerationProgress::UNAVAILABLE);
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
+  // Fail-closed: the predecessor is still owned, and nothing was retired around it.
+  EXPECT_EQ(TEST::VulkanRuntimeGenerationControllerTestAccess::RetainedPredecessorRuntime(
+                controller),
+            predecessor);
+  EXPECT_TRUE(host.retired.empty());
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest, ShutdownDuringBuildDiscardsUnpublishedCandidate)
