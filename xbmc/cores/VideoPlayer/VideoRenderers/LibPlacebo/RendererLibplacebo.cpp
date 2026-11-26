@@ -8,6 +8,7 @@
 #include "StandaloneTerminalOwnershipTransfer.h"
 #include "system_gl.h"
 
+#include "LibplaceboQualifiedColorOperation.h"
 #include "LibplaceboRenderExecutor.h"
 #include "LibplaceboScalerPresets.h"
 #include "LibplaceboGpuStageFences.h"
@@ -3087,6 +3088,9 @@ KODI::VIDEO::RendererColorCapabilities CRendererLibplacebo::GetColorCapabilities
   capabilities.scalerPresets = true;
   capabilities.pictureAdjustments = true;
   capabilities.debanding = true;
+  // The executor runs whatever the shared contracts admit: the whole catalogue.
+  capabilities.qualifiedOperations =
+      KODI::VIDEO::LIBPLACEBO::LibplaceboCatalogueOperations(capabilities.peakDetection);
   return capabilities;
 }
 

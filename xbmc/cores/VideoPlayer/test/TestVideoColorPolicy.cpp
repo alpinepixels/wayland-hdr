@@ -11,164 +11,15 @@
 #include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "utils/HDRCapabilities.h"
+#include "VideoColorPolicyTestSources.h"
 
 #include <gtest/gtest.h>
 
 using namespace KODI::VIDEO;
+using namespace KODI::VIDEO::TEST;
 
 namespace
 {
-VideoSourceLayout Layout(VideoSourceLayoutKind kind = VideoSourceLayoutKind::SOFTWARE_PLANES)
-{
-  VideoSourceLayout layout;
-  layout.kind = kind;
-  layout.decodedWidth = layout.visibleWidth = layout.codedWidth = 3840;
-  layout.decodedHeight = layout.visibleHeight = layout.codedHeight = 2160;
-  if (kind != VideoSourceLayoutKind::PLATFORM_OPAQUE && kind != VideoSourceLayoutKind::UNKNOWN)
-  {
-    layout.pixelFormat = AV_PIX_FMT_P010LE;
-    layout.planeCount = 2;
-    layout.sampleDepth = 10;
-    layout.storageDepth = 16;
-    layout.packing = {10, 16, 6, VideoSamplePacking::MSB_ALIGNED};
-  }
-  return layout;
-}
-
-OwnedDynamicMetadata Metadata(DynamicMetadataStatus status)
-{
-  OwnedDynamicMetadata metadata;
-  metadata.status = status;
-  metadata.sideDataPresent = status != DynamicMetadataStatus::ABSENT;
-  if (status == DynamicMetadataStatus::VALID || status == DynamicMetadataStatus::UNVALIDATED)
-    metadata.payload = {1, 2, 3};
-  return metadata;
-}
-
-VideoSourceColorState Source(VideoSourceClassification classification)
-{
-  VideoSourceColorState source;
-  source.classification = classification;
-  source.layout = Layout();
-  source.encoding = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709, VideoColorRange::LIMITED,
-                     AVCHROMA_LOC_LEFT};
-
-  switch (classification)
-  {
-    case VideoSourceClassification::HDR10:
-      source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
-                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
-      break;
-    case VideoSourceClassification::HDR10_PLUS:
-      source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_SPC_BT2020_NCL,
-                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
-      source.dynamicMetadata.hdr10Plus = Metadata(DynamicMetadataStatus::VALID);
-      break;
-    case VideoSourceClassification::HLG:
-      source.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_ARIB_STD_B67, AVCOL_SPC_BT2020_NCL,
-                         VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
-      break;
-    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
-    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
-    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
-    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
-    case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
-    case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
-    {
-      source.encoding = {
-          AVCOL_PRI_BT2020,
-          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4
-              ? AVCOL_TRC_ARIB_STD_B67
-              : AVCOL_TRC_SMPTE2084,
-          AVCOL_SPC_BT2020_NCL,
-          VideoColorRange::LIMITED,
-          AVCHROMA_LOC_LEFT};
-      const uint8_t profile =
-          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_5     ? 5
-          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7   ? 7
-          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 8
-          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 8
-          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 ? 10
-                                                                                  : 9;
-      const uint8_t compatibilityId =
-          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ? 1
-          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_4 ? 4
-          : classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 ? 1
-                                                                                   : 0;
-      source.dolbyVision =
-          DolbyVisionSourceDescription{profile,
-                                       9,
-                                       compatibilityId,
-                                       true,
-                                       false,
-                                       DolbyVisionResidualRequirement::NONE,
-                                       DolbyVisionBaseLayerCompatibility::UNPROVEN};
-      if (classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7 ||
-          classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1)
-      {
-        source.dolbyVision->baseLayerCompatibility =
-            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
-      }
-      else if (classification ==
-               VideoSourceClassification::DOLBY_VISION_PROFILE_8_4)
-      {
-        source.dolbyVision->baseLayerCompatibility =
-            DolbyVisionBaseLayerCompatibility::HLG_COMPATIBLE;
-      }
-      else if (classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10)
-      {
-        source.dolbyVision->baseLayerCompatibility =
-            DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
-      }
-      source.dynamicMetadata.dolbyVisionRpu =
-          Metadata(DynamicMetadataStatus::VALID);
-      source.dolbyVisionReshape.status = DolbyVisionReshapeStatus::COMPLETE;
-      source.dolbyVisionReshape.baseLayerBitDepth = 10;
-      source.dolbyVisionReshape.enhancementLayerBitDepth = 10;
-      source.dolbyVisionReshape.outputBitDepth = 12;
-      source.dolbyVisionReshape.residualDisabled = true;
-
-      source.dolbyVisionLuminance = {true, 7, 3079, 0.75F, 0.25F};
-      for (auto& component : source.dolbyVisionReshape.components)
-      {
-        component.pivots = {0.0, 1.0};
-        DolbyVisionReshapePiece piece;
-        piece.polynomial.order = 1;
-        piece.polynomial.coefficients = {0.0, 1.0, 0.0};
-        component.pieces.emplace_back(piece);
-      }
-      break;
-    }
-    case VideoSourceClassification::UNKNOWN:
-      source.encoding = {};
-      break;
-    case VideoSourceClassification::CONTRADICTORY:
-    case VideoSourceClassification::SDR:
-      break;
-  }
-  return source;
-}
-
-VideoSourceColorState WithNlq(VideoSourceColorState source)
-{
-  source.dolbyVisionReshape.hasNlq = true;
-  source.dolbyVisionReshape.horizontalPartitions = 1;
-  source.dolbyVisionReshape.verticalPartitions = 1;
-  source.dolbyVisionReshape.nlqPivots = {64, 940};
-  source.dolbyVisionReshape.nlq[0] = {1, 1023, 2, 3};
-  source.dolbyVisionReshape.nlq[1] = {4, 1023, 5, 6};
-  source.dolbyVisionReshape.nlq[2] = {7, 1023, 8, 9};
-  return source;
-}
-
-VideoSourceColorState WithRequiredProfile7FelNlq(VideoSourceColorState source)
-{
-  source = WithNlq(std::move(source));
-  source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
-  source.dolbyVisionReshape.residualDisabled = false;
-  return source;
-}
-
 RendererColorCapabilities Renderer()
 {
   RendererColorCapabilities renderer;
@@ -1278,6 +1129,35 @@ TEST(TestVideoColorPolicy, HlgRequiresAProvenNativeOrConversionPath)
   result = Resolve(source, renderer);
   EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
   EXPECT_EQ(result.reason, PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
+}
+
+TEST(TestVideoColorPolicy, HlgToSdrRunsBt2390WhateverTheHdr10ToneMapSetting)
+{
+  const auto source = Source(VideoSourceClassification::HLG);
+  auto renderer = Renderer();
+  renderer.toneMapMethods = VideoToneMapMethodCapability::REINHARD |
+                            VideoToneMapMethodCapability::BT2390;
+  for (const auto method : {VideoToneMapMethod::OFF, VideoToneMapMethod::REINHARD,
+                            VideoToneMapMethod::ACES, VideoToneMapMethod::HABLE})
+  {
+    auto settings = Settings();
+    settings.toneMapMethod = method;
+    settings.toneMapParameter = static_cast<float>(GetDefaultVideoToneMapParameter(method));
+    const auto result = Resolve(source, renderer, SdrDisplay(), settings);
+    EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+    EXPECT_EQ(result.processing.toneMap, ToneMapMode::HLG_TO_SDR);
+    EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
+    EXPECT_EQ(result.processing.colorMap.toneMapMethod, VideoToneMapMethod::BT2390);
+    EXPECT_DOUBLE_EQ(result.processing.colorMap.toneMapParameter, 1.0);
+    EXPECT_TRUE(IsVideoColorProcessingStateValid(result.processing));
+  }
+
+  // HDR10 still follows the setting.
+  auto settings = Settings();
+  settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  const auto hdr10 =
+      Resolve(Source(VideoSourceClassification::HDR10), renderer, SdrDisplay(), settings);
+  EXPECT_EQ(hdr10.processing.colorMap.toneMapMethod, VideoToneMapMethod::REINHARD);
 }
 
 TEST(TestVideoColorPolicy, Profile5RequiresUsableRpuAndDoesNotInheritHdr10SdrToneMapping)

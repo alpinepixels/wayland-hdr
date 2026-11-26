@@ -32,6 +32,16 @@ struct VulkanColorOperationFacts
 [[nodiscard]] KODI::VIDEO::QualifiedColorOperationSet VulkanAdmittedColorOperations(
     const VulkanColorOperationFacts& facts);
 
+/*!
+ * \brief Publish the declared set and the capabilities derived from it.
+ *
+ * Sets qualifiedOperations, toneMapMethods and peakDetection. Shared by the renderer and the
+ * policy/executor guard test, so both see exactly what production advertises.
+ */
+void ApplyVulkanColorOperationCapabilities(KODI::VIDEO::RendererColorCapabilities& capabilities,
+                                           const VulkanColorOperationFacts& facts,
+                                           bool gpuExecutesPeakDetection);
+
 enum class VulkanColorOperationAdmission
 {
   ADMITTED,

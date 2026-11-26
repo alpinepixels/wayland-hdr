@@ -29,6 +29,22 @@ KODI::VIDEO::QualifiedColorOperationSet VulkanAdmittedColorOperations(
   return operations;
 }
 
+void ApplyVulkanColorOperationCapabilities(KODI::VIDEO::RendererColorCapabilities& capabilities,
+                                           const VulkanColorOperationFacts& facts,
+                                           bool gpuExecutesPeakDetection)
+{
+  using namespace KODI::VIDEO;
+  const auto operations = VulkanAdmittedColorOperations(facts);
+  capabilities.qualifiedOperations = operations;
+  capabilities.toneMapMethods =
+      AdmitsSdrToneMap(operations)
+          ? VideoToneMapMethodCapability::REINHARD | VideoToneMapMethodCapability::HABLE |
+                VideoToneMapMethodCapability::SPLINE | VideoToneMapMethodCapability::BT2390
+          : VideoToneMapMethodCapability::NONE;
+  // An admitted operation must include peak detection and the GPU must run it.
+  capabilities.peakDetection = operations.AdmitsPeakDetection() && gpuExecutesPeakDetection;
+}
+
 VulkanColorOperationAdmission AdmitVulkanColorOperation(
     const KODI::VIDEO::VideoColorRenderRequest& request, const VulkanColorOperationFacts& facts)
 {

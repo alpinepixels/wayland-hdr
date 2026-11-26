@@ -1086,20 +1086,12 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
        capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
       capabilities.renderTargetMode ==
           KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
-  // Tone-map methods and peak detection are derived from the operations this executor admits,
-  // never set by hand: advertising either without an admitting operation makes policy request
-  // work AdmitQualifiedExecution() refuses.
-  const auto operations = VulkanAdmittedColorOperations(ColorOperationFacts(*graph));
-  capabilities.toneMapMethods =
-      operations.ContainsKind(KODI::VIDEO::QualifiedColorOperationKind::HDR10_TO_SDR)
-          ? KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
-                KODI::VIDEO::VideoToneMapMethodCapability::HABLE |
-                KODI::VIDEO::VideoToneMapMethodCapability::SPLINE |
-                KODI::VIDEO::VideoToneMapMethodCapability::BT2390
-          : KODI::VIDEO::VideoToneMapMethodCapability::NONE;
+  // The declared operation set and everything derived from it (tone-map methods, peak detection):
+  // advertising either without an admitting operation makes policy request work
+  // AdmitQualifiedExecution() refuses.
+  ApplyVulkanColorOperationCapabilities(capabilities, ColorOperationFacts(*graph),
+                                        graph->SupportsPeakDetection());
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
-  // An admitted operation must include peak detection and the GPU must run it.
-  capabilities.peakDetection = operations.AdmitsPeakDetection() && graph->SupportsPeakDetection();
   capabilities.dolbyVision = graph->DolbyVisionCapability();
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   // Every Vulkan video execution goes through the libplacebo params builder,

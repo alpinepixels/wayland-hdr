@@ -25,4 +25,13 @@ namespace KODI::VIDEO::LIBPLACEBO
     const KODI::VIDEO::VideoColorRenderRequest& request);
 
 
+/*!
+ * \brief The whole catalogue: every operation the shared contracts define.
+ *
+ * The standalone libplacebo executor executes whatever the contracts admit. Peak detection is
+ * part of the HDR10 operations only, and only when the backend runs it.
+ */
+[[nodiscard]] KODI::VIDEO::QualifiedColorOperationSet LibplaceboCatalogueOperations(
+    bool peakDetection);
+
 } // namespace KODI::VIDEO::LIBPLACEBO

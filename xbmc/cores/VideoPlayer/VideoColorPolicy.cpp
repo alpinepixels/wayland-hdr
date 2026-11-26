@@ -21,6 +21,9 @@ bool IsVideoToneMapMethodSupported(const RendererColorCapabilities& renderer,
 {
   if (method == VideoToneMapMethod::OFF)
     return true;
+  // A declared executor offers tone-map methods only if it admits an SDR tone-map operation.
+  if (renderer.qualifiedOperations && !AdmitsSdrToneMap(*renderer.qualifiedOperations))
+    return false;
 
   // The absent refinement preserves the established shared capability contract. Backends
   // with a known processor publish an explicit set so policy and settings use the same facts.
@@ -175,6 +178,15 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
     result.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
     result.processing.colorMap.toneMapMethod = settings.toneMapMethod;
     result.processing.colorMap.toneMapParameter = settings.toneMapParameter;
+    // HLG to SDR is not the user's tone map: the setting is HDR10's and its control is hidden for
+    // HLG. It runs the ITU-R BT.2390 EETF wherever the renderer executes it. A renderer that
+    // cannot keeps its established selection.
+    if (result.processing.toneMap == ToneMapMode::HLG_TO_SDR &&
+        IsVideoToneMapSelectionSupported(renderer, VideoToneMapMethod::BT2390, 1.0F))
+    {
+      result.processing.colorMap.toneMapMethod = VideoToneMapMethod::BT2390;
+      result.processing.colorMap.toneMapParameter = 1.0;
+    }
   }
   else
     result.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
@@ -185,7 +197,8 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
       processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
       processing.toneMap == ToneMapMode::NONE &&
       processing.dynamicMetadata == DynamicMetadataMode::NONE &&
-      result.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION)
+      result.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+      RendererAdmitsOperation(renderer, {QualifiedColorOperationKind::HDR10_TO_PQ, true}))
   {
     result.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
   }
@@ -199,7 +212,8 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
       processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
       processing.toneMap == ToneMapMode::HDR_TO_SDR &&
       processing.dynamicMetadata == DynamicMetadataMode::NONE &&
-      result.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP)
+      result.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
+      RendererAdmitsOperation(renderer, {QualifiedColorOperationKind::HDR10_TO_SDR, true}))
   {
     result.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
   }
@@ -357,7 +371,9 @@ bool CanOfferHdr10PeakDetection(const VideoSourceColorState& source,
 {
   return source.classification == VideoSourceClassification::HDR10 && renderer.peakDetection &&
          renderer.pqToneMapping && IsImportable(renderer, scanMode) &&
-         CanUseColorProcessor(settings);
+         CanUseColorProcessor(settings) &&
+         (RendererAdmitsOperation(renderer, {QualifiedColorOperationKind::HDR10_TO_PQ, true}) ||
+          RendererAdmitsOperation(renderer, {QualifiedColorOperationKind::HDR10_TO_SDR, true}));
 }
 
 bool CanUseHdr10PeakDetection(const VideoSourceColorState& source,

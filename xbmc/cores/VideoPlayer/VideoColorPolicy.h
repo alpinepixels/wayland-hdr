@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/QualifiedColorOperation.h"
 #include "VideoExecutionScanState.h"
 
 #include "VideoColorState.h"
@@ -488,7 +489,30 @@ struct RendererColorCapabilities
   bool debanding{false};
   bool nativePlatformPresentation{false};
   std::optional<VideoToneMapMethodCapability> toneMapMethods;
+  // The catalogue operations this renderer's executor admits. When present it is authoritative:
+  // policy grants a colour feature only if the operation it produces is in this set. Absent for
+  // legacy renderers, whose flags above keep their established meaning.
+  std::optional<QualifiedColorOperationSet> qualifiedOperations;
 };
+
+// The executor admits some operation that tone maps to SDR.
+[[nodiscard]] constexpr bool AdmitsSdrToneMap(const QualifiedColorOperationSet& operations) noexcept
+{
+  using Kind = QualifiedColorOperationKind;
+  return operations.ContainsKind(Kind::HDR10_TO_SDR) ||
+         operations.ContainsKind(Kind::HDR10_COMPATIBLE_BASE_TO_SDR) ||
+         operations.ContainsKind(Kind::HDR10_PLUS_TO_SDR) ||
+         operations.ContainsKind(Kind::HLG_TO_SDR) ||
+         operations.ContainsKind(Kind::DOLBY_VISION_RESHAPE_TO_SDR) ||
+         operations.ContainsKind(Kind::DOLBY_VISION_FEL_TO_SDR);
+}
+
+// A declared executor admits exactly operation; a legacy renderer (no set) is not constrained here.
+[[nodiscard]] constexpr bool RendererAdmitsOperation(const RendererColorCapabilities& renderer,
+                                                     QualifiedColorOperation operation) noexcept
+{
+  return !renderer.qualifiedOperations || renderer.qualifiedOperations->Contains(operation);
+}
 
 [[nodiscard]] bool IsVideoToneMapSelectionSupported(
     const RendererColorCapabilities& renderer,

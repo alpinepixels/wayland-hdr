@@ -67,6 +67,7 @@ bool HasSameRendererColorCapabilities(const RendererColorCapabilities& left,
          left.renderTargetMode == right.renderTargetMode && left.hlg == right.hlg &&
          left.hdr10Plus == right.hdr10Plus && left.pqToneMapping == right.pqToneMapping &&
          left.toneMapMethods == right.toneMapMethods &&
+         left.qualifiedOperations == right.qualifiedOperations &&
          left.hdr10SignalContainment == right.hdr10SignalContainment &&
          left.peakDetection == right.peakDetection &&
          left.scalerPresets == right.scalerPresets &&

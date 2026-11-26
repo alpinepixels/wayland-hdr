@@ -49,4 +49,18 @@ std::optional<KODI::VIDEO::QualifiedColorOperation> ClassifyQualifiedColorOperat
   return std::nullopt;
 }
 
+KODI::VIDEO::QualifiedColorOperationSet LibplaceboCatalogueOperations(bool peakDetection)
+{
+  using namespace KODI::VIDEO;
+  QualifiedColorOperationSet operations;
+  for (std::size_t kind = 0; kind < QUALIFIED_COLOR_OPERATION_KIND_COUNT; ++kind)
+    operations.Add(static_cast<QualifiedColorOperationKind>(kind));
+  if (peakDetection)
+  {
+    operations.Add(QualifiedColorOperationKind::HDR10_TO_SDR, true);
+    operations.Add(QualifiedColorOperationKind::HDR10_TO_PQ, true);
+  }
+  return operations;
+}
+
 } // namespace KODI::VIDEO::LIBPLACEBO
