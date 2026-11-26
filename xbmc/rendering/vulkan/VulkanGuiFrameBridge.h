@@ -45,6 +45,7 @@ public:
   [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseUnpresentedContentLease(
       VulkanGuiTargetSlotIdentity& releasedIdentity) noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentLease() noexcept;
+  [[nodiscard]] std::optional<VulkanGuiCurrentContentIdentity> ObserveCurrentContent() const noexcept;
   //! True only while a newly completed GUI target lease is waiting to be consumed by composition.
   [[nodiscard]] bool HasUnconsumedCompletedLease() const noexcept
   {

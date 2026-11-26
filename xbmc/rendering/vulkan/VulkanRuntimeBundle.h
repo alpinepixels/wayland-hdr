@@ -1074,7 +1074,11 @@ public:
           beforeNativePresent = {},
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforePqNativePresent = {},
-      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {}) noexcept;
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {},
+      bool ordinaryGuiPresentation = false) noexcept;
+  [[nodiscard]] bool ObserveOrdinaryGuiPresentationFeedback(
+      uint64_t feedbackId, const KODI::WINDOWING::PresentationSurfaceIdentity& surface,
+      bool presented) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;

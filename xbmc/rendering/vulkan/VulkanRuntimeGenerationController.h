@@ -1147,6 +1147,17 @@ public:
       return m_currentRuntime.get();
     return ownsTarget(m_retainedPredecessor.get()) ? m_retainedPredecessor.get() : nullptr;
   }
+  void ObserveOrdinaryGuiPresentationFeedback(
+      uint64_t feedbackId, const KODI::WINDOWING::PresentationSurfaceIdentity& surface,
+      bool presented) noexcept
+  {
+    if (m_currentRuntime &&
+        m_currentRuntime->ObserveOrdinaryGuiPresentationFeedback(feedbackId, surface, presented))
+      return;
+    if (m_retainedPredecessor)
+      static_cast<void>(m_retainedPredecessor->ObserveOrdinaryGuiPresentationFeedback(
+          feedbackId, surface, presented));
+  }
   [[nodiscard]] VulkanRuntimeBundle* StagedExecutionRuntime() const noexcept
   {
     if (m_stagedSuccessor && !m_stagedSuccessor->stale)

@@ -562,6 +562,8 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
                                             issueHook);
   if (feedbackCreated && m_feedbackOwner.finishIssue)
     m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
+  if (feedbackAttempt.IsValid() && m_feedbackOwner.finishAttempt)
+    m_feedbackOwner.finishAttempt(feedbackAttempt, presentOperation);
   if (nativePresentOperation)
     *nativePresentOperation = presentOperation;
   // Bind the source-authorized attempt to the exact WSI image/operation returned by

@@ -1247,6 +1247,9 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
     }
     if (feedback.authorityIdentity == 0)
     {
+      m_runtimeController->ObserveOrdinaryGuiPresentationFeedback(
+          feedback.feedbackId, feedback.surfaceIdentityAtSubmission,
+          feedback.result == NativePresentationFeedback::Result::PRESENTED);
       const bool permitFeedbackMatched =
           m_renderManager && m_renderManager->ObserveVideoPresentationFeedback(
                                  feedback.feedbackId, permitOutcome(feedback.result));
@@ -6184,7 +6187,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                               firstCandidatePresentation && firstCandidateSdrBinding
                                   ? &*firstCandidateSdrBinding
                                   : nullptr,
-                              beforeNativePresent, {}, feedbackOwner);
+                              beforeNativePresent, {}, feedbackOwner, !firstCandidatePresentation);
                             if (outcome.presentation ==
                                     VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
                                 descriptionTransitionForPresent && attachedDescriptionForPresent &&
@@ -7060,8 +7063,12 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       m_idlePresentRender == IdlePresentWait::PRESENTATION_RELEASE
           ? static_cast<uint64_t>(std::max<int64_t>(m_latchWindowReleaseDelayNs, 0))
           : 0;
+  const bool ordinaryGuiFeedbackPending = steadyStateIdlePass && runtime &&
+      runtime->FrameCoordinator() &&
+      runtime->FrameCoordinator()->GuiPresentationDemand().CurrentState() ==
+          VulkanGuiPresentationDemand::State::AWAITING_FEEDBACK;
   SetOwnerAwaitingPresentationFeedback(
-      m_idlePresentRender == IdlePresentWait::PRESENTATION_FEEDBACK);
+      m_idlePresentRender == IdlePresentWait::PRESENTATION_FEEDBACK || ordinaryGuiFeedbackPending);
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.

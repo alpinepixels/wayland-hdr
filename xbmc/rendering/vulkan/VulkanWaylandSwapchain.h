@@ -133,6 +133,10 @@ struct VulkanWaylandNativeFeedbackOwner
   std::function<bool(const VulkanWaylandPresentOperationIdentity&, bool& feedbackCreated)> beginIssue;
   std::function<void(const VulkanWaylandPresentOperationIdentity&,
                      const VulkanWaylandPresentOperation&)> finishIssue;
+  // Exact attempted native issue receipt, including feedback-less transport. Does not imply
+  // feedback creation or physical presentation and does not replace finishIssue cleanup.
+  std::function<void(const VulkanWaylandPresentOperationIdentity&,
+                     const VulkanWaylandPresentOperation&)> finishAttempt;
 };
 
 enum class VulkanWaylandPresentReleaseStatus

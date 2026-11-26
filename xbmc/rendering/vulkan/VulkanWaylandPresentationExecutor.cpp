@@ -418,6 +418,8 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
                                             issueHook);
   if (feedbackCreated && m_feedbackOwner.finishIssue)
     m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
+  if (feedbackAttempt.IsValid() && m_feedbackOwner.finishAttempt)
+    m_feedbackOwner.finishAttempt(feedbackAttempt, presentOperation);
   if (nativePresentOperation)
     *nativePresentOperation = presentOperation;
   const auto* presentedOutput =

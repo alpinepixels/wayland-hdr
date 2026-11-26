@@ -2059,6 +2059,10 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
         pqPublication && pqPublication->workTicket ? pqPublication->workTicket->identity.value : 0);
   }
 
+  // A change of participants is a new GUI presentation obligation even when the retained
+  // content and output contract did not change. Video tickets remain wholly independent.
+  if (m_frameCoordinator && m_videoFrameExpected != videoExpected)
+    m_frameCoordinator->GuiPresentationDemand().Reset();
   m_videoFrameExpected = videoExpected;
   m_presentedVideoFrame = std::move(videoFrame);
   if (KODI::UTILS::FlightRecorderIsEnabled())
@@ -2687,6 +2691,9 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
   input.compositionMode = !m_videoFrameExpected ? VulkanCompositionMode::GUI_ONLY
                             : videoOnly ? VulkanCompositionMode::VIDEO_ONLY
                                         : VulkanCompositionMode::VIDEO_GUI;
+  if (mode == NativeFrameProgressMode::NORMAL && IsActive() && !input.videoExpected &&
+      m_native.wayland && m_native.wayland->Target().IsReady())
+    input.ordinaryGuiDemandTarget = m_native.wayland->Target().Identity();
 
   auto* const gui = CServiceBroker::GetGUI();
   auto* const winSystem = CServiceBroker::GetWinSystem();
@@ -3463,6 +3470,23 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
   if (retiringUnpresentedCandidate)
     return false;
 
+  // An accepted composition can be withdrawn before native issue. After all existing graph
+  // owners have reconciled, a CLAIMED obligation with no remaining work can be retried. A
+  // submitted obligation awaiting exact feedback is deliberately not released by this test.
+  if (input.ordinaryGuiDemandTarget &&
+      m_frameCoordinator->GuiPresentationDemand().CurrentState() ==
+          VulkanGuiPresentationDemand::State::CLAIMED &&
+      m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
+      !m_frameCoordinator->HasPendingSdrOutputFlight() &&
+      !m_frameCoordinator->RetainedGuiOnlySdrHandleForDiagnostics() &&
+      !m_native.composition->Executor().HasOutputLease() &&
+      !m_native.composition->Executor().HasCompletedResult() &&
+      (!m_native.output || !m_native.output->HasOutstandingOwnership()) &&
+      (!m_native.pqOutput || !m_native.pqOutput->HasOutstandingOwnership()) &&
+      (!presentation || !presentation->IsPending()) &&
+      (!m_native.pqPresentation || !m_native.pqPresentation->HasOutstandingOwnership()))
+    m_frameCoordinator->GuiPresentationDemand().ReleaseUnissued();
+
   if (m_frameCoordinator->State() ==
           VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE &&
       m_native.pqOutput)
@@ -3829,7 +3853,10 @@ VulkanRuntimeBundle::ProgressGuiOnlyCompositionAfterPqTake(
   input.realizationGeneration = m_realizationGeneration;
   input.videoExpected = false;
   input.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  input.ordinaryGuiDemandTarget = m_native.wayland->Target().Identity();
 
+  // Capacity released by the PQ take is not demand. The same coordinator authority used by
+  // ordinary SDR/renderer progression decides whether new GUI content actually needs work.
   const auto status = m_frameCoordinator->ProgressAccepted(input, diagnosticOpportunityIdentity);
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
@@ -4086,7 +4113,8 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
         beforeNativePresent,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
         beforePqNativePresent,
-    const VulkanWaylandNativeFeedbackOwner& feedbackOwner) noexcept
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
+    bool ordinaryGuiPresentation) noexcept
 {
   const auto recordTargetGate = [this, generation, identity, presentationFeedbackId,
                                  diagnosticOpportunityIdentity](
@@ -4184,10 +4212,78 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
     }
   }
 
+  // Bind only the publication that this exact target-qualified presenter is about to hand
+  // to its executor. Never look up a mutable "latest GUI" at deferred native issue time.
+  VulkanWaylandNativeFeedbackOwner ordinaryOwner;
+  const VulkanWaylandNativeFeedbackOwner* owner = &feedbackOwner;
+  if (ordinaryGuiPresentation && IsActive() && !m_videoFrameExpected && !permit &&
+      !firstCandidateSdrBinding && m_frameCoordinator)
+  {
+    const auto bind = [&](const auto& output, uint64_t publicationGeneration,
+                          uint64_t realizationGeneration)
+    {
+      if (!output.IsValid() || output.videoSourceIdentity || output.workTicket ||
+          !output.guiContentIdentity)
+        return;
+      const VulkanGuiPresentationDemandIdentity demand{
+          *output.guiContentIdentity, nativeTarget, output.outputTransformGeneration,
+          realizationGeneration};
+      const auto composition = output.source;
+      const auto outputHandle = output.view.handle;
+      if (!m_frameCoordinator->GuiPresentationDemand().MatchesClaim(demand, composition))
+        return;
+      ordinaryOwner = feedbackOwner;
+      ordinaryOwner.beginIssue =
+          [this, prior = feedbackOwner.beginIssue, demand, composition, outputHandle,
+           publicationGeneration, presentationFeedbackId](
+              const VulkanWaylandPresentOperationIdentity& operation, bool& feedbackCreated)
+          {
+            if (prior && !prior(operation, feedbackCreated))
+              return false;
+            if (m_frameCoordinator && (presentationFeedbackId == 0 || feedbackCreated))
+              static_cast<void>(m_frameCoordinator->GuiPresentationDemand().BeginIssue(
+                  demand, composition, outputHandle, publicationGeneration,
+                  presentationFeedbackId, operation));
+            // Superseded GUI demand never revokes an already accepted native/resource owner.
+            return true;
+          };
+      ordinaryOwner.finishAttempt =
+          [this, prior = feedbackOwner.finishAttempt, demand, composition, outputHandle,
+           publicationGeneration](const VulkanWaylandPresentOperationIdentity& attempted,
+                                  const VulkanWaylandPresentOperation& receipt)
+          {
+            if (m_frameCoordinator)
+              static_cast<void>(m_frameCoordinator->GuiPresentationDemand().FinishIssue(
+                  demand, composition, outputHandle, publicationGeneration, attempted, receipt));
+            if (prior)
+              prior(attempted, receipt);
+          };
+      owner = &ordinaryOwner;
+    };
+    if (m_pqOutputContract && m_native.pqPresentation)
+    {
+      if (const auto* output = m_native.pqPresentation->ReadyOutput())
+        bind(*output, output->publicationGeneration, m_realizationGeneration);
+    }
+    else if (m_native.output && m_native.output->Publication().Current())
+    {
+      const auto& output = *m_native.output->Publication().Current();
+      bind(output, 0, output.realizationGeneration);
+    }
+  }
   return PresentCompletedNativeFrame(NativeFrameProgressMode::PRESENTATION_OWNER,
                                      presentationFeedbackId, std::move(permit), permitCallbacks,
                                      diagnosticOpportunityIdentity, candidateSdrPublication,
-                                     beforeNativePresent, beforePqNativePresent, feedbackOwner);
+                                     beforeNativePresent, beforePqNativePresent, *owner);
+}
+
+bool VulkanRuntimeBundle::ObserveOrdinaryGuiPresentationFeedback(
+    uint64_t feedbackId, const KODI::WINDOWING::PresentationSurfaceIdentity& surface,
+    bool presented) noexcept
+{
+  return m_frameCoordinator &&
+         m_frameCoordinator->GuiPresentationDemand().ObserveFeedback(feedbackId, surface,
+                                                                      presented);
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult

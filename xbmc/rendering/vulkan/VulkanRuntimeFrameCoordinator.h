@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanRuntimeCompositionGraph.h"
+#include "VulkanGuiPresentationDemand.h"
 #include "VulkanRuntimePqOutputGraph.h"
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanRuntimeVideoGraph.h"
@@ -178,6 +179,9 @@ struct VulkanRuntimeFrameInput
   uint64_t outputTransformGeneration{};
   uint64_t realizationGeneration{};
   VulkanCompositionMode compositionMode{VulkanCompositionMode::GUI_ONLY};
+  // Only the ordinary ACTIVE owner supplies this exact native target. Candidate, video and
+  // drain progression retain their existing admission contracts.
+  std::optional<VulkanWaylandPresentationTargetIdentity> ordinaryGuiDemandTarget;
 };
 
 //! Immutable identity of the controller-owned candidate for first-present SDR completion.
@@ -271,6 +275,14 @@ public:
   //! Progresses work already accepted by the GUI/video producer owners. This
   //! may consume a completed GUI lease and create downstream composition or
   //! output work, but it never begins a producer frame or admits source work.
+  [[nodiscard]] VulkanGuiPresentationDemand& GuiPresentationDemand() noexcept
+  {
+    return m_guiPresentationDemand;
+  }
+  [[nodiscard]] const VulkanGuiPresentationDemand& GuiPresentationDemand() const noexcept
+  {
+    return m_guiPresentationDemand;
+  }
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressAccepted(
       const VulkanRuntimeFrameInput& input,
       uint64_t diagnosticOpportunityIdentity = 0,
@@ -569,6 +581,7 @@ private:
   VulkanRuntimeFrameCoordinatorStatus m_state{
       VulkanRuntimeFrameCoordinatorStatus::COMPLETE};
   VulkanRuntimeFrameInput m_input;
+  VulkanGuiPresentationDemand m_guiPresentationDemand;
   VulkanCompositionMode m_lastAcceptedCompositionMode{VulkanCompositionMode::GUI_ONLY};
   std::unique_ptr<VulkanCompositionDescriptorSet> m_compositionDescriptor;
   std::unique_ptr<VulkanRuntimeSdrOutputDescriptor> m_outputDescriptor;

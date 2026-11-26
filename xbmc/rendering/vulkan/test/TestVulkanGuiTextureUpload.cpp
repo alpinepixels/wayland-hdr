@@ -205,6 +205,15 @@ protected:
     ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
   }
 
+  void TearDown() override
+  {
+    completion.reset();
+    pool.reset();
+    queue.reset();
+    TEST::g_state = nullptr;
+    g_state = nullptr;
+  }
+
   std::unique_ptr<VulkanGuiTextureUpload> MakeUpload(VkDeviceSize atom = 256)
   {
     static const std::array<uint8_t, 16> pixels{0, 1, 2, 3, 4, 5, 6, 7,

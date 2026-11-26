@@ -1677,6 +1677,70 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
 }
 
+namespace
+{
+void PublishChangedGuiContent(VulkanRuntimeBundle& bundle, TEST::NativeGraphState& state,
+                              uint32_t argb)
+{
+  auto& frame = bundle.GuiGraph()->Frame();
+  const auto before = frame.ObserveCurrentContent();
+  ASSERT_TRUE(before);
+  ASSERT_EQ(frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame.RecordClear(argb), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  CompleteTimeline(state);
+  ASSERT_EQ(frame.Poll(), VulkanGuiConsumerStatus::RECORDED);
+  const auto after = frame.ObserveCurrentContent();
+  ASSERT_TRUE(after);
+  EXPECT_NE(after->contentGeneration, before->contentGeneration);
+}
+} // namespace
+
+TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndSuppressesUnchangedContent)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto* const coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  CompleteTimeline(state);
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
+  using State = VulkanGuiPresentationDemand::State;
+  ASSERT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::CLAIMED);
+  const auto submissions = bundle.CompositionGraph()->Executor().SubmissionCount();
+  VulkanWaylandNativeFeedbackOwner owner;
+  owner.beginIssue = [](const VulkanWaylandPresentOperationIdentity&, bool& created) {
+    created = true;
+    return true;
+  };
+  const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+      KODI::VIDEO::PresentationTargetGeneration{bundle.OutputPresentationTargetGeneration()},
+      bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0, nullptr, {}, {}, owner, true);
+  ASSERT_EQ(receipt.presentation, VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  ASSERT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::AWAITING_FEEDBACK);
+  CompleteTimeline(state);
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions);
+  const auto surface = bundle.WaylandTarget()->Target().Identity().surface;
+  EXPECT_FALSE(bundle.ObserveOrdinaryGuiPresentationFeedback(702, surface, true));
+  EXPECT_FALSE(bundle.ObserveOrdinaryGuiPresentationFeedback(701, {}, true));
+  EXPECT_TRUE(bundle.ObserveOrdinaryGuiPresentationFeedback(701, surface, true));
+  EXPECT_FALSE(bundle.ObserveOrdinaryGuiPresentationFeedback(701, surface, false));
+  EXPECT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::PRESENTED);
+  for (int i = 0; i < 4; ++i)
+    static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions);
+  ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions + 1);
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
      GuiOnlySdrPendingSubmissionRetainsCompositionAcrossTargetPressure)
 {
@@ -1706,6 +1770,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     ASSERT_EQ(bundle.OutputGraph()->Targets().TargetCount(), targetCount);
     ASSERT_EQ(handleA.slot, 0U);
 
+    // Materialize genuinely new B before A's copy is submitted so the independent GUI
+    // completion cannot accidentally signal A's presentation copy.
+    ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
+
     // A is accepted by the real target-qualified presenter, but its exact copy completion is
     // deliberately left outstanding. Its publication read lease must keep target 0 owned.
     state.autoComplete = false;
@@ -1719,8 +1787,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->view.handle, handleA);
 
     // B arrives at the next genuine renderer owner opportunity while A's WSI consumer owns
-    // target 0. No new GUI render is needed: the exact current GUI content is reused by the
-    // ordinary GUI_ONLY composition path.
+    // target 0. The newly completed GUI content B, not capacity, authorizes composition.
     const auto compositionSubmissionsBeforeB =
         bundle.CompositionGraph()->Executor().SubmissionCount();
     const auto outputDrawsBeforeB = state.outputDrawCalls;
@@ -1867,6 +1934,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     const auto handleA = publication.Current()->view.handle;
     const auto tokenA = publication.Current()->completion.timelineValue;
 
+    ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
     // Start B while A remains published. B's independent output command is issued before
     // A's native copy, so B can complete while A's exact presentation read is still pending.
     state.autoComplete = false;
@@ -1940,6 +2008,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       continue;
     }
 
+    // A distinct GUI materialization C is required before the next producer is admitted.
+    ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff604020));
     const auto nativeSubmissionsBeforeB = state.presents;
     const auto nativeAcquisitionsBeforeB = state.acquisitions;
     static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN,
@@ -2369,6 +2439,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   input.realizationGeneration = bundle.SwapchainGeneration();
   input.guiReferenceWhiteNits = bundle.OutputEnvironment()->guiReferenceWhiteNits;
   ASSERT_TRUE(input.outputTransform.IsValid());
+  input.ordinaryGuiDemandTarget = bundle.WaylandTarget()->Target().Identity();
   state.autoComplete = false;
   ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
             VulkanRuntimeFrameCoordinatorStatus::PENDING);
@@ -2412,12 +2483,22 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(presented.submittedPqPublicationGeneration, publicationGeneration);
 
   // A pre-take or stale identity cannot start work. The exact successfully submitted
-  // source-less output, however, frees publication capacity and can offer one normal Start.
+  // source-less output, however, frees publication capacity without creating demand.
   EXPECT_EQ(TEST::VulkanRuntimeBundleTestAccess::ProgressGuiOnlyCompositionAfterPqTake(
                 bundle, outputHandle, publicationGeneration + 1,
                 bundle.OutputPresentationTargetGeneration(),
                 bundle.OutputPresentationTargetIdentity(), 702),
             VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  const auto unchangedSubmissions = bundle.CompositionGraph()->Executor().SubmissionCount();
+  EXPECT_EQ(TEST::VulkanRuntimeBundleTestAccess::ProgressGuiOnlyCompositionAfterPqTake(
+                bundle, outputHandle, publicationGeneration,
+                bundle.OutputPresentationTargetGeneration(),
+                bundle.OutputPresentationTargetIdentity(), 702),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), unchangedSubmissions);
+  // A still belongs to the presentation executor. Materializing B is independent of
+  // releasing that owner, even if the shared GPU timeline has now signalled A's copy.
+  ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
   const auto exactContinuationBlocker =
       TEST::VulkanRuntimeBundleTestAccess::GuiOnlyPqCompositionAdmissionBlocker(
           bundle, bundle.OutputPresentationTargetGeneration(),

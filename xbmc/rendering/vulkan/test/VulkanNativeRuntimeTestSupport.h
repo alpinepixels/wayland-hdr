@@ -1906,6 +1906,7 @@ VulkanGuiOffscreenDrawNativeApi NativeGuiDrawApi()
   api.bindDescriptorSets = NativeGuiDrawBindDescriptorSets;
   api.pushConstants = NativeGuiDrawPushConstants;
   api.drawIndexed = NativeGuiDrawIndexed;
+  api.clearAttachments = TEST::CmdClearAttachments;
   return api;
 }
 

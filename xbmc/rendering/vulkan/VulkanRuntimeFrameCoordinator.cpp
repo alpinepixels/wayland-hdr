@@ -151,6 +151,17 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccep
   }
   if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
     return m_state;
+  // The existing pending transaction and SDR flight have been reconciled above. Only NEW
+  // ordinary GUI composition requires demand; capacity and GPU completion do not create it.
+  if (input.ordinaryGuiDemandTarget && !input.videoExpected &&
+      input.compositionMode == VulkanCompositionMode::GUI_ONLY && m_gui)
+  {
+    const auto content = m_gui->Frame().ObserveCurrentContent();
+    if (content && m_guiPresentationDemand.Covers({*content, *input.ordinaryGuiDemandTarget,
+                                                  input.outputTransformGeneration,
+                                                  input.realizationGeneration}))
+      return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+  }
   return Start(input, diagnosticOpportunityIdentity, admission);
 }
 
@@ -1032,6 +1043,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
   VulkanGuiCompletedTargetView guiView;
   VulkanGuiTargetSlotIdentity guiContentIdentity;
   uint64_t guiContentGeneration{};
+  std::optional<VulkanGuiPresentationDemandIdentity> ordinaryGuiDemand;
   if (HasGuiCompositionInput(compositionMode))
   {
     guiLease = m_gui->Frame().AcquireCurrentLease();
@@ -1051,6 +1063,29 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     guiContentGeneration = guiView.ContentGeneration();
     if (guiContentGeneration == 0)
       return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+    if (compositionMode == VulkanCompositionMode::GUI_ONLY && !input.videoExpected &&
+        input.ordinaryGuiDemandTarget)
+    {
+      const VulkanGuiCurrentContentIdentity content{
+          guiContentIdentity, guiContentGeneration, guiView.ImageGeneration(),
+          guiView.NavigationMutationIdentity(), guiView.InputIdentity(),
+          guiView.ApplicationIteration(), guiView.NavigationEventWatermark(),
+          guiView.WatermarkInputIdentity(), guiView.WatermarkApplicationIteration()};
+      const VulkanGuiPresentationDemandIdentity demand{
+          content, *input.ordinaryGuiDemandTarget, input.outputTransformGeneration,
+          input.realizationGeneration};
+      if (demand.IsValid())
+      {
+        if (m_guiPresentationDemand.Covers(demand))
+        {
+          const auto released = m_gui->Targets().ReleaseUnconsumed(*guiLease);
+          if (released != VulkanGuiTargetPoolStatus::ACQUIRED)
+            return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+          return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+        }
+        ordinaryGuiDemand = demand;
+      }
+    }
   }
   if (IsVideoCompositionMode(compositionMode) && effectiveInput.videoFrame &&
       (effectiveInput.videoFrame->workTicket ||
@@ -1331,6 +1366,14 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                 : VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   if (compositionResult != VulkanCompositionFrameStatus::SUCCESS)
     return m_state;
+  // The executor has accepted the exact lease and composition target. Rejections above must
+  // never extinguish a demand, and the target identity must be captured before it is moved
+  // into the existing chained output transaction below.
+  if (ordinaryGuiDemand)
+  {
+    if (const auto target = m_composition->Executor().OutputTargetIdentity())
+      static_cast<void>(m_guiPresentationDemand.Accept(*ordinaryGuiDemand, *target));
+  }
   if (IsVideoCompositionMode(compositionMode) && m_pqOutput)
   {
     auto pending = m_composition->Executor().TakePendingVideoGui();
