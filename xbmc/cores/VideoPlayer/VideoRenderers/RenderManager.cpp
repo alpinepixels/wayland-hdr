@@ -8702,8 +8702,18 @@ void CRenderManager::RevokeOutputShadowAuthorizationLocked(
       m_transferredCanonicalIdleSdrSuccessor->authorization.owner ==
           KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL;
 
+  // Activation-deferred and mixed-cause invalidations retain the original conservative
+  // behaviour. A timeline-only exception must not survive coalescing with another cause.
+  if (outputShadowInvalidationMode ==
+          CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE &&
+      m_outputAuthorizationMailbox.ActivationDeferred())
+    outputShadowInvalidationMode = CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
+
   if (invalidationPending)
   {
+    if (outputShadowInvalidationMode !=
+        CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE)
+      m_outputAuthorizationMailbox.DisallowPendingTimelineRebind();
     snapshot.drainOutputShadowMailbox = true;
     complete(VideoAuthorityTargetOutcome::NO_OBLIGATION);
     return;
@@ -8980,7 +8990,9 @@ CRenderManager::BeginAuthorityRevocationLocked(
     const auto* winSystem = CServiceBroker::GetWinSystem();
     if (winSystem && winSystem->UsesPlatformPresentationActivation())
       outputShadowInvalidationMode =
-          KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
+          request.event == KODI::VIDEO::VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION
+              ? KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE
+              : KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
   }
 
   const auto* rules =
@@ -9933,12 +9945,14 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
   while (true)
   {
     std::optional<KODI::VIDEO::CurrentOutputMailboxEvent> event;
+    bool needsTimelineRebindWitness{false};
     uint8_t deferredDiagnostics{0};
     {
       std::unique_lock shadowLock(m_outputShadowMutex);
       if (m_outputAuthorizationMailbox.ActivationDeferred())
         return;
       event = m_outputAuthorizationMailbox.Peek();
+      needsTimelineRebindWitness = m_outputShadowObserver.NeedsTimelineRebindWitness();
       deferredDiagnostics = m_outputShadowDeferredDiagnostics;
       m_outputShadowDeferredDiagnostics = 0;
     }
@@ -10001,9 +10015,12 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       afterPreparation();
 
     std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> exactActiveTarget;
-    if (event->type == KODI::VIDEO::CurrentOutputMailboxEventType::INVALIDATION &&
-        event->invalidationMode ==
-            KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT)
+    using InvalidationMode = KODI::VIDEO::CurrentOutputInvalidationMode;
+    using MailboxEventType = KODI::VIDEO::CurrentOutputMailboxEventType;
+    if ((event->type == MailboxEventType::INVALIDATION &&
+         (event->invalidationMode == InvalidationMode::REQUALIFY_COMMITTED_OUTPUT ||
+          event->invalidationMode == InvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE)) ||
+        (event->type == MailboxEventType::COMMAND && needsTimelineRebindWitness))
     {
       const auto presentation = m_presentationTargetAuthority.Snapshot();
       if (presentation.active && presentation.active->AdmitsNewUse())

@@ -3246,6 +3246,175 @@ TEST(TestVideoOutputShadow,
   EXPECT_EQ(observer.Authorization()->identity.sequence, 4U);
 }
 
+TEST(TestVideoOutputShadow, CoalescedInvalidationWithdrawsTimelineRebindException)
+{
+  using Mode = CurrentOutputInvalidationMode;
+  CurrentOutputAuthorizationMailbox mailbox;
+  ASSERT_EQ(mailbox.Invalidate(Mode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE),
+            CurrentOutputMailboxResult::INVALIDATED);
+  const auto first = mailbox.Peek();
+  ASSERT_TRUE(first);
+  mailbox.DisallowPendingTimelineRebind();
+  const auto conservative = mailbox.Peek();
+  ASSERT_TRUE(conservative);
+  EXPECT_EQ(conservative->qualificationGeneration, first->qualificationGeneration);
+  EXPECT_EQ(conservative->invalidationMode, Mode::REQUALIFY_COMMITTED_OUTPUT);
+  EXPECT_FALSE(mailbox.Matches(*first));
+  EXPECT_TRUE(mailbox.Consume(*conservative));
+  EXPECT_TRUE(mailbox.Empty());
+}
+
+TEST(TestVideoOutputShadow, TimelineRebindRequiresExactUnchangedNativeSdrPredecessor)
+{
+  enum class Case
+  {
+    NO_FRAME_TARGET,
+    EXACT_FRAME_TARGET,
+    GENERIC_INVALIDATION,
+    WRONG_INVALIDATION_TARGET,
+    MISSING_COMMIT_TARGET,
+    WRONG_COMMIT_TARGET,
+    WRONG_FRAME_TARGET,
+    CHANGED_EXECUTION,
+    CHANGED_POLICY,
+    SAME_TIMELINE,
+    MISSING_INVALIDATION_PROVENANCE,
+  };
+  for (const auto scenario : {Case::NO_FRAME_TARGET, Case::EXACT_FRAME_TARGET,
+                              Case::GENERIC_INVALIDATION, Case::WRONG_INVALIDATION_TARGET,
+                              Case::MISSING_COMMIT_TARGET, Case::WRONG_COMMIT_TARGET,
+                              Case::WRONG_FRAME_TARGET, Case::CHANGED_EXECUTION,
+                              Case::CHANGED_POLICY, Case::SAME_TIMELINE,
+                              Case::MISSING_INVALIDATION_PROVENANCE})
+  {
+    SCOPED_TRACE(static_cast<int>(scenario));
+    CurrentOutputAuthorizationMailbox mailbox;
+    VideoOutputShadowObserver observer;
+    auto initialCommand = NativeSdrCommand();
+    initialCommand.authorization.targetUse =
+        PresentationTargetUseCorrelation{{40}, RuntimeTarget(20, 30, false)};
+    ASSERT_EQ(mailbox.Publish(std::move(initialCommand)),
+              CurrentOutputMailboxResult::PUBLISHED);
+    auto event = mailbox.Take();
+    ASSERT_TRUE(event);
+
+    const auto first =
+        observer.Observe(*event, mailbox.QualificationGeneration());
+    ASSERT_TRUE(first.correlation);
+
+    ASSERT_EQ(observer.ReportMetadataOwnerReady(*first.correlation, std::nullopt),
+              OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE);
+    ASSERT_EQ(observer.ReportGuiOwnerReady(*first.correlation, std::nullopt),
+              OutputOwnerBindingStatus::WAITING_FOR_RENDER_TARGET);
+
+    const OutputOwnerInstanceIdentity firstOwner{2999};
+    ASSERT_EQ(
+        observer.RegisterRuntimeOutputOwnersCandidate(*first.correlation,
+                                                      firstOwner),
+        OutputOwnerBindingStatus::BOUND);
+
+    const auto firstSurface =
+        observer.PendingSurfaceOwnerToken(*first.correlation);
+    ASSERT_TRUE(firstSurface);
+
+    const auto firstActivation =
+        VideoOutputShadowTestAccess::BeginDestructiveActivation(
+            observer, first.correlation->transitionGeneration);
+    ASSERT_EQ(firstActivation.code,
+              OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED);
+    ASSERT_TRUE(firstActivation.activationAttemptGeneration);
+
+    ASSERT_EQ(
+        VideoOutputShadowTestAccess::RecordPreviousSurfaceDisposition(
+            observer, first.correlation->transitionGeneration,
+            *firstActivation.activationAttemptGeneration,
+            PreviousSurfaceDisposition::NOT_PRESENT)
+            .code,
+        OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED);
+
+    ASSERT_EQ(
+        VideoOutputShadowTestAccess::Activate(
+            observer, first.correlation->transitionGeneration, *firstSurface,
+            *firstActivation.activationAttemptGeneration)
+            .code,
+        OutputCoordinatorResultCode::ACTIVATED);
+
+    ASSERT_EQ(observer.MarkOwnerBindingsActive(*first.correlation),
+              OutputOwnerBindingStatus::BOUND);
+
+    const auto active = observer.Coordinator().GetActive();
+    ASSERT_TRUE(active && active->targetUse && active->resources.runtimeOutputTarget);
+    const auto exactTarget = active->targetUse;
+    auto wrongTarget = exactTarget;
+    ++wrongTarget->targetGeneration.value;
+    auto provenance = std::optional{CurrentOutputInvalidationProvenance::Capture(
+        observer.Coordinator())};
+    if (scenario == Case::MISSING_INVALIDATION_PROVENANCE)
+      provenance.reset();
+    const auto mode = scenario == Case::GENERIC_INVALIDATION
+                          ? CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT
+                          : CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE;
+    ASSERT_EQ(mailbox.Invalidate(mode, provenance), CurrentOutputMailboxResult::INVALIDATED);
+    const auto invalidation = mailbox.Take();
+    ASSERT_TRUE(invalidation);
+    EXPECT_EQ(observer.Observe(*invalidation, mailbox.QualificationGeneration(),
+                               scenario == Case::WRONG_INVALIDATION_TARGET ? wrongTarget
+                                                                           : exactTarget)
+                  .classification,
+              VideoOutputShadowClassification::STALE_INVALIDATION);
+    EXPECT_FALSE(observer.Authorization());
+    EXPECT_FALSE(observer.CurrentCommand());
+
+    auto next = NativeSdrCommand(2);
+    if (scenario != Case::SAME_TIMELINE)
+      ++next.authorization.identity.timelineGeneration;
+    if (scenario == Case::EXACT_FRAME_TARGET)
+      next.authorization.targetUse = exactTarget;
+    if (scenario == Case::WRONG_FRAME_TARGET)
+      next.authorization.targetUse = wrongTarget;
+    if (scenario == Case::CHANGED_EXECUTION)
+      ++next.preparation->target.executionContextGeneration;
+    if (scenario == Case::CHANGED_POLICY)
+    {
+      ++next.authorization.rendererGeneration;
+      ++next.policy.rendererGeneration;
+    }
+    ASSERT_EQ(mailbox.Publish(next), CurrentOutputMailboxResult::PUBLISHED);
+    event = mailbox.Take();
+    ASSERT_TRUE(event);
+    auto commitTarget = exactTarget;
+    if (scenario == Case::MISSING_COMMIT_TARGET)
+      commitTarget.reset();
+    else if (scenario == Case::WRONG_COMMIT_TARGET)
+      commitTarget = wrongTarget;
+    const auto rebound = observer.Observe(*event, mailbox.QualificationGeneration(), commitTarget);
+    const auto after = observer.Coordinator().GetActive();
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after->ownerIdentity, active->ownerIdentity);
+    EXPECT_EQ(after->outputGeneration, active->outputGeneration);
+    EXPECT_EQ(after->resources, active->resources);
+    EXPECT_EQ(after->targetUse, exactTarget);
+    EXPECT_EQ(after->transitionProvenance, active->transitionProvenance);
+    if (scenario == Case::NO_FRAME_TARGET || scenario == Case::EXACT_FRAME_TARGET)
+    {
+      EXPECT_EQ(rebound.classification, VideoOutputShadowClassification::UNCHANGED);
+      EXPECT_FALSE(rebound.correlation);
+      EXPECT_FALSE(rebound.coordinatorRequest);
+      EXPECT_FALSE(observer.Coordinator().GetPending());
+      ASSERT_TRUE(observer.Authorization());
+      EXPECT_EQ(observer.Authorization()->identity.timelineGeneration,
+                next.authorization.identity.timelineGeneration);
+      EXPECT_EQ(after->authorization.targetUse, next.authorization.targetUse);
+      EXPECT_FALSE(observer.NeedsTimelineRebindWitness());
+    }
+    else
+    {
+      EXPECT_TRUE(rebound.correlation);
+      EXPECT_TRUE(observer.Coordinator().GetPending());
+    }
+  }
+}
+
 TEST(TestVideoOutputShadow, OwnerTerminalEventsSurviveCoordinatorInvalidation)
 {
   CurrentOutputAuthorizationMailbox mailbox;

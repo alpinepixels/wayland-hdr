@@ -330,6 +330,7 @@ enum class CurrentOutputInvalidationMode
 {
   DISCARD_COORDINATOR,
   REQUALIFY_COMMITTED_OUTPUT,
+  REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE,
 };
 
 // An invalidation revokes the shadow/coordinator state observed when it was
@@ -515,6 +516,9 @@ public:
   // pending for the shadow observer. It is used only by the publisher to copy its just-assigned
   // transport command before releasing the mailbox lock.
   [[nodiscard]] std::optional<CurrentOutputAuthorizationCommand> LatestCommand() const;
+  // A coalesced non-timeline invalidation must not inherit the timeline-only rebind exception.
+  // Preserve the original generation and provenance, but restore ordinary requalification.
+  void DisallowPendingTimelineRebind() noexcept;
   [[nodiscard]] std::optional<CurrentOutputMailboxEvent> Peek() const;
   [[nodiscard]] bool Matches(const CurrentOutputMailboxEvent& event) const;
   [[nodiscard]] bool Consume(const CurrentOutputMailboxEvent& event);
@@ -807,6 +811,12 @@ public:
   [[nodiscard]] VideoOutputShadowObservation CommitPrepared(
       const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration,
       std::optional<PresentationTargetUseCorrelation> exactActiveTarget = std::nullopt);
+  // Only a successfully requalified timeline invalidation needs a fresh active-target
+  // observation at the subsequent command commit. Caller holds the shadow mutex.
+  [[nodiscard]] bool NeedsTimelineRebindWitness() const noexcept
+  {
+    return m_requiresRequalification && m_timelineRequalification.has_value();
+  }
   [[nodiscard]] VideoOutputCoordinator& Coordinator() { return m_coordinator; }
   [[nodiscard]] const VideoOutputCoordinator& Coordinator() const { return m_coordinator; }
   [[nodiscard]] uint64_t OwnerBindingRevision() const noexcept { return m_ownerBindingRevision; }
@@ -1009,6 +1019,9 @@ private:
   uint64_t m_qualificationGeneration{1};
   uint64_t m_observationGeneration{0};
   bool m_requiresRequalification{false};
+  // Enqueue-time exact physical predecessor of a successfully reconciled timeline invalidation.
+  // This is output provenance only, not permission to execute a new frame.
+  std::optional<CurrentOutputInvalidationProvenance> m_timelineRequalification;
   std::optional<OutputExistingPhysicalBaselineFacts> m_existingPhysicalBaseline;
   bool m_baselineAdoptionDecisionLogged{false};
   std::optional<VideoOutputShadowClassification> m_lastLoggedClassification;

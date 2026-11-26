@@ -10414,7 +10414,7 @@ TEST(TestRenderManagerFlush, VulkanTimelineFlushRequalifiesOutputAndShutdownAlon
   ASSERT_TRUE(timelineEvent);
   EXPECT_EQ(timelineEvent->type, KODI::VIDEO::CurrentOutputMailboxEventType::INVALIDATION);
   EXPECT_EQ(timelineEvent->invalidationMode,
-            CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT);
+            CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputMailboxEvent(timelineManager));
 
   CDVDClock shutdownClock;
