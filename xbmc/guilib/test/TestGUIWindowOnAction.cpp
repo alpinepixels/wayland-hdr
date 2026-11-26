@@ -14,12 +14,14 @@
 #include "guilib/GUIControl.h"
 #include "guilib/GUIControlGroup.h"
 #include "guilib/GUIDialog.h"
+#include "guilib/IWindowManagerCallback.h"
 #include "GUIInfoManager.h"
 #include "guilib/GUIWindow.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 #include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
+#include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "threads/Thread.h"
@@ -28,6 +30,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -240,6 +243,34 @@ private:
   int m_initializations{};
 };
 
+class CTestNestedRenderCallback : public IWindowManagerCallback
+{
+public:
+  void Process() override { ++processCalls; }
+
+  void FrameMove(bool processEvents, bool processGUI) override
+  {
+    ++frameMoveCalls;
+    eventsRequested = processEvents;
+    guiProcessingRequested = processGUI;
+  }
+
+  void Render() override
+  {
+    ++renderCalls;
+    manager->AfterRender();
+  }
+
+  bool GetRenderGUI() const override { return true; }
+
+  CGUIWindowManager* manager{};
+  int processCalls{};
+  int frameMoveCalls{};
+  int renderCalls{};
+  bool eventsRequested{};
+  bool guiProcessingRequested{};
+};
+
 class CTestRunningDialog : public CGUIDialog
 {
 public:
@@ -247,6 +278,11 @@ public:
 
   bool IsDialogRunning() const override { return m_running; }
   void SetRunning(bool running) { m_running = running; }
+
+  void RunNestedRenderPass(bool renderOnly)
+  {
+    CGUIDialog::ProcessRenderLoop(renderOnly);
+  }
 
 private:
   bool m_running{false};
@@ -643,9 +679,255 @@ TEST(TestGUIWindowTransition, AfterRenderPropagatesDirtyDialogToTheActiveWindow)
   dialog->MarkDirtyRegion();
   ASSERT_TRUE(dialog->IsControlDirty());
 
+  CServiceBroker::GetSettingsComponent()
+      ->GetAdvancedSettings()->m_guiSmartRedraw = true;
+
   manager.AfterRender();
 
   EXPECT_TRUE(activeWindow->IsControlDirty());
+  dialog->SetRunning(false);
+  manager.Remove(5400);
+  manager.Remove(5401);
+}
+
+TEST(TestGUIWindowTransition, AfterRenderDoesNotInvalidateCleanWindowWithoutSmartRedraw)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  auto* activeWindow = new CTestAnimatedWindow(5400);
+  auto* dialog = new CTestRunningDialog(5401);
+  ASSERT_TRUE(manager.Add(activeWindow));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(5400);
+  manager.RegisterDialog(dialog);
+  dialog->SetRunning(true);
+
+  CDirtyRegionList dirtyRegions;
+  for (unsigned int currentTime = 1; currentTime <= 4 && activeWindow->IsControlDirty();
+       ++currentTime)
+    activeWindow->DoProcess(currentTime, dirtyRegions);
+  ASSERT_FALSE(activeWindow->IsControlDirty());
+  dialog->MarkDirtyRegion();
+  ASSERT_TRUE(dialog->IsControlDirty());
+
+  CServiceBroker::GetSettingsComponent()
+      ->GetAdvancedSettings()->m_guiSmartRedraw = false;
+
+  manager.AfterRender();
+
+  EXPECT_FALSE(activeWindow->IsControlDirty());
+  EXPECT_TRUE(dialog->IsControlDirty());
+  dialog->SetRunning(false);
+  manager.Remove(5400);
+  manager.Remove(5401);
+}
+
+
+TEST(TestGUIWindowTransition, NestedAfterRenderNormalWithoutSmartRedraw)
+{
+  CTestNestedRenderCallback callback;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+  callback.manager = &manager;
+  manager.SetCallback(callback);
+
+  auto* activeWindow = new CTestAnimatedWindow(5400);
+  auto* dialog = new CTestRunningDialog(5401);
+  ASSERT_TRUE(manager.Add(activeWindow));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(5400);
+  manager.RegisterDialog(dialog);
+  dialog->SetRunning(true);
+
+  CDirtyRegionList dirtyRegions;
+  for (unsigned int currentTime = 1; currentTime <= 4 && activeWindow->IsControlDirty();
+       ++currentTime)
+    activeWindow->DoProcess(currentTime, dirtyRegions);
+  ASSERT_FALSE(activeWindow->IsControlDirty());
+  dialog->MarkDirtyRegion();
+  ASSERT_TRUE(dialog->IsControlDirty());
+
+  CServiceBroker::GetSettingsComponent()
+      ->GetAdvancedSettings()->m_guiSmartRedraw = false;
+
+  {
+    std::unique_lock lock(winSystem.GetGfxContext());
+    dialog->RunNestedRenderPass(false);
+  }
+
+  EXPECT_EQ(callback.processCalls, 1);
+  EXPECT_EQ(callback.frameMoveCalls, 1);
+  EXPECT_EQ(callback.renderCalls, 1);
+  EXPECT_EQ(callback.eventsRequested, true);
+  EXPECT_TRUE(callback.guiProcessingRequested);
+
+  EXPECT_EQ(activeWindow->IsControlDirty(), false)
+      << "Unexpected nested propagation";
+  EXPECT_TRUE(dialog->IsControlDirty());
+  dialog->SetRunning(false);
+  manager.Remove(5400);
+  manager.Remove(5401);
+}
+
+TEST(TestGUIWindowTransition, NestedAfterRenderOnlyWithoutSmartRedraw)
+{
+  CTestNestedRenderCallback callback;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+  callback.manager = &manager;
+  manager.SetCallback(callback);
+
+  auto* activeWindow = new CTestAnimatedWindow(5400);
+  auto* dialog = new CTestRunningDialog(5401);
+  ASSERT_TRUE(manager.Add(activeWindow));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(5400);
+  manager.RegisterDialog(dialog);
+  dialog->SetRunning(true);
+
+  CDirtyRegionList dirtyRegions;
+  for (unsigned int currentTime = 1; currentTime <= 4 && activeWindow->IsControlDirty();
+       ++currentTime)
+    activeWindow->DoProcess(currentTime, dirtyRegions);
+  ASSERT_FALSE(activeWindow->IsControlDirty());
+  dialog->MarkDirtyRegion();
+  ASSERT_TRUE(dialog->IsControlDirty());
+
+  CServiceBroker::GetSettingsComponent()
+      ->GetAdvancedSettings()->m_guiSmartRedraw = false;
+
+  {
+    std::unique_lock lock(winSystem.GetGfxContext());
+    dialog->RunNestedRenderPass(true);
+  }
+
+  EXPECT_EQ(callback.processCalls, 0);
+  EXPECT_EQ(callback.frameMoveCalls, 1);
+  EXPECT_EQ(callback.renderCalls, 1);
+  EXPECT_EQ(callback.eventsRequested, false);
+  EXPECT_TRUE(callback.guiProcessingRequested);
+
+  EXPECT_EQ(activeWindow->IsControlDirty(), false)
+      << "Unexpected nested propagation";
+  EXPECT_TRUE(dialog->IsControlDirty());
+  dialog->SetRunning(false);
+  manager.Remove(5400);
+  manager.Remove(5401);
+}
+
+TEST(TestGUIWindowTransition, NestedAfterRenderNormalWithSmartRedraw)
+{
+  CTestNestedRenderCallback callback;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+  callback.manager = &manager;
+  manager.SetCallback(callback);
+
+  auto* activeWindow = new CTestAnimatedWindow(5400);
+  auto* dialog = new CTestRunningDialog(5401);
+  ASSERT_TRUE(manager.Add(activeWindow));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(5400);
+  manager.RegisterDialog(dialog);
+  dialog->SetRunning(true);
+
+  CDirtyRegionList dirtyRegions;
+  for (unsigned int currentTime = 1; currentTime <= 4 && activeWindow->IsControlDirty();
+       ++currentTime)
+    activeWindow->DoProcess(currentTime, dirtyRegions);
+  ASSERT_FALSE(activeWindow->IsControlDirty());
+  dialog->MarkDirtyRegion();
+  ASSERT_TRUE(dialog->IsControlDirty());
+
+  CServiceBroker::GetSettingsComponent()
+      ->GetAdvancedSettings()->m_guiSmartRedraw = true;
+
+  {
+    std::unique_lock lock(winSystem.GetGfxContext());
+    dialog->RunNestedRenderPass(false);
+  }
+
+  EXPECT_EQ(callback.processCalls, 1);
+  EXPECT_EQ(callback.frameMoveCalls, 1);
+  EXPECT_EQ(callback.renderCalls, 1);
+  EXPECT_EQ(callback.eventsRequested, true);
+  EXPECT_TRUE(callback.guiProcessingRequested);
+
+  EXPECT_EQ(activeWindow->IsControlDirty(), true)
+      << "Unexpected nested propagation";
+  EXPECT_TRUE(dialog->IsControlDirty());
+  dialog->SetRunning(false);
+  manager.Remove(5400);
+  manager.Remove(5401);
+}
+
+TEST(TestGUIWindowTransition, NestedAfterRenderOnlyWithSmartRedraw)
+{
+  CTestNestedRenderCallback callback;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+  callback.manager = &manager;
+  manager.SetCallback(callback);
+
+  auto* activeWindow = new CTestAnimatedWindow(5400);
+  auto* dialog = new CTestRunningDialog(5401);
+  ASSERT_TRUE(manager.Add(activeWindow));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(5400);
+  manager.RegisterDialog(dialog);
+  dialog->SetRunning(true);
+
+  CDirtyRegionList dirtyRegions;
+  for (unsigned int currentTime = 1; currentTime <= 4 && activeWindow->IsControlDirty();
+       ++currentTime)
+    activeWindow->DoProcess(currentTime, dirtyRegions);
+  ASSERT_FALSE(activeWindow->IsControlDirty());
+  dialog->MarkDirtyRegion();
+  ASSERT_TRUE(dialog->IsControlDirty());
+
+  CServiceBroker::GetSettingsComponent()
+      ->GetAdvancedSettings()->m_guiSmartRedraw = true;
+
+  {
+    std::unique_lock lock(winSystem.GetGfxContext());
+    dialog->RunNestedRenderPass(true);
+  }
+
+  EXPECT_EQ(callback.processCalls, 0);
+  EXPECT_EQ(callback.frameMoveCalls, 1);
+  EXPECT_EQ(callback.renderCalls, 1);
+  EXPECT_EQ(callback.eventsRequested, false);
+  EXPECT_TRUE(callback.guiProcessingRequested);
+
+  EXPECT_EQ(activeWindow->IsControlDirty(), true)
+      << "Unexpected nested propagation";
+  EXPECT_TRUE(dialog->IsControlDirty());
   dialog->SetRunning(false);
   manager.Remove(5400);
   manager.Remove(5401);

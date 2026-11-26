@@ -2017,8 +2017,9 @@ void CGUIWindowManager::AfterRender()
     if (window->IsDialogRunning())
     {
       window->AfterRender();
-      // Dialog state can affect visibility states
-      if (pWindow && window->IsControlDirty())
+      // Smart redraw can skip processing of a clean underlying window.
+      if (pWindow && window->IsControlDirty() &&
+          CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
       {
         const auto sourceDirtyState = window->GetControlDirtyState();
         static const bool traceDirty = []
