@@ -1,0 +1,51 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "VulkanColorOperations.h"
+
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboQualifiedColorOperation.h"
+
+namespace KODI::RENDERING::VULKAN
+{
+
+KODI::VIDEO::QualifiedColorOperationSet VulkanAdmittedColorOperations(
+    const VulkanColorOperationFacts& facts)
+{
+  using namespace KODI::VIDEO;
+  using Kind = QualifiedColorOperationKind;
+  QualifiedColorOperationSet operations;
+  if (facts.hdr10SignalContainment)
+    operations.Add(Kind::HDR10_TO_PQ);
+  if (facts.hdr10Plus == Hdr10PlusCapability::PROCESS)
+    operations.Add(Kind::HDR10_PLUS_TO_PQ);
+  operations.Add(Kind::HLG_TO_PQ);
+  operations.Add(Kind::SDR_TO_PQ_REFERENCE_WHITE);
+  if (facts.dolbyVision != DolbyVisionProcessingCapability::NONE)
+    operations.Add(Kind::DOLBY_VISION_RESHAPE_TO_PQ);
+  if (facts.dolbyVision == DolbyVisionProcessingCapability::RESIDUAL_FEL)
+    operations.Add(Kind::DOLBY_VISION_FEL_TO_PQ);
+  return operations;
+}
+
+VulkanColorOperationAdmission AdmitVulkanColorOperation(
+    const KODI::VIDEO::VideoColorRenderRequest& request, const VulkanColorOperationFacts& facts)
+{
+  using namespace KODI::VIDEO;
+  const auto operation = LIBPLACEBO::ClassifyQualifiedColorOperation(request);
+  const bool admitted = operation && VulkanAdmittedColorOperations(facts).Contains(*operation);
+  // Only HLG-to-PQ proves its qualified safe fallback (a Dolby Vision HLG-compatible base) through
+  // the shared contract; every other fallback stays unauthorised on this executor.
+  const bool qualifiedFallback =
+      request.disposition == PolicyDisposition::SAFE_FALLBACK &&
+      request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+      request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING;
+  if (qualifiedFallback &&
+      !(admitted && operation->kind == QualifiedColorOperationKind::HLG_TO_PQ))
+    return VulkanColorOperationAdmission::FALLBACK_NOT_AUTHORIZED;
+  return admitted ? VulkanColorOperationAdmission::ADMITTED
+                  : VulkanColorOperationAdmission::NOT_ADMITTED;
+}
+
+} // namespace KODI::RENDERING::VULKAN

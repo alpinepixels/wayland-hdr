@@ -20,6 +20,7 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 #include "utils/log.h"
+#include "VulkanColorOperations.h"
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
@@ -39,6 +40,13 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+// The executor facts that select this graph's catalogue operations.
+VulkanColorOperationFacts ColorOperationFacts(const VulkanRuntimeVideoGraph& graph)
+{
+  return {graph.SupportsHdr10SignalContainment(), graph.DolbyVisionCapability(),
+          KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability()};
+}
+
 constexpr std::string_view RENDERER_ID{"vulkan-native"};
 
 const char* Vd5LayoutName(KODI::VIDEO::VideoSourceLayoutKind kind)
@@ -580,78 +588,23 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
                       ? RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED
                       : RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
                   "QUALIFIED_PROCESSING_UNSUPPORTED");
-  const bool hdr10ToPq =
-      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
-      request.source.classification == VideoSourceClassification::HDR10 &&
-      request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
-      request.processing.toneMap == ToneMapMode::NONE &&
-      request.processing.dynamicMetadata == DynamicMetadataMode::NONE &&
-      request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
-      request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
-      graph->SupportsHdr10SignalContainment();
-  const bool hdr10PlusToPq =
-      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
-      request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
-      request.source.classification == VideoSourceClassification::HDR10_PLUS &&
-      request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
-      request.processing.toneMap == ToneMapMode::NONE &&
-      request.processing.dynamicMetadata == DynamicMetadataMode::PROCESS &&
-      request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
-      KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability() == Hdr10PlusCapability::PROCESS &&
-      KODI::VIDEO::LIBPLACEBO::IsS082Hdr10PlusOrHlgProcessingAdmitted(request);
-  // HLG-to-PQ is owned by the shared libplacebo S082 contract, which the GL
-  // executors and this graph's producer already execute. It covers both a
-  // plain HLG source (exact) and an HLG-compatible Dolby Vision base layer
-  // (qualified safe fallback); do not restate its source or processing shape
-  // here. Only the PQ target is admitted: this executor does not yet own an
-  // HLG-to-SDR operation, and GetColorCapabilities() advertises exactly this.
-  const bool hlgToPq =
-      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
-      request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
-      request.processing.toneMap == ToneMapMode::HLG_TO_PQ &&
-      KODI::VIDEO::LIBPLACEBO::IsS082Hdr10PlusOrHlgProcessingAdmitted(request);
-  const bool sdrToPqReferenceWhite =
-      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
-      IsSdrToPqReferenceWhiteProcessingQualified(request);
-  // The central policy request carries the authorised reshape operation. Do
-  // not restrict the Vulkan executor to one Dolby Vision profile label: the
-  // shared S083 contract validates the single-layer operation and metadata,
-  // while the graph capability proves this executor can perform it. Requiring
-  // a Dolby Vision description prevents S083's cumulative S082 acceptance
-  // from turning this arm into a generic dynamic-metadata route. S084/FEL is
-  // deliberately not admitted here.
-  const bool dolbyVisionReshapeToPq =
-      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
-      request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
-      request.processing.dynamicMetadata == DynamicMetadataMode::PROCESS &&
-      (request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::REQUIRED ||
-       request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_APPLY) &&
-      request.source.IsStructurallyValid() && request.source.dolbyVision.has_value() &&
-      graph->DolbyVisionCapability() != DolbyVisionProcessingCapability::NONE &&
-      KODI::VIDEO::LIBPLACEBO::IsS083DolbyVisionProcessingAdmitted(request);
-  // S084 is a distinct mandatory layered operation. Admit it only when the
-  // shared contract validates the complete residual operation and this graph
-  // advertises the libplacebo FEL executor capability. Contributor identity
-  // and physical import are checked again on the QualifiedVideoExecution and
-  // producer paths before any work is issued.
-  const bool dolbyVisionFelToPq =
-      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
-      request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
-      graph->DolbyVisionCapability() == DolbyVisionProcessingCapability::RESIDUAL_FEL &&
-      KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(request);
-  // A qualified safe fallback is admitted only by an arm that proves its
-  // fallback operation through the shared contract.
-  if (qualifiedFallback && !hlgToPq)
-    return reject(RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED,
-                  "QUALIFIED_FALLBACK_ROUTE_UNSUPPORTED");
-  if (!hdr10ToPq && !hdr10PlusToPq && !hlgToPq && !sdrToPqReferenceWhite &&
-      !dolbyVisionReshapeToPq && !dolbyVisionFelToPq)
-    return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
-                  request.source.classification == VideoSourceClassification::SDR
-                      ? "SDR_TO_PQ_REFERENCE_WHITE_ROUTE_UNSUPPORTED"
-                  : request.source.classification == VideoSourceClassification::HLG
-                      ? "HLG_PQ_ROUTE_UNSUPPORTED"
-                      : "HDR10_PQ_ROUTE_UNSUPPORTED");
+  // Operation shape: classify the request into the shared catalogue and admit it only if this
+  // executor declares it (VulkanAdmittedColorOperations). Capabilities derive from the same set.
+  switch (AdmitVulkanColorOperation(request, ColorOperationFacts(*graph)))
+  {
+    case VulkanColorOperationAdmission::ADMITTED:
+      break;
+    case VulkanColorOperationAdmission::FALLBACK_NOT_AUTHORIZED:
+      return reject(RendererQualifiedExecutionRejection::FALLBACK_NOT_AUTHORIZED,
+                    "QUALIFIED_FALLBACK_ROUTE_UNSUPPORTED");
+    case VulkanColorOperationAdmission::NOT_ADMITTED:
+      return reject(RendererQualifiedExecutionRejection::UNSUPPORTED_PROCESSING,
+                    request.source.classification == VideoSourceClassification::SDR
+                        ? "SDR_TO_PQ_REFERENCE_WHITE_ROUTE_UNSUPPORTED"
+                    : request.source.classification == VideoSourceClassification::HLG
+                        ? "HLG_PQ_ROUTE_UNSUPPORTED"
+                        : "HDR10_PQ_ROUTE_UNSUPPORTED");
+  }
 
   KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
       KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
@@ -1133,18 +1086,20 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
        capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
       capabilities.renderTargetMode ==
           KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
-  capabilities.toneMapMethods = capabilities.pqToneMapping
-                                    ? KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
-                                          KODI::VIDEO::VideoToneMapMethodCapability::HABLE |
-                                          KODI::VIDEO::VideoToneMapMethodCapability::SPLINE |
-                                          KODI::VIDEO::VideoToneMapMethodCapability::BT2390
-                                    : KODI::VIDEO::VideoToneMapMethodCapability::NONE;
+  // Tone-map methods and peak detection are derived from the operations this executor admits,
+  // never set by hand: advertising either without an admitting operation makes policy request
+  // work AdmitQualifiedExecution() refuses.
+  const auto operations = VulkanAdmittedColorOperations(ColorOperationFacts(*graph));
+  capabilities.toneMapMethods =
+      operations.ContainsKind(KODI::VIDEO::QualifiedColorOperationKind::HDR10_TO_SDR)
+          ? KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
+                KODI::VIDEO::VideoToneMapMethodCapability::HABLE |
+                KODI::VIDEO::VideoToneMapMethodCapability::SPLINE |
+                KODI::VIDEO::VideoToneMapMethodCapability::BT2390
+          : KODI::VIDEO::VideoToneMapMethodCapability::NONE;
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
-  // Deliberately false, whatever the GPU can do: AdmitQualifiedExecution() admits HDR10-to-PQ only
-  // with HDR10 signal containment and peak detection disabled, and has no HDR10-to-SDR tone-map
-  // arm. Advertising it makes policy request work this executor rejects. Enable it only together
-  // with an admitting arm. graph->SupportsPeakDetection() records the GPU fact for that day.
-  capabilities.peakDetection = false;
+  // An admitted operation must include peak detection and the GPU must run it.
+  capabilities.peakDetection = operations.AdmitsPeakDetection() && graph->SupportsPeakDetection();
   capabilities.dolbyVision = graph->DolbyVisionCapability();
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   // Every Vulkan video execution goes through the libplacebo params builder,

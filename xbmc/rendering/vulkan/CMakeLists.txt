@@ -50,6 +50,7 @@ list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanRuntim
 list(APPEND SOURCES VulkanNativeRuntimeBuilder.cpp)
 list(APPEND SOURCES ${CMAKE_SOURCE_DIR}/xbmc/windowing/wayland/WinSystemWaylandVulkan.cpp)
 list(APPEND SOURCES VulkanVideoRenderer.cpp)
+list(APPEND SOURCES VulkanColorOperations.cpp)
 list(APPEND SOURCES VulkanRuntimeSdrOutputGraph.cpp)
 list(APPEND SOURCES VulkanRuntimePresentationGraph.cpp)
 list(APPEND SOURCES VulkanSdrOutputPipeline.cpp)
@@ -136,6 +137,7 @@ set(HEADERS VulkanDevice.h
             VulkanGuiShaderSet.h)
 list(APPEND HEADERS VulkanSdrOutputPipeline.h)
 list(APPEND HEADERS VulkanPqOutputPipeline.h)
+list(APPEND HEADERS VulkanColorOperations.h)
 list(APPEND HEADERS VulkanPqOutputExecutor.h VulkanCompletedPqOutput.h VulkanPqOutputSourceBinding.h)
 list(APPEND HEADERS VulkanRuntimePqOutputDescriptor.h VulkanRuntimePqOutputGraph.h
                     VulkanRuntimePqOutputContract.h VulkanRuntimePqPresentationGraph.h)
