@@ -364,16 +364,19 @@ bool PeakDetectionRequested(const VideoColorPolicySettings& settings)
   }
 }
 
+// Peak detection for HDR10 to the given output. A declared executor must admit the peak-detection
+// variant of exactly that output's operation: admitting it for SDR says nothing about PQ.
 bool CanOfferHdr10PeakDetection(const VideoSourceColorState& source,
                                 const RendererColorCapabilities& renderer,
                                 const VideoColorPolicySettings& settings,
-                                SourceScanMode scanMode)
+                                SourceScanMode scanMode,
+                                OutputEncoding output)
 {
+  const auto kind = output == OutputEncoding::SDR_BT709 ? QualifiedColorOperationKind::HDR10_TO_SDR
+                                                        : QualifiedColorOperationKind::HDR10_TO_PQ;
   return source.classification == VideoSourceClassification::HDR10 && renderer.peakDetection &&
          renderer.pqToneMapping && IsImportable(renderer, scanMode) &&
-         CanUseColorProcessor(settings) &&
-         (RendererAdmitsOperation(renderer, {QualifiedColorOperationKind::HDR10_TO_PQ, true}) ||
-          RendererAdmitsOperation(renderer, {QualifiedColorOperationKind::HDR10_TO_SDR, true}));
+         CanUseColorProcessor(settings) && RendererAdmitsOperation(renderer, {kind, true});
 }
 
 bool CanUseHdr10PeakDetection(const VideoSourceColorState& source,
@@ -387,7 +390,8 @@ bool CanUseHdr10PeakDetection(const VideoSourceColorState& source,
   // qualification. Dolby Vision and HDR10+ retain stronger dynamic-metadata
   // authority; HLG and SDR remain outside this qualified path.
   return PeakDetectionRequested(settings) &&
-         CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
+         CanOfferHdr10PeakDetection(source, renderer, settings, scanMode,
+                                    OutputEncoding::PQ_BT2020);
 }
 
 bool CanUseHdr10SignalContainment(const VideoSourceColorState& source,
@@ -701,7 +705,8 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                                : SafeFallbackExecution::DIRECT_PRESENTATION,
                            reason, processing, OutputEncoding::PQ_BT2020);
       result.peakDetectionEligible =
-          CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
+          CanOfferHdr10PeakDetection(source, renderer, settings, scanMode,
+                                   OutputEncoding::PQ_BT2020);
       return withToneMapEvidence(std::move(result));
     }
     auto result = Result(source, renderer, display, settings, disposition,
@@ -711,7 +716,8 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
                          SafeFallbackExecution::NONE, reason, processing,
                          OutputEncoding::PQ_BT2020);
     result.peakDetectionEligible =
-        CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
+        CanOfferHdr10PeakDetection(source, renderer, settings, scanMode,
+                                   OutputEncoding::PQ_BT2020);
     return withToneMapEvidence(std::move(result));
   }
 
@@ -740,7 +746,8 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
     // HDR10 tone mapped to SDR can measure scene peaks like the PQ route.
     result.peakDetectionEligible =
         !source.HasUsableDynamicMetadata() &&
-        CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
+        CanOfferHdr10PeakDetection(source, renderer, settings, scanMode,
+                                   OutputEncoding::SDR_BT709);
     return withToneMapEvidence(std::move(result));
   }
 

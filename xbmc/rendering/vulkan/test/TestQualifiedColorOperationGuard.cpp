@@ -67,8 +67,8 @@ RendererColorCapabilities VulkanRenderer(const VulkanColorOperationFacts& facts)
   renderer.hdr10SignalContainment = facts.hdr10SignalContainment;
   renderer.dolbyVision = facts.dolbyVision;
   renderer.hdr10Plus = facts.hdr10Plus;
-  // Exactly what VulkanVideoRenderer::GetColorCapabilities() derives, on a capable GPU.
-  ApplyVulkanColorOperationCapabilities(renderer, facts, true);
+  // Exactly what VulkanVideoRenderer::GetColorCapabilities() derives.
+  ApplyVulkanColorOperationCapabilities(renderer, facts);
   return renderer;
 }
 
@@ -137,12 +137,14 @@ std::vector<Executor> Executors()
                           DolbyVisionProcessingCapability::RESHAPE_ONLY,
                           DolbyVisionProcessingCapability::RESIDUAL_FEL})
       for (const auto hdr10Plus : {Hdr10PlusCapability::NONE, Hdr10PlusCapability::PROCESS})
+        for (const bool peakDetection : {false, true})
       {
-        const VulkanColorOperationFacts facts{containment, dv, hdr10Plus};
+        const VulkanColorOperationFacts facts{containment, dv, hdr10Plus, peakDetection};
         executors.push_back(
             {"vulkan containment=" + std::to_string(containment) +
                  " dv=" + std::to_string(static_cast<int>(dv)) +
-                 " hdr10Plus=" + std::to_string(static_cast<int>(hdr10Plus)),
+                 " hdr10Plus=" + std::to_string(static_cast<int>(hdr10Plus)) +
+                 " peakDetection=" + std::to_string(peakDetection),
              VulkanRenderer(facts), [facts](const VideoColorRenderRequest& request) {
                return AdmitVulkanColorOperation(request, facts) ==
                       VulkanColorOperationAdmission::ADMITTED;
@@ -235,18 +237,30 @@ TEST(TestQualifiedColorOperationGuard, EveryPolicyGrantIsAdmittedByItsExecutor)
 TEST(TestQualifiedColorOperationGuard, VulkanAdvertisesOnlyWhatItAdmits)
 {
   const auto vulkan = VulkanRenderer(
-      {true, DolbyVisionProcessingCapability::RESIDUAL_FEL, Hdr10PlusCapability::PROCESS});
+      {true, DolbyVisionProcessingCapability::RESIDUAL_FEL, Hdr10PlusCapability::PROCESS, true});
   ASSERT_TRUE(vulkan.qualifiedOperations);
   EXPECT_EQ(vulkan.toneMapMethods,
-            std::optional<VideoToneMapMethodCapability>{VideoToneMapMethodCapability::NONE});
-  EXPECT_FALSE(vulkan.peakDetection) << "no admitted operation includes peak detection";
+            std::optional{VideoToneMapMethodCapability::REINHARD |
+                          VideoToneMapMethodCapability::HABLE |
+                          VideoToneMapMethodCapability::SPLINE |
+                          VideoToneMapMethodCapability::BT2390});
+  EXPECT_TRUE(vulkan.peakDetection) << "HDR10 to SDR admits peak detection on a capable GPU";
   for (const auto method : {VideoToneMapMethod::REINHARD, VideoToneMapMethod::HABLE,
                             VideoToneMapMethod::SPLINE, VideoToneMapMethod::BT2390})
-    EXPECT_FALSE(IsVideoToneMapMethodSupported(vulkan, method));
+    EXPECT_TRUE(IsVideoToneMapMethodSupported(vulkan, method));
+  EXPECT_FALSE(IsVideoToneMapMethodSupported(vulkan, VideoToneMapMethod::ACES));
 
-  // The same flags without a declared set keep their legacy meaning.
-  auto legacy = vulkan;
+  const auto noPeakDetection = VulkanRenderer(
+      {true, DolbyVisionProcessingCapability::RESIDUAL_FEL, Hdr10PlusCapability::PROCESS, false});
+  EXPECT_FALSE(noPeakDetection.peakDetection);
+
+  // A declared set without an SDR tone map overrides the flags; without a set they keep their
+  // legacy meaning.
+  auto pqOnly = vulkan;
+  pqOnly.qualifiedOperations = QualifiedColorOperationSet{};
+  pqOnly.qualifiedOperations->Add(QualifiedColorOperationKind::HDR10_TO_PQ);
+  EXPECT_FALSE(IsVideoToneMapMethodSupported(pqOnly, VideoToneMapMethod::REINHARD));
+  auto legacy = pqOnly;
   legacy.qualifiedOperations.reset();
-  legacy.toneMapMethods = VideoToneMapMethodCapability::REINHARD;
   EXPECT_TRUE(IsVideoToneMapMethodSupported(legacy, VideoToneMapMethod::REINHARD));
 }

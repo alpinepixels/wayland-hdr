@@ -794,6 +794,45 @@ VideoColorRenderRequest Profile81RpuPqRequest()
   return request;
 }
 
+// HDR10 on an SDR display: the policy's explicit tone map into the linear BT.709 composition.
+VideoColorRenderRequest Hdr10SdrToneMappedRequest(bool peakDetection)
+{
+  auto request = YuvDirectRequest();
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                          AVCHROMA_LOC_LEFT};
+  request.source =
+      BuildUnknownVideoSourceColorState(16, 8, 16, 8, AV_PIX_FMT_YUV420P10LE, encoding);
+  request.source.classification = VideoSourceClassification::HDR10;
+
+  RendererColorCapabilities renderer;
+  renderer.generation = request.rendererGeneration;
+  renderer.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  renderer.renderTargetMode = VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  renderer.pqToneMapping = true;
+  renderer.peakDetection = peakDetection;
+  renderer.toneMapMethods = VideoToneMapMethodCapability::BT2390;
+  DisplayColorCapabilities display;
+  display.generation = request.displayGeneration;
+  display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  VideoColorPolicySettings settings;
+  settings.generation = request.settingsGeneration;
+  settings.toneMapMethod = VideoToneMapMethod::BT2390;
+  settings.toneMapParameter = 1.0F;
+  settings.peakDetectionPreference =
+      peakDetection ? VideoPeakDetectionPreference::ON : VideoPeakDetectionPreference::OFF;
+
+  const auto policy = ResolveVideoColorPolicy({request.source, SourceScanMode::PROGRESSIVE},
+                                              renderer, display, settings);
+  request.disposition = policy.disposition;
+  request.execution = policy.execution;
+  request.safeFallbackExecution = policy.safeFallbackExecution;
+  request.reason = policy.reason;
+  request.processing = policy.processing;
+  request.desiredOutput = policy.desiredOutput;
+  return request;
+}
+
 QualifiedVideoExecution DirectExecution(const VideoColorRenderRequest& request)
 {
   DirectVideoExecutionAuthorization direct;
@@ -2988,5 +3027,90 @@ TEST(VulkanLibplaceboProducerBundleTest, CompletionEvidenceFailureContainsIssued
   EXPECT_FALSE(bundle->Publication().Current());
   bundle.reset();
   EXPECT_EQ(importer.releases, 1);
+  g_state = nullptr;
+}
+
+TEST(VulkanLibplaceboProducerBundleTest, Hdr10SdrToneMapIsContainedToSdrWhiteAndQualified)
+{
+  for (const bool peakDetection : {false, true})
+  {
+    SCOPED_TRACE(peakDetection ? "peak detection" : "no peak detection");
+    State state;
+    state.invokeContainmentHooks = true;
+    g_state = &state;
+    auto device = MakeDevice();
+    auto created = VulkanLibplaceboProducerBundle::Create(MakeRequest(device));
+    ASSERT_TRUE(created.Succeeded());
+    auto bundle = std::move(created.bundle);
+    SourceImporter importer;
+    const auto color = Hdr10SdrToneMappedRequest(peakDetection);
+    ASSERT_EQ(color.execution, ColorExecutionDisposition::QUALIFIED);
+    ASSERT_EQ(color.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+    ASSERT_EQ(color.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
+    ASSERT_EQ(color.processing.colorMap.peakDetection,
+              peakDetection ? VideoPeakDetectionMode::ENABLED : VideoPeakDetectionMode::DISABLED);
+    ASSERT_EQ(color.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+    ASSERT_EQ(color.desiredOutput.renderTarget.mode,
+              VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT);
+    ASSERT_TRUE(color.IsGenerationQualified());
+
+    VideoPicture picture;
+    picture.identity = color.identity;
+    picture.sourceColorState = color.source;
+    const auto field = RendererFieldRealizationIdentity{RendererFieldSelection::FULL,
+                                                        RendererFieldPass::FRAME};
+    const auto render = bundle->ExecuteProduction(
+        picture, QualifiedVideoExecution::Process(color), field, color, importer, 320, 180);
+    ASSERT_EQ(render.status, LibplaceboOperationStatus::SUCCESS);
+    ASSERT_TRUE(render.completion.has_value());
+    ASSERT_TRUE(render.outputDomainContainmentConfigured);
+    ASSERT_TRUE(render.outputDomainContainment.IsOutputDomainQualified());
+    EXPECT_EQ(render.outputDomainContainment.linearTargetMinimum, 0.0);
+    EXPECT_EQ(render.outputDomainContainment.linearTargetMaximum,
+              SDR_LINEAR_OUTPUT_DOMAIN_MAXIMUM);
+    EXPECT_NE(state.outputHookShaderSource.find("vec3(1.0, 0.0, 1.0)"), std::string::npos)
+        << "non-finite output gets the fault sentinel";
+    EXPECT_NE(state.outputHookShaderSource.find("clamp(color.rgb, vec3(0.0), vec3(1.0))"),
+              std::string::npos);
+    ASSERT_NE(bundle->Target(), nullptr);
+    const uint64_t targetGeneration = bundle->Target()->Descriptor().identity.targetGeneration;
+
+    const auto envelope = ResolveVideoSignalEnvelopePolicy(
+        picture.sourceColorState, color, render.reconstructionGain, 320, 180, true,
+        targetGeneration, render.hdr10Containment, render.work.workGeneration,
+        render.outputDomainContainment);
+    ASSERT_TRUE(envelope.IsQualified())
+        << VideoSignalEnvelopeQualificationFailureName(envelope.diagnostics.failure);
+    EXPECT_EQ(envelope.identity.kind,
+              LinearSignalEnvelopePolicyKind::LIBPLACEBO_SDR_OUTPUT_DOMAIN_CONTAINED);
+    EXPECT_EQ(envelope.envelope.minimumLinearComponent, 0.0F);
+    EXPECT_EQ(envelope.envelope.maximumLinearComponent, 1.0F);
+
+    const auto missingHookEvidence = ResolveVideoSignalEnvelopePolicy(
+        picture.sourceColorState, color, render.reconstructionGain, 320, 180, true,
+        targetGeneration, render.hdr10Containment, render.work.workGeneration);
+    EXPECT_EQ(missingHookEvidence.diagnostics.failure,
+              VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
+
+    // PQ-domain evidence never qualifies the SDR route.
+    auto pqDomainEvidence = render.outputDomainContainment;
+    pqDomainEvidence.linearTargetMaximum = 10000.0 / 203.0;
+    EXPECT_EQ(ResolveVideoSignalEnvelopePolicy(picture.sourceColorState, color,
+                                               render.reconstructionGain, 320, 180, true,
+                                               targetGeneration, render.hdr10Containment,
+                                               render.work.workGeneration, pqDomainEvidence)
+                  .diagnostics.failure,
+              VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
+
+    auto staleEvidence = render.outputDomainContainment;
+    ++staleEvidence.execution.targetGeneration;
+    EXPECT_FALSE(ResolveVideoSignalEnvelopePolicy(picture.sourceColorState, color,
+                                                  render.reconstructionGain, 320, 180, true,
+                                                  targetGeneration, render.hdr10Containment,
+                                                  render.work.workGeneration, staleEvidence)
+                     .IsQualified());
+    // The bundle is destroyed at the end of this iteration, while its fake libplacebo state is
+    // still current.
+  }
   g_state = nullptr;
 }

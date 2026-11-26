@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboQualifiedColorOperation.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "rendering/vulkan/VulkanColorOperations.h"
 
@@ -167,12 +168,17 @@ TEST(TestVulkanColorOperations, CatalogueLookupMatchesTheReplacedArms)
                                << " dv=" << static_cast<int>(dv)
                                << " hdr10Plus=" << static_cast<int>(hdr10Plus);
                       };
+                      // HDR10 tone mapped to SDR was added after the arms were replaced; it is
+                      // compared against its own contract in DeclaredSetAdmitsSdrToneMap.
+                      const auto operation = ClassifyQualifiedColorOperation(request);
+                      if (operation && operation->kind == Kind::HDR10_TO_SDR)
+                        continue;
                       // The catalogue never admits what the arms refused.
                       if (catalogue)
                         ASSERT_TRUE(legacy) << describe();
                       // Without peak detection the two are identical. With it, the catalogue is
                       // deliberately stricter: the HLG, HDR10+ reference-white and Dolby Vision
-                      // arms ignored the modifier, while the declared set admits no operation
+                      // arms ignored the modifier, while the declared set admits no PQ operation
                       // with peak detection (policy never produces one for this executor).
                       if (!peak)
                         ASSERT_EQ(catalogue, legacy) << describe();
@@ -180,10 +186,10 @@ TEST(TestVulkanColorOperations, CatalogueLookupMatchesTheReplacedArms)
   EXPECT_GT(legacyAdmitted, 0) << "the matrix must exercise admitted shapes";
 }
 
-TEST(TestVulkanColorOperations, DeclaredSetIsPqOnlyWithoutPeakDetection)
+TEST(TestVulkanColorOperations, DeclaredSetAdmitsSdrToneMapAndPeakDetectionOnlyThere)
 {
   const VulkanColorOperationFacts all{true, DolbyVisionProcessingCapability::RESIDUAL_FEL,
-                                      Hdr10PlusCapability::PROCESS};
+                                      Hdr10PlusCapability::PROCESS, true};
   const auto operations = VulkanAdmittedColorOperations(all);
   EXPECT_TRUE(operations.Contains({Kind::HDR10_TO_PQ, false}));
   EXPECT_TRUE(operations.Contains({Kind::HDR10_PLUS_TO_PQ, false}));
@@ -191,12 +197,41 @@ TEST(TestVulkanColorOperations, DeclaredSetIsPqOnlyWithoutPeakDetection)
   EXPECT_TRUE(operations.Contains({Kind::SDR_TO_PQ_REFERENCE_WHITE, false}));
   EXPECT_TRUE(operations.Contains({Kind::DOLBY_VISION_RESHAPE_TO_PQ, false}));
   EXPECT_TRUE(operations.Contains({Kind::DOLBY_VISION_FEL_TO_PQ, false}));
-  EXPECT_FALSE(operations.ContainsKind(Kind::HDR10_TO_SDR))
-      << "no HDR-to-SDR tone-map arm exists on this executor";
-  EXPECT_FALSE(operations.AdmitsPeakDetection());
+  EXPECT_TRUE(operations.Contains({Kind::HDR10_TO_SDR, false}));
+  EXPECT_TRUE(operations.Contains({Kind::HDR10_TO_SDR, true}))
+      << "the SDR output-domain containment holds with peak detection";
+  EXPECT_FALSE(operations.Contains({Kind::HDR10_TO_PQ, true}))
+      << "HDR10 display adaptation runs under pre-PQ containment, without peak detection";
+  for (const auto kind : {Kind::HDR10_COMPATIBLE_BASE_TO_SDR, Kind::HDR10_PLUS_TO_SDR,
+                          Kind::HLG_TO_SDR, Kind::DOLBY_VISION_RESHAPE_TO_SDR,
+                          Kind::DOLBY_VISION_FEL_TO_SDR, Kind::SDR_PROCESSED})
+    EXPECT_FALSE(operations.ContainsKind(kind)) << static_cast<int>(kind);
+
+  auto withoutPeakDetection = all;
+  withoutPeakDetection.peakDetection = false;
+  EXPECT_FALSE(VulkanAdmittedColorOperations(withoutPeakDetection).AdmitsPeakDetection())
+      << "peak detection is admitted only when the GPU runs it";
 
   const auto minimal = VulkanAdmittedColorOperations({});
   EXPECT_FALSE(minimal.ContainsKind(Kind::HDR10_TO_PQ)) << "requires signal containment";
   EXPECT_FALSE(minimal.ContainsKind(Kind::DOLBY_VISION_RESHAPE_TO_PQ));
   EXPECT_FALSE(minimal.ContainsKind(Kind::HDR10_PLUS_TO_PQ));
+  EXPECT_TRUE(minimal.Contains({Kind::HDR10_TO_SDR, false}));
+}
+
+TEST(TestVulkanColorOperations, CapabilitiesDeriveFromTheDeclaredSet)
+{
+  RendererColorCapabilities capabilities;
+  ApplyVulkanColorOperationCapabilities(capabilities, {true, DolbyVisionProcessingCapability::NONE,
+                                                       Hdr10PlusCapability::NONE, true});
+  ASSERT_TRUE(capabilities.qualifiedOperations);
+  EXPECT_EQ(capabilities.toneMapMethods,
+            std::optional{VideoToneMapMethodCapability::REINHARD |
+                          VideoToneMapMethodCapability::HABLE |
+                          VideoToneMapMethodCapability::SPLINE |
+                          VideoToneMapMethodCapability::BT2390});
+  EXPECT_TRUE(capabilities.peakDetection);
+  ApplyVulkanColorOperationCapabilities(capabilities, {true, DolbyVisionProcessingCapability::NONE,
+                                                       Hdr10PlusCapability::NONE, false});
+  EXPECT_FALSE(capabilities.peakDetection);
 }

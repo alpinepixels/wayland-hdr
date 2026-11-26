@@ -26,6 +26,7 @@ constexpr uint32_t HDR10_CONTAINMENT_REQUIRED_STAGES =
 constexpr uint64_t HDR10_CONTAINMENT_HOOK_SIGNATURE = UINT64_C(0x4b4f444948445031);
 constexpr uint32_t PQ_OUTPUT_DOMAIN_REQUIRED_STAGES = PL_HOOK_OUTPUT;
 constexpr uint64_t PQ_OUTPUT_DOMAIN_HOOK_SIGNATURE = UINT64_C(0x4b4f444950514f44);
+constexpr uint64_t SDR_OUTPUT_DOMAIN_HOOK_SIGNATURE = UINT64_C(0x4b4f444953445244);
 constexpr uint32_t SDR_TO_PQ_REFERENCE_WHITE_REQUIRED_STAGES = PL_HOOK_OUTPUT;
 constexpr uint64_t SDR_TO_PQ_REFERENCE_WHITE_HOOK_SIGNATURE = UINT64_C(0x4b4f444953505131);
 static_assert(KODI::VIDEO::HDR10_PQ_COMPONENT_MIN == 0.0 &&
@@ -33,6 +34,8 @@ static_assert(KODI::VIDEO::HDR10_PQ_COMPONENT_MIN == 0.0 &&
               KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS == 10000.0 &&
               KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT == 203.0F,
               "Update the route-scoped HDR10 containment shader with semantic bounds");
+static_assert(KODI::VIDEO::SDR_LINEAR_OUTPUT_DOMAIN_MAXIMUM == 1.0,
+              "Update the SDR output-domain containment shader with the semantic bound");
 
 using ContainmentState = LibplaceboPreparedRenderParams::ContainmentState;
 using ReferenceWhiteState = LibplaceboPreparedRenderParams::ReferenceWhiteState;
@@ -95,6 +98,44 @@ void ResetPqOutputDomainContainment(void* priv)
   auto* const state = static_cast<ContainmentState*>(priv);
   if (state)
     state->appliedStages = 0;
+}
+
+pl_hook_res ApplySdrOutputDomainContainment(void* priv, const pl_hook_params* params)
+{
+  auto* const state = static_cast<ContainmentState*>(priv);
+  if (!state || !state->enabled || !state->sdrOutputDomain || !params || !params->sh ||
+      params->stage != PL_HOOK_OUTPUT || params->repr.sys != PL_COLOR_SYSTEM_RGB ||
+      params->color.primaries != PL_COLOR_PRIM_BT_709 ||
+      params->color.transfer != PL_COLOR_TRC_LINEAR || params->components < 3)
+    return FailedHdr10ContainmentHook();
+
+  // OUTPUT is after libplacebo's tone and gamut mapping. Every tone curve targets SDR white, but
+  // its output is not proven to stay at or below it (Reinhard overshoots by about 0.1%), so
+  // constrain the result to the domain the SDR encoder represents. Non-finite intermediates get
+  // the magenta fault sentinel, never ordinary black or white.
+  constexpr const char* body =
+      "if (any(isnan(color.rgb)) || any(isinf(color.rgb))) {\n"
+      "  color.rgb = vec3(1.0, 0.0, 1.0);\n"
+      "} else {\n"
+      "  color.rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));\n"
+      "}";
+  pl_custom_shader shader{};
+  shader.description = "Kodi qualified linear BT.709 SDR output domain";
+  shader.body = body;
+  shader.input = PL_SHADER_SIG_COLOR;
+  shader.output = PL_SHADER_SIG_COLOR;
+  if (!pl_shader_custom(params->sh, &shader))
+    return FailedHdr10ContainmentHook();
+
+  state->appliedStages |= static_cast<uint32_t>(PL_HOOK_OUTPUT);
+  pl_hook_res result{};
+  result.output = PL_HOOK_SIG_COLOR;
+  result.sh = params->sh;
+  result.repr = params->repr;
+  result.color = params->color;
+  result.components = params->components;
+  result.rect = params->rect;
+  return result;
 }
 
 pl_hook_res ApplyHdr10Containment(void* priv, const pl_hook_params* params)
@@ -239,6 +280,30 @@ bool IsPqLinearCompositionOutput(const KODI::VIDEO::VideoColorRenderRequest& req
          IsVideoColorOutputStateValid(request.desiredOutput);
 }
 
+// A qualified tone map to SDR rendered into the linear BT.709 composition target. Both qualified
+// shapes produce the same output domain: exact execution and a qualified-processing safe fallback.
+bool IsSdrToneMappedLinearCompositionOutput(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  const bool qualifiedProcessing =
+      (request.execution == ColorExecutionDisposition::QUALIFIED &&
+       request.disposition == PolicyDisposition::SUPPORTED &&
+       request.safeFallbackExecution == SafeFallbackExecution::NONE) ||
+      (request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+       request.disposition == PolicyDisposition::SAFE_FALLBACK &&
+       request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING);
+  return qualifiedProcessing && request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+         (request.processing.toneMap == ToneMapMode::HDR_TO_SDR ||
+          request.processing.toneMap == ToneMapMode::HLG_TO_SDR) &&
+         request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
+         request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+         request.desiredOutput.mode == VideoOutputMode::SDR &&
+         request.desiredOutput.renderTarget.mode ==
+             VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT &&
+         IsVideoColorProcessingStateValid(request.processing) &&
+         IsVideoColorOutputStateValid(request.desiredOutput);
+}
+
 bool IsHdr10ContainmentRequestImpl(
     const KODI::VIDEO::VideoColorRenderRequest& request,
     const RendererFieldRealizationIdentity& fieldRealization) noexcept
@@ -313,6 +378,24 @@ uint64_t PqOutputDomainQualificationIdentity()
                                static_cast<uint32_t>(PQ_OUTPUT_DOMAIN_HOOK_SIGNATURE),
                                static_cast<uint32_t>(PQ_OUTPUT_DOMAIN_HOOK_SIGNATURE >> 32),
                                203U, 10000U})
+  {
+    for (unsigned int shift = 0; shift < 32; shift += 8)
+    {
+      hash ^= static_cast<uint8_t>(value >> shift);
+      hash *= UINT64_C(1099511628211);
+    }
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+uint64_t SdrOutputDomainQualificationIdentity()
+{
+  uint64_t hash = UINT64_C(14695981039346656037);
+  for (const uint32_t value : {static_cast<uint32_t>(PL_API_VER),
+                               PQ_OUTPUT_DOMAIN_REQUIRED_STAGES,
+                               static_cast<uint32_t>(SDR_OUTPUT_DOMAIN_HOOK_SIGNATURE),
+                               static_cast<uint32_t>(SDR_OUTPUT_DOMAIN_HOOK_SIGNATURE >> 32),
+                               203U, 1U})
   {
     for (unsigned int shift = 0; shift < 32; shift += 8)
     {
@@ -512,6 +595,13 @@ SamplerFamilyConfigurationFailure(const pl_render_params& params)
         params.hooks[0]->stages == PQ_OUTPUT_DOMAIN_REQUIRED_STAGES &&
         params.hooks[0]->input == PL_HOOK_SIG_COLOR &&
         params.hooks[0]->hook == ApplyPqOutputDomainContainment &&
+        params.hooks[0]->reset == ResetPqOutputDomainContainment &&
+        params.hooks[0]->priv != nullptr) &&
+      !(params.num_hooks == 1 && params.hooks && params.hooks[0] &&
+        params.hooks[0]->signature == SDR_OUTPUT_DOMAIN_HOOK_SIGNATURE &&
+        params.hooks[0]->stages == PQ_OUTPUT_DOMAIN_REQUIRED_STAGES &&
+        params.hooks[0]->input == PL_HOOK_SIG_COLOR &&
+        params.hooks[0]->hook == ApplySdrOutputDomainContainment &&
         params.hooks[0]->reset == ResetPqOutputDomainContainment &&
         params.hooks[0]->priv != nullptr))
     return Failure::HOOKS_ENABLED;
@@ -773,6 +863,24 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
     params.hooks = hookArray.get();
     params.num_hooks = 1;
   }
+  else if (IsSdrToneMappedLinearCompositionOutput(request))
+  {
+    containmentState = std::make_unique<LibplaceboPreparedRenderParams::ContainmentState>();
+    containmentState->enabled = true;
+    containmentState->requiredStages = PQ_OUTPUT_DOMAIN_REQUIRED_STAGES;
+    containmentState->sdrOutputDomain = true;
+    containmentHook = std::make_unique<pl_hook>();
+    containmentHook->stages = static_cast<pl_hook_stage>(PQ_OUTPUT_DOMAIN_REQUIRED_STAGES);
+    containmentHook->input = PL_HOOK_SIG_COLOR;
+    containmentHook->priv = containmentState.get();
+    containmentHook->reset = ResetPqOutputDomainContainment;
+    containmentHook->hook = ApplySdrOutputDomainContainment;
+    containmentHook->signature = SDR_OUTPUT_DOMAIN_HOOK_SIGNATURE;
+    hookArray = std::make_unique<const pl_hook*[]>(1);
+    hookArray[0] = containmentHook.get();
+    params.hooks = hookArray.get();
+    params.num_hooks = 1;
+  }
 
   LibplaceboPreparedRenderParams prepared{
       std::move(colorMap), std::move(peakDetect), std::move(deinterlace),
@@ -815,9 +923,11 @@ LibplaceboPreparedRenderParams::OutputDomainContainmentEvidence() const noexcept
           PQ_OUTPUT_DOMAIN_REQUIRED_STAGES ||
       !m_containmentState->execution.IsValid())
     return {};
-  const double maximum = static_cast<double>(
-      KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
-          static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS)));
+  const bool sdr = m_containmentState->sdrOutputDomain;
+  const double maximum =
+      sdr ? KODI::VIDEO::SDR_LINEAR_OUTPUT_DOMAIN_MAXIMUM
+          : static_cast<double>(KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
+                static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS)));
   return {m_containmentState->execution,
           false,
           true,
@@ -825,7 +935,7 @@ LibplaceboPreparedRenderParams::OutputDomainContainmentEvidence() const noexcept
           0.0,
           0.0,
           maximum,
-          PqOutputDomainQualificationIdentity(),
+          sdr ? SdrOutputDomainQualificationIdentity() : PqOutputDomainQualificationIdentity(),
           true};
 }
 

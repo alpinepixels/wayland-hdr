@@ -26,12 +26,14 @@ KODI::VIDEO::QualifiedColorOperationSet VulkanAdmittedColorOperations(
     operations.Add(Kind::DOLBY_VISION_RESHAPE_TO_PQ);
   if (facts.dolbyVision == DolbyVisionProcessingCapability::RESIDUAL_FEL)
     operations.Add(Kind::DOLBY_VISION_FEL_TO_PQ);
+  operations.Add(Kind::HDR10_TO_SDR);
+  if (facts.peakDetection)
+    operations.Add(Kind::HDR10_TO_SDR, true);
   return operations;
 }
 
 void ApplyVulkanColorOperationCapabilities(KODI::VIDEO::RendererColorCapabilities& capabilities,
-                                           const VulkanColorOperationFacts& facts,
-                                           bool gpuExecutesPeakDetection)
+                                           const VulkanColorOperationFacts& facts)
 {
   using namespace KODI::VIDEO;
   const auto operations = VulkanAdmittedColorOperations(facts);
@@ -41,8 +43,8 @@ void ApplyVulkanColorOperationCapabilities(KODI::VIDEO::RendererColorCapabilitie
           ? VideoToneMapMethodCapability::REINHARD | VideoToneMapMethodCapability::HABLE |
                 VideoToneMapMethodCapability::SPLINE | VideoToneMapMethodCapability::BT2390
           : VideoToneMapMethodCapability::NONE;
-  // An admitted operation must include peak detection and the GPU must run it.
-  capabilities.peakDetection = operations.AdmitsPeakDetection() && gpuExecutesPeakDetection;
+  // Only an operation the GPU runs with peak detection is in the set.
+  capabilities.peakDetection = operations.AdmitsPeakDetection();
 }
 
 VulkanColorOperationAdmission AdmitVulkanColorOperation(

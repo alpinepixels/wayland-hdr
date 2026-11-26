@@ -48,6 +48,9 @@ enum class LinearSignalEnvelopePolicyKind
   // operation is identified by the reconstruction evidence; see the proof at
   // the SDR-direct scan gate in ResolveVideoSignalEnvelopePolicy.
   SDR_DIRECT_YUV_BOB_LINE_AVERAGE,
+  // A qualified tone map to SDR whose final linear BT.709 output is contained to [0, SDR white]
+  // by the producer's OUTPUT-stage containment, for any curve and with or without peak detection.
+  LIBPLACEBO_SDR_OUTPUT_DOMAIN_CONTAINED,
 };
 
 struct LinearSignalEnvelopePolicyIdentity
@@ -973,6 +976,150 @@ ResolveLibplaceboPqOutputDomainSignalEnvelopePolicy(
   return decision;
 }
 
+// A qualified tone map to SDR rendered into the linear BT.709 composition target. Like the PQ
+// output-domain route, this qualifies only the final output domain: the producer's OUTPUT-stage
+// containment bounds it to [0, SDR white] whatever the tone curve or peak detection did, so no
+// source interval is reconstructed.
+[[nodiscard]] inline bool IsSdrToneMappedOutputDomainRoute(
+    const VideoColorRenderRequest& request) noexcept
+{
+  return request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+         (request.processing.toneMap == ToneMapMode::HDR_TO_SDR ||
+          request.processing.toneMap == ToneMapMode::HLG_TO_SDR) &&
+         request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
+         request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+         request.desiredOutput.mode == VideoOutputMode::SDR &&
+         request.desiredOutput.renderTarget.mode ==
+             VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+}
+
+[[nodiscard]] inline VideoSignalEnvelopePolicyDecision
+ResolveLibplaceboSdrOutputDomainSignalEnvelopePolicy(
+    const VideoSourceColorState& source,
+    const VideoColorRenderRequest& request,
+    const VideoSignalContainmentQualification& outputContainment,
+    uint64_t producerOperationGeneration,
+    uint64_t targetGeneration,
+    VideoSignalEnvelopePolicyDecision decision)
+{
+  const auto unknown = [&decision](VideoSignalEnvelopeQualificationFailure failure) {
+    decision.diagnostics.failure = failure;
+    return decision;
+  };
+  auto& diagnostics = decision.diagnostics;
+  const auto& processing = request.processing;
+
+  diagnostics.routeEligibilityEvaluated = true;
+  diagnostics.routeAuthorizedProcessingOperation =
+      ((request.execution == ColorExecutionDisposition::QUALIFIED &&
+        request.disposition == PolicyDisposition::SUPPORTED &&
+        request.safeFallbackExecution == SafeFallbackExecution::NONE) ||
+       (request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+        request.disposition == PolicyDisposition::SAFE_FALLBACK &&
+        request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING)) &&
+      IsSdrToneMappedOutputDomainRoute(request) && IsVideoColorProcessingStateValid(processing);
+  diagnostics.routeRequiredDynamicMetadataValid =
+      processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
+      (source.dolbyVision ? source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata()
+                          : source.HasUsableDynamicMetadata());
+  diagnostics.routeRequiredReshapeValid =
+      (processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE ||
+       processing.dolbyVisionReshape == DolbyVisionReshapeMode::OPTIONAL_SKIP) ||
+      (source.dolbyVision && source.dolbyVisionReshape.IsComplete());
+  diagnostics.routeNoMandatoryResidual =
+      !source.dolbyVision ||
+      source.dolbyVision->residualRequirement != DolbyVisionResidualRequirement::REQUIRED;
+  diagnostics.routeProcessingPathColorProcessor =
+      processing.path == ProcessingPath::COLOR_PROCESSOR;
+  diagnostics.routeEligible = diagnostics.routeAuthorizedProcessingOperation &&
+                              diagnostics.routeRequiredDynamicMetadataValid &&
+                              diagnostics.routeRequiredReshapeValid &&
+                              diagnostics.routeNoMandatoryResidual &&
+                              diagnostics.routeProcessingPathColorProcessor;
+  if (!diagnostics.routeEligible)
+    return unknown(VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
+
+  diagnostics.targetDomainGateEvaluated = true;
+  diagnostics.targetOutputContractEvaluated = true;
+  diagnostics.targetOutputContractValid = IsVideoColorOutputStateValid(request.desiredOutput);
+  if (!diagnostics.targetOutputContractValid)
+    return unknown(VideoSignalEnvelopeQualificationFailure::TARGET_DOMAIN_INVALID);
+
+  diagnostics.targetEnvironmentPresenceEvaluated = true;
+  diagnostics.targetEnvironmentPresent = request.outputEnvironment.has_value();
+  if (!diagnostics.targetEnvironmentPresent)
+    return unknown(VideoSignalEnvelopeQualificationFailure::TARGET_DOMAIN_INVALID);
+  const auto& environment = *request.outputEnvironment;
+  diagnostics.targetEnvironmentFactsEvaluated = true;
+  diagnostics.targetEnvironmentHasAuthoritativeFacts = environment.HasAuthoritativeGuiFacts();
+  if (!diagnostics.targetEnvironmentHasAuthoritativeFacts)
+    return unknown(VideoSignalEnvelopeQualificationFailure::TARGET_DOMAIN_INVALID);
+  diagnostics.targetEnvironmentCurrentEvaluated = true;
+  diagnostics.targetEnvironmentDisplayGenerationMatches =
+      environment.displayGeneration == request.displayGeneration;
+  diagnostics.targetEnvironmentSettingsGenerationValid =
+      environment.settingsGeneration == request.settingsGeneration;
+  diagnostics.targetEnvironmentCurrent = diagnostics.targetEnvironmentDisplayGenerationMatches &&
+                                         diagnostics.targetEnvironmentSettingsGenerationValid &&
+                                         environment.IsValidForDisplay(request.displayGeneration);
+  if (!diagnostics.targetEnvironmentCurrent)
+    return unknown(VideoSignalEnvelopeQualificationFailure::GENERATION_MISMATCH);
+  diagnostics.targetDomainQualified = true;
+
+  diagnostics.outputDomainContainmentEvaluated = true;
+  diagnostics.containmentExecutionIdentityEvaluated = true;
+  diagnostics.outputDomainContainmentIdentityMatches =
+      outputContainment.execution.presentation == request.identity &&
+      outputContainment.execution.targetGeneration == targetGeneration &&
+      targetGeneration != 0 && producerOperationGeneration != 0 &&
+      outputContainment.execution.operationGeneration == producerOperationGeneration;
+  diagnostics.containmentExecutionIdentityMatches =
+      diagnostics.outputDomainContainmentIdentityMatches;
+  diagnostics.outputDomainContainmentRangeValid =
+      outputContainment.linearTargetMinimum == 0.0 &&
+      outputContainment.linearTargetMaximum == SDR_LINEAR_OUTPUT_DOMAIN_MAXIMUM &&
+      outputContainment.IsOutputDomainQualified();
+  diagnostics.containmentLinearTargetApplied = outputContainment.linearTargetContainmentApplied;
+  diagnostics.containmentValid = diagnostics.outputDomainContainmentRangeValid &&
+                                 diagnostics.outputDomainContainmentIdentityMatches;
+  if (!diagnostics.containmentValid)
+    return unknown(VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED);
+
+  diagnostics.linearTarget = {outputContainment.linearTargetMinimum,
+                              outputContainment.linearTargetMaximum};
+  diagnostics.finalIntervalEvaluated = true;
+  diagnostics.finalIntervalValid = true;
+
+  uint64_t operationIdentity = CombineEnvelopeExecutionIdentities(
+      static_cast<uint64_t>(processing.toneMap),
+      CombineEnvelopeExecutionIdentities(
+          static_cast<uint64_t>(processing.dolbyVisionReshape),
+          CombineEnvelopeExecutionIdentities(
+              static_cast<uint64_t>(processing.dynamicMetadata),
+              CombineEnvelopeExecutionIdentities(
+                  static_cast<uint64_t>(processing.colorMap.toneMapMethod),
+                  CombineEnvelopeExecutionIdentities(
+                      std::bit_cast<uint64_t>(processing.colorMap.toneMapParameter),
+                      static_cast<uint64_t>(processing.colorMap.peakDetection))))));
+  operationIdentity = CombineEnvelopeExecutionIdentities(
+      operationIdentity, CombineEnvelopeExecutionIdentities(request.rendererGeneration,
+                                                            request.rendererExecutionGeneration));
+  decision.envelope = LinearSignalEnvelope::Proven(
+      GuiCompositionColorDomain{GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                GuiColorTransfer::LINEAR, GuiColorDomainQualification::QUALIFIED},
+      0.0F, static_cast<float>(SDR_LINEAR_OUTPUT_DOMAIN_MAXIMUM),
+      HdrLinearWorkingScale::NITS_PER_UNIT,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT, targetGeneration);
+  decision.identity = {LinearSignalEnvelopePolicyKind::LIBPLACEBO_SDR_OUTPUT_DOMAIN_CONTAINED,
+                       request.settingsGeneration,
+                       CombineEnvelopeExecutionIdentities(
+                           outputContainment.qualificationIdentity,
+                           CombineEnvelopeExecutionIdentities(operationIdentity,
+                                                              request.displayGeneration))};
+  diagnostics.failure = VideoSignalEnvelopeQualificationFailure::NONE;
+  return decision;
+}
+
 // A P8.1 HDR10-compatible base is still represented by its original Dolby Vision source state.
 // The direct frame builder deliberately leaves pl_frame.repr.dovi null when OPTIONAL_SKIP is
 // selected; only the base's BT.2020/PQ signal is converted to the renderer's linear composition
@@ -1202,6 +1349,10 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   if (!decision.diagnostics.requestIdentityMatch)
     return unknown(VideoSignalEnvelopeQualificationFailure::SOURCE_MISMATCH);
 
+  if (IsSdrToneMappedOutputDomainRoute(request))
+    return ResolveLibplaceboSdrOutputDomainSignalEnvelopePolicy(
+        source, request, outputDomainContainment, producerOperationGeneration, targetGeneration,
+        std::move(decision));
   if (source.classification == VideoSourceClassification::HDR10)
     return ResolveHdr10SignalEnvelopePolicy(source, request, reconstruction, containment,
                                             producerOperationGeneration, targetWidth, targetHeight,

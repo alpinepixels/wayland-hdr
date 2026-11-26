@@ -1004,11 +1004,14 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(rendererCapabilities.renderTargetMode,
             KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT);
   EXPECT_TRUE(rendererCapabilities.pqToneMapping);
-  // Derived from the executor's declared operations: it has no HDR-to-SDR tone-map operation.
+  // Derived from the executor's declared operations: HDR10 tone mapped to SDR runs every curve,
+  // and peak detection exactly when this graph's GPU runs it.
   EXPECT_EQ(rendererCapabilities.toneMapMethods,
-            std::optional<KODI::VIDEO::VideoToneMapMethodCapability>{
-                KODI::VIDEO::VideoToneMapMethodCapability::NONE});
-  EXPECT_FALSE(rendererCapabilities.peakDetection);
+            std::optional{KODI::VIDEO::VideoToneMapMethodCapability::REINHARD |
+                          KODI::VIDEO::VideoToneMapMethodCapability::HABLE |
+                          KODI::VIDEO::VideoToneMapMethodCapability::SPLINE |
+                          KODI::VIDEO::VideoToneMapMethodCapability::BT2390});
+  EXPECT_EQ(rendererCapabilities.peakDetection, bundle.VideoGraph()->SupportsPeakDetection());
 
   ASSERT_TRUE(bundle.OutputEnvironment());
   KODI::VIDEO::DisplayColorCapabilities displayCapabilities;

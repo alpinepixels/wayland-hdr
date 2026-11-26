@@ -20,14 +20,17 @@ struct VulkanColorOperationFacts
   KODI::VIDEO::DolbyVisionProcessingCapability dolbyVision{
       KODI::VIDEO::DolbyVisionProcessingCapability::NONE};
   KODI::VIDEO::Hdr10PlusCapability hdr10Plus{KODI::VIDEO::Hdr10PlusCapability::NONE};
+  //! The graph's GPU runs libplacebo peak detection.
+  bool peakDetection{false};
 };
 
 /*!
  * \brief The catalogue operations the Vulkan executor admits: the single owner of what it runs.
  *
- * Every operation targets PQ. This executor has no SDR-output colour operation, so no HDR-to-SDR
- * tone map, and peak detection is never part of an admitted operation: HDR10 display adaptation
- * runs under the graph's own HDR10 signal containment instead.
+ * The PQ operations, and HDR10 tone mapped to SDR. The SDR tone map's output is contained to
+ * [0, SDR white] by the producer's OUTPUT-stage containment, which holds for every curve and with
+ * peak detection, so peak detection is admitted there when the GPU runs it. HDR10 display
+ * adaptation to PQ runs under the graph's own HDR10 signal containment, without peak detection.
  */
 [[nodiscard]] KODI::VIDEO::QualifiedColorOperationSet VulkanAdmittedColorOperations(
     const VulkanColorOperationFacts& facts);
@@ -39,8 +42,7 @@ struct VulkanColorOperationFacts
  * policy/executor guard test, so both see exactly what production advertises.
  */
 void ApplyVulkanColorOperationCapabilities(KODI::VIDEO::RendererColorCapabilities& capabilities,
-                                           const VulkanColorOperationFacts& facts,
-                                           bool gpuExecutesPeakDetection);
+                                           const VulkanColorOperationFacts& facts);
 
 enum class VulkanColorOperationAdmission
 {

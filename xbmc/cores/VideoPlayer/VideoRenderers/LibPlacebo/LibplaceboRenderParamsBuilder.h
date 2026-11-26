@@ -74,6 +74,8 @@ public:
     uint32_t requiredStages{};
     uint32_t appliedStages{};
     KODI::VIDEO::VideoSignalContainmentQualification::ExecutionIdentity execution;
+    // The OUTPUT-stage containment targets the linear BT.709 SDR domain rather than PQ.
+    bool sdrOutputDomain{};
   };
   struct ReferenceWhiteState
   {

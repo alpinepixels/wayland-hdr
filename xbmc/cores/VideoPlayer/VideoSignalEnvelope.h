@@ -24,6 +24,9 @@ namespace KODI::VIDEO
 inline constexpr double HDR10_PQ_COMPONENT_MIN = 0.0;
 inline constexpr double HDR10_PQ_COMPONENT_MAX = 1.0;
 inline constexpr double HDR10_PQ_OUTPUT_MAX_NITS = 10000.0;
+// A tone-mapped SDR output is contained to [0, SDR white] in the linear BT.709 composition
+// domain, where SDR white is 1.0 working unit (203 nits).
+inline constexpr double SDR_LINEAR_OUTPUT_DOMAIN_MAXIMUM = 1.0;
 
 [[nodiscard]] constexpr double ContainHdr10PqComponent(double component) noexcept
 {

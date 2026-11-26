@@ -44,7 +44,8 @@ namespace
 VulkanColorOperationFacts ColorOperationFacts(const VulkanRuntimeVideoGraph& graph)
 {
   return {graph.SupportsHdr10SignalContainment(), graph.DolbyVisionCapability(),
-          KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability()};
+          KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability(),
+          graph.SupportsPeakDetection()};
 }
 
 constexpr std::string_view RENDERER_ID{"vulkan-native"};
@@ -603,6 +604,8 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
                         ? "SDR_TO_PQ_REFERENCE_WHITE_ROUTE_UNSUPPORTED"
                     : request.source.classification == VideoSourceClassification::HLG
                         ? "HLG_PQ_ROUTE_UNSUPPORTED"
+                    : request.desiredOutput.encoding == OutputEncoding::SDR_BT709
+                        ? "SDR_TONE_MAP_ROUTE_UNSUPPORTED"
                         : "HDR10_PQ_ROUTE_UNSUPPORTED");
   }
 
@@ -1089,8 +1092,7 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
   // The declared operation set and everything derived from it (tone-map methods, peak detection):
   // advertising either without an admitting operation makes policy request work
   // AdmitQualifiedExecution() refuses.
-  ApplyVulkanColorOperationCapabilities(capabilities, ColorOperationFacts(*graph),
-                                        graph->SupportsPeakDetection());
+  ApplyVulkanColorOperationCapabilities(capabilities, ColorOperationFacts(*graph));
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
   capabilities.dolbyVision = graph->DolbyVisionCapability();
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
