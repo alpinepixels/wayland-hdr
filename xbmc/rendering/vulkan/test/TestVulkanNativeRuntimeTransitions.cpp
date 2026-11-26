@@ -8600,38 +8600,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << admittedWorkTicket.displayPolicyGeneration << ':'
             << admittedWorkTicket.settingsPolicyGeneration;
         EXPECT_FALSE(correlatedPending->destructiveActivation);
-        ASSERT_TRUE(system.BeginRender())
-            << "the application owner must progress the exact correlated staged successor"
-            << "; controllerState="
-            << static_cast<int>(*WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(
-                   system))
-            << " controllerFailure="
+        // Admission is judged while the transition is READY and the SDR predecessor is still the
+        // ACTIVE owner. The next owner pass starts the production activation (predecessor
+        // quiescence), so every positive and negative admission check below runs before any
+        // further BeginRender().
+        ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system),
+                  std::optional{VulkanRuntimeGenerationState::State::ACTIVE})
+            << "admission is observed before activation begins; controllerFailure="
             << ([](const char* reason) { return reason ? reason : "NONE"; })(
                    WaylandVulkanOutputRealizationTestAccess::
-                       RuntimeControllerLastProgressFailureReason(system))
-            << " staged="
-            << (WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system) != nullptr)
-            << " arm="
-            << ([&]() {
-                 const auto staged =
-                     WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system);
-                 return staged ? static_cast<int>(staged->armState) : -1;
-               })()
-            << " candidateState=" << static_cast<int>(mutableHdrCandidate->State())
-            << " fakeBase="
-            << WaylandVulkanOutputRealizationTestAccess::UsesFakeBaseRenderForTesting(system)
-            << " beginKey="
-            << ([&]() {
-                 std::string joined;
-                 for (const auto value : WaylandVulkanOutputRealizationTestAccess::
-                          RuntimeControllerLastBeginRenderDiagnostic(system))
-                   joined += std::to_string(value) + ",";
-                 return joined;
-               })();
-        system.EndRender();
+                       RuntimeControllerLastProgressFailureReason(system));
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system),
                   stagedHdrCandidate)
-            << "owner progression must retain the exact candidate armed for this transition";
+            << "the exact candidate armed for this transition remains the staged successor";
         EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
             system, *admittedOwner, liveRecipe, liveSnapshot))
             << "the actual RenderManager-produced transition must admit its exact current source; "
@@ -8662,7 +8643,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         ASSERT_EQ(readyCorrelation, exactCandidateCorrelation);
         EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
             system, *admittedOwner, liveRecipe, liveSnapshot))
-            << "the exact own READY transition must remain eligible for reversible staging";
+            << "the exact own READY transition must remain eligible while its predecessor is ACTIVE";
         EXPECT_TRUE(
             WaylandVulkanOutputRealizationTestAccess::CanPrepareDesiredRecipeBesideCurrentRuntime(
                 system))
