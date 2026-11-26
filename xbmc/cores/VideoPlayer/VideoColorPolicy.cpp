@@ -189,6 +189,20 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   {
     result.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
   }
+  // The same per-scene source measurement drives an explicit HDR10-to-SDR tone map: the curve
+  // then follows each scene's measured peak instead of the static mastering metadata. Same
+  // source safety as the PQ route - plain HDR10, no Dolby Vision reshaping, no dynamic metadata.
+  if (qualifiedExecution && output == OutputEncoding::SDR_BT709 &&
+      source.classification == VideoSourceClassification::HDR10 &&
+      PeakDetectionRequested(settings) && renderer.peakDetection && renderer.pqToneMapping &&
+      processing.path == ProcessingPath::COLOR_PROCESSOR &&
+      processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+      processing.toneMap == ToneMapMode::HDR_TO_SDR &&
+      processing.dynamicMetadata == DynamicMetadataMode::NONE &&
+      result.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP)
+  {
+    result.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
+  }
   // Scaler presets are sample reconstruction, granted on any route the
   // renderer executes itself (not on opaque native-platform presentation).
   if (renderer.scalerPresets && result.processing.path != ProcessingPath::NATIVE_PLATFORM &&
@@ -699,14 +713,19 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
       processing.fallback = {};
     const PolicyDisposition mappedDisposition =
         disposition == PolicyDisposition::SUPPORTED ? PolicyDisposition::SUPPORTED : disposition;
-    return withToneMapEvidence(Result(source, renderer, display, settings, mappedDisposition,
-                  mappedDisposition == PolicyDisposition::SAFE_FALLBACK
-                      ? ColorExecutionDisposition::SAFE_FALLBACK
-                      : ColorExecutionDisposition::QUALIFIED,
-                  mappedDisposition == PolicyDisposition::SAFE_FALLBACK
-                      ? SafeFallbackExecution::QUALIFIED_PROCESSING
-                      : SafeFallbackExecution::NONE,
-                  reason, processing, OutputEncoding::SDR_BT709));
+    auto result = Result(source, renderer, display, settings, mappedDisposition,
+                         mappedDisposition == PolicyDisposition::SAFE_FALLBACK
+                             ? ColorExecutionDisposition::SAFE_FALLBACK
+                             : ColorExecutionDisposition::QUALIFIED,
+                         mappedDisposition == PolicyDisposition::SAFE_FALLBACK
+                             ? SafeFallbackExecution::QUALIFIED_PROCESSING
+                             : SafeFallbackExecution::NONE,
+                         reason, processing, OutputEncoding::SDR_BT709);
+    // HDR10 tone mapped to SDR can measure scene peaks like the PQ route.
+    result.peakDetectionEligible =
+        !source.HasUsableDynamicMetadata() &&
+        CanOfferHdr10PeakDetection(source, renderer, settings, scanMode);
+    return withToneMapEvidence(std::move(result));
   }
 
   const PolicyReason failureReason = WantsSdr(display, settings)

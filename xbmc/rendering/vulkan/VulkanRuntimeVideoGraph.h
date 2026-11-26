@@ -5,6 +5,7 @@
 #include "VulkanRuntimeFoundation.h"
 #include "VulkanRuntimeVideoGraphProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboPeakDetectionCapability.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboResourcePreparationOwner.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
 #if defined(HAVE_LIBVA)
@@ -312,6 +313,8 @@ public:
   {
     return m_supportsHdr10SignalContainment;
   }
+  // The producer's libplacebo GPU can run the immediate peak-detection histogram path.
+  [[nodiscard]] bool SupportsPeakDetection() const noexcept { return m_supportsPeakDetection; }
   [[nodiscard]] KODI::VIDEO::DolbyVisionProcessingCapability DolbyVisionCapability() const noexcept
   {
     return m_dolbyVisionCapability;
@@ -574,6 +577,9 @@ private:
   {
     m_supportsFieldAwareExecution = m_producer && m_producer->SupportsFieldAwareExecution();
     m_supportsHdr10SignalContainment = m_producer && m_producer->SupportsHdr10SignalContainment();
+    m_supportsPeakDetection =
+        m_producer && KODI::VIDEO::LIBPLACEBO::CanExecuteLibplaceboPeakDetection(
+                          m_producer->Backend().Snapshot().gpu);
     m_dolbyVisionCapability = m_producer
                                   ? m_producer->DolbyVisionCapability()
                                   : KODI::VIDEO::DolbyVisionProcessingCapability::NONE;
@@ -595,6 +601,7 @@ private:
   std::unique_ptr<VulkanLibplaceboProducerBundle> m_producer;
   bool m_supportsFieldAwareExecution{};
   bool m_supportsHdr10SignalContainment{};
+  bool m_supportsPeakDetection{};
   KODI::VIDEO::DolbyVisionProcessingCapability m_dolbyVisionCapability{
       KODI::VIDEO::DolbyVisionProcessingCapability::NONE};
   uint32_t m_presentationBufferCapacity{};

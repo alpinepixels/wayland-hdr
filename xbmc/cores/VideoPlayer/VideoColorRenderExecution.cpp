@@ -152,17 +152,29 @@ bool IsVideoColorPeakDetectionQualified(const VideoColorRenderRequest& request)
   if (request.processing.colorMap.peakDetection != VideoPeakDetectionMode::ENABLED)
     return false;
 
-  return request.source.classification == VideoSourceClassification::HDR10 &&
-         request.disposition == PolicyDisposition::SUPPORTED &&
-         request.execution == ColorExecutionDisposition::QUALIFIED &&
-         request.safeFallbackExecution == SafeFallbackExecution::NONE &&
-         request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
-         request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
-         request.processing.toneMap == ToneMapMode::NONE &&
-         request.processing.dynamicMetadata == DynamicMetadataMode::NONE &&
-         request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
-         request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
-         request.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+  const bool plainHdr10Processing =
+      request.source.classification == VideoSourceClassification::HDR10 &&
+      request.disposition == PolicyDisposition::SUPPORTED &&
+      request.execution == ColorExecutionDisposition::QUALIFIED &&
+      request.safeFallbackExecution == SafeFallbackExecution::NONE &&
+      request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+      request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE &&
+      request.processing.dynamicMetadata == DynamicMetadataMode::NONE;
+  if (!plainHdr10Processing)
+    return false;
+  // PQ output adapted to the display peak.
+  const bool pqDisplayAdaptation =
+      request.processing.toneMap == ToneMapMode::NONE &&
+      request.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+      request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      request.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+  // An explicit HDR10-to-SDR tone map.
+  const bool sdrToneMap =
+      request.processing.toneMap == ToneMapMode::HDR_TO_SDR &&
+      request.processing.colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
+      request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+      request.desiredOutput.mode == VideoOutputMode::SDR;
+  return pqDisplayAdaptation || sdrToneMap;
 }
 
 bool IsSdrToPqReferenceWhiteProcessingQualified(const VideoColorRenderRequest& request)

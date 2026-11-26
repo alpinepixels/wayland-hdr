@@ -1140,6 +1140,11 @@ KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities
                                           KODI::VIDEO::VideoToneMapMethodCapability::BT2390
                                     : KODI::VIDEO::VideoToneMapMethodCapability::NONE;
   capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
+  // Deliberately false, whatever the GPU can do: AdmitQualifiedExecution() admits HDR10-to-PQ only
+  // with HDR10 signal containment and peak detection disabled, and has no HDR10-to-SDR tone-map
+  // arm. Advertising it makes policy request work this executor rejects. Enable it only together
+  // with an admitting arm. graph->SupportsPeakDetection() records the GPU fact for that day.
+  capabilities.peakDetection = false;
   capabilities.dolbyVision = graph->DolbyVisionCapability();
   capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
   // Every Vulkan video execution goes through the libplacebo params builder,

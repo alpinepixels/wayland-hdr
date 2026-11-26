@@ -924,6 +924,45 @@ TEST(TestVideoColorPolicy, ReinhardUsesLibplaceboContractAndRejectsLegacyOne)
   }
 }
 
+TEST(TestVideoColorPolicy, PeakDetectionDrivesTheHdr10ToSdrToneMap)
+{
+  auto settings = Settings();
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  settings.toneMapMethod = VideoToneMapMethod::HABLE;
+  settings.toneMapParameter = 1.0F;
+
+  settings.peakDetectionPreference = VideoPeakDetectionPreference::AUTO;
+  const auto enabled =
+      Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
+  ASSERT_EQ(enabled.execution, ColorExecutionDisposition::QUALIFIED);
+  ASSERT_EQ(enabled.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+  ASSERT_EQ(enabled.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);
+  EXPECT_TRUE(enabled.peakDetectionEligible);
+  EXPECT_EQ(enabled.processing.colorMap.peakDetection, VideoPeakDetectionMode::ENABLED);
+  EXPECT_EQ(enabled.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+
+  settings.peakDetectionPreference = VideoPeakDetectionPreference::OFF;
+  const auto disabled =
+      Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), settings);
+  EXPECT_TRUE(disabled.peakDetectionEligible) << "eligible, but the user turned it off";
+  EXPECT_EQ(disabled.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+
+  // A renderer that cannot measure peaks is never asked to.
+  settings.peakDetectionPreference = VideoPeakDetectionPreference::ON;
+  auto renderer = Renderer();
+  renderer.peakDetection = false;
+  const auto incapable =
+      Resolve(Source(VideoSourceClassification::HDR10), renderer, HdrDisplay(), settings);
+  EXPECT_FALSE(incapable.peakDetectionEligible);
+  EXPECT_EQ(incapable.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+
+  // Dynamic metadata keeps its own authority on the SDR route too.
+  const auto hdr10Plus = Resolve(Source(VideoSourceClassification::HDR10_PLUS), Renderer(),
+                                 HdrDisplay(), settings);
+  EXPECT_FALSE(hdr10Plus.peakDetectionEligible);
+  EXPECT_EQ(hdr10Plus.processing.colorMap.peakDetection, VideoPeakDetectionMode::DISABLED);
+}
+
 TEST(TestVideoColorPolicy, PeakDetectionIsQualifiedOnlyForPlainHdr10PqProcessing)
 {
   EXPECT_EQ(VideoColorPolicySettings{}.peakDetectionPreference,

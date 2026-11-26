@@ -635,6 +635,33 @@ TEST_F(LibplaceboStaticColorExecutionTest, QualifiedParamsMapOnlyFaithfulStaticP
   EXPECT_NE(builder.Build(bt2390).status, LibplaceboRenderParamsBuildStatus::SUCCESS);
 }
 
+TEST_F(LibplaceboStaticColorExecutionTest, PeakDetectionExecutesOnTheHdr10ToSdrToneMap)
+{
+  auto request = Request();
+  request.source.classification = VideoSourceClassification::HDR10;
+  request.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::SPLINE;
+  request.processing.colorMap.toneMapParameter = 1.0;
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
+  ASSERT_TRUE(IsVideoColorPeakDetectionQualified(request));
+
+  CLibplaceboRenderParamsBuilder builder;
+  auto prepared = builder.Build(request);
+  ASSERT_TRUE(prepared.IsSuccess());
+  EXPECT_NE(prepared.prepared->Params().peak_detect_params, nullptr);
+
+  // Peak detection never rides along a tone map that is not HDR10-to-SDR.
+  auto noToneMap = request;
+  noToneMap.processing.toneMap = ToneMapMode::NONE;
+  noToneMap.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  noToneMap.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  EXPECT_FALSE(IsVideoColorPeakDetectionQualified(noToneMap));
+  auto sdrSource = request;
+  sdrSource.source.classification = VideoSourceClassification::SDR;
+  EXPECT_FALSE(IsVideoColorPeakDetectionQualified(sdrSource));
+}
+
 TEST_F(LibplaceboStaticColorExecutionTest, DebandIsGrainFreeAndKeepsTheSamplerFamilyQualified)
 {
   CLibplaceboRenderParamsBuilder builder;

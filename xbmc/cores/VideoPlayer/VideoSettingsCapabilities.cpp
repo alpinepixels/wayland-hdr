@@ -240,7 +240,12 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
     {
       const bool hdr10Output =
           presentation.colorPolicy.desiredOutput.mode == VideoOutputMode::HDR_PQ;
-      const bool peakRelevant = hdr10Output && HasCurrentPolicy(presentation);
+      // Scene peak measurement also drives the curve of an HDR10-to-SDR tone map.
+      const bool sdrToneMappedOutput =
+          presentation.colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
+          presentation.colorPolicy.processing.toneMap == ToneMapMode::HDR_TO_SDR;
+      const bool peakRelevant =
+          (hdr10Output || sdrToneMappedOutput) && HasCurrentPolicy(presentation);
       if (!peakRelevant)
         result.peakDetection = Unavailable(VideoSettingApplicabilityReason::RENDERER_UNSUPPORTED);
       else if (!presentation.rendererCapabilities.colorCapabilities->peakDetection ||
