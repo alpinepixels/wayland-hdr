@@ -117,6 +117,11 @@ protected:
   virtual void Scroll(int amount);
   virtual bool MoveDown(bool wrapAround);
   virtual bool MoveUp(bool wrapAround);
+  // Advance held directional navigation using the supplied frame clock.
+  unsigned int AdvanceHeldNavigation(int actionId,
+                                     unsigned int holdTime,
+                                     unsigned int frameTime,
+                                     unsigned int& frameDuration);
   virtual bool GetOffsetRange(int &minOffset, int &maxOffset) const;
   virtual void ValidateOffset();
   virtual int  CorrectOffset(int offset, int cursor) const;
@@ -265,6 +270,7 @@ protected:
 
 private:
   bool OnContextMenu();
+  void ResetHeldNavigation();
 
   int m_cursor;
   int m_offset;
@@ -281,6 +287,8 @@ private:
   CStopWatch m_matchTimer;
   std::string m_match;
   float m_scrollItemsPerFrame;
+  int m_heldNavigationAction = 0;
+  unsigned int m_lastNavigationHoldTime = 0;
   static const int letter_match_timeout = 1000;
 
   bool m_gestureActive = false;

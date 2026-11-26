@@ -127,7 +127,7 @@ CGUIBaseContainer::CGUIBaseContainer(const CGUIBaseContainer& other)
     m_unfocusActions(other.m_unfocusActions),
     m_matchTimer(other.m_matchTimer),
     m_match(other.m_match),
-    m_scrollItemsPerFrame(other.m_scrollItemsPerFrame),
+    m_scrollItemsPerFrame(0.0f),
     m_gestureActive(other.m_gestureActive),
     m_waitForScrollEnd(other.m_waitForScrollEnd),
     m_lastScrollValue(other.m_lastScrollValue)
@@ -405,10 +405,66 @@ void CGUIBaseContainer::RenderItem(float posX, float posY, CGUIListItem *item, b
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
 }
 
+void CGUIBaseContainer::ResetHeldNavigation()
+{
+  m_heldNavigationAction = 0;
+  m_lastNavigationHoldTime = 0;
+  m_scrollItemsPerFrame = 0.0f;
+}
+
+unsigned int CGUIBaseContainer::AdvanceHeldNavigation(int actionId,
+                                                      unsigned int holdTime,
+                                                      unsigned int frameTime,
+                                                      unsigned int& frameDuration)
+{
+  const bool firstRepeat = m_heldNavigationAction != actionId ||
+                           holdTime < m_lastNavigationHoldTime;
+  if (firstRepeat)
+    ResetHeldNavigation();
+
+  m_heldNavigationAction = actionId;
+  m_lastNavigationHoldTime = holdTime;
+
+  const float speed = std::min(1.0f, static_cast<float>(holdTime - HOLD_TIME_START) /
+                                        (HOLD_TIME_END - HOLD_TIME_START));
+  frameDuration = std::min(frameTime - m_lastHoldTime, 50u);
+  // Preserve the existing sustained acceleration and elapsed-time cap.
+  const float maxSpeed = std::max(frameDuration * 0.001f * 30,
+                                  frameDuration * 0.001f * GetRows() / 7);
+  const float minSpeed = frameDuration * 0.001f * 10;
+  m_scrollItemsPerFrame += std::max(minSpeed, speed * maxSpeed);
+  m_lastHoldTime = frameTime;
+
+  const auto move = [&]() {
+    if (actionId == ACTION_MOVE_LEFT || actionId == ACTION_MOVE_UP)
+      MoveUp(false);
+    else
+      MoveDown(false);
+  };
+
+  // Never suppress the first repeat solely because its earned movement
+  // is fractional. Keep that fraction for the existing sustained cadence.
+  if (firstRepeat && m_scrollItemsPerFrame < 1.0f)
+  {
+    move();
+    return 1;
+  }
+
+  unsigned int movesApplied = 0;
+  while (m_scrollItemsPerFrame >= 1.0f)
+  {
+    move();
+    ++movesApplied;
+    m_scrollItemsPerFrame--;
+  }
+  return movesApplied;
+}
+
 bool CGUIBaseContainer::OnAction(const CAction &action)
 {
   if (action.GetID() == KEY_UNICODE)
   {
+    ResetHeldNavigation();
     std::string letter;
     g_charsetConverter.wToUTF8({action.GetUnicode()}, letter);
     OnJumpLetter(letter);
@@ -421,6 +477,8 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
                                 action.GetID() == ACTION_MOVE_RIGHT ||
                                 action.GetID() == ACTION_MOVE_UP ||
                                 action.GetID() == ACTION_MOVE_DOWN;
+  if (!navigationAction)
+    ResetHeldNavigation();
   const bool traceNavigation = navigationAction &&
                                KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled();
   const int selectedBefore = traceNavigation ? GetSelectedItem() : -1;
@@ -464,6 +522,7 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
     {
       if (!HasFocus())
       {
+        ResetHeldNavigation();
         recordNavigation(false, 0, 0);
         return false;
       }
@@ -471,43 +530,18 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
       if (action.GetHoldTime() > HOLD_TIME_START &&
         ((m_orientation == VERTICAL && (action.GetID() == ACTION_MOVE_UP || action.GetID() == ACTION_MOVE_DOWN)) ||
          (m_orientation == HORIZONTAL && (action.GetID() == ACTION_MOVE_LEFT || action.GetID() == ACTION_MOVE_RIGHT))))
-      { // action is held down - repeat a number of times
-        float speed = std::min(1.0f, (float)(action.GetHoldTime() - HOLD_TIME_START) / (HOLD_TIME_END - HOLD_TIME_START));
-        unsigned int frameDuration = std::min(CTimeUtils::GetFrameTime() - m_lastHoldTime, 50u); // max 20fps
-
-        // maximal scroll rate is at least 30 items per second, and at most (item_rows/7) items per second
-        //  i.e. timed to take 7 seconds to traverse the list at full speed.
-        // minimal scroll rate is at least 10 items per second
-        float maxSpeed = std::max(frameDuration * 0.001f * 30, frameDuration * 0.001f * GetRows() / 7);
-        float minSpeed = frameDuration * 0.001f * 10;
-        m_scrollItemsPerFrame += std::max(minSpeed, speed*maxSpeed); // accelerate to max speed
-        m_lastHoldTime = CTimeUtils::GetFrameTime();
-
-        if(m_scrollItemsPerFrame < 1.0f)//not enough hold time accumulated for one step
-        {
-          recordNavigation(true, 0, frameDuration);
-          return true;
-        }
-
-        unsigned int movesApplied = 0;
-        while (m_scrollItemsPerFrame >= 1)
-        {
-          if (action.GetID() == ACTION_MOVE_LEFT || action.GetID() == ACTION_MOVE_UP)
-            MoveUp(false);
-          else
-            MoveDown(false);
-          ++movesApplied;
-          m_scrollItemsPerFrame--;
-        }
+      {
+        unsigned int frameDuration = 0;
+        const unsigned int movesApplied = AdvanceHeldNavigation(
+            action.GetID(), action.GetHoldTime(), CTimeUtils::GetFrameTime(), frameDuration);
         recordNavigation(true, movesApplied, frameDuration);
         return true;
       }
       else
       {
-        //if HOLD_TIME_START is reached we need
-        //a sane initial value for calculating m_scrollItemsPerPage
+        // An ordinary press ends the previous held-navigation sequence.
         m_lastHoldTime = CTimeUtils::GetFrameTime();
-        m_scrollItemsPerFrame = 0.0f;
+        ResetHeldNavigation();
         const bool handled = CGUIControl::OnAction(action);
         recordNavigation(handled, 0, 0);
         return handled;
@@ -1036,6 +1070,7 @@ void CGUIBaseContainer::SetFocus(bool bOnOff)
 {
   if (bOnOff != HasFocus())
   {
+    ResetHeldNavigation();
     SetInvalid();
     m_lastItem.reset();
   }
@@ -1410,6 +1445,7 @@ int CGUIBaseContainer::CorrectOffset(int offset, int cursor) const
 
 void CGUIBaseContainer::Reset()
 {
+  ResetHeldNavigation();
   m_wasReset = true;
   for (const auto& item : m_items)
     item->FreeMemory();
