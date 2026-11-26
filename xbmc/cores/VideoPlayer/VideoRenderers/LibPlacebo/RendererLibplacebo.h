@@ -98,6 +98,8 @@ public:
   GetPresentationTargetRealizationObservation() const override;
   std::optional<KODI::VIDEO::PresentationTargetRealizationBinding>
   GetPresentationTargetRealizationBinding() const override;
+  std::vector<KODI::VIDEO::PresentationTargetRealizationBinding>
+  GetPresentationTargetRealizationBindings() const override;
   KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
   RequestPresentationTargetRealizationRetirement(
       const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
@@ -169,8 +171,8 @@ private:
   bool m_initialized{false};
   bool m_backendShutdown{false};
   uint64_t m_boundRendererExecutionGeneration{};
-  std::optional<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity>
-      m_displacedPresentationTargetTerminality;
+  std::vector<KODI::VIDEO::PresentationTargetRealizationParticipantIdentity>
+      m_displacedPresentationTargetTerminalities;
   std::shared_ptr<StandaloneGraph> m_graph;
   std::shared_ptr<KODI::WINDOWING::WAYLAND::IOpenGLContextRetirementObserver> m_retirementObserver;
   bool m_terminalPhysicalOwnershipTransferred{false};

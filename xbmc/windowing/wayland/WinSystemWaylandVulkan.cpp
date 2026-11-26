@@ -925,8 +925,7 @@ bool CWinSystemWaylandVulkan::InitWindowSystem()
         this, {CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE,
                CSettings::SETTING_VIDEOSCREEN_10BITSURFACES,
                CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE,
-               CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE,
-               CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY});
+               CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE});
     m_outputEnvironmentSettingsCallbackRegistered = true;
   }
   if (CWinSystemWayland::InitWindowSystem())
@@ -1285,8 +1284,7 @@ void CWinSystemWaylandVulkan::OnSettingChanged(const std::shared_ptr<const CSett
   if (id == CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE ||
       id == CSettings::SETTING_VIDEOSCREEN_10BITSURFACES ||
       id == CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE ||
-      id == CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE ||
-      id == CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY)
+      id == CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE)
     m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
 }
 

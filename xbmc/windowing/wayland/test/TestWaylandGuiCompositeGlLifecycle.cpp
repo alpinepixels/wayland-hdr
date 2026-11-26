@@ -4,6 +4,9 @@
  */
 
 #include "windowing/wayland/WinSystemWaylandEGLContextGL.h"
+#include "ServiceBroker.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 
 #include <gtest/gtest.h>
 
@@ -1301,4 +1304,78 @@ TEST(TestWaylandGuiCompositeGlLifecycle,
     EXPECT_NE(*initialized, logicalSurface);
   }
 }
+TEST(TestWaylandGlHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences)
+{
+  class QueryWindowSystem : public CWinSystemWaylandEGLContextGL
+  {
+  public:
+    DisplayCapabilityQuery query;
+    DisplayCapabilityQuery QueryDisplayCapabilities() const override { return query; }
+  } system;
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  ASSERT_NE(settings, nullptr);
+  const auto legacy = settings->GetSetting(CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY);
+  const auto automaticHdr = settings->GetSetting(CSettings::SETTING_VIDEOPLAYER_AUTOMATICHDR);
+  const auto automaticSdr = settings->GetSetting(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR);
+  ASSERT_NE(legacy, nullptr);
+  ASSERT_NE(automaticHdr, nullptr);
+  ASSERT_NE(automaticSdr, nullptr);
+  struct SettingsRestore
+  {
+    std::shared_ptr<CSettings> settings;
+    bool legacy;
+    bool hdr;
+    bool sdr;
+    ~SettingsRestore()
+    {
+      settings->SetBool(CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY, legacy);
+      settings->SetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICHDR, hdr);
+      settings->SetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR, sdr);
+    }
+  } restore{settings,
+            settings->GetBool(CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY),
+            settings->GetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICHDR),
+            settings->GetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR)};
+
+  ASSERT_TRUE(system.UsesCompositorManagedHdrOutput());
+  DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
+  query.capabilities.SetHDR10();
+  system.query = query;
+  const auto initial = system.PublishInitialVideoColorPolicySnapshot();
+  ASSERT_TRUE(initial.display.hdrEnabled);
+  ASSERT_TRUE(initial.HasValidGenerations());
+  for (const bool legacyEnabled : {false, true})
+  {
+    ASSERT_TRUE(settings->SetBool(CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY,
+                                  legacyEnabled));
+    for (const bool hdrEnabled : {false, true})
+    {
+      ASSERT_TRUE(settings->SetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICHDR, hdrEnabled));
+      for (const bool sdrEnabled : {false, true})
+      {
+        ASSERT_TRUE(settings->SetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR, sdrEnabled));
+        EXPECT_EQ(system.IsHDRDisplaySettingEnabled(), hdrEnabled);
+        const auto environment = system.ResolveVideoColorPolicyEnvironment();
+        EXPECT_TRUE(environment.display.hdrEnabled);
+        EXPECT_TRUE(environment.display.pqBt2020);
+        EXPECT_TRUE(environment.display.peakLuminanceNits.has_value());
+        const auto published = system.RefreshVideoColorPolicyEnvironment();
+        ASSERT_TRUE(published);
+        EXPECT_EQ(published->display.generation, initial.display.generation);
+        EXPECT_EQ(published->outputEnvironment.Identity(), initial.outputEnvironment.Identity());
+        EXPECT_EQ(system.GetOSHDRStatus(), HDR_STATUS::HDR_OFF);
+      }
+    }
+  }
+
+  // No preference may fabricate an available capability or PQ support.
+  query.status = DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE;
+  system.query = query;
+  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrEnabled);
+  query = DisplayCapabilityQuery{DisplayCapabilityQueryStatus::AVAILABLE};
+  system.query = query;
+  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrEnabled);
+  EXPECT_EQ(system.GetOSHDRStatus(), HDR_STATUS::HDR_OFF);
+}
+
 } // namespace

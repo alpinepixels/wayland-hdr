@@ -79,6 +79,7 @@ void CApplicationPlayer::PublishPlaybackDisplayAdaptationEvidence(
   auto* const winSystem = CServiceBroker::GetWinSystem();
   const auto session = evidence.session;
   const auto contentRevision = evidence.contentRevision;
+  const auto nativeColourRequirement = evidence.nativeColourRequirement.value;
 
   {
     std::lock_guard lock{m_adaptationMailboxMutex};
@@ -101,7 +102,7 @@ void CApplicationPlayer::PublishPlaybackDisplayAdaptationEvidence(
     m_adaptationMailbox = AdaptationMailboxEntry{std::move(evidence), boundary, stopped};
     if (winSystem)
       winSystem->PublishPlaybackDisplayModeAuthorization(
-          {session, contentRevision, boundary, stopped});
+          {session, contentRevision, boundary, stopped, nativeColourRequirement});
   }
   RequestPlaybackDisplayAdaptationEvaluation();
 }
@@ -429,7 +430,15 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
             m_displaySessionContract = std::move(updated);
         }
         if (m_pendingAdaptationRequest == request->intent.identity)
+        {
+          if (m_lastReconciledOutcome->outcome ==
+                  PhysicalDisplayTransactionOutcomeKind::SUPERSEDED_BEFORE_SUBMISSION &&
+              request->initialRefreshOpportunityConsumed &&
+              m_adaptationItemStartRevision.IsValid() &&
+              request->intent.contentRevision == std::optional{m_adaptationItemStartRevision})
+            m_adaptationItemStartPending = true;
           m_pendingAdaptationRequest.reset();
+        }
         if (m_pendingRestorationRequest == request->intent.identity)
           m_pendingRestorationRequest.reset();
         request = m_trackedAdaptationRequests.erase(request);
@@ -693,8 +702,9 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     intent.configuration = assessment.configuration;
     intent.admissionDeadline = std::chrono::steady_clock::now() + MODE_INTENT_ADMISSION_WINDOW;
     intent.policyRevision = policy->revision;
-    if (!intent.IsQualifiedBy(*snapshot, std::chrono::steady_clock::now(),
-                              DISPLAY_MODE_OBSERVATION_MAX_AGE))
+    if (!IsPlaybackDisplayConfigurationQualified(intent, *snapshot, backend,
+                                                 std::chrono::steady_clock::now(),
+                                                 DISPLAY_MODE_OBSERVATION_MAX_AGE))
     {
       m_restorationDisposition =
           PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE;
@@ -709,7 +719,10 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     if (!latestSnapshot || latestSnapshot->inventory.association != intent.output ||
         !latestSnapshot->inventory.Contains(intent.target) || latestBackend != backend ||
         !latestBackend.newRequestsPermitted || latestBackend.transactionOutstanding ||
-        !latestPolicy || latestPolicy->revision != policy->revision)
+        !latestPolicy || latestPolicy->revision != policy->revision ||
+        !IsPlaybackDisplayConfigurationQualified(intent, *latestSnapshot, latestBackend,
+                                                 std::chrono::steady_clock::now(),
+                                                 DISPLAY_MODE_OBSERVATION_MAX_AGE))
     {
       m_restorationDisposition =
           PlaybackDisplayRestorationDisposition::AUTHORITY_TEMPORARILY_UNAVAILABLE;
@@ -736,7 +749,7 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     }
 
     m_trackedAdaptationRequests.push_back(
-        {intent, m_displaySessionIdentity, m_displaySessionIdentity, false, std::nullopt});
+        {intent, m_displaySessionIdentity, m_displaySessionIdentity, false, std::nullopt, {}, false});
     m_pendingRestorationRequest = identity;
     m_restorationDisposition = PlaybackDisplayRestorationDisposition::RESTORATION_REQUESTED;
     updateDisplaySessionProgress();
@@ -789,99 +802,101 @@ finish_display_session:
     return;
   }
 
-  if (policy->refreshAdjustment == DisplayRefreshAdjustmentMode::OFF)
-  {
-    WithdrawUnsubmittedPlaybackIntent();
-    return;
-  }
-
   const bool initialOnly = IsInitialOnlyDisplayRefreshAdjustment(policy->refreshAdjustment);
-  bool acceptedInitialRequestMatches = false;
-  if (initialOnly && m_pendingAdaptationRequest)
+  const bool colourPolicyEnabled = policy->automaticHdr || policy->automaticSdr;
+  const bool sessionCaptured = m_displaySessionContract &&
+                               m_displaySessionContract->Session() == m_displaySessionIdentity;
+  const auto requestScope = sessionCaptured
+                                ? restorationScope
+                                : colourPolicyEnabled && backend.colourRequestsPermitted
+                                      ? PhysicalDisplayRestorationScope::MODE_AND_COLOUR
+                                      : PhysicalDisplayRestorationScope::MODE_ONLY;
+  const bool colourAware = requestScope == PhysicalDisplayRestorationScope::MODE_AND_COLOUR;
+  const auto desiredHdr = colourAware ? ResolvePlaybackNativeHdrTarget(evidence, *policy)
+                                      : std::nullopt;
+
+  // Preserve an accepted exact request while its native owner waits. A change in the
+  // prospective fact revokes colour-aware requests even within the same content revision.
+  if (m_pendingAdaptationRequest)
   {
-    const auto accepted = std::find_if(
+    const auto pending = std::find_if(
         m_trackedAdaptationRequests.begin(), m_trackedAdaptationRequests.end(),
         [&](const auto& tracked)
         { return tracked.intent.identity == *m_pendingAdaptationRequest; });
-    acceptedInitialRequestMatches =
-        accepted != m_trackedAdaptationRequests.end() &&
-        accepted->session == evidence.session &&
-        accepted->intent.contentRevision == std::optional{evidence.contentRevision} &&
-        accepted->intent.policyRevision == std::optional{policy->revision} &&
-        accepted->intent.origin == DisplayModeRequestOrigin::PLAYBACK_POLICY;
-  }
-  if (!IsInitialOnlyPlaybackRequestEligible(
-          policy->refreshAdjustment, m_adaptationItemStartPending,
-          m_adaptationItemStartRevision, evidence.contentRevision, acceptedInitialRequestMatches))
-  {
+    const bool sameContext = pending != m_trackedAdaptationRequests.end() &&
+                             pending->session == evidence.session &&
+                             pending->intent.contentRevision == std::optional{evidence.contentRevision} &&
+                             pending->intent.policyRevision == policyRevision;
+    if (sameContext &&
+        (initialOnly || pending->cadence == evidence.effectivePresentationCadence) &&
+        (pending->intent.configuration.IsLegacyModeOnly() ||
+         pending->intent.nativeColourRequirement == evidence.nativeColourRequirement.value))
+      return;
+    if (sameContext && initialOnly && pending->initialRefreshOpportunityConsumed &&
+        m_adaptationItemStartRevision == evidence.contentRevision)
+      m_adaptationItemStartPending = true;
     WithdrawUnsubmittedPlaybackIntent();
-    return;
   }
 
-  // The initial opportunity has already produced this exact accepted request. Let its native
-  // owner resolve temporary admission waits; re-running selection on an unavailable observation
-  // must not withdraw the request that was just accepted.
-  if (acceptedInitialRequestMatches)
+  const bool refreshEligible = policy->refreshAdjustment != DisplayRefreshAdjustmentMode::OFF &&
+      IsInitialOnlyPlaybackRequestEligible(policy->refreshAdjustment, m_adaptationItemStartPending,
+                                          m_adaptationItemStartRevision, evidence.contentRevision,
+                                          false);
+  if (!snapshot || !snapshot->CanRequestMode() ||
+      !HasPhysicalConfigurationEvidence(*snapshot->currentObservation, requestScope) ||
+      (colourAware && !backend.colourRequestsPermitted))
     return;
 
-  if (!evidence.effectivePresentationCadence.IsQualified())
+  const auto& current = *snapshot->currentObservation;
+  const auto retained = std::find_if(snapshot->inventory.modes.begin(), snapshot->inventory.modes.end(),
+      [&](const auto& mode)
+      { return mode.nativeModeIdentity == *current.currentNativeModeIdentity &&
+               mode.mode.Equivalent(*current.currentMode); });
+  if (retained == snapshot->inventory.modes.end())
+    return;
+  auto selectedMode = *retained;
+  bool changeMode = false;
+  bool refreshResolved = false;
+  if (refreshEligible && evidence.effectivePresentationCadence.IsQualified())
   {
-    WithdrawUnsubmittedPlaybackIntent();
+    const auto decision = SelectQualifiedPhysicalDisplayMode(
+        *snapshot, evidence, *policy, std::chrono::steady_clock::now());
+    m_lastAdaptationDecision = decision;
     CLog::Log(LOGDEBUG,
-              "DISPLAY-ADAPTATION defer reason=INSUFFICIENT_EFFECTIVE_CADENCE session={} "
-              "contentRevision={}",
-              evidence.session.value, evidence.contentRevision.value);
-    return;
+              "DISPLAY-ADAPTATION decision session={} contentRevision={} policyRevision={} "
+              "action={} reason={} selected={}",
+              evidence.session.value, evidence.contentRevision.value, policy->revision.value,
+              static_cast<int>(decision.action), static_cast<int>(decision.reason),
+              decision.selectedMode ? decision.selectedMode->nativeModeIdentity.value : "none");
+    if (decision.IsValid() && decision.selectedMode &&
+        decision.session == std::optional{evidence.session} &&
+        decision.contentRevision == std::optional{evidence.contentRevision} &&
+        decision.policyRevision == policyRevision &&
+        decision.output == std::optional{snapshot->inventory.association} &&
+        decision.catalogue == std::optional{snapshot->inventory.catalogue} &&
+        snapshot->inventory.Contains(*decision.selectedMode))
+    {
+      refreshResolved = decision.action == DisplayModeSelectionAction::RETAIN_CURRENT ||
+                        decision.action == DisplayModeSelectionAction::SELECT_ALTERNATIVE;
+      if (decision.action == DisplayModeSelectionAction::SELECT_ALTERNATIVE)
+      {
+        selectedMode = *decision.selectedMode;
+        changeMode = true;
+      }
+    }
   }
 
-  auto decision = CDisplaySettings::GetInstance().SelectPhysicalDisplayMode(
-      evidence, std::chrono::steady_clock::now());
-  m_lastAdaptationDecision = decision;
-  CLog::Log(LOGDEBUG,
-            "DISPLAY-ADAPTATION decision session={} contentRevision={} policyRevision={} "
-            "action={} reason={} selected={}",
-            evidence.session.value, evidence.contentRevision.value, policy->revision.value,
-            static_cast<int>(decision.action), static_cast<int>(decision.reason),
-            decision.selectedMode ? decision.selectedMode->nativeModeIdentity.value : "none");
-
-  if (decision.action == DisplayModeSelectionAction::DEFER ||
-      decision.action == DisplayModeSelectionAction::NONE)
+  const auto configuration = BuildPlaybackConfigurationRequirement(requestScope, current,
+                                                                    changeMode, desiredHdr);
+  if (!configuration)
   {
-    WithdrawUnsubmittedPlaybackIntent();
-    return;
-  }
-
-  if (!decision.IsValid() || !decision.selectedMode || !snapshot || !snapshot->CanRequestMode() ||
-      decision.session != std::optional{evidence.session} ||
-      decision.contentRevision != std::optional{evidence.contentRevision} ||
-      decision.policyRevision != policyRevision ||
-      decision.output != std::optional{snapshot->inventory.association} ||
-      decision.catalogue != std::optional{snapshot->inventory.catalogue} ||
-      !snapshot->inventory.Contains(*decision.selectedMode))
-  {
-    WithdrawUnsubmittedPlaybackIntent();
-    CLog::Log(LOGDEBUG,
-              "DISPLAY-ADAPTATION defer reason=SELECTION_AUTHORITY_CHANGED session={} "
-              "contentRevision={}",
-              evidence.session.value, evidence.contentRevision.value);
-    return;
-  }
-
-  if (decision.action == DisplayModeSelectionAction::RETAIN_CURRENT)
-  {
-    WithdrawUnsubmittedPlaybackIntent();
-    if (initialOnly)
+    if (initialOnly && refreshResolved)
       m_adaptationItemStartPending = false;
     return;
   }
-
-  if (decision.action != DisplayModeSelectionAction::SELECT_ALTERNATIVE ||
-      !backend.newRequestsPermitted || backend.transactionOutstanding ||
+  if (!backend.newRequestsPermitted || backend.transactionOutstanding ||
       !backend.nativeExecutionAvailable || !backend.currentModeQualified)
-  {
-    WithdrawUnsubmittedPlaybackIntent();
     return;
-  }
 
   // Never overlap this controller's new request with unresolved native ownership. The outcome
   // change and release transition are observed above and trigger a fresh evaluation.
@@ -914,33 +929,15 @@ finish_display_session:
           }))
     return;
 
-  if (m_pendingAdaptationRequest)
-  {
-    const auto pending =
-        std::find_if(m_trackedAdaptationRequests.begin(), m_trackedAdaptationRequests.end(),
-                     [&](const auto& request)
-                     { return request.intent.identity == *m_pendingAdaptationRequest; });
-    if (pending != m_trackedAdaptationRequests.end() && pending->session == evidence.session &&
-        pending->intent.contentRevision == std::optional{evidence.contentRevision} &&
-        pending->intent.policyRevision == policyRevision &&
-        pending->intent.output == *decision.output &&
-        pending->intent.target.SameMode(*decision.selectedMode))
-    {
-      if (initialOnly)
-        m_adaptationItemStartPending = false;
-      return;
-    }
-    WithdrawUnsubmittedPlaybackIntent();
-  }
-
   const auto latestSnapshot = winSystem->GetQualifiedPhysicalDisplaySnapshot();
   const auto latestBackend = winSystem->GetPhysicalDisplayAdaptationBackendStatus();
   const auto latestPolicy =
       CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(latestSnapshot);
   if (!latestSnapshot || !latestSnapshot->CanRequestMode() ||
-      latestSnapshot->inventory.association != *decision.output ||
-      latestSnapshot->inventory.catalogue != *decision.catalogue ||
-      !latestSnapshot->inventory.Contains(*decision.selectedMode) || latestBackend != backend ||
+      latestSnapshot->inventory.association != snapshot->inventory.association ||
+      latestSnapshot->inventory.catalogue != snapshot->inventory.catalogue ||
+      latestSnapshot->currentObservation != snapshot->currentObservation ||
+      !latestSnapshot->inventory.Contains(selectedMode) || latestBackend != backend ||
       !latestBackend.newRequestsPermitted || latestBackend.transactionOutstanding ||
       !latestPolicy || latestPolicy->revision != policy->revision ||
       latestPolicy->refreshAdjustment != policy->refreshAdjustment)
@@ -971,6 +968,8 @@ finish_display_session:
     if (!latestSnapshot->currentObservation || !latestSnapshot->HasQualifiedCurrentMode() ||
         latestSnapshot->currentObservation->association != latestSnapshot->inventory.association)
       return;
+    if (!HasPhysicalConfigurationEvidence(*latestSnapshot->currentObservation, requestScope))
+      return;
     m_originalPhysicalBaseline = latestSnapshot->currentObservation;
     CLog::Log(LOGDEBUG,
               "DISPLAY-ADAPTATION baseline captured session={} outputLifetime={} mode={}x{}@{} "
@@ -988,8 +987,10 @@ finish_display_session:
   {
     m_displaySessionContract = PlaybackDisplaySessionContract::Begin(
         m_displaySessionIdentity, *m_originalPhysicalBaseline, evidence.contentRevision,
-        std::chrono::steady_clock::now(), DISPLAY_MODE_OBSERVATION_MAX_AGE);
+        std::chrono::steady_clock::now(), DISPLAY_MODE_OBSERVATION_MAX_AGE, requestScope);
   }
+  if (!m_displaySessionContract)
+    return;
 
   if (m_adaptationIssuerLifetime == 0 ||
       m_adaptationRequestSequence == std::numeric_limits<std::uint64_t>::max())
@@ -1004,13 +1005,16 @@ finish_display_session:
   intent.origin = DisplayModeRequestOrigin::PLAYBACK_POLICY;
   intent.purpose = DisplayModeRequestPurpose::PLAYBACK_ADAPTATION;
   intent.session = evidence.session;
-  intent.output = *decision.output;
-  intent.target = *decision.selectedMode;
+  intent.output = snapshot->inventory.association;
+  intent.target = selectedMode;
+  intent.configuration = *configuration;
+  intent.nativeColourRequirement = evidence.nativeColourRequirement.value;
   intent.admissionDeadline = std::chrono::steady_clock::now() + MODE_INTENT_ADMISSION_WINDOW;
   intent.contentRevision = evidence.contentRevision;
   intent.policyRevision = policy->revision;
-  if (!intent.IsQualifiedBy(*latestSnapshot, std::chrono::steady_clock::now(),
-                            DISPLAY_MODE_OBSERVATION_MAX_AGE))
+  if (!IsPlaybackDisplayConfigurationQualified(intent, *latestSnapshot, latestBackend,
+                                               std::chrono::steady_clock::now(),
+                                               DISPLAY_MODE_OBSERVATION_MAX_AGE))
     return;
 
   const auto publication = winSystem->PublishPlaybackDisplayModeIntent(intent);
@@ -1025,9 +1029,12 @@ finish_display_session:
     return;
   }
 
-  const bool restorationRequired = RequiresPlaybackModeRestoration(policy->refreshAdjustment);
+  const bool restorationRequired = (colourAware && desiredHdr &&
+                                    desiredHdr != current.colour.hdrEnabled) ||
+                                   RequiresPlaybackModeRestoration(policy->refreshAdjustment);
   m_trackedAdaptationRequests.push_back(
-      {intent, evidence.session, m_displaySessionIdentity, restorationRequired, std::nullopt});
+      {intent, evidence.session, m_displaySessionIdentity, restorationRequired, std::nullopt,
+       evidence.effectivePresentationCadence, initialOnly && refreshResolved});
   m_pendingAdaptationRequest = identity;
   if (m_displaySessionContract)
   {
@@ -1038,15 +1045,17 @@ finish_display_session:
     if (auto updated = m_displaySessionContract->WithProgress(std::move(progress)))
       m_displaySessionContract = std::move(updated);
   }
-  if (initialOnly)
+  if (initialOnly && refreshResolved)
     m_adaptationItemStartPending = false;
   CLog::Log(LOGDEBUG,
             "DISPLAY-ADAPTATION request accepted session={} contentRevision={} policyRevision={} "
-            "issuer={} sequence={} mode={}x{}@{} nativeMode={} disposition={}",
+            "issuer={} sequence={} mode={}x{}@{} nativeMode={} disposition={} "
+            "colourScope={} hdrTarget={}",
             evidence.session.value, evidence.contentRevision.value, policy->revision.value,
             identity.issuerLifetime, identity.sequence, intent.target.mode.pixelExtent.Width(),
             intent.target.mode.pixelExtent.Height(), intent.target.mode.refreshMilliHz,
-            intent.target.nativeModeIdentity.value, static_cast<int>(publication));
+            intent.target.nativeModeIdentity.value, static_cast<int>(publication), colourAware,
+            desiredHdr ? (*desiredHdr ? "on" : "off") : "keep");
 }
 
 std::shared_ptr<const IPlayer> CApplicationPlayer::GetInternal() const

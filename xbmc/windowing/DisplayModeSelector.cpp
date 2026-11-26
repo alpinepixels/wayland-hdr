@@ -510,6 +510,8 @@ std::optional<DisplayAdaptationPolicy> BuildDisplayAdaptationPolicy(
 
   DisplayAdaptationPolicy policy;
   policy.revision = revision;
+  policy.automaticHdr = values.automaticHdr;
+  policy.automaticSdr = values.automaticSdr;
   switch (values.refreshAdjustmentSetting)
   {
     case 0:

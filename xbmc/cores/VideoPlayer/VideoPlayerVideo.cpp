@@ -249,6 +249,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
 
   m_pVideoCodec = std::move(codec);
   m_hints = hint;
+  m_lastDecodedAdaptationEvidence.reset();
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
   m_rewindStalled = false;
   CLog::Log(LOGWARNING, "RECOVERYSTATE owner-event=OpenStream epoch={}", m_pictureEpoch);
@@ -611,6 +612,15 @@ void CVideoPlayerVideo::Process()
       }
       m_pendingVideoStartTimestamp.reset();
       m_unpublishedRuntimePreparationRetries = 0;
+    }
+    else if (pMsg->IsType(CDVDMsg::VIDEO_DISPLAY_ADAPTATION_CONTEXT))
+    {
+      // Only used by the parent for an unchanged stream. Stream replacements carry the
+      // context in their own ordered codec-change envelope, after the previous decoder drains.
+      m_hints.displayAdaptationContent =
+          std::static_pointer_cast<CDVDMsgType<KODI::WINDOWING::PlaybackDisplayContentIdentity>>(
+              pMsg)->m_value;
+      m_lastDecodedAdaptationEvidence.reset();
     }
     else if (pMsg->IsType(CDVDMsg::VIDEO_DRAIN))
     {
@@ -1488,8 +1498,44 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
       : frameAdvance   ? CRenderManager::PresentationRequestType::FRAME_ADVANCE
                        : CRenderManager::PresentationRequestType::NORMAL;
 
-  const KODI::VIDEO::VideoColorPolicyResult colorPolicy =
-      m_renderManager.ResolveColorPolicy(*pPicture);
+  using namespace KODI::WINDOWING;
+  const auto& contentIdentity = m_hints.displayAdaptationContent;
+  PlaybackVideoContentEvidence adaptationEvidence;
+  if (contentIdentity.IsValid())
+  {
+    using KODI::VIDEO::VideoSourceScanType;
+    const auto qualifiedScan = [](const auto& scan) -> std::optional<VideoScanType>
+    {
+      if (!scan.IsScanQualified())
+        return std::nullopt;
+      if (scan.scan == VideoSourceScanType::PROGRESSIVE)
+        return VideoScanType::PROGRESSIVE;
+      if (scan.scan == VideoSourceScanType::INTERLACED)
+        return VideoScanType::INTERLACED;
+      return std::nullopt;
+    };
+    adaptationEvidence = MakePlaybackVideoContentEvidence(
+        contentIdentity.session, contentIdentity.revision, pPicture->iWidth, pPicture->iHeight,
+        m_hints.fpsrate, m_hints.fpsscale, m_hints.vfr, m_hints.stills, true,
+        qualifiedScan(pPicture->sourceScanState), qualifiedScan(pPicture->executionScanState),
+        ExactPositiveRationalFromFloat(static_cast<float>(config_framerate)));
+  }
+  const KODI::VIDEO::VideoColorPolicyResult colorPolicy = m_renderManager.ResolveColorPolicy(
+      *pPicture, contentIdentity.IsValid() ? &adaptationEvidence : nullptr);
+  // Report the prospective route before actual presentation admission. The parent joins it
+  // only with the same playback content and current decoded source lifetime.
+  if (adaptationEvidence.IsValid() &&
+      (adaptationEvidence.nativeColourRequirement.value || m_lastDecodedAdaptationEvidence) &&
+      (!m_lastDecodedAdaptationEvidence ||
+       m_lastDecodedAdaptationEvidence->content != adaptationEvidence ||
+       VideoSourceLifetimeIdentity::FromPicture(m_lastDecodedAdaptationEvidence->picture) !=
+           VideoSourceLifetimeIdentity::FromPicture(pPicture->identity)))
+  {
+    const DecodedDisplayAdaptationEvidence decoded{pPicture->identity, adaptationEvidence};
+    if (m_messageParent.Put(std::make_shared<CDVDMsgType<DecodedDisplayAdaptationEvidence>>(
+            CDVDMsg::PLAYER_DECODED_DISPLAY_ADAPTATION_EVIDENCE, decoded)) == MSGQ_OK)
+      m_lastDecodedAdaptationEvidence = decoded;
+  }
   // Application participation is derived from the first qualified source/output contract, not
   // from player-open callbacks. The RenderManager publishes an immutable identity snapshot to
   // the window-system owner; only that owner mutates application policy/runtime intent.

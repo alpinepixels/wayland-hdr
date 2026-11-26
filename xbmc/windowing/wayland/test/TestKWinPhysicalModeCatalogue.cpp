@@ -92,7 +92,7 @@ PhysicalDisplayModeIntent MakePlaybackIntent(
           target,
           deadline,
           PlaybackContentRevision{4},
-          DisplayAdaptationPolicyRevision{6}};
+          DisplayAdaptationPolicyRevision{6}, {}, std::nullopt};
 }
 
 KWinManualModeRequest MakeManualRequest(const KWinQualifiedPhysicalModeCatalogue& catalogue,
@@ -1337,7 +1337,7 @@ TEST(TestKWinPhysicalDisplayAdaptation,
                          const DisplayModeRequestIdentity& identity)
   {
     adapter.PublishSnapshot(snapshot, MakeAvailability());
-    adapter.PublishPlaybackAuthorization({{9}, {4}, false, false});
+    adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
     adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
     ASSERT_EQ(adapter.PublishIntent(
                   MakePlaybackIntent(*snapshot, identity, snapshot->inventory.modes[1])),
@@ -1349,7 +1349,7 @@ TEST(TestKWinPhysicalDisplayAdaptation,
   CKWinPhysicalDisplayAdaptation contentRevoked;
   const DisplayModeRequestIdentity contentIdentity{90, 31};
   stage(contentRevoked, contentIdentity);
-  contentRevoked.PublishPlaybackAuthorization({{9}, {5}, false, false});
+  contentRevoked.PublishPlaybackAuthorization({{9}, {5}, false, false, std::nullopt});
   EXPECT_EQ(contentRevoked.CommitNativeSubmission(contentIdentity, std::chrono::steady_clock::now()),
             KWinPendingSubmissionResult::SUPERSEDED);
   EXPECT_TRUE(contentRevoked.FinishNativeSubmission(contentIdentity));
@@ -1357,7 +1357,7 @@ TEST(TestKWinPhysicalDisplayAdaptation,
   CKWinPhysicalDisplayAdaptation boundaryRevoked;
   const DisplayModeRequestIdentity boundaryIdentity{90, 32};
   stage(boundaryRevoked, boundaryIdentity);
-  boundaryRevoked.PublishPlaybackAuthorization({{9}, {4}, true, false});
+  boundaryRevoked.PublishPlaybackAuthorization({{9}, {4}, true, false, std::nullopt});
   EXPECT_EQ(boundaryRevoked.CommitNativeSubmission(boundaryIdentity,
                                                     std::chrono::steady_clock::now()),
             KWinPendingSubmissionResult::SUPERSEDED);
@@ -1376,7 +1376,7 @@ TEST(TestKWinPhysicalDisplayAdaptation,
   stage(claimed, claimedIdentity);
   ASSERT_EQ(claimed.CommitNativeSubmission(claimedIdentity, std::chrono::steady_clock::now()),
             KWinPendingSubmissionResult::CLAIMED);
-  claimed.PublishPlaybackAuthorization({{9}, {5}, true, false});
+  claimed.PublishPlaybackAuthorization({{9}, {5}, true, false, std::nullopt});
   EXPECT_EQ(claimed.WithdrawIntent(claimedIdentity),
             KODI::WINDOWING::PhysicalDisplayIntentWithdrawalResult::ALREADY_SUBMITTED);
   EXPECT_TRUE(claimed.FinishNativeSubmission(claimedIdentity));
@@ -1389,7 +1389,7 @@ TEST(TestKWinPhysicalDisplayAdaptation, NewIntentDuringPreparationCancelsOnlyBef
   ASSERT_TRUE(snapshot);
   CKWinPhysicalDisplayAdaptation adapter;
   adapter.PublishSnapshot(snapshot, MakeAvailability());
-  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false});
+  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
   adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
 
   const DisplayModeRequestIdentity firstIdentity{90, 11};
@@ -1420,7 +1420,7 @@ TEST(TestKWinPhysicalDisplayAdaptation, SubmittedRequestSurvivesNewerPendingInte
   ASSERT_TRUE(snapshot);
   CKWinPhysicalDisplayAdaptation adapter;
   adapter.PublishSnapshot(snapshot, MakeAvailability());
-  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false});
+  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
   adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
 
   const DisplayModeRequestIdentity request{90, 21};
@@ -2728,7 +2728,7 @@ TEST(TestKWinPhysicalDisplayAdaptation, R70ManualColourAdmissionPreservesExactIn
   auto automatic = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
   automatic.configuration = shared->configuration;
   EXPECT_FALSE(IsKWinNativeIntentAdmissible(automatic));
-  EXPECT_EQ(adapter.PublishIntent(automatic), KWinIntentPublishResult::INVALID);
+  EXPECT_EQ(adapter.PublishIntent(automatic), KWinIntentPublishResult::DISABLED);
   auto wrongMode = MakeManualRequest(catalogue, 21, catalogue.modes[1]);
   wrongMode.retainMode = true;
   wrongMode.hdr = true;
@@ -2882,4 +2882,122 @@ TEST(TestKWinPhysicalDisplayAdaptation, R70ManualColourRevocationAndReplicationF
   other.replicationSourceUuid.clear();
   other.replicationSourceKnown = false;
   EXPECT_FALSE(independent({f.device, other}));
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70PlaybackColourPermissionIndependentOfManual)
+{
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(true, true, nullptr));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
+      true, true, "QUALIFIED_MANUAL_COLOUR_REQUESTS"));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
+      false, true, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
+      true, false, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
+  EXPECT_TRUE(KWinPlaybackColourRequestPermissionEnabled(
+      true, true, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
+  intent.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+  intent.configuration.hdr = true;
+  EXPECT_FALSE(IsKWinNativeIntentAdmissible(intent));
+  EXPECT_TRUE(IsKWinNativeIntentAdmissible(intent, true));
+  EXPECT_FALSE(ProjectKWinIntentToNativeRequest(intent, snapshot, *f.cataloguePublisher.Get(),
+                                                f.observation));
+  const auto native = ProjectKWinIntentToNativeRequest(intent, snapshot, *f.cataloguePublisher.Get(),
+                                                      f.observation, true);
+  ASSERT_TRUE(native);
+  EXPECT_TRUE(native->retainMode);
+  EXPECT_EQ(native->hdr, std::optional{true});
+  EXPECT_FALSE(native->wcg);
+  CKWinPhysicalDisplayAdaptation adapter;
+  auto availability = MakeAvailability(false, true);
+  adapter.PublishSnapshot(snapshot, availability);
+  EXPECT_EQ(adapter.PublishIntent(intent), KWinIntentPublishResult::DISABLED);
+  availability.internalColourRequestPermitted = true;
+  adapter.PublishSnapshot(snapshot, availability);
+  adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+  adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
+  ASSERT_EQ(adapter.PublishIntent(intent), KWinIntentPublishResult::ACCEPTED);
+  ASSERT_EQ(adapter.BeginNativePreparation(intent.identity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+  EXPECT_EQ(adapter.CommitNativeSubmission(intent.identity, std::chrono::steady_clock::now()),
+            KWinPendingSubmissionResult::CLAIMED);
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70PlaybackColourRevocationAtSubmitForAdaptationAndRestore)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  for (const bool restoration : {false, true})
+  {
+    auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
+    intent.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+    intent.configuration.hdr = true;
+    if (restoration)
+    {
+      intent.origin = DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION;
+      intent.purpose = DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
+      intent.contentRevision.reset();
+    }
+    CKWinPhysicalDisplayAdaptation adapter;
+    auto availability = MakeAvailability(false, true);
+    availability.internalColourRequestPermitted = true;
+    adapter.PublishSnapshot(snapshot, availability);
+    adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+    adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
+    ASSERT_EQ(adapter.PublishIntent(intent), KWinIntentPublishResult::ACCEPTED);
+    ASSERT_EQ(adapter.BeginNativePreparation(intent.identity, std::chrono::steady_clock::now()),
+              KWinPendingSubmissionResult::CLAIMED);
+    availability.internalColourRequestPermitted = false;
+    adapter.PublishSnapshot(snapshot, availability);
+    EXPECT_EQ(adapter.CommitNativeSubmission(intent.identity, std::chrono::steady_clock::now()),
+              KWinPendingSubmissionResult::SUPERSEDED);
+  }
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70NativeClaimRejectsRevokedSameContentColourRequirement)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  for (const bool revoke : {false, true})
+  {
+    auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
+    intent.configuration.mode = PhysicalDisplayModeRequirement::RETAIN;
+    intent.configuration.hdr = true;
+    intent.nativeColourRequirement = PlaybackNativeColourRequirement::REQUIRE_HDR;
+    CKWinPhysicalDisplayAdaptation adapter;
+    auto availability = MakeAvailability(false, true);
+    availability.internalColourRequestPermitted = true;
+    adapter.PublishSnapshot(snapshot, availability);
+    adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, intent.nativeColourRequirement});
+    adapter.PublishPlaybackPolicyRevision(DisplayAdaptationPolicyRevision{6});
+    ASSERT_EQ(adapter.PublishIntent(intent), KWinIntentPublishResult::ACCEPTED);
+    ASSERT_EQ(adapter.BeginNativePreparation(intent.identity, std::chrono::steady_clock::now()),
+              KWinPendingSubmissionResult::CLAIMED);
+    if (revoke)
+      adapter.PublishPlaybackAuthorization({{9}, {4}, false, false, std::nullopt});
+    EXPECT_EQ(adapter.CommitNativeSubmission(intent.identity, std::chrono::steady_clock::now()),
+              revoke ? KWinPendingSubmissionResult::SUPERSEDED : KWinPendingSubmissionResult::CLAIMED);
+  }
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, R70ModeOnlyWithinColourScopeDoesNotMarshalColour)
+{
+  R70ConfigurationProjectionFixture f;
+  const auto snapshot = f.ColourSnapshot();
+  auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[1]);
+  intent.configuration.requireColourWitness = true;
+  ASSERT_TRUE(IsKWinNativeIntentAdmissible(intent, true));
+  const auto request = f.Request(intent, snapshot);
+  ASSERT_TRUE(request);
+  EXPECT_TRUE(request->RequiresColourWitness());
+  EXPECT_FALSE(request->changeHdr);
+  EXPECT_FALSE(request->targetWcg);
+  const auto native = BuildKWinConfigurationTransactionIntent(f.Proposal(*request));
+  ASSERT_TRUE(native);
+  EXPECT_TRUE(native->changeMode);
+  EXPECT_TRUE(native->RequiresColourWitness());
+  EXPECT_FALSE(native->changeHdr);
+  EXPECT_FALSE(native->targetWcg);
 }

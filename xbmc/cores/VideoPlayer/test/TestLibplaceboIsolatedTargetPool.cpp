@@ -535,3 +535,89 @@ TEST_F(IsolatedTargetPoolTest, ReleaseAllWaitsForEveryExactWorkBeforeTargetRetir
   EXPECT_TRUE(pool.RetireAll([this](LibplaceboRenderTargetResource& target)
                               { return provider.Retire(target, Backend()); }));
 }
+
+TEST_F(IsolatedTargetPoolTest, StandaloneSuccessorRetiresOnlyExactPredecessorAfterBothCompletions)
+{
+  using namespace KODI::VIDEO;
+  const auto identity = [](uint64_t drawable)
+  {
+    return *BuildPresentationTargetIdentity(
+        KODI::WINDOWING::PresentationSurfaceIdentity{7},
+        KODI::WINDOWING::PresentationDrawableGeneration{drawable},
+        {OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+         OutputColorRange::FULL, OutputEncoding::SDR_BT709},
+        {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+         PresentationTargetAlphaRequirement::UNKNOWN});
+  };
+  PresentationTargetCoordinator coordinator;
+  CStandalonePresentationRealizations owner;
+  CLibplaceboIsolatedTargetPool pool{2};
+  const auto aId = identity(1);
+  const auto aGen = coordinator.BeginPreparing(aId);
+  ASSERT_TRUE(aGen);
+  const PresentationTargetUseCorrelation a{*aGen, aId};
+  owner.Bind({*aGen, aId, {Context(), 123}}, coordinator.Snapshot());
+  ASSERT_EQ(coordinator.Activate(*aGen), PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_TRUE(owner.Admit(a, coordinator.Snapshot()));
+  const RendererSlotHandle aSlot{0, 11};
+  const auto aWork = Work(aSlot, 101);
+  const auto aReservation = pool.Reserve(aSlot, Presentation(1), {},
+                                         [this] { return CreateTarget(); }, a);
+  ASSERT_TRUE(aReservation.IsAccepted());
+  Issue(*aReservation.target, aWork, Presentation(1), 201);
+  ASSERT_TRUE(pool.Commit(aReservation, aWork));
+  ASSERT_TRUE(pool.PromoteStable(aWork));
+  const auto content = aReservation.target->CurrentContent()->identity;
+  const RendererPresentationUseIdentity use{Presentation(1), aWork, content,
+                                             aReservation.targetIdentity, Context(), 301};
+  ASSERT_EQ(aReservation.target->ReservePresentationUse(use), LibplaceboRenderTargetStatus::SUCCESS);
+  ASSERT_EQ(aReservation.target->SubmitPresentationUse(use, true),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.MarkPresentationUse(aWork);
+
+  const auto bId = identity(2);
+  const auto bGen = coordinator.BeginPreparing(bId);
+  ASSERT_TRUE(bGen);
+  const PresentationTargetUseCorrelation b{*bGen, bId};
+  owner.Bind({*bGen, bId, {Context(), 123}}, coordinator.Snapshot());
+  EXPECT_FALSE(owner.Admit(b, coordinator.Snapshot()));
+  ASSERT_EQ(coordinator.ActivateSuccessor(
+                {*bGen, bId, PresentationTargetReadiness::READY,
+                 PresentationTargetReadiness::READY, PresentationTargetReadiness::READY}, *aGen),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_TRUE(owner.Admit(b, coordinator.Snapshot()));
+  const RendererSlotHandle bSlot{1, 12};
+  const auto bWork = Work(bSlot, 102);
+  const auto bReservation = pool.Reserve(bSlot, Presentation(2), {},
+                                         [this] { return CreateTarget(); }, b);
+  ASSERT_TRUE(bReservation.IsAccepted());
+  Issue(*bReservation.target, bWork, Presentation(2), 202);
+  ASSERT_TRUE(pool.Commit(bReservation, bWork));
+
+  using Request = PresentationTargetRealizationRetirementRequestResult;
+  EXPECT_EQ(owner.Request(b, coordinator.Snapshot()), Request::STALE_TARGET);
+  EXPECT_EQ(owner.Request({*aGen, bId}, coordinator.Snapshot()), Request::STALE_TARGET);
+  EXPECT_EQ(owner.Request(a, coordinator.Snapshot()), Request::REQUESTED);
+  EXPECT_EQ(owner.Request(a, coordinator.Snapshot()), Request::ALREADY_REQUESTED);
+  pool.RequestReleaseForTarget(a);
+  owner.ObserveDrained(a, pool);
+  EXPECT_FALSE(QualifyPresentationTargetRealizationRetirement(owner.Observe(a)));
+  ASSERT_EQ(aReservation.target->ReconcileWork({Context(), aWork, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.Reclaim(Context());
+  owner.ObserveDrained(a, pool);
+  EXPECT_FALSE(QualifyPresentationTargetRealizationRetirement(owner.Observe(a)));
+  ASSERT_EQ(aReservation.target->ReconcilePresentationUse(
+                {Context(), use, RendererCompletionState::COMPLETE}),
+            LibplaceboRenderTargetStatus::SUCCESS);
+  pool.Reclaim(Context());
+  owner.ObserveDrained(a, pool);
+  EXPECT_TRUE(QualifyPresentationTargetRealizationRetirement(owner.Observe(a)));
+  EXPECT_EQ(pool.Find(aWork), nullptr);
+  EXPECT_EQ(pool.Find(bWork), bReservation.target);
+  EXPECT_TRUE(pool.MatchesTargetUse(bWork, b));
+  EXPECT_FALSE(pool.MatchesTargetUse(bWork, a));
+  EXPECT_TRUE(owner.Admit(b, coordinator.Snapshot()));
+  EXPECT_FALSE(owner.Admit(a, coordinator.Snapshot()));
+  EXPECT_TRUE(QualifyPresentationTargetRealizationRetirement(owner.Observe(a)));
+}

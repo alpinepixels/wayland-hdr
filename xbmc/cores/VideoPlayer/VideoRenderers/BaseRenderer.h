@@ -795,6 +795,15 @@ public:
   {
     return std::nullopt;
   }
+  // A renderer may retain multiple exact common generations across a physical
+  // successor. Existing single-binding participants keep their original seam.
+  virtual std::vector<KODI::VIDEO::PresentationTargetRealizationBinding>
+  GetPresentationTargetRealizationBindings() const
+  {
+    const auto binding = GetPresentationTargetRealizationBinding();
+    return binding ? std::vector<KODI::VIDEO::PresentationTargetRealizationBinding>{*binding}
+                   : std::vector<KODI::VIDEO::PresentationTargetRealizationBinding>{};
+  }
   virtual KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
   RequestPresentationTargetRealizationRetirement(
       const KODI::VIDEO::PresentationTargetGeneration& /*targetGeneration*/,

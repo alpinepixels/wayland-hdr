@@ -133,7 +133,7 @@ PhysicalDisplayModeIntent AdaptationIntent(const PhysicalOutputSurfaceAssociatio
           target,
           kNow + std::chrono::seconds{5},
           PlaybackContentRevision{4},
-          DisplayAdaptationPolicyRevision{6}};
+          DisplayAdaptationPolicyRevision{6}, {}, std::nullopt};
 }
 
 PhysicalDisplayTransactionIdentity Transaction(DisplayModeRequestIdentity request)
@@ -1234,7 +1234,7 @@ TEST(TestDisplayAdaptation, RestorationRequalifiesOnlyOriginalNativeModeOnSamePh
       *qualified.target,
       kNow + std::chrono::seconds{5},
       std::nullopt,
-      DisplayAdaptationPolicyRevision{6}};
+      DisplayAdaptationPolicyRevision{6}, {}, std::nullopt};
   EXPECT_TRUE(restoration.IsValid());
   EXPECT_TRUE(restoration.IsQualifiedBy(reboundSnapshot, kNow, kMaxAge));
 }
@@ -1617,6 +1617,36 @@ TEST(TestDisplayAdaptation, R70HdrOnlyIsProspectiveAndCannotEnterLegacyIngress)
   EXPECT_TRUE(assessed.changeHdr);
   EXPECT_FALSE(assessed.changeWcg);
   EXPECT_EQ(snapshot.currentObservation->colour.hdrEnabled, std::optional{false});
+}
+
+TEST(TestDisplayAdaptation, R70PlaybackConfigurationQualificationRequiresColourPermission)
+{
+  auto snapshot = ColourSnapshot();
+  PhysicalDisplayAdaptationBackendStatus backend;
+  auto intent = HdrOnlyIntent();
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  backend.colourRequestsPermitted = true;
+  EXPECT_TRUE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  // HDR-only changes still require a WCG preservation witness.
+  snapshot.currentObservation->colour.wcgEnabled.reset();
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  snapshot = ColourSnapshot();
+  snapshot.capabilities.physicalWcgVerification = false;
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  snapshot = ColourSnapshot();
+  intent.origin = DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION;
+  intent.purpose = DisplayModeRequestPurpose::PLAYBACK_RESTORATION;
+  intent.contentRevision.reset();
+  EXPECT_TRUE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  backend.colourRequestsPermitted = false;
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
+  backend.colourRequestsPermitted = true;
+  intent.origin = DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
+  intent.purpose = DisplayModeRequestPurpose::EXPERIMENTAL_MODE_CHANGE;
+  intent.session.reset();
+  intent.policyRevision.reset();
+  ASSERT_TRUE(intent.IsConfigurationValid());
+  EXPECT_FALSE(IsPlaybackDisplayConfigurationQualified(intent, snapshot, backend, kNow, kMaxAge));
 }
 
 TEST(TestDisplayAdaptation, R70MissingHdrEvidenceIsNotSdr)
@@ -2257,4 +2287,124 @@ TEST(TestDisplayAdaptation, R70TerminalColourShutdownReportsUnrestorableAfterRel
     EXPECT_EQ(AssessPlaybackDisplayShutdownProgress(false, false, true, disposition),
               Progress::TERMINAL_UNRESTORABLE);
   }
+}
+
+TEST(TestDisplayAdaptation, ProspectiveColourRequiresQualifiedRendererEvidence)
+{
+  PlaybackVideoContentEvidence evidence;
+  evidence.session = {1};
+  evidence.contentRevision = {2};
+  EXPECT_TRUE(evidence.IsValid());
+  evidence.nativeColourRequirement = {
+      PlaybackNativeColourRequirement::REQUIRE_HDR, PlaybackEvidenceProvenance::DEMUXER_HINT,
+      PlaybackEvidenceQualification::PROVISIONAL};
+  EXPECT_FALSE(evidence.IsValid());
+  evidence.nativeColourRequirement = {
+      PlaybackNativeColourRequirement::REQUIRE_HDR,
+      PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+      PlaybackEvidenceQualification::QUALIFIED};
+  EXPECT_TRUE(evidence.IsValid());
+}
+
+TEST(TestDisplayAdaptation, ProspectiveColourMergeRejectsStaleContentAndSupportsRevocation)
+{
+  PlaybackVideoContentEvidence current;
+  current.session = {1};
+  current.contentRevision = {2};
+  auto decoded = current;
+  decoded.nativeColourRequirement = {
+      PlaybackNativeColourRequirement::REQUIRE_HDR,
+      PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+      PlaybackEvidenceQualification::QUALIFIED};
+  ASSERT_TRUE(MergePlaybackNativeColourEvidence(current, decoded));
+  EXPECT_EQ(current.nativeColourRequirement, decoded.nativeColourRequirement);
+  decoded.contentRevision = {1};
+  decoded.nativeColourRequirement = {};
+  EXPECT_FALSE(MergePlaybackNativeColourEvidence(current, decoded));
+  EXPECT_TRUE(current.nativeColourRequirement.IsQualified());
+  decoded.contentRevision = {2};
+  decoded.session = {3};
+  EXPECT_FALSE(MergePlaybackNativeColourEvidence(current, decoded));
+  decoded.session = {1};
+  ASSERT_TRUE(MergePlaybackNativeColourEvidence(current, decoded));
+  EXPECT_FALSE(current.nativeColourRequirement.value.has_value());
+}
+
+TEST(TestDisplayAdaptation, R70AutomaticHdrAndSdrPolicyAreIndependentOfRefresh)
+{
+  DisplayAdaptationSettingsValues values;
+  values.refreshAdjustmentSetting = 0;
+  DisplayAdaptationPolicyRevisionTracker tracker;
+  auto revision = tracker.Observe(values);
+  ASSERT_TRUE(revision);
+  auto evidence = Content(24);
+  evidence.nativeColourRequirement = {{PlaybackNativeColourRequirement::REQUIRE_HDR},
+      PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+      PlaybackEvidenceQualification::QUALIFIED};
+  auto policy = BuildDisplayAdaptationPolicy(values, *revision, std::nullopt);
+  ASSERT_TRUE(policy);
+  EXPECT_FALSE(ResolvePlaybackNativeHdrTarget(evidence, *policy));
+  values.automaticHdr = true;
+  const auto nextRevision = tracker.Observe(values);
+  ASSERT_TRUE(nextRevision);
+  EXPECT_NE(revision, nextRevision);
+  policy = BuildDisplayAdaptationPolicy(values, *nextRevision, std::nullopt);
+  ASSERT_TRUE(policy);
+  EXPECT_EQ(ResolvePlaybackNativeHdrTarget(evidence, *policy), std::optional{true});
+  evidence.nativeColourRequirement.value = PlaybackNativeColourRequirement::REQUIRE_SDR;
+  EXPECT_FALSE(ResolvePlaybackNativeHdrTarget(evidence, *policy));
+  values.automaticSdr = true;
+  policy = BuildDisplayAdaptationPolicy(values, *nextRevision, std::nullopt);
+  ASSERT_TRUE(policy);
+  EXPECT_EQ(ResolvePlaybackNativeHdrTarget(evidence, *policy), std::optional{false});
+  evidence.nativeColourRequirement = {};
+  EXPECT_FALSE(ResolvePlaybackNativeHdrTarget(evidence, *policy));
+}
+
+TEST(TestDisplayAdaptation, R70ColourAwareModeOnlyRequestPreservesBothColourProperties)
+{
+  const auto snapshot = ColourSnapshot();
+  const auto scope = PhysicalDisplayRestorationScope::MODE_AND_COLOUR;
+  auto requirement = BuildPlaybackConfigurationRequirement(scope, *snapshot.currentObservation,
+                                                            true, std::nullopt);
+  ASSERT_TRUE(requirement);
+  EXPECT_FALSE(requirement->IsLegacyModeOnly());
+  EXPECT_TRUE(requirement->requireColourWitness);
+  EXPECT_FALSE(requirement->hdr);
+  EXPECT_FALSE(requirement->wcg);
+  auto intent = AdaptationIntent(snapshot.inventory.association, snapshot.inventory.modes[1]);
+  intent.configuration = *requirement;
+  const auto assessment = AssessPhysicalDisplayConfiguration(intent, snapshot, kNow);
+  EXPECT_EQ(assessment.decision, ConfigurationDecision::CHANGE_REQUIRED);
+  EXPECT_TRUE(assessment.changeMode);
+  EXPECT_FALSE(assessment.changeHdr);
+  EXPECT_FALSE(assessment.changeWcg);
+}
+
+TEST(TestDisplayAdaptation, R70HdrOnlyAndCombinedRequirementsRetainExactScope)
+{
+  auto snapshot = ColourSnapshot();
+  const auto scope = PhysicalDisplayRestorationScope::MODE_AND_COLOUR;
+  const auto& current = *snapshot.currentObservation;
+  ASSERT_TRUE(current.colour.hdrEnabled.has_value());
+  const bool target = !*current.colour.hdrEnabled;
+  auto requirement = BuildPlaybackConfigurationRequirement(scope, current, false, target);
+  ASSERT_TRUE(requirement);
+  EXPECT_EQ(requirement->mode, PhysicalDisplayModeRequirement::RETAIN);
+  EXPECT_EQ(requirement->hdr, std::optional{target});
+  EXPECT_FALSE(requirement->wcg);
+  EXPECT_FALSE(BuildPlaybackConfigurationRequirement(scope, current, false, current.colour.hdrEnabled));
+  const auto satisfied = BuildPlaybackConfigurationRequirement(scope, current, true,
+                                                                 current.colour.hdrEnabled);
+  ASSERT_TRUE(satisfied);
+  EXPECT_FALSE(satisfied->hdr);
+  requirement = BuildPlaybackConfigurationRequirement(scope, current, true, target);
+  ASSERT_TRUE(requirement);
+  EXPECT_EQ(requirement->mode, PhysicalDisplayModeRequirement::SELECT);
+  EXPECT_EQ(requirement->hdr, std::optional{target});
+  EXPECT_FALSE(BuildPlaybackConfigurationRequirement(PhysicalDisplayRestorationScope::MODE_ONLY,
+                                                     current, true, target));
+  snapshot.currentObservation->colour.wcgEnabled.reset();
+  EXPECT_FALSE(BuildPlaybackConfigurationRequirement(scope, *snapshot.currentObservation,
+                                                     true, target));
 }

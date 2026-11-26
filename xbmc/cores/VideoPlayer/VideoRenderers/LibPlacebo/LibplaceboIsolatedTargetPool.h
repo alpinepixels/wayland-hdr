@@ -8,6 +8,7 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -35,6 +36,7 @@ struct IsolatedTargetReservation
   RendererSlotHandle slot;
   VideoPictureIdentity presentation;
   RendererFieldRealizationIdentity field;
+  std::optional<PresentationTargetUseCorrelation> targetUse;
 
   [[nodiscard]] bool IsAccepted() const
   {
@@ -76,7 +78,9 @@ public:
   [[nodiscard]] IsolatedTargetReservation Reserve(const RendererSlotHandle& slot,
                                                    const VideoPictureIdentity& presentation,
                                                    RendererFieldRealizationIdentity field,
-                                                   const TargetFactory& factory);
+                                                   const TargetFactory& factory,
+                                                   std::optional<PresentationTargetUseCorrelation>
+                                                       targetUse = std::nullopt);
   [[nodiscard]] bool Commit(const IsolatedTargetReservation& reservation,
                             const RendererWorkIdentity& work);
   [[nodiscard]] bool PromoteStable(
@@ -88,6 +92,10 @@ public:
   void Cancel(const IsolatedTargetReservation& reservation);
   void RequestRelease(const RendererSlotHandle& slot);
   void RequestReleaseAll();
+  void RequestReleaseForTarget(const PresentationTargetUseCorrelation& target);
+  [[nodiscard]] bool HasUnresolvedForTarget(const PresentationTargetUseCorrelation& target) const;
+  [[nodiscard]] bool MatchesTargetUse(const RendererWorkIdentity& work,
+                                      const PresentationTargetUseCorrelation& target) const;
   void Reclaim(const GraphicsExecutionContextIdentity& context);
   [[nodiscard]] LibplaceboRenderTargetResource* Find(const RendererWorkIdentity& work) const;
   [[nodiscard]] std::optional<LibplaceboRenderTargetIdentity> TargetIdentity(
@@ -96,7 +104,8 @@ public:
       const RendererSlotHandle& slot,
       const RenderFrameHandle& frame,
       const VideoPictureIdentity& presentation,
-      RendererFieldRealizationIdentity field) const;
+      RendererFieldRealizationIdentity field,
+      std::optional<PresentationTargetUseCorrelation> targetUse = std::nullopt) const;
   [[nodiscard]] bool HasUnresolved() const;
   [[nodiscard]] bool RetireAll(const TargetRetirer& retire);
   [[nodiscard]] std::vector<PresentationTargetRealizationObservation>
@@ -117,6 +126,7 @@ private:
     VideoPictureIdentity presentation;
     RendererFieldRealizationIdentity field;
     std::optional<RendererWorkIdentity> work;
+    std::optional<PresentationTargetUseCorrelation> targetUse;
     bool presentationSubmitted{};
     bool releaseRequested{};
     bool producerCompletionLogged{};
@@ -127,5 +137,41 @@ private:
   std::vector<Entry> m_entries;
   uint32_t m_capacity{};
   uint64_t m_diagnosticIdentity{};
+};
+// Standalone OpenGL's common-generation participation is independent of the
+// physical allocation lifetime. Native work is admitted only against the
+// exact current binding; retirement requests close only that generation.
+// The context owner publishes completion after the correlated pool uses drain.
+class CStandalonePresentationRealizations
+{
+public:
+  void Bind(const PresentationTargetRealizationBinding& binding,
+            const PresentationTargetCoordinatorSnapshot& roles);
+  [[nodiscard]] std::optional<PresentationTargetRealizationBinding> Current() const;
+  [[nodiscard]] bool Admit(const PresentationTargetUseCorrelation& target,
+                           const PresentationTargetCoordinatorSnapshot& roles);
+  [[nodiscard]] bool IsOpen(const PresentationTargetUseCorrelation& target) const;
+  [[nodiscard]] PresentationTargetRealizationRetirementRequestResult Request(
+      const PresentationTargetUseCorrelation& target,
+      const PresentationTargetCoordinatorSnapshot& roles);
+  [[nodiscard]] std::vector<PresentationTargetUseCorrelation> Pending() const;
+  void ObserveDrained(const PresentationTargetUseCorrelation& target,
+                      const CLibplaceboIsolatedTargetPool& pool);
+  [[nodiscard]] PresentationTargetRealizationRetirementObservation Observe(
+      const PresentationTargetUseCorrelation& target) const;
+  [[nodiscard]] std::vector<PresentationTargetRealizationBinding> Bindings(
+      const PresentationTargetCoordinatorSnapshot& roles) const;
+
+private:
+  struct Entry
+  {
+    PresentationTargetRealizationBinding binding;
+    bool admitted{};
+    bool requested{};
+    bool complete{};
+  };
+  mutable std::mutex m_mutex;
+  std::vector<Entry> m_entries;
+  std::optional<PresentationTargetUseCorrelation> m_current;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

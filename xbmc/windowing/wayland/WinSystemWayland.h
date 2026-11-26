@@ -211,7 +211,8 @@ public:
             snapshot && snapshot->HasQualifiedCurrentMode(),
             availability.capabilities.CanRequestAndVerifyModes(),
             availability.internalRequestPermitted,
-            availability.nativeTransactionOutstanding};
+            availability.nativeTransactionOutstanding,
+            availability.internalColourRequestPermitted};
   }
   [[nodiscard]] KODI::WINDOWING::PhysicalDisplayIntentPublicationResult
   PublishPlaybackDisplayModeIntent(PhysicalDisplayModeIntent intent) override

@@ -27,6 +27,8 @@ struct DisplayAdaptationSettingsValues
   bool doubleRefreshRatePreferred{};
   bool allowThreeToTwoPulldown{};
   std::vector<AdvancedDisplayRefreshOverride> advancedOverrides;
+  bool automaticHdr{};
+  bool automaticSdr{};
 
   bool operator==(const DisplayAdaptationSettingsValues&) const = default;
 };

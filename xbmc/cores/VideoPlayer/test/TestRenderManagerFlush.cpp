@@ -106,6 +106,10 @@ public:
   {
     return platformPresentationActivation;
   }
+  bool PreservesPresentationTargetOnVideoDetach() const noexcept override
+  {
+    return preservePresentationTargetOnVideoDetach;
+  }
   HDR_STATUS GetOSHDRStatus() override { return osHdrStatus; }
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
@@ -180,6 +184,7 @@ public:
   KODI::VIDEO::GuiCompositePreparationProducerSnapshot outputPreparationGuiSnapshot;
   HDR_STATUS osHdrStatus{HDR_STATUS::HDR_UNSUPPORTED};
   bool platformPresentationActivation{false};
+  bool preservePresentationTargetOnVideoDetach{false};
   bool accept{true};
   CRenderSystemBase* renderSystem{nullptr};
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus deliveryStatus{
@@ -5446,6 +5451,52 @@ TEST(TestRenderManagerPresentationTargetRetirementEvidence,
   ASSERT_TRUE(terminal.terminal);
   EXPECT_EQ(terminal.terminal->generation, *preparing);
   EXPECT_EQ(terminal.terminal->identity, identity);
+}
+
+TEST(TestRenderManagerPresentationTargetRetirementEvidence,
+     CompatibilityDetachedOwnerRequiresExactTerminalityAndPreservesSuccessor)
+{
+  using namespace KODI::VIDEO;
+  CScopedProcessThreadMessenger processThread;
+  CRecordingOutputCommandWinSystem system;
+  system.preservePresentationTargetOnVideoDetach = true;
+  CScopedWinSystemRegistration registration{&system};
+  auto& authority = system.GetPresentationTargetAuthority();
+  auto& transitions = system.GetVideoOutputTransitionService();
+  CTestRenderMsg renderMsg;
+  CDVDClock clock;
+  CRenderManager manager(clock, &renderMsg, authority, system.GetVideoColorPolicyAuthority(),
+                         system.GetVideoOutputPreparationAuthority(), transitions);
+  const auto a = CTestRenderManagerFlushAccess::Target();
+  auto b = a;
+  b.drawable = KODI::WINDOWING::PresentationDrawableGeneration{20};
+  const auto aGen = CTestRenderManagerFlushAccess::ActivateTarget(manager, a);
+  const auto bGen = CTestRenderManagerFlushAccess::ActivateTarget(manager, b);
+  ASSERT_TRUE(aGen.IsValid());
+  ASSERT_TRUE(bGen.IsValid());
+  const PresentationTargetRealizationParticipantIdentity participant{aGen, a, 1};
+  const PresentationTargetRealizationParticipantIdentity successor{bGen, b, 1};
+  transitions.RecordPresentationTargetRealization(participant);
+  transitions.RecordPresentationTargetRealization(successor);
+  ASSERT_TRUE(system.PrepareVideoRenderer(manager));
+  transitions.RecordPresentationTargetFrameReferencesComplete(aGen, a);
+  system.ProgressDetachedPresentationTargetRetirement();
+  ASSERT_TRUE(authority.Snapshot().retiring);
+  system.DetachVideoRenderManager(manager);
+  system.ProgressDetachedPresentationTargetRetirement();
+  ASSERT_TRUE(authority.Snapshot().retiring);
+  transitions.RecordPresentationTargetRealizationTerminality(successor);
+  system.ProgressDetachedPresentationTargetRetirement();
+  ASSERT_TRUE(authority.Snapshot().retiring);
+  transitions.RecordPresentationTargetRealizationTerminality(participant);
+  system.ProgressDetachedPresentationTargetRetirement();
+  const auto roles = authority.Snapshot();
+  EXPECT_FALSE(roles.retiring);
+  ASSERT_TRUE(roles.active);
+  EXPECT_EQ(roles.active->generation, bGen);
+  ASSERT_TRUE(roles.terminal);
+  EXPECT_EQ(roles.terminal->generation, aGen);
+  EXPECT_EQ(transitions.ObservePresentationTargetVideoRetirement(bGen, b).realizations.size(), 1U);
 }
 
 TEST(TestRenderManagerPresentationTargetRetirementEvidence, WrongTargetIsRejected)

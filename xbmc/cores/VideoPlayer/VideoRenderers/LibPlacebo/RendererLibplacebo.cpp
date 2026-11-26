@@ -362,7 +362,7 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CLibplaceboRenderCore> core;
   std::unique_ptr<CLibplaceboRendererSlots> slots;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> target;
-  std::optional<KODI::VIDEO::PresentationTargetRealizationBinding> realizationBinding;
+  KODI::VIDEO::LIBPLACEBO::CStandalonePresentationRealizations realizations;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool> isolatedTargets;
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner> stablePresentation;
   KODI::VIDEO::VideoRenderTargetPreparationProducerOwner outputPreparationRenderTargetProducer;
@@ -378,7 +378,6 @@ struct CRendererLibplacebo::StandaloneGraph
   std::unique_ptr<CVaapiDmaBufExportAdapter> vaapiExporter;
   KODI::WINDOWING::WAYLAND::OpenGLContextRetirementObserverRegistration observerRegistration;
   bool admissionClosed{true};
-  bool presentationTargetRetirementRequested{};
   bool executionQualified{};
   bool nativeResourcesRetired{};
   std::optional<KODI::VIDEO::VideoOutputColorState> acknowledgedOutput;
@@ -395,20 +394,8 @@ struct CRendererLibplacebo::StandaloneGraph
   void BindPresentationTargetRealization(
       const KODI::VIDEO::PresentationTargetRealizationBinding& binding)
   {
-    if (!binding.IsStructurallyValid())
-      return;
-    if (presentationTargetRetirementRequested && realizationBinding &&
-        realizationBinding->targetGeneration == binding.targetGeneration &&
-        realizationBinding->targetIdentity == binding.targetIdentity)
-    {
-      return;
-    }
-    if (!realizationBinding || realizationBinding->targetGeneration != binding.targetGeneration ||
-        realizationBinding->targetIdentity != binding.targetIdentity)
-    {
-      presentationTargetRetirementRequested = false;
-    }
-    realizationBinding = binding;
+    if (windowSystem)
+      realizations.Bind(binding, windowSystem->GetPresentationTargetAuthority().Snapshot());
   }
 
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
@@ -417,34 +404,40 @@ struct CRendererLibplacebo::StandaloneGraph
       const KODI::VIDEO::PresentationTargetIdentity& targetIdentity)
   {
     using Result = KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult;
-    if (!targetGeneration.IsValid() || !targetIdentity.IsValid())
-      return Result::INVALID_REQUEST;
-    if (!realizationBinding)
+    if (!windowSystem)
       return Result::STALE_TARGET;
-    if (realizationBinding->targetGeneration != targetGeneration ||
-        realizationBinding->targetIdentity != targetIdentity)
+    const auto result = realizations.Request(
+        {targetGeneration, targetIdentity}, windowSystem->GetPresentationTargetAuthority().Snapshot());
+    // Only the current EGL context owner can release/reclaim target entries.
+    // A control-plane request merely closes the exact logical generation.
+    if ((result == Result::REQUESTED || result == Result::ALREADY_REQUESTED) &&
+        windowSystem && !realizations.Pending().empty())
     {
-      return Result::STALE_TARGET;
+      const auto lease = windowSystem->AcquireOpenGLContextLease(contextGeneration);
+      if (lease && lease->IsValid())
+        static_cast<void>(MaintainCompletions());
     }
-    if (presentationTargetRetirementRequested)
-      return Result::ALREADY_REQUESTED;
-
-    presentationTargetRetirementRequested = true;
-    admissionClosed = true;
-    if (isolatedTargets)
-      isolatedTargets->RequestReleaseAll();
-    if (target)
-      static_cast<void>(target->RequestRetirement());
-    return Result::REQUESTED;
+    return result;
   }
 
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationObservation
   ObservePresentationTargetRealization() const
   {
+    const auto realizationBinding = realizations.Current();
     if (!realizationBinding)
       return {};
 
     auto observationBinding = *realizationBinding;
+    const KODI::VIDEO::PresentationTargetUseCorrelation correlation{
+        observationBinding.targetGeneration, observationBinding.targetIdentity};
+    if (!realizations.IsOpen(correlation))
+    {
+      const auto retired = realizations.Observe(correlation);
+      if (!retired.realizations.empty())
+        return retired.realizations.front();
+      return {observationBinding, KODI::VIDEO::PresentationTargetRealizationLifecycle::UNKNOWN,
+              false};
+    }
     if (!target)
       return {observationBinding, KODI::VIDEO::PresentationTargetRealizationLifecycle::UNKNOWN,
               false};
@@ -482,58 +475,15 @@ struct CRendererLibplacebo::StandaloneGraph
     return identity.IsValid() ? std::optional{identity} : std::nullopt;
   }
 
-  [[nodiscard]] KODI::VIDEO::PresentationTargetActivationEvidence
-  PublishRealizationReadiness(
-      KODI::VIDEO::PresentationTargetActivationEvidence evidence) const
-  {
-    const auto observation = ObservePresentationTargetRealization();
-    const auto qualification = KODI::VIDEO::QualifyPresentationTargetRealization(
-        evidence.generation, evidence.identity, realizationBinding, observation);
-    evidence.realization = qualification ==
-                                   KODI::VIDEO::PresentationTargetRealizationQualification::READY
-                               ? KODI::VIDEO::PresentationTargetReadiness::READY
-                           : qualification == KODI::VIDEO::PresentationTargetRealizationQualification::NOT_READY
-                               ? KODI::VIDEO::PresentationTargetReadiness::NOT_READY
-                               : KODI::VIDEO::PresentationTargetReadiness::UNKNOWN;
-    return evidence;
-  }
-
   [[nodiscard]] KODI::VIDEO::PresentationTargetRealizationRetirementObservation
   ObservePresentationTargetRealizationRetirement() const
   {
-    if (!realizationBinding)
+    if (!windowSystem)
       return {};
-
-    KODI::VIDEO::PresentationTargetRealizationRetirementObservation observation{
-        realizationBinding->targetGeneration, realizationBinding->targetIdentity, {}};
-    observation.realizations.push_back(ObservePresentationTargetRealization());
-    if (isolatedTargets)
-    {
-      auto poolObservations = isolatedTargets->ObserveRealizations(*realizationBinding);
-      observation.realizations.insert(observation.realizations.end(), poolObservations.begin(),
-                                      poolObservations.end());
-    }
-    return observation;
-  }
-
-  [[nodiscard]] KODI::VIDEO::PresentationTargetRetirementEvidence
-  PublishRealizationTerminality(
-      KODI::VIDEO::PresentationTargetRetirementEvidence evidence) const
-  {
-    if (!realizationBinding || evidence.generation != realizationBinding->targetGeneration ||
-        (evidence.identity && *evidence.identity != realizationBinding->targetIdentity))
-    {
-      evidence.realization =
-          KODI::VIDEO::PresentationTargetRetirementEvidenceState::UNKNOWN;
-      return evidence;
-    }
-
-    const auto observation = ObservePresentationTargetRealizationRetirement();
-    evidence.realization =
-        KODI::VIDEO::QualifyPresentationTargetRealizationRetirement(observation)
-            ? KODI::VIDEO::PresentationTargetRetirementEvidenceState::COMPLETE
-            : KODI::VIDEO::PresentationTargetRetirementEvidenceState::UNKNOWN;
-    return evidence;
+    const auto roles = windowSystem->GetPresentationTargetAuthority().Snapshot();
+    if (roles.retiring)
+      return realizations.Observe({roles.retiring->generation, roles.retiring->identity});
+    return {};
   }
 
   [[nodiscard]] bool IsExactCurrent() const
@@ -560,11 +510,28 @@ struct CRendererLibplacebo::StandaloneGraph
   {
     if (!backend || !completionProvider || !slots || !target || !executor || !isolatedTargets)
       return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
+    const auto snapshot = backend->Snapshot();
+    if (!backend->AcquireExecutionLease(snapshot.executionContext, snapshot.executionDomain)
+             .IsAccepted())
+      return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
+    const auto pending = realizations.Pending();
+    for (const auto& correlation : pending)
+    {
+      if (stablePresentation && stablePresentation->Current() &&
+          isolatedTargets->MatchesTargetUse(stablePresentation->Current()->work, correlation))
+        static_cast<void>(stablePresentation->Invalidate());
+      isolatedTargets->RequestReleaseForTarget(correlation);
+    }
     RendererCompletionReconcileResult result;
     result = executor->MaintainCompletions(
         *backend, *completionProvider, *slots,
         [this](const RendererWorkIdentity& work) { return isolatedTargets->Find(work); });
     isolatedTargets->Reclaim(backend->Snapshot().executionContext);
+    if (result.status == RendererCompletionReconcileStatus::SUCCESS)
+    {
+      for (const auto& correlation : pending)
+        realizations.ObserveDrained(correlation, *isolatedTargets);
+    }
     if (gpuStageFences)
       gpuStageFences->Poll(backend->Snapshot());
     if (gpuStageFences && result.status != RendererCompletionReconcileStatus::SUCCESS)
@@ -1081,6 +1048,10 @@ StandaloneTargetSelection SelectStandaloneTarget(
     const KODI::VIDEO::LIBPLACEBO::PresentationTransaction& transaction,
     KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field)
 {
+  if (!transaction.authorization || !transaction.authorization->targetUse ||
+      !graph.realizations.IsOpen(*transaction.authorization->targetUse))
+    return {};
+  const auto& targetUse = transaction.authorization->targetUse;
   // A VideoPictureIdentity is not sufficient physical-target authority.
   // Retained reuse requires the exact renderer slot, primary frame handle,
   // presentation identity and field.
@@ -1088,7 +1059,7 @@ StandaloneTargetSelection SelectStandaloneTarget(
           transaction.identity.rendererSlot,
           transaction.identity.frame,
           transaction.identity.presentation,
-          field))
+          field, targetUse))
   {
     return {retained->target, std::nullopt, retained->work};
   }
@@ -1101,7 +1072,7 @@ StandaloneTargetSelection SelectStandaloneTarget(
             backend, {backend.executionContext, descriptor.width, descriptor.height});
         return created.status == LibplaceboRenderTargetStatus::SUCCESS ? std::move(created.target)
                                                                        : nullptr;
-      });
+      }, targetUse);
   if (!reservation.IsAccepted())
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING, "STAGE5-TARGET reserve rejected handle={} status={}",
@@ -1127,6 +1098,9 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboPresentationResult RedrawStablePresentation(
   const auto& stable = graph.stablePresentation->Current();
   if (!stable || !stable->IsStructurallyValid())
     return {{}, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER};
+  if (!authorization.targetUse || !graph.realizations.IsOpen(*authorization.targetUse) ||
+      !graph.isolatedTargets->MatchesTargetUse(stable->work, *authorization.targetUse))
+    return {stable->work, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_TARGET};
   if (layout.surface != stable->surface)
     return {stable->work, KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_SURFACE};
   if (!validator.IsCurrent(layout.authorization))
@@ -2759,12 +2733,16 @@ CRendererLibplacebo::GetPresentationTargetRealizationObservation() const
 std::optional<KODI::VIDEO::PresentationTargetRealizationBinding>
 CRendererLibplacebo::GetPresentationTargetRealizationBinding() const
 {
-  if (!m_graph || !m_graph->realizationBinding ||
-      !m_graph->realizationBinding->IsStructurallyValid())
-  {
-    return std::nullopt;
-  }
-  return m_graph->realizationBinding;
+  return m_graph ? m_graph->realizations.Current() : std::nullopt;
+}
+
+std::vector<KODI::VIDEO::PresentationTargetRealizationBinding>
+CRendererLibplacebo::GetPresentationTargetRealizationBindings() const
+{
+  if (!m_graph || !m_graph->windowSystem)
+    return {};
+  return m_graph->realizations.Bindings(
+      m_graph->windowSystem->GetPresentationTargetAuthority().Snapshot());
 }
 
 KODI::VIDEO::PresentationTargetRealizationRetirementRequestResult
@@ -2787,27 +2765,32 @@ CRendererLibplacebo::RetirePresentationTargetRealizationForReplacement(
 {
   using Status = KODI::VIDEO::DisplacedPresentationTargetRealizationTerminalityStatus;
 
-  if (m_displacedPresentationTargetTerminality)
+  const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity requested{
+      targetGeneration, targetIdentity, GetRendererExecutionGeneration()};
+  if (!requested.IsStructurallyValid())
+    return {Status::BACKEND_ERROR, std::nullopt};
+  const auto alreadyTerminal = [this, &requested]()
   {
-    if (m_displacedPresentationTargetTerminality->targetGeneration != targetGeneration ||
-        m_displacedPresentationTargetTerminality->targetIdentity != targetIdentity)
-      return {Status::STALE, std::nullopt};
-    return {Status::TERMINAL, m_displacedPresentationTargetTerminality};
-  }
+    return std::find(m_displacedPresentationTargetTerminalities.begin(),
+                     m_displacedPresentationTargetTerminalities.end(), requested) !=
+           m_displacedPresentationTargetTerminalities.end();
+  };
+  if (alreadyTerminal())
+    return {Status::TERMINAL, requested};
 
-  if (!m_graph || !m_graph->realizationBinding)
+  const auto bindings = GetPresentationTargetRealizationBindings();
+  if (!m_graph || bindings.empty())
     return {Status::NOT_PARTICIPATING, std::nullopt};
-  if (m_graph->realizationBinding->targetGeneration != targetGeneration ||
-      m_graph->realizationBinding->targetIdentity != targetIdentity)
+  if (std::none_of(bindings.begin(), bindings.end(), [&](const auto& binding)
+      {
+        return binding.targetGeneration == targetGeneration &&
+               binding.targetIdentity == targetIdentity;
+      }))
     return {Status::STALE, std::nullopt};
 
-  const auto terminality = KODI::VIDEO::PresentationTargetRealizationParticipantIdentity{
-      targetGeneration, targetIdentity, GetRendererExecutionGeneration()};
-  if (!terminality.IsStructurallyValid())
-    return {Status::BACKEND_ERROR, std::nullopt};
-
-  // This is the one native retirement authority. It publishes terminality
-  // only if the exact context-bound graph reaches QUIESCENT.
+  // Destructive renderer replacement is distinct from common-generation
+  // retirement. Only full native graph quiescence proves every remaining
+  // binding terminal for this displaced renderer execution lifetime.
   RetireStandaloneGraph();
   if (m_graph)
   {
@@ -2816,9 +2799,10 @@ CRendererLibplacebo::RetirePresentationTargetRealizationForReplacement(
                 : Status::RETRY_LATER,
             std::nullopt};
   }
-
-  m_displacedPresentationTargetTerminality = terminality;
-  return {Status::TERMINAL, m_displacedPresentationTargetTerminality};
+  for (const auto& binding : bindings)
+    m_displacedPresentationTargetTerminalities.push_back(
+        {binding.targetGeneration, binding.targetIdentity, GetRendererExecutionGeneration()});
+  return {Status::TERMINAL, requested};
 }
 
 void CRendererLibplacebo::BindPresentationTargetRealization(
@@ -3668,6 +3652,15 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     return {};
   }
   if (!validator.IsCurrent(authorization))
+  {
+    LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason::AUTHORIZATION_REVOKED,
+                     handle, handle2, authorization.identity);
+    return {};
+  }
+
+  if (!authorization.targetUse || !m_graph->windowSystem ||
+      !m_graph->realizations.Admit(*authorization.targetUse,
+          m_graph->windowSystem->GetPresentationTargetAuthority().Snapshot()))
   {
     LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason::AUTHORIZATION_REVOKED,
                      handle, handle2, authorization.identity);

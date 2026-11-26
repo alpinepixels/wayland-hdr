@@ -8,6 +8,8 @@
 
 #include "WinSystem.h"
 
+#include <algorithm>
+
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "guilib/DispResource.h"
@@ -92,6 +94,58 @@ KODI::VIDEO::PresentationTargetCoordinatorResult CWinSystemBase::PublishGuiPrese
   return m_presentationTargetAuthority->PublishSemanticTarget(*identity);
 }
 
+void CWinSystemBase::ProgressDetachedPresentationTargetRetirement()
+{
+  if (!PreservesPresentationTargetOnVideoDetach() || m_compatibilityVideoParticipant)
+    return;
+  using namespace KODI::VIDEO;
+  auto& authority = GetPresentationTargetAuthority();
+  auto& transitions = GetVideoOutputTransitionService();
+  const auto roles = authority.Snapshot();
+  if (roles.retiring)
+  {
+    const auto& retiring = *roles.retiring;
+    const PresentationTargetUseCorrelation correlation{retiring.generation, retiring.identity};
+    const auto video = transitions.ObservePresentationTargetVideoRetirement(
+        retiring.generation, retiring.identity);
+    PresentationTargetRetirementEvidence evidence{retiring.generation, retiring.identity};
+    if (video.frameReferences)
+      evidence.frameReferences = *video.frameReferences;
+    else if (video.realizations.empty())
+      evidence.frameReferences = PresentationTargetRetirementEvidenceState::COMPLETE;
+    if (std::all_of(video.realizations.begin(), video.realizations.end(), [&](const auto& known)
+        {
+          return std::find(video.terminalities.begin(), video.terminalities.end(), known) !=
+                 video.terminalities.end();
+        }))
+      evidence.realization = PresentationTargetRetirementEvidenceState::COMPLETE;
+
+    const auto guiState = [&]()
+    {
+      const auto gui = GetGuiCompositeParticipantSnapshot();
+      return gui && gui->consumerUse && gui->consumerUse->target == correlation
+                 ? PresentationTargetRetirementEvidenceState::OUTSTANDING
+                 : PresentationTargetRetirementEvidenceState::COMPLETE;
+    };
+    const auto guiFirst = guiState();
+    if (guiFirst == guiState())
+      evidence.guiReferences = guiFirst;
+    const auto outputFirst = transitions.ObservePresentationTargetOutputRetirement(correlation);
+    if (outputFirst == transitions.ObservePresentationTargetOutputRetirement(correlation))
+      evidence.output = outputFirst;
+
+    const auto current = authority.Snapshot();
+    if (QualifyPresentationTargetRetirement(current, evidence) ==
+            PresentationTargetCoordinatorResult::ACCEPTED &&
+        authority.MarkTerminal(retiring.generation) == PresentationTargetCoordinatorResult::ACCEPTED)
+    {
+      transitions.ForgetPresentationTargetVideoRetirement(retiring.generation, retiring.identity);
+      CLog::Log(LOGDEBUG, "PRESENTATION-TARGET-RETIREMENT generation={} result=TERMINALIZED "
+                          "owner=WAYLAND_EGL_DETACHED", retiring.generation.value);
+    }
+  }
+}
+
 KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::PublishInitialVideoColorPolicySnapshot()
 {
   return m_videoColorPolicyAuthority->Publish(ResolveVideoColorPolicyEnvironment());
@@ -103,9 +157,17 @@ KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::ResolveVideoColorPolicyEn
 
   VideoColorPolicySnapshots candidate;
   const auto query = QueryDisplayCapabilities();
-  const bool hdrPolicyEnabled = IsHdrPolicyOutputEnabled(
-      query.capabilities, GetOSHDRStatus() == HDR_STATUS::HDR_ON,
-      IsHDRDisplaySettingEnabled());
+  // A qualified compositor HDR surface route and a physical HDR mode change are
+  // different operations. On modern Wayland, neither the user's automatic switching
+  // permission nor the currently active surface encoding may veto the advertised PQ
+  // route. The normal output preparation and presentation authority checks still apply.
+  const bool hdrPolicyEnabled = UsesCompositorManagedHdrOutput()
+                                    ? query.status == DisplayCapabilityQueryStatus::AVAILABLE &&
+                                          query.capabilities.SupportsHDR10()
+                                    : IsHdrPolicyOutputEnabled(
+                                          query.capabilities,
+                                          GetOSHDRStatus() == HDR_STATUS::HDR_ON,
+                                          IsHDRDisplaySettingEnabled());
   candidate.display = MakeConservativeDisplayColorCapabilities(query, hdrPolicyEnabled);
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
@@ -480,6 +542,15 @@ std::shared_ptr<CDPMSSupport> CWinSystemBase::GetDPMSManager()
 
 bool CWinSystemBase::IsHDRDisplaySettingEnabled()
 {
+  // The old stored preference is not consumed at all on modern Wayland.
+  // Compatibility callers that ask about automatic switching see the new permission;
+  // native transaction admission continues to use its own qualified backend evidence.
+  if (UsesCompositorManagedHdrOutput())
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    return settings && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICHDR);
+  }
+
   if (!IsHDRDisplay())
     return false;
 

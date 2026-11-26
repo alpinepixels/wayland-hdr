@@ -2466,13 +2466,22 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
                                      : KWinPlaybackModeRequestPermissionEnabled(
                                            nativeExecutionAvailable,
                                            getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
-  const bool colourRequest = pendingRequest->manualIngress &&
-                             pendingRequest->manualIngress->HasColourConfiguration();
+  const bool colourRequest =
+      (pendingRequest->manualIngress && pendingRequest->manualIngress->HasColourConfiguration()) ||
+      (pendingRequest->intent && !pendingRequest->intent->configuration.IsLegacyModeOnly());
   const auto colourPermission = [&] {
-    return KWinManualColourPermissionEnabled(
-        KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE")),
-        m_kwinManagementObserver && m_kwinManagementObserver->CanCreateConfiguration(4),
-        getenv("KODI_W3_KWIN_COLOUR_TRANSACTION_ENABLE"));
+    const bool protocolSupported =
+        m_kwinManagementObserver && m_kwinManagementObserver->CanCreateConfiguration(4);
+    if (isManualRequest)
+      return KWinManualColourPermissionEnabled(
+          KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE")),
+          protocolSupported, getenv("KODI_W3_KWIN_COLOUR_TRANSACTION_ENABLE"));
+    return KWinPlaybackColourRequestPermissionEnabled(
+        KWinPlaybackModeRequestPermissionEnabled(
+            m_kwinNativeConfigurationOwner && m_kwinOutputObserver && m_kwinManagementObserver &&
+                m_kwinManagementObserver->CanCreateConfiguration(),
+            getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS")),
+        protocolSupported, getenv("KODI_W3_KWIN_INTERNAL_COLOUR_REQUESTS"));
   };
   const auto rejectPending = [&](const char* reason)
   {
@@ -2541,7 +2550,8 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
     nativeRequest = *pendingRequest->manualIngress;
   else if (sharedIntent)
     nativeRequest =
-        ProjectKWinIntentToNativeRequest(*sharedIntent, *sharedSnapshot, *catalogue, observation);
+        ProjectKWinIntentToNativeRequest(*sharedIntent, *sharedSnapshot, *catalogue, observation,
+                                       colourPermission());
   if (!nativeRequest)
   {
     if (pendingRequest->manualIngress)
@@ -2597,7 +2607,8 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
   }
 
   if (!sharedIntent ||
-      !IsKWinNativeIntentQualified(*sharedIntent, *sharedSnapshot, std::chrono::steady_clock::now()))
+      !IsKWinNativeIntentQualified(*sharedIntent, *sharedSnapshot, std::chrono::steady_clock::now(),
+                                   !isManualRequest && colourPermission()))
   {
     if (sharedIntent && (!sharedSnapshot->HasQualifiedCurrentMode() ||
                          !sharedSnapshot->capabilities.CanRequestAndVerifyModes()))
@@ -4744,6 +4755,10 @@ bool CWinSystemWayland::MessagePump()
   // ProcessRuntimeWaylandState then services recovery only after that delivery has unwound.
   ProcessRuntimeWaylandState();
 
+  // A retained EGL GUI target can need retirement progress after video detaches.
+  if (PreservesPresentationTargetOnVideoDetach())
+    ProgressDetachedPresentationTargetRetirement();
+
   // A dynamically advertised compatible KWin protocol can make the native route supported later
   // in the connection lifetime. Create only its owner bookkeeping here, on the same owner sequence
   // that advances native transactions.
@@ -4903,8 +4918,8 @@ bool CWinSystemWayland::MessagePump()
         observed.device->completedAt != std::chrono::steady_clock::time_point{};
     sharedCapabilities.physicalModeVerification =
         m_kwinOutputObserver && m_kwinNativeConfigurationOwner;
-    // R70-C3C qualification-only capability. Automatic colour requests remain
-    // rejected by the shared playback ingress; both explicit manual gates are required.
+    // Physical observation is independent of permission. Both manual and playback routes
+    // require their own exact permission tokens before native colour submission.
     sharedCapabilities.physicalHdrObservation = sharedCapabilities.physicalModeObservation;
     sharedCapabilities.physicalWcgObservation =
         sharedCapabilities.physicalModeObservation && observed.device->wcgEnabled.has_value();
@@ -4913,9 +4928,14 @@ bool CWinSystemWayland::MessagePump()
         KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE")),
         sharedCapabilities.nativeModeSubmission && m_kwinManagementObserver->CanCreateConfiguration(4),
         getenv("KODI_W3_KWIN_COLOUR_TRANSACTION_ENABLE"));
-    sharedCapabilities.nativeHdrSubmission = manualColourPermission;
-    sharedCapabilities.nativeWcgSubmission = manualColourPermission;
-    sharedCapabilities.physicalHdrVerification = manualColourPermission &&
+    const bool internalColourPermission = KWinPlaybackColourRequestPermissionEnabled(
+        KWinPlaybackModeRequestPermissionEnabled(sharedCapabilities.CanRequestAndVerifyModes(),
+                                                 getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS")),
+        sharedCapabilities.nativeModeSubmission && m_kwinManagementObserver->CanCreateConfiguration(4),
+        getenv("KODI_W3_KWIN_INTERNAL_COLOUR_REQUESTS"));
+    sharedCapabilities.nativeHdrSubmission = manualColourPermission || internalColourPermission;
+    sharedCapabilities.nativeWcgSubmission = sharedCapabilities.nativeHdrSubmission;
+    sharedCapabilities.physicalHdrVerification = sharedCapabilities.nativeHdrSubmission &&
                                                  sharedCapabilities.physicalModeVerification;
     sharedCapabilities.physicalWcgVerification = sharedCapabilities.physicalHdrVerification;
 
@@ -4940,6 +4960,7 @@ bool CWinSystemWayland::MessagePump()
     sharedAvailability.manualRequestPermitted = manualPermission;
     sharedAvailability.manualColourRequestPermitted = manualColourPermission;
     sharedAvailability.internalRequestPermitted = internalPermission;
+    sharedAvailability.internalColourRequestPermitted = internalColourPermission;
     sharedAvailability.nativeTransactionOutstanding =
         m_kwinTransactionBaseline.has_value() ||
         (m_kwinNativeConfigurationOwner && m_kwinNativeConfigurationOwner->HasConfiguration());

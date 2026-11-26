@@ -100,6 +100,8 @@ std::optional<KODI::WINDOWING::DisplayAdaptationSettingsValues> ReadDisplayAdapt
   KODI::WINDOWING::DisplayAdaptationSettingsValues values;
   values.refreshAdjustmentSetting =
       settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE);
+  values.automaticHdr = settings->GetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICHDR);
+  values.automaticSdr = settings->GetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR);
   for (const auto& value : settings->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST))
     values.resolutionWhitelist.push_back(value.asString());
   values.doubleRefreshRatePreferred = settings->GetBool("videoscreen.whitelistdoublerefreshrate");

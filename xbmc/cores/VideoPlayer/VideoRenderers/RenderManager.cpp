@@ -6082,9 +6082,10 @@ bool CRenderManager::Configure()
     // The displaced renderer's own B3 binding is the only source of the
     // realization being retired. The common coordinator is only checked for
     // a currently valid active/retiring correlation.
-    const auto displacedBinding = renderer->GetPresentationTargetRealizationBinding();
-    if (displacedBinding)
+    const auto displacedBindings = renderer->GetPresentationTargetRealizationBindings();
+    for (const auto& binding : displacedBindings)
     {
+      const auto* displacedBinding = &binding;
       bool bindingCorrelated{false};
       {
         std::unique_lock presentationLock(m_presentlock);
@@ -6095,7 +6096,10 @@ bool CRenderManager::Configure()
                  target->identity == displacedBinding->targetIdentity;
         };
         bindingCorrelated = displacedBinding->IsStructurallyValid() &&
-                            (matches(targetSnapshot.active) || matches(targetSnapshot.retiring));
+                            (matches(targetSnapshot.active) || matches(targetSnapshot.retiring) ||
+                             (CServiceBroker::GetWinSystem() &&
+                              CServiceBroker::GetWinSystem()->PreservesPresentationTargetOnVideoDetach() &&
+                              matches(targetSnapshot.preparing)));
       }
       if (!bindingCorrelated)
       {
@@ -7409,13 +7413,13 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   }
 
   const auto* const winSystem = CServiceBroker::GetWinSystem();
+  const bool preserveGuiTarget = winSystem && winSystem->PreservesPresentationTargetOnVideoDetach();
   if (!winSystem || !winSystem->UsesPlatformPresentationActivation())
   {
-    // Legacy renderer backends keep their established target teardown behavior. For
-    // platform-activated presentation (Wayland Vulkan), this RenderManager owns only video
-    // participation: the application-lifetime window-system authority owns ACTIVE/PREPARING/
-    // RETIRING physical targets. Stop must not retire a still-valid GUI target; terminal
-    // window-system destruction retires it after the native surface is actually destroyed.
+    // Legacy backends retire the active target on stop. Wayland EGL instead
+    // retains the still-current physical GUI drawable, while cancelling a
+    // video PREPARING target and draining the exact existing predecessor.
+    // Platform-activated backends retain their existing owner path above.
     std::vector<KODI::VIDEO::PresentationTargetInstance> shutdownTargetRetirements;
     {
       std::unique_lock presentationLock(m_presentlock);
@@ -7426,7 +7430,7 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
         static_cast<void>(m_presentationTargetAuthority.MarkTerminal(
             snapshot.preparing->generation));
       }
-      if (snapshot.active &&
+      if (!preserveGuiTarget && snapshot.active &&
           m_presentationTargetAuthority.BeginRetirement(snapshot.active->generation) ==
               KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED)
       {
@@ -7472,7 +7476,7 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   // The application-lifetime transition service owns retirement progression. Before the video
   // participant detaches, transfer exact B3 terminality for its bound realization; a later
   // GUI-only successor must not depend on this RenderManager remaining alive.
-  if (winSystem && winSystem->UsesPlatformPresentationActivation())
+  if (winSystem && (winSystem->UsesPlatformPresentationActivation() || preserveGuiTarget))
   {
     std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
     CBaseRenderer* renderer{nullptr};
@@ -7482,9 +7486,12 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
     }
     if (renderer)
     {
-      const auto binding = renderer->GetPresentationTargetRealizationBinding();
-      if (binding && binding->IsStructurallyValid())
+      const auto bindings = renderer->GetPresentationTargetRealizationBindings();
+      for (const auto& exactBinding : bindings)
       {
+        const auto* binding = &exactBinding;
+        if (!binding->IsStructurallyValid())
+          continue;
         const KODI::VIDEO::PresentationTargetRealizationParticipantIdentity participant{
             binding->targetGeneration, binding->targetIdentity,
             renderer->GetRendererExecutionGeneration()};
@@ -11775,7 +11782,16 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
   return candidate;
 }
 
-KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const VideoPicture& picture)
+bool CRenderManager::IsDecodedDisplayAdaptationSourceCurrent(const VideoPictureIdentity& picture)
+{
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+  return picture.IsPresentationAdmissible() &&
+         m_dvdClock.GetTimelineGeneration() == picture.timelineGeneration &&
+         m_sourceLifetimeAuthority == VideoSourceLifetimeIdentity::FromPicture(picture);
+}
+
+KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
+    const VideoPicture& picture, KODI::WINDOWING::PlaybackVideoContentEvidence* adaptationEvidence)
 {
   KODI::VIDEO::VideoColorPolicySnapshots coherentCandidate =
       BuildColorPolicySnapshotCandidate();
@@ -11796,6 +11812,69 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(const Vid
     ExecuteAuthorityRevocationFanoutUnlocked(*revocation);
     CLog::LogF(LOGDEBUG, "VIDEOCOLOR published {}", KODI::VIDEO::ToString(snapshots));
   }
+  // Prospective policy must consume the published generations, never the raw candidate.
+  if (adaptationEvidence)
+  {
+    using namespace KODI::WINDOWING;
+    using KODI::VIDEO::ProspectiveNativeColourRequirement;
+    adaptationEvidence->nativeColourRequirement = {};
+    const auto* winSystem = CServiceBroker::GetWinSystem();
+    const auto backend = winSystem ? winSystem->GetPhysicalDisplayAdaptationBackendStatus()
+                                   : PhysicalDisplayAdaptationBackendStatus{};
+    const auto physical = backend.colourRequestsPermitted
+                              ? winSystem->GetQualifiedPhysicalDisplaySnapshot()
+                              : std::nullopt;
+    const auto scan = KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
+    if (physical && physical->HasQualifiedCurrentMode() && scan)
+    {
+      std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
+      const auto currentPolicy = m_colorPolicySnapshotOwner.GetPublished();
+      const auto lifetime = VideoSourceLifetimeIdentity::FromPicture(picture.identity);
+      if (currentPolicy && snapshots.HasValidGenerations() &&
+          KODI::VIDEO::GetAuthorityTuple(*currentPolicy) ==
+              KODI::VIDEO::GetAuthorityTuple(snapshots) &&
+          !m_terminalShutdownPending && m_acceptingPresentations && m_pRenderer &&
+          m_renderState == STATE_CONFIGURED && picture.identity.IsPresentationAdmissible() &&
+          m_sourceLifetimeAuthority == lifetime &&
+          m_dvdClock.GetTimelineGeneration() == picture.identity.timelineGeneration &&
+          m_configuredCadenceSourceLifetime == lifetime &&
+          m_pRenderer->GetRendererExecutionGeneration() != 0 &&
+          KODI::VIDEO::HasSameRendererColorCapabilities(
+              snapshots.renderer, m_pRenderer->GetColorCapabilities()))
+      {
+        if (adaptationEvidence->effectivePresentationCadence.value !=
+            ExactPositiveRationalFromFloat(m_fps))
+          adaptationEvidence->effectivePresentationCadence = {};
+        const auto requirement = KODI::VIDEO::ResolveProspectiveNativeColourRequirement(
+            {picture.sourceColorState, *scan}, snapshots.renderer,
+            snapshots.settings, physical->currentObservation->colour.hdrSupported == true);
+        std::optional<PlaybackNativeColourRequirement> route;
+        switch (requirement)
+        {
+          case ProspectiveNativeColourRequirement::PRESERVE:
+            route = PlaybackNativeColourRequirement::PRESERVE;
+            break;
+          case ProspectiveNativeColourRequirement::REQUIRE_SDR:
+            route = PlaybackNativeColourRequirement::REQUIRE_SDR;
+            break;
+          case ProspectiveNativeColourRequirement::REQUIRE_HDR:
+            route = PlaybackNativeColourRequirement::REQUIRE_HDR;
+            break;
+          case ProspectiveNativeColourRequirement::UNDETERMINED:
+            break;
+        }
+        if (route)
+          adaptationEvidence->nativeColourRequirement = {
+              route, PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+              PlaybackEvidenceQualification::QUALIFIED};
+      }
+      else
+        adaptationEvidence->effectivePresentationCadence = {};
+    }
+    else
+      adaptationEvidence->effectivePresentationCadence = {};
+  }
+
   const auto scanMode =
       KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
   const auto recordPolicyDecision = [&picture](
@@ -16495,6 +16574,15 @@ void CRenderManager::ApplyPresentationTargetRetirementProgress()
     if (!snapshot.retiring)
       return;
     retiring = snapshot.retiring;
+  }
+
+  if (winSystem && winSystem->PreservesPresentationTargetOnVideoDetach())
+  {
+    // GUI-only targets need not have a renderer participant. A stale result
+    // cannot manufacture evidence: the observation below still checks every
+    // exact registered execution lifetime.
+    static_cast<void>(RequestPresentationTargetRealizationRetirement(
+        retiring->generation, retiring->identity));
   }
 
   std::string unavailableReason;

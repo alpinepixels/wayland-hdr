@@ -77,6 +77,14 @@ inline constexpr auto KWIN_MAX_PHYSICAL_OBSERVATION_AGE = std::chrono::hours{24}
   return nativeExecutionAvailable && KWinInternalModeRequestGateEnabled(internalGate);
 }
 
+//! Separate automatic-colour qualification permission; the manual file gate grants none.
+[[nodiscard]] inline bool KWinPlaybackColourRequestPermissionEnabled(
+    bool playbackPermission, bool protocolSupported, const char* colourGate)
+{
+  return playbackPermission && protocolSupported && colourGate &&
+         std::string_view(colourGate) == "QUALIFIED_INTERNAL_COLOUR_REQUESTS";
+}
+
 //! Stable mapping from the completed KWin value snapshot into the shared contract.
 //! Connector names and Kodi resolution indices are descriptive only and never identities.
 [[nodiscard]] inline BackendScopedDisplayIdentity KWinNativeModeContractIdentity(
@@ -336,31 +344,25 @@ KWinManualConfiguration(const KWinManualModeRequest& request)
   return {request.retainMode ? Mode::RETAIN : Mode::SELECT, request.hdr, request.wcg};
 }
 
-//! The explicit manual qualification path may carry colour. Playback ingress remains R69-only.
-[[nodiscard]] inline bool IsKWinNativeIntentAdmissible(const PhysicalDisplayModeIntent& intent)
+//! Legacy mode-only requests retain their established contract. Nonlegacy playback requires
+//! its own explicit colour permission; manual qualification does not supply that permission.
+[[nodiscard]] inline bool IsKWinNativeIntentAdmissible(const PhysicalDisplayModeIntent& intent,
+                                                       bool playbackColourPermitted = false)
 {
   return intent.IsValid() ||
-         (intent.origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL &&
-          intent.IsConfigurationValid() && !intent.configuration.IsLegacyModeOnly());
+         (intent.IsConfigurationValid() && !intent.configuration.IsLegacyModeOnly() &&
+          (intent.origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL ||
+           playbackColourPermitted));
 }
 
 [[nodiscard]] inline bool IsKWinNativeIntentQualified(
     const PhysicalDisplayModeIntent& intent, const QualifiedPhysicalDisplaySnapshot& snapshot,
-    std::chrono::steady_clock::time_point now)
+    std::chrono::steady_clock::time_point now, bool playbackColourPermitted = false)
 {
   if (intent.configuration.IsLegacyModeOnly())
     return intent.IsQualifiedBy(snapshot, now, KWIN_MAX_PHYSICAL_OBSERVATION_AGE);
-  using Decision = KODI::WINDOWING::PhysicalDisplayConfigurationDecision;
-  if (!IsKWinNativeIntentAdmissible(intent))
-    return false;
-  const auto assessment = KODI::WINDOWING::AssessPhysicalDisplayConfiguration(intent, snapshot, now);
-  return assessment.decision == Decision::CHANGE_REQUIRED &&
-         snapshot.capabilities.physicalHdrObservation &&
-         snapshot.capabilities.physicalHdrVerification &&
-         snapshot.capabilities.physicalWcgObservation &&
-         snapshot.capabilities.physicalWcgVerification &&
-         snapshot.currentObservation && snapshot.currentObservation->colour.hdrEnabled.has_value() &&
-         snapshot.currentObservation->colour.wcgEnabled.has_value();
+  return IsKWinNativeIntentAdmissible(intent, playbackColourPermitted) &&
+         KODI::WINDOWING::IsPhysicalDisplayConfigurationChangeQualified(intent, snapshot, now);
 }
 
 [[nodiscard]] inline std::optional<PhysicalDisplayModeIntent> BuildManualPhysicalModeIntent(
@@ -411,9 +413,11 @@ KWinManualConfiguration(const KWinManualModeRequest& request)
     const PhysicalDisplayModeIntent& intent,
     const QualifiedPhysicalDisplaySnapshot& snapshot,
     const KWinQualifiedPhysicalModeCatalogue& catalogue,
-    const KWinSelectedOutputObservation& observation)
+    const KWinSelectedOutputObservation& observation,
+    bool playbackColourPermitted = false)
 {
-  if (!IsKWinNativeIntentQualified(intent, snapshot, std::chrono::steady_clock::now()) ||
+  if (!IsKWinNativeIntentQualified(intent, snapshot, std::chrono::steady_clock::now(),
+                                  playbackColourPermitted) ||
       observation.status != KWinOutputObservationStatus::CURRENT || !observation.device ||
       intent.identity.sequence == 0)
     return std::nullopt;
@@ -554,7 +558,8 @@ KWinManualConfiguration(const KWinManualModeRequest& request)
   return lhs.output == rhs.output && lhs.target.SameMode(rhs.target) &&
          lhs.configuration.mode == rhs.configuration.mode &&
          lhs.configuration.hdr == rhs.configuration.hdr &&
-         lhs.configuration.wcg == rhs.configuration.wcg;
+         lhs.configuration.wcg == rhs.configuration.wcg &&
+         lhs.configuration.requireColourWitness == rhs.configuration.requireColourWitness;
 }
 
 struct KWinDisplayAdaptationAvailability
@@ -566,6 +571,7 @@ struct KWinDisplayAdaptationAvailability
   bool internalRequestPermitted{};
   bool nativeTransactionOutstanding{};
   bool manualColourRequestPermitted{};
+  bool internalColourRequestPermitted{};
 
   [[nodiscard]] bool CanAdmitManualRequest() const noexcept
   {
@@ -599,7 +605,8 @@ struct KWinPendingPhysicalModeRequest
         (origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL ||
          identity.sequence != manualIngress->requestSequence || manualIngress->requestSequence == 0))
       return false;
-    if (intent && (!IsKWinNativeIntentAdmissible(*intent) || intent->identity != identity ||
+    // Structural validity is not permission. The mailbox and final submission enforce the gate.
+    if (intent && (!IsKWinNativeIntentAdmissible(*intent, true) || intent->identity != identity ||
                    intent->origin != origin))
       return false;
     return !manualIngress || !intent || origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
@@ -692,6 +699,8 @@ public:
         (m_preparingRequest->intent->session != std::optional{authorization.session} ||
          m_preparingRequest->intent->contentRevision !=
              std::optional{authorization.contentRevision} ||
+         (!m_preparingRequest->intent->configuration.IsLegacyModeOnly() &&
+          m_preparingRequest->intent->nativeColourRequirement != authorization.nativeColourRequirement) ||
          authorization.IsRevoked()))
       m_preparingRequest->withdrawn = true;
   }
@@ -715,11 +724,14 @@ public:
 
   [[nodiscard]] KWinIntentPublishResult PublishIntent(PhysicalDisplayModeIntent intent)
   {
-    if (!intent.IsValid() || intent.origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL)
+    if (!IsKWinNativeIntentAdmissible(intent, true) ||
+        intent.origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL)
       return KWinIntentPublishResult::INVALID;
 
     std::lock_guard lock{m_mutex};
-    if (!m_availability.internalRequestPermitted)
+    if (!m_availability.internalRequestPermitted ||
+        (!intent.configuration.IsLegacyModeOnly() &&
+         !m_availability.internalColourRequestPermitted))
       return KWinIntentPublishResult::DISABLED;
     const auto origin = intent.origin;
     KWinPendingPhysicalModeRequest next{intent.identity, intent.admissionDeadline, std::nullopt,
@@ -851,12 +863,20 @@ public:
         m_preparingRequest->manualIngress->HasColourConfiguration() &&
         (!m_availability.manualRequestPermitted || !m_availability.manualColourRequestPermitted))
       return KWinPendingSubmissionResult::SUPERSEDED;
+    if (m_preparingRequest->origin != DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL &&
+        m_preparingRequest->intent &&
+        !m_preparingRequest->intent->configuration.IsLegacyModeOnly() &&
+        (!m_availability.internalRequestPermitted ||
+         !m_availability.internalColourRequestPermitted))
+      return KWinPendingSubmissionResult::SUPERSEDED;
     if (m_preparingRequest->origin == DisplayModeRequestOrigin::PLAYBACK_POLICY)
     {
       const auto& intent = m_preparingRequest->intent;
       if (!intent || !m_playbackAuthorization || m_playbackAuthorization->IsRevoked() ||
           intent->session != std::optional{m_playbackAuthorization->session} ||
           intent->contentRevision != std::optional{m_playbackAuthorization->contentRevision} ||
+          (!intent->configuration.IsLegacyModeOnly() &&
+           intent->nativeColourRequirement != m_playbackAuthorization->nativeColourRequirement) ||
           !m_playbackPolicyRevision || intent->policyRevision != m_playbackPolicyRevision)
         return KWinPendingSubmissionResult::SUPERSEDED;
     }

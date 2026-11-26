@@ -341,6 +341,7 @@ struct PhysicalDisplayAdaptationBackendStatus
   bool nativeExecutionAvailable{};
   bool newRequestsPermitted{};
   bool transactionOutstanding{};
+  bool colourRequestsPermitted{};
 
   [[nodiscard]] PhysicalDisplayAdaptationBackendState State() const noexcept
   {
@@ -479,6 +480,17 @@ struct PlaybackContentRevision
   bool operator==(const PlaybackContentRevision&) const = default;
 };
 
+//! Identity carried with the stream-change envelope, never inferred from the newest parent item.
+struct PlaybackDisplayContentIdentity
+{
+  PlaybackSessionIdentity session;
+  PlaybackContentRevision revision;
+  [[nodiscard]] bool IsValid() const noexcept { return session.IsValid() && revision.IsValid(); }
+  bool operator==(const PlaybackDisplayContentIdentity&) const = default;
+};
+
+enum class PlaybackNativeColourRequirement;
+
 //! Latest worker-published playback context used only to revoke unsubmitted native intents.
 //! This value does not grant display, selection, or native execution authority.
 struct PlaybackDisplayModeAuthorization
@@ -487,6 +499,7 @@ struct PlaybackDisplayModeAuthorization
   PlaybackContentRevision contentRevision;
   bool itemBoundary{};
   bool stopped{};
+  std::optional<PlaybackNativeColourRequirement> nativeColourRequirement;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -638,6 +651,14 @@ struct PlaybackEvidenceFact
   bool operator==(const PlaybackEvidenceFact&) const = default;
 };
 
+//! Prospective processed-output requirement; does not confer physical or presentation authority.
+enum class PlaybackNativeColourRequirement
+{
+  PRESERVE,
+  REQUIRE_SDR,
+  REQUIRE_HDR,
+};
+
 //! Evidence fields are independently qualified: demuxer rate is not assumed to be output cadence.
 struct PlaybackVideoContentEvidence
 {
@@ -648,6 +669,7 @@ struct PlaybackVideoContentEvidence
   PlaybackEvidenceFact<ExactPositiveRational> frameDurationNanoseconds;
   PlaybackEvidenceFact<VideoScanType> scanType;
   PlaybackEvidenceFact<ExactPositiveRational> effectivePresentationCadence;
+  PlaybackEvidenceFact<PlaybackNativeColourRequirement> nativeColourRequirement;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -664,11 +686,33 @@ struct PlaybackVideoContentEvidence
                               value == VideoScanType::INTERLACED;
                      }) &&
            factValid(effectivePresentationCadence,
-                     [](const auto& value) { return value.IsValid(); });
+                     [](const auto& value) { return value.IsValid(); }) &&
+           factValid(nativeColourRequirement,
+                     [](const auto value)
+                     {
+                       return value == PlaybackNativeColourRequirement::PRESERVE ||
+                              value == PlaybackNativeColourRequirement::REQUIRE_SDR ||
+                              value == PlaybackNativeColourRequirement::REQUIRE_HDR;
+                     }) &&
+           (!nativeColourRequirement.value ||
+            (nativeColourRequirement.IsQualified() &&
+             nativeColourRequirement.provenance ==
+                 PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION));
   }
 
   bool operator==(const PlaybackVideoContentEvidence&) const = default;
 };
+
+//! Merge only the prospective fact from the current decoded content. Absence explicitly revokes it.
+[[nodiscard]] inline bool MergePlaybackNativeColourEvidence(
+    PlaybackVideoContentEvidence& destination, const PlaybackVideoContentEvidence& decoded)
+{
+  if (!destination.IsValid() || !decoded.IsValid() || destination.session != decoded.session ||
+      destination.contentRevision != decoded.contentRevision)
+    return false;
+  destination.nativeColourRequirement = decoded.nativeColourRequirement;
+  return true;
+}
 
 //! Build evidence from exact stream rate/scale values. A demuxer hint remains provisional;
 //! effective cadence is qualified only after the current decoded presentation establishes scan.
@@ -836,6 +880,8 @@ struct DisplayAdaptationPolicy
   bool doubleRefreshRatePreferred{};
   bool allowThreeToTwoPulldown{};
   std::vector<AdvancedDisplayRefreshOverride> advancedOverrides;
+  bool automaticHdr{};
+  bool automaticSdr{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -995,10 +1041,12 @@ struct PhysicalDisplayConfigurationRequirement
   PhysicalDisplayModeRequirement mode{PhysicalDisplayModeRequirement::SELECT};
   std::optional<bool> hdr;
   std::optional<bool> wcg;
+  bool requireColourWitness{};
 
   [[nodiscard]] bool IsLegacyModeOnly() const noexcept
   {
-    return mode == PhysicalDisplayModeRequirement::SELECT && !hdr && !wcg;
+    return mode == PhysicalDisplayModeRequirement::SELECT && !hdr && !wcg &&
+           !requireColourWitness;
   }
 };
 
@@ -1033,6 +1081,7 @@ struct PhysicalDisplayModeIntent
   std::optional<PlaybackContentRevision> contentRevision;
   std::optional<DisplayAdaptationPolicyRevision> policyRevision;
   PhysicalDisplayConfigurationRequirement configuration{};
+  std::optional<PlaybackNativeColourRequirement> nativeColourRequirement;
 
   [[nodiscard]] bool IsConfigurationValid() const noexcept
   {
@@ -1155,6 +1204,44 @@ struct PhysicalDisplayModeIntent
   if (!changeMode && !changeHdr && !changeWcg)
     return {Decision::NO_CHANGE};
   return {Decision::CHANGE_REQUIRED, changeMode, changeHdr, changeWcg};
+}
+
+//! Shared change qualification for nonlegacy native configuration. The retained properties
+//! are part of the physical witness even when only one property is requested to change.
+[[nodiscard]] inline bool IsPhysicalDisplayConfigurationChangeQualified(
+    const PhysicalDisplayModeIntent& intent,
+    const QualifiedPhysicalDisplaySnapshot& snapshot,
+    std::chrono::steady_clock::time_point now)
+{
+  if (intent.configuration.IsLegacyModeOnly())
+    return false;
+  const auto assessment = AssessPhysicalDisplayConfiguration(intent, snapshot, now);
+  return assessment.decision == PhysicalDisplayConfigurationDecision::CHANGE_REQUIRED &&
+         snapshot.capabilities.physicalModeVerification &&
+         snapshot.capabilities.physicalHdrObservation &&
+         snapshot.capabilities.physicalHdrVerification &&
+         snapshot.capabilities.physicalWcgObservation &&
+         snapshot.capabilities.physicalWcgVerification &&
+         snapshot.currentObservation && snapshot.currentObservation->colour.hdrEnabled.has_value() &&
+         snapshot.currentObservation->colour.wcgEnabled.has_value();
+}
+
+//! Application-side publication qualification. Native permission is an independent backend fact;
+//! a supported manual colour path never grants playback permission.
+[[nodiscard]] inline bool IsPlaybackDisplayConfigurationQualified(
+    const PhysicalDisplayModeIntent& intent,
+    const QualifiedPhysicalDisplaySnapshot& snapshot,
+    const PhysicalDisplayAdaptationBackendStatus& backend,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::duration maximumObservationAge)
+{
+  if (intent.origin != DisplayModeRequestOrigin::PLAYBACK_POLICY &&
+      intent.origin != DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION)
+    return false;
+  if (intent.configuration.IsLegacyModeOnly())
+    return intent.IsQualifiedBy(snapshot, now, maximumObservationAge);
+  return backend.colourRequestsPermitted &&
+         IsPhysicalDisplayConfigurationChangeQualified(intent, snapshot, now);
 }
 
 enum class PlaybackDisplayRestorationDisposition
@@ -1667,6 +1754,46 @@ enum class PhysicalDisplayRestorationScope
       return observation.colour.hdrEnabled.has_value() && observation.colour.wcgEnabled.has_value();
   }
   return false;
+}
+
+//! The optional target is policy, not physical evidence. No automatic WCG policy is implied.
+[[nodiscard]] inline std::optional<bool> ResolvePlaybackNativeHdrTarget(
+    const PlaybackVideoContentEvidence& evidence, const DisplayAdaptationPolicy& policy)
+{
+  if (!evidence.IsValid() || !evidence.nativeColourRequirement.IsQualified())
+    return std::nullopt;
+  if (*evidence.nativeColourRequirement.value == PlaybackNativeColourRequirement::REQUIRE_HDR &&
+      policy.automaticHdr)
+    return true;
+  if (*evidence.nativeColourRequirement.value == PlaybackNativeColourRequirement::REQUIRE_SDR &&
+      policy.automaticSdr)
+    return false;
+  return std::nullopt;
+}
+
+//! Use the same witness scope for all native mutations in a display session.
+[[nodiscard]] inline std::optional<PhysicalDisplayConfigurationRequirement>
+BuildPlaybackConfigurationRequirement(PhysicalDisplayRestorationScope scope,
+                                     const PhysicalDisplayModeObservation& current,
+                                     bool changeMode,
+                                     std::optional<bool> desiredHdr)
+{
+  if (!HasPhysicalConfigurationEvidence(current, scope))
+    return std::nullopt;
+  if (scope == PhysicalDisplayRestorationScope::MODE_ONLY)
+    return changeMode && !desiredHdr ? std::optional{PhysicalDisplayConfigurationRequirement{}}
+                                    : std::nullopt;
+  if (!changeMode && (!desiredHdr || desiredHdr == current.colour.hdrEnabled))
+    return std::nullopt;
+  PhysicalDisplayConfigurationRequirement requirement;
+  requirement.mode = changeMode ? PhysicalDisplayModeRequirement::SELECT
+                                : PhysicalDisplayModeRequirement::RETAIN;
+  // Preserve unrequested colours at native preparation; do not turn an observation into
+  // a stale explicit target. The witness scope is independent of the requested mutations.
+  if (desiredHdr != current.colour.hdrEnabled)
+    requirement.hdr = desiredHdr;
+  requirement.requireColourWitness = true;
+  return requirement;
 }
 
 enum class PhysicalDisplayConfigurationComparison

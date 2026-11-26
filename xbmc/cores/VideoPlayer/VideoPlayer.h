@@ -696,6 +696,7 @@ protected:
   uint64_t m_packetSequence{0};
   KODI::WINDOWING::PlaybackSessionIdentity m_displayAdaptationSession{};
   std::uint64_t m_displayAdaptationContentRevision{};
+  std::optional<DecodedDisplayAdaptationEvidence> m_decodedDisplayAdaptationEvidence;
 
   CPlaybackOutputAdmission m_outputAdmission;
 

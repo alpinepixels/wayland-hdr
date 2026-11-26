@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoColorSemanticCandidate.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "utils/HDRCapabilities.h"
@@ -243,6 +244,109 @@ VideoColorPolicyResult Resolve(VideoSourceColorState source,
   return result;
 }
 } // unnamed namespace
+
+TEST(TestVideoColorPolicy, ProspectiveNativePqDoesNotGrantPresentationAuthority)
+{
+  using Requirement = ProspectiveNativeColourRequirement;
+  for (const auto classification : {VideoSourceClassification::HDR10,
+                                    VideoSourceClassification::HDR10_PLUS,
+                                    VideoSourceClassification::HLG,
+                                    VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+                                    VideoSourceClassification::DOLBY_VISION_PROFILE_7,
+                                    VideoSourceClassification::DOLBY_VISION_PROFILE_8_1})
+  {
+    const auto source = Source(classification);
+    const VideoColorPolicyInput input{source};
+    ASSERT_TRUE(source.IsStructurallyValid());
+    EXPECT_EQ(ResolveProspectiveNativeColourRequirement(input, Renderer(), Settings(), true),
+              Requirement::REQUIRE_HDR);
+    EXPECT_EQ(ResolveProspectiveNativeColourRequirement(input, Renderer(), Settings(), false),
+              Requirement::UNDETERMINED);
+    const auto actual = ResolveVideoColorPolicy(input, Renderer(), SdrDisplay(), Settings());
+    EXPECT_NE(actual.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+    EXPECT_FALSE(actual.displayHdrEnabled);
+  }
+  const auto source = Source(VideoSourceClassification::HDR10);
+  auto display = HdrDisplay();
+  display.peakLuminanceNits.reset();
+  auto settings = Settings();
+  settings.toneMapMethod = VideoToneMapMethod::OFF;
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({source}, Renderer(), settings, true),
+            Requirement::REQUIRE_HDR);
+  EXPECT_EQ(ResolveVideoColorPolicy({source}, Renderer(), display, settings).execution,
+            ColorExecutionDisposition::REJECT);
+}
+
+TEST(TestVideoColorPolicy, ProspectiveNativeRouteRequiresPublishedSnapshotGenerations)
+{
+  using Requirement = ProspectiveNativeColourRequirement;
+  VideoColorPolicySnapshots candidate{Renderer(), SdrDisplay(), Settings()};
+  candidate.renderer.generation = 0;
+  candidate.settings.generation = 0;
+  candidate.display.generation = 0;
+  VideoColorPolicySnapshotOwner owner;
+  const auto published = owner.Publish(candidate);
+  ASSERT_TRUE(published.HasValidGenerations());
+  for (const auto classification : {VideoSourceClassification::HDR10,
+                                    VideoSourceClassification::HDR10_PLUS,
+                                    VideoSourceClassification::HLG,
+                                    VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+                                    VideoSourceClassification::DOLBY_VISION_PROFILE_7,
+                                    VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
+                                    VideoSourceClassification::SDR})
+  {
+    const auto source = Source(classification);
+    EXPECT_EQ(ResolveProspectiveNativeColourRequirement({source}, candidate.renderer,
+                                                        candidate.settings, true),
+              Requirement::UNDETERMINED);
+    EXPECT_EQ(ResolveProspectiveNativeColourRequirement({source}, published.renderer,
+                                                        published.settings, true),
+              classification == VideoSourceClassification::SDR ? Requirement::REQUIRE_SDR
+                                                               : Requirement::REQUIRE_HDR);
+  }
+}
+
+TEST(TestVideoColorPolicy, ProspectiveNativePqPreservesSourceAndRendererQualification)
+{
+  using Requirement = ProspectiveNativeColourRequirement;
+  auto dv = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  auto renderer = Renderer();
+  renderer.dolbyVision = DolbyVisionProcessingCapability::NONE;
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({dv}, renderer, Settings(), true),
+            Requirement::UNDETERMINED);
+  dv.dynamicMetadata.dolbyVisionRpu = Metadata(DynamicMetadataStatus::ABSENT);
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({dv}, Renderer(), Settings(), true),
+            Requirement::UNDETERMINED);
+  const auto hdr = Source(VideoSourceClassification::HDR10);
+  renderer.sourceImport = SourceImportCapability::UNSUPPORTED;
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({hdr}, renderer, Settings(), true),
+            Requirement::UNDETERMINED);
+  const auto unknown = Source(VideoSourceClassification::UNKNOWN);
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({unknown}, Renderer(), Settings(), true),
+            Requirement::UNDETERMINED);
+}
+
+TEST(TestVideoColorPolicy, ProspectiveNativeSdrHonoursProcessingAndForceHdrPreference)
+{
+  using Requirement = ProspectiveNativeColourRequirement;
+  const auto sdr = Source(VideoSourceClassification::SDR);
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({sdr}, Renderer(), Settings(), false),
+            Requirement::REQUIRE_SDR);
+  auto settings = Settings();
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_HDR;
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({sdr}, Renderer(), settings, true),
+            Requirement::PRESERVE);
+  settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  const auto hdr = Source(VideoSourceClassification::HDR10);
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({hdr}, Renderer(), settings, true),
+            Requirement::REQUIRE_SDR);
+  const auto dv = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({dv}, Renderer(), settings, true),
+            Requirement::UNDETERMINED);
+  settings.toneMapMethod = VideoToneMapMethod::OFF;
+  EXPECT_EQ(ResolveProspectiveNativeColourRequirement({hdr}, Renderer(), settings, true),
+            Requirement::UNDETERMINED);
+}
 
 TEST(TestVideoColorPolicyTransport, RejectIsFailClosedByDefault)
 {

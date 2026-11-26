@@ -250,6 +250,8 @@ private:
     KODI::WINDOWING::PlaybackSessionIdentity displaySession;
     bool restorationRequired{};
     std::optional<KODI::WINDOWING::PhysicalDisplayTransactionOutcomeKind> lastObservedOutcome;
+    KODI::WINDOWING::PlaybackEvidenceFact<KODI::WINDOWING::ExactPositiveRational> cadence;
+    bool initialRefreshOpportunityConsumed{};
   };
   struct PhysicalAuthorityKey
   {

@@ -1411,8 +1411,10 @@ bool CApplication::OnAction(const CAction& action)
   // Tone Mapping : switch to next tone map method
   if (action.GetID() == ACTION_CYCLE_TONEMAP_METHOD)
   {
-    // Only enables tone mapping switch if display is not HDR capable or HDR is not enabled
-    if (CServiceBroker::GetWinSystem()->IsHDRDisplaySettingEnabled())
+    // On compatibility backends retain the legacy shortcut rule. On modern Wayland,
+    // permission to switch the physical HDR mode is independent of tone mapping policy.
+    auto* winSystem = CServiceBroker::GetWinSystem();
+    if (!winSystem->UsesCompositorManagedHdrOutput() && winSystem->IsHDRDisplaySettingEnabled())
       return true;
 
     if (appPlayer->IsPlayingVideo())
