@@ -30,6 +30,31 @@ using namespace KODI::RENDERING::VULKAN;
 
 namespace
 {
+// Failure context for a replacement that did not reach CURRENT: why the controller waited, what it
+// still holds, and how many further passes it needs. Streamed only when the assertion fails.
+std::string DescribeReplacementWait(VulkanRuntimeGenerationController& controller)
+{
+  using Access = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess;
+  std::ostringstream out;
+  const char* reason = Access::LastProgressFailureReason(controller);
+  out << "reason=" << (reason ? reason : "none")
+      << " state=" << static_cast<int>(controller.CurrentState()) << " activationPhase="
+      << (controller.ActivationPhase() ? static_cast<int>(*controller.ActivationPhase()) : -1)
+      << " transaction=" << Access::HasActivationTransaction(controller)
+      << " stagedSuccessor="
+      << (Access::StagedSuccessorCandidateIncludingStale(controller) != nullptr)
+      << " retainedPredecessor=" << (Access::RetainedPredecessorRuntime(controller) != nullptr)
+      << " passes:";
+  for (unsigned int pass = 0; pass < 8; ++pass)
+  {
+    const auto progress = controller.Progress();
+    reason = Access::LastProgressFailureReason(controller);
+    out << ' ' << static_cast<int>(progress) << '/' << (reason ? reason : "none");
+    if (progress == VulkanRuntimeGenerationProgress::CURRENT)
+      break;
+  }
+  return out.str();
+}
 unsigned int g_failOutputImageCreateCalls{};
 
 std::optional<KODI::VIDEO::PresentationTargetIdentity> MakeTestPqPresentationIdentity(
@@ -4030,7 +4055,12 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   successorRecipe.outputEnvironment = TEST::OutputEnvironment(1, 3, 300.0F);
   ASSERT_TRUE(controller.SetRecipe(successorRecipe));
   host.current->outputEnvironmentIdentity = successorRecipe.outputEnvironment.Identity();
-  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  TEST::VulkanRuntimeGenerationControllerTestAccess::ClearLastProgressFailureReason(controller);
+  const auto buildsBefore = host.builds.size();
+  const auto replacementProgress = controller.Progress();
+  EXPECT_EQ(replacementProgress, VulkanRuntimeGenerationProgress::CURRENT)
+      << "buildsInPass=" << host.builds.size() - buildsBefore << ' '
+      << DescribeReplacementWait(controller);
   ASSERT_TRUE(controller.IsActive());
   ASSERT_TRUE(controller.CurrentExecutionRuntime()->OutputEnvironment());
   EXPECT_EQ(controller.CurrentExecutionRuntime()->OutputEnvironment()->Identity(),
@@ -5380,11 +5410,15 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
             (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
   EXPECT_FLOAT_EQ(*predecessorEnvironment.guiReferenceWhiteNits, 203.0F);
 
+  TEST::VulkanRuntimeGenerationControllerTestAccess::ClearLastProgressFailureReason(controller);
+  const auto buildsBefore = host.builtEnvironmentIdentities.size();
   const auto replacementProgress = controller.Progress();
   EXPECT_EQ(replacementProgress, VulkanRuntimeGenerationProgress::CURRENT)
+      << "buildsInPass=" << host.builtEnvironmentIdentities.size() - buildsBefore << ' '
       << "ownerBindings=" << host.outputOwnerBindings.size()
       << " canceledPublications=" << host.candidatePublicationCancelled.size()
-      << " failedOwnerPublication=" << host.outputOwnerPublicationFailureReason;
+      << " failedOwnerPublication=" << host.outputOwnerPublicationFailureReason << ' '
+      << DescribeReplacementWait(controller);
   ASSERT_TRUE(controller.IsActive());
   ASSERT_NE(controller.CurrentExecutionRuntime(), nullptr);
   EXPECT_EQ(controller.CurrentExecutionRuntime()->OutputEnvironment()->Identity(),

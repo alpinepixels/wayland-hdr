@@ -141,6 +141,12 @@ public:
     return controller.m_lastProgressFailureReason;
   }
 
+  //! Lets a test attribute the next pass's reason to that pass rather than an earlier one.
+  static void ClearLastProgressFailureReason(VulkanRuntimeGenerationController& controller)
+  {
+    controller.m_lastProgressFailureReason = nullptr;
+  }
+
   static std::vector<uint64_t> LastBeginRenderDiagnostic(
       const VulkanRuntimeGenerationController& controller)
   {

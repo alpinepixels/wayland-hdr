@@ -5513,10 +5513,16 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
   // A cancelled activation can retain its candidate in the staged slot solely
   // to drain outstanding execution and resource ownership. That record is
   // retirement-only and must never re-enter activation or presentation.
+  // Once it has drained, build the replacement in this same pass, as the recipe-change path below
+  // does: the retirement is the event that unblocks it, and no later pass is owed.
   if (m_stagedSuccessor->stale)
   {
-    static_cast<void>(ProgressStagedSuccessorRetirement());
-    return VulkanRuntimeGenerationProgress::WAITING;
+    if (!ProgressStagedSuccessorRetirement())
+    {
+      m_lastProgressFailureReason = "STALE_STAGED_SUCCESSOR_RETIREMENT_PENDING";
+      return VulkanRuntimeGenerationProgress::WAITING;
+    }
+    return BuildAndPublishReplacement();
   }
 
   auto& staged = *m_stagedSuccessor;
