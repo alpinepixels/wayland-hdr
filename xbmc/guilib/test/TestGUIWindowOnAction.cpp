@@ -1239,6 +1239,107 @@ TEST(TestGUIWindowTransition, DormantDialogsDoNotProcessButCloseAndPollingObliga
   EXPECT_FALSE(dormant->NeedsDialogProcessing());
 }
 
+TEST(TestGUIWindowTransition, ProcessingSnapshotSurvivesDialogReplacement)
+{
+  class CTrackedDialog : public CGUIWindow
+  {
+  public:
+    CTrackedDialog(int id, unsigned int& calls, unsigned int& destroyed)
+      : CGUIWindow(id, ""), m_calls(calls), m_destroyed(destroyed)
+    {
+    }
+
+    ~CTrackedDialog() override { ++m_destroyed; }
+
+    bool IsDialog() const override { return true; }
+
+    void DoProcess(unsigned int, CDirtyRegionList&) override
+    {
+      ++m_calls;
+      if (onProcess)
+        onProcess();
+    }
+
+    std::function<void()> onProcess;
+
+  private:
+    unsigned int& m_calls;
+    unsigned int& m_destroyed;
+  };
+
+  unsigned int originalCalls = 0;
+  unsigned int originalDestroyed = 0;
+  unsigned int replacementCalls = 0;
+  unsigned int replacementDestroyed = 0;
+
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+
+  constexpr int dialogId = 5493;
+
+  struct CRegisteredWindowCleanup
+  {
+    CGUIWindowManager& manager;
+    int id;
+
+    ~CRegisteredWindowCleanup()
+    {
+      if (manager.GetWindow(id))
+        manager.Remove(id);
+    }
+  } cleanup{manager, dialogId};
+
+  auto* original =
+      new CTrackedDialog(dialogId, originalCalls, originalDestroyed);
+  ASSERT_TRUE(manager.Add(original));
+
+  manager.Process(1);
+  manager.Process(2);
+
+  EXPECT_EQ(originalCalls, 2u);
+  EXPECT_EQ(originalDestroyed, 0u);
+
+  original->onProcess = [&]()
+  {
+    manager.Remove(dialogId);
+
+    // The current immutable snapshot must retain this object.
+    EXPECT_EQ(originalDestroyed, 0u);
+
+    ASSERT_TRUE(manager.Add(
+        new CTrackedDialog(dialogId, replacementCalls, replacementDestroyed)));
+
+    // The replacement belongs to the next processing snapshot.
+    EXPECT_EQ(replacementCalls, 0u);
+  };
+
+  manager.Process(3);
+
+  EXPECT_EQ(originalCalls, 3u);
+  EXPECT_EQ(originalDestroyed, 1u);
+  EXPECT_EQ(replacementCalls, 0u);
+
+  manager.Process(4);
+  manager.Process(5);
+
+  EXPECT_EQ(originalCalls, 3u);
+  EXPECT_EQ(replacementCalls, 2u);
+  EXPECT_EQ(replacementDestroyed, 0u);
+
+  // Outside an active processing pass, the cache must not extend
+  // the lifetime of a removed window.
+  manager.Remove(dialogId);
+  EXPECT_EQ(replacementDestroyed, 1u);
+
+  manager.Process(6);
+  EXPECT_EQ(replacementCalls, 2u);
+}
+
 static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 {
   class CZeroAgeWinSystem : public CTestWinSystem

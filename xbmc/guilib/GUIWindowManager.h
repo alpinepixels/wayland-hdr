@@ -336,6 +336,12 @@ private:
   bool HandleAction(const CAction &action) const;
 
   std::unordered_map<int, std::shared_ptr<CGUIWindow>> m_mapWindows;
+
+  // Immutable processing snapshot, invalidated under the graphics
+  // context lock whenever the registered window map changes.
+  using WindowProcessingSnapshot =
+      std::vector<std::shared_ptr<CGUIWindow>>;
+  std::shared_ptr<const WindowProcessingSnapshot> m_processWindowSnapshot;
   std::vector<std::shared_ptr<CGUIWindow>> m_vecCustomWindows;
   std::vector<std::shared_ptr<CGUIWindow>> m_activeDialogs;
   std::vector<std::shared_ptr<CGUIWindow>> m_deleteWindows;

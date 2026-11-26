@@ -708,6 +708,7 @@ bool CGUIWindowManager::Add(CGUIWindow* pWindow)
     }
 
     m_mapWindows.insert(std::make_pair(id, windowPtr));
+    m_processWindowSnapshot.reset();
   }
   return true;
 }
@@ -776,6 +777,9 @@ void CGUIWindowManager::Remove(int id)
                                          [window](const std::shared_ptr<CGUIWindow>& w)
                                          { return w.get() == window; }),
                           m_activeDialogs.end());
+    // Release the cached snapshot before dropping map ownership.
+    // An in-progress Process call independently retains its snapshot.
+    m_processWindowSnapshot.reset();
     m_mapWindows.erase(it);
   }
   else
@@ -1695,14 +1699,22 @@ void CGUIWindowManager::Process(unsigned int currentTime)
     recordContribution(pWindow->GetID(), false, false, before);
   }
 
-  // process all dialogs - visibility may change etc.
-  // copy shared_ptrs to ensure windows stay alive during iteration even if map is modified
-  std::vector<std::shared_ptr<CGUIWindow>> windows;
-  windows.reserve(m_mapWindows.size());
-  for (const auto& entry : m_mapWindows)
-    windows.emplace_back(entry.second);
+  // Reuse the immutable registry snapshot until registration changes.
+  // Keep a local owner so callbacks can add/remove windows or enter a
+  // nested processing pass without invalidating this iteration.
+  if (!m_processWindowSnapshot)
+  {
+    auto snapshot = std::make_shared<WindowProcessingSnapshot>();
+    snapshot->reserve(m_mapWindows.size());
+    for (const auto& entry : m_mapWindows)
+      snapshot->emplace_back(entry.second);
 
-  for (const auto& window : windows)
+    m_processWindowSnapshot = std::move(snapshot);
+  }
+
+  const auto windows = m_processWindowSnapshot;
+
+  for (const auto& window : *windows)
   {
     // Evaluate eligibility at dispatch, not while taking the lifetime
     // snapshot: an earlier dialog may open or close another dialog.
