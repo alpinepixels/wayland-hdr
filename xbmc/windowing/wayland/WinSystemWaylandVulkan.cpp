@@ -16189,20 +16189,18 @@ bool CWinSystemWaylandVulkan::CommitPresentedGuiOnlySdrReplacement(
       PresentationTargetCoordinatorResult::ACCEPTED)
     return reject("PTA_PRESENTED_COMMIT_REJECTED");
 
+  // Same geometry, new swapchain: the SDR predecessor proof, not the geometry one (which
+  // requires a different drawable and so always rejected this replacement).
   const PresentationTargetUseCorrelation predecessorUse{predecessorTarget.generation,
                                                          predecessorTarget.identity};
-  const OutputPresentedGuiGeometryPredecessor geometryPredecessor{
-      predecessorUse, predecessor.OwnerInstanceIdentity(), predecessor.Generation(),
-      predecessorNative.swapchainGeneration};
-  const auto facts =
-      PublishActiveOutputPreparationFacts(candidate, nullptr, &geometryPredecessor);
+  const auto facts = PublishActiveOutputPreparationFacts(candidate, &predecessorUse);
   m_claimedFirstPresentationAuthority.reset();
   if (facts != OutputPreparationFactsStatus::READY)
   {
     CLog::Log(LOGFATAL,
               "PHYSICAL_PROMOTION GUI SDR successor PRESENTED but active output facts "
-              "were not published status={}; requesting shutdown",
-              static_cast<int>(facts));
+              "were not published status={} reason={}; requesting shutdown",
+              static_cast<int>(facts), m_outputPreparationFactsDiagnostic.reason);
     m_runtimeController->RequestShutdown();
   }
   KODI_VULKAN_DIAGNOSTIC_LOG(
@@ -16398,8 +16396,8 @@ bool CWinSystemWaylandVulkan::CommitPresentedGuiOnlyGeometryReplacement(
   {
     CLog::Log(LOGFATAL,
               "PHYSICAL_PROMOTION GUI geometry successor PRESENTED but active output facts "
-              "were not published status={}; requesting shutdown",
-              static_cast<int>(facts));
+              "were not published status={} reason={}; requesting shutdown",
+              static_cast<int>(facts), m_outputPreparationFactsDiagnostic.reason);
     m_runtimeController->RequestShutdown();
   }
   KODI_VULKAN_DIAGNOSTIC_LOG(
