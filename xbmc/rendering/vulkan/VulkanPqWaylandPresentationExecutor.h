@@ -58,6 +58,14 @@ public:
   }
   [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
+  [[nodiscard]] bool HasNativeFeedbackOwner() const noexcept
+  {
+    return static_cast<bool>(m_feedbackOwner.beginIssue);
+  }
+  void SetNativeFeedbackOwner(const VulkanWaylandNativeFeedbackOwner& owner)
+  {
+    m_feedbackOwner = owner;
+  }
   void SetPresentationFeedbackIdentity(uint64_t identity) noexcept
   {
     m_presentationFeedbackIdentity = identity;
@@ -119,6 +127,7 @@ private:
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;
   uint64_t m_presentationFeedbackIdentity{};
+  VulkanWaylandNativeFeedbackOwner m_feedbackOwner;
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};

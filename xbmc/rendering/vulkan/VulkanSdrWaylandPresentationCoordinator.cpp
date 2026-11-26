@@ -347,6 +347,7 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
   }
   m_executor->SetDiagnosticOpportunityIdentity(request.diagnosticOpportunityIdentity);
   m_executor->SetPresentationFeedbackIdentity(request.presentationFeedbackId);
+  m_executor->SetNativeFeedbackOwner(request.feedbackOwner);
   executeCalled = true;
   const auto status = m_executor->Execute(request.semaphoreIndex, 0,
                                           request.beforeNativePresent,

@@ -3715,7 +3715,8 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
 
 uint64_t CWinSystemWaylandVulkan::PrepareRuntimeFramePresentation(bool requestFeedback,
                                                                   bool waitForFrameCallback,
-                                                                  uint64_t diagnosticOpportunityIdentity)
+                                                                  uint64_t diagnosticOpportunityIdentity,
+                                                                  bool reserveFeedbackOnly)
 {
   uint64_t pacingCall{};
   std::array<uint64_t, 12> pacingFacts{};
@@ -3794,7 +3795,9 @@ uint64_t CWinSystemWaylandVulkan::PrepareRuntimeFramePresentation(bool requestFe
     }
     return feedback;
   }
-  const auto feedback = PrepareFramePresentation(requestFeedback, waitForFrameCallback);
+  const auto feedback = requestFeedback && reserveFeedbackOnly
+                            ? ReserveFramePresentationFeedbackIdentity()
+                            : PrepareFramePresentation(requestFeedback, waitForFrameCallback);
   if (diagnosticOpportunityIdentity != 0 && KODI::UTILS::FlightRecorderIsEnabled())
   {
     const auto surface = GetPresentationSurfaceIdentity();
@@ -5569,7 +5572,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   {
     if (frameCallbackReady && !retryFirstCandidateAfterFrameCallback)
       presentationFeedbackId = PrepareRuntimeFramePresentation(true, false,
-                                                               presentOpportunityIdentity);
+                                                               presentOpportunityIdentity,
+                                                               !firstCandidatePresentation);
     // Give exact NORMAL SDR GUI_ONLY work one bounded nonblocking observation before the ordinary
     // presenter selects the publication and performs its existing WSI/native checks.
     reconcileActiveNormalSdrGuiOnly();
@@ -5632,7 +5636,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         pqReadiness == PqFrameReadiness::STEADY_STATE)
        )
       presentationFeedbackId = PrepareRuntimeFramePresentation(true, false,
-                                                               presentOpportunityIdentity);
+                                                               presentOpportunityIdentity,
+                                                               !firstCandidatePresentation);
   }
 
   // The render gate merely consumed the preceding committed callback (if any). A new
@@ -5737,6 +5742,14 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         const auto* const selectedOutput = runtime->PqPresentationGraph()
                                                ? runtime->PqPresentationGraph()->ReadyOutput()
                                                : nullptr;
+        const auto retainedPermit = runtime->PqPresentationGraph()
+                                        ? runtime->PqPresentationGraph()->ActivePermit()
+                                        : std::nullopt;
+        if (!firstCandidatePresentation && selectedOutput && retainedPermit &&
+            selectedOutput->workTicket && retainedPermit->workTicket == *selectedOutput->workTicket &&
+            m_renderManager && m_renderManager->GetVideoPresentationPermitState(*retainedPermit) ==
+                                   KODI::VIDEO::VideoPresentationPermitState::RESERVED)
+          presentationFeedbackId = retainedPermit->feedbackId;
         if (KODI::UTILS::FlightRecorderIsEnabled())
         {
           const auto selectedSource = selectedOutput ? selectedOutput->videoSourceIdentity
@@ -5828,8 +5841,19 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                    selectedOutput->publicationGeneration, outputHandle.poolGeneration,
                    outputHandle.slot, outputHandle.slotGeneration,
                    outputHandle.targetGeneration, presentationFeedbackId});
-            videoPermit = m_renderManager->ReserveVideoPresentationPermit(
-                *selectedOutput->workTicket, outputIdentity, presentationFeedbackId);
+            const auto& acceptedPermit = runtime->PqPresentationGraph()->ActivePermit();
+            if (!firstCandidatePresentation && acceptedPermit &&
+                acceptedPermit->workTicket == *selectedOutput->workTicket &&
+                acceptedPermit->output == outputIdentity &&
+                m_renderManager->GetVideoPresentationPermitState(*acceptedPermit) ==
+                    KODI::VIDEO::VideoPresentationPermitState::RESERVED)
+            {
+              presentationFeedbackId = acceptedPermit->feedbackId;
+              videoPermit = acceptedPermit;
+            }
+            else if (firstCandidatePresentation || !acceptedPermit)
+              videoPermit = m_renderManager->ReserveVideoPresentationPermit(
+                  *selectedOutput->workTicket, outputIdentity, presentationFeedbackId);
             if (KODI::UTILS::FlightRecorderIsEnabled())
               KODI::UTILS::RecordFlightEvent(
                   KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
@@ -5928,33 +5952,15 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                             std::optional<
                                 KODI::RENDERING::VULKAN::VulkanWaylandPresentOperationIdentity>
                                 descriptionPresentOperation;
-                            const auto beforeNativePresent =
-                                [this, runtime, presentationTarget = *presentationTarget,
-                                 nativeTarget, presentationFeedbackId, pqReadiness,
-                                 &sdrPresentationBinding, &descriptionTransitionForPresent,
-                                 &attachedDescriptionForPresent,
-                                 &descriptionMarshalledForPresent,
-                                 &descriptionPresentOperation](
-                                    const KODI::RENDERING::VULKAN::VulkanWaylandPresentOperationIdentity&
-                                        presentOperation)
+                            const auto prepareSdrForIssue =
+                                [this, runtimeOwner = runtime->OwnerInstanceIdentity(),
+                                 runtimeGeneration = runtime->Generation(),
+                                 presentationTarget = *presentationTarget, nativeTarget,
+                                 presentationFeedbackId, pqReadiness](
+                                    const VulkanWaylandPresentOperationIdentity& presentOperation,
+                                    std::optional<WaylandSdrPresentationBinding>& sdrPresentationBinding)
                                 {
                                   const auto surface = presentationTarget.identity.surface;
-                                  const auto descriptionTransition =
-                                      m_pqSurfaceActivation.Transition();
-                                  if (descriptionTransition &&
-                                      m_pqSurfaceActivation.Phase() ==
-                                          VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED &&
-                                      m_pqSurfaceActivationOwner)
-                                  {
-                                    const auto descriptionSnapshot =
-                                        m_pqSurfaceActivationOwner->GetSnapshot();
-                                    descriptionTransitionForPresent = *descriptionTransition;
-                                    attachedDescriptionForPresent = descriptionSnapshot.identity;
-                                    descriptionMarshalledForPresent =
-                                        descriptionSnapshot.attachmentState ==
-                                        WaylandCandidateImageDescriptionAttachmentState::MARSHALLED;
-                                    descriptionPresentOperation = presentOperation;
-                                  }
                                   if (!HasOpenVulkanSdrReservation(surface))
                                   {
                                     if (m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(
@@ -5996,8 +6002,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                   const WaylandSdrPresentationBinding binding{
                                       presentationFeedbackId,
                                       surface,
-                                      runtime->OwnerInstanceIdentity(),
-                                      runtime->Generation(),
+                                      runtimeOwner,
+                                      runtimeGeneration,
                                       presentationTarget.generation,
                                       presentationTarget.identity,
                                       nativeTarget->swapchainGeneration,
@@ -6008,7 +6014,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                           presentationFeedbackId, binding))
                                     return failUnissuedReservation("FEEDBACK_ASSOCIATION_REJECTED");
                                   const VulkanSdrDescriptionSettlementIdentity settlement{
-                                      runtime->OwnerInstanceIdentity(), runtime->Generation(),
+                                      runtimeOwner, runtimeGeneration,
                                       nativeTarget->surface, nativeTarget->drawable,
                                       nativeTarget->presentationGeneration,
                                       nativeTarget->swapchainGeneration, presentationFeedbackId,
@@ -6052,6 +6058,120 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                             prior.has_value());
                                   return true;
                                 };
+                            const auto beforeNativePresent =
+                                [this, firstCandidatePresentation, prepareSdrForIssue,
+                                 &sdrPresentationBinding, &descriptionTransitionForPresent,
+                                 &attachedDescriptionForPresent,
+                                 &descriptionMarshalledForPresent,
+                                 &descriptionPresentOperation](
+                                    const KODI::RENDERING::VULKAN::VulkanWaylandPresentOperationIdentity&
+                                        presentOperation)
+                                {
+                                  const auto descriptionTransition =
+                                      m_pqSurfaceActivation.Transition();
+                                  if (descriptionTransition &&
+                                      m_pqSurfaceActivation.Phase() ==
+                                          VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED &&
+                                      m_pqSurfaceActivationOwner)
+                                  {
+                                    const auto descriptionSnapshot =
+                                        m_pqSurfaceActivationOwner->GetSnapshot();
+                                    descriptionTransitionForPresent = *descriptionTransition;
+                                    attachedDescriptionForPresent = descriptionSnapshot.identity;
+                                    descriptionMarshalledForPresent =
+                                        descriptionSnapshot.attachmentState ==
+                                        WaylandCandidateImageDescriptionAttachmentState::MARSHALLED;
+                                    descriptionPresentOperation = presentOperation;
+                                  }
+                                  return !firstCandidatePresentation ||
+                                         prepareSdrForIssue(presentOperation, sdrPresentationBinding);
+                                };
+                            VulkanWaylandNativeFeedbackOwner feedbackOwner;
+                            if (!firstCandidatePresentation)
+                            {
+                              feedbackOwner.beginIssue =
+                                  [this, nativeTarget, presentationFeedbackId,
+                                   presentOpportunityIdentity, genericSdrDiagnostics,
+                                   pqReadiness, prepareSdrForIssue](const VulkanWaylandPresentOperationIdentity& operation,
+                                                       bool& feedbackCreated)
+                                  {
+                                    if (!CheckRuntimeOwnerThread() || !nativeTarget ||
+                                        !operation.IsValid() ||
+                                        operation.surfaceGeneration != nativeTarget->surface.generation ||
+                                        operation.swapchainGeneration != nativeTarget->swapchainGeneration ||
+                                        operation.executionContext != nativeTarget->executionContext)
+                                      return false;
+                                    if (presentationFeedbackId != 0)
+                                    {
+                                      if (!m_prepareFramePresentationForTesting &&
+                                          (GetPresentationSurfaceIdentity() != nativeTarget->surface ||
+                                           PrepareFramePresentation(true, false, presentationFeedbackId) !=
+                                               presentationFeedbackId))
+                                        return false;
+                                      feedbackCreated = true;
+                                      const bool associated = AssociateRuntimePresentationFeedback(
+                                          presentationFeedbackId, 0, presentOpportunityIdentity);
+                                      if (genericSdrDiagnostics)
+                                        KODI::UTILS::RecordFlightEvent(
+                                            KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+                                            associated ? KODI::UTILS::FlightEvent::STATE : KODI::UTILS::FlightEvent::REJECT,
+                                            associated ? 1 : 0,
+                                            static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::FEEDBACK_ASSOCIATION_RESULT),
+                                            {presentOpportunityIdentity, presentationFeedbackId, associated, 0});
+                                      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                                          "VULKAN-NATIVE-PRESENT phase=FEEDBACK_ASSOCIATION "
+                                          "presentationFeedbackId={} authority={} result={}",
+                                          presentationFeedbackId, uint64_t{0}, associated ? "ASSOCIATED" : "NOT_FOUND");
+                                      if (!associated)
+                                        return false;
+                                    }
+                                    if (!ShouldIssueVulkanSdrUnset(pqReadiness))
+                                      return true;
+                                    std::optional<WaylandSdrPresentationBinding> binding;
+                                    return prepareSdrForIssue(operation, binding);
+                                  };
+                              const auto* pqOutput = runtime->PqPresentationGraph()
+                                                         ? runtime->PqPresentationGraph()->ReadyOutput()
+                                                         : nullptr;
+                              const auto rpuEvidence = pqOutput && videoPermit &&
+                                                               videoPermit->feedbackId == presentationFeedbackId
+                                                           ? MakeVulkanPqPresentationRpuEvidence(
+                                                                 *pqOutput, presentationFeedbackId)
+                                                           : std::nullopt;
+                              feedbackOwner.finishIssue =
+                                  [this, nativeTarget, presentationFeedbackId, rpuEvidence,
+                                   presentationTarget = *presentationTarget,
+                                   runtimeOwner = runtime->OwnerInstanceIdentity(),
+                                   runtimeGeneration = runtime->Generation()](
+                                      const VulkanWaylandPresentOperationIdentity& attempted,
+                                      const VulkanWaylandPresentOperation& operation)
+                                  {
+                                    if (presentationFeedbackId == 0 || !attempted.IsValid() ||
+                                        (operation.identity.IsValid() && operation.identity != attempted))
+                                      return;
+                                    if (rpuEvidence && operation.identity == attempted &&
+                                        (operation.result == VK_SUCCESS || operation.result == VK_SUBOPTIMAL_KHR))
+                                      static_cast<void>(m_pqRpuFeedbackJoin.RecordSubmitted(
+                                          *rpuEvidence, attempted.surfaceGeneration));
+                                    // A failed VkResult is not proof of non-enqueue. Preserve
+                                    // enqueued and uncertain obligations for their exact feedback.
+                                    if (operation.enqueue != VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED)
+                                      return;
+                                    if (nativeTarget)
+                                    {
+                                      const WaylandSdrPresentationBinding binding{
+                                          presentationFeedbackId, nativeTarget->surface,
+                                          runtimeOwner, runtimeGeneration, presentationTarget.generation,
+                                          presentationTarget.identity, nativeTarget->swapchainGeneration,
+                                          attempted.imageGeneration};
+                                      if (CancelVulkanSdrPresentationFeedback(presentationFeedbackId, binding))
+                                        static_cast<void>(ReconcileVulkanOwnedSdrPresentation(binding, false));
+                                    }
+                                    static_cast<void>(CancelRuntimePresentationFeedback(presentationFeedbackId, 0));
+                                    if (!m_prepareFramePresentationForTesting)
+                                      static_cast<void>(CancelUncommittedPresentationFeedback(presentationFeedbackId));
+                                  };
+                            }
                             auto outcome = runtime->PresentCompletedOutputForPresentationTarget(
                               presentationTarget->generation, presentationTarget->identity,
                               presentationFeedbackId, videoPermit,
@@ -6064,7 +6184,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                               firstCandidatePresentation && firstCandidateSdrBinding
                                   ? &*firstCandidateSdrBinding
                                   : nullptr,
-                              beforeNativePresent);
+                              beforeNativePresent, {}, feedbackOwner);
                             if (outcome.presentation ==
                                     VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
                                 descriptionTransitionForPresent && attachedDescriptionForPresent &&
@@ -6235,7 +6355,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       }
       // Snapshot the already-submitted PQ output before the presentation executor
       // can retire its lease. Feedback remains the only physical-presentation evidence.
-      if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+      if (firstCandidatePresentation &&
+          disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
           presentationFeedbackId != 0 && runtime->PqPresentationGraph())
       {
         const auto witness = runtime->PqPresentationGraph()->SubmittedRpuEvidence();
@@ -6266,24 +6387,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
             "presentationFeedbackId={} result={}",
             presentationFeedbackId, cancelled ? "CANCELLED" : "TERMINAL_OR_MISSING");
       }
-      if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
-          presentationFeedbackId != 0 && !firstCandidatePresentation)
-      {
-        const bool associated = AssociateRuntimePresentationFeedback(
-            presentationFeedbackId, 0, presentOpportunityIdentity);
-        if (genericSdrDiagnostics)
-          KODI::UTILS::RecordFlightEvent(
-              KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
-              associated ? KODI::UTILS::FlightEvent::STATE : KODI::UTILS::FlightEvent::REJECT,
-              associated ? 1 : 0,
-              static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::FEEDBACK_ASSOCIATION_RESULT),
-              {presentOpportunityIdentity, presentationFeedbackId, associated, 0});
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                  "VULKAN-NATIVE-PRESENT phase=FEEDBACK_ASSOCIATION "
-                  "presentationFeedbackId={} authority={} result={}",
-                  presentationFeedbackId, uint64_t{0}, associated ? "ASSOCIATED" : "NOT_FOUND");
-      }
-
       bool firstAttemptRecorded = !firstCandidatePresentation;
       if (firstCandidatePresentation &&
           disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
@@ -6464,11 +6567,11 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   if (retryAfterFrameCallback && presentationFeedbackId != 0 &&
       !(m_cancelUncommittedPresentationFeedbackForTesting
             ? m_cancelUncommittedPresentationFeedbackForTesting(presentationFeedbackId)
-            : CancelUncommittedPresentationFeedback(presentationFeedbackId)))
+            : !firstCandidatePresentation || CancelUncommittedPresentationFeedback(presentationFeedbackId)))
   {
-    // Never let presentation feedback created for the failed image acquisition attach to the
-    // callback-only commit. Without proof that the exact uncommitted request was removed, do not
-    // issue that commit; retain the existing fail-closed surface-defer path.
+    // Ordinary feedback is still only a reserved ID at this boundary. First-present
+    // requests retain their existing exact uncommitted-request cancellation contract.
+    // The injected test seam also observes retirement of the no-image opportunity.
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGERROR,
         "WAYLAND-VULKAN callback-only retry rejected: uncommitted presentation feedback {} "

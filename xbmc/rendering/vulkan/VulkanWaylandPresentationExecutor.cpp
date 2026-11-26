@@ -400,10 +400,24 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
   }
   VulkanWaylandPresentOperation presentOperation{};
+  VulkanWaylandPresentOperationIdentity feedbackAttempt;
+  bool feedbackCreated{};
+  const auto issueHook = [&](const VulkanWaylandPresentOperationIdentity& operation)
+  {
+    if (m_feedbackOwner.beginIssue)
+    {
+      feedbackAttempt = operation;
+      if (!m_feedbackOwner.beginIssue(operation, feedbackCreated))
+        return false;
+    }
+    return !beforeNativePresent || beforeNativePresent(operation);
+  };
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
                                             m_acquired, presentOperation,
                                             m_diagnosticOpportunityIdentity,
-                                            beforeNativePresent);
+                                            issueHook);
+  if (feedbackCreated && m_feedbackOwner.finishIssue)
+    m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
   if (nativePresentOperation)
     *nativePresentOperation = presentOperation;
   const auto* presentedOutput =

@@ -2303,7 +2303,9 @@ bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,
 void QualifySteadyStateNoImageCallbackRetry(
     KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system,
     TEST::NativeGraphState& state,
-    uint32_t previouslyPresented)
+    uint32_t previouslyPresented,
+    bool requireIssueOrdering = false,
+    bool deferAcquire = false)
 {
   using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
   bool callbackReady = true;
@@ -2317,6 +2319,8 @@ void QualifySteadyStateNoImageCallbackRetry(
   uint64_t nextFeedbackId = 8100;
   uint64_t cancelledFeedbackId{};
   uint64_t associatedFeedbackId{};
+  unsigned int associations{};
+  uint32_t presentsAtAssociation{};
   unsigned int callbackArms{};
   unsigned int callbackCancellations{};
   unsigned int callbackOnlyCommits{};
@@ -2326,6 +2330,8 @@ void QualifySteadyStateNoImageCallbackRetry(
       [&](uint64_t feedbackId, uint64_t authority)
       {
         associatedFeedbackId = feedbackId;
+        ++associations;
+        presentsAtAssociation = state.presents;
         return feedbackId != 0 && authority == 0;
       },
       [&](uint64_t feedbackId)
@@ -2350,8 +2356,11 @@ void QualifySteadyStateNoImageCallbackRetry(
   EXPECT_EQ(callbackArms, 1U);
   EXPECT_EQ(callbackCancellations, 0U)
       << "the newly armed callback must survive the no-image result";
-  EXPECT_EQ(cancelledFeedbackId, nextFeedbackId)
-      << "feedback bound to the callback-only commit must be cancelled by exact ID";
+  if (!requireIssueOrdering)
+    EXPECT_EQ(cancelledFeedbackId, nextFeedbackId)
+        << "feedback bound to the callback-only commit must be cancelled by exact ID";
+  EXPECT_EQ(associations, 0U)
+      << "a no-image result cannot associate native feedback";
   EXPECT_EQ(callbackOnlyCommits, 1U);
 
   callbackReady = false;
@@ -2366,6 +2375,14 @@ void QualifySteadyStateNoImageCallbackRetry(
   callbackReady = true;
   ++callbackGeneration;
   state.acquireResult = VK_SUCCESS;
+  if (deferAcquire)
+  {
+    const auto* runtime = system.RuntimeBundle();
+    ASSERT_TRUE(runtime && runtime->WaylandTarget());
+    const auto* swapchain = runtime->WaylandTarget()->Target().Swapchain();
+    ASSERT_TRUE(swapchain && swapchain->HostObservableAcquireEnabled());
+    state.acquireFenceStatus = VK_NOT_READY;
+  }
   const auto acquisitionsBeforeReady = state.acquisitions;
   ASSERT_TRUE(system.PrepareRenderFrame());
   ASSERT_TRUE(system.BeginRender());
@@ -2373,7 +2390,35 @@ void QualifySteadyStateNoImageCallbackRetry(
   system.PresentRender(true, false);
   EXPECT_EQ(state.acquisitions, acquisitionsBeforeReady + 1)
       << "one exact callback completion reopens exactly one native attempt";
+  if (deferAcquire)
+  {
+    EXPECT_EQ(state.presents, previouslyPresented);
+    EXPECT_EQ(associations, 0U);
+    const auto acceptedFeedbackId = nextFeedbackId;
+    const auto acceptedAcquisitions = state.acquisitions;
+    state.acquireFenceStatus = VK_SUCCESS;
+    auto* runtime = system.RuntimeBundle();
+    ASSERT_TRUE(runtime);
+    for (unsigned int pass = 0; pass < 4 && state.presents == previouslyPresented; ++pass)
+      static_cast<void>(runtime->ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN));
+    EXPECT_EQ(state.acquisitions, acceptedAcquisitions)
+        << "deferred issue must resume the acquired image, not acquire another";
+    ASSERT_EQ(state.presents, previouslyPresented + 1);
+    EXPECT_EQ(associations, 1U)
+        << "deferred native issue must associate feedback exactly once";
+    EXPECT_EQ(associatedFeedbackId, acceptedFeedbackId)
+        << "deferred native issue must retain the exact accepted feedback identity";
+    EXPECT_EQ(presentsAtAssociation, previouslyPresented)
+        << "feedback must be associated before the native call";
+    return;
+  }
   EXPECT_EQ(state.presents, previouslyPresented + 1);
+  if (requireIssueOrdering)
+  {
+    EXPECT_EQ(associations, 1U);
+    EXPECT_EQ(presentsAtAssociation, previouslyPresented)
+        << "feedback must be associated before the native call";
+  }
   EXPECT_EQ(associatedFeedbackId, nextFeedbackId)
       << "the accepted image receives its own feedback request, not the cancelled one";
   EXPECT_EQ(callbackOnlyCommits, 1U);

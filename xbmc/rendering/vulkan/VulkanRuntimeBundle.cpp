@@ -4085,7 +4085,8 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
         beforeNativePresent,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-        beforePqNativePresent) noexcept
+        beforePqNativePresent,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner) noexcept
 {
   const auto recordTargetGate = [this, generation, identity, presentationFeedbackId,
                                  diagnosticOpportunityIdentity](
@@ -4186,7 +4187,7 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
   return PresentCompletedNativeFrame(NativeFrameProgressMode::PRESENTATION_OWNER,
                                      presentationFeedbackId, std::move(permit), permitCallbacks,
                                      diagnosticOpportunityIdentity, candidateSdrPublication,
-                                     beforeNativePresent, beforePqNativePresent);
+                                     beforeNativePresent, beforePqNativePresent, feedbackOwner);
 }
 
 VulkanRuntimeBundle::VulkanNativeFrameProgressResult
@@ -4200,7 +4201,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
         beforeNativePresent,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-        beforePqNativePresent) noexcept
+        beforePqNativePresent,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner) noexcept
 {
   VulkanNativeFrameProgressResult result;
   const auto recordOwnerGate = [this, mode, presentationFeedbackId,
@@ -4275,7 +4277,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
         outputBeforePresentation ? outputBeforePresentation->completion.timelineValue : 0;
     const auto status = m_native.pqPresentation->PresentCompletedOutput(
         0, 0, std::move(permit), permitCallbacks, presentationFeedbackId,
-        &result.nativePresentOperation, beforePqNativePresent);
+        &result.nativePresentOperation, beforePqNativePresent, feedbackOwner);
     if (KODI::UTILS::FlightRecorderIsEnabled())
     {
       KODI::UTILS::RecordFlightEvent(
@@ -4481,6 +4483,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   request.diagnosticOpportunityIdentity = diagnosticOpportunityIdentity;
   request.presentationFeedbackId = presentationFeedbackId;
   request.beforeNativePresent = beforeNativePresent;
+  request.feedbackOwner = feedbackOwner;
   const auto sdrOutputHandle = output.view.handle;
   const auto sdrOutputTransformGeneration = output.outputTransformGeneration;
   const auto receipt = presentation->Present(request);

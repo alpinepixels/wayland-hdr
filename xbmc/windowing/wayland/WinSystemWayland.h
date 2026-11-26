@@ -355,8 +355,11 @@ protected:
   }
   IShellSurface* GetShellSurface() { return m_shellSurface.get(); }
 
+  //! Allocate an ID without marshalling a request for the next surface commit.
+  [[nodiscard]] uint64_t ReserveFramePresentationFeedbackIdentity() noexcept;
   uint64_t PrepareFramePresentation(bool requestPresentationFeedback = true,
-                                   bool waitForFrameCallback = true);
+                                   bool waitForFrameCallback = true,
+                                   uint64_t reservedFeedbackId = 0);
   //! Consume/rearm the exact frame callback without blocking the application owner.
   //! A false result means rendering/input may continue, but no native presentation is permitted.
   [[nodiscard]] bool PrepareFrameCallbackNonBlocking(uint64_t* completedCallbackGeneration =
@@ -381,7 +384,7 @@ protected:
     return ++m_surfaceCommitTraceIdentity;
   }
   //! Bind the prepared wp_presentation_feedback request to a native presentation attempt.
-  //! First-present authority is bound before native submission; ordinary frames bind after submit.
+  //! Bind before native submission; authority zero denotes ordinary presentation.
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId);
   //! Read-only count of outstanding wp_presentation_feedback objects for diagnostics.
   [[nodiscard]] uint64_t OutstandingNativePresentationFeedbackCount() const noexcept;
@@ -394,7 +397,7 @@ protected:
       uint64_t feedbackId, const WaylandSdrPresentationBinding& binding);
   [[nodiscard]] bool CancelVulkanSdrPresentationFeedback(
       uint64_t feedbackId, const WaylandSdrPresentationBinding& binding) noexcept;
-  //! Cancel a pre-associated first-present feedback authority when no native present was accepted.
+  //! Cancel the exact pre-associated authority after definite non-enqueue.
   [[nodiscard]] bool CancelNativePresentationFeedback(uint64_t feedbackId,
                                                       uint64_t authorityIdentity) noexcept;
   //! Destroy the exact feedback request prepared for the current native attempt when no image

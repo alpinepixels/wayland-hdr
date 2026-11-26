@@ -310,6 +310,8 @@ struct CallbackPermissionScenario
 {
   bool qualifyNonblockingCallbackGate{false};
   bool qualifyGuiSnapshotCallbackDuringShutdownProgress{false};
+  bool qualifyNativeFeedbackIssueOrdering{false};
+  bool qualifyDeferredNativeFeedbackIssue{false};
 };
 struct JoinedScenarioConfiguration
 {
@@ -332,6 +334,7 @@ struct JoinedScenarioConfiguration
 
 struct JoinedScenarioObservations
 {
+  bool steadyStateFeedbackQualificationReached{false};
   bool ownPendingVideoTransitionAdmissionConsumed{false};
   bool pqNoDescriptionSdrConsumeReached{false};
   bool pqNoDescriptionSdrPreparationPublished{false};
@@ -562,6 +565,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   const auto guiMaterializationSupersession =
       ResolveGuiMaterializationSupersessionCase(scenarioMode);
   const auto callbackPacing = ResolveCallbackPacingCase(scenarioMode);
+  const bool qualifySteadyPqFeedback =
+      callbackPacing == CallbackPacingCase::STEADY_PQ;
   const auto shutdownFeedback = ResolveShutdownFeedbackCase(scenarioMode);
   const auto qualifyNativeVideoAdmission = scenario.videoAdmission.qualifyNativeVideoAdmission;
   const auto qualifyActiveSdrDirectAdmissionWithoutTicket =
@@ -1663,7 +1668,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(state.presents, 0U);
       return;
     }
-    if (!qualifyPqPredecessorWithoutImageDescription)
+    if (!qualifyPqPredecessorWithoutImageDescription &&
+        !qualifySteadyPqFeedback)
       return;
   }
 
@@ -2385,8 +2391,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_TRUE(activeRuntime->FrameCoordinator()->HasPendingGuiOnlySdr());
     return;
   }
-  if (qualifyPqPredecessorWithoutImageDescription)
+  if (qualifyPqPredecessorWithoutImageDescription || qualifySteadyPqFeedback)
   {
+    if (qualifySteadyPqFeedback)
+      WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+          system, nativeSnapshot.surfaceIdentity, nativeSnapshot.geometry);
     WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
         system, [](uint64_t& completedGeneration)
         {
@@ -2396,7 +2405,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_TRUE(system.PrepareRenderFrame())
         << "the exact initial PQ presentation requires an admitted frame-callback opportunity";
   }
-  if (qualifyPqPredecessorWithoutImageDescription)
+  if (qualifyPqPredecessorWithoutImageDescription || qualifySteadyPqFeedback)
   {
     // The first owner pass queues the exact Wayland image-description attachment. The fake
     // protocol executor is asynchronous, so model its completion and retry through the normal
@@ -2565,6 +2574,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       << "successful initial promotion must retire its cached one-shot FPA claim";
   const uint32_t startupPresentCount = state.presents;
   ASSERT_EQ(startupPresentCount, 1U);
+
+  // The production PQ BeginRender used to consume initial PRESENTED
+  // feedback also opens a renderer frame. Complete that exact frame
+  // before entering the independent steady-state callback scenario.
+  if (qualifySteadyPqFeedback)
+  {
+    ASSERT_TRUE(system.IsFrameOpen())
+        << "initial physical promotion opened the production render frame";
+    ASSERT_TRUE(system.EndRender());
+    ASSERT_FALSE(system.IsFrameOpen())
+        << "steady-state qualification requires a closed render frame";
+    ASSERT_EQ(state.presents, startupPresentCount)
+        << "closing the render frame must not issue native presentation";
+  }
   if (qualifyRendererReconfigureBaseline)
   {
     auto& transitionService = system.GetVideoOutputTransitionService();
@@ -4096,7 +4119,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(targets.active);
       ASSERT_FALSE(targets.preparing);
       ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system));
-      QualifySteadyStateNoImageCallbackRetry(system, state, startupPresentCount);
+      if (observations)
+        observations->steadyStateFeedbackQualificationReached = true;
+      QualifySteadyStateNoImageCallbackRetry(
+          system, state, startupPresentCount,
+          scenario.callback.qualifyNativeFeedbackIssueOrdering,
+          scenario.callback.qualifyDeferredNativeFeedbackIssue);
       return;
     }
 
@@ -4127,7 +4155,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
     if (callbackPacing == CallbackPacingCase::STEADY_PQ)
     {
-      QualifySteadyStateNoImageCallbackRetry(system, state, startupPresentCount);
+      if (observations)
+        observations->steadyStateFeedbackQualificationReached = true;
+      QualifySteadyStateNoImageCallbackRetry(
+          system, state, startupPresentCount,
+          scenario.callback.qualifyNativeFeedbackIssueOrdering,
+          scenario.callback.qualifyDeferredNativeFeedbackIssue);
       return;
     }
 
@@ -22534,6 +22567,52 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
           .initialTargetGenerationAhead = true,
       },
   });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1b2SdrImmediateFeedbackPrecedesNativeIssue)
+{
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+      .callback = {.qualifyNativeFeedbackIssueOrdering = true},
+  }, &observations);
+  EXPECT_TRUE(observations.steadyStateFeedbackQualificationReached)
+      << "the joined fixture must reach steady-state qualification";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1b2SdrDeferredFeedbackPrecedesNativeIssue)
+{
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::STEADY_SDR_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+      .callback = {.qualifyNativeFeedbackIssueOrdering = true, .qualifyDeferredNativeFeedbackIssue = true},
+  }, &observations);
+  EXPECT_TRUE(observations.steadyStateFeedbackQualificationReached)
+      << "the joined fixture must reach steady-state qualification";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1b2PqImmediateFeedbackPrecedesNativeIssue)
+{
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+      .startup = {.initialPqStartup = true, .initialTargetGenerationAhead = true},
+      .callback = {.qualifyNativeFeedbackIssueOrdering = true},
+  }, &observations);
+  EXPECT_TRUE(observations.steadyStateFeedbackQualificationReached)
+      << "the joined fixture must reach steady-state qualification";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1b2PqDeferredFeedbackPrecedesNativeIssue)
+{
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::STEADY_PQ_NO_IMAGE_ACQUIRE_CALLBACK_RETRY,
+      .startup = {.initialPqStartup = true, .initialTargetGenerationAhead = true},
+      .callback = {.qualifyNativeFeedbackIssueOrdering = true, .qualifyDeferredNativeFeedbackIssue = true},
+  }, &observations);
+  EXPECT_TRUE(observations.steadyStateFeedbackQualificationReached)
+      << "the joined fixture must reach steady-state qualification";
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,

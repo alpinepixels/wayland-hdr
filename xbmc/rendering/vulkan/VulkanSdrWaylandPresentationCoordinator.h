@@ -121,6 +121,7 @@ struct VulkanSdrWaylandPresentationRequest
   // platform owner. This never grants presentation authority.
   uint64_t presentationFeedbackId{};
   std::function<bool(const VulkanWaylandPresentOperationIdentity&)> beforeNativePresent;
+  VulkanWaylandNativeFeedbackOwner feedbackOwner;
 
   [[nodiscard]] bool IsValid() const noexcept
   {

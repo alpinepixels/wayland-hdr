@@ -2204,6 +2204,91 @@ TEST_F(VulkanNativeRuntimeBuilderTest, G5W1aNativePresentReceiptPreservesEnqueue
   }
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1cNativeFeedbackOwnerReceivesExactAttemptAndEnqueueDisposition)
+{
+  using Disposition = VulkanWaylandPresentEnqueueDisposition;
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  struct Case
+  {
+    VkResult result;
+    Disposition enqueue;
+  };
+  const Case cases[]{
+      {VK_SUCCESS, Disposition::ENQUEUED},
+      {VK_SUBOPTIMAL_KHR, Disposition::ENQUEUED},
+      {VK_ERROR_OUT_OF_DATE_KHR, Disposition::ENQUEUED},
+      {VK_ERROR_OUT_OF_HOST_MEMORY, Disposition::NOT_ENQUEUED},
+      {VK_ERROR_DEVICE_LOST, Disposition::UNKNOWN},
+  };
+  for (bool pq : {false, true})
+  {
+    for (const auto& test : cases)
+    {
+      SCOPED_TRACE(::testing::Message() << "pq=" << pq << " result=" << test.result);
+      TEST::NativeGraphState state;
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+      auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                      : TEST::BuildGuiOnlyRuntime(state);
+      ASSERT_TRUE(built.Succeeded());
+      auto& bundle = *built.bundle;
+      ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+      ASSERT_TRUE(bundle.Activate());
+      ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+      auto input = GuiOnlyFrameInput(bundle);
+      if (pq)
+      {
+        input.outputTransform = bundle.OutputTransform();
+        input.outputTransformGeneration = bundle.OutputTransformGeneration();
+      }
+      state.autoComplete = false;
+      ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
+                VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      CompleteTimeline(state);
+      static_cast<void>(bundle.ProgressNativeFrameWork(
+          VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+      ASSERT_TRUE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                     : bundle.OutputGraph()->Publication().Current().has_value());
+      state.queuePresentResult = test.result;
+      unsigned int begins{};
+      unsigned int finishes{};
+      VulkanWaylandPresentOperationIdentity attempted;
+      VulkanWaylandNativeFeedbackOwner owner;
+      owner.beginIssue = [&](const VulkanWaylandPresentOperationIdentity& identity,
+                             bool& feedbackCreated) {
+        ++begins;
+        EXPECT_EQ(state.presents, 0U);
+        EXPECT_TRUE(identity.IsValid());
+        attempted = identity;
+        feedbackCreated = true;
+        return true;
+      };
+      owner.finishIssue = [&](const VulkanWaylandPresentOperationIdentity& identity,
+                              const VulkanWaylandPresentOperation& operation) {
+        ++finishes;
+        EXPECT_EQ(state.presents, 1U);
+        EXPECT_EQ(identity, attempted);
+        EXPECT_TRUE(identity.IsValid());
+        EXPECT_EQ(operation.result, test.result);
+        EXPECT_EQ(operation.enqueue, test.enqueue);
+      };
+      const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+          {bundle.OutputPresentationTargetGeneration()},
+          bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0, nullptr, {}, {}, owner);
+      EXPECT_EQ(begins, 1U);
+      EXPECT_EQ(finishes, 1U);
+      ASSERT_EQ(state.presents, 1U);
+      ASSERT_TRUE(receipt.nativePresentOperation);
+      EXPECT_EQ(receipt.nativePresentOperation->result, test.result);
+      EXPECT_EQ(receipt.nativePresentOperation->enqueue, test.enqueue);
+      EXPECT_EQ(receipt.nativePresentOperation->identity.IsValid(),
+                test.enqueue != Disposition::NOT_ENQUEUED);
+      EXPECT_EQ(receipt.presentation,
+                (test.result == VK_SUCCESS || test.result == VK_SUBOPTIMAL_KHR)
+                    ? NativeDisposition::SUBMITTED : NativeDisposition::FAILED);
+    }
+  }
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, G5W1bNativeIssueHookIsExactAndSynchronous)
 {
   using Disposition = VulkanWaylandPresentEnqueueDisposition;

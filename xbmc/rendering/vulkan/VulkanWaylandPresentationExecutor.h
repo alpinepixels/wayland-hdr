@@ -143,6 +143,10 @@ public:
   {
     m_diagnosticOpportunityIdentity = identity;
   }
+  void SetNativeFeedbackOwner(const VulkanWaylandNativeFeedbackOwner& owner)
+  {
+    m_feedbackOwner = owner;
+  }
   void SetPresentationFeedbackIdentity(uint64_t identity) noexcept
   {
     m_presentationFeedbackIdentity = identity;
@@ -177,6 +181,7 @@ private:
   VulkanCommandOrigin m_commandOrigin;
   uint64_t m_diagnosticOpportunityIdentity{};
   uint64_t m_presentationFeedbackIdentity{};
+  VulkanWaylandNativeFeedbackOwner m_feedbackOwner;
   bool m_acquireAttempted{};
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};

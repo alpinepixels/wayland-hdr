@@ -437,7 +437,8 @@ private:
           FirstPresentationAuthority* firstPresentation = nullptr) noexcept;
   [[nodiscard]] uint64_t PrepareRuntimeFramePresentation(bool requestFeedback,
                                                          bool waitForFrameCallback,
-                                                         uint64_t diagnosticOpportunityIdentity = 0);
+                                                         uint64_t diagnosticOpportunityIdentity = 0,
+                                                         bool reserveFeedbackOnly = false);
   [[nodiscard]] bool AssociateRuntimePresentationFeedback(
       uint64_t feedbackId, uint64_t authorityIdentity,
       uint64_t diagnosticOpportunityIdentity = 0);

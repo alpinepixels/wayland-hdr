@@ -2460,14 +2460,36 @@ std::optional<int64_t> CWinSystemWayland::MapPresentationTimestampToHostCounter(
       timestamp, sampledPresentationClock, hostBeforeSample, hostAfterSample);
 }
 
+uint64_t CWinSystemWayland::ReserveFramePresentationFeedbackIdentity() noexcept
+{
+  if (!m_presentation || m_nextPresentationFeedbackId == 0)
+    return 0;
+  return m_nextPresentationFeedbackId++;
+}
+
 uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFeedback,
-                                                     bool waitForFrameCallback)
+                                                     bool waitForFrameCallback,
+                                                     uint64_t reservedFeedbackId)
 {
   uint64_t feedbackId{};
   // Continuously measure display latency (i.e. time between when the frame was rendered
   // and when it becomes visible to the user) to correct AV sync
   if (m_presentation && requestPresentationFeedback)
   {
+    feedbackId = reservedFeedbackId != 0 ? reservedFeedbackId
+                                         : ReserveFramePresentationFeedbackIdentity();
+    if (feedbackId == 0 ||
+        (m_nextPresentationFeedbackId != 0 && feedbackId >= m_nextPresentationFeedbackId))
+      return 0;
+    if (reservedFeedbackId != 0)
+    {
+      std::unique_lock lock(m_surfaceSubmissionsMutex);
+      if (std::any_of(m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+                      [feedbackId](const SurfaceSubmission& submission) {
+                        return submission.feedbackId == feedbackId;
+                      }))
+        return 0;
+    }
     auto tStart = GetPresentationClockTime();
     // wp_presentation_feedback creation is coupled to the surface's next commit.
     // EGL swap or Vulkan WSI presentation follows this request and submits the
@@ -2476,9 +2498,6 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
     // will not result in a race since the corresponding events are never sent
     // before commit() on the surface, which only occurs afterwards.
     auto feedback = m_presentation.feedback(m_surface);
-    feedbackId = m_nextPresentationFeedbackId;
-    if (feedbackId != 0)
-      ++m_nextPresentationFeedbackId;
     // Save feedback objects in list so they don't get destroyed upon exit of this function
     // Hand iterator to lambdas so they do not hold a (then circular) reference
     // to the actual object
@@ -2535,8 +2554,8 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
           correlatedFeedbackId = iter->feedbackId;
           authorityIdentity = iter->nativePresentationAuthorityIdentity;
           diagnosticOpportunityIdentity = iter->diagnosticOpportunityIdentity;
-          iter->nativePresentationFeedbackTerminal = true;
         }
+        iter->nativePresentationFeedbackTerminal = true;
       }
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
@@ -2575,17 +2594,30 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
         m_nativePresentationFeedbackHandlers.Invoke(presented);
       }
 
-      iter->latency = latency / 1e9f; // nanoseconds to seconds
+      const float sample = latency / 1e9f; // nanoseconds to seconds
       float adjust{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
-        if (m_surfaceSubmissions.size() > LATENCY_MOVING_AVERAGE_SIZE)
+        iter->latency = sample;
+        const auto terminal = [](const SurfaceSubmission& submission) {
+          return submission.nativePresentationFeedbackTerminal;
+        };
+        if (std::count_if(m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(), terminal) >
+            LATENCY_MOVING_AVERAGE_SIZE)
         {
-          adjust = - m_surfaceSubmissions.front().latency / LATENCY_MOVING_AVERAGE_SIZE;
-          m_surfaceSubmissions.pop_front();
+          const auto oldest = std::find_if(m_surfaceSubmissions.begin(),
+                                           m_surfaceSubmissions.end(),
+                                           [&](const SurfaceSubmission& submission) {
+                                             return &submission != &*iter && terminal(submission);
+                                           });
+          if (oldest != m_surfaceSubmissions.end())
+          {
+            adjust = -oldest->latency / LATENCY_MOVING_AVERAGE_SIZE;
+            m_surfaceSubmissions.erase(oldest);
+          }
         }
       }
-      m_latencyMovingAverage = m_latencyMovingAverage + iter->latency / LATENCY_MOVING_AVERAGE_SIZE + adjust;
+      m_latencyMovingAverage = m_latencyMovingAverage + sample / LATENCY_MOVING_AVERAGE_SIZE + adjust;
 
       CLog::Log(LOGDEBUG, LOGAVTIMING, "Presentation feedback: {} ns -> moving average {:f} s",
                 latency, static_cast<double>(m_latencyMovingAverage));
@@ -2885,7 +2917,8 @@ bool CWinSystemWayland::AssociateNativePresentationFeedback(
   const auto submission = std::find_if(
       m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
       [feedbackId](const SurfaceSubmission& candidate) { return candidate.feedbackId == feedbackId; });
-  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationAuthorityBound)
+  if (submission == m_surfaceSubmissions.end() || submission->nativePresentationAuthorityBound ||
+      submission->nativePresentationFeedbackTerminal)
     return false;
   submission->nativePresentationAuthorityBound = true;
   submission->nativePresentationAuthorityIdentity = authorityIdentity;
@@ -2945,7 +2978,7 @@ bool CWinSystemWayland::CancelVulkanSdrPresentationFeedback(
 bool CWinSystemWayland::CancelNativePresentationFeedback(uint64_t feedbackId,
                                                          uint64_t authorityIdentity) noexcept
 {
-  if (feedbackId == 0 || authorityIdentity == 0)
+  if (feedbackId == 0)
     return false;
   std::unique_lock lock(m_surfaceSubmissionsMutex);
   const auto submission = std::find_if(
@@ -2957,6 +2990,7 @@ bool CWinSystemWayland::CancelNativePresentationFeedback(uint64_t feedbackId,
     return false;
   submission->nativePresentationAuthorityBound = false;
   submission->nativePresentationAuthorityIdentity = 0;
+  submission->diagnosticOpportunityIdentity = 0;
   return true;
 }
 

@@ -329,7 +329,8 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
     uint64_t presentationFeedbackId,
     std::optional<VulkanWaylandPresentOperation>* nativePresentOperation,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-        beforeNativePresent) noexcept
+        beforeNativePresent,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner) noexcept
 {
   if (nativePresentOperation)
     nativePresentOperation->reset();
@@ -486,7 +487,24 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
     m_executor->SetCommandOrigin(m_commandOrigin);
   }
 
-  m_executor->SetPresentationFeedbackIdentity(presentationFeedbackId);
+  if (m_executor->HasNativeFeedbackOwner() &&
+      (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+       m_executor->IsWaitingForPresentRelease()))
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE);
+    return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  }
+
+  // An accepted acquire must keep the identity and owner that admitted it. A retry
+  // before any image was acquired may supply a fresh reservation (video keeps its permit ID).
+  if (m_executor->State() == VulkanWaylandPresentationStatus::COMPLETE &&
+      !m_executor->IsWaitingForPresentRelease())
+  {
+    m_executor->SetPresentationFeedbackIdentity(presentationFeedbackId);
+    m_executor->SetNativeFeedbackOwner(feedbackOwner);
+  }
+  else if (!m_executor->HasNativeFeedbackOwner() && !feedbackOwner.beginIssue)
+    m_executor->SetPresentationFeedbackIdentity(presentationFeedbackId);
 
   if (m_executor->State() == VulkanWaylandPresentationStatus::PENDING)
   {

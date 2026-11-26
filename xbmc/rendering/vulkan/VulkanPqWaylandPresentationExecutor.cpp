@@ -545,9 +545,23 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
          static_cast<uint64_t>(m_presentQueue.index), acquireState,
          1}); // Native call is next; compositor feedback remains a separate later event.
   }
+  VulkanWaylandPresentOperationIdentity feedbackAttempt;
+  bool feedbackCreated{};
+  const auto issueHook = [&](const VulkanWaylandPresentOperationIdentity& operation)
+  {
+    if (m_feedbackOwner.beginIssue)
+    {
+      feedbackAttempt = operation;
+      if (!m_feedbackOwner.beginIssue(operation, feedbackCreated))
+        return false;
+    }
+    return !beforeNativePresent || beforeNativePresent(operation);
+  };
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
                                             m_acquired, presentOperation, 0,
-                                            beforeNativePresent);
+                                            issueHook);
+  if (feedbackCreated && m_feedbackOwner.finishIssue)
+    m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
   if (nativePresentOperation)
     *nativePresentOperation = presentOperation;
   // Bind the source-authorized attempt to the exact WSI image/operation returned by

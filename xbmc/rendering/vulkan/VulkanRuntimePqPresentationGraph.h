@@ -51,7 +51,8 @@ public:
       uint64_t presentationFeedbackId = 0,
       std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-          beforeNativePresent = {}) noexcept;
+          beforeNativePresent = {},
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {}) noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile(
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {},

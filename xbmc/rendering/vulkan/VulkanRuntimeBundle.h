@@ -1073,7 +1073,8 @@ public:
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {},
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-          beforePqNativePresent = {}) noexcept;
+          beforePqNativePresent = {},
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {}) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -1205,7 +1206,8 @@ private:
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {},
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-          beforePqNativePresent = {}) noexcept;
+          beforePqNativePresent = {},
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {}) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   bool m_quiescenceReached{};
