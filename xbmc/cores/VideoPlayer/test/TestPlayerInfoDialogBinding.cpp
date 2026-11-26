@@ -46,6 +46,11 @@ public:
     dialog.m_audioRefresh.viewModel.normalOutput = std::move(output);
   }
 
+  static bool BindPresentationRows(CGUIDialogPlayerProcessInfo& dialog)
+  {
+    return dialog.BindPresentationRows();
+  }
+
   static void BindVideo(CGUIDialogPlayerProcessInfo& dialog)
   {
     dialog.BindVideoSource();
@@ -478,4 +483,157 @@ TEST(TestPlayerInfoDialogBinding, MoreBackReturnsToVideoAndPreservesTechnicalIte
   EXPECT_TRUE(dialog.OnAction(CAction(ACTION_NAV_BACK)));
   EXPECT_EQ(dialog.GetProperty("PlayerInfoDialogFocus").asInteger(), 5552);
   EXPECT_EQ(PlayerInfoDialogBindingTestAccess::VideoTechnical(dialog).Size(), itemCount);
+}
+
+
+TEST(TestPlayerInfoDialogBinding, AllBindingsEvaluateBeforeInvalidationDecision)
+{
+  using Access = PlayerInfoDialogBindingTestAccess;
+  CGUIDialogPlayerProcessInfo dialog;
+
+  Access::SetVideo(
+      dialog,
+      {{PlayerInfoVideoField::CODEC, {}, "hevc"}},
+      {{PlayerInfoVideoField::RENDERER, {}, "libplacebo"}});
+  Access::SetAudio(
+      dialog,
+      {{PlayerInfoAudioField::FORMAT, "FLAC"}},
+      {{PlayerInfoAudioField::ROUTE, "PCM"}});
+  Access::SetTechnical(
+      dialog,
+      {{PlayerInfoVideoSection::SOURCE,
+        {{PlayerInfoVideoField::CODEC, {}, "hevc"}}}});
+
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+
+  ASSERT_EQ(Access::VideoSource(dialog).Size(), 1);
+  ASSERT_EQ(Access::VideoOutput(dialog).Size(), 1);
+  ASSERT_EQ(Access::VideoTechnical(dialog).Size(), 2);
+  ASSERT_EQ(Access::AudioSource(dialog).Size(), 1);
+  ASSERT_EQ(Access::AudioOutput(dialog).Size(), 1);
+
+  EXPECT_EQ(Access::VideoSource(dialog).Get(0)->GetLabel2(), "hevc");
+  EXPECT_EQ(Access::VideoOutput(dialog).Get(0)->GetLabel2(), "libplacebo");
+  EXPECT_EQ(Access::VideoTechnical(dialog).Get(1)->GetLabel2(), "hevc");
+  EXPECT_EQ(Access::AudioSource(dialog).Get(0)->GetLabel2(), "FLAC");
+  EXPECT_EQ(Access::AudioOutput(dialog).Get(0)->GetLabel2(), "PCM");
+
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+}
+
+TEST(TestPlayerInfoDialogBinding, EveryBindingIndependentlyRequiresRefresh)
+{
+  using Access = PlayerInfoDialogBindingTestAccess;
+  CGUIDialogPlayerProcessInfo dialog;
+
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  Access::SetVideo(
+      dialog, {{PlayerInfoVideoField::CODEC, {}, "hevc"}}, {});
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  Access::SetVideo(
+      dialog,
+      {{PlayerInfoVideoField::CODEC, {}, "hevc"}},
+      {{PlayerInfoVideoField::RENDERER, {}, "libplacebo"}});
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  Access::SetTechnical(
+      dialog,
+      {{PlayerInfoVideoSection::SOURCE,
+        {{PlayerInfoVideoField::CODEC, {}, "hevc"}}}});
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  Access::SetAudio(
+      dialog, {{PlayerInfoAudioField::FORMAT, "FLAC"}}, {});
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  Access::SetAudio(
+      dialog,
+      {{PlayerInfoAudioField::FORMAT, "FLAC"}},
+      {{PlayerInfoAudioField::ROUTE, "PCM"}});
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  // Loss of current information must still clear old rows.
+  Access::SetVideo(dialog, {}, {});
+  Access::SetAudio(dialog, {}, {});
+  Access::SetTechnical(dialog, {});
+
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+
+  EXPECT_TRUE(Access::VideoSource(dialog).IsEmpty());
+  EXPECT_TRUE(Access::VideoOutput(dialog).IsEmpty());
+  EXPECT_TRUE(Access::VideoTechnical(dialog).IsEmpty());
+  EXPECT_TRUE(Access::AudioSource(dialog).IsEmpty());
+  EXPECT_TRUE(Access::AudioOutput(dialog).IsEmpty());
+
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+}
+
+TEST(TestPlayerInfoDialogBinding, GpuTelemetryChangesStillRequireRefresh)
+{
+  using Access = PlayerInfoDialogBindingTestAccess;
+  CGUIDialogPlayerProcessInfo dialog;
+
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  Access::SetGpuTelemetryRows(dialog, {{39297, "0%"}}, 4);
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  ASSERT_EQ(Access::VideoTechnical(dialog).Size(), 1);
+  const auto first = Access::VideoTechnical(dialog).Get(0);
+
+  Access::SetGpuTelemetryRows(dialog, {{39297, "12%"}}, 4);
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  EXPECT_NE(Access::VideoTechnical(dialog).Get(0), first);
+  EXPECT_EQ(
+      Access::VideoTechnical(dialog).Get(0)->GetLabel2(), "12%");
+
+  // Authority replacement must still refresh the binding.
+  Access::SetGpuTelemetryRows(dialog, {{39297, "12%"}}, 5);
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  // Withdrawal or staleness clears the published telemetry rows.
+  Access::SetGpuTelemetryRows(dialog, {}, 0);
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_TRUE(Access::VideoTechnical(dialog).IsEmpty());
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+}
+
+TEST(TestPlayerInfoDialogBinding, ReopenRequiresRefreshThenSettles)
+{
+  using Access = PlayerInfoDialogBindingTestAccess;
+  CGUIDialogPlayerProcessInfo dialog;
+
+  Access::SetVideo(
+      dialog, {{PlayerInfoVideoField::CODEC, {}, "hevc"}}, {});
+
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
+
+  ASSERT_EQ(Access::VideoSource(dialog).Size(), 1);
+  const auto first = Access::VideoSource(dialog).Get(0);
+
+  Access::Reopen(dialog);
+
+  EXPECT_TRUE(Access::FingerprintsInvalid(dialog));
+  EXPECT_TRUE(Access::BindPresentationRows(dialog));
+
+  ASSERT_EQ(Access::VideoSource(dialog).Size(), 1);
+  EXPECT_NE(Access::VideoSource(dialog).Get(0), first);
+  EXPECT_EQ(Access::VideoSource(dialog).Get(0)->GetLabel2(), "hevc");
+
+  EXPECT_FALSE(Access::BindPresentationRows(dialog));
 }

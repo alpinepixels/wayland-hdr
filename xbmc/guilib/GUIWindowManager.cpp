@@ -1490,7 +1490,10 @@ bool CGUIWindowManager::HasUnrenderedGuiChanges() const
 
   evaluated |= OSD_DIRTY_EVALUATED;
   osdState = osd->IsControlDirty() ? 2 : 1;
-  if (osdState == 2)
+  // An inactive OSD may retain local dirty state without participating
+  // in the current GUI. Opening and removal retain their independent
+  // global invalidation obligations.
+  if (osdState == 2 && osd->IsDialogRunning())
   {
     rejectingWindow = WINDOW_DIALOG_VIDEO_OSD;
     recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::STANDARD_OSD_DIRTY);
@@ -1532,13 +1535,14 @@ bool CGUIWindowManager::HasStableVideoOsd() const
     return false;
 
   // Estuary's ordinary playback OSD includes companion dialogs.
-  // Keep the initial qualification narrow: arbitrary skin dialogs,
-  // debug overlays and Media Information remain outside this pilot.
+  // Qualify the ordinary playback OSD and built-in Media Information.
+  // Arbitrary skin dialogs and debug overlays remain outside this pilot.
   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
   const bool estuary = skin && skin->ID() == "skin.estuary";
   constexpr int ESTUARY_TOP_BAR_OVERLAY = 11109;
 
   bool foundOsd = false;
+  bool foundMediaInfo = false;
   for (const auto& dialog : m_activeDialogs)
   {
     if (!dialog->IsDialogRunning())
@@ -1560,6 +1564,15 @@ bool CGUIWindowManager::HasStableVideoOsd() const
       continue;
     }
 
+    if (id == WINDOW_DIALOG_PLAYER_PROCESS_INFO && !dialog->IsCustom())
+    {
+      if (foundMediaInfo)
+        return false;
+
+      foundMediaInfo = true;
+      continue;
+    }
+
     if (estuary && id == WINDOW_DIALOG_SEEK_BAR &&
         !dialog->IsModalDialog())
       continue;
@@ -1574,7 +1587,7 @@ bool CGUIWindowManager::HasStableVideoOsd() const
     return false;
   }
 
-  return foundOsd;
+  return foundOsd || foundMediaInfo;
 }
 
 void CGUIWindowManager::Process(unsigned int currentTime)

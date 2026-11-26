@@ -633,35 +633,49 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
     }
   }
 
-  BindVideoSource();
-  BindVideoOutput();
-  BindVideoTechnical();
-  BindAudioSource();
-  BindAudioOutput();
+  // Opening already invalidates the dialog. Subsequent passes
+  // only require explicit invalidation when a binding changes.
+  if (BindPresentationRows())
+    SetInvalid();
 
-  SetInvalid();
   CGUIDialog::DoProcess(currentTime, dirtyregions);
 }
 
-void CGUIDialogPlayerProcessInfo::BindVideoSource()
+bool CGUIDialogPlayerProcessInfo::BindPresentationRows()
+{
+  // Evaluate every binding before combining the results.
+  const bool videoSourceChanged = BindVideoSource();
+  const bool videoOutputChanged = BindVideoOutput();
+  const bool videoTechnicalChanged = BindVideoTechnical();
+  const bool audioSourceChanged = BindAudioSource();
+  const bool audioOutputChanged = BindAudioOutput();
+
+  return videoSourceChanged || videoOutputChanged ||
+         videoTechnicalChanged || audioSourceChanged ||
+         audioOutputChanged;
+}
+
+bool CGUIDialogPlayerProcessInfo::BindVideoSource()
 {
   const auto fingerprint = FingerprintRows(m_videoRefresh.viewModel.normalSource);
   if (m_videoSourceFingerprint && *m_videoSourceFingerprint == fingerprint)
-    return;
+    return false;
   BindRows(*this, CONTROL_VIDEO_SOURCE, *m_videoSourceItems, m_videoRefresh.viewModel.normalSource);
   m_videoSourceFingerprint = fingerprint;
+  return true;
 }
 
-void CGUIDialogPlayerProcessInfo::BindVideoOutput()
+bool CGUIDialogPlayerProcessInfo::BindVideoOutput()
 {
   const auto fingerprint = FingerprintRows(m_videoRefresh.viewModel.normalOutput);
   if (m_videoOutputFingerprint && *m_videoOutputFingerprint == fingerprint)
-    return;
+    return false;
   BindRows(*this, CONTROL_VIDEO_OUTPUT, *m_videoOutputItems, m_videoRefresh.viewModel.normalOutput);
   m_videoOutputFingerprint = fingerprint;
+  return true;
 }
 
-void CGUIDialogPlayerProcessInfo::BindVideoTechnical()
+bool CGUIDialogPlayerProcessInfo::BindVideoTechnical()
 {
   auto fingerprint = FingerprintTechnical(m_videoRefresh.viewModel.technical);
   fingerprint = AddFingerprint(fingerprint, m_gpuTelemetryAuthorityGeneration);
@@ -671,7 +685,7 @@ void CGUIDialogPlayerProcessInfo::BindVideoTechnical()
     fingerprint = AddFingerprint(fingerprint, value);
   }
   if (m_videoTechnicalFingerprint && *m_videoTechnicalFingerprint == fingerprint)
-    return;
+    return false;
 
   CGUIMessage reset(GUI_MSG_LABEL_RESET, GetID(), CONTROL_VIDEO_TECHNICAL);
   OnMessage(reset);
@@ -710,32 +724,35 @@ void CGUIDialogPlayerProcessInfo::BindVideoTechnical()
                    m_videoTechnicalItems.get());
   OnMessage(bind);
   m_videoTechnicalFingerprint = fingerprint;
+  return true;
 }
 
-void CGUIDialogPlayerProcessInfo::BindAudioSource()
+bool CGUIDialogPlayerProcessInfo::BindAudioSource()
 {
   const auto fingerprint = FingerprintRows(m_audioRefresh.viewModel.normalSource);
   const bool fingerprintChanged =
       !m_audioSourceFingerprint || *m_audioSourceFingerprint != fingerprint;
 
   if (!fingerprintChanged)
-    return;
+    return false;
 
   BindRows(*this, CONTROL_AUDIO_SOURCE, *m_audioSourceItems, m_audioRefresh.viewModel.normalSource);
   m_audioSourceFingerprint = fingerprint;
+  return true;
 }
 
-void CGUIDialogPlayerProcessInfo::BindAudioOutput()
+bool CGUIDialogPlayerProcessInfo::BindAudioOutput()
 {
   const auto fingerprint = FingerprintRows(m_audioRefresh.viewModel.normalOutput);
   const bool fingerprintChanged =
       !m_audioOutputFingerprint || *m_audioOutputFingerprint != fingerprint;
 
   if (!fingerprintChanged)
-    return;
+    return false;
 
   BindRows(*this, CONTROL_AUDIO_OUTPUT, *m_audioOutputItems, m_audioRefresh.viewModel.normalOutput);
   m_audioOutputFingerprint = fingerprint;
+  return true;
 }
 
 void CGUIDialogPlayerProcessInfo::RefreshVideoState(KODI::VIDEO::VideoPresentationInfo presentation)

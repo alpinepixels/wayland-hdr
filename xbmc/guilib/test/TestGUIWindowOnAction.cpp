@@ -17,6 +17,7 @@
 #include "guilib/IWindowManagerCallback.h"
 #include "GUIInfoManager.h"
 #include "guilib/GUIWindow.h"
+#include "guilib/WindowIDs.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 #include "messaging/ApplicationMessenger.h"
@@ -944,4 +945,173 @@ TEST(TestGUIWindowTransition, UnrenderedGuiWithoutFullscreenWindowRemainsRejecte
   auto& manager = gui.GetWindowManager();
 
   EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+}
+
+
+TEST(TestGUIWindowTransition, InactiveStandardOsdDoesNotBlockCleanGui)
+{
+  // Exercise the actual window-manager predicate. Force a full render
+  // so the initial unrendered latch can be consumed without relying
+  // on dirty-region solver configuration.
+  class CZeroAgeWinSystem : public CTestWinSystem
+  {
+  public:
+    int GetBufferAge() override { return 0; }
+  };
+
+  CZeroAgeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
+
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(osd));
+
+  // Consume the initial global invalidation without activating an
+  // unrelated window or constructing a live skin.
+  ASSERT_TRUE(manager.Render());
+
+  CDirtyRegionList dirtyRegions;
+  for (unsigned int currentTime = 1;
+       currentTime <= 4 && fullscreen->IsControlDirty();
+       ++currentTime)
+  {
+    fullscreen->DoProcess(currentTime, dirtyRegions);
+  }
+
+  ASSERT_FALSE(fullscreen->IsControlDirty());
+  ASSERT_FALSE(osd->IsDialogRunning());
+  ASSERT_FALSE(manager.HasDirtyRegions());
+
+  osd->MarkDirtyRegion();
+  ASSERT_TRUE(osd->IsControlDirty());
+
+  EXPECT_FALSE(manager.HasUnrenderedGuiChanges())
+      << "Inactive standard OSD must not reject clean GUI";
+
+  // The optimisation must not consume the dormant dialog's state.
+  EXPECT_TRUE(osd->IsControlDirty());
+
+  // Once running, the same dirty state must block retention.
+  osd->SetRunning(true);
+  EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+
+  osd->SetRunning(false);
+
+  // Opening/registration must still create a global obligation,
+  // independent of the inactive dialog's local dirty state.
+  manager.RegisterDialog(osd);
+  EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+
+  ASSERT_TRUE(manager.Render());
+
+  // Removal must invalidate the area previously occupied by the dialog.
+  manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
+  EXPECT_TRUE(manager.HasPendingInvalidation());
+  EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+
+  manager.Remove(WINDOW_DIALOG_VIDEO_OSD);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+}
+
+TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
+{
+  class CProcessedDialog : public CTestRunningDialog
+  {
+  public:
+    explicit CProcessedDialog(int id) : CTestRunningDialog(id) {}
+
+    void SetProcessed(bool processed)
+    {
+      m_hasProcessed = processed;
+    }
+  };
+
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* osd = new CProcessedDialog(WINDOW_DIALOG_VIDEO_OSD);
+  auto* mediaInfo = new CProcessedDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  auto* unrelated = new CProcessedDialog(5490);
+
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(osd));
+  ASSERT_TRUE(manager.Add(mediaInfo));
+  ASSERT_TRUE(manager.Add(unrelated));
+
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_FULLSCREEN_VIDEO);
+
+  CDirtyRegionList dirtyRegions;
+  fullscreen->DoProcess(1, dirtyRegions);
+  ASSERT_TRUE(fullscreen->HasProcessed());
+
+  // Do not broaden this pilot to arbitrary empty GUI compositions.
+  EXPECT_FALSE(manager.HasStableVideoOsd());
+
+  // Existing ordinary OSD admission must remain unchanged.
+  manager.RegisterDialog(osd);
+  osd->SetRunning(true);
+  osd->SetProcessed(true);
+  ASSERT_TRUE(osd->HasProcessed());
+
+  EXPECT_TRUE(manager.HasStableVideoOsd());
+
+  // Media Information may coexist with the standard OSD.
+  manager.RegisterDialog(mediaInfo);
+  mediaInfo->SetRunning(true);
+  mediaInfo->SetProcessed(false);
+
+  EXPECT_FALSE(manager.HasStableVideoOsd());
+
+  mediaInfo->SetProcessed(true);
+  ASSERT_TRUE(mediaInfo->HasProcessed());
+
+  EXPECT_TRUE(manager.HasStableVideoOsd())
+      << "Processed Media Information with ordinary OSD must qualify";
+
+  // Media Information does not depend on the standard OSD being open.
+  osd->SetRunning(false);
+  manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
+
+  EXPECT_TRUE(manager.HasStableVideoOsd())
+      << "Processed Media Information alone must qualify";
+
+  // Loss of processed state must fail closed.
+  mediaInfo->SetProcessed(false);
+  EXPECT_FALSE(manager.HasStableVideoOsd());
+
+  mediaInfo->SetProcessed(true);
+
+  // Other dialogs remain outside the qualified set.
+  manager.RegisterDialog(unrelated);
+  unrelated->SetRunning(true);
+  unrelated->SetProcessed(true);
+
+  EXPECT_FALSE(manager.HasStableVideoOsd());
+
+  unrelated->SetRunning(false);
+  manager.RemoveDialog(5490);
+
+  mediaInfo->SetRunning(false);
+  manager.RemoveDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+
+  EXPECT_FALSE(manager.HasStableVideoOsd());
+
+  manager.Remove(5490);
+  manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  manager.Remove(WINDOW_DIALOG_VIDEO_OSD);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
 }

@@ -57,11 +57,12 @@ private:
   void RefreshVideoState(KODI::VIDEO::VideoPresentationInfo presentation);
   void RefreshAudioState(std::optional<KODI::AUDIO::AudioPresentationInfo> presentation);
   void ResetPresentationBindingFingerprints();
-  void BindVideoSource();
-  void BindVideoOutput();
-  void BindVideoTechnical();
-  void BindAudioSource();
-  void BindAudioOutput();
+  bool BindPresentationRows();
+  bool BindVideoSource();
+  bool BindVideoOutput();
+  bool BindVideoTechnical();
+  bool BindAudioSource();
+  bool BindAudioOutput();
 
   VideoRefreshState m_videoRefresh;
   AudioRefreshState m_audioRefresh;
