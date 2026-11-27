@@ -13,6 +13,7 @@
 #include "ServiceBroker.h"
 #include "Socket.h"
 #include "Zeroconf.h"
+#include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "guilib/GUIAudioManager.h"
 #include "input/actions/Action.h"
@@ -304,14 +305,33 @@ void CEventServer::RefreshClients()
 
 void CEventServer::ProcessEvents()
 {
-  std::unique_lock lock(m_critSection);
-  auto iter = m_clients.begin();
-
-  while (iter != m_clients.end())
+  bool inputProcessed = false;
   {
-    iter->second->ProcessEvents();
-    ++iter;
+    std::unique_lock lock(m_critSection);
+    for (auto& entry : m_clients)
+    {
+      if (entry.second->ProcessEvents())
+        inputProcessed = true;
+    }
   }
+
+  // Publish the wake only after the server and client queue locks are released.
+  if (inputProcessed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::APP_INPUT);
+  }
+}
+
+bool CEventServer::HasPendingInput()
+{
+  std::unique_lock lock(m_critSection);
+  for (const auto& entry : m_clients)
+  {
+    if (entry.second->HasPendingInput())
+      return true;
+  }
+  return false;
 }
 
 bool CEventServer::ExecuteNextAction()

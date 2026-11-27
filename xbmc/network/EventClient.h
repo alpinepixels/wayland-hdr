@@ -161,7 +161,11 @@ namespace EVENTCLIENT
     bool ProcessQueue();
 
     // process the queued up events (packets)
-    void ProcessEvents();
+    // Returns true when a valid input packet has been processed.
+    bool ProcessEvents();
+
+    // Conservative polling obligation, including held buttons and queued releases.
+    bool HasPendingInput();
 
     // gets the next action in the action queue
     bool GetNextAction(CEventAction& action);
