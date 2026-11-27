@@ -6792,18 +6792,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
          FrameCallbackTraceGeneration(),
          KODI::UTILS::CurrentFlightApplicationIteration()});
   }
-  std::string presenterKey =
-      std::to_string(videoPresentation.valid) + ":" +
-      std::to_string(videoPresentation.identity.epoch) + ":" +
-      std::to_string(videoPresentation.identity.sequence) + ":" +
-      std::to_string(videoPresentation.identity.timelineGeneration) + ":" +
-      videoPresentation.handle.ToString() + ":" +
-      std::to_string(runtime ? runtime->OwnerInstanceIdentity().value : 0) + ":" +
-      std::to_string(runtime ? runtime->Generation() : 0) + ":" + std::to_string(targetGeneration) +
-      ":" + std::to_string(target.drawable.value) + ":" + std::to_string(swapchainGeneration) +
-      ":" + std::to_string(static_cast<int>(pqReadiness)) + ":" +
-      std::to_string(static_cast<int>(disposition)) + ":" +
-      std::to_string(selectedPqOutput.facts[6]) + ":" + std::to_string(selectedPqOutput.facts[1]);
   if (KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
           KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGDEBUG))
   {

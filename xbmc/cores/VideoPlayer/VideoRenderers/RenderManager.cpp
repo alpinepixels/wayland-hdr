@@ -13410,7 +13410,11 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   if (submission.status != RendererSubmissionStatus::ACCEPTED)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        submission.status == RendererSubmissionStatus::RETRY_LATER ? LOGDEBUG : LOGERROR,
+        (submission.status == RendererSubmissionStatus::RETRY_LATER ||
+         (submission.status == RendererSubmissionStatus::OPERATION_BUSY &&
+          submission.disposition == RendererSubmissionDisposition::CALLER_RETAINED))
+            ? LOGDEBUG
+            : LOGERROR,
         "FRAMEOWNER renderer submission rejected handle={} status={} disposition={}",
         handle.ToString(), static_cast<int>(submission.status),
         submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
