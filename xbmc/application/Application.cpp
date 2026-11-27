@@ -1725,20 +1725,21 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           0, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OUTPUT_WAIT),
           {outputWaitSpanIdentity, appIteration, outputBoundNs, outputWaitFlags,
            pendingFrameCallbackIdentity});
-    const auto outputWaitStart = std::chrono::steady_clock::now();
-    const bool outputWaitTraceEnabled = traceOutputWait;
+    const auto outputWaitStart = traceOutputWait || outputWaitNs
+                                     ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
     const auto progress = admittingScriptThreads(
-        [outputBoundNs, outputWaitTraceEnabled, &outputProgressObservation]
+        [outputBoundNs, traceOutputWait, &outputProgressObservation]
         {
           return CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(
-              outputBoundNs, outputWaitTraceEnabled ? &outputProgressObservation : nullptr);
+              outputBoundNs, traceOutputWait ? &outputProgressObservation : nullptr);
         });
-    const uint64_t outputWaitActualNs = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - outputWaitStart)
-            .count());
     if (traceOutputWait)
     {
+      const uint64_t outputWaitActualNs = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - outputWaitStart)
+              .count());
       const uint64_t packedQueue = (outputProgressObservation.queueFamily << 32) |
                                    (outputProgressObservation.queueIndex & 0xffffffffULL);
       KODI::UTILS::RecordFlightEvent(
@@ -3432,11 +3433,9 @@ int CApplication::Run()
         KODI::TIME::Sleep(std::chrono::milliseconds(noRenderFrameTime - frameTime.count()));
     }
 
-    // An idle pass waiting for output is waiting for GPU work: video production, composition or
-    // the PQ output pass. No thread reports GPU completion to the application port, so block on
-    // the backend's GPU progress instead. The bound only limits input and message latency while
-    // the GPU has nothing in flight; a bound expiry is counted, so a flight shows how often it
-    // decided the wait.
+    // Held output waits on backend GPU progress, including exact pending completion when
+    // qualified. Other waits use the application work signal and presentation deadlines.
+    // Keep the applicable maintenance and latency bounds in the shared wait policy.
     WaitForRenderOpportunity(pass, appIteration, wakeGeneration, idleCounters,
                              collectPassBudget ? &outputWaitNs : nullptr, ownerObservation,
                              ownerMaintenanceDeadline);
@@ -3466,19 +3465,7 @@ int CApplication::Run()
                   idleCounters.idleVideoAdmissionWaitsNotified,
                   idleCounters.idleVideoSelectionWaits,
                   idleCounters.idleVideoSelectionWaitsNotified);
-        idleCounters.idleOutputWaits = 0;
-        idleCounters.idleOutputWaitsProgressed = 0;
-        idleCounters.idleOutputPollFallbacks = 0;
-        idleCounters.idleFeedbackWaits = 0;
-        idleCounters.idleFeedbackWaitsNotified = 0;
-        idleCounters.idleFeedbackWaitsGuiIdle = 0;
-        idleCounters.idleReleaseWaits = 0;
-        idleCounters.idleOutputWaitsToSelectionStep = 0;
-        idleCounters.idleAdmissionWaits = 0;
-        idleCounters.idleVideoAdmissionWaits = 0;
-        idleCounters.idleVideoAdmissionWaitsNotified = 0;
-        idleCounters.idleVideoSelectionWaits = 0;
-        idleCounters.idleVideoSelectionWaitsNotified = 0;
+        idleCounters = {};
         idlePresentSummaryTime = summaryNow;
       }
     }

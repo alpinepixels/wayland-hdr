@@ -56,6 +56,27 @@ inline bool EarlyVideoSelectionGuiEligible(bool guiActive,
   return processInfoActive ? stableProcessInfo : !guiActive && !visibleModal;
 }
 
+//! A fresh observation takes precedence over a deferred maintenance witness.
+inline bool HasQuietGuiWaitObservation(
+    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
+    bool hasMaintenanceDeadline)
+{
+  return observation ? !observation->requiresCadence && !observation->skippedOrNestedTraversal
+                     : hasMaintenanceDeadline;
+}
+
+//! A known deadline can shorten a wait, never extend it.
+inline float BoundGuiWaitByDeadlineMs(
+    float boundMs,
+    const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& deadline,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
+{
+  if (!deadline)
+    return boundMs;
+  return std::min(boundMs, std::max(0.0f, std::chrono::duration<float, std::milli>(
+                                             *deadline - now).count()));
+}
+
 //! An early-selection wake is also bounded by currently observed GUI work.
 //! Unknown providers retain a 33 ms maintenance ceiling; active
 //! or incomplete observations retain the historical bound unless traversal
@@ -70,22 +91,18 @@ inline float EarlyVideoSelectionWaitBoundMs(
         maintenanceDeadline = std::nullopt)
 {
   float remainingMs = static_cast<float>(selectionDelayNs) / 1'000'000.0f;
-  const bool quietGui = observation ? !observation->requiresCadence &&
-                                          !observation->skippedOrNestedTraversal
-                                    : maintenanceDeadline.has_value();
+  const bool quietGui = HasQuietGuiWaitObservation(observation, maintenanceDeadline.has_value());
   if (!eligible || !quietGui)
     remainingMs = std::min(historicalBoundMs, remainingMs);
   else
     remainingMs = std::min(remainingMs, 33.0f);
   // Even a cadence-limited wait must not overrun a known GUI deadline.
   // A positive deadline may shorten a conservative wait, never extend it.
-  if (observation && !observation->skippedOrNestedTraversal && observation->earliestDeadline)
-    remainingMs = std::min(remainingMs, std::max(0.0f,
-        std::chrono::duration<float, std::milli>(*observation->earliestDeadline - now).count()));
-  if (!observation && maintenanceDeadline)
-    remainingMs = std::min(remainingMs, std::max(0.0f,
-        std::chrono::duration<float, std::milli>(*maintenanceDeadline - now).count()));
-  return remainingMs;
+  if (observation)
+    return observation->skippedOrNestedTraversal
+               ? remainingMs
+               : BoundGuiWaitByDeadlineMs(remainingMs, observation->earliestDeadline, now);
+  return BoundGuiWaitByDeadlineMs(remainingMs, maintenanceDeadline, now);
 }
 
 //! A just-committed native callback can replace the otherwise immediate
@@ -101,18 +118,13 @@ inline float PostPresentationCallbackWaitBoundMs(
     std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>
         maintenanceDeadline = std::nullopt)
 {
-  const bool quietGui = observation ? !observation->requiresCadence &&
-                                          !observation->skippedOrNestedTraversal
-                                    : maintenanceDeadline.has_value();
+  const bool quietGui = HasQuietGuiWaitObservation(observation, maintenanceDeadline.has_value());
   if (!eligible || !quietGui || !std::isfinite(refreshHz) || refreshHz <= 0.0f)
     return 0.0f;
 
-  float bound = std::min(1000.0f / refreshHz, 20.0f);
-  const auto deadline = observation ? observation->earliestDeadline : maintenanceDeadline;
-  if (deadline)
-    bound = std::min(bound, std::max(0.0f, std::chrono::duration<float, std::milli>(
-        *deadline - now).count()));
-  return bound;
+  const float bound = std::min(1000.0f / refreshHz, 20.0f);
+  return BoundGuiWaitByDeadlineMs(
+      bound, observation ? observation->earliestDeadline : maintenanceDeadline, now);
 }
 
 //! Scheduling bound only; does not grant rendering or presentation authority.
