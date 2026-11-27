@@ -327,6 +327,7 @@ struct FirstPresentationScenario
   bool qualifyPqGeometryReverseWhileAttachmentQueued{false};
   bool qualifyPqGeometryFinalizationDeferred{false};
   bool qualifyPqGeometryRetirementAfterDesiredWithdrawal{false};
+  bool qualifyPqGeometryCancellationAfterDesiredWithdrawal{false};
 };
 struct MailboxHandoffScenario
 {
@@ -10988,6 +10989,22 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       system, nativeSnapshot);
                   WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
                       system, nativeSnapshot.surfaceIdentity, reversedGeometry);
+                  if (scenario.firstPresentation.qualifyPqGeometryCancellationAfterDesiredWithdrawal)
+                  {
+                    // Withdraw only the controller's desired recipe BEFORE exact cancellation.
+                    // The host's sealed reservation and independently validated preparation
+                    // remain intact, so the later replacement must still be requalified.
+                    auto withdrawn = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+                    withdrawn.videoRequest.reset();
+                    withdrawn.videoOutputPreparationIntent.reset();
+                    withdrawn.runtimeOutputRequest.reset();
+                    withdrawn.outputTransitionCorrelation.reset();
+                    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                    TryControllerRecipeForTesting(system, withdrawn));
+                    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                    IsPendingFirstPresentationAuthorityCurrent(system,
+                                                                               *oldFirstPresentation));
+                  }
                   ASSERT_EQ(
                       WaylandVulkanOutputRealizationTestAccess::PublishGuiPresentationTargetForTesting(
                           system, nativeSnapshot.surfaceIdentity,
@@ -10995,6 +11012,15 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       PresentationTargetCoordinatorResult::SLOT_OCCUPIED)
                       << "the replacement cannot claim PREPARING until the exact ARMED PQ "
                          "candidate and its owners have retired";
+                  if (scenario.firstPresentation.qualifyPqGeometryCancellationAfterDesiredWithdrawal)
+                  {
+                    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                    HasDiscardedGeometryRetirement(system))
+                        << "PQ_CANCELLATION_DEPENDS_ON_DESIRED_RECIPE: exact sealed cancellation "
+                           "must begin despite withdrawal of the controller's desired recipe";
+                    EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                                     PendingFirstPresentationAuthority(system));
+                  }
                   const auto committedAfterCancellation =
                       transitionService.Observer().Coordinator().GetActive();
                   ASSERT_TRUE(committedAfterCancellation)
@@ -11242,7 +11268,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       break;
                   }
                   retainedTargets = system.GetPresentationTargetAuthority().Snapshot();
-                  if (scenario.firstPresentation.qualifyPqGeometryRetirementAfterDesiredWithdrawal)
+                  if (scenario.firstPresentation.qualifyPqGeometryRetirementAfterDesiredWithdrawal ||
+                      scenario.firstPresentation.qualifyPqGeometryCancellationAfterDesiredWithdrawal)
                   {
                     const auto* const physicalPredecessor =
                         WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
@@ -28063,6 +28090,29 @@ TEST_F(VulkanNativeRuntimeBuilderTest, PqGeometryRetirementIgnoresWithdrawnDesir
   EXPECT_TRUE(observations.pqVideoGuiDrawableSuccessorPresented);
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, PqGeometryCancellationIgnoresWithdrawnDesiredRecipe)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqGeometryReverseWhileAttachmentQueued = true,
+              .qualifyPqGeometryFinalizationDeferred = true,
+              .qualifyPqGeometryCancellationAfterDesiredWithdrawal = true},
+      }, &observations);
+  EXPECT_TRUE(observations.pqVideoGuiDrawableSuccessorOutputCompleted);
+  EXPECT_TRUE(observations.pqVideoGuiDrawableSuccessorPresented);
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
        ActivePqVideoGuiDrawableSuccessorReversesTo3840AfterExactPresented)
 {
@@ -29785,6 +29835,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "firstPresentation.qualifyPqGeometryFinalizationDeferred");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometryRetirementAfterDesiredWithdrawal,
                  "firstPresentation.qualifyPqGeometryRetirementAfterDesiredWithdrawal");
+  expectDisabled(defaults.firstPresentation.qualifyPqGeometryCancellationAfterDesiredWithdrawal,
+                 "firstPresentation.qualifyPqGeometryCancellationAfterDesiredWithdrawal");
   EXPECT_EQ(defaults.presentationPermit.queuePresentResultForPermitTest, VK_SUCCESS);
   EXPECT_EQ(defaults.executionProgress.continuousFrameCount, 0U);
   EXPECT_EQ(defaults.executionProgress.delayedGpuCompletionOwnerPasses, 0U);

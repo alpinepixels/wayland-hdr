@@ -7907,14 +7907,20 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
   else if (pending->candidateRuntime != PhysicalActivationRuntimeIdentity{
                m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()})
     rejectReason = "CANDIDATE_RUNTIME_IDENTITY_MISMATCH";
-  else if (!m_recipe.runtimeOutputRequest ||
-           m_recipe.runtimeOutputRequest->domain != RuntimeOutputDomain::HDR ||
-           m_recipe.runtimeOutputRequest->participants != RuntimeOutputParticipants::VIDEO_GUI)
-    rejectReason = "RECIPE_NOT_PQ_VIDEO_GUI";
-  else if (!m_recipe.videoOutputPreparationIntent ||
-           *m_recipe.videoOutputPreparationIntent !=
-               pending->videoOutputActivationAuthority->intent)
-    rejectReason = "SEALED_PQ_INTENT_MISMATCH";
+  // Cancellation is authorised by the admitted candidate, not the latest desired recipe.
+  // The original preparation seal must still identify this exact target. A newer recipe
+  // cannot confer execution authority or revoke the obligation to cancel the old candidate.
+  else if (!m_currentRuntime->RuntimeOutputRequestProvenance() ||
+           !m_currentRuntime->RuntimeOutputRequestProvenance()->IsValid() ||
+           m_currentRuntime->RuntimeOutputRequestProvenance()->domain != RuntimeOutputDomain::HDR ||
+           m_currentRuntime->RuntimeOutputRequestProvenance()->participants !=
+               RuntimeOutputParticipants::VIDEO_GUI)
+    rejectReason = "ADMITTED_RUNTIME_NOT_PQ_VIDEO_GUI";
+  else if (pending->videoOutputActivationAuthority->intent.presentationTargetGeneration !=
+               pending->candidateTarget.generation ||
+           pending->videoOutputActivationAuthority->intent.presentationTargetIdentity !=
+               pending->candidateTarget.identity)
+    rejectReason = "SEALED_PQ_TARGET_MISMATCH";
   else if (m_currentRuntime->OutputTransitionProvenance() !=
            std::optional{pending->reservation.correlation})
     rejectReason = "CANDIDATE_CORRELATION_MISMATCH";
