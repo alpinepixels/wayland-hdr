@@ -61,12 +61,25 @@ struct VulkanOffscreenDrawTransaction
   }
 };
 
+//! Semantic subtitle content rendered into a GUI target. Epoch zero is not a
+//! valid playback owner; revision zero is a valid (initial empty) observation.
+struct VulkanGuiSubtitleContentStamp
+{
+  uint64_t playbackEpoch{};
+  uint64_t revision{};
+
+  [[nodiscard]] bool IsValid() const noexcept { return playbackEpoch != 0; }
+  friend bool operator==(const VulkanGuiSubtitleContentStamp&,
+                         const VulkanGuiSubtitleContentStamp&) = default;
+};
+
 struct VulkanCompletedDrawTarget
 {
   std::unique_ptr<VulkanOffscreenTarget> target;
   GraphicsExecutionContextIdentity executionContext;
   uint64_t targetGeneration{};
   uint64_t drawSequence{};
+  std::optional<VulkanGuiSubtitleContentStamp> subtitleContent{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {

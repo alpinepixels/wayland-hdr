@@ -587,6 +587,20 @@ VulkanGuiTargetPool::CurrentContentIdentity() const noexcept
   return identity.IsValid() ? std::optional{identity} : std::nullopt;
 }
 
+std::optional<VulkanGuiSubtitlePublication> VulkanGuiTargetPool::CurrentSubtitlePublication()
+    const noexcept
+{
+  if (m_fullReconstructionRequest)
+    return std::nullopt;
+  const auto identity = CurrentContentIdentity();
+  if (!identity)
+    return std::nullopt;
+  const auto& subtitle = m_slots[identity->target.slot].subtitleContent;
+  if (!subtitle || !subtitle->IsValid())
+    return std::nullopt;
+  return VulkanGuiSubtitlePublication{*identity, *subtitle};
+}
+
 bool VulkanGuiTargetPool::HasDefinedContent() const noexcept
 {
   if (!m_currentContentSlot || *m_currentContentSlot >= m_slots.size())
@@ -721,6 +735,10 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
         return returnAt(205, VulkanGuiTargetPoolStatus::CONTAINED, &slot, slotStateBefore,
                         205, 1, 0, 4, 0, false);
       }
+      // Take provenance from the executor's completed transaction, not the
+      // caller-supplied transaction or a later observation of subtitle state.
+      // Pending pixel-probe transfer and incomplete frames remain unreadable.
+      slot.subtitleContent = completed->subtitleContent;
       slot.target = std::move(completed->target);
       if (KODI::UTILS::FlightRecorderIsEnabled())
         KODI::UTILS::RecordFlightEvent(

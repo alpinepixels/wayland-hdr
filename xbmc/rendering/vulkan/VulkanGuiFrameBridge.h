@@ -32,6 +32,15 @@ public:
   {
     return m_consumer ? m_consumer->RecordClear(argb, guiOnlyClearPolicy) : VulkanGuiFrameStatus::INVALID_EXECUTOR;
   }
+  [[nodiscard]] bool RecordSubtitleContent(VulkanGuiSubtitleContentStamp stamp) noexcept
+  {
+    return m_consumer && m_consumer->RecordSubtitleContent(stamp);
+  }
+  [[nodiscard]] std::optional<VulkanGuiSubtitlePublication> ObserveCurrentSubtitlePublication()
+      const noexcept
+  {
+    return m_pool ? m_pool->CurrentSubtitlePublication() : std::nullopt;
+  }
   [[nodiscard]] bool HasRecordedClear() const noexcept
   {
     return m_consumer && m_consumer->HasRecordedClear();

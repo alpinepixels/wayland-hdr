@@ -804,7 +804,10 @@ TEST_F(VulkanGuiOffscreenDrawTest,
   ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
   state->command.counter = completion->LastAllocatedValue();
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
+  const VulkanGuiSubtitleContentStamp stamp{31, 5};
+  ASSERT_TRUE(frame->RecordSubtitleContent(stamp));
   VulkanGuiFrameTransaction transaction;
   ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(targetPool.MarkGuiPending(transaction), VulkanGuiTargetPoolStatus::ACQUIRED);
@@ -830,6 +833,7 @@ TEST_F(VulkanGuiOffscreenDrawTest,
   EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::GUI_PENDING);
   EXPECT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::NO_SLOT_AVAILABLE);
   EXPECT_FALSE(targetPool.AcquireCurrentContentLease().has_value());
+  EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
   ASSERT_EQ(state->pixelCopyCalls, 1);
   EXPECT_EQ(state->pixelCopyLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   EXPECT_EQ(state->pixelCopy.imageOffset.x, 17);
@@ -854,6 +858,10 @@ TEST_F(VulkanGuiOffscreenDrawTest,
   EXPECT_EQ(lease->View().Usage() & VulkanGuiWorkingTargetContract::PIXEL_PROBE_USAGE,
             VulkanGuiWorkingTargetContract::PIXEL_PROBE_USAGE);
   EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::CONSUMER_OWNED);
+  const auto published = targetPool.CurrentSubtitlePublication();
+  ASSERT_TRUE(published);
+  EXPECT_EQ(published->subtitle, stamp);
+  EXPECT_EQ(targetPool.CurrentContentIdentity(), published->content);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, PixelProbeDeviceLossContainsWithoutPublishingTarget)
@@ -2389,6 +2397,134 @@ TEST_F(VulkanGuiOffscreenDrawTest, ZeroAlphaUnavailableItemDoesNotBlockPooledGui
   EXPECT_TRUE(published->IsValid());
   EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_OWNED);
   EXPECT_TRUE(consumer->MaterializationComplete());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, SubtitleStampRequiresExplicitVideoGuiClear)
+{
+  const VulkanGuiSubtitleContentStamp observed{17, 0};
+  EXPECT_FALSE(frame->RecordSubtitleContent(observed));
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FALSE(frame->RecordSubtitleContent(observed));
+  ASSERT_EQ(frame->RecordClear(0, true), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FALSE(frame->RecordSubtitleContent(observed));
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FALSE(frame->RecordSubtitleContent({0, 3}));
+  EXPECT_TRUE(frame->RecordSubtitleContent(observed));
+  // A subsequent full clear erases the claimed content.
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FALSE(transaction.subtitleContent);
+  EXPECT_FALSE(frame->RecordSubtitleContent(observed));
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  auto completed = frame->TakeCompletedTarget();
+  ASSERT_TRUE(completed);
+  EXPECT_FALSE(completed->subtitleContent);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, SubtitlePublicationFollowsExactCompletedContent)
+{
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction seed;
+  ASSERT_EQ(frame->EndFrame(seed), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(seed), VulkanGuiOffscreenPollStatus::COMPLETE);
+  auto seeded = frame->TakeCompletedTarget();
+  ASSERT_TRUE(seeded);
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::move(seeded->target));
+  VulkanGuiTargetPool targetPool(std::move(targets), *completion, Identity(), {64, 32}, 61);
+  frame->SetAbortEmptyFrame(true);
+  const VulkanGuiSubtitleContentStamp original{17, 0};
+  const VulkanGuiSubtitleContentStamp replacement{18, 1};
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+
+  EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(frame->RecordSubtitleContent(original));
+  EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  VulkanGuiFrameTransaction first;
+  ASSERT_EQ(frame->EndFrame(first), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(first.subtitleContent, original);
+  ASSERT_EQ(targetPool.MarkGuiPending(first), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(first), VulkanGuiOffscreenPollStatus::COMPLETE);
+  EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  // The executor owns the recorded provenance, not the caller's later copy.
+  first.subtitleContent = replacement;
+  ASSERT_EQ(targetPool.CompleteGuiFrame(*frame, first, true, lease),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  const auto published = targetPool.CurrentSubtitlePublication();
+  ASSERT_TRUE(published);
+  EXPECT_EQ(published->subtitle, original);
+  EXPECT_EQ(targetPool.CurrentContentIdentity(), published->content);
+  ASSERT_TRUE(lease);
+  ASSERT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  // A cancelled recording cannot acknowledge the replacement.
+  ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(frame->RecordSubtitleContent(replacement));
+  ASSERT_EQ(targetPool.CancelGuiFrame(*frame, true), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+
+  // A completed but incomplete materialization must not acknowledge it either.
+  ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(frame->RecordSubtitleContent(replacement));
+  VulkanGuiFrameTransaction incomplete;
+  ASSERT_EQ(frame->EndFrame(incomplete), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkGuiPending(incomplete), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(incomplete), VulkanGuiOffscreenPollStatus::COMPLETE);
+  EXPECT_EQ(targetPool.CompleteGuiFrame(*frame, incomplete, false, lease),
+            VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE);
+  EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+
+  // Successful reconstruction of the replacement becomes authoritative.
+  ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(frame->RecordSubtitleContent(replacement));
+  VulkanGuiFrameTransaction next;
+  ASSERT_EQ(frame->EndFrame(next), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkGuiPending(next), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(next), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_EQ(targetPool.CompleteGuiFrame(*frame, next, true, lease),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  const auto successor = targetPool.CurrentSubtitlePublication();
+  ASSERT_TRUE(successor);
+  EXPECT_EQ(successor->subtitle, replacement);
+  EXPECT_NE(successor->content, published->content);
+  ASSERT_TRUE(lease);
+  ASSERT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  // A later untagged publication cannot inherit an older subtitle stamp.
+  ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction untagged;
+  ASSERT_EQ(frame->EndFrame(untagged), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkGuiPending(untagged), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(untagged), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_EQ(targetPool.CompleteGuiFrame(*frame, untagged, true, lease),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(targetPool.CurrentContentIdentity());
+  EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  ASSERT_TRUE(lease);
+  EXPECT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, IncompletePoolFrameInvalidatesRetainedContentAndNextUseClears)

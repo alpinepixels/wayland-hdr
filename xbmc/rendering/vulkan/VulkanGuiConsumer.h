@@ -56,6 +56,10 @@ public:
     return m_frame.RecordClear(argb, guiOnlyClearPolicy);
   }
   [[nodiscard]] bool HasRecordedClear() const noexcept { return m_frame.HasRecordedClear(); }
+  [[nodiscard]] bool RecordSubtitleContent(VulkanGuiSubtitleContentStamp stamp) noexcept
+  {
+    return m_frame.RecordSubtitleContent(stamp);
+  }
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
