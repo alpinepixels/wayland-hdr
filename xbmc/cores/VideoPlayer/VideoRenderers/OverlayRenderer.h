@@ -264,7 +264,7 @@ namespace OVERLAY {
     std::atomic<bool> m_isSettingsChanged{false};
     // Observe ordered visible content independently of geometry conversion.
     COverlayContentState m_contentState;
-    // Slot whose libass output PrepareOverlays cached this frame.
+    // Only this slot may hold image-list pointers; -1 means none is prepared.
     int m_preparedIdx{-1};
   };
 }

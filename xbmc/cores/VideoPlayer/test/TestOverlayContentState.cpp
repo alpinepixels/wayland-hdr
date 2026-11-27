@@ -7,6 +7,9 @@
  */
 
 #include "cores/VideoPlayer/VideoRenderers/OverlayContentState.h"
+#include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
+
+#include <ass/ass.h>
 
 #include <initializer_list>
 
@@ -163,4 +166,56 @@ TEST(TestOverlayContentState, SlotMutationRequiresFreshObservationWithoutInventi
   EXPECT_EQ(expired->epoch, published->epoch);
   EXPECT_GT(expired->revision, published->revision);
   EXPECT_NE(expired, published);
+}
+
+namespace
+{
+class COverlayPreparationProbe : public OVERLAY::CRenderer
+{
+public:
+  void SeedPreparedPointer(int idx, ASS_Image* image)
+  {
+    AddOverlay({}, 0.0, idx);
+    m_buffers[idx].back().renderedImages = image;
+  }
+
+  ASS_Image* LastPointer(int idx) const { return m_buffers[idx].back().renderedImages; }
+  int PreparedSlot() const { return m_preparedIdx; }
+};
+} // namespace
+
+TEST(TestOverlayContentState, PreparationClearsPreviousImageListsOnSlotChangeAndLoss)
+{
+  COverlayPreparationProbe renderer;
+  ASS_Image image{};
+  renderer.PrepareOverlays(1);
+  renderer.SeedPreparedPointer(1, &image);
+  renderer.PrepareOverlays(2);
+  EXPECT_EQ(renderer.LastPointer(1), nullptr);
+  EXPECT_EQ(renderer.PreparedSlot(), 2);
+
+  renderer.SeedPreparedPointer(2, &image);
+  renderer.PrepareOverlays(2);
+  EXPECT_EQ(renderer.LastPointer(2), nullptr);
+  renderer.SeedPreparedPointer(2, &image);
+  renderer.PrepareOverlays(-1);
+  EXPECT_EQ(renderer.LastPointer(2), nullptr);
+  EXPECT_EQ(renderer.PreparedSlot(), -1);
+}
+
+TEST(TestOverlayContentState, EmptySlotPreparationPreservesExactObservationAcrossSelection)
+{
+  COverlayPreparationProbe renderer;
+  const CRect empty;
+  renderer.PrepareOverlays(1);
+  const auto first = renderer.ObservedGuiContent(1, empty, empty, empty);
+  ASSERT_TRUE(first);
+  renderer.PrepareOverlays(2);
+  EXPECT_EQ(renderer.PreparedSlot(), 2);
+  EXPECT_FALSE(renderer.ObservedGuiContent(1, empty, empty, empty));
+  EXPECT_EQ(renderer.ObservedGuiContent(2, empty, empty, empty), first);
+  renderer.Release(2);
+  EXPECT_FALSE(renderer.ObservedGuiContent(2, empty, empty, empty));
+  renderer.PrepareOverlays(2);
+  EXPECT_EQ(renderer.ObservedGuiContent(2, empty, empty, empty), first);
 }

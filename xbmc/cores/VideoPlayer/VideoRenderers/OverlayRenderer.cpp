@@ -585,29 +585,37 @@ void CRenderer::CreateSubtitlesStyle()
 void CRenderer::PrepareOverlays(int idx)
 {
   std::unique_lock lock(m_section);
-  m_contentState.BeginObservation();
-  if (idx < 0 || idx >= NUM_BUFFERS)
+  const bool validSlot = idx >= 0 && idx < NUM_BUFFERS;
+  // A complete empty observation remains valid when selecting another empty
+  // slot. Mutations of the prepared slot and geometry/epoch changes revoke
+  // that witness. Keep the ordinary path when subtitle diagnostics are active.
+  if (validSlot && m_preparedIdx >= 0 && m_preparedIdx < NUM_BUFFERS &&
+      m_buffers[m_preparedIdx].empty() && m_buffers[idx].empty() &&
+      m_contentState.StampIfComplete(true) &&
+      !KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
+          KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE))
   {
-    if (m_preparedIdx != -1)
-    {
-      for (auto& buffer : m_buffers)
-        for (auto& element : buffer)
-          element.renderedImages = nullptr;
-    }
+    m_preparedIdx = idx;
+    return;
+  }
+
+  m_contentState.BeginObservation();
+  // Only PrepareOverlays writes renderedImages, and only in the slot it
+  // prepares. New elements start null and Release/Flush erase them. Clear
+  // that previous slot before libass can invalidate its image lists, even
+  // when preparing the same slot again or losing the current picture.
+  if (m_preparedIdx >= 0 && m_preparedIdx < NUM_BUFFERS)
+    for (auto& element : m_buffers[m_preparedIdx])
+      element.renderedImages = nullptr;
+
+  if (!validSlot)
+  {
     m_preparedIdx = -1;
     if (m_contentState.FinishObservation())
       MarkDirty();
     return;
   }
 
-  // One libass container is shared by the elements of every slot, and each
-  // ass_render_frame invalidates every image list libass returned before. Clear
-  // the cached lists of all slots, not only this one, so a slot prepared on an
-  // earlier frame never keeps a dangling ASS_Image*. Rendering a different slot
-  // than the one prepared reads this slot's output (PreparedLibassElement).
-  for (auto& buffer : m_buffers)
-    for (auto& element : buffer)
-      element.renderedImages = nullptr;
   m_preparedIdx = idx;
 
   bool doMarkDirty = false;
@@ -615,11 +623,6 @@ void CRenderer::PrepareOverlays(int idx)
   bool hasImageSpu = false;
   for (auto& e : m_buffers[idx])
   {
-    // Clear last frame's cached output; libass may have invalidated the
-    // pointer on its next ass_render_frame call.
-    // (assDetectChange is consumed by ConvertLibass, not here.)
-    e.renderedImages = nullptr;
-
     if (!e.overlay_dvd)
       continue;
 
