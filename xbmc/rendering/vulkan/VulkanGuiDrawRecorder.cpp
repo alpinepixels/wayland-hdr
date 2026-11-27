@@ -17,7 +17,7 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDraw(
     return VulkanGuiDrawRecordStatus::INVALID_REQUEST;
   }
   // The single-draw geometry-buffer path has no diffuse lease to bind.
-  if (request.hasDiffuse)
+  if (request.hasDiffuse || !request.batchVertices.empty())
     return VulkanGuiDrawRecordStatus::INVALID_REQUEST;
   if (request.hasClip && (request.clip.x2 <= request.clip.x1 || request.clip.y2 <= request.clip.y1))
   {
@@ -132,7 +132,7 @@ VulkanGuiDrawRecordStatus RecordVulkanGuiDrawDescriptor(
                                     {1.0F / extent.width, 1.0F / extent.height}, request.depth, 0.0F};
   api.pushConstants(commandBuffer, pipeline.Layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                     0, sizeof(push), &push);
-  api.drawIndexed(commandBuffer, 6, 1, 0, 0, 0);
+  api.drawIndexed(commandBuffer, geometry.indexCount, 1, 0, 0, 0);
   return VulkanGuiDrawRecordStatus::SUCCESS;
 }
 

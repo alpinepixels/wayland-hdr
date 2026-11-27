@@ -203,19 +203,39 @@ VulkanGuiGeometryArenaStatus VulkanGuiGeometryArena::Reserve(
   if (m_pending.IsValid())
     return VulkanGuiGeometryArenaStatus::INVALID_STATE;
 
-  constexpr VkDeviceSize vertexBytes = sizeof(VulkanGuiVertex) * 4;
-  constexpr VkDeviceSize indexOffset = (vertexBytes + alignof(uint16_t) - 1) &
-                                       ~(static_cast<VkDeviceSize>(alignof(uint16_t)) - 1);
-  constexpr VkDeviceSize indexBytes = sizeof(uint16_t) * 6;
-  constexpr VkDeviceSize allocationBytes = indexOffset + indexBytes;
+  const bool batch = !request.batchVertices.empty();
+  if (batch && (request.batchVertices.size() % 4 != 0 ||
+                request.batchVertices.size() / 4 > MAX_GUI_GLYPH_BATCH_QUADS))
+    return VulkanGuiGeometryArenaStatus::INVALID_REQUEST;
+  const std::size_t quadCount = batch ? request.batchVertices.size() / 4 : 1;
+  const VkDeviceSize vertexBytes = sizeof(VulkanGuiVertex) * 4 * quadCount;
+  const VkDeviceSize indexOffset = AlignUp(vertexBytes, alignof(uint16_t));
+  const uint32_t indexCount = static_cast<uint32_t>(6 * quadCount);
+  const VkDeviceSize indexBytes = sizeof(uint16_t) * indexCount;
+  const VkDeviceSize allocationBytes = indexOffset + indexBytes;
   const VkDeviceSize start = AlignUp(m_used, alignof(VulkanGuiVertex));
   if (start == std::numeric_limits<VkDeviceSize>::max() || start > m_capacity ||
       allocationBytes > m_capacity - start)
     return VulkanGuiGeometryArenaStatus::CAPACITY_EXHAUSTED;
 
   auto* destination = static_cast<std::byte*>(m_mapped) + start;
-  std::memcpy(destination, request.vertices.data(), vertexBytes);
-  std::memcpy(destination + indexOffset, request.indices.data(), indexBytes);
+  if (batch)
+  {
+    std::memcpy(destination, request.batchVertices.data(), vertexBytes);
+    for (std::size_t q = 0; q < quadCount; ++q)
+    {
+      const auto base = static_cast<uint16_t>(q * 4);
+      const std::array<uint16_t, 6> indices{
+          base, static_cast<uint16_t>(base + 1), static_cast<uint16_t>(base + 2),
+          static_cast<uint16_t>(base + 2), static_cast<uint16_t>(base + 3), base};
+      std::memcpy(destination + indexOffset + q * sizeof(indices), indices.data(), sizeof(indices));
+    }
+  }
+  else
+  {
+    std::memcpy(destination, request.vertices.data(), vertexBytes);
+    std::memcpy(destination + indexOffset, request.indices.data(), indexBytes);
+  }
   if (!m_coherent)
   {
     const VkDeviceSize flushStart = (start / m_atomSize) * m_atomSize;
@@ -230,7 +250,7 @@ VulkanGuiGeometryArenaStatus VulkanGuiGeometryArena::Reserve(
       return VulkanGuiGeometryArenaStatus::FLUSH_FAILED;
   }
   m_used = start + allocationBytes;
-  allocation = {m_buffer, start, start + indexOffset, m_generation};
+  allocation = {m_buffer, start, start + indexOffset, m_generation, indexCount};
   return VulkanGuiGeometryArenaStatus::SUCCESS;
 }
 

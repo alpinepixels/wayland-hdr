@@ -251,3 +251,42 @@ TEST(VulkanGuiGeometryArenaTest, FailedSuccessorAllocationPreservesPendingPredec
   EXPECT_EQ(local.bufferDestroys, 2);
   g_state = nullptr;
 }
+
+TEST(VulkanGuiGeometryArenaTest, GlyphBatchPreservesVertexAndTriangleOrderAndCompletion)
+{
+  State local;
+  g_state = &local;
+  std::unique_ptr<VulkanGuiGeometryArena> arena;
+  ASSERT_EQ(VulkanGuiGeometryArena::Create(Physical, Device, Identity(), 1, 512, Api(), arena),
+            VulkanGuiGeometryArenaStatus::SUCCESS);
+  std::array<VulkanGuiVertex, 12> vertices{};
+  for (std::size_t i = 0; i < vertices.size(); ++i)
+    vertices[i] = {static_cast<float>(i), 2, 3, 4, 5, 6};
+  VulkanGuiGeometryRequest request{Identity()};
+  request.batchVertices = vertices;
+  VulkanGuiGeometryAllocation allocation;
+  ASSERT_EQ(arena->Reserve(request, allocation), VulkanGuiGeometryArenaStatus::SUCCESS);
+  EXPECT_EQ(allocation.indexCount, 18U);
+  EXPECT_EQ(allocation.indexOffset, sizeof(vertices));
+  EXPECT_EQ(std::memcmp(local.memory.data(), vertices.data(), sizeof(vertices)), 0);
+  const std::array<uint16_t, 18> expected{0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4,
+                                          8, 9, 10, 10, 11, 8};
+  EXPECT_EQ(std::memcmp(local.memory.data() + allocation.indexOffset, expected.data(),
+                        sizeof(expected)), 0);
+  EXPECT_EQ(local.flushes, 1);
+  const auto used = arena->Used();
+  VulkanGuiGeometryAllocation rejected;
+  EXPECT_EQ(arena->Reserve(request, rejected), VulkanGuiGeometryArenaStatus::CAPACITY_EXHAUSTED);
+  EXPECT_EQ(arena->Used(), used);
+  EXPECT_FALSE(rejected.IsValid());
+  arena->CommitSubmission(Token(31));
+  EXPECT_EQ(arena->Reserve(request, rejected), VulkanGuiGeometryArenaStatus::INVALID_STATE);
+  EXPECT_FALSE(arena->Complete(Token(30)));
+  ASSERT_TRUE(arena->Complete(Token(31)));
+  EXPECT_EQ(arena->Used(), 0U);
+  request.batchVertices = std::span<const VulkanGuiVertex>{vertices.data(), 11};
+  EXPECT_EQ(arena->Reserve(request, rejected), VulkanGuiGeometryArenaStatus::INVALID_REQUEST);
+  EXPECT_EQ(arena->Used(), 0U);
+  arena.reset();
+  g_state = nullptr;
+}

@@ -44,7 +44,7 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
 {
   transaction = {};
   if (!m_target || !m_pipelines || !m_commandPool || !m_completion || !m_target->Image() ||
-      !lease.IsValid())
+      !lease.IsValid() || !request.batchVertices.empty())
     return VulkanGuiOffscreenDrawStatus::INVALID_DRAWER;
   if (m_state != VulkanGuiOffscreenDrawState::READY ||
       m_target->State() != VulkanOffscreenTargetState::READY ||

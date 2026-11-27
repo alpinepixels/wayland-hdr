@@ -333,6 +333,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDrawImpl(
     return VulkanGuiFrameStatus::INVALID_EXECUTION_DOMAIN;
   }
   VulkanGuiGeometryRequest geometryRequest{m_identity};
+  geometryRequest.batchVertices = request.batchVertices;
   for (std::size_t i = 0; i < request.vertices.size(); ++i)
     geometryRequest.vertices[i] = {request.vertices[i].x,        request.vertices[i].y,
                                    request.vertices[i].u,        request.vertices[i].v,

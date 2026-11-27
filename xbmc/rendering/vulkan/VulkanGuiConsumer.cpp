@@ -502,25 +502,58 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
                                     diffuseResolved.dependencyLease.Clone())
                : m_frame.RecordDraw(request, primaryLease.Clone(), diffuseResolved.lease.Clone());
   };
-  for (const auto& quad : item.quads)
+  const auto record = [&]() {
+    return pendingDependency ? recordWith(resolved.dependencyLease) : recordWith(resolved.lease);
+  };
+  const auto failure = [&](VulkanGuiFrameStatus status) {
+    return finish(VulkanGuiConsumerStatus::FAILED,
+                  status == VulkanGuiFrameStatus::GEOMETRY_CAPACITY_EXHAUSTED
+                      ? "geometry_arena_capacity_exhausted"
+                      : "record_draw_failed",
+                  static_cast<int>(status));
+  };
+  if (item.diagnosticPrimitive == GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS &&
+      !request.hasDiffuse && item.quads.size() > 1)
   {
-    for (size_t i = 0; i < request.vertices.size(); ++i)
+    // A producer font item already shares texture, colour, depth, clip and blend policy.
+    // Keep its triangle order, never combine separate items, and bound the scratch storage.
+    std::array<VulkanGuiVertex, 4 * MAX_GUI_GLYPH_BATCH_QUADS> vertices;
+    for (std::size_t offset = 0; offset < item.quads.size();)
     {
-      request.vertices[i] = {quad.vertices[i].x,        quad.vertices[i].y,
-                             quad.vertices[i].u,        quad.vertices[i].v,
-                             quad.vertices[i].diffuseU, quad.vertices[i].diffuseV};
+      const auto count = std::min(MAX_GUI_GLYPH_BATCH_QUADS, item.quads.size() - offset);
+      for (std::size_t q = 0; q < count; ++q)
+      {
+        const auto& quad = item.quads[offset + q];
+        for (std::size_t i = 0; i < quad.vertices.size(); ++i)
+        {
+          const auto& vertex = quad.vertices[i];
+          vertices[q * 4 + i] = {vertex.x, vertex.y, vertex.u, vertex.v,
+                                 vertex.diffuseU, vertex.diffuseV};
+        }
+      }
+      request.batchVertices = std::span<const VulkanGuiVertex>{vertices.data(), count * 4};
+      const auto status = record();
+      if (status != VulkanGuiFrameStatus::SUCCESS && status != VulkanGuiFrameStatus::NO_WORK)
+        return failure(status);
+      offset += count;
     }
-    const auto drawStatus = pendingDependency ? recordWith(resolved.dependencyLease)
-                                              : recordWith(resolved.lease);
-    // NO_WORK: this quad's clip covers no target pixel, so it legitimately draws nothing.
-    if (drawStatus == VulkanGuiFrameStatus::NO_WORK)
-      continue;
-    if (drawStatus != VulkanGuiFrameStatus::SUCCESS)
-      return finish(VulkanGuiConsumerStatus::FAILED,
-                    drawStatus == VulkanGuiFrameStatus::GEOMETRY_CAPACITY_EXHAUSTED
-                        ? "geometry_arena_capacity_exhausted"
-                        : "record_draw_failed",
-                    static_cast<int>(drawStatus));
+    request.batchVertices = {};
+  }
+  else
+  {
+    for (const auto& quad : item.quads)
+    {
+      for (size_t i = 0; i < request.vertices.size(); ++i)
+      {
+        request.vertices[i] = {quad.vertices[i].x,        quad.vertices[i].y,
+                               quad.vertices[i].u,        quad.vertices[i].v,
+                               quad.vertices[i].diffuseU, quad.vertices[i].diffuseV};
+      }
+      const auto status = record();
+      // A clip covering no target pixel legitimately draws nothing.
+      if (status != VulkanGuiFrameStatus::SUCCESS && status != VulkanGuiFrameStatus::NO_WORK)
+        return failure(status);
+    }
   }
   const auto recorded = finish(VulkanGuiConsumerStatus::RECORDED);
   if (recorded == VulkanGuiConsumerStatus::RECORDED && m_capturePixelProbe)

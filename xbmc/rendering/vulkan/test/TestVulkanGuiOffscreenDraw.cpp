@@ -2201,6 +2201,49 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerSelectsUncoveredPixelProbeWithoutSeco
   EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerBatchesGlyphItemWithoutCombiningSeparateItems)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  auto item = ConsumerItem(source, 100);
+  item.diagnosticPrimitive = GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS;
+  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(state->draw[0], 600U);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 1);
+  state->command.counter = completion->LastAllocatedValue();
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::PENDING);
+  item.color = 0xff123456;
+  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(state->draw[0], 600U);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 2);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_TRUE(consumer->TakeCompletedTarget().has_value());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ConsumerSplitsLargeGlyphItemAndHonoursEmptyClip)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ConsumerSourceTexture source;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  auto item = ConsumerItem(source, MAX_GUI_GLYPH_BATCH_QUADS + 1);
+  item.diagnosticPrimitive = GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS;
+  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(state->draw[0], 6U);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 2);
+  item.hasClip = true;
+  item.clip = CRect(0, 0, 0, 0);
+  ASSERT_EQ(consumer->ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_EQ(std::count(state->command.events.begin(), state->command.events.end(), "DrawIndexed"), 2);
+  EXPECT_TRUE(consumer->MaterializationComplete());
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_TRUE(consumer->TakeCompletedTarget().has_value());
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, ConsumerRejectsUnknownSourceColorDomainBeforeResolution)
 {
   ScopedVulkanGuiTextureTestServices services;

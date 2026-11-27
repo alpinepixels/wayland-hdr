@@ -94,7 +94,7 @@ VulkanGuiGeometryStatus CreateVulkanGuiGeometryBuffer(
   constexpr VkDeviceSize vertexBytes = sizeof(VulkanGuiVertex) * 4;
   constexpr VkDeviceSize indexBytes = sizeof(uint16_t) * 6;
   constexpr VkDeviceSize totalBytes = vertexBytes + indexBytes;
-  if (request.nonCoherentAtomSize == 0)
+  if (request.nonCoherentAtomSize == 0 || !request.batchVertices.empty())
     return VulkanGuiGeometryStatus::INVALID_REQUEST;
   VkBufferCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
