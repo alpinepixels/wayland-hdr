@@ -31,6 +31,7 @@
 
 class CAction;
 class CApplicationMessageHandling;
+class CApplicationPlayer;
 class CBookmark;
 class CFileItem;
 class CFileItemList;
@@ -345,7 +346,10 @@ private:
                                 RenderPassIdleCounters& counters,
                                 KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
                                 const std::optional<KODI::GUILIB::GUIProcessingObservation>&
-                                    ownerObservation = std::nullopt);
+                                    ownerObservation = std::nullopt,
+                                std::optional<std::chrono::steady_clock::time_point>
+                                    ownerMaintenanceDeadline = std::nullopt);
+  bool CanMaintainFullscreenGui(CApplicationPlayer& appPlayer);
   void RetireGraphicsSessionAuthority();
   void PrintStartupLog();
   void ResetCurrentItem();

@@ -1630,7 +1630,9 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                             RenderPassIdleCounters& counters,
                                             KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
                                             const std::optional<KODI::GUILIB::GUIProcessingObservation>&
-                                                ownerObservation)
+                                                ownerObservation,
+                                            std::optional<std::chrono::steady_clock::time_point>
+                                                ownerMaintenanceDeadline)
 {
   CApplicationMessageHandling* const appWakePort = m_pMsgHandling.get();
   const bool frameCallbackPending = pass.frameCallbackPending;
@@ -1669,8 +1671,9 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       !guiActive && displayRefreshHz > 0.0f
           ? std::min(1000.0f / displayRefreshHz, IDLE_FEEDBACK_MAXIMUM_BOUND_MS)
           : IDLE_FEEDBACK_BOUND_MS;
-  // The maintenance deadline can only shorten an existing wait. It is not
-  // evidence for extending one, and it is recomputed before each wait.
+  // All waits remain bounded by the next maintenance traversal. Only a
+  // revalidated owner-pass deadline below can qualify presentation waiting
+  // in the absence of a fresh GUI observation.
   const auto remainingGuiMaintenanceNs = [this]() -> std::optional<uint64_t>
   {
     if (!m_fullscreenGuiProcessDeadline)
@@ -1851,7 +1854,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           windowManager.HasStableVideoOsd();
       const bool guiEligible = KODI::APPLICATION::EarlyVideoSelectionGuiEligible(
           guiActive, visibleModal, processInfoActive, stableProcessInfo);
-      const bool eligible = guiEligible && ownerObservation && skin && skin->ID() == "skin.estuary" &&
+      const bool eligible = (ownerObservation || ownerMaintenanceDeadline) && guiEligible &&
+          skin && skin->ID() == "skin.estuary" &&
           m_lastProcessedActiveWindow == WINDOW_FULLSCREEN_VIDEO &&
           windowManager.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
           !windowManager.HasUnrenderedGuiChanges() && !osdActive &&
@@ -1859,14 +1863,29 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           !appPlayer->GetSubtitleVisible() && !m_pInertialScrollingHandler->IsScrolling() &&
           !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0 &&
           !(eventServer && eventServer->Running() && eventServer->HasPendingInput());
+      const auto now = std::chrono::steady_clock::now();
+      // The owner may have intentionally skipped traversal, not failed to
+      // observe it. Revalidate that exact non-sliding maintenance deadline
+      // after FrameMove and rendering, including GUI work raised during this
+      // pass. Nested render loops never supply this owner-pass deadline.
+      if (ownerMaintenanceDeadline &&
+          (!eligible || ownerObservation ||
+           ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
+           m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
+           !GetComponent<CApplicationPowerHandling>()->GetRenderGUI() ||
+           !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+               ownerMaintenanceDeadline, now, CanMaintainFullscreenGui(*appPlayer),
+               m_fullscreenGuiWorkGeneration, appWakePort->WorkAvailable().SnapshotGuiWork())))
+        return;
+
       if (pass.postPresentationCallback)
       {
         // The backend certified an actual committed callback. The owner must
-        // still certify the current GUI observation and ordinary playback.
+        // still certify current GUI wait eligibility and ordinary playback.
         postPresentationCallbackBoundMs = KODI::APPLICATION::PostPresentationCallbackWaitBoundMs(
             displayRefreshHz, eligible && appPlayer->GetPlaySpeed() == 1.0f &&
                                   pendingFrameCallbackIdentity != 0,
-            ownerObservation, std::chrono::steady_clock::now());
+            ownerObservation, std::chrono::steady_clock::now(), ownerMaintenanceDeadline);
         if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
           postPresentationCallbackBoundMs = std::min(
               postPresentationCallbackBoundMs,
@@ -1877,7 +1896,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       else
         videoSelectionBoundMs = KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs(
             feedbackBoundMs, CServiceBroker::GetWinSystem()->IdleVideoSelectionDelayNs(),
-            eligible, ownerObservation, std::chrono::steady_clock::now());
+            eligible, ownerObservation, std::chrono::steady_clock::now(),
+            ownerMaintenanceDeadline);
     }
     float remainingMs =
         frameCallbackPending
@@ -3018,6 +3038,34 @@ void CApplication::UnlockFrameMoveGuard()
   m_frameMoveGuard.unlock();
 }
 
+bool CApplication::CanMaintainFullscreenGui(CApplicationPlayer& appPlayer)
+{
+  const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  if (!m_pMsgHandling || m_bInitializing ||
+      !CGUIWindowManager::IsRetainedVideoOsdEnabled() ||
+      windowManager.GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO ||
+      m_lastProcessedActiveWindow != WINDOW_FULLSCREEN_VIDEO ||
+      winSystem->GetName() != "wayland-vulkan" ||
+      !winSystem->GetGfxContext().IsFullScreenVideo() ||
+      winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
+      winSystem->IsVideoOutputPresentationBlocked() || settings->m_guiSmartRedraw ||
+      settings->m_guiVisualizeDirtyRegions ||
+      std::chrono::steady_clock::now() - m_lastGuiRenderExecutionTime < 250ms ||
+      !appPlayer.IsPlayingVideo() || appPlayer.IsPausedPlayback() ||
+      appPlayer.GetPlaySpeed() != 1.0f || !appPlayer.IsRenderingVideoLayer() ||
+      appPlayer.IsCaching() || appPlayer.IsInMenu() ||
+      appPlayer.GetSeekHandler().InProgress() || appPlayer.GetSubtitleVisible() ||
+      m_pInertialScrollingHandler->IsScrolling() || m_WaitingExternalCalls != 0 ||
+      CGUIDialogKaiToast::HasPendingNotifications() ||
+      !windowManager.CanDeferFullscreenVideoProcessing())
+    return false;
+
+  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+  return skin && skin->ID() == "skin.estuary";
+}
+
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
   m_guiProcessingObservation.reset();
@@ -3131,38 +3179,16 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     if (!m_bStop)
     {
       auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
-      auto* const winSystem = CServiceBroker::GetWinSystem();
-      const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
       const auto eligibleForMaintenance = [&]()
       {
-        if (!processEvents || !m_pMsgHandling || m_bInitializing ||
-            !CGUIWindowManager::IsRetainedVideoOsdEnabled() ||
-            windowManager.GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO ||
-            m_lastProcessedActiveWindow != WINDOW_FULLSCREEN_VIDEO ||
-            winSystem->GetName() != "wayland-vulkan" ||
-            !winSystem->GetGfxContext().IsFullScreenVideo() ||
-            winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
-            winSystem->IsVideoOutputPresentationBlocked() || settings->m_guiSmartRedraw ||
-            settings->m_guiVisualizeDirtyRegions ||
-            std::chrono::steady_clock::now() - m_lastGuiRenderExecutionTime < 250ms ||
-            !appPlayer->IsPlayingVideo() || appPlayer->IsPausedPlayback() ||
-            appPlayer->GetPlaySpeed() != 1.0f || !appPlayer->IsRenderingVideoLayer() ||
-            appPlayer->IsCaching() || appPlayer->IsInMenu() ||
-            appPlayer->GetSeekHandler().InProgress() || appPlayer->GetSubtitleVisible() ||
-            m_pInertialScrollingHandler->IsScrolling() || m_WaitingExternalCalls != 0 ||
-            CGUIDialogKaiToast::HasPendingNotifications() ||
-            !windowManager.CanDeferFullscreenVideoProcessing())
-          return false;
-
-        const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
-        return skin && skin->ID() == "skin.estuary";
+        return processEvents && CanMaintainFullscreenGui(*appPlayer);
       };
-
       const bool eligible = eligibleForMaintenance();
       const auto guiWorkGeneration =
           eligible ? m_pMsgHandling->WorkAvailable().SnapshotGuiWork() : 0;
       const auto traversalStart = std::chrono::steady_clock::now();
-      // A skipped traversal is not a fresh owner observation for longer waits.
+      // A skipped traversal is not a fresh observation. The owner can later
+      // revalidate its existing maintenance deadline for presentation waits.
       // Dirty and render authority, FrameMove and video progression are unchanged.
       const bool deferTraversal = KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
           m_fullscreenGuiProcessDeadline, traversalStart, eligible,
@@ -3343,6 +3369,9 @@ int CApplication::Run()
     }
 
     const auto ownerObservation = m_guiProcessingObservation;
+    const auto ownerMaintenanceDeadline = !ownerObservation && renderGUI && !m_bStop
+                                              ? m_fullscreenGuiProcessDeadline
+                                              : std::nullopt;
     RenderPassOpportunity pass;
     if (renderGUI && !m_bStop)
     {
@@ -3409,7 +3438,8 @@ int CApplication::Run()
     // the GPU has nothing in flight; a bound expiry is counted, so a flight shows how often it
     // decided the wait.
     WaitForRenderOpportunity(pass, appIteration, wakeGeneration, idleCounters,
-                             collectPassBudget ? &outputWaitNs : nullptr, ownerObservation);
+                             collectPassBudget ? &outputWaitNs : nullptr, ownerObservation,
+                             ownerMaintenanceDeadline);
 
     if (pass.idlePresentPass)
     {

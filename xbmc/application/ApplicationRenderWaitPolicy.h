@@ -55,17 +55,22 @@ inline bool EarlyVideoSelectionGuiEligible(bool guiActive,
 
 //! An early-selection wake is also bounded by currently observed GUI work.
 //! Unknown providers retain a 33 ms maintenance ceiling; active
-//! or incomplete observations retain the historical bound.
+//! or incomplete observations retain the historical bound unless traversal
+//! was deliberately deferred under a separately revalidated maintenance deadline.
 inline float EarlyVideoSelectionWaitBoundMs(
     float historicalBoundMs,
     uint64_t selectionDelayNs,
     bool eligible,
     const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
+    std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>
+        maintenanceDeadline = std::nullopt)
 {
   float remainingMs = static_cast<float>(selectionDelayNs) / 1'000'000.0f;
-  if (!eligible || !observation || observation->requiresCadence ||
-      observation->skippedOrNestedTraversal)
+  const bool quietGui = observation ? !observation->requiresCadence &&
+                                          !observation->skippedOrNestedTraversal
+                                    : maintenanceDeadline.has_value();
+  if (!eligible || !quietGui)
     remainingMs = std::min(historicalBoundMs, remainingMs);
   else
     remainingMs = std::min(remainingMs, 33.0f);
@@ -74,27 +79,36 @@ inline float EarlyVideoSelectionWaitBoundMs(
   if (observation && !observation->skippedOrNestedTraversal && observation->earliestDeadline)
     remainingMs = std::min(remainingMs, std::max(0.0f,
         std::chrono::duration<float, std::milli>(*observation->earliestDeadline - now).count()));
+  if (!observation && maintenanceDeadline)
+    remainingMs = std::min(remainingMs, std::max(0.0f,
+        std::chrono::duration<float, std::milli>(*maintenanceDeadline - now).count()));
   return remainingMs;
 }
 
 //! A just-committed native callback can replace the otherwise immediate
 //! closed-gate probe. Limit this first wait to one refresh (at most 20 ms),
 //! not the longer maintenance bound used after an actual gate evaluation.
-//! Unknown/active GUI work must keep the immediate owner pass.
+//! Unknown/active GUI work must keep the immediate owner pass; an explicitly
+//! revalidated deferred traversal can use only its remaining maintenance time.
 inline float PostPresentationCallbackWaitBoundMs(
     float refreshHz,
     bool eligible,
     const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
+    std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>
+        maintenanceDeadline = std::nullopt)
 {
-  if (!eligible || !observation || observation->requiresCadence ||
-      observation->skippedOrNestedTraversal || !std::isfinite(refreshHz) || refreshHz <= 0.0f)
+  const bool quietGui = observation ? !observation->requiresCadence &&
+                                          !observation->skippedOrNestedTraversal
+                                    : maintenanceDeadline.has_value();
+  if (!eligible || !quietGui || !std::isfinite(refreshHz) || refreshHz <= 0.0f)
     return 0.0f;
 
   float bound = std::min(1000.0f / refreshHz, 20.0f);
-  if (observation->earliestDeadline)
+  const auto deadline = observation ? observation->earliestDeadline : maintenanceDeadline;
+  if (deadline)
     bound = std::min(bound, std::max(0.0f, std::chrono::duration<float, std::milli>(
-        *observation->earliestDeadline - now).count()));
+        *deadline - now).count()));
   return bound;
 }
 

@@ -54,3 +54,66 @@ TEST(TestFullscreenGuiMaintenance, KnownDeadlineCanOnlyShortenMaintenance)
   const auto expired = FullscreenGuiMaintenanceDeadline(observation, now);
   EXPECT_FALSE(CanDeferFullscreenGuiTraversal(expired, now, true, 4, 4));
 }
+
+TEST(TestFullscreenGuiMaintenance, DeferredTraversalSharesPresentationWaitWithoutNewObservation)
+{
+  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
+  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  const auto deadline = FullscreenGuiMaintenanceDeadline({}, now);
+  ASSERT_TRUE(deadline);
+
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, true, std::nullopt, now),
+                  1.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now), 0.0f);
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, true, std::nullopt, now,
+                                                deadline),
+                  16.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now, deadline),
+                  1000.0f / 144.0f);
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 4'000'000, true, std::nullopt, now,
+                                                deadline),
+                  4.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now + 14ms,
+                                                       deadline),
+                  2.0f);
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, true, std::nullopt, now + 14ms,
+                                                deadline),
+                  2.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now + 16ms,
+                                                       deadline),
+                  0.0f);
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, true, std::nullopt, now + 17ms,
+                                                deadline),
+                  0.0f);
+}
+
+TEST(TestFullscreenGuiMaintenance, DeferredWaitCannotOverrideCurrentWorkOrIncompleteObservation)
+{
+  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
+  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  const auto deadline = FullscreenGuiMaintenanceDeadline({}, now);
+  ASSERT_TRUE(deadline);
+  for (const bool eligible : {false, true})
+  {
+    EXPECT_FALSE(CanDeferFullscreenGuiTraversal(deadline, now, eligible, 4, 5));
+    EXPECT_FALSE(CanDeferFullscreenGuiTraversal(deadline, now + 16ms, eligible, 4, 4));
+  }
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, false, std::nullopt, now,
+                                                deadline),
+                  1.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, false, std::nullopt, now, deadline),
+                  0.0f);
+  for (const bool cadence : {false, true})
+  {
+    GUIProcessingObservation observation;
+    observation.requiresCadence = cadence;
+    observation.skippedOrNestedTraversal = !cadence;
+    EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, true, observation, now,
+                                                  deadline),
+                    1.0f);
+    EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now, deadline),
+                    0.0f);
+  }
+}
