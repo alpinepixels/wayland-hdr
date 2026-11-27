@@ -1599,6 +1599,10 @@ protected:
                                                    size_t reservationSlots,
                                                    RendererSubmissionCapacity backendCapacity);
   static PictureSubmissionResult ClassifySubmissionResult(RendererSubmissionStatus status);
+  // Borrow only within the existing presentation observation/lock scope.
+  // Never retain across slot mutation, unlock, or a backend/owner call.
+  const PresentationFrame* FindSlotPresentationLocked(const RenderFrameHandle& handle,
+                                                      RenderSlotState expected) const;
   std::optional<PresentationFrame> GetSlotPresentation(const RenderFrameHandle& handle,
                                                        RenderSlotState expected) const;
   int CountSlots(RenderSlotState state) const;

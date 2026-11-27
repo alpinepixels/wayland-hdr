@@ -6008,6 +6008,39 @@ TEST(TestRenderManagerPresentationFrame, ReservedPresentationDoesNotFabricateFac
   EXPECT_TRUE(frame.stereoMode.empty());
 }
 
+TEST(TestRenderManagerPresentationFrame, CurrentAndPastCopiesSurviveSlotReplacement)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+  auto current = Access::MakeFrame(1, 41);
+  current.stereoMode = "split_vertical";
+  auto past = Access::MakeFrame(2, 40);
+  past.stereoMode = "split_horizontal";
+  Access::SetCurrent(manager, current);
+  Access::SetPast(manager, past);
+
+  const auto savedCurrent = Access::Current(manager);
+  const auto savedPast = Access::Past(manager);
+  const auto oldHandle = current.handle;
+  Access::SetCurrent(manager, Access::MakeFrame(1, 42));
+  Access::SetPast(manager, Access::MakeFrame(2, 43));
+
+  EXPECT_EQ(savedCurrent.handle, current.handle);
+  EXPECT_EQ(savedCurrent.identity, current.identity);
+  EXPECT_EQ(savedCurrent.stereoMode, current.stereoMode);
+  EXPECT_EQ(savedPast.handle, past.handle);
+  EXPECT_EQ(savedPast.identity, past.identity);
+  EXPECT_EQ(savedPast.stereoMode, past.stereoMode);
+  EXPECT_FALSE(Access::Current(manager, oldHandle).has_value());
+  Access::AliasCurrentTo(manager, oldHandle);
+  EXPECT_TRUE(Access::Current(manager).handle.IsReservedPresentation());
+  Access::AliasCurrentTo(manager, Access::Past(manager).handle);
+  EXPECT_TRUE(Access::Current(manager).handle.IsReservedPresentation());
+  Access::AliasCurrentTo(manager, RenderFrameHandle{1, 42});
+}
+
 TEST(TestRenderManagerNativePresentationIssue,
      DefinitiveNonSubmissionLeavesFrontierAvailableForNewerTicket)
 {
@@ -13707,6 +13740,41 @@ TEST(TestRenderManagerQueueAdmission, ReorderedDecoderOutputIsQueuedByPresentati
     EXPECT_EQ(queuedPresentation->identity.timelineGeneration,
               frame.identity.timelineGeneration);
   }
+}
+
+TEST(TestRenderManagerSchedulerBoundary, SnapshotOwnsProjectedFactsAcrossSlotReplacement)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+  const auto current = Access::MakeFrame(1, 71, 10.0);
+  const auto past = Access::MakeFrame(2, 70, 0.0);
+  const auto queued = Access::MakeFrame(3, 72, 50.0);
+  Access::SetCurrent(manager, current);
+  Access::SetPast(manager, past);
+  Access::SetQueued(manager, queued);
+
+  const auto snapshot = Access::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->current);
+  ASSERT_TRUE(snapshot->past);
+  ASSERT_EQ(snapshot->queue.size(), 1U);
+  Access::SetCurrent(manager, Access::MakeFrame(1, 73, 90.0));
+  Access::SetPast(manager, Access::MakeFrame(2, 74, 80.0));
+
+  EXPECT_EQ(snapshot->current->identity, current.identity);
+  EXPECT_EQ(snapshot->current->handle, current.handle);
+  EXPECT_EQ(snapshot->current->pts, current.pts);
+  EXPECT_EQ(snapshot->past->identity, past.identity);
+  EXPECT_EQ(snapshot->past->handle, past.handle);
+  EXPECT_EQ(snapshot->queue.front().identity, queued.identity);
+  EXPECT_EQ(snapshot->queue.front().pts, queued.pts);
+  const auto next = Access::SchedulerSnapshot(manager);
+  ASSERT_TRUE(next);
+  ASSERT_TRUE(next->current);
+  EXPECT_NE(next->current->handle, snapshot->current->handle);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, UnchangedSnapshotAppliesExactlyOnce)

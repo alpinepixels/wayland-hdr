@@ -1292,7 +1292,10 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
     observedRendererExecutionGeneration = m_rendererExecutionGeneration;
 
     std::unique_lock presentationLock(m_presentlock);
-    current = GetCurrentPresentation();
+    if (const auto* frame = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT))
+      current = *frame;
+    else
+      current = PresentationFrame::ReservedPresentation();
     publishedColor = m_colorPolicySnapshotOwner.GetPublished();
   }
 
@@ -8488,14 +8491,16 @@ void CRenderManager::ServiceVideoCaptures(const PresentationFrame& frame)
 
 CRenderManager::PresentationFrame CRenderManager::GetCurrentPresentation() const
 {
-  const auto current = GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
-  return current.value_or(PresentationFrame::ReservedPresentation());
+  if (const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT))
+    return *current;
+  return PresentationFrame::ReservedPresentation();
 }
 
 CRenderManager::PresentationFrame CRenderManager::GetPastPresentation() const
 {
-  const auto past = GetSlotPresentation(m_past, RenderSlotState::PRESENT_PAST);
-  return past.value_or(PresentationFrame{});
+  if (const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST))
+    return *past;
+  return {};
 }
 
 std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
@@ -14287,8 +14292,7 @@ KODI::VIDEO::PresentationPlaybackMode CRenderManager::GetPlaybackModeLocked(
   PresentationRequestType request = PresentationRequestType::NORMAL;
   if (!m_queued.empty())
   {
-    const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
-    if (first.has_value())
+    if (const auto* first = FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED))
       request = first->request;
   }
 
@@ -14440,19 +14444,19 @@ std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
 
   for (const RenderFrameHandle& handle : m_queued)
   {
-    const auto frame = GetSlotPresentation(handle, RenderSlotState::QUEUED);
-    if (!frame.has_value())
+    const auto* frame = FindSlotPresentationLocked(handle, RenderSlotState::QUEUED);
+    if (!frame)
       return std::nullopt;
     snapshot.queue.emplace_back(adaptFrame(*frame));
   }
 
-  const PresentationFrame current = GetCurrentPresentation();
-  if (current.handle.HasGeneration())
-    snapshot.current = adaptFrame(current);
+  // Only scheduler facts leave this locked observation region. Do not copy
+  // the full source, policy and renderer-resource records to project them.
+  if (const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT))
+    snapshot.current = adaptFrame(*current);
 
-  const PresentationFrame past = GetPastPresentation();
-  if (past.handle.HasGeneration())
-    snapshot.past = adaptFrame(past);
+  if (const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST))
+    snapshot.past = adaptFrame(*past);
 
   return snapshot;
 }
@@ -14542,17 +14546,17 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
       return false;
     }
 
-    const auto frame = GetSlotPresentation(unit.handle, state);
-    return frame.has_value() && sameIdentity(frame->identity, unit.identity) &&
+    const auto* frame = FindSlotPresentationLocked(unit.handle, state);
+    return frame && sameIdentity(frame->identity, unit.identity) &&
            requestMatches(frame->request, unit.oneShotIntent);
   };
   const auto frameObservationIsCurrent = [&](const PresentationUnit& unit)
   {
-    if (!unit.observedGenerationCurrent)
+    if (!unit.observedGenerationCurrent || !unit.handle.QueueIndexValid(m_QueueSize))
       return false;
 
-    const auto frame = GetSlotPresentation(unit.handle, m_slots[unit.handle.index].state);
-    return frame.has_value() && sameIdentity(frame->identity, unit.identity);
+    const auto* frame = FindSlotPresentationLocked(unit.handle, m_slots[unit.handle.index].state);
+    return frame && sameIdentity(frame->identity, unit.identity);
   };
   const auto sameUnit = [&](const PresentationUnit& left, const PresentationUnit& right)
   {
@@ -16587,23 +16591,26 @@ CRenderManager::PictureSubmissionResult CRenderManager::ClassifySubmissionResult
   return PictureSubmissionResult::BACKEND_REJECTED;
 }
 
-std::optional<CRenderManager::PresentationFrame> CRenderManager::GetSlotPresentation(
+const CRenderManager::PresentationFrame* CRenderManager::FindSlotPresentationLocked(
     const RenderFrameHandle& handle, RenderSlotState expected) const
 {
   if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
-  {
-    return std::nullopt;
-  }
+    return nullptr;
 
   const RenderSlotRecord& slot = m_slots[handle.index];
-
   if (slot.state != expected || !slot.presentation.has_value() ||
       slot.presentation->handle != handle)
-  {
-    return std::nullopt;
-  }
+    return nullptr;
 
-  return slot.presentation;
+  return &*slot.presentation;
+}
+
+std::optional<CRenderManager::PresentationFrame> CRenderManager::GetSlotPresentation(
+    const RenderFrameHandle& handle, RenderSlotState expected) const
+{
+  if (const auto* frame = FindSlotPresentationLocked(handle, expected))
+    return *frame;
+  return std::nullopt;
 }
 
 int CRenderManager::CountSlots(RenderSlotState state) const
