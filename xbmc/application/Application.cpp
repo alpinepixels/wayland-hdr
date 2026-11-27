@@ -1620,7 +1620,9 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                             uint64_t appIteration,
                                             uint64_t wakeGeneration,
                                             RenderPassIdleCounters& counters,
-                                            KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs)
+                                            KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
+                                            const std::optional<KODI::GUILIB::GUIProcessingObservation>&
+                                                ownerObservation)
 {
   CApplicationMessageHandling* const appWakePort = m_pMsgHandling.get();
   const bool frameCallbackPending = pass.frameCallbackPending;
@@ -1777,8 +1779,40 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         m_lastProcessedActiveWindow == windowManager.GetActiveWindow() &&
         !GetComponent<CApplicationPlayer>()->IsPlaying() &&
         windowManager.CanRetainGuiOnlyWindow();
-    const float settledGuiBoundMs = KODI::APPLICATION::SettledGuiWaitBoundMs(
+    const float historicalGuiBoundMs = KODI::APPLICATION::SettledGuiWaitBoundMs(
         idleFeedbackBoundMs, cleanWindow, guiActive, displayRefreshHz);
+    float settledGuiBoundMs = historicalGuiBoundMs;
+    static const bool deadlinePilotEnabled = []
+    {
+      const char* value = std::getenv("KODI_GUI_DEADLINE_IDLE_PILOT");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if (deadlinePilotEnabled && ownerObservation && cleanWindow && !guiActive &&
+        !frameCallbackPending && !idleAwaitingOutput && !idleAwaitingRelease &&
+        !idleAwaitingVideoAdmission && !idleAwaitingAdmission)
+    {
+      const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+      const auto appPower = GetComponent<CApplicationPowerHandling>();
+      const bool eligible = skin && skin->ID() == "skin.estuary" &&
+                            !appPower->IsInScreenSaver() && !appPower->IsDPMSActive() &&
+                            !m_deferredStartupVideoPlayback;
+      if (eligible)
+      {
+        auto* const eventServer = CEventServer::GetInstance();
+        // The owner already services this singleton in InputManager::Process().
+        const bool pendingWork = CGUIDialogKaiToast::HasPendingNotifications() ||
+                                 m_pInertialScrollingHandler->IsScrolling() ||
+                                 m_WaitingExternalCalls != 0 ||
+                                 (eventServer && eventServer->Running() &&
+                                  eventServer->HasPendingInput());
+        settledGuiBoundMs = KODI::APPLICATION::SettledGuiPilotWaitBoundMs(
+            historicalGuiBoundMs, true, pendingWork, ownerObservation,
+            std::chrono::steady_clock::now());
+        if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
+          settledGuiBoundMs = std::min(
+              settledGuiBoundMs, static_cast<float>(m_guiRefreshTimer.GetTimeLeft().count()));
+      }
+    }
     const float remainingMs =
         frameCallbackPending
             ? deadlineMs
@@ -1800,12 +1834,20 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
            static_cast<uint64_t>(m_bStop), 1,
            appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
            pendingFrameCallbackIdentity});
+    const bool extendedGuiWait = pass.settledGui && remainingMs > historicalGuiBoundMs;
+    const auto extendedWaitStart = extendedGuiWait ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
     const auto wakeResult = admittingScriptThreads(
         [&]
         {
           return appWakePort->WorkAvailable().WaitForChangeForDetailed(
               wakeGeneration, std::chrono::duration<float, std::milli>{remainingMs});
         });
+    // Refresh the animation clock after a genuinely extended sleep, before the
+    // next Process()/FrameMove() consumes it. Ordinary cadence is unchanged.
+    if (extendedGuiWait && !m_bStop &&
+        std::chrono::steady_clock::now() - extendedWaitStart > 17ms)
+      CTimeUtils::UpdateFrameTime(false);
     const bool workNotified = wakeResult.notified;
     if (idlePresentPass)
     {
@@ -2887,6 +2929,7 @@ void CApplication::UnlockFrameMoveGuard()
 
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
+  m_guiProcessingObservation.reset();
   KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
       KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
       {processEvents, processGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
@@ -2997,8 +3040,12 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
           {CTimeUtils::GetFrameTime(),
            static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()), 0,
            0, 0, 0, 0, 0, 0});
-      CServiceBroker::GetGUI()->GetWindowManager().Process(CTimeUtils::GetFrameTime());
-      m_lastProcessedActiveWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
+      auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+      const int processedWindow = windowManager.GetActiveWindow();
+      auto observation = windowManager.Process(CTimeUtils::GetFrameTime());
+      m_lastProcessedActiveWindow = windowManager.GetActiveWindow();
+      if (processEvents && processedWindow == m_lastProcessedActiveWindow)
+        m_guiProcessingObservation = observation;
     }
 
     // Dirty-driven skip: on paths with a persistent framebuffer (D2P plane or
@@ -3142,6 +3189,7 @@ int CApplication::Run()
       FrameMove(true, renderGUI);
     }
 
+    const auto ownerObservation = m_guiProcessingObservation;
     RenderPassOpportunity pass;
     if (renderGUI && !m_bStop)
     {
@@ -3203,7 +3251,8 @@ int CApplication::Run()
     // the backend's GPU progress instead. The bound only limits input and message latency while
     // the GPU has nothing in flight; a bound expiry is counted, so a flight shows how often it
     // decided the wait.
-    WaitForRenderOpportunity(pass, appIteration, wakeGeneration, idleCounters, &outputWaitNs);
+    WaitForRenderOpportunity(pass, appIteration, wakeGeneration, idleCounters, &outputWaitNs,
+                             ownerObservation);
 
     if (pass.idlePresentPass)
     {

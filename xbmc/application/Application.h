@@ -12,6 +12,7 @@
 #include "application/ApplicationEnums.h"
 #include "application/ApplicationPlayerCallback.h"
 #include "application/ApplicationSettingsHandling.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "guilib/IMsgTargetCallback.h"
 #include "guilib/IWindowManagerCallback.h"
 #include "messaging/IMessageTarget.h"
@@ -247,6 +248,7 @@ protected:
   std::chrono::time_point<std::chrono::steady_clock> m_lastGuiRenderExecutionTime;
   //! The active window when the window manager last processed the GUI; see RenderFrame().
   int m_lastProcessedActiveWindow{-1};
+  std::optional<KODI::GUILIB::GUIProcessingObservation> m_guiProcessingObservation;
   //! GUI frame time of the last executed GUI render; see the same-frame-time skip in FrameMove.
   std::optional<unsigned int> m_lastGuiRenderedFrameTime;
   bool m_skipGuiRender = false;
@@ -327,7 +329,9 @@ private:
                                 uint64_t appIteration,
                                 uint64_t wakeGeneration,
                                 RenderPassIdleCounters& counters,
-                                KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs);
+                                KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
+                                const std::optional<KODI::GUILIB::GUIProcessingObservation>&
+                                    ownerObservation = std::nullopt);
   void RetireGraphicsSessionAuthority();
   void PrintStartupLog();
   void ResetCurrentItem();

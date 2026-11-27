@@ -19,6 +19,7 @@
 #include "guilib/GUIControlGroup.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIFont.h"
+#include "guilib/GUIMultiImage.h"
 #include "guilib/GUIProcessingObservation.h"
 #include "guilib/GUITexture.h"
 #include "guilib/Texture.h"
@@ -2192,5 +2193,77 @@ TEST(TestGUIProcessingObservation, AnimatedTextureReportsCadenceUntilFiniteLoopC
       EXPECT_TRUE(pass.GetObservation().requiresCadence);
       EXPECT_FALSE(pass.GetObservation().earliestDeadline);
     }
+  }
+}
+
+TEST(TestGUIProcessingObservation, IdlePilotRespectsEarliestDeadlineAndPollingCeiling)
+{
+  using namespace std::chrono_literals;
+  using KODI::APPLICATION::SettledGuiPilotWaitBoundMs;
+  using KODI::GUILIB::GUIProcessingObservation;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservation observation;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now), 100.0f);
+  observation.earliestDeadline = now + 42ms;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now), 42.0f);
+  observation.earliestDeadline = now + 500ms;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now), 100.0f);
+  observation.earliestDeadline = now - 1ms;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now), 0.0f);
+}
+
+TEST(TestGUIProcessingObservation, IdlePilotRejectsMissingIncompleteOrActiveObservations)
+{
+  using KODI::APPLICATION::SettledGuiPilotWaitBoundMs;
+  using KODI::GUILIB::GUIProcessingObservation;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservation observation;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, std::nullopt, now), 16.0f);
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, false, false, observation, now), 16.0f);
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, true, observation, now), 16.0f);
+  observation.requiresCadence = true;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now), 16.0f);
+  observation.requiresCadence = false;
+  observation.skippedOrNestedTraversal = true;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now), 16.0f);
+}
+
+TEST(TestGUIProcessingObservation, EmptyUnloadedMultiImageDoesNotRequireCadence)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using KODI::APPLICATION::SettledGuiPilotWaitBoundMs;
+  // Exercise the actual directory observation used by CGUIMultiImage::Process,
+  // without allocating GUI textures or starting asynchronous directory jobs.
+  class CMultiImageObservation : public CGUIMultiImage
+  {
+  public:
+    using CGUIMultiImage::ObserveDirectoryProcessing;
+    using CGUIMultiImage::UNLOADED;
+    using CGUIMultiImage::LOADING;
+    using CGUIMultiImage::LOADED;
+    using CGUIMultiImage::READY;
+  };
+
+  using Image = CMultiImageObservation;
+  const auto now = KODI::GUILIB::GUIProcessingObservation::Clock::time_point{};
+  struct Case
+  {
+    decltype(Image::UNLOADED) state;
+    bool hasPath;
+    bool requiresCadence;
+  };
+  const Case cases[] = {{Image::UNLOADED, false, false}, {Image::UNLOADED, true, true},
+                        {Image::LOADING, false, true},   {Image::LOADING, true, true},
+                        {Image::LOADED, false, true},    {Image::LOADED, true, true},
+                        {Image::READY, false, false},   {Image::READY, true, false}};
+  for (const auto& test : cases)
+  {
+    GUIProcessingObservationScope pass;
+    Image::ObserveDirectoryProcessing(test.state, test.hasPath);
+    const auto observation = pass.GetObservation();
+    EXPECT_EQ(test.requiresCadence, observation.requiresCadence);
+    EXPECT_FALSE(observation.earliestDeadline);
+    EXPECT_FLOAT_EQ(test.requiresCadence ? 16.0f : 100.0f,
+                    SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now));
   }
 }
