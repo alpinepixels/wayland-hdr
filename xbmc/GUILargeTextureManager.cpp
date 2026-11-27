@@ -10,6 +10,7 @@
 
 #include "ServiceBroker.h"
 #include "TextureCache.h"
+#include "application/AppInboundProtocol.h"
 #include "commons/ilog.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/Texture.h"
@@ -285,6 +286,12 @@ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJ
       loader->m_texture = NULL; // we want to keep the texture, and jobs are auto-deleted.
       m_queued.erase(it);
       m_allocated.push_back(image);
+
+      // Both a loaded image and a terminal load failure change what GetImage observes.
+      // Publish the result before waking the owner, and do not notify under the list lock.
+      lock.unlock();
+      if (auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
       return;
     }
   }

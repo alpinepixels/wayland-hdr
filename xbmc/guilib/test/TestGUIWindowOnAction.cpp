@@ -7,6 +7,9 @@
  */
 
 #include "ServiceBroker.h"
+#include "GUILargeTextureManager.h"
+#include "application/AppInboundProtocol.h"
+#include "application/Application.h"
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "FileItem.h"
 #include "FileItemList.h"
@@ -16,6 +19,7 @@
 #include "guilib/GUIControlGroup.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIFont.h"
+#include "guilib/Texture.h"
 #include "guilib/IDirtyRegionSolver.h"
 #include "guilib/IWindowManagerCallback.h"
 #include "GUIInfoManager.h"
@@ -35,6 +39,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -1845,4 +1850,108 @@ TEST(TestGUIFontScroll, ZeroDelayStartsMovingWithoutArmingDeadline)
   scroll.Reset();
   EXPECT_FALSE(scroll.IsWaiting());
   EXPECT_FALSE(scroll.GetWaitDeadline().has_value());
+}
+
+// Inject an admitted job without running the real image decoder or job scheduler.
+// The callback, publication, wake and consumer lookup are all production paths.
+class CGUILargeTextureManagerTestAccess
+{
+public:
+  static void Admit(CGUILargeTextureManager& manager, unsigned int jobID, const std::string& path)
+  {
+    std::unique_lock lock(manager.m_listSection);
+    manager.m_queued.emplace_back(
+        jobID, new CGUILargeTextureManager::CLargeTexture(path, 0, 0, CAspectRatio::CENTER));
+  }
+};
+
+namespace
+{
+class CScopedImageWakePort
+{
+public:
+  CScopedImageWakePort() { CServiceBroker::RegisterAppPort(current); }
+  ~CScopedImageWakePort()
+  {
+    CServiceBroker::RegisterAppPort(std::move(previous));
+    current->Close();
+  }
+
+  std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+  std::shared_ptr<CAppInboundProtocol> current{std::make_shared<CAppInboundProtocol>(g_application)};
+};
+
+class CImageWakeTestTexture final : public CTexture
+{
+public:
+  void CreateTextureObject() override {}
+  void DestroyTextureObject() override {}
+  void LoadToGPU() override {}
+  void BindToUnit(unsigned int unit) override {}
+};
+} // namespace
+
+TEST(TestGUILargeTextureWake, SuccessfulCompletionPublishesImageAndWakesOwner)
+{
+  using namespace std::chrono_literals;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CScopedImageWakePort port;
+  CGUILargeTextureManager manager;
+  const std::string path = "wake-test-success";
+  CImageLoader loader(path, 0, 0, CAspectRatio::CENTER, false);
+  loader.m_texture = std::make_unique<CImageWakeTestTexture>();
+  const auto* expected = loader.m_texture.get();
+  CGUILargeTextureManagerTestAccess::Admit(manager, 1, path);
+  CTextureArray image;
+  EXPECT_TRUE(manager.GetImage(path, image, 0, 0, CAspectRatio::CENTER, false));
+  EXPECT_EQ(0u, image.size());
+
+  const auto before = port.current->WorkAvailable().Snapshot();
+  std::thread producer([&] { manager.OnJobComplete(1, true, &loader); });
+  const bool notified = port.current->WorkAvailable().WaitForChangeFor(before, 1s);
+  // Observe publication from the owner side as soon as the wait returns.
+  EXPECT_TRUE(manager.GetImage(path, image, 0, 0, CAspectRatio::CENTER, false));
+  EXPECT_EQ(1u, image.size());
+  if (image.size() == 1)
+  {
+    EXPECT_EQ(expected, image.m_textures.front().get());
+  }
+  producer.join();
+  EXPECT_TRUE(notified);
+  EXPECT_EQ(before + 1, port.current->WorkAvailable().Snapshot());
+  EXPECT_EQ(nullptr, loader.m_texture.get());
+  manager.ReleaseImage(path, 0, 0, CAspectRatio::CENTER, true);
+}
+
+TEST(TestGUILargeTextureWake, FailedCompletionPublishesFailureAndWakesOwner)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CScopedImageWakePort port;
+  CGUILargeTextureManager manager;
+  const std::string path = "wake-test-failure";
+  CImageLoader loader(path, 0, 0, CAspectRatio::CENTER, false);
+  CGUILargeTextureManagerTestAccess::Admit(manager, 2, path);
+  CTextureArray image;
+  EXPECT_TRUE(manager.GetImage(path, image, 0, 0, CAspectRatio::CENTER, false));
+  const auto before = port.current->WorkAvailable().Snapshot();
+  manager.OnJobComplete(2, false, &loader);
+  EXPECT_EQ(before + 1, port.current->WorkAvailable().Snapshot());
+  EXPECT_FALSE(manager.GetImage(path, image, 0, 0, CAspectRatio::CENTER, false));
+  EXPECT_EQ(0u, image.size());
+
+  manager.OnJobComplete(2, false, &loader); // Already consumed, no second wake.
+  EXPECT_EQ(before + 1, port.current->WorkAvailable().Snapshot());
+  manager.ReleaseImage(path, 0, 0, CAspectRatio::CENTER, true);
+}
+
+TEST(TestGUILargeTextureWake, UnknownCompletionDoesNotWakeOwner)
+{
+  CScopedImageWakePort port;
+  CGUILargeTextureManager manager;
+  CImageLoader loader("wake-test-stale", 0, 0, CAspectRatio::CENTER, false);
+  const auto before = port.current->WorkAvailable().Snapshot();
+  manager.OnJobComplete(99, false, &loader);
+  EXPECT_EQ(before, port.current->WorkAvailable().Snapshot());
 }
