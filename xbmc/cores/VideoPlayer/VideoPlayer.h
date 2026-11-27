@@ -479,6 +479,8 @@ protected:
    */
   void SetEnableStream(CCurrentStream& current, bool isEnabled);
 
+  bool KeepHiddenSubtitleStreamEnabled() const;
+
   void SetSubtitleVisibleInternal(bool bVisible);
 
   enum SubtitleChange
