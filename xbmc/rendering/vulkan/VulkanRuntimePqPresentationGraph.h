@@ -208,6 +208,15 @@ private:
   std::optional<KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity>
       m_firstCandidateVideoRetentionLeaseIdentity;
   std::optional<VulkanWaylandPresentOperation> m_firstCandidateVideoPresentOperation;
+  // Terminal evidence is not a resource lease. Keep it until this candidate graph is
+  // destroyed, including across deferred host cancellation and local quiescence.
+  struct DiscardedFirstOutputRetirementReceipt
+  {
+    KODI::VIDEO::VideoPresentationOutputIdentity output;
+    KODI::VIDEO::VideoPresentationWorkTicket workTicket;
+    KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity retentionLease;
+  };
+  std::optional<DiscardedFirstOutputRetirementReceipt> m_discardedFirstOutputRetirement;
   bool m_firstCandidateVideoOutputPromoted{};
   bool m_firstCandidateVideoCancellationStarted{};
   mutable ReadyOutputDiagnosticState m_lastReadyOutputDiagnostic;

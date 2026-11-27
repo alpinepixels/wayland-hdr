@@ -243,6 +243,8 @@ bool VulkanRuntimePqPresentationGraph::CanPresent() const noexcept
 
 const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() const noexcept
 {
+  if (m_discardedFirstOutputRetirement)
+    return nullptr;
   const VulkanCompletedPqOutput* output{};
   int reason{};
   bool available{};
@@ -339,7 +341,8 @@ bool VulkanRuntimePqPresentationGraph::RetainFirstCandidateVideoOutput(
     const ::VideoPictureIdentity& source,
     const KODI::VIDEO::VideoPresentationWorkTicket& workTicket) noexcept
 {
-  if (!m_output || m_executor || !source.IsPresentationAdmissible() || !workTicket.IsValid() ||
+  if (m_discardedFirstOutputRetirement || !m_output || m_executor ||
+      !source.IsPresentationAdmissible() || !workTicket.IsValid() ||
       workTicket.source != source)
     return false;
   if (m_firstCandidateVideoOutput)
@@ -376,7 +379,8 @@ bool VulkanRuntimePqPresentationGraph::RetainFirstCandidateVideoOutput(
     const KODI::VIDEO::VideoPresentationWorkTicket& workTicket,
     const KODI::VIDEO::VideoPresentationOutputRetentionLease& retentionLease) noexcept
 {
-  if (!retentionLease.IsValid() || !source.IsPresentationAdmissible() ||
+  if (m_discardedFirstOutputRetirement || !retentionLease.IsValid() ||
+      !source.IsPresentationAdmissible() ||
       !workTicket.IsValid() || workTicket.source != source || !m_output || m_executor)
     return false;
 
@@ -520,8 +524,17 @@ VulkanRuntimePqPresentationGraph::ProgressDiscardedFirstCandidateVideoOutputReti
     KODI::VIDEO::VideoPresentationOutputRetentionLeaseIdentity retentionLease) noexcept
 {
   using Status = VulkanPqDiscardedPresentationRetirementStatus;
-  if (!output.IsValid() || !workTicket.IsValid() || !retentionLease.IsValid() ||
-      !m_firstCandidateVideoOutputIdentity ||
+  if (!output.IsValid() || !workTicket.IsValid() || !retentionLease.IsValid())
+    return Status::STALE_IDENTITY;
+  if (m_discardedFirstOutputRetirement)
+  {
+    const auto& receipt = *m_discardedFirstOutputRetirement;
+    return receipt.output == output && receipt.workTicket == workTicket &&
+                   receipt.retentionLease == retentionLease
+               ? Status::TERMINAL
+               : Status::STALE_IDENTITY;
+  }
+  if (!m_firstCandidateVideoOutputIdentity ||
       *m_firstCandidateVideoOutputIdentity != output || !m_firstCandidateVideoWorkTicket ||
       *m_firstCandidateVideoWorkTicket != workTicket ||
       !m_firstCandidateVideoRetentionLeaseIdentity ||
@@ -578,10 +591,11 @@ VulkanRuntimePqPresentationGraph::ProgressDiscardedFirstCandidateVideoOutputReti
       m_wayland->HasOutstandingPresentationOwnership())
     return Status::FAILED;
 
-  // The exact output/work-ticket/retention seal remains checked above. The graph executor has
-  // retired its output lease after GPU completion and the WSI lifecycle now records the exact
-  // operation as PRESENT_RELEASED. Only the identity seal is dropped here; RenderManager still
-  // retires the source frame through its ordinary cancellation/retirement owner.
+  // Preserve the terminal proof before dropping the live seal. Host cancellation can defer
+  // after this return. A retry must neither repeat native retirement nor authorize new work.
+  // RenderManager still retires the source frame through its ordinary retirement owner.
+  m_discardedFirstOutputRetirement = DiscardedFirstOutputRetirementReceipt{
+      output, workTicket, retentionLease};
   m_firstCandidateVideoWorkTicket.reset();
   m_firstCandidateVideoOutputIdentity.reset();
   m_firstCandidateVideoRetentionLeaseIdentity.reset();
@@ -597,6 +611,8 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
                                                           KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
                                                           uint64_t presentationFeedbackId) noexcept
 {
+  if (m_discardedFirstOutputRetirement)
+    return VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT;
   using Invalid = KODI::UTILS::FlightPqPresentInvalidReason;
   const uint64_t invocation = KODI::UTILS::FlightRecorderIsEnabled()
                                   ? ++m_nextDiagnosticInvocation : 0;

@@ -318,6 +318,7 @@ struct FirstPresentationScenario
   bool qualifyPqVideoGuiSuccessorWithPlatformCoordinator{false};
   bool qualifyPqVideoGuiDrawableSuccessorReverse{false};
   bool qualifyPqVideoGuiGeometryDiscardedFeedback{false};
+  bool qualifyDiscardedPqRetirementReceiptReplay{false};
   bool qualifyPqGeometrySuccessorWithoutPredecessorCallback{false};
   bool qualifyPqCandidateFrameRetentionDuringUnavailableSelection{false};
   bool qualifyPqGeometryAttachmentCancelledWhileQueued{false};
@@ -12555,6 +12556,62 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
                     pqGeometrySuccessor)
               << "discarded candidate feedback retains execution readiness but not physical authority";
+          if (scenario.firstPresentation.qualifyDiscardedPqRetirementReceiptReplay)
+          {
+            // Exercise the real graph with the exact immutable activation seal. Native
+            // feedback and GPU/WSI terminality are separate facts. Host cancellation
+            // has deliberately not been invoked between these retirement calls.
+            using RetirementStatus =
+                KODI::RENDERING::VULKAN::VulkanPqDiscardedPresentationRetirementStatus;
+            ASSERT_TRUE(successorFirstPresentation->videoOutputActivationAuthority);
+            const auto& activation = *successorFirstPresentation->videoOutputActivationAuthority;
+            ASSERT_TRUE(activation.IsValid());
+            const auto& seal = activation.candidatePreparation.outputIdentity;
+            const auto output = seal.AsPresentationOutputIdentity();
+            ASSERT_TRUE(output);
+            ASSERT_TRUE(seal.workTicket.IsValid());
+            ASSERT_TRUE(seal.retentionLeaseIdentity);
+            ASSERT_TRUE(seal.retentionLeaseIdentity->IsValid());
+            const auto lease = *seal.retentionLeaseIdentity;
+            auto foreignLease = lease;
+            foreignLease.value = lease.value == 1 ? 2 : 1;
+            const auto progress = [&](auto exactLease) {
+              return pqGeometrySuccessor->ProgressDiscardedPqPresentationForGeometrySupersession(
+                  successorFirstPresentation->candidateTarget.generation,
+                  successorFirstPresentation->candidateTarget.identity, *output,
+                  seal.workTicket, exactLease);
+            };
+            ASSERT_EQ(progress(foreignLease), RetirementStatus::STALE_IDENTITY)
+                << "a foreign lease must not retire the candidate";
+            const auto presentsBeforeRetirement = state.presents;
+            CompleteTimeline(state);
+            state.presentFenceStatus = VK_SUCCESS;
+            auto terminal = progress(lease);
+            for (unsigned int pass = 0; pass < 8 &&
+                                        (terminal == RetirementStatus::WAITING_FOR_GPU ||
+                                         terminal == RetirementStatus::WAITING_FOR_PRESENT_RELEASE);
+                 ++pass)
+            {
+              CompleteTimeline(state);
+              terminal = progress(lease);
+            }
+            ASSERT_EQ(terminal, RetirementStatus::TERMINAL)
+                << "first retirement must prove GPU and WSI terminality";
+            ASSERT_EQ(progress(foreignLease), RetirementStatus::STALE_IDENTITY)
+                << "a foreign lease must not borrow terminal proof";
+            ASSERT_EQ(progress(lease), RetirementStatus::TERMINAL)
+                << "DISCARDED_RETIREMENT_RECEIPT_REPLAY: terminal proof must survive an exact "
+                   "retry before the controller consumes host cancellation";
+            auto* const graph = pqGeometrySuccessor->PqPresentationGraph();
+            ASSERT_NE(graph, nullptr);
+            EXPECT_FALSE(graph->HasOutstandingOwnership());
+            EXPECT_TRUE(graph->CanRetireUnsubmittedFirstCandidateVideoOutput());
+            EXPECT_EQ(graph->ReadyOutput(), nullptr);
+            EXPECT_FALSE(graph->RetainFirstCandidateVideoOutput(seal.workTicket.source,
+                                                               seal.workTicket));
+            EXPECT_EQ(state.presents, presentsBeforeRetirement)
+                << "retirement replay cannot submit another native presentation";
+          }
           return;
         }
 
@@ -27819,6 +27876,25 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       });
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqRetirementReceiptSurvivesExactRetry)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
+              .qualifyDiscardedPqRetirementReceiptReplay = true},
+      });
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
        DiscardedSdrVideoGuiGeometrySuccessorKeepsActiveTargetAndRuntime)
 {
@@ -29427,6 +29503,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "callback.qualifyGuiSnapshotCallbackDuringShutdownProgress");
   expectDisabled(defaults.firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor,
                  "firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor");
+  expectDisabled(defaults.firstPresentation.qualifyDiscardedPqRetirementReceiptReplay,
+                 "firstPresentation.qualifyDiscardedPqRetirementReceiptReplay");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback,
                  "firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometryAttachmentCancelledWhileQueued,

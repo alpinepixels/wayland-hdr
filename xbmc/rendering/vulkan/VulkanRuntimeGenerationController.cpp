@@ -8024,7 +8024,7 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
       "owner={} runtimeGeneration={} oldTarget={} oldDrawable={} requestedDrawable={} "
       "attemptDisposition={} nativeWsiOwnership=false",
       correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration, owner.value,
-      pending->candidateRuntime.runtimeGeneration,
+      candidateRuntime.runtimeGeneration,
       m_discardedGeometrySuccessorRetirement->executionTargetGeneration.value,
       m_discardedGeometrySuccessorRetirement->executionTargetIdentity.drawable.value,
       successorIdentity.drawable.value, attemptDisposition);
