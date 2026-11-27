@@ -14,8 +14,9 @@
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
-#include "guilib/GUIMessage.h"
 #include "guilib/GUIComponent.h"
+#include "guilib/GUIMessage.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
 #include "input/actions/Action.h"
@@ -537,11 +538,43 @@ void CGUIDialogPlayerProcessInfo::OnDeinitWindow(int nextWindowID)
 
 void CGUIDialogPlayerProcessInfo::ResetPresentationBindingFingerprints()
 {
+  m_nextPresentationRefresh.reset();
+  m_lastPresentationFocus.reset();
   m_videoSourceFingerprint.reset();
   m_videoOutputFingerprint.reset();
   m_videoTechnicalFingerprint.reset();
   m_audioSourceFingerprint.reset();
   m_audioOutputFingerprint.reset();
+}
+
+bool CGUIDialogPlayerProcessInfo::ShouldRefreshPresentationRows(
+    const KODI::VIDEO::VideoPresentationInfo& presentation,
+    int focusedControl,
+    std::chrono::steady_clock::time_point now,
+    bool felCaptureActive)
+{
+  // This is the cadence of descriptive rows, not the GUI traversal or player.
+  // A frame sequence change alone is not a new presentation authority.
+  const auto& previous = m_videoRefresh.snapshot.Presentation();
+  const bool authorityChanged =
+      previous.IsCurrent() != presentation.IsCurrent() ||
+      (presentation.IsCurrent() &&
+       (previous.identity.epoch != presentation.identity.epoch ||
+        previous.identity.timelineGeneration != presentation.identity.timelineGeneration ||
+        previous.rendererCapabilities.rendererExecutionGeneration !=
+            presentation.rendererCapabilities.rendererExecutionGeneration ||
+        previous.decoderRoute != presentation.decoderRoute ||
+        previous.colorPolicy.rendererGeneration != presentation.colorPolicy.rendererGeneration ||
+        previous.colorPolicy.displayGeneration != presentation.colorPolicy.displayGeneration ||
+        previous.colorPolicy.settingsGeneration != presentation.colorPolicy.settingsGeneration ||
+        previous.targetUse != presentation.targetUse));
+  if (!felCaptureActive && !authorityChanged && m_lastPresentationFocus == focusedControl &&
+      m_nextPresentationRefresh && now < *m_nextPresentationRefresh)
+    return false;
+
+  m_lastPresentationFocus = focusedControl;
+  m_nextPresentationRefresh = now + std::chrono::milliseconds(100);
+  return true;
 }
 
 void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
@@ -578,6 +611,24 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
     m_felCaptureSnapshot = capture.GetSnapshot(m_felCaptureRequestId);
   }
 
+  // Always observe the exact video snapshot and service the FEL request above.
+  // Only the ordinary descriptive row construction is rate limited. Focus,
+  // lifecycle changes and FEL evidence bypass the limit; base GUI processing
+  // still runs on every pass, including animation and closing invalidation.
+  const int focusedControl = GetFocusedControlID();
+  const bool felCaptureActive = felSource || m_felCaptureRequestId != 0;
+  const bool refreshRows = ShouldRefreshPresentationRows(
+      presentation, focusedControl, std::chrono::steady_clock::now(), felCaptureActive);
+  if (felCaptureActive)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
+  else if (m_nextPresentationRefresh)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*m_nextPresentationRefresh);
+  if (!refreshRows)
+  {
+    CGUIDialog::DoProcess(currentTime, dirtyregions);
+    return;
+  }
+
   RefreshVideoState(presentation);
   if (felSource)
   {
@@ -600,7 +651,7 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
 
   m_gpuTelemetryRows.clear();
   m_gpuTelemetryAuthorityGeneration = 0;
-  if (GetFocusedControlID() == CONTROL_VIDEO_TECHNICAL)
+  if (focusedControl == CONTROL_VIDEO_TECHNICAL)
   {
     using namespace KODI::UTILS;
     GpuTelemetrySamplingService::GetInstance().TouchDemand(GpuTelemetryDemandSource::MORE);

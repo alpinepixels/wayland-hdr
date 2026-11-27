@@ -24,6 +24,20 @@ public:
     dialog.RefreshVideoState(std::move(presentation));
   }
 
+  static bool ShouldRefresh(CGUIDialogPlayerProcessInfo& dialog,
+                            const VideoPresentationInfo& presentation,
+                            int focus,
+                            std::chrono::steady_clock::time_point now,
+                            bool felCaptureActive = false)
+  {
+    return dialog.ShouldRefreshPresentationRows(presentation, focus, now, felCaptureActive);
+  }
+
+  static void ResetBindings(CGUIDialogPlayerProcessInfo& dialog)
+  {
+    dialog.ResetPresentationBindingFingerprints();
+  }
+
   static const PlayerInfoVideoSnapshot& Snapshot(const CGUIDialogPlayerProcessInfo& dialog)
   {
     return dialog.m_videoRefresh.snapshot;
@@ -126,4 +140,69 @@ TEST(TestPlayerInfoVideoRefreshState, RendererDecoderDescriptionDoesNotSurvivePl
   const auto* nextPipeline = FindRow(nextView.normalOutput, PlayerInfoVideoField::VIDEO_PIPELINE);
   ASSERT_NE(nextPipeline, nullptr);
   EXPECT_EQ(nextPipeline->value, "OpenGL / Software · configured");
+}
+
+TEST(TestPlayerInfoVideoRefreshState, DescriptiveRowsUseBoundedMonotonicCadence)
+{
+  using Access = PlayerInfoVideoRefreshStateTestAccess;
+  using namespace std::chrono_literals;
+  CGUIDialogPlayerProcessInfo dialog;
+  const auto now = std::chrono::steady_clock::time_point{};
+  const auto first = CurrentPresentation(2, "hevc");
+  const auto next = CurrentPresentation(3, "hevc");
+  ASSERT_TRUE(Access::ShouldRefresh(dialog, first, 5561, now));
+  Access::Refresh(dialog, first);
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, next, 5561, now + 99ms));
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, next, 5561, now + 100ms));
+  Access::Refresh(dialog, next);
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, next, 5561, now + 101ms));
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, next, 5561, now + 10s));
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, next, 5561, now + 10s + 1ms));
+}
+
+TEST(TestPlayerInfoVideoRefreshState, DescriptiveRowsPreserveImmediateAuthorityAndFocusChanges)
+{
+  using Access = PlayerInfoVideoRefreshStateTestAccess;
+  using namespace std::chrono_literals;
+  CGUIDialogPlayerProcessInfo dialog;
+  const auto now = std::chrono::steady_clock::time_point{};
+  auto presentation = CurrentPresentation(2, "hevc");
+  ASSERT_TRUE(Access::ShouldRefresh(dialog, presentation, 5561, now));
+  Access::Refresh(dialog, presentation);
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5565, now + 1ms));
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, presentation, 5565, now + 2ms));
+  ++presentation.identity.timelineGeneration;
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5565, now + 3ms));
+  Access::Refresh(dialog, presentation);
+  ++presentation.rendererCapabilities.rendererExecutionGeneration;
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5565, now + 4ms));
+  Access::Refresh(dialog, presentation);
+  presentation.decoderRoute = VideoDecoderRoute::SOFTWARE;
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5565, now + 5ms));
+  Access::Refresh(dialog, presentation);
+  ++presentation.colorPolicy.displayGeneration;
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5565, now + 6ms));
+  Access::Refresh(dialog, presentation);
+  presentation.targetUse = PresentationTargetUseCorrelation{};
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5565, now + 7ms));
+  Access::Refresh(dialog, presentation);
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, {}, 5565, now + 8ms));
+  Access::Refresh(dialog, {});
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5565, now + 9ms));
+}
+
+TEST(TestPlayerInfoVideoRefreshState, DescriptiveRowsNeverThrottleFelOrReopening)
+{
+  using Access = PlayerInfoVideoRefreshStateTestAccess;
+  using namespace std::chrono_literals;
+  CGUIDialogPlayerProcessInfo dialog;
+  const auto now = std::chrono::steady_clock::time_point{};
+  const auto presentation = CurrentPresentation(2, "hevc");
+  ASSERT_TRUE(Access::ShouldRefresh(dialog, presentation, 5561, now));
+  Access::Refresh(dialog, presentation);
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5561, now + 1ms, true));
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5561, now + 2ms, true));
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, presentation, 5561, now + 3ms));
+  Access::ResetBindings(dialog);
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5561, now + 4ms));
 }

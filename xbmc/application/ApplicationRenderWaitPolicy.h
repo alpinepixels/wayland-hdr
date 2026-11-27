@@ -14,6 +14,18 @@
 
 namespace KODI::APPLICATION
 {
+//! A qualified, stable built-in Process Info dialog can share the already
+//! certified video-selection wait. Other dialogs and recent ordinary GUI
+//! activity keep the historical path. The caller must independently verify
+//! the current GUI observation and absence of unrendered work.
+inline bool EarlyVideoSelectionGuiEligible(bool guiActive,
+                                          bool visibleModal,
+                                          bool processInfoActive,
+                                          bool stableProcessInfo)
+{
+  return processInfoActive ? stableProcessInfo : !guiActive && !visibleModal;
+}
+
 //! An early-selection wake is also bounded by currently observed GUI work.
 //! Unknown providers retain a 33 ms experimental maintenance ceiling; active
 //! or incomplete observations retain the historical bound.

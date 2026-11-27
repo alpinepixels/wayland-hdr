@@ -15,6 +15,7 @@
 #include "cores/VideoPlayer/FelVideoCapture.h"
 #include "guilib/GUIDialog.h"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -57,6 +58,10 @@ private:
   void RefreshVideoState(KODI::VIDEO::VideoPresentationInfo presentation);
   void RefreshAudioState(std::optional<KODI::AUDIO::AudioPresentationInfo> presentation);
   void ResetPresentationBindingFingerprints();
+  bool ShouldRefreshPresentationRows(const KODI::VIDEO::VideoPresentationInfo& presentation,
+                                     int focusedControl,
+                                     std::chrono::steady_clock::time_point now,
+                                     bool felCaptureActive);
   bool BindPresentationRows();
   bool BindVideoSource();
   bool BindVideoOutput();
@@ -64,6 +69,8 @@ private:
   bool BindAudioSource();
   bool BindAudioOutput();
 
+  std::optional<std::chrono::steady_clock::time_point> m_nextPresentationRefresh;
+  std::optional<int> m_lastPresentationFocus;
   VideoRefreshState m_videoRefresh;
   AudioRefreshState m_audioRefresh;
 

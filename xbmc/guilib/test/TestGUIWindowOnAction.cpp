@@ -2325,3 +2325,30 @@ TEST(TestGUIProcessingObservation, EarlyVideoSelectionPreservesGuiAndHistoricalC
                   0.0f);
   EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 0, false, observation, now), 0.0f);
 }
+
+TEST(TestGUIProcessingObservation, EarlyVideoSelectionAllowsOnlyStableProcessInfo)
+{
+  using KODI::APPLICATION::EarlyVideoSelectionGuiEligible;
+  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
+  using KODI::GUILIB::GUIProcessingObservation;
+  using namespace std::chrono_literals;
+  EXPECT_TRUE(EarlyVideoSelectionGuiEligible(false, false, false, false));
+  EXPECT_FALSE(EarlyVideoSelectionGuiEligible(true, false, false, false));
+  EXPECT_FALSE(EarlyVideoSelectionGuiEligible(false, true, false, false));
+  EXPECT_FALSE(EarlyVideoSelectionGuiEligible(false, false, true, false));
+  EXPECT_FALSE(EarlyVideoSelectionGuiEligible(true, true, true, false));
+  const bool eligible = EarlyVideoSelectionGuiEligible(true, true, true, true);
+  ASSERT_TRUE(eligible);
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservation observation;
+  observation.earliestDeadline = now + 18ms;
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, eligible, observation, now),
+                  18.0f);
+  observation.requiresCadence = true;
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, eligible, observation, now),
+                  1.0f);
+  observation.requiresCadence = false;
+  observation.skippedOrNestedTraversal = true;
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, eligible, observation, now),
+                  1.0f);
+}

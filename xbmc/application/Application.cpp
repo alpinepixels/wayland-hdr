@@ -1827,12 +1827,21 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       const auto appPlayer = GetComponent<CApplicationPlayer>();
       const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
       auto* const eventServer = CEventServer::GetInstance();
-      const bool eligible = !guiActive && ownerObservation && skin && skin->ID() == "skin.estuary" &&
+      const bool processInfoActive =
+          windowManager.IsWindowActive(WINDOW_DIALOG_PLAYER_PROCESS_INFO, false);
+      const bool visibleModal = windowManager.HasVisibleModalDialog();
+      const bool osdActive = windowManager.IsWindowActive(WINDOW_DIALOG_VIDEO_OSD, false);
+      const bool stableProcessInfo = processInfoActive && !osdActive &&
+          CGUIWindowManager::IsRetainedVideoOsdEnabled() && !windowManager.IsNested() &&
+          (!visibleModal ||
+           windowManager.GetTopmostModalDialog() == WINDOW_DIALOG_PLAYER_PROCESS_INFO) &&
+          windowManager.HasStableVideoOsd();
+      const bool guiEligible = KODI::APPLICATION::EarlyVideoSelectionGuiEligible(
+          guiActive, visibleModal, processInfoActive, stableProcessInfo);
+      const bool eligible = guiEligible && ownerObservation && skin && skin->ID() == "skin.estuary" &&
           m_lastProcessedActiveWindow == WINDOW_FULLSCREEN_VIDEO &&
           windowManager.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
-          !windowManager.HasVisibleModalDialog() && !windowManager.HasUnrenderedGuiChanges() &&
-          !windowManager.IsWindowActive(WINDOW_DIALOG_VIDEO_OSD, false) &&
-          !windowManager.IsWindowActive(WINDOW_DIALOG_PLAYER_PROCESS_INFO, false) &&
+          !windowManager.HasUnrenderedGuiChanges() && !osdActive &&
           appPlayer->IsPlayingVideo() && !appPlayer->IsPausedPlayback() && !appPlayer->IsInMenu() &&
           !appPlayer->GetSubtitleVisible() && !m_pInertialScrollingHandler->IsScrolling() &&
           !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0 &&
