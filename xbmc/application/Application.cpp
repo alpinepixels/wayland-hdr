@@ -1627,7 +1627,7 @@ CApplication::RenderPassOpportunity CApplication::ClassifyRenderPass(RenderItera
 void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                             uint64_t appIteration,
                                             uint64_t wakeGeneration,
-                                            RenderPassIdleCounters& counters,
+                                            RenderPassIdleCounters* counters,
                                             KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
                                             const std::optional<KODI::GUILIB::GUIProcessingObservation>&
                                                 ownerObservation,
@@ -1701,7 +1701,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       {
         outputBoundNs = std::clamp(*step + SELECTION_STEP_GUARD_NS,
                                    IDLE_OUTPUT_PROGRESS_BOUND_NS, IDLE_OUTPUT_MAXIMUM_BOUND_NS);
-        ++counters.idleOutputWaitsToSelectionStep;
+        if (counters)
+          ++counters->idleOutputWaitsToSelectionStep;
       }
     }
     if (const auto remaining = remainingGuiMaintenanceNs())
@@ -1759,11 +1760,14 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
     if (progress != IdlePresentProgressWait::UNAVAILABLE)
     {
       idleOutputProgressWaited = true;
-      ++counters.idleOutputWaits;
-      if (idleAwaitingAdmission)
-        ++counters.idleAdmissionWaits;
-      if (progress == IdlePresentProgressWait::PROGRESSED)
-        ++counters.idleOutputWaitsProgressed;
+      if (counters)
+      {
+        ++counters->idleOutputWaits;
+        if (idleAwaitingAdmission)
+          ++counters->idleAdmissionWaits;
+        if (progress == IdlePresentProgressWait::PROGRESSED)
+          ++counters->idleOutputWaitsProgressed;
+      }
       if (outputWaitNs)
         outputWaitNs->Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now() - outputWaitStart)
@@ -1946,31 +1950,31 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         std::chrono::steady_clock::now() - extendedWaitStart > 17ms)
       CTimeUtils::UpdateFrameTime(false);
     const bool workNotified = wakeResult.notified;
-    if (idlePresentPass)
+    if (counters && idlePresentPass)
     {
       if (idleAwaitingOutput)
-        ++counters.idleOutputPollFallbacks;
+        ++counters->idleOutputPollFallbacks;
       else if (idleAwaitingRelease)
-        ++counters.idleReleaseWaits;
+        ++counters->idleReleaseWaits;
       else if (idleAwaitingVideoAdmission)
       {
-        ++counters.idleVideoAdmissionWaits;
+        ++counters->idleVideoAdmissionWaits;
         if (workNotified)
-          ++counters.idleVideoAdmissionWaitsNotified;
+          ++counters->idleVideoAdmissionWaitsNotified;
       }
       else if (pass.idleAwaitingVideoSelection)
       {
-        ++counters.idleVideoSelectionWaits;
+        ++counters->idleVideoSelectionWaits;
         if (workNotified)
-          ++counters.idleVideoSelectionWaitsNotified;
+          ++counters->idleVideoSelectionWaitsNotified;
       }
       else if (!pass.settledGui)
       {
-        ++counters.idleFeedbackWaits;
+        ++counters->idleFeedbackWaits;
         if (workNotified)
-          ++counters.idleFeedbackWaitsNotified;
+          ++counters->idleFeedbackWaitsNotified;
         if (!guiActive)
-          ++counters.idleFeedbackWaitsGuiIdle;
+          ++counters->idleFeedbackWaitsGuiIdle;
       }
     }
     if (waitStartNs != 0)
@@ -2037,9 +2041,8 @@ void CApplication::RenderLoopPassRender(uint64_t pass)
   const RenderIterationResult result = RenderFrame();
   if (m_bStop)
     return;
-  RenderPassIdleCounters counters;
   WaitForRenderOpportunity(ClassifyRenderPass(result),
-                           KODI::UTILS::CurrentFlightApplicationIteration(), pass, counters,
+                           KODI::UTILS::CurrentFlightApplicationIteration(), pass, nullptr,
                            nullptr);
 }
 
@@ -2273,15 +2276,16 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     guiWillRender = false;
   else
     guiCompositeDisposition = winSystem->BeginGuiComposite(guiWillRender);
-  KODI::UTILS::RecordFlightEvent(
-      KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
-      guiWillRender ? 1 : 0,
-      static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_REDRAW_DECISION),
-      {KODI::UTILS::NextFlightDiagnosticIdentity(),
-       KODI::UTILS::CurrentFlightApplicationIteration(), guiEnabled, forceGuiReconstruction,
-       m_skipGuiRender, CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions(), beginRender,
-       appPlayer->IsRenderingVideoLayer(), appPlayer->IsPlayingVideo(),
-       static_cast<uint64_t>(guiCompositeDisposition), 0, 0});
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        guiWillRender ? 1 : 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_REDRAW_DECISION),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), guiEnabled, forceGuiReconstruction,
+         m_skipGuiRender, CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions(), beginRender,
+         appPlayer->IsRenderingVideoLayer(), appPlayer->IsPlayingVideo(),
+         static_cast<uint64_t>(guiCompositeDisposition), 0, 0});
   // A Vulkan successor target may require a full retained-image reconstruction.
   // BeginGuiComposite acquires that target, so consume this request here—before
   // GUIWindowManager::Render computes/uses its dirty-region list.
@@ -3436,11 +3440,12 @@ int CApplication::Run()
     // Held output waits on backend GPU progress, including exact pending completion when
     // qualified. Other waits use the application work signal and presentation deadlines.
     // Keep the applicable maintenance and latency bounds in the shared wait policy.
-    WaitForRenderOpportunity(pass, appIteration, wakeGeneration, idleCounters,
+    WaitForRenderOpportunity(pass, appIteration, wakeGeneration,
+                             collectPassBudget ? &idleCounters : nullptr,
                              collectPassBudget ? &outputWaitNs : nullptr, ownerObservation,
                              ownerMaintenanceDeadline);
 
-    if (pass.idlePresentPass)
+    if (collectPassBudget && pass.idlePresentPass)
     {
       const auto summaryNow = std::chrono::steady_clock::now();
       if (summaryNow - idlePresentSummaryTime >= std::chrono::seconds(1))

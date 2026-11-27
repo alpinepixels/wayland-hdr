@@ -343,7 +343,7 @@ private:
   void WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                 uint64_t appIteration,
                                 uint64_t wakeGeneration,
-                                RenderPassIdleCounters& counters,
+                                RenderPassIdleCounters* counters,
                                 KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
                                 const std::optional<KODI::GUILIB::GUIProcessingObservation>&
                                     ownerObservation = std::nullopt,
