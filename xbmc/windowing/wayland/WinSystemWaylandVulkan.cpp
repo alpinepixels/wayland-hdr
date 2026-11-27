@@ -11013,6 +11013,17 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
     }
   }
 
+  // The staged candidate stops being observable as staged once it becomes execution-current,
+  // but the exact physical activation remains sealed until first presentation resolves. A
+  // preparation request must not consume its mailbox slot or change output policy while that
+  // ticket still owns PREPARING. In particular, a discarded presentation does not release it.
+  const auto pendingFirst = m_runtimeController->PendingFirstPresentationAuthority();
+  if (pendingFirst && pendingFirst->videoOutputActivationAuthority &&
+      pendingFirst->hostTicket.presentation &&
+      GetPresentationTargetAuthority().IsActivationTicketCurrent(
+          *pendingFirst->hostTicket.presentation))
+    return;
+
   // This request is no longer deferred behind the armed transaction. Claim only the exact
   // mailbox value inspected above: a newer source arriving concurrently remains for the next
   // owner pass instead of being cleared by this older reconciliation.
@@ -11132,6 +11143,18 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   const auto nomination = PublishGuiPresentationTarget(
       nativeSnapshot->surfaceIdentity, nativeSnapshot->geometry.drawableGeneration, true);
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  if (nomination == PresentationTargetCoordinatorResult::SLOT_OCCUPIED)
+  {
+    // The claim above removed only this exact request. Restore it only if it is still
+    // current and no newer publication has occupied the bounded mailbox in the meantime.
+    if (m_renderManager && m_renderManager->IsVideoOutputPreparationRequestCurrent(*request))
+    {
+      std::lock_guard lock(m_videoOutputPreparationMutex);
+      if (!m_pendingVideoOutputPreparation)
+        m_pendingVideoOutputPreparation = *request;
+    }
+    return;
+  }
   if (nomination != PresentationTargetCoordinatorResult::ACCEPTED ||
       !presentation.preparing || presentation.preparing->identity.surface !=
                                      nativeSnapshot->surfaceIdentity ||

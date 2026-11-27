@@ -320,6 +320,7 @@ struct FirstPresentationScenario
   bool qualifyPqVideoGuiGeometryDiscardedFeedback{false};
   bool qualifyDiscardedPqRetirementReceiptReplay{false};
   bool qualifyDiscardedPqHostCancellationOwnerUnavailable{false};
+  bool qualifyDiscardedPqOccupiedTargetRetainsPreparation{false};
   bool qualifyPqGeometrySuccessorWithoutPredecessorCallback{false};
   bool qualifyPqCandidateFrameRetentionDuringUnavailableSelection{false};
   bool qualifyPqGeometryAttachmentCancelledWhileQueued{false};
@@ -12590,6 +12591,75 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
                     pqGeometrySuccessor)
               << "discarded candidate feedback retains execution readiness but not physical authority";
+          if (scenario.firstPresentation.qualifyDiscardedPqOccupiedTargetRetainsPreparation)
+          {
+            // Exercise the production preparation consumer against a real sealed
+            // post-execution activation. No forged PTA or coordinator state.
+            const auto request =
+                CTestVulkanNativeTransportAccess::LastVideoOutputPreparationRequest(renderManager);
+            ASSERT_TRUE(request);
+            ASSERT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(*request));
+            ASSERT_TRUE(system.OnVideoOutputPreparationRequested(*request));
+            const auto sealedRecipe =
+                WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+            ASSERT_TRUE(sealedRecipe.outputTransitionCorrelation);
+            const auto presentsBeforeDeferral = state.presents;
+            const auto assertDeferred = [&](const VideoOutputPreparationRequest& expected)
+            {
+              WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(
+                  system);
+              EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(
+                            system), std::optional{expected})
+                  << "PQ_OCCUPIED_TARGET_PREPARATION_LOST: a current request must survive "
+                     "the exact occupied activation slot";
+              const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(targets.active);
+              ASSERT_TRUE(targets.preparing);
+              EXPECT_EQ(targets.active->generation, afterDiscardedGeometryFeedback.active->generation);
+              EXPECT_EQ(targets.preparing->generation,
+                        successorFirstPresentation->candidateTarget.generation);
+              EXPECT_EQ(targets.preparing->identity,
+                        successorFirstPresentation->candidateTarget.identity);
+              EXPECT_EQ(transitionService.Mailbox().ActivationDeferral(),
+                        successorFirstPresentation->reservation.correlation);
+              const auto recipe = WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+              EXPECT_EQ(recipe.outputTransitionCorrelation, sealedRecipe.outputTransitionCorrelation);
+              EXPECT_EQ(recipe.videoOutputPreparationIntent, sealedRecipe.videoOutputPreparationIntent);
+              EXPECT_EQ(recipe.outputPolicy, sealedRecipe.outputPolicy);
+              EXPECT_EQ(state.presents, presentsBeforeDeferral);
+            };
+            assertDeferred(*request);
+            assertDeferred(*request);
+
+            // A newer current request supersedes the retained one. Replaying
+            // the old request cannot overwrite it or release the reservation.
+            auto newer = *request;
+            ++newer.intentGeneration;
+            if (newer.outputProcessingIntent)
+              newer.outputProcessingIntent->preparationIntentGeneration = newer.intentGeneration;
+            ASSERT_TRUE(newer.IsValid());
+            ASSERT_TRUE(CTestVulkanNativeTransportAccess::ReplaceCurrentPreparationRequestForTesting(
+                renderManager, newer));
+            ASSERT_TRUE(system.OnVideoOutputPreparationRequested(newer));
+            EXPECT_FALSE(system.OnVideoOutputPreparationRequested(*request));
+            assertDeferred(newer);
+
+            // A request which has ceased to be the renderer's exact current request must
+            // still be discarded, even while the physical activation is outstanding.
+            auto latest = newer;
+            ++latest.intentGeneration;
+            if (latest.outputProcessingIntent)
+              latest.outputProcessingIntent->preparationIntentGeneration = latest.intentGeneration;
+            ASSERT_TRUE(latest.IsValid());
+            ASSERT_TRUE(CTestVulkanNativeTransportAccess::ReplaceCurrentPreparationRequestForTesting(
+                renderManager, latest));
+            WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(system);
+            EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system));
+            ASSERT_TRUE(system.OnVideoOutputPreparationRequested(latest));
+            assertDeferred(latest);
+            EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                      pqGeometrySuccessor);
+          }
           if (scenario.firstPresentation.qualifyDiscardedPqRetirementReceiptReplay)
           {
             // Exercise the real graph with the exact immutable activation seal. Native
@@ -27977,6 +28047,25 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
               .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
               .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
               .qualifyPqVideoGuiGeometryDiscardedFeedback = true},
+      });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqOccupiedTargetRetainsLatestPreparation)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
+              .qualifyDiscardedPqOccupiedTargetRetainsPreparation = true},
       });
 }
 
