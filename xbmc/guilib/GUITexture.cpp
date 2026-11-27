@@ -9,6 +9,7 @@
 #include "GUITexture.h"
 
 #include "GUILargeTextureManager.h"
+#include "GUIProcessingObservation.h"
 #include "GUITextureCallbackManager.h"
 #include "ServiceBroker.h"
 #include "Texture.h"
@@ -758,6 +759,12 @@ bool CGUITexture::UpdateAnimFrame(unsigned int currentTime)
       }
     }
   }
+
+  // Frame delays use the display animation clock. Do not map them to a
+  // steady-clock deadline until that clock is qualified for extended waits.
+  if (m_currentFrame + 1 < m_texture.size() || m_texture.m_loops <= 0 ||
+      m_currentLoop + 1 < m_texture.m_loops)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
 
   return changed;
 }

@@ -10,6 +10,7 @@
 
 #include "FileItem.h"
 #include "GUIMessage.h"
+#include "GUIProcessingObservation.h"
 #include "ImageSettings.h"
 #include "ServiceBroker.h"
 #include "utils/log.h"
@@ -158,6 +159,12 @@ void CGUIImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyregions
 
   if (m_textureCurrent->Process(currentTime))
     MarkDirtyRegion();
+
+  // A pending transition or incomplete crossfade needs processing even if
+  // this pass did not change pixels.
+  if (m_isTransitioning || !m_fadingTextures.empty() ||
+      (m_crossFadeTime && m_currentFadeTime < m_crossFadeTime))
+    GUIProcessingObservationScope::ObserveCadence();
 
   CGUIControl::Process(currentTime, dirtyregions);
 }

@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "utils/Stopwatch.h"
+
 #include <chrono>
 #include <optional>
 
@@ -52,6 +54,15 @@ public:
       auto& earliest = m_current->m_observation.earliestDeadline;
       if (!earliest || deadline < *earliest)
         earliest = deadline;
+    }
+  }
+
+  static void ObserveTimer(const CStopWatch& timer, std::chrono::milliseconds delay)
+  {
+    if (m_current)
+    {
+      if (const auto deadline = timer.GetRunningDeadline(delay))
+        ObserveDeadline(*deadline);
     }
   }
 

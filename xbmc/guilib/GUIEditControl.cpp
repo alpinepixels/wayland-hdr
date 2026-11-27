@@ -10,6 +10,7 @@
 
 #include "GUIFont.h"
 #include "GUIKeyboardFactory.h"
+#include "GUIProcessingObservation.h"
 #include "GUIUserMessages.h"
 #include "GUIWindowManager.h"
 #include "ServiceBroker.h"
@@ -475,6 +476,9 @@ void CGUIEditControl::ProcessText(unsigned int currentTime)
   if (m_smsTimer.IsRunning() && m_smsTimer.GetElapsedMilliseconds() > smsDelay)
     UpdateText();
 
+  GUIProcessingObservationScope::ObserveTimer(
+      m_smsTimer, std::chrono::milliseconds(static_cast<int>(smsDelay)));
+
   bool changed = false;
   changed |= m_label.SetText(m_info.GetLabel(m_parentID));
 
@@ -643,6 +647,8 @@ bool CGUIEditControl::SetStyledText(const std::wstring &text)
     uint32_t ch = cursorChar | style;
     if (m_cursorBlinkEnabled)
     {
+      // This cursor still blinks by processing count, not elapsed time.
+      GUIProcessingObservationScope::ObserveCadence();
       if ((++m_cursorBlink % 64) > 32)
         ch |= (3 << 16);
     }

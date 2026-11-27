@@ -13,6 +13,7 @@
 #include "GUIInfoManager.h"
 #include "GUIListItemLayout.h"
 #include "GUIMessage.h"
+#include "GUIProcessingObservation.h"
 #include "ServiceBroker.h"
 #include "guilib/GUIListItem.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
@@ -159,6 +160,8 @@ void CGUIBaseContainer::DoProcess(unsigned int currentTime, CDirtyRegionList &di
 
   if (m_pageChangeTimer.IsRunning() && m_pageChangeTimer.GetElapsedMilliseconds() > 200)
     m_pageChangeTimer.Stop();
+  KODI::GUILIB::GUIProcessingObservationScope::ObserveTimer(
+      m_pageChangeTimer, std::chrono::milliseconds(200));
   m_wasReset = false;
 
   // if not visible, we reset the autoscroll timer
@@ -172,6 +175,9 @@ void CGUIBaseContainer::Process(unsigned int currentTime, CDirtyRegionList &dirt
 {
   // update our auto-scrolling as necessary
   UpdateAutoScrolling(currentTime);
+  // Auto-scroll is still driven by the display animation clock and a skin condition.
+  if (m_autoScrollCondition || m_gestureActive || m_waitForScrollEnd || m_scroller.IsScrolling())
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
 
   if (!m_waitForScrollEnd && !m_gestureActive)
     ValidateOffset();
@@ -1465,6 +1471,12 @@ void CGUIBaseContainer::UpdateScrollOffset(unsigned int currentTime)
     m_lastScrollStartTimer.Stop();
     SetCursor(GetCursor());
   }
+
+  if (m_scroller.IsScrolling())
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
+  else
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveTimer(
+        m_lastScrollStartTimer, std::chrono::milliseconds(SCROLLING_GAP));
 }
 
 int CGUIBaseContainer::CorrectOffset(int offset, int cursor) const

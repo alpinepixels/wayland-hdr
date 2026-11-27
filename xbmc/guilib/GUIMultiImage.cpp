@@ -11,6 +11,7 @@
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "GUIMessage.h"
+#include "GUIProcessingObservation.h"
 #include "ServiceBroker.h"
 #include "TextureCache.h"
 #include "TextureManager.h"
@@ -131,11 +132,20 @@ void CGUIMultiImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyre
         MarkDirtyRegion();
 
         m_imageTimer.StartZero();
+        // The next image may have a different end-of-loop pause. Re-evaluate it.
+        GUIProcessingObservationScope::ObserveCadence();
       }
+      else
+        GUIProcessingObservationScope::ObserveTimer(
+            m_imageTimer, std::chrono::milliseconds(timeToShow));
     }
   }
   else if (m_directoryStatus != LOADING)
     m_image.SetFileName("");
+
+  // Directory completion is not yet notification-driven.
+  if (m_directoryStatus != READY)
+    GUIProcessingObservationScope::ObserveCadence();
 
   if (CServiceBroker::GetWinSystem()->GetGfxContext().SetClipRegion(m_posX, m_posY, m_width, m_height))
   {

@@ -20,6 +20,7 @@
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIFont.h"
 #include "guilib/GUIProcessingObservation.h"
+#include "guilib/GUITexture.h"
 #include "guilib/Texture.h"
 #include "guilib/IDirtyRegionSolver.h"
 #include "guilib/IWindowManagerCallback.h"
@@ -2120,4 +2121,76 @@ TEST(TestGUIProcessingObservation, ManagerCollectsLiveControlsAndDoesNotReuseSki
   const auto expired = manager.Process(101);
   EXPECT_FALSE(expired.earliestDeadline);
   EXPECT_TRUE(expired.requiresCadence);
+}
+
+TEST(TestGUIProcessingObservation, RunningTimersContributeAbsoluteDeadlineAndStoppedTimersDoNot)
+{
+  using namespace std::chrono_literals;
+  using KODI::GUILIB::GUIProcessingObservation;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CStopWatch timer;
+  const auto before = GUIProcessingObservation::Clock::now();
+  timer.StartZero();
+  const auto after = GUIProcessingObservation::Clock::now();
+  const auto deadline = timer.GetRunningDeadline(200ms);
+  ASSERT_TRUE(deadline);
+  EXPECT_GE(*deadline, before + 200ms);
+  EXPECT_LE(*deadline, after + 200ms);
+  {
+    GUIProcessingObservationScope pass;
+    GUIProcessingObservationScope::ObserveTimer(timer, 1000ms);
+    GUIProcessingObservationScope::ObserveTimer(timer, 200ms);
+    GUIProcessingObservationScope::ObserveTimer(timer, 200ms);
+    EXPECT_EQ(deadline, pass.GetObservation().earliestDeadline);
+    EXPECT_FALSE(pass.GetObservation().requiresCadence);
+  }
+  timer.Stop();
+  {
+    GUIProcessingObservationScope pass;
+    GUIProcessingObservationScope::ObserveTimer(timer, 200ms);
+    EXPECT_FALSE(pass.GetObservation().earliestDeadline);
+  }
+}
+
+TEST(TestGUIProcessingObservation, AnimatedTextureReportsCadenceUntilFiniteLoopCompletes)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  class CAnimatedTexture : public CGUITexture
+  {
+  public:
+    explicit CAnimatedTexture(int loops) : CGUITexture(0, 0, 1, 1, CTextureInfo{})
+    {
+      m_texture.m_loops = loops;
+      m_texture.m_textures = {std::make_shared<CImageWakeTestTexture>(),
+                              std::make_shared<CImageWakeTestTexture>()};
+      m_texture.m_delays = {100, 100};
+    }
+    CGUITexture* Clone() const override { return nullptr; }
+    using CGUITexture::UpdateAnimFrame;
+
+  protected:
+    void Begin(KODI::UTILS::COLOR::Color) override {}
+    void Draw(float*, float*, float*, const CRect&, const CRect&, int) override {}
+    void End() override {}
+  };
+
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CAnimatedTexture finite(1);
+  CAnimatedTexture looping(0);
+  for (unsigned int now : {1u, 50u, 101u, 201u, 301u})
+  {
+    {
+      GUIProcessingObservationScope pass;
+      finite.UpdateAnimFrame(now);
+      EXPECT_EQ(now < 101u, pass.GetObservation().requiresCadence);
+      EXPECT_FALSE(pass.GetObservation().earliestDeadline);
+    }
+    {
+      GUIProcessingObservationScope pass;
+      looping.UpdateAnimFrame(now);
+      EXPECT_TRUE(pass.GetObservation().requiresCadence);
+      EXPECT_FALSE(pass.GetObservation().earliestDeadline);
+    }
+  }
 }

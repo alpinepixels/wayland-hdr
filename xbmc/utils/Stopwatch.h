@@ -9,6 +9,7 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 #include <stdint.h>
 
 class CStopWatch
@@ -102,6 +103,15 @@ public:
       elapsed = m_stopTick - m_startTick;
 
     return elapsed.count();
+  }
+
+  //! Absolute deadline for a running timer; stopped timers have no obligation.
+  std::optional<std::chrono::steady_clock::time_point> GetRunningDeadline(
+      std::chrono::milliseconds delay) const
+  {
+    if (!m_isRunning)
+      return std::nullopt;
+    return m_startTick + delay;
   }
 
 private:
