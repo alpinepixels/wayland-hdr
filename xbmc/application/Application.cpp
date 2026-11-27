@@ -1807,12 +1807,7 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
     const float historicalGuiBoundMs = KODI::APPLICATION::SettledGuiWaitBoundMs(
         idleFeedbackBoundMs, cleanWindow, guiActive, displayRefreshHz);
     float settledGuiBoundMs = historicalGuiBoundMs;
-    static const bool deadlinePilotEnabled = []
-    {
-      const char* value = std::getenv("KODI_GUI_DEADLINE_IDLE_PILOT");
-      return value && value[0] == '1' && value[1] == '\0';
-    }();
-    if (deadlinePilotEnabled && ownerObservation && cleanWindow && !guiActive &&
+    if (ownerObservation && cleanWindow && !guiActive &&
         !frameCallbackPending && !idleAwaitingOutput && !idleAwaitingRelease &&
         !idleAwaitingVideoAdmission && !idleAwaitingAdmission)
     {
@@ -1830,15 +1825,9 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                  m_WaitingExternalCalls != 0 ||
                                  (eventServer && eventServer->Running() &&
                                   eventServer->HasPendingInput());
-        static const bool longIdleExperiment = []
-        {
-          const char* value = std::getenv("KODI_GUI_DEADLINE_IDLE_PILOT_MAX_MS");
-          return value && value[0] == '5' && value[1] == '0' && value[2] == '0' &&
-                 value[3] == '\0';
-        }();
-        settledGuiBoundMs = KODI::APPLICATION::SettledGuiPilotWaitBoundMs(
+        settledGuiBoundMs = KODI::APPLICATION::SettledGuiDeadlineWaitBoundMs(
             historicalGuiBoundMs, true, pendingWork, ownerObservation,
-            std::chrono::steady_clock::now(), longIdleExperiment);
+            std::chrono::steady_clock::now());
         if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
           settledGuiBoundMs = std::min(
               settledGuiBoundMs, static_cast<float>(m_guiRefreshTimer.GetTimeLeft().count()));
@@ -2182,7 +2171,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   KODI::UTILS::RenderEligibilityProbe probe;
   static thread_local KODI::UTILS::RenderEligibilityCounters
       osdEligibility{"retained-osd"};
-  // Pilot only: a processed, stable fullscreen video OSD with no pending
+  // A processed, stable fullscreen video OSD with no pending
   // producer work. Do not change modal navigation or direct GL rendering.
   using RetentionPredicate = KODI::UTILS::FlightGuiRetentionPredicate;
   if (probe.Check(guiWillRender, "gui-not-scheduled", RetentionPredicate::GUI_SCHEDULED) &&
@@ -2241,7 +2230,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
          forceGuiReconstruction, nativeVulkanRetention});
   // A qualified settled window may retain its independently completed GUI publication.
   // Keep normal GUI processing, video progression and presentation opportunities.
-  // The existing retention switch also controls this initial GUI-only pilot.
+  // The retention policy also covers qualified GUI-only publications.
   const auto advancedSettings =
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
 

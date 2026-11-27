@@ -113,7 +113,7 @@ public:
   //! (MarkDirty) has not yet been consumed by Render. Removing content (a dialog closing, a window
   //! with nothing to draw replacing another) is reported only through MarkDirty, so callers that
   //! skip clean GUI frames must see it too.
-  // Experimental, owner-thread-only retained OSD scheduling. The dirty latch
+  // Owner-thread-only retained OSD scheduling. The dirty latch
   // survives multiple Process calls while the backend declines admission.
   static bool IsRetainedVideoOsdEnabled();
   bool HasStableVideoOsd() const;

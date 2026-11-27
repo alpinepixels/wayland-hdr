@@ -15634,12 +15634,7 @@ void CRenderManager::PrepareNextRender()
     return;
   }
 
-  static const bool earlySelectionPilot = []
-  {
-    const char* value = std::getenv("KODI_VIDEO_SELECTION_IDLE_PILOT");
-    return value && value[0] == '1' && value[1] == '\0';
-  }();
-  const bool captureEarlySelection = earlySelectionPilot &&
+  const bool captureEarlySelection =
       CServiceBroker::GetWinSystem()->IsFrameLatencyAdjustmentRefreshAnchored();
   EvaluateAndApplySchedulerSnapshot(
       *snapshot, &proposedClockSync,

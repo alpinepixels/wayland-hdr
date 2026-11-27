@@ -54,7 +54,7 @@ inline bool EarlyVideoSelectionGuiEligible(bool guiActive,
 }
 
 //! An early-selection wake is also bounded by currently observed GUI work.
-//! Unknown providers retain a 33 ms experimental maintenance ceiling; active
+//! Unknown providers retain a 33 ms maintenance ceiling; active
 //! or incomplete observations retain the historical bound.
 inline float EarlyVideoSelectionWaitBoundMs(
     float historicalBoundMs,
@@ -131,22 +131,21 @@ inline float SettledGuiWaitBoundMs(float ordinaryBoundMs,
 
   return std::max(ordinaryBoundMs, std::min(1000.0f / refreshHz, MAINTENANCE_BOUND_MS));
 }
-//! Opt-in bounded experiment: the collector reports positive obligations only.
-//! Both ceilings retain polling for skin conditions and other as yet
-//! unqualified producers. Neither certifies deadline completeness.
-inline float SettledGuiPilotWaitBoundMs(
+//! The collector reports positive obligations only. Keep bounded polling for
+//! skin conditions and other unqualified producers; absence of an observed
+//! deadline does not certify deadline completeness.
+inline float SettledGuiDeadlineWaitBoundMs(
     float historicalBoundMs,
     bool eligible,
     bool pendingWork,
     const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
-    bool longIdleExperiment = false)
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
 {
   if (!eligible || pendingWork || !observation || observation->requiresCadence ||
       observation->skippedOrNestedTraversal)
     return historicalBoundMs;
 
-  const float pollBoundMs = longIdleExperiment ? 500.0f : 100.0f;
+  constexpr float pollBoundMs = 500.0f;
   if (!observation->earliestDeadline)
     return pollBoundMs;
 

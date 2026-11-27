@@ -76,6 +76,7 @@
 
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 
 // Dialog includes
 #include "music/dialogs/GUIDialogMusicOSD.h"
@@ -1397,12 +1398,20 @@ void RenderDialogWithOsdDiagnostic(CGUIWindow& window, const char* pass)
 
 bool CGUIWindowManager::IsRetainedVideoOsdEnabled()
 {
-  static const bool enabled = []
+  // Enable retention by default on native Wayland Vulkan. Preserve the explicit
+  // override for comparison flights and the existing opt-in on other backends.
+  static const auto overrideEnabled = []() -> std::optional<bool>
   {
     const char* value = std::getenv("KODI_GUI_RETAIN_CLEAN_OSD");
-    return value && value[0] == '1' && value[1] == '\0';
+    if (!value)
+      return std::nullopt;
+    return value[0] == '1' && value[1] == '\0';
   }();
-  return enabled;
+  if (overrideEnabled)
+    return *overrideEnabled;
+
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  return winSystem && winSystem->GetName() == "wayland-vulkan";
 }
 
 bool CGUIWindowManager::HasUnrenderedGuiChanges() const

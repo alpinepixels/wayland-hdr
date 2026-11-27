@@ -2581,16 +2581,6 @@ namespace
 constexpr int64_t SELECTION_MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
 constexpr int64_t SELECTION_SUBMIT_MARGIN_NS = 2'000'000;
 constexpr int64_t SELECTION_DEFAULT_LATCH_LEAD_NS = 5'000'000;
-
-bool VideoSelectionIdlePilotEnabled() noexcept
-{
-  static const bool enabled = []
-  {
-    const char* value = std::getenv("KODI_VIDEO_SELECTION_IDLE_PILOT");
-    return value && value[0] == '1' && value[1] == '\0';
-  }();
-  return enabled;
-}
 } // namespace
 
 int64_t CWinSystemWaylandVulkan::SelectionSubmitMarginNs(int64_t refreshNs) const noexcept
@@ -2772,7 +2762,7 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
   const auto waitStart = observation ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
   const bool exactProgressEligible =
-      VideoSelectionIdlePilotEnabled() && runtime->IsVideoFrameExpected() &&
+      runtime->IsVideoFrameExpected() &&
       GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
       m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
       m_runtimeController->LatestRequestedGeneration() <= m_runtimeController->AdmittedGeneration() &&
@@ -7005,7 +6995,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // The earlier composition stage has exactly the same GPU-progress dependency.
   // A reserved feedback ID does not turn that dependency into compositor feedback.
   // Preserve all activation/replacement and non-SDR scheduling paths.
-  const bool sdrCompositionInFlight = VideoSelectionIdlePilotEnabled() && steadyStateIdlePass &&
+  const bool sdrCompositionInFlight = steadyStateIdlePass &&
       pqReadiness == PqFrameReadiness::NOT_PQ && videoLayer && steadyStateNormalVideoGuiRuntime() == runtime &&
       runtime->CompositionGraph()->Executor().HasPendingCompletionToken();
   // A missing video publication alone is not a producer-wait certificate.
@@ -7146,14 +7136,13 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // A reserved feedback ID is not an issued request. Only replace the historical
   // wait when the exact current picture was presented, the next selection was
   // accepted as EARLY, and all independently owned GPU work is accounted for.
-  const bool earlySelectionPilot = VideoSelectionIdlePilotEnabled();
   using SelectionQualification = KODI::UTILS::FlightVideoSelectionWaitQualification;
   SelectionQualification selectionQualification = SelectionQualification::NOT_ELIGIBLE_PASS;
   auto selectionDeadlineFailure =
       KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::NONE;
   const bool earlyVideoSelectionIdle = [&]()
   {
-    if (!earlySelectionPilot || !steadyStateIdlePass || rendered || !videoLayer || !frameCallbackReady ||
+    if (!steadyStateIdlePass || rendered || !videoLayer || !frameCallbackReady ||
         latchWindowHeld || sdrOutputInFlight || sdrCompositionInFlight ||
         sdrPresentationAttemptedDuringProgression || !m_renderManager ||
         steadyStateNormalVideoGuiRuntime() != runtime || m_runtimeRecipeUpdatePending ||
@@ -7225,7 +7214,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     selectionQualification = SelectionQualification::QUALIFIED;
     return true;
   }();
-  if (earlySelectionPilot && steadyStateIdlePass && videoLayer && !rendered &&
+  if (steadyStateIdlePass && videoLayer && !rendered &&
       KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
@@ -7320,7 +7309,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // callback gate. Report that exact obligation after servicing Wayland state,
   // without consuming a callback or granting a render permit. The application
   // independently bounds the first wait by its current GUI observation.
-  if (earlySelectionPilot && exactSteadyStateNativeCallback && !rendered && videoLayer &&
+  if (exactSteadyStateNativeCallback && !rendered && videoLayer &&
       disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
       !presentation.retiring && !postTargets.preparing && !postTargets.retiring &&
       postTargets.active && presentation.active &&
