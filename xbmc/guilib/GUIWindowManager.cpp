@@ -1584,7 +1584,7 @@ bool CGUIWindowManager::HasStableVideoOsd() const
 
   // Estuary's ordinary playback OSD includes companion dialogs.
   // Qualify the ordinary playback OSD and built-in Media Information.
-  // Arbitrary skin dialogs and debug overlays remain outside this pilot.
+  // Arbitrary skin dialogs and debug overlays remain outside this retention contract.
   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
   const bool estuary = skin && skin->ID() == "skin.estuary";
   constexpr int ESTUARY_TOP_BAR_OVERLAY = 11109;
@@ -1706,6 +1706,7 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
 
   KODI::GUILIB::GUIProcessingObservationScope processingObservation;
   m_dirtyregions.clear();
+  const bool recordDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   uint64_t inactiveDialogCalls = 0;
   uint64_t inactiveDialogZeroContributionCalls = 0;
   uint64_t inactiveDialogContributingCalls = 0;
@@ -1717,8 +1718,6 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
                                                                bool dialogRunning, size_t before)
   {
     const size_t after = m_dirtyregions.size();
-    if (!KODI::UTILS::FlightRecorderIsEnabled())
-      return;
     const size_t contributionCount = after - before;
     if (isDialog && !dialogRunning)
     {
@@ -1763,9 +1762,9 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
   CGUIWindow* pWindow = GetWindow(GetActiveWindow());
   if (pWindow)
   {
-    const size_t before = m_dirtyregions.size();
+    const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
     pWindow->DoProcess(currentTime, m_dirtyregions);
-    if (KODI::UTILS::FlightRecorderIsEnabled())
+    if (recordDiagnostics)
       recordContribution(pWindow->GetID(), false, false, before);
   }
 
@@ -1790,16 +1789,16 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
     // snapshot: an earlier dialog may open or close another dialog.
     if (window && window->IsDialog() && window->NeedsDialogProcessing())
     {
-      const size_t before = m_dirtyregions.size();
+      const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
       window->DoProcess(currentTime, m_dirtyregions);
       // IsDialogRunning may dispatch into an add-on implementation. Only
       // query it here when the recorder will consume the observation.
-      if (KODI::UTILS::FlightRecorderIsEnabled())
+      if (recordDiagnostics)
         recordContribution(window->GetID(), true, window->IsDialogRunning(), before);
     }
   }
 
-  if (inactiveDialogCalls != 0 && KODI::UTILS::FlightRecorderIsEnabled())
+  if (inactiveDialogCalls != 0 && recordDiagnostics)
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
         static_cast<uint16_t>(inactiveDialogCalls),
@@ -1827,7 +1826,7 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
   if (!m_dirtyregions.empty())
   {
     const bool wasUnrendered = m_unrenderedGuiChanges.exchange(true, std::memory_order_acq_rel);
-    if (!wasUnrendered && KODI::UTILS::FlightRecorderIsEnabled())
+    if (!wasUnrendered && recordDiagnostics)
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
           static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_INVALIDATION_LATCH),

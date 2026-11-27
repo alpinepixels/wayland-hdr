@@ -1077,7 +1077,7 @@ TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
   fullscreen->DoProcess(1, dirtyRegions);
   ASSERT_TRUE(fullscreen->HasProcessed());
 
-  // Do not broaden this pilot to arbitrary empty GUI compositions.
+  // Do not broaden OSD retention to arbitrary empty GUI compositions.
   EXPECT_FALSE(manager.HasStableVideoOsd());
 
   // Existing ordinary OSD admission must remain unchanged.
