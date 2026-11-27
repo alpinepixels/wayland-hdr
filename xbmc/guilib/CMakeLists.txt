@@ -124,6 +124,7 @@ set(HEADERS AspectRatio.h
             GUIMoverControl.h
             GUIMultiImage.h
             GUIPanelContainer.h
+            GUIProcessingObservation.h
             GUIProgressControl.h
             GUIRadioButtonControl.h
             GUIRangesControl.h

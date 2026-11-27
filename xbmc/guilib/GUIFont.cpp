@@ -9,6 +9,7 @@
 #include "GUIFont.h"
 
 #include "GUIFontTTF.h"
+#include "GUIProcessingObservation.h"
 #include "ServiceBroker.h"
 #include "utils/CharsetConverter.h"
 #include "utils/MathUtils.h"
@@ -175,12 +176,19 @@ bool CGUIFont::UpdateScrollInfo(std::span<const character_t> text,
   {
     // The delay does not move text. Its completion can switch the font
     // into scrolling mode; movement begins on a subsequent update.
-    return scrollInfo.AdvanceWait(now ? *now : CScrollInfo::Clock::now()) &&
-           scrollInfo.m_pixelSpeed != 0.0f;
+    const bool completed = scrollInfo.AdvanceWait(now ? *now : CScrollInfo::Clock::now());
+    if (const auto deadline = scrollInfo.GetWaitDeadline())
+      KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*deadline);
+    else if (scrollInfo.m_pixelSpeed != 0.0f && !text.empty())
+      KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
+    return completed && scrollInfo.m_pixelSpeed != 0.0f;
   }
 
   if (text.empty())
     return false;
+
+  if (scrollInfo.m_pixelSpeed != 0.0f)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
 
   CScrollInfo old(scrollInfo);
 

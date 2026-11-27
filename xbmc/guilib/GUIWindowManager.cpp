@@ -1673,7 +1673,7 @@ void CGUIWindowManager::AssignRenderDepth(CGUIWindow* window)
   }
 }
 
-void CGUIWindowManager::Process(unsigned int currentTime)
+KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int currentTime)
 {
   KODI::UTILS::FlightDiagnosticSpan processSpan(
       KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
@@ -1681,6 +1681,7 @@ void CGUIWindowManager::Process(unsigned int currentTime)
   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
+  KODI::GUILIB::GUIProcessingObservationScope processingObservation;
   m_dirtyregions.clear();
   uint64_t inactiveDialogCalls = 0;
   uint64_t inactiveDialogZeroContributionCalls = 0;
@@ -1783,7 +1784,11 @@ void CGUIWindowManager::Process(unsigned int currentTime)
 
   // Processing and reconstruction need not run at the same frequency.
   // Keep the original eager path for anything outside the qualified contract.
-  const bool deferDepth = pWindow == GetWindow(GetActiveWindow()) && CanDeferRenderDepth(pWindow);
+  const bool sameWindow = pWindow == GetWindow(GetActiveWindow());
+  if (!pWindow || !sameWindow)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveSkippedTraversal();
+
+  const bool deferDepth = sameWindow && CanDeferRenderDepth(pWindow);
   if (!deferDepth)
   {
     if (m_renderDepthDeferred)
@@ -1808,6 +1813,7 @@ void CGUIWindowManager::Process(unsigned int currentTime)
     m_tracker.MarkDirtyRegion(itr);
   processSpan.SetFact(2, m_dirtyregions.size());
   processSpan.SetResult(m_dirtyregions.empty() ? 0 : 1);
+  return processingObservation.GetObservation();
 }
 
 void CGUIWindowManager::MarkDirty()

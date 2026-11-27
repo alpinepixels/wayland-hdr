@@ -13,6 +13,7 @@
 #include "GUIControlProfiler.h"
 #include "GUIInfoManager.h"
 #include "GUIMessage.h"
+#include "GUIProcessingObservation.h"
 #include "GUITexture.h"
 #include "GUIWindowManager.h"
 #include "ServiceBroker.h"
@@ -138,6 +139,8 @@ void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyreg
   // If the control has an active animation, mark it as dirty even if culled because the
   // animation might change the alpha at a later time so processing needs to continue
   const bool animated = Animate(currentTime);
+  if (animated)
+    GUIProcessingObservationScope::ObserveCadence();
 
   const bool culled = m_transform.alpha <= 0.01f;
 

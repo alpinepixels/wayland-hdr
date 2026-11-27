@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DirtyRegionTracker.h"
+#include "GUIProcessingObservation.h"
 #include "GUIWindow.h"
 #include "IMsgTargetCallback.h"
 #include "IWindowManagerCallback.h"
@@ -92,7 +93,8 @@ public:
 
   /*! \brief Process active controls allowing them to animate before rendering.
    */
-  void Process(unsigned int currentTime);
+  //! Returns partial positive scheduling observations, never idle-sleep authority.
+  KODI::GUILIB::GUIProcessingObservation Process(unsigned int currentTime);
 
   /*! \brief Mark the screen as dirty, forcing a redraw at the next Render()
    */
