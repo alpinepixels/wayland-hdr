@@ -512,6 +512,7 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
              reason == static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_SCHEDULER_ELIGIBILITY) ||
              reason == static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_WAKE_ATTRIBUTION) ||
              reason == static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_OUTPUT_WAIT) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_VIDEO_SELECTION_WAIT) ||
              reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_DIALOG_AFTER_RENDER_PROPAGATION) ||
              reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_UNRENDERED_CHECK) ||
              reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_INACTIVE_DIALOG_PROCESS_SUMMARY) ||

@@ -431,6 +431,74 @@ TEST_F(VulkanCompletionAuthorityTest, WaitTimeoutIsPendingAndDoesNotChangeToken)
   EXPECT_EQ(completion->Poll(token), VulkanCompletionPollStatus::PENDING);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, ExactProgressAlreadyCompleteDoesNotWaitForNextMarker)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  state.counter = token.timelineValue + 2;
+  VulkanCompletionProgressObservation observation;
+  EXPECT_EQ(completion->WaitForExactProgress(token, 5000, &observation),
+            VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(state.waitCalls, 0);
+  EXPECT_TRUE(observation.counterObserved);
+  EXPECT_FALSE(observation.waitIssued);
+  EXPECT_EQ(observation.counterAtEntry, state.counter);
+  EXPECT_EQ(observation.awaitedCounter, token.timelineValue);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, ExactProgressWaitUsesIssuedMarkerAndPreservesErrors)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  state.waitResult = VK_TIMEOUT;
+  VulkanCompletionProgressObservation observation;
+  EXPECT_EQ(completion->WaitForExactProgress(second, 7000, &observation),
+            VulkanCompletionPollStatus::PENDING);
+  EXPECT_TRUE(observation.counterObserved);
+  EXPECT_TRUE(observation.waitIssued);
+  EXPECT_EQ(observation.awaitedCounter, second.timelineValue);
+  EXPECT_EQ(state.waitedValue, second.timelineValue);
+  EXPECT_EQ(state.waitTimeout, 7000U);
+  EXPECT_EQ(completion->LastAllocatedValue(), second.timelineValue);
+  state.waitResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(completion->WaitForExactProgress(second, 7000, &observation),
+            VulkanCompletionPollStatus::DEVICE_LOST);
+  const int waits = state.waitCalls;
+  state.queryResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+  EXPECT_EQ(completion->WaitForExactProgress(second, 7000, &observation),
+            VulkanCompletionPollStatus::QUERY_FAILED);
+  EXPECT_FALSE(observation.waitIssued);
+  EXPECT_FALSE(observation.counterObserved);
+  EXPECT_EQ(completion->WaitForExactProgress({}, 7000, &observation),
+            VulkanCompletionPollStatus::INVALID_TOKEN);
+  EXPECT_EQ(state.waitCalls, waits);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, ExactProgressWakeIsSingleUseUntilMarkerChanges)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  VulkanExactCompletionWakeState wake;
+  EXPECT_TRUE(wake.ShouldWaitForExact(first));
+  EXPECT_TRUE(wake.ShouldWaitForExact(first)); // A timeout does not consume the wake.
+  wake.MarkCompleted(first);
+  EXPECT_FALSE(wake.ShouldWaitForExact(first));
+  EXPECT_FALSE(wake.ShouldWaitForExact(first));
+  EXPECT_TRUE(wake.ShouldWaitForExact(second));
+  wake.MarkCompleted(second);
+  EXPECT_FALSE(wake.ShouldWaitForExact(second));
+  EXPECT_FALSE(wake.ShouldWaitForExact(std::nullopt));
+  EXPECT_TRUE(wake.ShouldWaitForExact(second));
+}
+
 TEST_F(VulkanCompletionAuthorityTest, WaitForProgressWaitsForTheValueAfterTheCurrentCounter)
 {
   auto completion = Make();

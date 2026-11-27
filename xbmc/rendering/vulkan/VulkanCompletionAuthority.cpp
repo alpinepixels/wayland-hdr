@@ -243,6 +243,35 @@ VulkanCompletionPollStatus VulkanCompletionAuthority::Wait(
   return VulkanCompletionPollStatus::WAIT_FAILED;
 }
 
+VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForExactProgress(
+    const VulkanCompletionToken& token,
+    uint64_t timeoutNanoseconds,
+    VulkanCompletionProgressObservation* observation) const noexcept
+{
+  if (observation)
+    *observation = {};
+
+  uint64_t counter{};
+  const auto status = Poll(token, counter);
+  if (status != VulkanCompletionPollStatus::COMPLETE &&
+      status != VulkanCompletionPollStatus::PENDING)
+    return status;
+
+  if (observation)
+  {
+    observation->counterAtEntry = counter;
+    observation->counterObserved = true;
+    observation->awaitedCounter = token.timelineValue;
+  }
+  if (status == VulkanCompletionPollStatus::COMPLETE)
+    return status;
+
+  if (observation)
+    observation->waitIssued = true;
+  // Completion between Poll and Wait satisfies this same marker immediately.
+  return Wait(token, timeoutNanoseconds);
+}
+
 VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForProgress(
     uint64_t timeoutNanoseconds,
     VulkanCompletionProgressObservation* observation) const noexcept

@@ -143,6 +143,22 @@ enum class FlightGuiPathReason : uint16_t
   GUI_DIALOG_AFTER_RENDER_PROPAGATION = 77,
   GUI_UNRENDERED_CHECK = 78,
   GUI_INACTIVE_DIALOG_PROCESS_SUMMARY = 79,
+  APPLICATION_VIDEO_SELECTION_WAIT = 80,
+};
+
+//! First unqualified boundary of the experimental owner-local video selection wait.
+//! These values are diagnostic only and grant no authority to wait or present.
+enum class FlightVideoSelectionWaitQualification : uint16_t
+{
+  NOT_ELIGIBLE_PASS = 0,
+  COMPOSITOR_WORK_PENDING = 1,
+  NO_EXACT_EARLY_SELECTION = 2,
+  COORDINATOR_OR_FOUNDATION_BUSY = 3,
+  OUTSTANDING_OWNERSHIP = 4,
+  PRODUCER_BUSY = 5,
+  CLOCK_UNQUALIFIED = 6,
+  DEADLINE_UNQUALIFIED = 7,
+  QUALIFIED = 8,
 };
 
 enum class FlightGuiUnrenderedReason : uint8_t

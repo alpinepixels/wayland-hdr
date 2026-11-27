@@ -59,6 +59,26 @@ struct VulkanCompletionToken
   bool operator==(const VulkanCompletionToken&) const = default;
 };
 
+//! Owner-thread wake bookkeeping, not a completion or ownership authority.
+//! An already-completed marker can wake its owner once. If reconciliation
+//! cannot consume it, retain the historical bounded maintenance wait.
+class VulkanExactCompletionWakeState
+{
+public:
+  [[nodiscard]] bool ShouldWaitForExact(
+      const std::optional<VulkanCompletionToken>& pending) noexcept
+  {
+    if (m_completedWake != pending)
+      m_completedWake.reset();
+    return pending.has_value() && !m_completedWake;
+  }
+
+  void MarkCompleted(const VulkanCompletionToken& token) noexcept { m_completedWake = token; }
+
+private:
+  std::optional<VulkanCompletionToken> m_completedWake;
+};
+
 struct VulkanCompletionProgressObservation
 {
   uint64_t counterAtEntry{};
@@ -125,6 +145,12 @@ public:
                                                 uint64_t& observedCounter) const noexcept;
   [[nodiscard]] VulkanCompletionPollStatus Wait(const VulkanCompletionToken& token,
                                                 uint64_t timeoutNanoseconds) const noexcept;
+  //! Wait for an already-issued exact operation. If its marker is complete
+  //! at entry, return immediately; do not wait for a hypothetical later marker.
+  [[nodiscard]] VulkanCompletionPollStatus WaitForExactProgress(
+      const VulkanCompletionToken& token,
+      uint64_t timeoutNanoseconds,
+      VulkanCompletionProgressObservation* observation = nullptr) const noexcept;
   // Blocks until the timeline advances past the value it holds on entry, or the timeout expires.
   // This is a progress wait for an owner that has nothing to do until some accepted GPU work
   // finishes; it proves nothing about any token, so callers must still Poll their own tokens.

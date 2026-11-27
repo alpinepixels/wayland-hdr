@@ -635,6 +635,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_TRUE(coordinator->HasPendingSdrOutputFlight());
   EXPECT_EQ(bundle.CompositionGraph()->Executor().State(), VulkanCompositionFrameStatus::PENDING);
   EXPECT_EQ(bundle.OutputGraph()->Executor().OutputLeaseHandle(), outputA);
+  const auto earliestCompletion = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(earliestCompletion);
+  EXPECT_EQ(*earliestCompletion, bundle.OutputGraph()->Executor().CompletionToken());
+  EXPECT_LT(earliestCompletion->timelineValue,
+            bundle.CompositionGraph()->Executor().PendingCompletionValue());
 
   // Output A must retain its own exact source despite B now being coordinator current.
   state.completedValue = outputACompletion;
@@ -808,6 +813,46 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   const auto b = bundle.OutputGraph()->Publication().Current()->view.handle;
   EXPECT_NE(b, a);
   EXPECT_EQ(bundle.OutputGraph()->Publication().ReaderCount(), 0U);
+  EXPECT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(bundle, state));
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, SdrFrameCompletionObservationTracksIssuedStages)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+  EXPECT_FALSE(bundle.ObservePendingSdrFrameCompletion());
+
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  ASSERT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto composition = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(composition);
+  EXPECT_EQ(composition->timelineValue,
+            bundle.CompositionGraph()->Executor().PendingCompletionValue());
+  EXPECT_EQ(bundle.ObservePendingSdrFrameCompletion(), composition);
+
+  state.completedValue = composition->timelineValue;
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
+  const auto output = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(output);
+  EXPECT_EQ(*output, bundle.OutputGraph()->Executor().CompletionToken());
+  EXPECT_GT(output->timelineValue, composition->timelineValue);
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+
+  CompleteTimeline(state);
+  bundle.ProgressNativeFrameWork();
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(bundle.ObservePendingSdrFrameCompletion());
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
   EXPECT_TRUE(bundle.OutputGraph()->Publication().Retire());
   ASSERT_TRUE(bundle.BeginQuiesce());
   EXPECT_TRUE(DrainBundle(bundle, state));

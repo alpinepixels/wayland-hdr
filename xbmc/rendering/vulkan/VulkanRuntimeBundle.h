@@ -463,6 +463,9 @@ public:
     return IsLocallyQuiescent() && IsSharedFoundationQuiescent();
   }
   [[nodiscard]] VulkanRuntimeOutstandingOwnership ObserveOutstandingOwnership() const noexcept;
+  //! Owner-local scheduling observation of an accepted SDR composition/output operation.
+  //! It never advances either executor or transfers ownership.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingSdrFrameCompletion() const noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
   [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept

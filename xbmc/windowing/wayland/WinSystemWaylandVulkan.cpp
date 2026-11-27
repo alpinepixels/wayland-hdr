@@ -2581,6 +2581,16 @@ namespace
 constexpr int64_t SELECTION_MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
 constexpr int64_t SELECTION_SUBMIT_MARGIN_NS = 2'000'000;
 constexpr int64_t SELECTION_DEFAULT_LATCH_LEAD_NS = 5'000'000;
+
+bool VideoSelectionIdlePilotEnabled() noexcept
+{
+  static const bool enabled = []
+  {
+    const char* value = std::getenv("KODI_VIDEO_SELECTION_IDLE_PILOT");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
 } // namespace
 
 int64_t CWinSystemWaylandVulkan::SelectionSubmitMarginNs(int64_t refreshNs) const noexcept
@@ -2761,8 +2771,24 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
   KODI::RENDERING::VULKAN::VulkanCompletionProgressObservation completionObservation;
   const auto waitStart = observation ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
-  const auto status = completion->WaitForProgress(boundNanoseconds,
-                                                  observation ? &completionObservation : nullptr);
+  const bool exactProgressEligible =
+      VideoSelectionIdlePilotEnabled() && runtime->IsVideoFrameExpected() &&
+      GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
+      m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
+      m_runtimeController->LatestRequestedGeneration() <= m_runtimeController->AdmittedGeneration() &&
+      !m_runtimeController->ActivationPhase() && !m_runtimeController->IsFirstPresentationPending() &&
+      !m_runtimeController->StagedExecutionRuntime() && !m_pqSurfaceActivation.HasTransition();
+  const auto exact = exactProgressEligible ? runtime->ObservePendingSdrFrameCompletion()
+                                           : std::nullopt;
+  const bool exactWake = m_idleExactCompletionWake.ShouldWaitForExact(exact);
+  const auto status = exactWake
+                          ? completion->WaitForExactProgress(
+                                *exact, boundNanoseconds,
+                                observation ? &completionObservation : nullptr)
+                          : completion->WaitForProgress(
+                                boundNanoseconds, observation ? &completionObservation : nullptr);
+  if (exactWake && status == VulkanCompletionPollStatus::COMPLETE)
+    m_idleExactCompletionWake.MarkCompleted(*exact);
   if (observation)
   {
     const auto elapsed = std::chrono::steady_clock::now() - waitStart;
@@ -6976,6 +7002,12 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   const bool sdrOutputInFlight = pqReadiness == PqFrameReadiness::NOT_PQ && runtime &&
                                  runtime->OutputGraph() &&
                                  runtime->OutputGraph()->Executor().HasOutputLease();
+  // The earlier composition stage has exactly the same GPU-progress dependency.
+  // A reserved feedback ID does not turn that dependency into compositor feedback.
+  // Preserve all activation/replacement and non-SDR scheduling paths.
+  const bool sdrCompositionInFlight = VideoSelectionIdlePilotEnabled() && steadyStateIdlePass &&
+      pqReadiness == PqFrameReadiness::NOT_PQ && videoLayer && steadyStateNormalVideoGuiRuntime() == runtime &&
+      runtime->CompositionGraph()->Executor().HasPendingCompletionToken();
   // A missing video publication alone is not a producer-wait certificate.
   // Require an empty scheduler and exclude all independently owned runtime work.
   KODI::UTILS::RenderEligibilityProbe probe;
@@ -7114,28 +7146,33 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // A reserved feedback ID is not an issued request. Only replace the historical
   // wait when the exact current picture was presented, the next selection was
   // accepted as EARLY, and all independently owned GPU work is accounted for.
-  static const bool earlySelectionPilot = []
-  {
-    const char* value = std::getenv("KODI_VIDEO_SELECTION_IDLE_PILOT");
-    return value && value[0] == '1' && value[1] == '\0';
-  }();
+  const bool earlySelectionPilot = VideoSelectionIdlePilotEnabled();
+  using SelectionQualification = KODI::UTILS::FlightVideoSelectionWaitQualification;
+  SelectionQualification selectionQualification = SelectionQualification::NOT_ELIGIBLE_PASS;
   const bool earlyVideoSelectionIdle = [&]()
   {
     if (!earlySelectionPilot || !steadyStateIdlePass || rendered || !videoLayer || !frameCallbackReady ||
-        latchWindowHeld || sdrOutputInFlight || sdrPresentationAttemptedDuringProgression ||
-        !m_renderManager || steadyStateNormalVideoGuiRuntime() != runtime ||
-        m_runtimeRecipeUpdatePending || presentation.preparing || presentation.retiring ||
-        presentationFeedbackId == 0 || OutstandingNativePresentationFeedbackCount() != 0 ||
-        HasFrameCallbackTraceRequest() ||
+        latchWindowHeld || sdrOutputInFlight || sdrCompositionInFlight ||
+        sdrPresentationAttemptedDuringProgression || !m_renderManager ||
+        steadyStateNormalVideoGuiRuntime() != runtime || m_runtimeRecipeUpdatePending ||
+        presentation.preparing || presentation.retiring ||
         (m_latchWindowTarget && !m_latchWindowTarget->submitted))
       return false;
 
+    // Only an issued request is a feedback obligation. The reservation's
+    // presence or absence is irrelevant to the early-selection certificate.
+    selectionQualification = SelectionQualification::COMPOSITOR_WORK_PENDING;
+    if (OutstandingNativePresentationFeedbackCount() != 0 || HasFrameCallbackTraceRequest())
+      return false;
+
+    selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
     const auto source = runtime->PresentedVideoSourceIdentity();
     if (!source)
       return false;
     const auto timing = m_renderManager->ConsumeEarlyVideoSelectionWindow(*source);
     if (!timing)
       return false;
+    selectionQualification = SelectionQualification::COORDINATOR_OR_FOUNDATION_BUSY;
     const auto* coordinator = runtime->FrameCoordinator();
     const auto* lifecycle = runtime->WaylandTarget()
                                 ? runtime->WaylandTarget()->Target().Lifecycle() : nullptr;
@@ -7147,11 +7184,13 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         !runtime->IsSharedFoundationQuiescent())
       return false;
 
+    selectionQualification = SelectionQualification::OUTSTANDING_OWNERSHIP;
     const auto ownership = runtime->ObserveOutstandingOwnership();
     if (ownership.composition || ownership.output || ownership.video ||
         (ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()) ||
         (ownership.gui && !runtime->GuiGraph()->ObserveRetainableCurrentContent()))
       return false;
+    selectionQualification = SelectionQualification::PRODUCER_BUSY;
     const auto producer = runtime->VideoGraph()->ObserveProducerState();
     if (producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED ||
         !producer.facts || producer.facts->pendingWorkTicket ||
@@ -7161,6 +7200,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         producer.facts->outstandingPreparationResource)
       return false;
 
+    selectionQualification = SelectionQualification::CLOCK_UNQUALIFIED;
     const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
     const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
     const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
@@ -7170,6 +7210,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         clock_gettime(clockId, &now) != 0)
       return false;
     const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+    selectionQualification = SelectionQualification::DEADLINE_UNQUALIFIED;
     const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
         {presentedNs, refreshNs}, nowNs,
         m_selectedTargetVblankNs.load(std::memory_order_relaxed),
@@ -7178,14 +7219,25 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     if (!delay)
       return false;
     m_idleVideoSelectionDeadline = monotonicBeforeSample + std::chrono::nanoseconds(*delay);
+    selectionQualification = SelectionQualification::QUALIFIED;
     return true;
   }();
+  if (earlySelectionPilot && steadyStateIdlePass && videoLayer && !rendered &&
+      KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(selectionQualification),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_VIDEO_SELECTION_WAIT),
+        {KODI::UTILS::CurrentFlightApplicationIteration(), presentOpportunityIdentity,
+         presentationFeedbackId, OutstandingNativePresentationFeedbackCount(),
+         static_cast<uint64_t>(sdrCompositionInFlight), static_cast<uint64_t>(sdrOutputInFlight),
+         earlyVideoSelectionIdle ? IdleVideoSelectionDelayNs() : 0});
 
   // The first candidate's retry waits for its GPU output, the same event as an output wait.
   m_idlePresentRender = retryFirstCandidateAfterFrameCallback ? IdlePresentWait::OUTPUT
                         : !steadyStateIdlePass ? IdlePresentWait::NONE
                         : latchWindowHeld    ? IdlePresentWait::PRESENTATION_RELEASE
-                        : sdrOutputInFlight  ? IdlePresentWait::OUTPUT
+                        : (sdrOutputInFlight || sdrCompositionInFlight) ? IdlePresentWait::OUTPUT
                         : videoAdmissionIdle ? IdlePresentWait::VIDEO_ADMISSION
                         : settledOrdinaryGui ? IdlePresentWait::SETTLED_GUI
                         : earlyVideoSelectionIdle ? IdlePresentWait::VIDEO_SELECTION

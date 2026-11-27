@@ -642,6 +642,32 @@ VulkanRuntimeOutstandingOwnership VulkanRuntimeBundle::ObserveOutstandingOwnersh
   return ownership;
 }
 
+std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObservePendingSdrFrameCompletion()
+    const noexcept
+{
+  if (!IsActive() || !m_nativeReady || PqOutputContract() || !m_native.composition ||
+      !m_native.output)
+    return std::nullopt;
+
+  const auto composition = m_native.composition->Executor().PendingCompletionToken();
+  const auto& outputExecutor = m_native.output->Executor();
+  const auto output = outputExecutor.State() == VulkanSdrOutputExecutorStatus::PENDING &&
+                              outputExecutor.HasOutputLease() &&
+                              outputExecutor.CompletionToken().IsValid()
+                          ? std::optional{outputExecutor.CompletionToken()}
+                          : std::nullopt;
+  if (!composition)
+    return output;
+  if (!output)
+    return composition;
+  // Both operations are independently owned. Service the earlier marker on
+  // their shared timeline rather than delaying it until the later one completes.
+  if (composition->executionContext != output->executionContext ||
+      composition->queue != output->queue || composition->semaphore != output->semaphore)
+    return std::nullopt;
+  return composition->timelineValue <= output->timelineValue ? composition : output;
+}
+
 bool VulkanRuntimeBundle::ReleaseRetainedGuiContentAfterPresentedSuccessor() noexcept
 {
   if (m_state != VulkanRuntimeState::QUIESCENT || !m_localQuiescenceCertificate ||

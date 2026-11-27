@@ -4,6 +4,7 @@
 #include "cores/VideoPlayer/PresentationTargetUseCorrelation.h"
 
 #include "rendering/vulkan/CRenderSystemVulkan.h"
+#include "rendering/vulkan/VulkanCompletionAuthority.h"
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
 #include "rendering/vulkan/VulkanPqSurfaceActivation.h"
@@ -642,6 +643,7 @@ private:
   //! With IdlePresentWait::PRESENTATION_RELEASE: time from the end of that pass to the release.
   uint64_t m_idlePresentReleaseDelayNs{0};
   std::chrono::steady_clock::time_point m_idleVideoSelectionDeadline{};
+  KODI::RENDERING::VULKAN::VulkanExactCompletionWakeState m_idleExactCompletionWake;
   //! Whether the owner's latest pass is waiting for presentation feedback before it may submit
   //! again. The true transition and inbox recheck share the callback's inbox mutex;
   //! false transitions need no inbox inspection. Read by the Wayland event thread to

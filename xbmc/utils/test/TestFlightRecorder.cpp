@@ -252,6 +252,9 @@ TEST(TestFlightRecorder, GuiCausalityProfileKeepsOnlyAssignedInstrumentation)
       static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_OUTPUT_WAIT)));
   EXPECT_TRUE(FlightRecorderProfileAllows(
       profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_VIDEO_SELECTION_WAIT)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
       static_cast<uint16_t>(FlightGuiPathReason::GUI_DIALOG_AFTER_RENDER_PROPAGATION)));
   EXPECT_TRUE(FlightRecorderProfileAllows(
       profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
