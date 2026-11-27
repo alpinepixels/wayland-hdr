@@ -16,6 +16,7 @@
 #include "utils/FlightRecorder.h"
 
 #include <atomic>
+#include <chrono>
 #include <array>
 #include <deque>
 #include <functional>
@@ -160,6 +161,7 @@ public:
   {
     return m_idlePresentReleaseDelayNs;
   }
+  [[nodiscard]] uint64_t IdleVideoSelectionDelayNs() const noexcept override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds,
       IdlePresentProgressObservation* observation = nullptr) noexcept override;
@@ -639,6 +641,7 @@ private:
   IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
   //! With IdlePresentWait::PRESENTATION_RELEASE: time from the end of that pass to the release.
   uint64_t m_idlePresentReleaseDelayNs{0};
+  std::chrono::steady_clock::time_point m_idleVideoSelectionDeadline{};
   //! Whether the owner's latest pass is waiting for presentation feedback before it may submit
   //! again. The true transition and inbox recheck share the callback's inbox mutex;
   //! false transitions need no inbox inspection. Read by the Wayland event thread to

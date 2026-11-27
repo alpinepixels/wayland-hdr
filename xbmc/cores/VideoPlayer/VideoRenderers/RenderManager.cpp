@@ -6546,6 +6546,40 @@ bool CRenderManager::CanWaitForVideoProducer() const
   return eligible;
 }
 
+std::optional<CRenderManager::EarlyVideoSelectionWindow>
+CRenderManager::ConsumeEarlyVideoSelectionWindow(const VideoPictureIdentity& presentedSource)
+{
+  const auto observed = m_earlyVideoSelection;
+  m_earlyVideoSelection.reset();
+  if (!observed)
+    return std::nullopt;
+
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer || !m_showVideo ||
+      !m_acceptingPresentations || m_ownershipInvariantFailed ||
+      m_admissionClosurePendingRevocation || m_forceNext || m_clockSync.m_enabled ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      m_schedulerLifecycleGeneration != observed->lifecycleGeneration ||
+      m_presentstep != PRESENT_READY || m_queued.empty() ||
+      m_queued.front() != observed->next || m_current != observed->current ||
+      m_past.HasGeneration() || CountSlots(RenderSlotState::RETIRING) != 0 ||
+      CountSlots(RenderSlotState::SUBMITTING) != 0)
+    return std::nullopt;
+
+  const auto current = GetCurrentPresentation();
+  if (current.identity != presentedSource || current.handle != observed->current ||
+      current.presentMethod != PRESENT_METHOD_SINGLE)
+    return std::nullopt;
+
+  const auto clock = m_dvdClock.GetTimingSnapshot();
+  if (clock.timelineGeneration != observed->timelineGeneration ||
+      clock.playbackStateGeneration != observed->playbackGeneration ||
+      GetPlaybackModeLocked(clock) != KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD)
+    return std::nullopt;
+  return observed->timing;
+}
+
 bool CRenderManager::IsConfigured() const
 {
   std::unique_lock lock(m_statelock);
@@ -6584,6 +6618,7 @@ bool CRenderManager::IsPresenting()
 
 void CRenderManager::FrameMove()
 {
+  m_earlyVideoSelection.reset();
   const uint64_t frameMoveStartNs = KODI::UTILS::FlightRecorderIsEnabled()
                                         ? KODI::UTILS::FlightRecorderMonotonicNowNs()
                                         : 0;
@@ -15272,7 +15307,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 
 CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySchedulerSnapshot(
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
-    const CClockSync* proposedClockSync)
+    const CClockSync* proposedClockSync,
+    std::optional<double> unadjustedRenderPts)
 {
   const KODI::VIDEO::PresentationDecision decision = KODI::VIDEO::EvaluatePresentation(snapshot);
   if (!snapshot.queue.empty())
@@ -15310,6 +15346,30 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
   ++m_schedulerEvaluationCount;
   const SchedulerApplicationResult result =
       ApplySchedulerDecision(snapshot, decision, proposedClockSync);
+  // A deadline may be derived only from an accepted, ordinary EARLY decision.
+  // Use the selection time before cadence hold, and reserve its full possible
+  // positive offset when converting this observation to the compositor grid.
+  if (unadjustedRenderPts && proposedClockSync && !proposedClockSync->m_enabled &&
+      result == SchedulerApplicationResult::NO_ACTION &&
+      snapshot.lifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
+      snapshot.playback.mode == KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD &&
+      !snapshot.timing.HasDiscontinuity() && !snapshot.timing.IsRecovering() &&
+      decision.type == KODI::VIDEO::PresentationDecisionType::WAIT &&
+      decision.reason == KODI::VIDEO::PresentationDecisionReason::EARLY &&
+      decision.selected && snapshot.current &&
+      decision.selected->method == KODI::VIDEO::PresentationMethod::SINGLE &&
+      snapshot.current->method == KODI::VIDEO::PresentationMethod::SINGLE &&
+      !snapshot.resources.RetirementPending())
+  {
+    const double period = snapshot.timing.FrameDuration();
+    const double gap = decision.selected->pts - *unadjustedRenderPts -
+                       KODI::VIDEO::PresentationLatenessPolicy::NEAR_DUE_FRAME_WINDOW * period;
+    if (std::isfinite(gap) && gap > 0.0 && std::isfinite(period) && period > 0.0)
+      m_earlyVideoSelection = EarlyVideoSelectionObservation{
+          {gap, period}, snapshot.current->handle, decision.selected->handle,
+          snapshot.observedLifecycleGeneration, snapshot.timing.TimelineGeneration(),
+          snapshot.timing.PlaybackStateGeneration()};
+  }
   // Keep the normal frame path free of diagnostic formatting. Failures retain
   // a complete, read-only snapshot without becoming timing input.
   if (result != SchedulerApplicationResult::APPLIED &&
@@ -15452,6 +15512,7 @@ void CRenderManager::PrepareNextRender()
       pauseFreezesPresentationTime ? 0.0 : m_displayLatency;
 
   double renderPts = clock.mediaTime + effectiveDisplayLatency;
+  const double unadjustedRenderPts = renderPts;
   CClockSync proposedClockSync = m_clockSync;
   KODI::VIDEO::ClockCorrectionRequest correction;
   if (proposedClockSync.m_enabled)
@@ -15569,7 +15630,16 @@ void CRenderManager::PrepareNextRender()
     return;
   }
 
-  EvaluateAndApplySchedulerSnapshot(*snapshot, &proposedClockSync);
+  static const bool earlySelectionPilot = []
+  {
+    const char* value = std::getenv("KODI_VIDEO_SELECTION_IDLE_PILOT");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  const bool captureEarlySelection = earlySelectionPilot &&
+      CServiceBroker::GetWinSystem()->IsFrameLatencyAdjustmentRefreshAnchored();
+  EvaluateAndApplySchedulerSnapshot(
+      *snapshot, &proposedClockSync,
+      captureEarlySelection ? std::optional<double>{unadjustedRenderPts} : std::nullopt);
 }
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {

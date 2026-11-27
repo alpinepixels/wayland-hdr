@@ -2621,6 +2621,15 @@ std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() cons
   return static_cast<uint64_t>(*stepNs - nowNs);
 }
 
+uint64_t CWinSystemWaylandVulkan::IdleVideoSelectionDelayNs() const noexcept
+{
+  const auto remaining = m_idleVideoSelectionDeadline - std::chrono::steady_clock::now();
+  return remaining > std::chrono::steady_clock::duration::zero()
+             ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         remaining).count())
+             : 0;
+}
+
 float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
 {
   // The render manager selects frames against media time plus display latency minus this
@@ -7102,6 +7111,76 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
            producerWorkIdentity.targetGeneration});
   }
 
+  // A reserved feedback ID is not an issued request. Only replace the historical
+  // wait when the exact current picture was presented, the next selection was
+  // accepted as EARLY, and all independently owned GPU work is accounted for.
+  static const bool earlySelectionPilot = []
+  {
+    const char* value = std::getenv("KODI_VIDEO_SELECTION_IDLE_PILOT");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  const bool earlyVideoSelectionIdle = [&]()
+  {
+    if (!earlySelectionPilot || !steadyStateIdlePass || rendered || !videoLayer || !frameCallbackReady ||
+        latchWindowHeld || sdrOutputInFlight || sdrPresentationAttemptedDuringProgression ||
+        !m_renderManager || steadyStateNormalVideoGuiRuntime() != runtime ||
+        m_runtimeRecipeUpdatePending || presentation.preparing || presentation.retiring ||
+        presentationFeedbackId == 0 || OutstandingNativePresentationFeedbackCount() != 0 ||
+        HasFrameCallbackTraceRequest() ||
+        (m_latchWindowTarget && !m_latchWindowTarget->submitted))
+      return false;
+
+    const auto source = runtime->PresentedVideoSourceIdentity();
+    if (!source)
+      return false;
+    const auto timing = m_renderManager->ConsumeEarlyVideoSelectionWindow(*source);
+    if (!timing)
+      return false;
+    const auto* coordinator = runtime->FrameCoordinator();
+    const auto* lifecycle = runtime->WaylandTarget()
+                                ? runtime->WaylandTarget()->Target().Lifecycle() : nullptr;
+    if (!coordinator || !lifecycle || !runtime->PresentationGraph() ||
+        coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+        coordinator->HasQueuedVideoGuiTransaction() || coordinator->HasPendingSdrOutputFlight() ||
+        coordinator->HasPendingVideoGraphAttachment() ||
+        runtime->PresentationGraph()->Coordinator().IsPending() ||
+        !runtime->IsSharedFoundationQuiescent())
+      return false;
+
+    const auto ownership = runtime->ObserveOutstandingOwnership();
+    if (ownership.composition || ownership.output || ownership.video ||
+        (ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()) ||
+        (ownership.gui && !runtime->GuiGraph()->ObserveRetainableCurrentContent()))
+      return false;
+    const auto producer = runtime->VideoGraph()->ObserveProducerState();
+    if (producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED ||
+        !producer.facts || producer.facts->pendingWorkTicket ||
+        producer.facts->preparedCandidateTicket || producer.facts->preparedRead ||
+        producer.facts->producerTransactionActive || producer.facts->pendingSubmission ||
+        producer.facts->pendingBobOperation || producer.facts->outstandingReadOwnership ||
+        producer.facts->outstandingPreparationResource)
+      return false;
+
+    const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
+    const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
+    const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+    const auto monotonicBeforeSample = std::chrono::steady_clock::now();
+    timespec now{};
+    if (!m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) || refreshNs <= 0 ||
+        clock_gettime(clockId, &now) != 0)
+      return false;
+    const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+    const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
+        {presentedNs, refreshNs}, nowNs,
+        m_selectedTargetVblankNs.load(std::memory_order_relaxed),
+        SelectionLatchLeadNs(refreshNs), SelectionSubmitMarginNs(refreshNs),
+        SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing->distanceToNearDueUs, timing->displayPeriodUs);
+    if (!delay)
+      return false;
+    m_idleVideoSelectionDeadline = monotonicBeforeSample + std::chrono::nanoseconds(*delay);
+    return true;
+  }();
+
   // The first candidate's retry waits for its GPU output, the same event as an output wait.
   m_idlePresentRender = retryFirstCandidateAfterFrameCallback ? IdlePresentWait::OUTPUT
                         : !steadyStateIdlePass ? IdlePresentWait::NONE
@@ -7109,6 +7188,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                         : sdrOutputInFlight  ? IdlePresentWait::OUTPUT
                         : videoAdmissionIdle ? IdlePresentWait::VIDEO_ADMISSION
                         : settledOrdinaryGui ? IdlePresentWait::SETTLED_GUI
+                        : earlyVideoSelectionIdle ? IdlePresentWait::VIDEO_SELECTION
                         : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
                                                       : IdlePresentWait::OUTPUT;
   m_idlePresentReleaseDelayNs =
@@ -7120,7 +7200,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       runtime->FrameCoordinator()->GuiPresentationDemand().CurrentState() ==
           VulkanGuiPresentationDemand::State::AWAITING_FEEDBACK;
   SetOwnerAwaitingPresentationFeedback(
-      m_idlePresentRender == IdlePresentWait::PRESENTATION_FEEDBACK || ordinaryGuiFeedbackPending);
+      m_idlePresentRender == IdlePresentWait::PRESENTATION_FEEDBACK ||
+      m_idlePresentRender == IdlePresentWait::VIDEO_SELECTION || ordinaryGuiFeedbackPending);
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.

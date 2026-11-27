@@ -288,6 +288,7 @@ private:
     AWAITING_RENDER_ADMISSION,
     AWAITING_VIDEO_ADMISSION,
     AWAITING_SETTLED_GUI,
+    AWAITING_VIDEO_SELECTION,
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();
@@ -304,6 +305,7 @@ private:
     bool idleAwaitingVideoAdmission{false};
     bool retainedGuiFeedback{false};
     bool settledGui{false};
+    bool idleAwaitingVideoSelection{false};
   };
   //! Idle-wait counters reported by the owner loop's periodic summary.
   struct RenderPassIdleCounters
@@ -319,6 +321,8 @@ private:
     uint64_t idleAdmissionWaits{0};
     uint64_t idleVideoAdmissionWaits{0};
     uint64_t idleVideoAdmissionWaitsNotified{0};
+    uint64_t idleVideoSelectionWaits{0};
+    uint64_t idleVideoSelectionWaitsNotified{0};
   };
   [[nodiscard]] static RenderPassOpportunity ClassifyRenderPass(RenderIterationResult result);
   //! The single owner of the wait after a render pass: GPU progress for a held output, then the

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -166,6 +167,55 @@ inline std::optional<int64_t> ComputeNextLatchTargetStepNs(const PresentedVblank
   if (!target)
     return std::nullopt;
   return *target - std::max<int64_t>(submitMarginNs, 0) - std::max<int64_t>(requiredLeadNs, 0) + 1;
+}
+
+//! A bounded wake at the first grid step that could make a verified EARLY
+//! picture eligible. The caller supplies the raw (pre-cadence-hold) distance
+//! to the near-due boundary in DVD clock microseconds. A stale anchor or
+//! mismatched refresh period cannot qualify. This never selects a picture.
+inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
+    const PresentedVblankSample& sample,
+    int64_t nowNs,
+    int64_t observedTargetNs,
+    int64_t leadNs,
+    int64_t marginNs,
+    int64_t maximumSampleAgeNs,
+    double distanceToNearDueUs,
+    double observedPeriodUs)
+{
+  constexpr int64_t MAXIMUM_WAIT_NS = 33'000'000;
+  constexpr double CLOCK_GUARD_NS = 1'000'000.0;
+  if (sample.presentedNs <= 0 || nowNs < sample.presentedNs ||
+      sample.refreshNs <= 0 || sample.refreshNs > MAXIMUM_WAIT_NS ||
+      !std::isfinite(distanceToNearDueUs) || !std::isfinite(observedPeriodUs) ||
+      observedPeriodUs <= 0.0 || distanceToNearDueUs <= 0.0)
+    return std::nullopt;
+  const double periodNs = observedPeriodUs * 1000.0;
+  if (std::abs(periodNs - sample.refreshNs) > sample.refreshNs * 0.01)
+    return std::nullopt;
+  const auto target = ComputeLatchTargetedVblankNs(sample, nowNs, leadNs, marginNs,
+                                                     maximumSampleAgeNs);
+  if (!target || *target != observedTargetNs)
+    return std::nullopt;
+  const auto step = ComputeNextLatchTargetStepNs(sample, nowNs, leadNs, marginNs,
+                                                   maximumSampleAgeNs);
+  if (!step || *step <= nowNs)
+    return std::nullopt;
+  // HoldCadencePhase can add at most half a period (two quarter-period margins).
+  // Wake one step earlier in the uncertain boundary region, never later.
+  const double safeDistance = std::min(
+      distanceToNearDueUs * 1000.0 -
+          0.5 * std::max(periodNs, static_cast<double>(sample.refreshNs)) - CLOCK_GUARD_NS,
+      static_cast<double>(MAXIMUM_WAIT_NS + sample.refreshNs));
+  if (safeDistance < sample.refreshNs)
+    return std::nullopt;
+  const auto skippedSteps = static_cast<int64_t>(safeDistance / sample.refreshNs);
+  const int64_t delay = *step - nowNs + skippedSteps * sample.refreshNs;
+  const int64_t freshness = maximumSampleAgeNs - (nowNs - sample.presentedNs);
+  const int64_t bounded = std::min({delay, MAXIMUM_WAIT_NS, freshness});
+  if (bounded <= sample.refreshNs)
+    return std::nullopt;
+  return static_cast<uint64_t>(bounded);
 }
 
 //! Learns how long before a vblank a presentation must be submitted to be shown on it.

@@ -2770,6 +2770,18 @@ public:
     return static_cast<int>(manager.EvaluateAndApplySchedulerSnapshot(snapshot));
   }
 
+  static int ObserveEarlySelection(CRenderManager& manager,
+                                   const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot)
+  {
+    manager.m_earlyVideoSelection.reset();
+    manager.m_presentstep = CRenderManager::PRESENT_READY;
+    manager.m_showVideo.store(true);
+    CRenderManager::CClockSync proposal = manager.m_clockSync;
+    proposal.m_enabled = false;
+    return static_cast<int>(manager.EvaluateAndApplySchedulerSnapshot(
+        snapshot, &proposal, snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency()));
+  }
+
   static uint64_t SchedulerEvaluationCount(const CRenderManager& manager)
   {
     return manager.m_schedulerEvaluationCount;
@@ -18140,6 +18152,49 @@ TEST(TestRenderManagerSchedulerBoundary, PrepareEvaluatesExactlyOnce)
   EXPECT_EQ(CTestRenderManagerFlushAccess::EvaluateAndApplySchedulerSnapshot(manager, *snapshot),
             CTestRenderManagerFlushAccess::Applied());
   EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), 1U);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAndSingleUse)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, nullptr);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const double now = clock.GetTimingSnapshot().mediaTime;
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 201, now - 10'000.0);
+  const auto next = CTestRenderManagerFlushAccess::MakeFrame(2, 202, now + 1'000'000.0);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  CTestRenderManagerFlushAccess::SetQueued(manager, next);
+  const auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager, 6944.0);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(KODI::VIDEO::EvaluatePresentation(*snapshot).reason,
+            KODI::VIDEO::PresentationDecisionReason::EARLY);
+  ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
+            CTestRenderManagerFlushAccess::NoAction());
+  const auto observation = manager.ConsumeEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  EXPECT_GT(observation->distanceToNearDueUs, 0.0);
+  EXPECT_DOUBLE_EQ(observation->displayPeriodUs, 6944.0);
+  EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
+
+  ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
+            CTestRenderManagerFlushAccess::NoAction());
+  EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(next.identity));
+  EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
+
+  ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
+            CTestRenderManagerFlushAccess::NoAction());
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
 }
 
 TEST(TestRenderManagerSchedulerBoundary, StructuredDiagnosticIsCompleteAndReadOnly)

@@ -14,6 +14,27 @@
 
 namespace KODI::APPLICATION
 {
+//! An early-selection wake is also bounded by currently observed GUI work.
+//! Unknown providers retain a 33 ms experimental maintenance ceiling; active
+//! or incomplete observations retain the historical bound.
+inline float EarlyVideoSelectionWaitBoundMs(
+    float historicalBoundMs,
+    uint64_t selectionDelayNs,
+    bool eligible,
+    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
+{
+  float remainingMs = static_cast<float>(selectionDelayNs) / 1'000'000.0f;
+  if (!eligible || !observation || observation->requiresCadence ||
+      observation->skippedOrNestedTraversal)
+    return std::min(historicalBoundMs, remainingMs);
+  remainingMs = std::min(remainingMs, 33.0f);
+  if (observation->earliestDeadline)
+    remainingMs = std::min(remainingMs, std::max(0.0f,
+        std::chrono::duration<float, std::milli>(*observation->earliestDeadline - now).count()));
+  return remainingMs;
+}
+
 //! Scheduling bound only; does not grant rendering or presentation authority.
 inline float RetainedGuiFeedbackWaitBoundMs(float ordinaryBoundMs,
                                             float refreshHz,

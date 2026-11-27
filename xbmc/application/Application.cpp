@@ -1605,7 +1605,9 @@ CApplication::RenderPassOpportunity CApplication::ClassifyRenderPass(RenderItera
   pass.retainedGuiFeedback =
       result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI;
   pass.settledGui = result == RenderIterationResult::AWAITING_SETTLED_GUI;
-  pass.idlePresentPass = pass.settledGui || pass.idleAwaitingOutput || pass.idleAwaitingRelease ||
+  pass.idleAwaitingVideoSelection = result == RenderIterationResult::AWAITING_VIDEO_SELECTION;
+  pass.idlePresentPass = pass.settledGui || pass.idleAwaitingVideoSelection ||
+                         pass.idleAwaitingOutput || pass.idleAwaitingRelease ||
                          pass.idleAwaitingVideoAdmission || pass.retainedGuiFeedback ||
                          result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
   if (pass.frameCallbackPending)
@@ -1819,6 +1821,26 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
               settledGuiBoundMs, static_cast<float>(m_guiRefreshTimer.GetTimeLeft().count()));
       }
     }
+    float videoSelectionBoundMs = feedbackBoundMs;
+    if (pass.idleAwaitingVideoSelection)
+    {
+      const auto appPlayer = GetComponent<CApplicationPlayer>();
+      const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+      auto* const eventServer = CEventServer::GetInstance();
+      const bool eligible = !guiActive && ownerObservation && skin && skin->ID() == "skin.estuary" &&
+          m_lastProcessedActiveWindow == WINDOW_FULLSCREEN_VIDEO &&
+          windowManager.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
+          !windowManager.HasVisibleModalDialog() && !windowManager.HasUnrenderedGuiChanges() &&
+          !windowManager.IsWindowActive(WINDOW_DIALOG_VIDEO_OSD, false) &&
+          !windowManager.IsWindowActive(WINDOW_DIALOG_PLAYER_PROCESS_INFO, false) &&
+          appPlayer->IsPlayingVideo() && !appPlayer->IsPausedPlayback() && !appPlayer->IsInMenu() &&
+          !appPlayer->GetSubtitleVisible() && !m_pInertialScrollingHandler->IsScrolling() &&
+          !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0 &&
+          !(eventServer && eventServer->Running() && eventServer->HasPendingInput());
+      videoSelectionBoundMs = KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs(
+          feedbackBoundMs, CServiceBroker::GetWinSystem()->IdleVideoSelectionDelayNs(),
+          eligible, ownerObservation, std::chrono::steady_clock::now());
+    }
     const float remainingMs =
         frameCallbackPending
             ? deadlineMs
@@ -1828,7 +1850,9 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                        ? std::min(idleFeedbackBoundMs,
                                                   IDLE_OUTPUT_PROGRESS_BOUND_NS /
                                                       1'000'000.0f)
-                                       : pass.settledGui ? settledGuiBoundMs : feedbackBoundMs);
+                                       : pass.settledGui ? settledGuiBoundMs
+                                       : pass.idleAwaitingVideoSelection ? videoSelectionBoundMs
+                                                                        : feedbackBoundMs);
     const uint64_t waitStartNs =
         KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     if (waitStartNs != 0)
@@ -1840,7 +1864,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
            static_cast<uint64_t>(m_bStop), 1,
            appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
            pendingFrameCallbackIdentity});
-    const bool extendedGuiWait = pass.settledGui && remainingMs > historicalGuiBoundMs;
+    const bool extendedGuiWait = (pass.settledGui && remainingMs > historicalGuiBoundMs) ||
+        (pass.idleAwaitingVideoSelection && remainingMs > feedbackBoundMs);
     const auto extendedWaitStart = extendedGuiWait ? std::chrono::steady_clock::now()
                                                     : std::chrono::steady_clock::time_point{};
     const auto wakeResult = admittingScriptThreads(
@@ -1867,6 +1892,12 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         if (workNotified)
           ++counters.idleVideoAdmissionWaitsNotified;
       }
+      else if (pass.idleAwaitingVideoSelection)
+      {
+        ++counters.idleVideoSelectionWaits;
+        if (workNotified)
+          ++counters.idleVideoSelectionWaitsNotified;
+      }
       else if (!pass.settledGui)
       {
         ++counters.idleFeedbackWaits;
@@ -1884,7 +1915,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                  (static_cast<uint64_t>(idleAwaitingOutput) << 1) |
                                  (static_cast<uint64_t>(idleAwaitingRelease) << 2) |
                                  (static_cast<uint64_t>(frameCallbackPending) << 3) |
-                                 (static_cast<uint64_t>(idlePresentPass) << 4);
+                                 (static_cast<uint64_t>(idlePresentPass) << 4) |
+                                 (static_cast<uint64_t>(pass.idleAwaitingVideoSelection) << 5);
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::GUI_APPLICATION,
           KODI::UTILS::FlightEvent::STATE, static_cast<uint16_t>(workNotified),
@@ -2329,6 +2361,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       return RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
     case IdlePresentWait::SETTLED_GUI:
       return RenderIterationResult::AWAITING_SETTLED_GUI;
+    case IdlePresentWait::VIDEO_SELECTION:
+      return RenderIterationResult::AWAITING_VIDEO_SELECTION;
     case IdlePresentWait::NONE:
       break;
   }
@@ -3236,6 +3270,7 @@ int CApplication::Run()
           case RenderIterationResult::AWAITING_RENDER_ADMISSION:
           case RenderIterationResult::AWAITING_VIDEO_ADMISSION:
           case RenderIterationResult::AWAITING_SETTLED_GUI:
+          case RenderIterationResult::AWAITING_VIDEO_SELECTION:
             idlePassNs.Add(passNs);
             break;
           case RenderIterationResult::FRAME_CALLBACK_PENDING:
@@ -3272,7 +3307,8 @@ int CApplication::Run()
                   "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
                   "feedbackEndedByBound={} feedbackBoundMs={} feedbackWaitsGuiIdle={} "
                   "releaseWaits={} outputWaitsToSelectionStep={} admissionWaits={} "
-                  "videoAdmissionWaits={} videoAdmissionEndedByWake={}",
+                  "videoAdmissionWaits={} videoAdmissionEndedByWake={} "
+                  "videoSelectionWaits={} videoSelectionEndedByWake={}",
                   idleCounters.idleOutputWaits, idleCounters.idleOutputWaitsProgressed,
                   idleCounters.idleOutputWaits - idleCounters.idleOutputWaitsProgressed,
                   IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000, idleCounters.idleOutputPollFallbacks,
@@ -3281,7 +3317,9 @@ int CApplication::Run()
                   idleCounters.idleFeedbackWaitsGuiIdle, idleCounters.idleReleaseWaits, idleCounters.idleOutputWaitsToSelectionStep,
                   idleCounters.idleAdmissionWaits,
                   idleCounters.idleVideoAdmissionWaits,
-                  idleCounters.idleVideoAdmissionWaitsNotified);
+                  idleCounters.idleVideoAdmissionWaitsNotified,
+                  idleCounters.idleVideoSelectionWaits,
+                  idleCounters.idleVideoSelectionWaitsNotified);
         idleCounters.idleOutputWaits = 0;
         idleCounters.idleOutputWaitsProgressed = 0;
         idleCounters.idleOutputPollFallbacks = 0;
@@ -3293,6 +3331,8 @@ int CApplication::Run()
         idleCounters.idleAdmissionWaits = 0;
         idleCounters.idleVideoAdmissionWaits = 0;
         idleCounters.idleVideoAdmissionWaitsNotified = 0;
+        idleCounters.idleVideoSelectionWaits = 0;
+        idleCounters.idleVideoSelectionWaitsNotified = 0;
         idlePresentSummaryTime = summaryNow;
       }
     }

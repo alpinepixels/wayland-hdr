@@ -119,6 +119,8 @@ enum class IdlePresentWait
   VIDEO_ADMISSION,
   //! Exact ordinary GUI content is settled; no output or feedback work was admitted.
   SETTLED_GUI,
+  //! A verified early video selection with no independently progressing work.
+  VIDEO_SELECTION,
 };
 
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
@@ -194,6 +196,8 @@ public:
   //! After a pass reported IdlePresentWait::PRESENTATION_RELEASE: nanoseconds from the end of
   //! that pass until its held output may be submitted. Grants no rendering permission.
   [[nodiscard]] virtual uint64_t IdlePresentReleaseDelayNs() const noexcept { return 0; }
+  //! Remaining monotonic time to a qualified video selection wake (zero if expired).
+  [[nodiscard]] virtual uint64_t IdleVideoSelectionDelayNs() const noexcept { return 0; }
 
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
   //! bound expires. Use only after a pass reported IdlePresentWait::OUTPUT: every step that
