@@ -81,6 +81,8 @@ CDVDSubtitlesLibass::~CDVDSubtitlesLibass()
 
 void CDVDSubtitlesLibass::Configure()
 {
+  std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   CLog::Log(LOGINFO, "CDVDSubtitlesLibass: Initializing ASS library font settings");
 
   if (!m_renderer)
@@ -228,9 +230,17 @@ void CDVDSubtitlesLibass::Configure()
   ass_set_extract_fonts(m_library, overrideFont ? 0 : 1);
 }
 
+void CDVDSubtitlesLibass::SetSubtitleType(ASSSubType type)
+{
+  std::unique_lock lock(m_section);
+  m_emptyRender.reset();
+  m_subtitleType = type;
+}
+
 bool CDVDSubtitlesLibass::DecodeHeader(char* data, int size)
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (!m_library || !data)
     return false;
 
@@ -244,6 +254,7 @@ bool CDVDSubtitlesLibass::DecodeHeader(char* data, int size)
 bool CDVDSubtitlesLibass::DecodeDemuxPkt(const char* data, int size, double start, double duration)
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (!m_track)
   {
     CLog::Log(LOGERROR, "{} - No SSA header found.", __FUNCTION__);
@@ -259,6 +270,7 @@ bool CDVDSubtitlesLibass::DecodeDemuxPkt(const char* data, int size, double star
 bool CDVDSubtitlesLibass::CreateTrack()
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (!m_library)
   {
     CLog::Log(LOGERROR, "{} - Failed to create ASS track, library not initialized.", __FUNCTION__);
@@ -290,6 +302,7 @@ bool CDVDSubtitlesLibass::CreateTrack()
 bool CDVDSubtitlesLibass::CreateStyle()
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (!m_library)
   {
     CLog::Log(LOGERROR, "{} - Failed to create ASS style, library not initialized.", __FUNCTION__);
@@ -309,6 +322,7 @@ bool CDVDSubtitlesLibass::CreateStyle()
 bool CDVDSubtitlesLibass::CreateTrack(char* buf, size_t size)
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (!m_library)
   {
     CLog::Log(LOGERROR, "{} - No ASS library struct (m_library)", __FUNCTION__);
@@ -322,6 +336,17 @@ bool CDVDSubtitlesLibass::CreateTrack(char* buf, size_t size)
     return false;
 
   return true;
+}
+
+bool CDVDSubtitlesLibass::CanReuseEmptyRender(
+    double pts,
+    const renderOpts& opts,
+    bool updateStyle,
+    const std::shared_ptr<struct style>& subStyle) const
+{
+  return m_subtitleType == ADAPTED && !updateStyle && m_currentDefaultStyleId != ASS_NO_ID &&
+         m_emptyRender && m_emptyRender->pts == pts && m_emptyRender->options == opts &&
+         m_emptyRender->style.lock() == subStyle;
 }
 
 ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
@@ -342,6 +367,13 @@ ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
     CLog::Log(LOGERROR, "{} - The subtitle overlay style is not set.", __FUNCTION__);
     return nullptr;
   }
+
+  if (changes && CanReuseEmptyRender(pts, opts, updateStyle, subStyle))
+  {
+    *changes = 0;
+    return nullptr;
+  }
+  m_emptyRender.reset();
 
   if (updateStyle || m_currentDefaultStyleId == ASS_NO_ID)
   {
@@ -404,7 +436,16 @@ ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
   // if the playback occurs in sequence (without seeks) the overlapped subtitles lines will be rendered in right order
   // if you seek forward/backward the video, the overlapped subtitles lines could be rendered in the wrong order
   // this is a known side effect from libass devs and not a bug from our part
-  return ass_render_frame(m_renderer, m_track, DVD_TIME_TO_MSEC(pts), changes);
+  int observedChange = -1;
+  ASS_Image* images = ass_render_frame(m_renderer, m_track, DVD_TIME_TO_MSEC(pts),
+                                       changes ? &observedChange : nullptr);
+  if (changes && observedChange != -1)
+    *changes = observedChange;
+  // Never retain a nonempty image list or hide a change/disappearance signal.
+  // Native ASS keeps its existing render history even at repeated timestamps.
+  if (m_subtitleType == ADAPTED && !images && observedChange == 0)
+    m_emptyRender = EmptyRenderObservation{pts, opts, subStyle};
+  return images;
 }
 
 void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subStyle,
@@ -675,17 +716,6 @@ void CDVDSubtitlesLibass::ConfigureAssOverride(const std::shared_ptr<struct styl
   ass_set_selective_style_override_enabled(m_renderer, stylesFlags);
 }
 
-ASS_Event* CDVDSubtitlesLibass::GetEvents()
-{
-  std::unique_lock lock(m_section);
-  if (!m_track)
-  {
-    CLog::Log(LOGERROR, "{} -  Missing ASS structs (m_track)", __FUNCTION__);
-    return NULL;
-  }
-  return m_track->events;
-}
-
 int CDVDSubtitlesLibass::GetNrOfEvents() const
 {
   std::unique_lock lock(m_section);
@@ -713,6 +743,7 @@ int CDVDSubtitlesLibass::AddEvent(const char* text,
   }
 
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (!m_library || !m_track)
   {
     CLog::Log(LOGERROR, "{} - Missing ASS structs (m_library or m_track)", __FUNCTION__);
@@ -744,6 +775,7 @@ int CDVDSubtitlesLibass::AddEvent(const char* text,
 void CDVDSubtitlesLibass::AppendTextToEvent(int eventId, const char* text)
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (eventId == ASS_NO_ID || text == NULL || text[0] == '\0')
     return;
   if (!m_track)
@@ -776,6 +808,7 @@ void CDVDSubtitlesLibass::AppendTextToEvent(int eventId, const char* text)
 void CDVDSubtitlesLibass::ChangeEventStopTime(int eventId, double stopTime)
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (eventId == ASS_NO_ID)
     return;
   if (!m_track)
@@ -800,6 +833,7 @@ void CDVDSubtitlesLibass::ChangeEventStopTime(int eventId, double stopTime)
 void CDVDSubtitlesLibass::FlushEvents()
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (!m_library || !m_track)
   {
     CLog::Log(LOGERROR, "{} - Missing ASS structs (m_library or m_track)", __FUNCTION__);
@@ -812,6 +846,7 @@ void CDVDSubtitlesLibass::FlushEvents()
 int CDVDSubtitlesLibass::DeleteEvents(int nEvents, int threshold)
 {
   std::unique_lock lock(m_section);
+  m_emptyRender.reset();
   if (!m_library || !m_track)
   {
     CLog::Log(LOGERROR, "{} - Missing ASS structs (m_library or m_track)", __FUNCTION__);
