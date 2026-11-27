@@ -50,6 +50,7 @@
 #include "utils/StringUtils.h"
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
+#include "rendering/RenderSystem.h"
 #include "utils/FlightRecorder.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/GuiSdrPeakLuminance.h"
@@ -10568,7 +10569,23 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     m_pRenderer->GetVideoRect(src, dst, view);
     m_overlays.SetVideoRect(src, dst, view);
     if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
-      m_overlays.Render(snapshot.current.handle.index);
+    {
+      const auto subtitle = m_overlays.RenderGuiWithProvenance(snapshot.current.handle.index);
+      auto* renderSystem = CServiceBroker::GetRenderSystem();
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      if (renderSystem && winSystem && winSystem->GetName() == "wayland-vulkan")
+      {
+        const bool qualified = fullscreenVideo && !videoPresentationBlocked &&
+                               m_pRenderer->SupportsIndependentPlayerGuiReuse() &&
+                               m_pRenderer->HasVideoPlane() && !m_pRenderer->IsGuiLayer() &&
+                               snapshot.current.handle.HasGeneration() &&
+                               winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+                               subtitle.has_value();
+        // A failed or unqualified pass must revoke an earlier claim in the same recording.
+        (void)renderSystem->RecordGuiSubtitleContent(qualified ? subtitle->epoch : 0,
+                                                      qualified ? subtitle->revision : 0);
+      }
+    }
 
     if (m_renderDebug)
     {

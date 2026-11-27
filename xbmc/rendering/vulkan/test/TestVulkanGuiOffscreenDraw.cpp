@@ -2409,6 +2409,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubtitleStampRequiresExplicitVideoGuiClear)
   EXPECT_FALSE(frame->RecordSubtitleContent(observed));
   ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_FALSE(frame->RecordSubtitleContent({0, 3}));
+  EXPECT_FALSE(frame->RecordSubtitleContent(observed));
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_TRUE(frame->RecordSubtitleContent(observed));
   // A subsequent full clear erases the claimed content.
   ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
@@ -2416,6 +2418,24 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubtitleStampRequiresExplicitVideoGuiClear)
   ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_FALSE(transaction.subtitleContent);
   EXPECT_FALSE(frame->RecordSubtitleContent(observed));
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  auto completed = frame->TakeCompletedTarget();
+  ASSERT_TRUE(completed);
+  EXPECT_FALSE(completed->subtitleContent);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RepeatedSubtitleRecordingRevokesProvenanceUntilClear)
+{
+  const VulkanGuiSubtitleContentStamp observed{19, 5};
+  ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_TRUE(frame->RecordSubtitleContent(observed));
+  EXPECT_FALSE(frame->RecordSubtitleContent(observed));
+  EXPECT_FALSE(frame->RecordSubtitleContent(observed));
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_EQ(frame->EndFrame(transaction), VulkanGuiFrameStatus::SUCCESS);
+  EXPECT_FALSE(transaction.subtitleContent);
   state->command.counter = UINT64_MAX;
   ASSERT_EQ(frame->Poll(transaction), VulkanGuiOffscreenPollStatus::COMPLETE);
   auto completed = frame->TakeCompletedTarget();

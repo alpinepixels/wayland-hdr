@@ -57,6 +57,7 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus EndGuiFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelGuiFrame() noexcept;
   [[nodiscard]] bool HasRecordedGuiClear() const noexcept;
+  bool RecordGuiSubtitleContent(uint64_t epoch, uint64_t revision) noexcept override;
   //! Observe reusable completed GUI content without acquiring ownership.
   //! Valid only within the current deferred GUI admission opportunity.
   [[nodiscard]] bool CanReuseCurrentGuiPublication() const noexcept;

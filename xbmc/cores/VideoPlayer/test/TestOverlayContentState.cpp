@@ -99,3 +99,48 @@ TEST(TestOverlayContentState, ObservationDoesNotExtendOverlayLifetime)
   EXPECT_TRUE(Observe(state, {}));
   EXPECT_FALSE(Observe(state, {}));
 }
+
+TEST(TestOverlayContentState, ProducerWitnessRequiresCompleteCurrentObservation)
+{
+  COverlayContentState state;
+  EXPECT_FALSE(state.StampIfComplete(true));
+  EXPECT_FALSE(Observe(state, {}));
+  auto empty = state.StampIfComplete(true);
+  ASSERT_TRUE(empty);
+  EXPECT_NE(empty->epoch, 0u);
+  EXPECT_EQ(empty->revision, 0u);
+  EXPECT_FALSE(state.StampIfComplete(false));
+  state.BeginObservation();
+  EXPECT_FALSE(state.StampIfComplete(true));
+  auto image = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+  state.ObserveVisible(image);
+  EXPECT_TRUE(state.FinishObservation());
+  auto visible = state.StampIfComplete(true);
+  ASSERT_TRUE(visible);
+  EXPECT_EQ(visible->epoch, empty->epoch);
+  EXPECT_GT(visible->revision, empty->revision);
+  state.Invalidate();
+  EXPECT_FALSE(state.StampIfComplete(true));
+  EXPECT_TRUE(Observe(state, {}));
+  EXPECT_TRUE(state.StampIfComplete(true));
+}
+
+TEST(TestOverlayContentState, PlaybackEpochCannotAliasAnotherProducerOrFlush)
+{
+  COverlayContentState first;
+  COverlayContentState second;
+  Observe(first, {});
+  Observe(second, {});
+  const auto a = first.StampIfComplete(true);
+  const auto b = second.StampIfComplete(true);
+  ASSERT_TRUE(a);
+  ASSERT_TRUE(b);
+  EXPECT_NE(a->epoch, b->epoch);
+  first.BeginEpoch();
+  EXPECT_FALSE(first.StampIfComplete(true));
+  Observe(first, {});
+  const auto afterFlush = first.StampIfComplete(true);
+  ASSERT_TRUE(afterFlush);
+  EXPECT_NE(afterFlush->epoch, a->epoch);
+  EXPECT_NE(afterFlush->epoch, b->epoch);
+}

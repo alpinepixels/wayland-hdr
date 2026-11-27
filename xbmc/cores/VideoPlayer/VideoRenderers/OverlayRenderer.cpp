@@ -20,6 +20,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayStereoUtils.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
+#include "rendering/RenderSystem.h"
 #include "settings/DisplaySettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -102,6 +103,8 @@ void CRenderer::AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, int index
   e.pts = pts;
   e.overlay_dvd = std::move(o);
   m_buffers[index].push_back(e);
+  if (index == m_preparedIdx)
+    m_contentState.Invalidate();
 }
 
 void CRenderer::Release(std::vector<SElement>& list)
@@ -130,12 +133,14 @@ void CRenderer::Flush()
 
   ReleaseCache();
   m_preparedIdx = -1;
-  m_contentState.Invalidate();
+  m_contentState.BeginEpoch();
   Reset();
 }
 
 void CRenderer::Reset()
 {
+  std::unique_lock lock(m_section);
+  m_contentState.Invalidate();
   m_subtitlePosition = 0;
   m_subtitlePosResInfo = -1;
 }
@@ -144,6 +149,8 @@ void CRenderer::Release(int idx)
 {
   std::unique_lock lock(m_section);
   Release(m_buffers[idx]);
+  if (idx == m_preparedIdx)
+    m_contentState.Invalidate();
 }
 
 void CRenderer::ReleaseCache()
@@ -181,7 +188,18 @@ void CRenderer::ReleaseUnused()
 
 void CRenderer::Render(int idx, float depth)
 {
+  (void)RenderGuiWithProvenance(idx);
+}
+
+std::optional<COverlayContentState::Stamp> CRenderer::RenderGuiWithProvenance(int idx)
+{
   std::unique_lock lock(m_section);
+  if (idx < 0 || idx >= NUM_BUFFERS)
+    return std::nullopt;
+
+  const auto* renderSystem = CServiceBroker::GetRenderSystem();
+  bool complete = renderSystem && renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
+                  m_preparedIdx == idx && m_contentState.StampIfComplete(true).has_value();
 
   // during HDR composite the m_isHDROverlay overlays render via
   // RenderHDROverlays instead
@@ -194,20 +212,49 @@ void CRenderer::Render(int idx, float depth)
   {
     if (it->overlay_dvd)
     {
+      const auto& overlay = *it->overlay_dvd;
+      const bool bitmap = overlay.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ||
+                          overlay.IsOverlayType(DVDOVERLAY_TYPE_SPU);
+      const bool text = overlay.IsOverlayType(DVDOVERLAY_TYPE_TEXT) ||
+                        overlay.IsOverlayType(DVDOVERLAY_TYPE_SSA);
+      const bool visible = bitmap || (text && it->renderedImages != nullptr);
+      if (!bitmap && !text)
+        complete = false;
+      if (visible && text && m_isSettingsChanged.load())
+        complete = false;
+
       std::shared_ptr<COverlay> o = Convert(*it);
       if (!o)
+      {
+        if (visible)
+          complete = false;
         continue;
+      }
 
       if (!KODI::VIDEO::SUBTITLES::ShouldRenderStereoOverlay(it->overlay_dvd->m_stereoView,
                                                              stereoView, m_stereomode))
+      {
+        complete = false;
         continue;
+      }
 
       if (!(hdrComposite && o->m_isHDROverlay))
+      {
+        const auto before = renderSystem ? renderSystem->GetGUIElementCount() : 0;
         Render(o.get());
+        // A converted object may contain only part of an atlas or bitmap.
+        // A missing draw sink must not turn visible content into an empty stamp.
+        if (!visible || !o->HasCompleteGuiGeometry() || !renderSystem ||
+            renderSystem->GetGUIElementCount() == before)
+          complete = false;
+      }
+      else
+        complete = false;
     }
   }
 
   ReleaseUnused();
+  return m_contentState.StampIfComplete(complete);
 }
 
 // drawn onto the back buffer right after the video, bypassing the GUI
@@ -364,6 +411,9 @@ bool CRenderer::HasVisibleOverlay(int idx) const
 
 void CRenderer::SetVideoRect(CRect &source, CRect &dest, CRect &view)
 {
+  std::unique_lock lock(m_section);
+  if (m_rs != source || m_rd != dest || m_rv != view)
+    m_contentState.Invalidate();
   if (m_rv != view) // Screen resolution is changed
   {
     m_rv = view;
@@ -380,12 +430,17 @@ void CRenderer::OnViewChange()
 
 void CRenderer::SetStereoMode(const std::string &stereomode)
 {
+  std::unique_lock lock(m_section);
+  if (m_stereomode != stereomode)
+    m_contentState.Invalidate();
   m_stereomode = stereomode;
 }
 
 void CRenderer::SetSubtitleVerticalPosition(const int value, bool save)
 {
   std::unique_lock lock(m_section);
+  if (m_subtitlePosition != value)
+    m_contentState.Invalidate();
   m_subtitlePosition = value;
 
   if (save && m_subtitleAlign == SUBTITLES::Align::MANUAL)
@@ -829,6 +884,7 @@ void CRenderer::Notify(const Observable& obs, const ObservableMessage msg)
     case ObservableMessagePositionChanged:
     {
       std::unique_lock lock(m_section);
+      m_contentState.Invalidate();
       m_subtitlePosResInfo = POSRESINFO_UNSET;
       break;
     }

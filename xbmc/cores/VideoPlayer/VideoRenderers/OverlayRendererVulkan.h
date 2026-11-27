@@ -42,6 +42,7 @@ public:
   ~COverlayTextureVulkan() override;
 
   void Render(SRenderState& state) override;
+  bool HasCompleteGuiGeometry() const noexcept override { return m_completeGeometry; }
 
 private:
   // A vertical strip of the bitmap; strips split images wider than the
@@ -59,6 +60,7 @@ private:
 
   void CreateTiles(const uint8_t* pixels, int width, int height, int pitch);
 
+  bool m_completeGeometry{false};
   std::vector<Tile> m_tiles;
 };
 
@@ -69,6 +71,7 @@ public:
   ~COverlayGlyphVulkan() override;
 
   void Render(SRenderState& state) override;
+  bool HasCompleteGuiGeometry() const noexcept override { return m_completeGeometry; }
 
 private:
   struct Glyph
@@ -91,6 +94,7 @@ private:
     std::size_t end{0};
   };
 
+  bool m_completeGeometry{false};
   std::unique_ptr<CTexture> m_texture;
   std::vector<Glyph> m_glyphs;
   // libass draws outline, shadow and fill images in order; consecutive glyphs

@@ -187,6 +187,7 @@ private:
   bool m_allowEmptyFrame{};
   bool m_clearRecorded{};
   bool m_guiOnlyClearPolicy{};
+  bool m_subtitleContentAttempted{};
   std::optional<VulkanGuiSubtitleContentStamp> m_subtitleContent;
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;

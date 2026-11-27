@@ -165,6 +165,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
   m_geometryDrawCount = 0;
   m_clearRecorded = false;
   m_guiOnlyClearPolicy = false;
+  m_subtitleContentAttempted = false;
   m_subtitleContent.reset();
   m_allowEmptyFrame = allowEmpty;
   const auto navigation = KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled()
@@ -218,6 +219,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordClear(
   m_clearRecorded = true;
   m_guiOnlyClearPolicy = guiOnlyClearPolicy;
   // Any later clear erases the previously recorded subtitle content.
+  m_subtitleContentAttempted = false;
   m_subtitleContent.reset();
   return VulkanGuiFrameStatus::SUCCESS;
 }
@@ -226,11 +228,14 @@ bool VulkanGuiFrameExecutor::RecordSubtitleContent(VulkanGuiSubtitleContentStamp
 {
   if (m_state != VulkanGuiFrameExecutorState::RECORDING)
     return false;
-  if (!m_clearRecorded || m_allowEmptyFrame || m_guiOnlyClearPolicy || !stamp.IsValid())
+  if (!m_clearRecorded || m_allowEmptyFrame || m_guiOnlyClearPolicy ||
+      m_subtitleContentAttempted || !stamp.IsValid())
   {
+    m_subtitleContentAttempted = true;
     m_subtitleContent.reset();
     return false;
   }
+  m_subtitleContentAttempted = true;
   m_subtitleContent = stamp;
   return true;
 }
@@ -551,6 +556,7 @@ bool VulkanGuiFrameExecutor::CancelFrame() noexcept
   m_geometryDrawCount = 0;
   m_clearRecorded = false;
   m_guiOnlyClearPolicy = false;
+  m_subtitleContentAttempted = false;
   m_subtitleContent.reset();
   m_pending = {};
   m_contentValid = false;

@@ -182,13 +182,17 @@ void COverlayTextureVulkan::CreateTiles(const uint8_t* pixels, int width, int he
 
   const int maxSize = MaxOverlayTextureSize();
   const int rows = std::min(height, maxSize);
+  bool complete = rows == height;
   for (int left = 0; left < width; left += maxSize)
   {
     const int columns = std::min(maxSize, width - left);
     Tile tile;
     tile.texture = AllocateOverlayTexture(columns, rows, XB_FMT_A8R8G8B8);
     if (!tile.texture)
+    {
+      complete = false;
       continue;
+    }
 
     for (int y = 0; y < rows; ++y)
       std::memcpy(tile.texture->GetPixels() + static_cast<size_t>(y) * tile.texture->GetPitch(),
@@ -203,6 +207,7 @@ void COverlayTextureVulkan::CreateTiles(const uint8_t* pixels, int width, int he
     tile.v = static_cast<float>(rows) / tile.texture->GetTextureHeight();
     m_tiles.push_back(std::move(tile));
   }
+  m_completeGeometry = complete && !m_tiles.empty();
 }
 
 void COverlayTextureVulkan::Render(SRenderState& state)
@@ -273,10 +278,16 @@ COverlayGlyphVulkan::COverlayGlyphVulkan(ASS_Image* images, float width, float h
   int shelfY = 0;
   int shelfHeight = 0;
   int cursorX = 0;
+  bool complete = true;
   for (const ASS_Image* image = images; image; image = image->next)
   {
-    if (!IsVisibleAssImage(image) || image->h > maxSize)
+    if (!IsVisibleAssImage(image))
       continue;
+    if (image->h > maxSize)
+    {
+      complete = false;
+      continue;
+    }
 
     for (int sourceX = 0; sourceX < image->w; sourceX += maxSize)
     {
@@ -288,7 +299,10 @@ COverlayGlyphVulkan::COverlayGlyphVulkan(ASS_Image* images, float width, float h
         shelfHeight = 0;
       }
       if (shelfY + image->h > maxSize)
+      {
+        complete = false;
         break;
+      }
 
       pieces.push_back({image, sourceX, w, cursorX, shelfY});
       atlasWidth = std::max(atlasWidth, cursorX + w);
@@ -360,6 +374,7 @@ COverlayGlyphVulkan::COverlayGlyphVulkan(ASS_Image* images, float width, float h
     m_glyphs.push_back(glyph);
     m_runs.back().end = m_glyphs.size();
   }
+  m_completeGeometry = complete && !m_glyphs.empty();
 }
 
 COverlayGlyphVulkan::~COverlayGlyphVulkan() = default;

@@ -396,6 +396,17 @@ bool CRenderSystemVulkan::FlushPendingGuiClear() noexcept
   return true;
 }
 
+bool CRenderSystemVulkan::RecordGuiSubtitleContent(uint64_t epoch, uint64_t revision) noexcept
+{
+  if (!m_state.frameOpen || !m_guiBridge || ShouldSuppressGuiRendering())
+    return false;
+
+  // Failed consumer materialisation must revoke the recording witness too.
+  if (m_state.clearRequested || !m_guiBridge->MaterializationComplete())
+    epoch = 0;
+  return m_guiBridge->RecordSubtitleContent({epoch, revision});
+}
+
 bool CRenderSystemVulkan::CanReuseCurrentGuiPublication() const noexcept
 {
   return CanReuseCurrentGuiPublicationForMode(true);

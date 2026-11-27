@@ -12,6 +12,8 @@
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
 
 #include <algorithm>
+#include <atomic>
+#include <optional>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -25,7 +27,37 @@ namespace OVERLAY
 class COverlayContentState
 {
 public:
-  void BeginObservation() { m_next.clear(); }
+  struct Stamp
+  {
+    uint64_t epoch{};
+    uint64_t revision{};
+    friend bool operator==(const Stamp&, const Stamp&) = default;
+  };
+
+  COverlayContentState() = default;
+  COverlayContentState(const COverlayContentState&) = delete;
+  COverlayContentState& operator=(const COverlayContentState&) = delete;
+
+  void BeginObservation()
+  {
+    m_observed = false;
+    m_next.clear();
+  }
+
+  void BeginEpoch()
+  {
+    m_epoch = NextEpoch();
+    m_observed = false;
+    Invalidate();
+  }
+
+  // This is a producer-side recording witness, not a publication acknowledgement.
+  [[nodiscard]] std::optional<Stamp> StampIfComplete(bool complete) const
+  {
+    if (!complete || !m_observed || m_invalidated)
+      return std::nullopt;
+    return Stamp{m_epoch, m_revision};
+  }
 
   void ObserveVisible(const std::shared_ptr<CDVDOverlay>& overlay)
   {
@@ -41,6 +73,7 @@ public:
                                      m_next.end());
     m_current.swap(m_next);
     m_next.clear();
+    m_observed = true;
     if (changed)
       ++m_revision;
     return changed;
@@ -64,6 +97,14 @@ private:
     }
   };
 
+  static uint64_t NextEpoch() noexcept
+  {
+    return s_nextEpoch.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+
+  inline static std::atomic<uint64_t> s_nextEpoch{0};
+  uint64_t m_epoch{NextEpoch()};
+  bool m_observed{false};
   std::vector<Entry> m_current;
   std::vector<Entry> m_next;
   uint64_t m_revision{0};
