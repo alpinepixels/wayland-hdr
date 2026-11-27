@@ -1123,7 +1123,7 @@ TEST(TestWaylandColorManagementCapabilities, CopiedProductionCallbacksAreSafeAft
   EXPECT_EQ(callbacks.done(), WaylandColorCapabilityUpdateStatus::OWNER_EXPIRED);
 }
 
-TEST(TestWaylandPresentationShutdown, SurfaceDestructionTerminalizesActiveTarget)
+TEST(TestWaylandPresentationShutdown, SurfaceDestructionEndsPresentedAndPreparingTargets)
 {
   using namespace KODI::VIDEO;
 
@@ -1152,7 +1152,8 @@ TEST(TestWaylandPresentationShutdown, SurfaceDestructionTerminalizesActiveTarget
       KODI::WINDOWING::PresentationSurfaceIdentity{31},
       KODI::WINDOWING::PresentationDrawableGeneration{5}, output, *requirements);
   ASSERT_TRUE(preparingIdentity);
-  ASSERT_TRUE(authority.BeginPreparing(*preparingIdentity));
+  const auto preparingGeneration = authority.BeginPreparing(*preparingIdentity);
+  ASSERT_TRUE(preparingGeneration);
 
   // Exercise actual final window-system preparation and the derived/base DestroyWindow path.
   // This fixture has no initialized native surface or runtime, but it does have an active
@@ -1160,14 +1161,21 @@ TEST(TestWaylandPresentationShutdown, SurfaceDestructionTerminalizesActiveTarget
   ASSERT_TRUE(TEST::WaylandVulkanOutputRealizationTestAccess::
                   PrepareAndDestroyWindowForTesting(system));
 
+  // Both roles end. The presented target retires as soon as nothing references it, before the
+  // surface is destroyed; the never-presented PREPARING target is then cancelled. The terminal
+  // record names the last target to end, which is how cancellation of a PREPARING target is
+  // observed.
   const auto terminal = authority.Snapshot();
   EXPECT_FALSE(terminal.active);
   EXPECT_FALSE(terminal.preparing);
   EXPECT_FALSE(terminal.retiring);
   ASSERT_TRUE(terminal.terminal);
-  EXPECT_EQ(terminal.terminal->generation, *activeGeneration);
-  EXPECT_EQ(terminal.terminal->identity, *activeIdentity);
+  EXPECT_EQ(terminal.terminal->generation, *preparingGeneration);
+  EXPECT_EQ(terminal.terminal->identity, *preparingIdentity);
   EXPECT_EQ(terminal.terminal->lifecycle, PresentationTargetLifecycle::TERMINAL);
+  // The presented target has ended and cannot be retired again.
+  EXPECT_NE(authority.BeginRetirement(*activeGeneration),
+            PresentationTargetCoordinatorResult::ACCEPTED);
 }
 
 
