@@ -6925,6 +6925,16 @@ void CRenderManager::FrameMove()
   // to use during the render pass. PrepareOverlays MarkDirty's on libass
   // changes and on PGS/DVB/SPU arrival/disappearance.
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
+  // Native subtitle observation must use the current geometry, not the geometry
+  // from the last GUI reconstruction (which may now be retained indefinitely).
+  if (auto* winSystem = CServiceBroker::GetWinSystem();
+      winSystem && winSystem->GetName() == "wayland-vulkan" &&
+      m_pRenderer->SupportsIndependentPlayerGuiReuse())
+  {
+    CRect src, dst, view;
+    m_pRenderer->GetVideoRect(src, dst, view);
+    m_overlays.SetVideoRect(src, dst, view);
+  }
   m_overlays.PrepareOverlays(snapshot.current.handle.QueueIndexValid(m_QueueSize)
                                  ? snapshot.current.handle.index
                                  : -1);
@@ -10311,8 +10321,10 @@ CRenderManager::PresentationSnapshot CRenderManager::GetPresentationSnapshot() c
   return {GetCurrentPresentation(), m_past, m_presentstep};
 }
 
-bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo() const
+bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) const
 {
+  if (subtitleWork)
+    *subtitleWork = false;
   if (!ValidateRendererLifecycleThread())
     return false;
 
@@ -10325,8 +10337,7 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo() const
       !m_acceptingPresentations || m_terminalShutdownPending ||
       m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
-      !m_showVideo.load() || m_renderDebug || m_renderedDebugOverlay ||
-      m_bTriggerUpdateResolution)
+      !m_showVideo.load())
     return false;
 
   const auto current = GetCurrentPresentation();
@@ -10336,7 +10347,28 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo() const
       current.identity.timelineGeneration != m_dvdClock.GetTimelineGeneration())
     return false;
 
-  if (m_overlays.HasVisibleOverlay(current.handle.index))
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto* renderSystem = CServiceBroker::GetRenderSystem();
+  const bool nativeSubtitleRetention = winSystem && renderSystem &&
+      winSystem->GetName() == "wayland-vulkan" &&
+      renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
+      winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF;
+  if (nativeSubtitleRetention)
+  {
+    CRect src, dst, view;
+    m_pRenderer->GetVideoRect(src, dst, view);
+    const auto observed = m_overlays.ObservedGuiContent(current.handle.index, src, dst, view);
+    const bool required = !observed ||
+        !renderSystem->HasCurrentGuiSubtitleContent(observed->epoch, observed->revision);
+    if (subtitleWork)
+      *subtitleWork = required;
+    if (required)
+      return false;
+  }
+  else if (m_overlays.HasVisibleOverlay(current.handle.index))
+    return false;
+
+  if (m_renderDebug || m_renderedDebugOverlay || m_bTriggerUpdateResolution)
     return false;
 
   // Preserve the GUI-side output-preparation collector whenever the

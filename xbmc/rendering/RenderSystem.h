@@ -113,6 +113,12 @@ public:
     return false;
   }
 
+  //! Observe completed subtitle content; this does not grant presentation authority.
+  [[nodiscard]] virtual bool HasCurrentGuiSubtitleContent(uint64_t, uint64_t) const noexcept
+  {
+    return false;
+  }
+
   virtual void ShowSplash(const std::string& message);
 
   /*!

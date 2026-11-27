@@ -104,7 +104,7 @@ void CRenderer::AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, int index
   e.overlay_dvd = std::move(o);
   m_buffers[index].push_back(e);
   if (index == m_preparedIdx)
-    m_contentState.Invalidate();
+    m_contentState.InvalidateObservation();
 }
 
 void CRenderer::Release(std::vector<SElement>& list)
@@ -150,7 +150,7 @@ void CRenderer::Release(int idx)
   std::unique_lock lock(m_section);
   Release(m_buffers[idx]);
   if (idx == m_preparedIdx)
-    m_contentState.Invalidate();
+    m_contentState.InvalidateObservation();
 }
 
 void CRenderer::ReleaseCache()
@@ -376,6 +376,34 @@ void CRenderer::Render(COverlay* o)
   state.x += GetStereoscopicDepth();
 
   o->Render(state);
+}
+
+std::optional<COverlayContentState::Stamp> CRenderer::ObservedGuiContent(
+    int idx, const CRect& source, const CRect& dest, const CRect& view) const
+{
+  std::unique_lock lock(m_section);
+  if (idx < 0 || idx >= NUM_BUFFERS || idx != m_preparedIdx ||
+      m_rs != source || m_rd != dest || m_rv != view)
+    return std::nullopt;
+
+  // Unsupported overlay types or multiple libass containers cannot be
+  // certified by the current single prepared image-list contract.
+  unsigned int textContainers = 0;
+  for (const auto& element : m_buffers[idx])
+  {
+    if (!element.overlay_dvd)
+      continue;
+    const auto& overlay = *element.overlay_dvd;
+    if (overlay.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ||
+        overlay.IsOverlayType(DVDOVERLAY_TYPE_SPU))
+      continue;
+    if ((!overlay.IsOverlayType(DVDOVERLAY_TYPE_TEXT) &&
+         !overlay.IsOverlayType(DVDOVERLAY_TYPE_SSA)) ||
+        ++textContainers > 1 || m_isSettingsChanged.load() ||
+        !static_cast<const CDVDOverlayLibass&>(overlay).GetLibassHandler())
+      return std::nullopt;
+  }
+  return m_contentState.StampIfComplete(true);
 }
 
 bool CRenderer::HasVisibleOverlay(int idx) const
@@ -621,6 +649,7 @@ void CRenderer::PrepareOverlays(int idx)
     if (updateStyle)
     {
       m_isSettingsChanged = false;
+      m_contentState.Invalidate();
       LoadSettings();
       CreateSubtitlesStyle();
     }

@@ -601,6 +601,13 @@ std::optional<VulkanGuiSubtitlePublication> VulkanGuiTargetPool::CurrentSubtitle
   return VulkanGuiSubtitlePublication{*identity, *subtitle};
 }
 
+bool VulkanGuiTargetPool::HasCurrentSubtitleContent(
+    VulkanGuiSubtitleContentStamp required) const noexcept
+{
+  const auto current = CurrentSubtitlePublication();
+  return required.IsValid() && current && current->subtitle == required;
+}
+
 bool VulkanGuiTargetPool::HasDefinedContent() const noexcept
 {
   if (!m_currentContentSlot || *m_currentContentSlot >= m_slots.size())

@@ -79,6 +79,10 @@ public:
     return changed;
   }
 
+  // Slot mutation makes an observation unusable until the next preparation,
+  // but does not itself change the visible content across video frames.
+  void InvalidateObservation() { m_observed = false; }
+
   void Invalidate() { m_invalidated = true; }
 
   [[nodiscard]] uint64_t Revision() const { return m_revision; }

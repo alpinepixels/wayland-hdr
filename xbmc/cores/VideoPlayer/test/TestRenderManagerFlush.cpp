@@ -87,6 +87,7 @@ class CRecordingOutputCommandWinSystem final : public CWinSystemBase
 {
 public:
   CRenderSystemBase* GetRenderSystem() override { return renderSystem; }
+  const std::string GetName() override { return windowSystemName; }
   bool CreateNewWindow(const std::string&, bool, RESOLUTION_INFO&) override { return true; }
   bool ResizeWindow(int, int, int, int) override { return true; }
   bool SetFullScreen(bool, RESOLUTION_INFO&, bool) override { return true; }
@@ -183,6 +184,7 @@ public:
   bool platformPresentationActivation{false};
   bool accept{true};
   CRenderSystemBase* renderSystem{nullptr};
+  std::string windowSystemName{"platform default"};
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus deliveryStatus{
       KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED};
   std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
@@ -2805,6 +2807,16 @@ public:
   static CRenderManager::PresentationFrame Past(const CRenderManager& manager)
   {
     return manager.GetPastPresentation();
+  }
+
+  static void PrepareEmptySubtitleObservation(CRenderManager& manager, int index)
+  {
+    manager.m_overlays.PrepareOverlays(index);
+  }
+
+  static void RevokeSubtitleObservation(CRenderManager& manager, int index)
+  {
+    manager.m_overlays.Release(index);
   }
 
   static void SetRetainedGuiPlayerFacts(CRenderManager& manager,
@@ -13447,6 +13459,88 @@ TEST(TestRenderManagerQueueAdmission,
   clock.SetTimelineGeneration(2);
   EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo())
       << "The previously selected picture no longer belongs to the current timeline";
+}
+
+TEST(TestRenderManagerQueueAdmission, G5A5BPlayerGuiReuseRequiresCurrentSubtitlePublication)
+{
+  using Stamp = OVERLAY::COverlayContentState::Stamp;
+  class CSubtitlePublicationRenderSystem : public
+      KODI::RENDERING::VULKAN::CRenderSystemVulkan
+  {
+  public:
+    bool HasCurrentGuiSubtitleContent(uint64_t epoch, uint64_t revision) const noexcept override
+    {
+      requested = Stamp{epoch, revision};
+      return published && *published == *requested;
+    }
+    mutable std::optional<Stamp> requested;
+    std::optional<Stamp> published;
+  } renderSystem;
+
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.windowSystemName = "wayland-vulkan";
+  winSystem.renderSystem = &renderSystem;
+  CScopedWinSystemRegistration winRegistration{&winSystem};
+  CScopedProcessThreadMessenger processThreadMessenger;
+  using Access = CTestRenderManagerFlushAccess;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+  Access::ConfigurePool(manager, 4);
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  struct DetachRenderer
+  {
+    CRenderManager& manager;
+    ~DetachRenderer() { Access::SetRenderer(manager, nullptr); }
+  } detach{manager};
+  Access::SetConfigured(manager, true);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  renderer.independentPlayerGuiReuse = true;
+  const auto frame = Access::MakeFrame(1, 101);
+  Access::SetCurrent(manager, frame);
+
+  bool subtitleWork = false;
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  EXPECT_FALSE(renderSystem.requested);
+
+  // An empty observation still needs an exact publication: the previous
+  // GUI image could contain a subtitle from an earlier cue or session.
+  Access::PrepareEmptySubtitleObservation(manager, frame.handle.index);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  ASSERT_TRUE(renderSystem.requested);
+  const auto expected = *renderSystem.requested;
+  renderSystem.published = Stamp{expected.epoch, expected.revision + 1};
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  renderSystem.published = Stamp{expected.epoch + 1, expected.revision};
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  renderSystem.published = expected;
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_FALSE(subtitleWork);
+
+  // An independent obligation remains a veto, but is not subtitle work.
+  Access::SetRetainedGuiPlayerFacts(manager, true, true, false, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_FALSE(subtitleWork);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+
+  Access::RevokeSubtitleObservation(manager, frame.handle.index);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  Access::PrepareEmptySubtitleObservation(manager, frame.handle.index);
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_FALSE(subtitleWork);
+
+  // A lost publication reasserts the obligation even with no visible cue.
+  renderSystem.published.reset();
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
 }
 
 TEST(TestRenderManagerQueueAdmission,

@@ -1993,6 +1993,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       winSystem->GetName() == "wayland-vulkan";
 
   const char* videoGuiWorkReason = "current-video-gui-work";
+  bool subtitleWork = false;
   const bool videoGuiWork = retainedOsdEnabled && [&]()
   {
     // Native Vulkan's framebuffer classification is not an obligation
@@ -2000,11 +2001,15 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     // authority instead, while preserving the established GL policy.
     if (nativeVulkanRetention)
     {
-      if (!appPlayer->CanSkipPlayerGuiPassForRetainedVideo())
+      if (!appPlayer->CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork))
       {
-        videoGuiWorkReason = "player-gui-pass-required";
+        videoGuiWorkReason = subtitleWork ? "subtitle-publication-required"
+                                          : "player-gui-pass-required";
         return true;
       }
+      // The native player has qualified the current subtitle publication.
+      // Visibility or the enable switch is not itself a reconstruction obligation.
+      return false;
     }
     else if (appPlayer->IsRenderingGuiLayer())
     {
@@ -2023,6 +2028,18 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     }
     return false;
   }();
+  // FrameMove may have set the skip before VideoPlayer prepared the latest cue.
+  // Reassert the subtitle obligation until its exact publication is complete,
+  // including disappearance and failed/blocked reconstruction. Do not bypass
+  // window processing, stereo qualification or backend admission.
+  if (nativeVulkanRetention && subtitleWork && guiEnabled && fullscreenVideo &&
+      !activeWindowUnprocessed && appPlayer->IsRenderingVideoLayer())
+  {
+    guiWillRender = true;
+    m_skipGuiRender = false;
+    if (!windowManager.HasPendingInvalidation())
+      windowManager.MarkDirty();
+  }
   bool retainedGui = false;
   GuiCompositeRenderDisposition guiCompositeDisposition = GuiCompositeRenderDisposition::DIRECT;
   KODI::UTILS::RenderEligibilityProbe probe;

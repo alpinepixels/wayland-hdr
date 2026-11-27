@@ -236,6 +236,7 @@ public:
   [[nodiscard]] bool HasCurrentContent() const noexcept;
   [[nodiscard]] bool HasQualifiedGuiOnlyContent() const noexcept;
   [[nodiscard]] std::optional<VulkanGuiCurrentContentIdentity> CurrentContentIdentity() const noexcept;
+  [[nodiscard]] bool HasCurrentSubtitleContent(VulkanGuiSubtitleContentStamp required) const noexcept;
   [[nodiscard]] std::optional<VulkanGuiSubtitlePublication> CurrentSubtitlePublication()
       const noexcept;
   //! True while a valid completed image exists, including while leased to a consumer.

@@ -680,7 +680,7 @@ public:
 
   //! Render-owner observation after FrameMove. Does not authorize GUI
   //! resource reuse, consume invalidation, or progress presentation.
-  [[nodiscard]] bool CanSkipPlayerGuiPassForRetainedVideo() const;
+  [[nodiscard]] bool CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork = nullptr) const;
 
   /**
    * If player uses buffering it has to wait for a buffer before it calls

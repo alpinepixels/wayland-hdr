@@ -135,6 +135,8 @@ namespace OVERLAY {
     void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, int index);
     virtual void Render(int idx, float depth = 0.0f);
     [[nodiscard]] std::optional<COverlayContentState::Stamp> RenderGuiWithProvenance(int idx);
+    [[nodiscard]] std::optional<COverlayContentState::Stamp> ObservedGuiContent(
+        int idx, const CRect& source, const CRect& dest, const CRect& view) const;
 
     // render overlays already in HDR (not sRGB)
     void RenderHDROverlays(int idx);

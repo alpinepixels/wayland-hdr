@@ -1001,10 +1001,12 @@ bool CApplicationPlayer::IsRenderingVideoLayer() const
     return false;
 }
 
-bool CApplicationPlayer::CanSkipPlayerGuiPassForRetainedVideo() const
+bool CApplicationPlayer::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) const
 {
+  if (subtitleWork)
+    *subtitleWork = false;
   const std::shared_ptr<const IPlayer> player = GetInternal();
-  return player && player->CanSkipPlayerGuiPassForRetainedVideo();
+  return player && player->CanSkipPlayerGuiPassForRetainedVideo(subtitleWork);
 }
 
 bool CApplicationPlayer::HasVisibleOverlay() const

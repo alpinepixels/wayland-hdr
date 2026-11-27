@@ -407,6 +407,20 @@ bool CRenderSystemVulkan::RecordGuiSubtitleContent(uint64_t epoch, uint64_t revi
   return m_guiBridge->RecordSubtitleContent({epoch, revision});
 }
 
+bool CRenderSystemVulkan::HasCurrentGuiSubtitleContent(uint64_t epoch,
+                                                        uint64_t revision) const noexcept
+{
+  if (!m_bRenderCreated || !m_bundle || !m_bundle->IsActive() ||
+      !m_bundle->HasNativeGraph() || !m_bundle->IsVideoFrameExpected() ||
+      !m_state.frameOpen || m_state.runtimeGeneration != m_bundle->Generation() ||
+      m_preparedHostActivation || ShouldSuppressGuiRendering())
+    return false;
+
+  auto* gui = m_bundle->GuiGraph();
+  return gui && &gui->Frame() == m_guiBridge &&
+         gui->Targets().HasCurrentSubtitleContent({epoch, revision});
+}
+
 bool CRenderSystemVulkan::CanReuseCurrentGuiPublication() const noexcept
 {
   return CanReuseCurrentGuiPublicationForMode(true);

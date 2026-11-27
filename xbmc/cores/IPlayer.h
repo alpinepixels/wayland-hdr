@@ -257,8 +257,11 @@ public:
    *  do not render overlays (e.g. retro, paplayer, external).
    */
   virtual bool HasVisibleOverlay() const { return false; }
-  [[nodiscard]] virtual bool CanSkipPlayerGuiPassForRetainedVideo() const
+  [[nodiscard]] virtual bool CanSkipPlayerGuiPassForRetainedVideo(
+      bool* subtitleWork = nullptr) const
   {
+    if (subtitleWork)
+      *subtitleWork = false;
     return false;
   }
   virtual bool IsLiveStream() const { return false; }

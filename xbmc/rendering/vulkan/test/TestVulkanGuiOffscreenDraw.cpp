@@ -2461,20 +2461,28 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubtitlePublicationFollowsExactCompletedConte
   std::optional<VulkanGuiCompletedTargetLease> lease;
 
   EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(original));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(replacement));
   ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
   state->command.counter = completion->LastAllocatedValue();
   ASSERT_EQ(frame->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(frame->RecordClear(0), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_TRUE(frame->RecordSubtitleContent(original));
   EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(original));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(replacement));
   VulkanGuiFrameTransaction first;
   ASSERT_EQ(frame->EndFrame(first), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(first.subtitleContent, original);
   ASSERT_EQ(targetPool.MarkGuiPending(first), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(original));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(replacement));
   state->command.counter = UINT64_MAX;
   ASSERT_EQ(frame->Poll(first), VulkanGuiOffscreenPollStatus::COMPLETE);
   EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(original));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(replacement));
   // The executor owns the recorded provenance, not the caller's later copy.
   first.subtitleContent = replacement;
   ASSERT_EQ(targetPool.CompleteGuiFrame(*frame, first, true, lease),
@@ -2482,6 +2490,11 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubtitlePublicationFollowsExactCompletedConte
   const auto published = targetPool.CurrentSubtitlePublication();
   ASSERT_TRUE(published);
   EXPECT_EQ(published->subtitle, original);
+  EXPECT_TRUE(targetPool.HasCurrentSubtitleContent(original));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(replacement));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent({17, 1}));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent({18, 0}));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent({0, 0}));
   EXPECT_EQ(targetPool.CurrentContentIdentity(), published->content);
   ASSERT_TRUE(lease);
   ASSERT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
@@ -2494,6 +2507,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubtitlePublicationFollowsExactCompletedConte
   ASSERT_TRUE(frame->RecordSubtitleContent(replacement));
   ASSERT_EQ(targetPool.CancelGuiFrame(*frame, true), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(original));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(replacement));
 
   // A completed but incomplete materialization must not acknowledge it either.
   ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
@@ -2508,6 +2523,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubtitlePublicationFollowsExactCompletedConte
   EXPECT_EQ(targetPool.CompleteGuiFrame(*frame, incomplete, false, lease),
             VulkanGuiTargetPoolStatus::CONTENT_INCOMPLETE);
   EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(original));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(replacement));
 
   // Successful reconstruction of the replacement becomes authoritative.
   ASSERT_EQ(targetPool.AcquireForGui(*frame), VulkanGuiTargetPoolStatus::ACQUIRED);
@@ -2525,6 +2542,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubtitlePublicationFollowsExactCompletedConte
   const auto successor = targetPool.CurrentSubtitlePublication();
   ASSERT_TRUE(successor);
   EXPECT_EQ(successor->subtitle, replacement);
+  EXPECT_TRUE(targetPool.HasCurrentSubtitleContent(replacement));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(original));
   EXPECT_NE(successor->content, published->content);
   ASSERT_TRUE(lease);
   ASSERT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
@@ -2543,6 +2562,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, SubtitlePublicationFollowsExactCompletedConte
             VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_TRUE(targetPool.CurrentContentIdentity());
   EXPECT_FALSE(targetPool.CurrentSubtitlePublication());
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(original));
+  EXPECT_FALSE(targetPool.HasCurrentSubtitleContent(replacement));
   ASSERT_TRUE(lease);
   EXPECT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
 }

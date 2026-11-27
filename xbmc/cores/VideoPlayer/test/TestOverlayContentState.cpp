@@ -144,3 +144,23 @@ TEST(TestOverlayContentState, PlaybackEpochCannotAliasAnotherProducerOrFlush)
   EXPECT_NE(afterFlush->epoch, a->epoch);
   EXPECT_NE(afterFlush->epoch, b->epoch);
 }
+
+TEST(TestOverlayContentState, SlotMutationRequiresFreshObservationWithoutInventingContentChange)
+{
+  COverlayContentState state;
+  auto image = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+  ASSERT_TRUE(Observe(state, {image}));
+  const auto published = state.StampIfComplete(true);
+  ASSERT_TRUE(published);
+  state.InvalidateObservation();
+  EXPECT_FALSE(state.StampIfComplete(true));
+  EXPECT_FALSE(Observe(state, {image}));
+  EXPECT_EQ(state.StampIfComplete(true), published);
+  state.InvalidateObservation();
+  EXPECT_TRUE(Observe(state, {}));
+  const auto expired = state.StampIfComplete(true);
+  ASSERT_TRUE(expired);
+  EXPECT_EQ(expired->epoch, published->epoch);
+  EXPECT_GT(expired->revision, published->revision);
+  EXPECT_NE(expired, published);
+}
