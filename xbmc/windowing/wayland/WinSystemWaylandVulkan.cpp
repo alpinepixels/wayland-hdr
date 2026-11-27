@@ -14031,7 +14031,11 @@ bool CWinSystemWaylandVulkan::CompletePqVideoGuiGeometrySupersession(
       *rejectionReason = reason;
     return false;
   };
-  if (!CheckRuntimeOwnerThread() || !ticket.IsValid() || !oldCandidate.IsStructurallyValid() ||
+  if (!CheckRuntimeOwnerThread() || !ticket.IsValid() || !ticket.expectedActive ||
+      !oldCandidate.IsStructurallyValid() || oldCandidate.generation != ticket.generation ||
+      oldCandidate.identity != ticket.identity ||
+      oldCandidate.lifecycle != PresentationTargetLifecycle::PREPARING ||
+      oldCandidate.useAdmission != PresentationTargetUseAdmission::CLOSED ||
       !successorIdentity.IsValid() || !cancelledCorrelation ||
       !cancelledCorrelation->IsValid())
     return fail("SUPERSESSION_INPUT_INVALID");
@@ -14039,13 +14043,11 @@ bool CWinSystemWaylandVulkan::CompletePqVideoGuiGeometrySupersession(
       *m_runtimeRecipe.outputTransitionCorrelation != *cancelledCorrelation)
     return fail("SUPERSESSION_CANCELLED_CORRELATION_MISMATCH");
   auto& authority = GetPresentationTargetAuthority();
-  const auto before = authority.Snapshot();
-  if (!authority.IsActivationTicketCurrent(ticket) || !before.active || !before.preparing ||
-      before.retiring || before.preparing->generation != oldCandidate.generation ||
-      before.preparing->identity != oldCandidate.identity ||
-      before.preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
+  auto before = authority.Snapshot();
+  if (!before.active || !before.preparing || before.retiring ||
       before.active->generation != *ticket.expectedActive ||
-      before.active->lifecycle != PresentationTargetLifecycle::ACTIVE)
+      before.active->lifecycle != PresentationTargetLifecycle::ACTIVE ||
+      before.active->useAdmission != PresentationTargetUseAdmission::CLOSED)
     return fail("SUPERSESSION_TICKET_OR_TARGET_STALE");
 
   const auto native = GetNativeSurfaceSnapshotForRuntime();
@@ -14062,16 +14064,22 @@ bool CWinSystemWaylandVulkan::CompletePqVideoGuiGeometrySupersession(
   if (result != PresentationTargetCoordinatorResult::ACCEPTED)
     return fail("SUPERSESSION_AUTHORITY_REJECTED");
   const auto after = authority.Snapshot();
-  // This exact activation ticket was checked above and the active predecessor remains the same
-  // physical PTA owner. During candidate activation its use-admission is deliberately CLOSED;
-  // geometry requalification may preserve that closed state, but must never reopen it here.
+  if (!after.active || !after.preparing || !after.terminal || after.retiring ||
+      after.active->generation != *ticket.expectedActive ||
+      after.preparing->identity != successorIdentity ||
+      after.terminal->generation != ticket.generation || after.terminal->identity != ticket.identity)
+    return fail("SUPERSESSION_RECEIPT_ROLES_CHANGED");
+  // The authority has either committed the exact mutation or replayed its exact receipt.
+  // Reconstruct the pre-mutation PREPARING role from the controller's immutable retirement
+  // record, not from the already-replaced live role. The physical predecessor remains CLOSED.
+  before.preparing = oldCandidate;
   const char* const requalification = RequalifyPqVideoPreparationForDrawableSuccessor(
       before, after, true, cancelledCorrelation);
   if (requalification)
   {
     KODI_VIDEO_DIAGNOSTIC_LOG(
-        LOGERROR,
-        "VULKAN-PQ-GEOMETRY-SUPERSESSION result=FAILED reason=INTENT_REQUALIFICATION "
+        LOGDEBUG,
+        "VULKAN-PQ-GEOMETRY-SUPERSESSION result=DEFERRED reason=INTENT_REQUALIFICATION "
         "detail={} oldTarget={} successorDrawable={}",
         requalification, oldCandidate.generation.value, successorIdentity.drawable.value);
     return fail(requalification);

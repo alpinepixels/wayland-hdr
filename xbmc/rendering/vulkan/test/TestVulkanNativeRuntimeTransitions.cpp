@@ -324,6 +324,7 @@ struct FirstPresentationScenario
   bool qualifyPqCandidateFrameRetentionDuringUnavailableSelection{false};
   bool qualifyPqGeometryAttachmentCancelledWhileQueued{false};
   bool qualifyPqGeometryReverseWhileAttachmentQueued{false};
+  bool qualifyPqGeometryFinalizationDeferred{false};
 };
 struct MailboxHandoffScenario
 {
@@ -11130,6 +11131,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                          "the drawable snapshot changed";
                   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
                                    FirstPresentationPromotionConsumed(system));
+                  if (scenario.firstPresentation.qualifyPqGeometryFinalizationDeferred)
+                  {
+                    // Fault the independent recipe gate after exact cancellation, before the
+                    // candidate's owner retirement reaches target replacement.
+                    WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipeUpdatePendingForTesting(
+                        system, true);
+                  }
                   for (unsigned int pass = 0; pass < 96; ++pass)
                   {
                     CompleteTimeline(state);
@@ -11216,6 +11224,31 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       break;
                   }
                   retainedTargets = system.GetPresentationTargetAuthority().Snapshot();
+                  if (scenario.firstPresentation.qualifyPqGeometryFinalizationDeferred)
+                  {
+                    WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipeUpdatePendingForTesting(
+                        system, false);
+                    ASSERT_TRUE(retainedTargets.preparing);
+                    ASSERT_EQ(retainedTargets.preparing->identity.drawable,
+                              *reversedGeometry.drawableGeneration);
+                    const auto committedGeneration = retainedTargets.preparing->generation;
+                    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                    HasDiscardedGeometryRetirement(system));
+                    ASSERT_STREQ(WaylandVulkanOutputRealizationTestAccess::
+                                     RuntimeControllerLastProgressFailureReason(system),
+                                 "RUNTIME_RECIPE_UPDATE_PENDING");
+                    const auto presentsBeforeRetry = state.presents;
+                    static_cast<void>(WaylandVulkanOutputRealizationTestAccess::
+                                          ProgressRuntimeController(system));
+                    retainedTargets = system.GetPresentationTargetAuthority().Snapshot();
+                    ASSERT_TRUE(retainedTargets.preparing);
+                    EXPECT_EQ(retainedTargets.preparing->generation, committedGeneration);
+                    EXPECT_EQ(state.presents, presentsBeforeRetry);
+                    ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                                     HasDiscardedGeometryRetirement(system))
+                        << "GEOMETRY_FINALIZATION_REPLAY: recipe recovery must consume the exact "
+                           "already-committed target supersession without allocating another";
+                  }
                   detachedLeasesAfterTargetRelease =
                       WaylandVulkanOutputRealizationTestAccess::
                           DiscardedGeometryRetirementOutstandingLeases(system);
@@ -27881,6 +27914,28 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       << "only exact native submission and matching PRESENTED feedback promote the replacement";
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, PqGeometryFinalizationResumesAfterDeferredRecipe)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqGeometryReverseWhileAttachmentQueued = true,
+              .qualifyPqGeometryFinalizationDeferred = true},
+      }, &observations);
+  EXPECT_TRUE(observations.pqVideoGuiDrawableSuccessorOutputCompleted);
+  EXPECT_TRUE(observations.pqVideoGuiDrawableSuccessorPresented);
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
        ActivePqVideoGuiDrawableSuccessorReversesTo3840AfterExactPresented)
 {
@@ -29580,6 +29635,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "firstPresentation.qualifyPqGeometryAttachmentCancelledWhileQueued");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometryReverseWhileAttachmentQueued,
                  "firstPresentation.qualifyPqGeometryReverseWhileAttachmentQueued");
+  expectDisabled(defaults.firstPresentation.qualifyPqGeometryFinalizationDeferred,
+                 "firstPresentation.qualifyPqGeometryFinalizationDeferred");
   EXPECT_EQ(defaults.presentationPermit.queuePresentResultForPermitTest, VK_SUCCESS);
   EXPECT_EQ(defaults.executionProgress.continuousFrameCount, 0U);
   EXPECT_EQ(defaults.executionProgress.delayedGpuCompletionOwnerPasses, 0U);

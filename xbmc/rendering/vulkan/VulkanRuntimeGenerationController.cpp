@@ -2806,16 +2806,18 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     if (!targets.active || !targets.preparing || targets.retiring ||
         targets.active->generation != retirement.physicalPredecessorTarget.generation ||
         targets.active->identity != retirement.physicalPredecessorTarget.identity ||
-        targets.preparing->generation != retirement.executionTargetGeneration ||
-        targets.preparing->identity != retirement.executionTargetIdentity ||
         targets.preparing->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::PREPARING)
     {
       m_lastProgressFailureReason = "PQ_GEOMETRY_REPLACEMENT_TARGET_IDENTITY_CHANGED";
       return VulkanRuntimeGenerationProgress::WAITING;
     }
     const char* rejectionReason{};
+    const KODI::VIDEO::PresentationTargetInstance oldCandidate{
+        retirement.executionTargetIdentity, retirement.executionTargetGeneration,
+        KODI::VIDEO::PresentationTargetLifecycle::PREPARING,
+        KODI::VIDEO::PresentationTargetUseAdmission::CLOSED};
     if (!m_host.CompletePqVideoGuiGeometrySupersession(
-            *retirement.activationTicket, *targets.preparing,
+            *retirement.activationTicket, oldCandidate,
             retirement.initiallyRequestedSuccessor, retirement.cancelledCorrelation,
             &rejectionReason))
     {

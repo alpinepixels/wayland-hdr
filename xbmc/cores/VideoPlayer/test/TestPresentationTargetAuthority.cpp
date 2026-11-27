@@ -335,6 +335,56 @@ TEST(TestPresentationTargetAuthority,
             PresentationTargetCoordinatorResult::STALE_GENERATION);
 }
 
+TEST(TestPresentationTargetAuthority, ExactGeometrySupersessionReceiptCannotAuthorizeNewActivation)
+{
+  PresentationTargetAuthority authority;
+  const auto activeIdentity = Identity(10);
+  ASSERT_EQ(authority.PublishSemanticTarget(activeIdentity),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto active = authority.Snapshot().active;
+  ASSERT_TRUE(active);
+  ASSERT_EQ(authority.CloseActiveUseAdmission(active->generation, active->identity),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto oldIdentity = activeIdentity;
+  oldIdentity.drawable.value += 1;
+  auto newIdentity = oldIdentity;
+  newIdentity.drawable.value += 1;
+  const auto oldGeneration = authority.BeginPreparing(oldIdentity);
+  ASSERT_TRUE(oldGeneration);
+  const auto ticket = authority.PrepareActivation(
+      {*oldGeneration, oldIdentity, PresentationTargetReadiness::READY,
+       PresentationTargetReadiness::READY, PresentationTargetReadiness::READY},
+      active->generation);
+  ASSERT_TRUE(ticket);
+  ASSERT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(*ticket, newIdentity),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto successor = authority.Snapshot().preparing;
+  ASSERT_TRUE(successor);
+  ASSERT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(*ticket, newIdentity),
+            PresentationTargetCoordinatorResult::ACCEPTED)
+      << "GEOMETRY_SUPERSESSION_RECEIPT_REPLAY: exact retry must not allocate another target";
+  ASSERT_TRUE(authority.Snapshot().preparing);
+  EXPECT_EQ(authority.Snapshot().preparing->generation, successor->generation);
+  EXPECT_FALSE(authority.IsActivationTicketCurrent(*ticket));
+  EXPECT_EQ(authority.CommitActivation(*ticket), PresentationTargetCoordinatorResult::STALE_GENERATION);
+  auto foreign = *ticket;
+  ++foreign.serial;
+  EXPECT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(foreign, newIdentity),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  auto other = newIdentity;
+  other.drawable.value += 1;
+  EXPECT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(*ticket, other),
+            PresentationTargetCoordinatorResult::STALE_GENERATION);
+  const auto nextTicket = authority.PrepareActivation(
+      {successor->generation, newIdentity, PresentationTargetReadiness::READY,
+       PresentationTargetReadiness::READY, PresentationTargetReadiness::READY}, active->generation);
+  ASSERT_TRUE(nextTicket);
+  ASSERT_TRUE(authority.CancelActivation(*nextTicket));
+  EXPECT_EQ(authority.SupersedeUnpresentedGeometryReplacementActivation(*ticket, newIdentity),
+            PresentationTargetCoordinatorResult::STALE_GENERATION)
+      << "a newer ticket invalidates the old receipt even if that newer ticket is cancelled";
+}
+
 TEST(TestPresentationTargetAuthority, AbandonsExactPreparingActivationAndPreservesActivePredecessor)
 {
   PresentationTargetAuthority authority;

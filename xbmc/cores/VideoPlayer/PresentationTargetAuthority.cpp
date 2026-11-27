@@ -233,16 +233,38 @@ PresentationTargetAuthority::SupersedeUnpresentedGeometryReplacementActivation(
 {
   std::scoped_lock lock(m_mutex);
   if (!ticket.IsValid() || !successorIdentity.IsValid() || ticket.reaffirmsActive ||
-      !ticket.expectedActive || !m_activationTicket || *m_activationTicket != ticket ||
-      successorIdentity.drawable == ticket.identity.drawable)
+      !ticket.expectedActive || successorIdentity.drawable == ticket.identity.drawable)
     return PresentationTargetCoordinatorResult::STALE_GENERATION;
+
+  const auto snapshot = m_coordinator.Snapshot();
+  if (!m_activationTicket || *m_activationTicket != ticket)
+  {
+    // Replaying the completed mutation is not activation authorization. Only the exact
+    // retired ticket and unchanged PREPARING successor may borrow its completion proof.
+    const auto& receipt = m_geometrySupersessionReceipt;
+    if (!m_activationTicket && receipt && receipt->retiredTicket == ticket &&
+        m_activationTicketSerial == ticket.serial &&
+        receipt->successorIdentity == successorIdentity && snapshot.active &&
+        snapshot.active->generation == *ticket.expectedActive &&
+        snapshot.active->lifecycle == PresentationTargetLifecycle::ACTIVE &&
+        snapshot.active->useAdmission == PresentationTargetUseAdmission::CLOSED &&
+        !snapshot.retiring && snapshot.preparing &&
+        snapshot.preparing->generation == receipt->successorGeneration &&
+        snapshot.preparing->identity == receipt->successorIdentity &&
+        snapshot.preparing->lifecycle == PresentationTargetLifecycle::PREPARING &&
+        snapshot.preparing->useAdmission == PresentationTargetUseAdmission::CLOSED &&
+        snapshot.terminal && snapshot.terminal->generation == ticket.generation &&
+        snapshot.terminal->identity == ticket.identity &&
+        snapshot.terminal->lifecycle == PresentationTargetLifecycle::TERMINAL)
+      return PresentationTargetCoordinatorResult::ACCEPTED;
+    return PresentationTargetCoordinatorResult::STALE_GENERATION;
+  }
 
   auto expectedSuccessor = ticket.identity;
   expectedSuccessor.drawable = successorIdentity.drawable;
   if (expectedSuccessor != successorIdentity)
     return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
 
-  const auto snapshot = m_coordinator.Snapshot();
   if (!snapshot.active || snapshot.active->generation != *ticket.expectedActive ||
       snapshot.active->lifecycle != PresentationTargetLifecycle::ACTIVE ||
       snapshot.active->useAdmission != PresentationTargetUseAdmission::CLOSED ||
@@ -256,7 +278,12 @@ PresentationTargetAuthority::SupersedeUnpresentedGeometryReplacementActivation(
   const auto result = m_coordinator.SupersedePreparingCandidate(
       ticket.generation, ticket.identity, successorIdentity);
   if (result == PresentationTargetCoordinatorResult::ACCEPTED)
+  {
+    const auto after = m_coordinator.Snapshot();
+    m_geometrySupersessionReceipt = GeometrySupersessionReceipt{
+        ticket, after.preparing->generation, successorIdentity};
     m_activationTicket.reset();
+  }
   return result;
 }
 
@@ -408,6 +435,7 @@ void PresentationTargetAuthority::Reset()
   std::scoped_lock lock(m_mutex);
   if (m_activationTicket)
     return;
+  m_geometrySupersessionReceipt.reset();
   m_coordinator.Reset();
 }
 

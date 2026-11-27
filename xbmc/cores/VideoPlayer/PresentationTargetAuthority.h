@@ -52,6 +52,8 @@ public:
       const PresentationTargetIdentity& successorIdentity);
   //! Supersede only an unsubmitted geometry replacement. The exact ACTIVE predecessor remains
   //! current while the obsolete PREPARING drawable is terminalized and its replacement begins.
+  //! An exact retry of that mutation returns ACCEPTED only while the receipt's roles remain
+  //! current and no newer activation ticket has been issued. It never grants activation.
   [[nodiscard]] PresentationTargetCoordinatorResult
   SupersedeUnpresentedGeometryReplacementActivation(
       const PresentationTargetActivationTicket& ticket,
@@ -89,6 +91,15 @@ private:
   mutable std::mutex m_mutex;
   PresentationTargetCoordinator m_coordinator;
   std::optional<PresentationTargetActivationTicket> m_activationTicket;
+  // Exact non-authorizing receipt for the geometry supersession mutation. The next
+  // activation ticket or a change of either target role makes replay ineligible.
+  struct GeometrySupersessionReceipt
+  {
+    PresentationTargetActivationTicket retiredTicket;
+    PresentationTargetGeneration successorGeneration;
+    PresentationTargetIdentity successorIdentity;
+  };
+  std::optional<GeometrySupersessionReceipt> m_geometrySupersessionReceipt;
   std::uint64_t m_activationTicketSerial{};
 };
 

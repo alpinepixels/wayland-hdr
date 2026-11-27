@@ -120,6 +120,12 @@ public:
     return system.m_runtimeRecipeUpdatePending;
   }
 
+  static void SetRuntimeRecipeUpdatePendingForTesting(CWinSystemWaylandVulkan& system,
+                                                     bool pending)
+  {
+    system.m_runtimeRecipeUpdatePending = pending;
+  }
+
   static KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::RecipeIdentity
   RuntimeControllerRecipeIdentity(const CWinSystemWaylandVulkan& system)
   {
