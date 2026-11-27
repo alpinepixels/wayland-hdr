@@ -1684,72 +1684,165 @@ TEST(TestGUIWindowTransition, GuiOnlyControlTreeRejectsExternalAndUnprocessedCon
 
 TEST(TestGUIFontScroll, InitialDelayOnlyInvalidatesScrollingModeTransition)
 {
+  using namespace std::chrono_literals;
   CTestWinSystem winSystem;
   CScopedWinSystemRegistration registration(winSystem);
 
   CGUIFont font("test", 0, 0, 0, 1.0f, 1.0f, nullptr);
   const vecText text{'A'};
+  const CScrollInfo::Clock::time_point start{};
 
   for (const int speed : {60, -60})
   {
-    SCOPED_TRACE(speed);
-
-    CScrollInfo scroll(50, 0, speed);
-    const float initialPosition = scroll.m_pixelPos;
-
-    for (unsigned int remaining = 49; remaining > 0; --remaining)
+    for (const auto interval : {7ms, 16ms, 100ms, 500ms})
     {
-      EXPECT_FALSE(font.UpdateScrollInfo(text, scroll));
-      EXPECT_EQ(remaining, scroll.m_waitTime);
+      SCOPED_TRACE(speed);
+      SCOPED_TRACE(interval.count());
+      CScrollInfo scroll(CScrollInfo::defaultWait, 0, speed);
+      const float initialPosition = scroll.m_pixelPos;
+      const auto deadline = start + CScrollInfo::defaultWait;
+
+      EXPECT_TRUE(scroll.IsWaiting());
+      EXPECT_FALSE(scroll.GetWaitDeadline().has_value());
+      for (auto now = start; now < deadline; now += interval)
+      {
+        EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, now));
+        EXPECT_TRUE(scroll.IsWaiting());
+        ASSERT_TRUE(scroll.GetWaitDeadline().has_value());
+        EXPECT_EQ(deadline, *scroll.GetWaitDeadline());
+        EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
+      }
+
+      EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, deadline - 1ms));
+      // The exact deadline changes the font's rendering mode, not its position.
+      EXPECT_TRUE(font.UpdateScrollInfo(text, scroll, deadline));
+      EXPECT_FALSE(scroll.IsWaiting());
+      EXPECT_FALSE(scroll.GetWaitDeadline().has_value());
       EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
+
+      // Supply measured-width equivalents without requiring a GPU font.
+      scroll.m_widthValid = true;
+      scroll.m_textWidth = 80.0f;
+      scroll.m_totalWidth = 100.0f;
+      EXPECT_TRUE(font.UpdateScrollInfo(text, scroll, deadline + interval));
+      EXPECT_GT(scroll.m_pixelPos, initialPosition);
     }
-
-    // The final step changes the font's rendering mode.
-    EXPECT_TRUE(font.UpdateScrollInfo(text, scroll));
-    EXPECT_EQ(0u, scroll.m_waitTime);
-    EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
-
-    // Supply measured-width equivalents without requiring a GPU font.
-    scroll.m_widthValid = true;
-    scroll.m_textWidth = 80.0f;
-    scroll.m_totalWidth = 100.0f;
-
-    // Genuine scrolling movement must continue to invalidate.
-    EXPECT_TRUE(font.UpdateScrollInfo(text, scroll));
-    EXPECT_GT(scroll.m_pixelPos, initialPosition);
-
-    // A new scrolling cycle restores the original delay.
-    scroll.Reset();
-    EXPECT_EQ(50u, scroll.m_waitTime);
-    EXPECT_FALSE(font.UpdateScrollInfo(text, scroll));
-    EXPECT_EQ(49u, scroll.m_waitTime);
   }
+}
+
+TEST(TestGUIFontScroll, RepeatedProcessingAtSameTimeDoesNotConsumeDelay)
+{
+  using namespace std::chrono_literals;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CGUIFont font("test", 0, 0, 0, 1.0f, 1.0f, nullptr);
+  const vecText text{'A'};
+  CScrollInfo scroll(50ms, 0, 60);
+  const CScrollInfo::Clock::time_point start{};
+
+  for (int i = 0; i < 100; ++i)
+    EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start));
+
+  EXPECT_TRUE(scroll.IsWaiting());
+  ASSERT_TRUE(scroll.GetWaitDeadline().has_value());
+  EXPECT_EQ(start + 50ms, *scroll.GetWaitDeadline());
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start + 49ms));
+  EXPECT_TRUE(font.UpdateScrollInfo(text, scroll, start + 50ms));
+  EXPECT_FLOAT_EQ(0.0f, scroll.m_pixelPos);
+}
+
+TEST(TestGUIFontScroll, LateProcessingCompletesDelayWithoutCatchupMovement)
+{
+  using namespace std::chrono_literals;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CGUIFont font("test", 0, 0, 0, 1.0f, 1.0f, nullptr);
+  const vecText text{'A'};
+  CScrollInfo scroll(50ms, 4, 60);
+  const CScrollInfo::Clock::time_point start{};
+
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start));
+  EXPECT_TRUE(font.UpdateScrollInfo(text, scroll, start + 5s));
+  EXPECT_FALSE(scroll.IsWaiting());
+  EXPECT_FLOAT_EQ(-4.0f, scroll.m_pixelPos);
+  scroll.m_widthValid = true;
+  scroll.m_textWidth = 80.0f;
+  scroll.m_totalWidth = 100.0f;
+  EXPECT_TRUE(font.UpdateScrollInfo(text, scroll, start + 5s + 16ms));
+  EXPECT_NEAR(-3.0f, scroll.m_pixelPos, 0.001f);
+}
+
+TEST(TestGUIFontScroll, ResetRearmsDelayOnFirstEligibleUpdate)
+{
+  using namespace std::chrono_literals;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CGUIFont font("test", 0, 0, 0, 1.0f, 1.0f, nullptr);
+  const vecText text{'A'};
+  CScrollInfo scroll(50ms, 4, 60);
+  const CScrollInfo::Clock::time_point start{};
+
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start));
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start + 25ms));
+  scroll.Reset();
+  EXPECT_TRUE(scroll.IsWaiting());
+  EXPECT_FALSE(scroll.GetWaitDeadline().has_value());
+  EXPECT_FLOAT_EQ(-4.0f, scroll.m_pixelPos);
+
+  const auto restart = start + 10s;
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, restart));
+  ASSERT_TRUE(scroll.GetWaitDeadline().has_value());
+  EXPECT_EQ(restart + 50ms, *scroll.GetWaitDeadline());
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, restart + 49ms));
+  EXPECT_TRUE(font.UpdateScrollInfo(text, scroll, restart + 50ms));
+  scroll.Reset();
+  EXPECT_TRUE(scroll.IsWaiting());
+  EXPECT_FALSE(scroll.GetWaitDeadline().has_value());
 }
 
 TEST(TestGUIFontScroll, StationaryTextDoesNotInvalidateDuringScrollDelay)
 {
+  using namespace std::chrono_literals;
   CTestWinSystem winSystem;
   CScopedWinSystemRegistration registration(winSystem);
 
   CGUIFont font("test", 0, 0, 0, 1.0f, 1.0f, nullptr);
   const vecText text{'A'};
-
-  CScrollInfo scroll(3, 0, 60);
+  CScrollInfo scroll(50ms, 0, 60);
   scroll.SetSpeed(0);
+  const CScrollInfo::Clock::time_point start{};
 
-  const float initialPosition = scroll.m_pixelPos;
-
-  for (unsigned int remaining = 3; remaining > 0; --remaining)
-  {
-    EXPECT_FALSE(font.UpdateScrollInfo(text, scroll));
-    EXPECT_EQ(remaining - 1, scroll.m_waitTime);
-    EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
-  }
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start));
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start + 49ms));
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start + 50ms));
+  EXPECT_FALSE(scroll.IsWaiting());
+  EXPECT_FALSE(scroll.GetWaitDeadline().has_value());
 
   scroll.m_widthValid = true;
   scroll.m_textWidth = 80.0f;
   scroll.m_totalWidth = 100.0f;
+  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll, start + 100ms));
+  EXPECT_FLOAT_EQ(0.0f, scroll.m_pixelPos);
+}
 
-  EXPECT_FALSE(font.UpdateScrollInfo(text, scroll));
-  EXPECT_FLOAT_EQ(initialPosition, scroll.m_pixelPos);
+TEST(TestGUIFontScroll, ZeroDelayStartsMovingWithoutArmingDeadline)
+{
+  using namespace std::chrono_literals;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CGUIFont font("test", 0, 0, 0, 1.0f, 1.0f, nullptr);
+  const vecText text{'A'};
+  CScrollInfo scroll(0ms, 0, 60);
+  scroll.m_widthValid = true;
+  scroll.m_textWidth = 80.0f;
+  scroll.m_totalWidth = 100.0f;
+  const CScrollInfo::Clock::time_point start{};
+
+  EXPECT_FALSE(scroll.IsWaiting());
+  EXPECT_FALSE(scroll.GetWaitDeadline().has_value());
+  EXPECT_TRUE(font.UpdateScrollInfo(text, scroll, start));
+  EXPECT_GT(scroll.m_pixelPos, 0.0f);
+  scroll.Reset();
+  EXPECT_FALSE(scroll.IsWaiting());
+  EXPECT_FALSE(scroll.GetWaitDeadline().has_value());
 }

@@ -20,7 +20,7 @@ CGUILabel::CGUILabel(float posX,
     m_textLayout(labelInfo.font, overflow == OVER_FLOW_WRAP, height),
     m_scrolling(overflow == OVER_FLOW_SCROLL),
     m_overflowType(overflow),
-    m_scrollInfo(50, 0, labelInfo.scrollSpeed, labelInfo.scrollSuffix),
+    m_scrollInfo(CScrollInfo::defaultWait, 0, labelInfo.scrollSpeed, labelInfo.scrollSuffix),
     m_renderRect(),
     m_maxRect(posX, posY, posX + width, posY + height)
 {

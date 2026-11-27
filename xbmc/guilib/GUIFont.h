@@ -16,7 +16,9 @@
 #include "utils/ColorUtils.h"
 
 #include <assert.h>
+#include <chrono>
 #include <math.h>
+#include <optional>
 #include <span>
 #include <stdint.h>
 #include <string>
@@ -62,7 +64,12 @@ constexpr int FONT_STYLES_COUNT = 7;
 class CScrollInfo
 {
 public:
-  CScrollInfo(unsigned int wait = 50,
+  using Clock = std::chrono::steady_clock;
+
+  // Preserve the nominal 50-pass delay at 60 Hz, independently of processing cadence.
+  static constexpr std::chrono::milliseconds defaultWait{833};
+
+  CScrollInfo(std::chrono::milliseconds wait = defaultWait,
               float pos = 0,
               int speed = defaultSpeed,
               const std::string& scrollSuffix = " | ");
@@ -70,7 +77,8 @@ public:
   void SetSpeed(int speed) { m_pixelSpeed = speed * 0.001f; }
   void Reset()
   {
-    m_waitTime = m_initialWait;
+    m_waiting = m_initialWait.count() > 0;
+    m_waitDeadline.reset();
     // pixelPos is where we start the current letter, so is measured
     // to the left of the text rendering's left edge.  Thus, a negative
     // value will mean the text starts to the right
@@ -85,10 +93,14 @@ public:
   }
   float GetPixelsPerFrame();
 
+  bool IsWaiting() const { return m_waiting; }
+  // Unarmed waits have no deadline yet; they still require an initial processing pass.
+  std::optional<Clock::time_point> GetWaitDeadline() const { return m_waitDeadline; }
+  // Returns true only when a pending delay is completed by processing.
+  bool AdvanceWait(Clock::time_point now);
+
   float m_pixelPos;
   float m_pixelSpeed;
-  unsigned int m_waitTime;
-  unsigned int m_initialWait;
   float m_initialPos;
   vecText m_suffix;
   mutable float m_textWidth;
@@ -100,6 +112,9 @@ public:
   static const int defaultSpeed = 60;
 
 private:
+  std::chrono::milliseconds m_initialWait;
+  bool m_waiting{false};
+  std::optional<Clock::time_point> m_waitDeadline;
   float m_averageFrameTime;
   uint32_t m_lastFrameTime;
 };
@@ -165,7 +180,9 @@ public:
     DrawTextInternal(x, y, colors, shadowColor, text, alignment, maxPixelWidth, isScrolling);
   }
 
-  bool UpdateScrollInfo(std::span<const character_t> text, CScrollInfo& scrollInfo);
+  bool UpdateScrollInfo(std::span<const character_t> text,
+                        CScrollInfo& scrollInfo,
+                        std::optional<CScrollInfo::Clock::time_point> now = std::nullopt);
 
   float GetTextWidth(std::span<const character_t> text);
   float GetCharWidth(character_t ch);
