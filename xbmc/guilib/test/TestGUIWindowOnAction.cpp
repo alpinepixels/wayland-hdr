@@ -2067,6 +2067,93 @@ TEST(TestGUIProcessingObservation, NestedAndOffThreadObservationsAreIsolated)
   EXPECT_TRUE(observed.skippedOrNestedTraversal);
 }
 
+TEST(TestGUIProcessingObservation, UnanimatedControlResetsTransformWithoutReadingGeometry)
+{
+  class CGeometryCountingControl : public CUnfocusableControl
+  {
+  public:
+    CGeometryCountingControl() : CUnfocusableControl(WINDOW_ID, CHILD_ID) {}
+
+    float GetXPosition() const override
+    {
+      ++geometryReads;
+      return CUnfocusableControl::GetXPosition();
+    }
+    float GetYPosition() const override
+    {
+      ++geometryReads;
+      return CUnfocusableControl::GetYPosition();
+    }
+    float GetWidth() const override
+    {
+      ++geometryReads;
+      return CUnfocusableControl::GetWidth();
+    }
+    float GetHeight() const override
+    {
+      ++geometryReads;
+      return CUnfocusableControl::GetHeight();
+    }
+    bool AdvanceAnimation(unsigned int time) { return Animate(time); }
+    void SeedTransform()
+    {
+      m_transform.SetFader(0.2f);
+      m_transform.depth = 12;
+    }
+    const TransformMatrix& Transform() const { return m_transform; }
+
+    mutable unsigned int geometryReads{0};
+  };
+
+  CGeometryCountingControl control;
+  control.SeedTransform();
+  EXPECT_FALSE(control.AdvanceAnimation(1));
+  EXPECT_EQ(control.geometryReads, 0u);
+  EXPECT_TRUE(control.Transform() == TransformMatrix{});
+
+  control.SetAnimations({CAnimation::CreateFader(100.0f, 50.0f, 50, 100, ANIM_TYPE_FOCUS)});
+  control.QueueAnimation(ANIM_TYPE_FOCUS);
+  control.AdvanceAnimation(2);
+  EXPECT_EQ(control.geometryReads, 4u);
+
+  control.SetAnimations({});
+  control.SeedTransform();
+  control.geometryReads = 0;
+  EXPECT_FALSE(control.AdvanceAnimation(3));
+  EXPECT_EQ(control.geometryReads, 0u);
+  EXPECT_TRUE(control.Transform() == TransformMatrix{});
+}
+
+TEST(TestGUIProcessingObservation, AdaptiveExpressionsPreserveResultsAcrossReordering)
+{
+  // These list-item expressions require no windows or GUI service registration.
+  // A standalone manager also avoids window-system-dependent GUI teardown.
+  CGUIInfoManager info;
+  auto any = info.Register("ListItem.IsFolder|ListItem.IsSelected", WINDOW_ID);
+  auto both = info.Register("ListItem.IsFolder+ListItem.IsSelected", WINDOW_ID);
+  ASSERT_TRUE(any);
+  ASSERT_TRUE(both);
+  ASSERT_TRUE(any->ListItemDependent());
+  ASSERT_TRUE(both->ListItemDependent());
+
+  CFileItem item;
+  // Alternate decisive children repeatedly. List-dependent expressions must
+  // evaluate each item even within one information cache generation.
+  for (unsigned int i = 0; i < 32; ++i)
+  {
+    for (const auto& values : {std::pair{false, true}, std::pair{true, false},
+                               std::pair{false, false}, std::pair{true, true}})
+    {
+      const auto [folder, selected] = values;
+      item.SetFolder(folder);
+      item.Select(selected);
+      EXPECT_EQ(any->Get(WINDOW_ID, &item), folder || selected);
+      EXPECT_EQ(both->Get(WINDOW_ID, &item), folder && selected);
+    }
+    info.ResetCache();
+  }
+}
+
 TEST(TestGUIProcessingObservation, ControlAnimationReportsCadenceDuringDelayAndMotion)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;

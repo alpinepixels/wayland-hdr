@@ -961,8 +961,12 @@ bool CGUIControl::Animate(unsigned int currentTime)
   GUIVISIBLE visible = m_visible;
 
   m_transform.Reset();
-  bool changed = false;
+  // Preserve the identity reset even when animations have just been removed.
+  // Without animation definitions there is no effect that needs the center.
+  if (m_animations.empty())
+    return false;
 
+  bool changed = false;
   CPoint center(GetXPosition() + GetWidth() * 0.5f, GetYPosition() + GetHeight() * 0.5f);
   for (unsigned int i = 0; i < m_animations.size(); i++)
   {
