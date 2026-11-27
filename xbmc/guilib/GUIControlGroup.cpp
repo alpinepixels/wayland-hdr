@@ -103,7 +103,9 @@ void CGUIControlGroup::Process(unsigned int currentTime, CDirtyRegionList &dirty
   }
 
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
-  CGUIControl::Process(currentTime, dirtyregions);
+  // The group region is the union of its children, not its own geometry.
+  // Avoid projecting four corners only to overwrite that result immediately.
+  m_hasProcessed = true;
   m_renderRegion = rect;
 }
 

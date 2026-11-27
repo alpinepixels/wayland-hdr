@@ -2124,6 +2124,53 @@ TEST(TestGUIProcessingObservation, UnanimatedControlResetsTransformWithoutReadin
   EXPECT_TRUE(control.Transform() == TransformMatrix{});
 }
 
+TEST(TestGUIProcessingObservation, GroupPublishesChildUnionWithoutProjectingOwnGeometry)
+{
+  class CGeometryCountingGroup : public CGUIControlGroup
+  {
+  public:
+    CGeometryCountingGroup(int parent, int id)
+      : CGUIControlGroup(parent, id, 20.0f, 30.0f, 400.0f, 300.0f)
+    {
+    }
+
+    CRect CalcRenderRegion() const override
+    {
+      ++geometryReads;
+      return CGUIControlGroup::CalcRenderRegion();
+    }
+
+    mutable unsigned int geometryReads{0};
+  };
+
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  CGeometryCountingGroup group(WINDOW_ID, GROUP_ID);
+  CDirtyRegionList regions;
+
+  group.Process(1, regions);
+  EXPECT_TRUE(group.HasProcessed());
+  EXPECT_EQ(group.GetRenderRegion(), CRect{});
+  EXPECT_EQ(group.geometryReads, 0u);
+
+  auto* nested = new CGeometryCountingGroup(GROUP_ID, CHILD_ID);
+  auto* child = new CUnfocusableControl(CHILD_ID, DEFAULT_CONTROL_ID);
+  nested->AddControl(child);
+  group.AddControl(nested);
+  group.Process(2, regions);
+
+  EXPECT_TRUE(nested->HasProcessed());
+  EXPECT_TRUE(child->HasProcessed());
+  EXPECT_EQ(group.GetRenderRegion(), child->GetRenderRegion());
+  EXPECT_EQ(nested->GetRenderRegion(), child->GetRenderRegion());
+  EXPECT_EQ(group.geometryReads, 0u);
+  EXPECT_EQ(nested->geometryReads, 0u);
+}
+
 TEST(TestGUIProcessingObservation, AdaptiveExpressionsPreserveResultsAcrossReordering)
 {
   // These list-item expressions require no windows or GUI service registration.

@@ -1742,7 +1742,8 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
   {
     const size_t before = m_dirtyregions.size();
     pWindow->DoProcess(currentTime, m_dirtyregions);
-    recordContribution(pWindow->GetID(), false, false, before);
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      recordContribution(pWindow->GetID(), false, false, before);
   }
 
   // Reuse the immutable registry snapshot until registration changes.
@@ -1768,7 +1769,10 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
     {
       const size_t before = m_dirtyregions.size();
       window->DoProcess(currentTime, m_dirtyregions);
-      recordContribution(window->GetID(), true, window->IsDialogRunning(), before);
+      // IsDialogRunning may dispatch into an add-on implementation. Only
+      // query it here when the recorder will consume the observation.
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+        recordContribution(window->GetID(), true, window->IsDialogRunning(), before);
     }
   }
 
