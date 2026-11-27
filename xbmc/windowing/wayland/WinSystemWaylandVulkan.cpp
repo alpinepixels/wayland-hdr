@@ -6715,11 +6715,12 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // Emit a compact causal decision only for the first-presentation/deferred boundary. The
   // result names the first observed caller gate; reason 119 separately records whether the
   // exact runtime actually entered its PQ presentation owner.
-  if (firstCandidatePresentation || retryAfterFrameCallback ||
-      retryFirstCandidateAfterFrameCallback ||
-      disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::
-                        WAITING_FOR_FRAME_CALLBACK ||
-      disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT)
+  if (genericSdrDiagnostics &&
+      (firstCandidatePresentation || retryAfterFrameCallback ||
+       retryFirstCandidateAfterFrameCallback ||
+       disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::
+                         WAITING_FOR_FRAME_CALLBACK ||
+       disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT))
   {
     using Decision = KODI::UTILS::FlightWaylandPresenterDecision;
     Decision decision = Decision::OTHER;
@@ -6756,27 +6757,24 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       decision = Decision::RUNTIME_PRESENTATION_DEFERRED;
 
     const uint64_t callbackRequestId = FrameCallbackTraceGeneration();
-    if (KODI::UTILS::FlightRecorderIsEnabled())
-    {
-      const auto transition = m_pqSurfaceActivation.Transition();
-      const auto activePermit = pqPresentation ? pqPresentation->ActivePermit()
-                                               : std::optional<KODI::VIDEO::VideoPresentationPermit>{};
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
-          decision == Decision::ACTIVATION_COMMIT_BARRIER
-              ? KODI::UTILS::FlightEvent::DEFER : KODI::UTILS::FlightEvent::STATE,
-          static_cast<uint16_t>(decision), 264,
-          {runtime ? runtime->OwnerInstanceIdentity().value : 0,
-           runtime ? runtime->Generation() : 0,
-           transition ? transition->target.surface.generation : target.surface.generation,
-           transition ? transition->target.drawable.value : target.drawable.value,
-           transition ? transition->target.presentationGeneration : targetGeneration,
-           static_cast<uint64_t>(m_pqSurfaceActivation.Phase()), callbackRequestId,
-           presentationFeedbackId, selectedPqOutput.facts[0],
-           selectedPqOutput.facts[1],
-           activePermit ? activePermit->identity.value : 0,
-           static_cast<uint64_t>(m_pqSurfaceActivation.IsPoisonedSurface(target.surface))});
-    }
+    const auto transition = m_pqSurfaceActivation.Transition();
+    const auto activePermit = pqPresentation ? pqPresentation->ActivePermit()
+                                             : std::optional<KODI::VIDEO::VideoPresentationPermit>{};
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
+        decision == Decision::ACTIVATION_COMMIT_BARRIER
+            ? KODI::UTILS::FlightEvent::DEFER : KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(decision), 264,
+        {runtime ? runtime->OwnerInstanceIdentity().value : 0,
+         runtime ? runtime->Generation() : 0,
+         transition ? transition->target.surface.generation : target.surface.generation,
+         transition ? transition->target.drawable.value : target.drawable.value,
+         transition ? transition->target.presentationGeneration : targetGeneration,
+         static_cast<uint64_t>(m_pqSurfaceActivation.Phase()), callbackRequestId,
+         presentationFeedbackId, selectedPqOutput.facts[0],
+         selectedPqOutput.facts[1],
+         activePermit ? activePermit->identity.value : 0,
+         static_cast<uint64_t>(m_pqSurfaceActivation.IsPoisonedSurface(target.surface))});
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
         disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED
@@ -7327,57 +7325,57 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         !HasOpenVulkanSdrReservation(*surface))
       m_idlePresentRender = IdlePresentWait::POST_PRESENTATION_CALLBACK;
   }
-  uint64_t pendingFlags{};
-  if (m_runtimeRecipeUpdatePending)
-    pendingFlags |= uint64_t{1} << 0;
-  if (m_runtimeController && m_runtimeController->StagedExecutionRuntime())
-    pendingFlags |= uint64_t{1} << 1;
-  if (runtime && runtime->PqPresentationGraph() && runtime->PqPresentationGraph()->IsPending())
-    pendingFlags |= uint64_t{1} << 2;
-  if (HasFrameCallbackTraceRequest())
-    pendingFlags |= uint64_t{1} << 3;
-  if (presentationFeedbackId != 0 && !presentationFeedbackCancelledForCallbackRetry)
-    pendingFlags |= uint64_t{1} << 4;
-  if (postTargets.retiring)
-    pendingFlags |= uint64_t{1} << 5;
-  if (m_runtimeController && m_runtimeController->PendingFirstPresentationAuthority())
-    pendingFlags |= uint64_t{1} << 6;
-  if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT)
-    pendingFlags |= uint64_t{1} << 7;
-  uint16_t firstBlocker{};
-  uint16_t nextEdge{};
-  if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT)
-  {
-    firstBlocker = 1; // exact surface-commit defer decision is recorded separately as reason 117
-    nextEdge = HasFrameCallbackTraceRequest() ? 1 : 2;
-  }
-  else if (pqReadiness == PqFrameReadiness::WAITING)
-  {
-    firstBlocker = 2;
-    nextEdge = 3;
-  }
-  else if (m_runtimeRecipeUpdatePending)
-  {
-    firstBlocker = 3;
-    nextEdge = 4;
-  }
-  else if (pendingFlags & (uint64_t{1} << 5))
-  {
-    firstBlocker = 4;
-    nextEdge = 5;
-  }
-  else if (retryAfterFrameCallback)
-  {
-    firstBlocker = 6; // exact callback completion schedules the next acquire opportunity
-    nextEdge = 1;
-  }
-  else if (pendingFlags & (uint64_t{1} << 3))
-  {
-    firstBlocker = 5;
-    nextEdge = 1;
-  }
   if (genericSdrDiagnostics)
   {
+    uint64_t pendingFlags{};
+    if (m_runtimeRecipeUpdatePending)
+      pendingFlags |= uint64_t{1} << 0;
+    if (m_runtimeController && m_runtimeController->StagedExecutionRuntime())
+      pendingFlags |= uint64_t{1} << 1;
+    if (runtime && runtime->PqPresentationGraph() && runtime->PqPresentationGraph()->IsPending())
+      pendingFlags |= uint64_t{1} << 2;
+    if (HasFrameCallbackTraceRequest())
+      pendingFlags |= uint64_t{1} << 3;
+    if (presentationFeedbackId != 0 && !presentationFeedbackCancelledForCallbackRetry)
+      pendingFlags |= uint64_t{1} << 4;
+    if (postTargets.retiring)
+      pendingFlags |= uint64_t{1} << 5;
+    if (m_runtimeController && m_runtimeController->PendingFirstPresentationAuthority())
+      pendingFlags |= uint64_t{1} << 6;
+    if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT)
+      pendingFlags |= uint64_t{1} << 7;
+    uint16_t firstBlocker{};
+    uint16_t nextEdge{};
+    if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT)
+    {
+      firstBlocker = 1; // exact surface-commit defer decision is recorded separately as reason 117
+      nextEdge = HasFrameCallbackTraceRequest() ? 1 : 2;
+    }
+    else if (pqReadiness == PqFrameReadiness::WAITING)
+    {
+      firstBlocker = 2;
+      nextEdge = 3;
+    }
+    else if (m_runtimeRecipeUpdatePending)
+    {
+      firstBlocker = 3;
+      nextEdge = 4;
+    }
+    else if (pendingFlags & (uint64_t{1} << 5))
+    {
+      firstBlocker = 4;
+      nextEdge = 5;
+    }
+    else if (retryAfterFrameCallback)
+    {
+      firstBlocker = 6; // exact callback completion schedules the next acquire opportunity
+      nextEdge = 1;
+    }
+    else if (pendingFlags & (uint64_t{1} << 3))
+    {
+      firstBlocker = 5;
+      nextEdge = 1;
+    }
     const auto* const gui = runtime ? runtime->GuiGraph() : nullptr;
     const auto* const composition = runtime ? runtime->CompositionGraph() : nullptr;
     const auto* const outputGraph = runtime ? runtime->OutputGraph() : nullptr;
@@ -7452,21 +7450,21 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
          composition ? static_cast<uint64_t>(composition->Executor().State()) + 1 : 0,
          outputGraph ? static_cast<uint64_t>(outputGraph->Executor().State()) + 1 : 0,
          presenter ? static_cast<uint64_t>(presenter->IsPending()) : 0});
-  }
-  if (pendingFlags != 0 && KODI::UTILS::FlightRecorderIsEnabled())
-  {
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::GUI_OUTPUT_LIFECYCLE,
-        KODI::UTILS::FlightEvent::DEFER, firstBlocker,
-        static_cast<uint16_t>(KODI::UTILS::FlightGuiOutputReason::BLOCKED_WORK),
-        {KODI::UTILS::NextFlightDiagnosticIdentity(),
-         KODI::UTILS::CurrentFlightApplicationIteration(),
-         runtime ? runtime->OwnerInstanceIdentity().value : 0,
-         runtime ? runtime->Generation() : 0,
-         postTargets.active ? postTargets.active->generation.value : 0,
-         postTargets.preparing ? postTargets.preparing->generation.value : 0,
-         pendingFlags, static_cast<uint64_t>(pqReadiness), static_cast<uint64_t>(disposition),
-         FrameCallbackTraceGeneration(), presentationFeedbackId, nextEdge});
+    if (pendingFlags != 0)
+    {
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_OUTPUT_LIFECYCLE,
+          KODI::UTILS::FlightEvent::DEFER, firstBlocker,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiOutputReason::BLOCKED_WORK),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           KODI::UTILS::CurrentFlightApplicationIteration(),
+           runtime ? runtime->OwnerInstanceIdentity().value : 0,
+           runtime ? runtime->Generation() : 0,
+           postTargets.active ? postTargets.active->generation.value : 0,
+           postTargets.preparing ? postTargets.preparing->generation.value : 0,
+           pendingFlags, static_cast<uint64_t>(pqReadiness), static_cast<uint64_t>(disposition),
+           FrameCallbackTraceGeneration(), presentationFeedbackId, nextEdge});
+    }
   }
 }
 
