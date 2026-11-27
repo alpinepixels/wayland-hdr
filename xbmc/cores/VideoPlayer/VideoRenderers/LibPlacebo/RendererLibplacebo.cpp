@@ -260,13 +260,13 @@ void LogCadenceNoDraw(KODI::VIDEO::PresentationCadenceNoDrawReason reason,
 
   KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(reason);
   const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "STAGE5-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
-             "identity={}:{}:{} reason={}",
-             serials.renderLoopSerial, serials.swapSerial, current.ToString(), past.ToString(),
-             work && work->IsValid() ? work->workGeneration : 0, identity.epoch, identity.sequence,
-             identity.timelineGeneration,
-             KODI::VIDEO::PresentationCadenceNoDrawReasonName(reason));
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "PLAYBACK-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
+      "identity={}:{}:{} reason={}",
+      serials.renderLoopSerial, serials.swapSerial, current.ToString(), past.ToString(),
+      work && work->IsValid() ? work->workGeneration : 0, identity.epoch, identity.sequence,
+      identity.timelineGeneration, KODI::VIDEO::PresentationCadenceNoDrawReasonName(reason));
 }
 
 std::optional<KODI::VIDEO::VideoImportedRepresentation> ToImportedRepresentation(
@@ -572,7 +572,8 @@ struct CRendererLibplacebo::StandaloneGraph
 
     core->ResetTemporalState();
     if (PeakDetectionDiagnosticsEnabled())
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG, "STAGE5-COLOR-PEAK cache-reset scope=SOURCE_LIFECYCLE");
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
+                                 "PLAYBACK-COLOR-PEAK cache-reset scope=SOURCE_LIFECYCLE");
   }
 
   [[nodiscard]] OpenGLContextRetirementDisposition Retire(
@@ -610,16 +611,17 @@ struct CRendererLibplacebo::StandaloneGraph
           const auto previous = stablePresentation->Invalidate();
           if (previous)
           {
-            KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-                       "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
-                       "targetGeneration={} contextGeneration={} reason=GRAPH_RETIREMENT",
-                       previous->work.workGeneration, previous->presentation.epoch,
-                       previous->presentation.sequence, previous->presentation.timelineGeneration,
-                       previous->work.resource.primaryHandle
-                           ? previous->work.resource.primaryHandle->ToString()
-                           : "none",
-                       previous->targetIdentity.targetGeneration,
-                       previous->targetIdentity.executionContext.contextGeneration);
+            KODI_VULKAN_DIAGNOSTIC_LOGF(
+                LOGDEBUG,
+                "PLAYBACK-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
+                "targetGeneration={} contextGeneration={} reason=GRAPH_RETIREMENT",
+                previous->work.workGeneration, previous->presentation.epoch,
+                previous->presentation.sequence, previous->presentation.timelineGeneration,
+                previous->work.resource.primaryHandle
+                    ? previous->work.resource.primaryHandle->ToString()
+                    : "none",
+                previous->targetIdentity.targetGeneration,
+                previous->targetIdentity.executionContext.contextGeneration);
           }
         }
         const auto completion = MaintainCompletions();
@@ -832,7 +834,7 @@ void LogStage5VisibleTarget(const CRendererLibplacebo::StandaloneGraph& graph,
   const auto producer = graph.outputPreparationRenderTargetProducer.GetSnapshot();
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGDEBUG,
-      "STAGE5-PRESENT visible-target phase={} requestedHandle={} valid={} "
+      "PLAYBACK-PRESENT visible-target phase={} requestedHandle={} valid={} "
       "presentation={}:{}:{} visibleHandle={} workSlot={}:{} work={} "
       "contentGeneration={} lifecycle={} targetGeneration={} publicationGeneration={} "
       "producerAvailability={}",
@@ -1105,8 +1107,9 @@ StandaloneTargetSelection SelectStandaloneTarget(
       }, targetUse);
   if (!reservation.IsAccepted())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING, "STAGE5-TARGET reserve rejected handle={} status={}",
-               transaction.identity.frame.ToString(), static_cast<int>(reservation.status));
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING, "PLAYBACK-TARGET reserve rejected handle={} status={}",
+                                transaction.identity.frame.ToString(),
+                                static_cast<int>(reservation.status));
     return {};
   }
   return {reservation.target, reservation, std::nullopt};
@@ -1198,27 +1201,28 @@ bool PromoteStablePresentation(CRendererLibplacebo::StandaloneGraph& graph,
   }
   if (previous)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
-               "targetGeneration={} contextGeneration={} reason=REPLACED_BY_NEWER_STABLE",
-               previous->work.workGeneration, previous->presentation.epoch,
-               previous->presentation.sequence, previous->presentation.timelineGeneration,
-               previous->work.resource.primaryHandle
-                   ? previous->work.resource.primaryHandle->ToString()
-                   : "none",
-               previous->targetIdentity.targetGeneration,
-               previous->targetIdentity.executionContext.contextGeneration);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG,
+        "PLAYBACK-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
+        "targetGeneration={} contextGeneration={} reason=REPLACED_BY_NEWER_STABLE",
+        previous->work.workGeneration, previous->presentation.epoch,
+        previous->presentation.sequence, previous->presentation.timelineGeneration,
+        previous->work.resource.primaryHandle ? previous->work.resource.primaryHandle->ToString()
+                                              : "none",
+        previous->targetIdentity.targetGeneration,
+        previous->targetIdentity.executionContext.contextGeneration);
   }
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "STAGE5-PRESENTATION stable-promote work={} identity={}:{}:{} handle={} "
-             "targetGeneration={} contextGeneration={} replacedWork={}",
-             content.identity.renderedWork.workGeneration, content.presentation.epoch,
-             content.presentation.sequence, content.presentation.timelineGeneration,
-             content.identity.renderedWork.resource.primaryHandle
-                 ? content.identity.renderedWork.resource.primaryHandle->ToString()
-                 : "none",
-             targetIdentity->targetGeneration, targetIdentity->executionContext.contextGeneration,
-             previous ? previous->work.workGeneration : 0);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "PLAYBACK-PRESENTATION stable-promote work={} identity={}:{}:{} handle={} "
+      "targetGeneration={} contextGeneration={} replacedWork={}",
+      content.identity.renderedWork.workGeneration, content.presentation.epoch,
+      content.presentation.sequence, content.presentation.timelineGeneration,
+      content.identity.renderedWork.resource.primaryHandle
+          ? content.identity.renderedWork.resource.primaryHandle->ToString()
+          : "none",
+      targetIdentity->targetGeneration, targetIdentity->executionContext.contextGeneration,
+      previous ? previous->work.workGeneration : 0);
   return true;
 }
 
@@ -1230,16 +1234,16 @@ void InvalidateStablePresentation(CRendererLibplacebo::StandaloneGraph& graph, c
   if (!previous)
     return;
   graph.isolatedTargets->InvalidateStable(previous->work);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "STAGE5-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
-             "targetGeneration={} contextGeneration={} reason={}",
-             previous->work.workGeneration, previous->presentation.epoch,
-             previous->presentation.sequence, previous->presentation.timelineGeneration,
-             previous->work.resource.primaryHandle
-                 ? previous->work.resource.primaryHandle->ToString()
-                 : "none",
-             previous->targetIdentity.targetGeneration,
-             previous->targetIdentity.executionContext.contextGeneration, reason);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "PLAYBACK-PRESENTATION stable-retire work={} identity={}:{}:{} handle={} "
+      "targetGeneration={} contextGeneration={} reason={}",
+      previous->work.workGeneration, previous->presentation.epoch, previous->presentation.sequence,
+      previous->presentation.timelineGeneration,
+      previous->work.resource.primaryHandle ? previous->work.resource.primaryHandle->ToString()
+                                            : "none",
+      previous->targetIdentity.targetGeneration,
+      previous->targetIdentity.executionContext.contextGeneration, reason);
 }
 
 
@@ -1751,7 +1755,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
-          "STAGE5-P7 software-primary-import identity={}:{}:{} status=SUCCESS textures={} "
+          "PLAYBACK-P7 software-primary-import identity={}:{}:{} status=SUCCESS textures={} "
           "planes={} sampleDepth={} storageBits={} bitShift={} importer={} vaapi=false",
           stagedIdentity.epoch, stagedIdentity.sequence, stagedIdentity.timelineGeneration,
           importedLayout->importedTextureCount, importedLayout->libplaceboPlaneCount,
@@ -1869,7 +1873,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
               KODI::VIDEO::LIBPLACEBO::PresentationResourceRole::ENHANCEMENT_LAYER;
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
-          "STAGE5-FEL association readiness stage=realization handle={} identity={}:{}:{} "
+          "PLAYBACK-FEL association readiness stage=realization handle={} identity={}:{}:{} "
           "primarySequence={} primaryTimeline={} expectedEnhancementSequence={} "
           "enhancementPresent={} enhancementSequence={} enhancementTimeline={} decoderEpoch={} "
           "nlqActive={} exactAssociation={} auxiliaryLeasePresent={} "
@@ -2028,7 +2032,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                                        visibleAfterFailure->identity == previousVisibleContent;
         KODI_VULKAN_DIAGNOSTIC_LOGF(
             LOGDEBUG,
-            "STAGE5-PRESENT realization failure handle={} status={} work={} targetMutated={} "
+            "PLAYBACK-PRESENT realization failure handle={} status={} work={} targetMutated={} "
             "previousVisibleHandle={} previousPublicationGeneration={} "
             "retiredPublicationGeneration={} preservedPrevious={}",
             handle.ToString(), static_cast<int>(render.status), render.work.workGeneration,
@@ -2037,8 +2041,8 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                     previousVisibleContent.renderedWork.resource.primaryHandle
                 ? previousVisibleContent.renderedWork.resource.primaryHandle->ToString()
                 : "none",
-            previousProducerPublicationGeneration,
-            producerRetirement.publicationGeneration, preservedPrevious);
+            previousProducerPublicationGeneration, producerRetirement.publicationGeneration,
+            preservedPrevious);
         LogStage5VisibleTarget(graph, "after-realization-failure", handle);
       }
       KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR, "STANDALONE-LIBPLACEBO render failed handle={} work={} status={}",
@@ -2460,7 +2464,7 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   if (CLibplaceboGpuStageFenceTrace::IsEnabled())
   {
     graph->gpuStageFences = std::make_unique<CLibplaceboGpuStageFenceTrace>();
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "STAGE5-GPU-STAGE enabled capacity=64");
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "PLAYBACK-GPU-STAGE enabled capacity=64");
   }
   graph->vaapiExporter = std::make_unique<CVaapiDmaBufExportAdapter>();
 
@@ -2502,7 +2506,8 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
       STANDALONE_TARGET_POOL_CAPACITY);
   graph->stablePresentation =
       std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboStablePresentationOwner>();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STAGE5-PRESENTATION target-pool capacity={}", STANDALONE_TARGET_POOL_CAPACITY);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "PLAYBACK-PRESENTATION target-pool capacity={}",
+                              STANDALONE_TARGET_POOL_CAPACITY);
   graph->executor = std::make_unique<CLibplaceboRenderExecutor>();
   graph->presentationLayoutOwner = std::make_unique<CLibplaceboPresentationLayoutOwner>();
 
@@ -2847,7 +2852,7 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
         { return resource.role == KODI::VIDEO::LIBPLACEBO::PresentationResourceRole::ENHANCEMENT_LAYER; });
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
-        "STAGE5-FEL resource reservation primaryIdentity={}:{}:{} primarySource={}:{} "
+        "PLAYBACK-FEL resource reservation primaryIdentity={}:{}:{} primarySource={}:{} "
         "enhancementSource={}:{} decoderEpoch={} handle={} slot={}:{} enhancementLease={}:{}",
         picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
         execution.contributors.primary.packetSequence,
@@ -2864,14 +2869,15 @@ RendererSubmissionResult CRendererLibplacebo::SubmitVideoPicture(
   if (execution.contributors.enhancement && !m_graph->firstAssociatedSubmissionLogged)
   {
     const auto& enhancement = *execution.contributors.enhancement;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "STAGE5-RUNTIME milestone=FIRST_ASSOCIATED_RENDERER_SUBMISSION "
-               "handle={} identity={}:{}:{} primarySequence={} enhancementSequence={} "
-               "contributorTimeline={} enhancementEpoch={} rendererExecutionGeneration={}",
-               handle.ToString(), picture.identity.epoch, picture.identity.sequence,
-               picture.identity.timelineGeneration, execution.contributors.primary.packetSequence,
-               enhancement.identity.packetSequence, enhancement.identity.timelineGeneration,
-               enhancement.decoderEpoch, execution.RendererExecutionGeneration());
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "PLAYBACK-RUNTIME milestone=FIRST_ASSOCIATED_RENDERER_SUBMISSION "
+        "handle={} identity={}:{}:{} primarySequence={} enhancementSequence={} "
+        "contributorTimeline={} enhancementEpoch={} rendererExecutionGeneration={}",
+        handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+        picture.identity.timelineGeneration, execution.contributors.primary.packetSequence,
+        enhancement.identity.packetSequence, enhancement.identity.timelineGeneration,
+        enhancement.decoderEpoch, execution.RendererExecutionGeneration());
     m_graph->firstAssociatedSubmissionLogged = true;
   }
   return {RendererSubmissionStatus::ACCEPTED, RendererSubmissionDisposition::BACKEND_RETAINED};
@@ -3105,17 +3111,12 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   if (!graphPresent || !lifecycleQualified || !exactCurrent ||
       !queueIndexValid || !handleGenerationValid)
   {
-    CLog::Log(
-        LOGERROR,
-        "R1-LP-T-PREP gate=ENTRY result=REJECT "
-        "graphPresent={} lifecycleQualified={} exactCurrent={} "
-        "queueIndexValid={} handleGenerationValid={} handle={}",
-        graphPresent,
-        lifecycleQualified,
-        exactCurrent,
-        queueIndexValid,
-        handleGenerationValid,
-        handle.ToString());
+    CLog::Log(LOGERROR,
+              "TRANSITION-LP-T-PREP gate=ENTRY result=REJECT "
+              "graphPresent={} lifecycleQualified={} exactCurrent={} "
+              "queueIndexValid={} handleGenerationValid={} handle={}",
+              graphPresent, lifecycleQualified, exactCurrent, queueIndexValid,
+              handleGenerationValid, handle.ToString());
     return;
   }
 
@@ -3123,14 +3124,11 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   if (!backend.IsReady() ||
       backend.executionContext.contextGeneration != m_graph->contextGeneration)
   {
-    CLog::Log(
-        LOGERROR,
-        "R1-LP-T-PREP gate=BACKEND result=REJECT "
-        "backendReady={} backendExecution={} graphContext={} handle={}",
-        backend.IsReady(),
-        backend.executionContext.contextGeneration,
-        m_graph->contextGeneration,
-        handle.ToString());
+    CLog::Log(LOGERROR,
+              "TRANSITION-LP-T-PREP gate=BACKEND result=REJECT "
+              "backendReady={} backendExecution={} graphContext={} handle={}",
+              backend.IsReady(), backend.executionContext.contextGeneration,
+              m_graph->contextGeneration, handle.ToString());
     return;
   }
 
@@ -3158,20 +3156,14 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
         !executionHandlePresent || !executionHandleMatch ||
         !rendererGenerationMatch)
     {
-      CLog::Log(
-          LOGERROR,
-          "R1-LP-T-PREP gate=STAGED result=REJECT "
-          "picturePresent={} executionQualified={} "
-          "handlePresent={} handleMatch={} rendererGenerationMatch={} "
-          "stagedRenderer={} renderer={} handle={}",
-          picturePresent,
-          executionQualified,
-          executionHandlePresent,
-          executionHandleMatch,
-          rendererGenerationMatch,
-          staged->execution.RendererExecutionGeneration(),
-          GetRendererExecutionGeneration(),
-          handle.ToString());
+      CLog::Log(LOGERROR,
+                "TRANSITION-LP-T-PREP gate=STAGED result=REJECT "
+                "picturePresent={} executionQualified={} "
+                "handlePresent={} handleMatch={} rendererGenerationMatch={} "
+                "stagedRenderer={} renderer={} handle={}",
+                picturePresent, executionQualified, executionHandlePresent, executionHandleMatch,
+                rendererGenerationMatch, staged->execution.RendererExecutionGeneration(),
+                GetRendererExecutionGeneration(), handle.ToString());
       return;
     }
 
@@ -3182,22 +3174,18 @@ void CRendererLibplacebo::PrepareQualifiedOutputRenderTarget(const RenderFrameHa
   }
   else
   {
-    CLog::Log(
-        LOGERROR,
-        "R1-LP-T-PREP gate=STAGED_LOOKUP result=REJECT "
-        "reason=NO_EXACT_STAGED_SUBMISSION handle={} execution={}",
-        handle.ToString(),
-        backend.executionContext.contextGeneration);
+    CLog::Log(LOGERROR,
+              "TRANSITION-LP-T-PREP gate=STAGED_LOOKUP result=REJECT "
+              "reason=NO_EXACT_STAGED_SUBMISSION handle={} execution={}",
+              handle.ToString(), backend.executionContext.contextGeneration);
     return;
   }
 
-  CLog::Log(
-      LOGINFO,
-      "R1-LP-T-PREP gate=STAGED_LOOKUP result=READY "
-      "handle={} execution={} renderer={}",
-      handle.ToString(),
-      backend.executionContext.contextGeneration,
-      GetRendererExecutionGeneration());
+  CLog::Log(LOGINFO,
+            "TRANSITION-LP-T-PREP gate=STAGED_LOOKUP result=READY "
+            "handle={} execution={} renderer={}",
+            handle.ToString(), backend.executionContext.contextGeneration,
+            GetRendererExecutionGeneration());
 
   CStandaloneOpenGLInvocationStateGuard glInvocationState;
 
@@ -3334,11 +3322,11 @@ KODI::VIDEO::ColorOutputSignalSubmissionStatus CRendererLibplacebo::SubmitColorO
   if (!m_graph->firstColorSignalAcknowledgedLogged)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "STAGE5-RUNTIME milestone=FIRST_COLOUR_STATE_ACKNOWLEDGED "
-               "encoding={} mode={} contextGeneration={} "
-               "note=renderer-acknowledgement-not-platform-activation",
-               static_cast<int>(output.encoding), static_cast<int>(output.mode),
-               m_graph->contextGeneration);
+                                "PLAYBACK-RUNTIME milestone=FIRST_COLOUR_STATE_ACKNOWLEDGED "
+                                "encoding={} mode={} contextGeneration={} "
+                                "note=renderer-acknowledgement-not-platform-activation",
+                                static_cast<int>(output.encoding), static_cast<int>(output.mode),
+                                m_graph->contextGeneration);
     m_graph->firstColorSignalAcknowledgedLogged = true;
   }
   return KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
@@ -3461,10 +3449,18 @@ RendererFlushResult CRendererLibplacebo::FlushWithDisposition(
       !m_graph->IsExactCurrent())
   {
     result.backendError = true;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
-               "STANDALONE-LIBPLACEBO flush unavailable reason={} "
-               "exactCurrent=false",
-               static_cast<int>(request.reason));
+    // A flush before the renderer has an execution-qualified graph (for example the resume seek
+    // at playback start) has nothing to flush. Only a qualified graph that is no longer the
+    // exact current one is unexpected.
+    const char* cause = !m_graph ? "NO_GRAPH"
+                        : m_lifecycle != StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED
+                            ? "NOT_EXECUTION_QUALIFIED"
+                            : "GRAPH_NOT_EXACT_CURRENT";
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        m_graph && m_lifecycle == StandaloneLibplaceboLifecycle::EXECUTION_QUALIFIED ? LOGWARNING
+                                                                                     : LOGDEBUG,
+        "STANDALONE-LIBPLACEBO flush unavailable cause={} request={}", cause,
+        static_cast<int>(request.reason));
     return result;
   }
 
@@ -3663,18 +3659,20 @@ RendererReleaseStatus CRendererLibplacebo::TryReleaseBuffer(const RenderFrameHan
       const auto& enhancement = *retainedExecution->contributors.enhancement;
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
-          "STAGE5-FEL resource retirement handle={} slot={}:{} primaryIdentity={}:{}:{} "
+          "PLAYBACK-FEL resource retirement handle={} slot={}:{} primaryIdentity={}:{}:{} "
           "primarySource={}:{} enhancementSource={}:{} decoderEpoch={} role={} "
           "targetGeneration={} enhancementLease={}:{} result={}",
           handle.ToString(), slot->index, slot->generation, snapshot->presentationIdentity.epoch,
-          snapshot->presentationIdentity.sequence, snapshot->presentationIdentity.timelineGeneration,
+          snapshot->presentationIdentity.sequence,
+          snapshot->presentationIdentity.timelineGeneration,
           retainedExecution->contributors.primary.packetSequence,
           retainedExecution->contributors.primary.timelineGeneration,
           enhancement.identity.packetSequence, enhancement.identity.timelineGeneration,
           enhancement.decoderEpoch, static_cast<int>(resource.lease.role),
           m_graph->target->Descriptor().identity.targetGeneration,
           resource.lease.auxiliaryIdentity ? resource.lease.auxiliaryIdentity->resourceId : 0,
-          resource.lease.auxiliaryIdentity ? resource.lease.auxiliaryIdentity->lifetimeGeneration : 0,
+          resource.lease.auxiliaryIdentity ? resource.lease.auxiliaryIdentity->lifetimeGeneration
+                                           : 0,
           static_cast<int>(retired));
     }
     if (retired == KODI::VIDEO::LIBPLACEBO::RendererSlotTransitionStatus::ACCEPTED ||
@@ -4102,9 +4100,9 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
                                                 authorization.rendererExecutionGeneration};
       return true;
     }
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-PRESENTATION stable-redraw unavailable handle={} reason={} status={}",
-               handle.ToString(), reason, static_cast<int>(result.status));
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG, "PLAYBACK-PRESENTATION stable-redraw unavailable handle={} reason={} status={}",
+        handle.ToString(), reason, static_cast<int>(result.status));
     return false;
   };
 
@@ -4142,10 +4140,9 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   {
     if (!targetSelection.reservation)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
-          LOGERROR,
-          "STAGE5-TARGET new render missing exact reservation handle={}",
-          handle.ToString());
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
+                                  "PLAYBACK-TARGET new render missing exact reservation handle={}",
+                                  handle.ToString());
 
       if (redrawStable("TARGET_RESERVATION_MISSING"))
         return {};
@@ -4167,14 +4164,15 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
         if (!m_graph->isolatedTargets->Commit(*targetSelection.reservation,
                                               content->identity.renderedWork))
         {
-          KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR, "STAGE5-TARGET reservation commit rejected handle={}", handle.ToString());
+          KODI_VULKAN_DIAGNOSTIC_LOGF(
+              LOGERROR, "PLAYBACK-TARGET reservation commit rejected handle={}", handle.ToString());
           if (redrawStable("TARGET_COMMIT_REJECTED"))
             return {};
           return {};
         }
-        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STAGE5-TARGET render work={} targetGeneration={}",
-                   content->identity.renderedWork.workGeneration,
-                   targetSelection.reservation->targetIdentity.targetGeneration);
+        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "PLAYBACK-TARGET render work={} targetGeneration={}",
+                                    content->identity.renderedWork.workGeneration,
+                                    targetSelection.reservation->targetIdentity.targetGeneration);
       }
       else
       {
@@ -4200,7 +4198,7 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       {
         KODI_VULKAN_DIAGNOSTIC_LOGF(
             LOGDEBUG,
-            "STAGE5-PRESENT realization not-presented handle={} preGpuFailure={} "
+            "PLAYBACK-PRESENT realization not-presented handle={} preGpuFailure={} "
             "exactContentReady={} completionBindingReady={} producerReady={}",
             handle.ToString(), realized.realization.IsPreGpuFailure(), realized.exactContentReady,
             realized.completionBindingReady, realized.producerReady);
@@ -4228,15 +4226,12 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
         !SamePresentation(retainedContent->presentation,
                           authorization.identity))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
-          LOGERROR,
-          "STAGE5-PRESENTATION repeat-target exact ownership rejected "
-          "identity={}:{}:{} handle={} retainedWork={}",
-          authorization.identity.epoch,
-          authorization.identity.sequence,
-          authorization.identity.timelineGeneration,
-          handle.ToString(),
-          retainedWork.workGeneration);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
+                                  "PLAYBACK-PRESENTATION repeat-target exact ownership rejected "
+                                  "identity={}:{}:{} handle={} retainedWork={}",
+                                  authorization.identity.epoch, authorization.identity.sequence,
+                                  authorization.identity.timelineGeneration, handle.ToString(),
+                                  retainedWork.workGeneration);
 
       if (redrawStable("RETAINED_EXACT_WORK_STALE"))
         return {};
@@ -4248,17 +4243,13 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
 
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
-        "STAGE5-PRESENTATION repeat-target-ready "
+        "PLAYBACK-PRESENTATION repeat-target-ready "
         "identity={}:{}:{} handle={} rendererSlot={}:{} "
         "retainedWork={} targetGeneration={} contextGeneration={}",
-        authorization.identity.epoch,
-        authorization.identity.sequence,
-        authorization.identity.timelineGeneration,
-        handle.ToString(),
-        transaction->identity.rendererSlot.index,
-        transaction->identity.rendererSlot.generation,
-        retainedWork.workGeneration,
-        targetIdentity ? targetIdentity->targetGeneration : 0,
+        authorization.identity.epoch, authorization.identity.sequence,
+        authorization.identity.timelineGeneration, handle.ToString(),
+        transaction->identity.rendererSlot.index, transaction->identity.rendererSlot.generation,
+        retainedWork.workGeneration, targetIdentity ? targetIdentity->targetGeneration : 0,
         targetIdentity ? targetIdentity->executionContext.contextGeneration : 0);
   }
 
@@ -4303,10 +4294,12 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     m_graph->isolatedTargets->MarkPresentationUse(current->identity.renderedWork);
     const auto targetIdentity = m_graph->isolatedTargets->TargetIdentity(current->identity.renderedWork);
     KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-TARGET presentation-use work={} handle={} targetGeneration={} contextGeneration={}",
-               current->identity.renderedWork.workGeneration, handle.ToString(),
-               targetIdentity ? targetIdentity->targetGeneration : 0,
-               targetIdentity ? targetIdentity->executionContext.contextGeneration : 0);
+                                "PLAYBACK-TARGET presentation-use work={} handle={} "
+                                "targetGeneration={} contextGeneration={}",
+                                current->identity.renderedWork.workGeneration, handle.ToString(),
+                                targetIdentity ? targetIdentity->targetGeneration : 0,
+                                targetIdentity ? targetIdentity->executionContext.contextGeneration
+                                               : 0);
     if (const auto damage =
             KODI::VIDEO::LIBPLACEBO::ResolveLibplaceboPresentationDamageRegion(*publishedLayout))
     {
@@ -4316,9 +4309,9 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     if (!PromoteStablePresentation(*m_graph, *targetSelection.target, authorization,
                                    *fieldRealization, publishedLayout->surface))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-PRESENTATION stable promotion rejected handle={} work={}",
-                 handle.ToString(), current->identity.renderedWork.workGeneration);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR, "PLAYBACK-PRESENTATION stable promotion rejected handle={} work={}",
+          handle.ToString(), current->identity.renderedWork.workGeneration);
     }
   }
 
@@ -4332,8 +4325,9 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
         { return resource.role == KODI::VIDEO::LIBPLACEBO::PresentationResourceRole::ENHANCEMENT_LAYER; });
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
-        "STAGE5-FEL presentation handle={} work={} primaryIdentity={}:{}:{} primarySource={}:{} "
-        "enhancementSource={}:{} decoderEpoch={} targetGeneration={} enhancementLease={}:{} status={}",
+        "PLAYBACK-FEL presentation handle={} work={} primaryIdentity={}:{}:{} primarySource={}:{} "
+        "enhancementSource={}:{} decoderEpoch={} targetGeneration={} enhancementLease={}:{} "
+        "status={}",
         handle.ToString(), current->identity.renderedWork.workGeneration,
         authorization.identity.epoch, authorization.identity.sequence,
         authorization.identity.timelineGeneration,
@@ -4357,16 +4351,16 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
       !m_graph->firstAssociatedPresentationIssuedLogged)
   {
     const auto& enhancement = *transaction->execution.contributors.enhancement;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "STAGE5-RUNTIME milestone=FIRST_ASSOCIATED_BASE_PRESENTATION_ISSUED "
-               "handle={} identity={}:{}:{} transactionGeneration={} primarySequence={} "
-               "enhancementSequence={} contributorTimeline={} enhancementEpoch={}",
-               handle.ToString(), authorization.identity.epoch, authorization.identity.sequence,
-               authorization.identity.timelineGeneration,
-               transaction->identity.transactionGeneration,
-               transaction->execution.contributors.primary.packetSequence,
-               enhancement.identity.packetSequence, enhancement.identity.timelineGeneration,
-               enhancement.decoderEpoch);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "PLAYBACK-RUNTIME milestone=FIRST_ASSOCIATED_BASE_PRESENTATION_ISSUED "
+        "handle={} identity={}:{}:{} transactionGeneration={} primarySequence={} "
+        "enhancementSequence={} contributorTimeline={} enhancementEpoch={}",
+        handle.ToString(), authorization.identity.epoch, authorization.identity.sequence,
+        authorization.identity.timelineGeneration, transaction->identity.transactionGeneration,
+        transaction->execution.contributors.primary.packetSequence,
+        enhancement.identity.packetSequence, enhancement.identity.timelineGeneration,
+        enhancement.decoderEpoch);
     m_graph->firstAssociatedPresentationIssuedLogged = true;
   }
 

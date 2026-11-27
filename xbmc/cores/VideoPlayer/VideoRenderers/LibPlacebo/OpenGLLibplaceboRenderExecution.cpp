@@ -50,19 +50,20 @@ bool Finalize(void*, void* transaction, bool submitted, const LibplaceboRenderEx
   if (submitted && DiagnosticGpuFinishEnabled())
   {
     const auto& authority = request.authority;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-FEL gpu-sync work={} handle={}:{} primaryIdentity={}:{}:{} "
-               "targetGeneration={} enhancementAttached={} glFinishBegin=true",
-               authority.work.workGeneration, authority.work.slot.index,
-               authority.work.slot.generation, authority.presentationIdentity.epoch,
-               authority.presentationIdentity.sequence,
-               authority.presentationIdentity.timelineGeneration,
-               authority.target.targetGeneration, request.sourceFrame->enhancement_layer != nullptr);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG,
+        "PLAYBACK-FEL gpu-sync work={} handle={}:{} primaryIdentity={}:{}:{} "
+        "targetGeneration={} enhancementAttached={} glFinishBegin=true",
+        authority.work.workGeneration, authority.work.slot.index, authority.work.slot.generation,
+        authority.presentationIdentity.epoch, authority.presentationIdentity.sequence,
+        authority.presentationIdentity.timelineGeneration, authority.target.targetGeneration,
+        request.sourceFrame->enhancement_layer != nullptr);
     glFinish();
     const GLenum error = glGetError();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STAGE5-FEL gpu-sync-complete work={} handle={}:{} glError={}",
-               authority.work.workGeneration, authority.work.slot.index,
-               authority.work.slot.generation, static_cast<unsigned int>(error));
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
+                                "PLAYBACK-FEL gpu-sync-complete work={} handle={}:{} glError={}",
+                                authority.work.workGeneration, authority.work.slot.index,
+                                authority.work.slot.generation, static_cast<unsigned int>(error));
   }
 
   glBindVertexArray(static_cast<GLuint>(state->callerVao));

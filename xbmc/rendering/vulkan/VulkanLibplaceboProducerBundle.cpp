@@ -1038,7 +1038,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     if (picture.vulkanDecodedPicture)
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGINFO,
-          "VD5-IMPORT-ATTACH status={} importer=VULKAN_FRAME frame={}:{}:{} slot={}/{}",
+          "VULKAN-DECODE-IMPORT-ATTACH status={} importer=VULKAN_FRAME frame={}:{}:{} slot={}/{}",
           attachStatus == RendererSlotImportStatus::ACCEPTED ? "success" : "failure",
           picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
           staged.handle.index, staged.handle.generation);
@@ -1453,7 +1453,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   if (picture.vulkanDecodedPicture)
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGINFO,
-        "VD5-WORK-SUBMIT status=success frame={}:{}:{} slot={}/{} workGeneration={}",
+        "VULKAN-DECODE-WORK-SUBMIT status=success frame={}:{}:{} slot={}/{} workGeneration={}",
         picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
         staged.handle.index, staged.handle.generation, render.work.workGeneration);
   const auto policy = ResolveVideoSignalEnvelopePolicy(
@@ -2252,13 +2252,14 @@ RendererReleaseStatus VulkanLibplaceboProducerBundle::ReleaseRendererFrame(
       {
         const bool terminal = retired == RendererSlotTransitionStatus::ACCEPTED ||
                               retired == RendererSlotTransitionStatus::ALREADY_TERMINAL;
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
-            terminal ? LOGINFO : LOGDEBUG,
-            "VD5-RETIRE requested={} handle={} slot={}:{} activeBorrows={} outstandingWork={} "
-            "unmapCount={} terminal={} status={}",
-            resource.retirementRequested, handle.ToString(), slot.index, slot.generation,
-            resource.activeBorrows, resource.outstandingWork.size(), terminal ? 1 : 0, terminal,
-            static_cast<int>(retired));
+        KODI_VULKAN_DIAGNOSTIC_LOGF(terminal ? LOGINFO : LOGDEBUG,
+                                    "VULKAN-DECODE-RETIRE requested={} handle={} slot={}:{} "
+                                    "activeBorrows={} outstandingWork={} "
+                                    "unmapCount={} terminal={} status={}",
+                                    resource.retirementRequested, handle.ToString(), slot.index,
+                                    slot.generation, resource.activeBorrows,
+                                    resource.outstandingWork.size(), terminal ? 1 : 0, terminal,
+                                    static_cast<int>(retired));
       }
       if (retired == RendererSlotTransitionStatus::ACCEPTED ||
           retired == RendererSlotTransitionStatus::ALREADY_TERMINAL)

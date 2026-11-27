@@ -271,16 +271,17 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
 
     const auto identity = resource.presentation.auxiliaryIdentity.value_or(
         PresentationResourceLeaseIdentity{});
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-               "STAGE5-FEL enhancement upload rejected predicate={} lease={}:{} format={} "
-               "extent={}x{} planes={} sampleDepth={} storageDepth={} bitShift={} plane={} "
-               "dataPresent={} stride={}",
-               predicate, identity.resourceId, identity.lifetimeGeneration,
-               static_cast<int>(layout.pixelFormat), layout.decodedWidth, layout.decodedHeight,
-               layout.planeCount, layout.packing.sampleDepth, layout.packing.storageDepth,
-               layout.packing.bitShift, plane,
-               plane >= 0 && plane < YuvImage::MAX_PLANES && sourcePlanes[plane] != nullptr,
-               plane >= 0 && plane < YuvImage::MAX_PLANES ? sourceStrides[plane] : 0);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGERROR,
+        "PLAYBACK-FEL enhancement upload rejected predicate={} lease={}:{} format={} "
+        "extent={}x{} planes={} sampleDepth={} storageDepth={} bitShift={} plane={} "
+        "dataPresent={} stride={}",
+        predicate, identity.resourceId, identity.lifetimeGeneration,
+        static_cast<int>(layout.pixelFormat), layout.decodedWidth, layout.decodedHeight,
+        layout.planeCount, layout.packing.sampleDepth, layout.packing.storageDepth,
+        layout.packing.bitShift, plane,
+        plane >= 0 && plane < YuvImage::MAX_PLANES && sourcePlanes[plane] != nullptr,
+        plane >= 0 && plane < YuvImage::MAX_PLANES ? sourceStrides[plane] : 0);
   };
 
   const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(layout.pixelFormat);
@@ -809,12 +810,13 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
   const AVFrame* frame = request.contributor->GetDecodedFrame();
   if (!layout || frame == nullptr)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-               "STAGE5-FEL enhancement import rejected predicate=SECONDARY_FRAME_LAYOUT "
-               "identity={}:{} epoch={} framePresent={}",
-               request.contributor->GetIdentity().packetSequence,
-               request.contributor->GetIdentity().timelineGeneration,
-               request.contributor->GetFacts().decoderEpoch, frame != nullptr);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGERROR,
+        "PLAYBACK-FEL enhancement import rejected predicate=SECONDARY_FRAME_LAYOUT "
+        "identity={}:{} epoch={} framePresent={}",
+        request.contributor->GetIdentity().packetSequence,
+        request.contributor->GetIdentity().timelineGeneration,
+        request.contributor->GetFacts().decoderEpoch, frame != nullptr);
     return {LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
   }
 
@@ -831,20 +833,22 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
       std::make_unique<CSecondaryContributorImportLifetime>(request.contributor));
   if (result.status != LibplaceboOperationStatus::SUCCESS || !result.imported)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-               "STAGE5-FEL enhancement import failed status={} identity={}:{} epoch={} format={} "
-               "extent={}x{} planes={}",
-               static_cast<int>(result.status), request.contributor->GetIdentity().packetSequence,
-               request.contributor->GetIdentity().timelineGeneration,
-               request.contributor->GetFacts().decoderEpoch, static_cast<int>(layout->pixelFormat),
-               layout->decodedWidth, layout->decodedHeight, layout->planeCount);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGERROR,
+        "PLAYBACK-FEL enhancement import failed status={} identity={}:{} epoch={} format={} "
+        "extent={}x{} planes={}",
+        static_cast<int>(result.status), request.contributor->GetIdentity().packetSequence,
+        request.contributor->GetIdentity().timelineGeneration,
+        request.contributor->GetFacts().decoderEpoch, static_cast<int>(layout->pixelFormat),
+        layout->decodedWidth, layout->decodedHeight, layout->planeCount);
   }
   else
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-FEL enhancement import qualified format={} extent={}x{} planes={} textures={}",
-               av_get_pix_fmt_name(layout->pixelFormat), layout->decodedWidth, layout->decodedHeight,
-               layout->planeCount, result.imported->planes.size());
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG,
+        "PLAYBACK-FEL enhancement import qualified format={} extent={}x{} planes={} textures={}",
+        av_get_pix_fmt_name(layout->pixelFormat), layout->decodedWidth, layout->decodedHeight,
+        layout->planeCount, result.imported->planes.size());
   }
   return {result.status, std::move(result.imported)};
 }

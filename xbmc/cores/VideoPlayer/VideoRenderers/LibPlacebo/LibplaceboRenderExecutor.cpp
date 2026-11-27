@@ -321,16 +321,17 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
-          "STAGE5-FEL realization rejected status=STALE_RESOURCE "
+          "PLAYBACK-FEL realization rejected status=STALE_RESOURCE "
           "predicate=FEL_PRIMARY_EXECUTION_BINDING handle={} slot={}:{} "
           "identity={}:{}:{} executionIdentityPresent={} executionIdentity={}:{}:{} "
           "executionHandlePresent={} executionHandle={} primaryHandlePresent={} primaryHandle={} "
           "samePresentation={}",
           primary.primaryHandle ? primary.primaryHandle->ToString() : "<none>", slot.index,
-          slot.generation, presentation.epoch, presentation.sequence, presentation.timelineGeneration,
-          identity != nullptr, identity ? identity->epoch : 0, identity ? identity->sequence : 0,
-          identity ? identity->timelineGeneration : 0, handle != nullptr,
-          handle ? handle->ToString() : "<none>", primary.primaryHandle.has_value(),
+          slot.generation, presentation.epoch, presentation.sequence,
+          presentation.timelineGeneration, identity != nullptr, identity ? identity->epoch : 0,
+          identity ? identity->sequence : 0, identity ? identity->timelineGeneration : 0,
+          handle != nullptr, handle ? handle->ToString() : "<none>",
+          primary.primaryHandle.has_value(),
           primary.primaryHandle ? primary.primaryHandle->ToString() : "<none>", samePresentation);
     }
     return {{}, LibplaceboOperationStatus::STALE_RESOURCE, std::nullopt};
@@ -362,13 +363,14 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL realization rejected status=STALE_RESOURCE "
-                 "predicate=FEL_PRIMARY_IMPORTED_BORROW handle={} slot={}:{} identity={}:{}:{} "
-                 "borrowStatus={}",
-                 primary.primaryHandle ? primary.primaryHandle->ToString() : "<none>", slot.index,
-                 slot.generation, presentation.epoch, presentation.sequence,
-                 presentation.timelineGeneration, static_cast<int>(sourceBorrow.status));
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL realization rejected status=STALE_RESOURCE "
+          "predicate=FEL_PRIMARY_IMPORTED_BORROW handle={} slot={}:{} identity={}:{}:{} "
+          "borrowStatus={}",
+          primary.primaryHandle ? primary.primaryHandle->ToString() : "<none>", slot.index,
+          slot.generation, presentation.epoch, presentation.sequence,
+          presentation.timelineGeneration, static_cast<int>(sourceBorrow.status));
     }
     LibplaceboRenderResult result{{}, ToStatus(sourceBorrow.status), std::nullopt};
     if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
@@ -406,15 +408,15 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGERROR,
-          "STAGE5-FEL realization rejected status=STALE_RESOURCE "
+          "PLAYBACK-FEL realization rejected status=STALE_RESOURCE "
           "predicate=FEL_ENHANCEMENT_RESOURCE_PRECONDITION handle={} slot={}:{} "
           "identity={}:{}:{} primarySequence={} primaryTimeline={} "
           "expectedEnhancementSequence={} enhancementPresent={} enhancementSequence={} "
           "enhancementTimeline={} decoderEpoch={} slotPresent={} slotContextMatches={} "
           "slotPresentationMatches={} auxiliaryLeasePresent={} exactAssociation={}",
           primary.primaryHandle ? primary.primaryHandle->ToString() : "<none>", slot.index,
-          slot.generation, presentation.epoch, presentation.sequence, presentation.timelineGeneration,
-          execution.contributors.primary.packetSequence,
+          slot.generation, presentation.epoch, presentation.sequence,
+          presentation.timelineGeneration, execution.contributors.primary.packetSequence,
           execution.contributors.primary.timelineGeneration,
           execution.contributors.primary.packetSequence, enhancementPresent,
           enhancementPresent ? execution.contributors.enhancement->identity.packetSequence : 0,
@@ -429,20 +431,19 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                                          snapshot.executionContext);
     if (!borrowed.IsAccepted())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL realization rejected status=STALE_RESOURCE "
-                 "predicate=FEL_ENHANCEMENT_IMPORTED_BORROW handle={} slot={}:{} "
-                 "identity={}:{}:{} leaseResource={} leaseGeneration={} borrowStatus={}",
-                 primary.primaryHandle ? primary.primaryHandle->ToString() : "<none>", slot.index,
-                 slot.generation, presentation.epoch, presentation.sequence,
-                 presentation.timelineGeneration,
-                 enhancementLease->auxiliaryIdentity
-                     ? enhancementLease->auxiliaryIdentity->resourceId
-                     : 0,
-                 enhancementLease->auxiliaryIdentity
-                     ? enhancementLease->auxiliaryIdentity->lifetimeGeneration
-                     : 0,
-                 static_cast<int>(borrowed.status));
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL realization rejected status=STALE_RESOURCE "
+          "predicate=FEL_ENHANCEMENT_IMPORTED_BORROW handle={} slot={}:{} "
+          "identity={}:{}:{} leaseResource={} leaseGeneration={} borrowStatus={}",
+          primary.primaryHandle ? primary.primaryHandle->ToString() : "<none>", slot.index,
+          slot.generation, presentation.epoch, presentation.sequence,
+          presentation.timelineGeneration,
+          enhancementLease->auxiliaryIdentity ? enhancementLease->auxiliaryIdentity->resourceId : 0,
+          enhancementLease->auxiliaryIdentity
+              ? enhancementLease->auxiliaryIdentity->lifetimeGeneration
+              : 0,
+          static_cast<int>(borrowed.status));
       LibplaceboRenderResult result{{}, ToStatus(borrowed.status), std::nullopt};
       if (result.status == LibplaceboOperationStatus::INVALID_REQUEST)
       {
@@ -466,10 +467,10 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       felEnhancementValid ? enhancementBorrow->Bundle().planes.size() : 0;
   if (diagnosticP7BlOnly)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-P7 bl-only-probe identity={}:{}:{} enabled=true policyResidualFel={}",
-               presentation.epoch, presentation.sequence, presentation.timelineGeneration,
-               policyResidualFel);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG, "PLAYBACK-P7 bl-only-probe identity={}:{}:{} enabled=true policyResidualFel={}",
+        presentation.epoch, presentation.sequence, presentation.timelineGeneration,
+        policyResidualFel);
   }
   auto source = m_sourceBuilder.BuildPrimary(
       {std::move(*sourceBorrow.borrow), nullptr, &execution, fieldRealization,
@@ -478,12 +479,13 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL source-frame build rejected handle={}:{} identity={}:{}:{} status={} "
-                 "primaryValid={} enhancementValid={} primaryPlanes={} enhancementPlanes={}",
-                 slot.index, slot.generation, presentation.epoch, presentation.sequence,
-                 presentation.timelineGeneration, static_cast<int>(source.status), felPrimaryValid,
-                 felEnhancementValid, felPrimaryPlanes, felEnhancementPlanes);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL source-frame build rejected handle={}:{} identity={}:{}:{} status={} "
+          "primaryValid={} enhancementValid={} primaryPlanes={} enhancementPlanes={}",
+          slot.index, slot.generation, presentation.epoch, presentation.sequence,
+          presentation.timelineGeneration, static_cast<int>(source.status), felPrimaryValid,
+          felEnhancementValid, felPrimaryPlanes, felEnhancementPlanes);
     }
     LibplaceboRenderResult result{{},
                                  source.status == LibplaceboFrameBuildStatus::UNSUPPORTED_FIELD_REALIZATION
@@ -507,13 +509,14 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   if (diagnosticP7SoftwarePrimary)
   {
     const auto& sourceFrame = source.prepared->Frames().front().Frame();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-P7 software-primary-render identity={}:{}:{} dovi={} enhancement={} "
-               "transfer={} primaries={}",
-               presentation.epoch, presentation.sequence, presentation.timelineGeneration,
-               sourceFrame.repr.dovi != nullptr, sourceFrame.enhancement_layer != nullptr,
-               sourceFrame.color.transfer == PL_COLOR_TRC_PQ ? "PQ" : "OTHER",
-               sourceFrame.color.primaries == PL_COLOR_PRIM_BT_2020 ? "BT2020" : "OTHER");
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG,
+        "PLAYBACK-P7 software-primary-render identity={}:{}:{} dovi={} enhancement={} "
+        "transfer={} primaries={}",
+        presentation.epoch, presentation.sequence, presentation.timelineGeneration,
+        sourceFrame.repr.dovi != nullptr, sourceFrame.enhancement_layer != nullptr,
+        sourceFrame.color.transfer == PL_COLOR_TRC_PQ ? "PQ" : "OTHER",
+        sourceFrame.color.primaries == PL_COLOR_PRIM_BT_2020 ? "BT2020" : "OTHER");
   }
   auto targetBorrow = target.Borrow();
 
@@ -526,10 +529,11 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL target-frame build rejected handle={}:{} identity={}:{}:{} status={}",
-                 slot.index, slot.generation, presentation.epoch, presentation.sequence,
-                 presentation.timelineGeneration, static_cast<int>(targetFrame.status));
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL target-frame build rejected handle={}:{} identity={}:{}:{} status={}",
+          slot.index, slot.generation, presentation.epoch, presentation.sequence,
+          presentation.timelineGeneration, static_cast<int>(targetFrame.status));
     }
     LibplaceboRenderResult result{{},
                                  targetFrame.status == LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING
@@ -566,10 +570,11 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL render-params build rejected handle={}:{} identity={}:{}:{} status={}",
-                 slot.index, slot.generation, presentation.epoch, presentation.sequence,
-                 presentation.timelineGeneration, static_cast<int>(params.status));
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL render-params build rejected handle={}:{} identity={}:{}:{} status={}",
+          slot.index, slot.generation, presentation.epoch, presentation.sequence,
+          presentation.timelineGeneration, static_cast<int>(params.status));
     }
     LibplaceboRenderResult result{{},
                                  params.status == LibplaceboRenderParamsBuildStatus::UNSUPPORTED_PROCESSING
@@ -896,11 +901,12 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     if (source.prepared->Frames().size() != 2 ||
         sourceFrame.Frame().enhancement_layer != &source.prepared->Frames().back().Frame())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL prepared-frame linkage rejected handle={}:{} work={} frames={} "
-                 "enhancementAttached={} enhancementPlanes={}",
-                 slot.index, slot.generation, reservation.work.workGeneration,
-                 source.prepared->Frames().size(), sourceEnhancement, preparedEnhancementPlanes);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL prepared-frame linkage rejected handle={}:{} work={} frames={} "
+          "enhancementAttached={} enhancementPlanes={}",
+          slot.index, slot.generation, reservation.work.workGeneration,
+          source.prepared->Frames().size(), sourceEnhancement, preparedEnhancementPlanes);
       if (completionProvider.CancelPreIssue(completionReservation.reservation) !=
               RendererCompletionProviderStatus::SUCCESS ||
           !m_workCoordinator.CancelPreIssue(slots, target, reservation))
@@ -932,12 +938,13 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
   if (residualFel)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-FEL render prepared handle={}:{} work={} dovi={} nlq={} enhancement={} "
-               "primaryPlanes={} enhancementPlanes={} targetValid={} authorityValid={}",
-               slot.index, slot.generation, reservation.work.workGeneration, sourceDovi, sourceNlq,
-               sourceEnhancement, sourceFrame.Frame().num_planes, preparedEnhancementPlanes,
-               targetFrame.prepared.has_value(), authority.IsStructurallyValid());
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG,
+        "PLAYBACK-FEL render prepared handle={}:{} work={} dovi={} nlq={} enhancement={} "
+        "primaryPlanes={} enhancementPlanes={} targetValid={} authorityValid={}",
+        slot.index, slot.generation, reservation.work.workGeneration, sourceDovi, sourceNlq,
+        sourceEnhancement, sourceFrame.Frame().num_planes, preparedEnhancementPlanes,
+        targetFrame.prepared.has_value(), authority.IsStructurallyValid());
 
     const auto& contributors = execution.contributors;
     const auto enhancementResource = enhancementLease->auxiliaryIdentity;
@@ -950,7 +957,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
             : "<disabled>";
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
-        "STAGE5-FEL resource issue primaryIdentity={}:{}:{} primarySource={}:{} "
+        "PLAYBACK-FEL resource issue primaryIdentity={}:{}:{} primarySource={}:{} "
         "enhancementSource={}:{} decoderEpoch={} slot={}:{} work={} targetGeneration={} "
         "blTextures={} elTextures={} enhancementLease={}:{}",
         presentation.epoch, presentation.sequence, presentation.timelineGeneration,
@@ -959,8 +966,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         contributors.enhancement->identity.timelineGeneration,
         contributors.enhancement->decoderEpoch, slot.index, slot.generation,
         reservation.work.workGeneration, reservation.target.targetGeneration, primaryTextures,
-        enhancementTextures,
-        enhancementResource ? enhancementResource->resourceId : 0,
+        enhancementTextures, enhancementResource ? enhancementResource->resourceId : 0,
         enhancementResource ? enhancementResource->lifetimeGeneration : 0);
   }
 

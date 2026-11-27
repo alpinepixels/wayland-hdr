@@ -161,10 +161,10 @@ TEST(VulkanDiagnosticControlTest, Vd5PlaybackDiagnosticsUseVideoCategory)
 {
   const auto disabled = VulkanDiagnosticControl::Parse("");
   const auto enabled = VulkanDiagnosticControl::Parse("video");
-  EXPECT_FALSE(
-      VulkanDiagnosticControl::ShouldLog(disabled, LOGINFO, "VD5-GRAPH-ROUTE route=VULKAN_FRAME"));
-  EXPECT_TRUE(
-      VulkanDiagnosticControl::ShouldLog(enabled, LOGINFO, "VD5-GRAPH-ROUTE route=VULKAN_FRAME"));
+  EXPECT_FALSE(VulkanDiagnosticControl::ShouldLog(disabled, LOGINFO,
+                                                  "VULKAN-DECODE-GRAPH-ROUTE route=VULKAN_FRAME"));
+  EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(enabled, LOGINFO,
+                                                 "VULKAN-DECODE-GRAPH-ROUTE route=VULKAN_FRAME"));
 }
 
 TEST(VulkanDiagnosticControlTest, VideoGuiCompositionMessagesUseCompositionCategory)
@@ -198,7 +198,7 @@ TEST(VulkanDiagnosticControlTest, ExpectedCurrentIdentityRejectionIsCategoryGate
   const auto disabled = VulkanDiagnosticControl::Parse("");
   const auto video = VulkanDiagnosticControl::Parse("video");
   constexpr auto rejection =
-      "R1-CURRENT-AUTHORIZATION result=REJECTED reason=TIMELINE_GENERATION_MISMATCH";
+      "TRANSITION-CURRENT-AUTHORIZATION result=REJECTED reason=TIMELINE_GENERATION_MISMATCH";
   EXPECT_FALSE(VulkanDiagnosticControl::ShouldLog(disabled, LOGINFO, rejection));
   EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(video, LOGINFO, rejection));
   EXPECT_TRUE(VulkanDiagnosticControl::ShouldLog(disabled, LOGERROR, rejection));
@@ -281,7 +281,7 @@ TEST(VulkanDiagnosticControlTest, CorrectiveEmitterFamiliesUseTheirExistingCateg
       Family{VulkanDiagnosticCategory::VIDEO, "VULKAN-VIDEO-PREPARATION queued_completion"},
       Family{VulkanDiagnosticCategory::VIDEO, "VULKAN-VIDEO OUTPUT_SIGNAL_ACK"},
       Family{VulkanDiagnosticCategory::VIDEO, "Q2A3-SCAN VAAPI-INGRESS"},
-      Family{VulkanDiagnosticCategory::VIDEO, "R1-CANDIDATE-T-JOIN result=READY"},
+      Family{VulkanDiagnosticCategory::VIDEO, "TRANSITION-CANDIDATE-T-JOIN result=READY"},
       Family{VulkanDiagnosticCategory::PRESENTATION, "PRESENTATION_FEEDBACK handoff=QUEUED"},
       Family{VulkanDiagnosticCategory::OWNERSHIP, "VULKAN-VIDEO-PUBLICATION retire_source"},
       Family{VulkanDiagnosticCategory::OUTPUT, "VULKAN-PQ-OUTPUT-SUPERSESSION result=RETIRED"},
@@ -323,9 +323,11 @@ TEST(VulkanDiagnosticControlTest, QualificationDebugOutputIsVisibleWithoutKodiDe
   const auto disabled = VulkanDiagnosticControl::Parse("");
   const auto video = VulkanDiagnosticControl::Parse("video");
   EXPECT_EQ(VulkanDiagnosticControl::EffectiveLevel(LOGDEBUG), LOGDEBUG);
-  EXPECT_EQ(VulkanDiagnosticControl::EffectiveLevel(disabled, LOGDEBUG, "VD5-GRAPH-ROUTE"),
-            LOGDEBUG);
-  EXPECT_EQ(VulkanDiagnosticControl::EffectiveLevel(video, LOGDEBUG, "VD5-GRAPH-ROUTE"), LOGINFO);
+  EXPECT_EQ(
+      VulkanDiagnosticControl::EffectiveLevel(disabled, LOGDEBUG, "VULKAN-DECODE-GRAPH-ROUTE"),
+      LOGDEBUG);
+  EXPECT_EQ(VulkanDiagnosticControl::EffectiveLevel(video, LOGDEBUG, "VULKAN-DECODE-GRAPH-ROUTE"),
+            LOGINFO);
   EXPECT_EQ(
       VulkanDiagnosticControl::EffectiveLevel(disabled, LOGDEBUG, VulkanDiagnosticCategory::VIDEO),
       LOGDEBUG);

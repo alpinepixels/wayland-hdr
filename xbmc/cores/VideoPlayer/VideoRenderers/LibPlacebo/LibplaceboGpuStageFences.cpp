@@ -211,15 +211,15 @@ void CLibplaceboGpuStageFenceTrace::Issue(Record& record,
   {
     fence.state = GpuStageFenceState::ISSUED;
   }
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "STAGE5-GPU-STAGE {}-fence work={} handle=slot {}:{} identity={}:{}:{} "
-             "fence={} state={} sourceTex={} targetTex={} targetFbo={} presenterTex={} framebuffer={}",
-             stage, record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
-             record.presentation.epoch, record.presentation.sequence,
-             record.presentation.timelineGeneration,
-             reinterpret_cast<uintptr_t>(fence.sync), GpuStageFenceStateName(fence.state),
-             TextureIds(record.sourceTextures), record.targetTexture, record.targetFramebuffer,
-             record.presenterTexture, record.presenterFramebuffer);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "PLAYBACK-GPU-STAGE {}-fence work={} handle=slot {}:{} identity={}:{}:{} "
+      "fence={} state={} sourceTex={} targetTex={} targetFbo={} presenterTex={} framebuffer={}",
+      stage, record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
+      record.presentation.epoch, record.presentation.sequence,
+      record.presentation.timelineGeneration, reinterpret_cast<uintptr_t>(fence.sync),
+      GpuStageFenceStateName(fence.state), TextureIds(record.sourceTextures), record.targetTexture,
+      record.targetFramebuffer, record.presenterTexture, record.presenterFramebuffer);
 }
 
 void CLibplaceboGpuStageFenceTrace::LogUploadParameters(const Record& record) const
@@ -230,9 +230,10 @@ void CLibplaceboGpuStageFenceTrace::LogUploadParameters(const Record& record) co
     const unsigned int texture = index < record.uploadTextures.size() ? record.uploadTextures[index] : 0;
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
-        "STAGE5-GPU-STAGE upload-params work={} handle=slot {}:{} identity={}:{}:{} plane={} "
+        "PLAYBACK-GPU-STAGE upload-params work={} handle=slot {}:{} identity={}:{}:{} plane={} "
         "sourcePtr=0x{:x} originalStride={} normalizedPtr=0x{:x} normalizedStride={} "
-        "width={} height={} minimumRowBytes={} actualRowBytes={} componentSize={} plFmt={} texture={}",
+        "width={} height={} minimumRowBytes={} actualRowBytes={} componentSize={} plFmt={} "
+        "texture={}",
         record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
         record.presentation.epoch, record.presentation.sequence,
         record.presentation.timelineGeneration, index, plane.sourcePointer, plane.originalRowStride,
@@ -328,12 +329,13 @@ void CLibplaceboGpuStageFenceTrace::PollFence(Record& record,
   if (next == fence.state)
     return;
   fence.state = next;
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "STAGE5-GPU-STAGE fence-state work={} handle=slot {}:{} identity={}:{}:{} "
-             "stage={} state={}",
-             record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
-             record.presentation.epoch, record.presentation.sequence,
-             record.presentation.timelineGeneration, stage, GpuStageFenceStateName(next));
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "PLAYBACK-GPU-STAGE fence-state work={} handle=slot {}:{} identity={}:{}:{} "
+      "stage={} state={}",
+      record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
+      record.presentation.epoch, record.presentation.sequence,
+      record.presentation.timelineGeneration, stage, GpuStageFenceStateName(next));
   if (next == GpuStageFenceState::WAIT_FAILED)
     Snapshot("WAIT_FAILED");
 }
@@ -346,8 +348,8 @@ void CLibplaceboGpuStageFenceTrace::ObserveResetStatus() const
   if (status == m_lastResetStatus)
     return;
   m_lastResetStatus = status;
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "STAGE5-GPU-STAGE reset-status status={} code=0x{:x}",
-             GraphicsResetStatusName(status), static_cast<unsigned int>(status));
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "PLAYBACK-GPU-STAGE reset-status status={} code=0x{:x}",
+                              GraphicsResetStatusName(status), static_cast<unsigned int>(status));
   if (status != GL_NO_ERROR)
     Snapshot("GRAPHICS_RESET");
 }
@@ -371,22 +373,22 @@ void CLibplaceboGpuStageFenceTrace::Snapshot(std::string_view trigger) const
   const std::size_t first = m_records.size() > MAX_SNAPSHOT_RECORDS
                                 ? m_records.size() - MAX_SNAPSHOT_RECORDS
                                 : 0;
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING, "STAGE5-GPU-STAGE snapshot trigger={} records={}", trigger,
-             m_records.size() - first);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING, "PLAYBACK-GPU-STAGE snapshot trigger={} records={}",
+                              trigger, m_records.size() - first);
   for (std::size_t index = first; index < m_records.size(); ++index)
   {
     const auto& record = m_records[index];
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
-               "STAGE5-GPU-STAGE snapshot work={} handle=slot {}:{} identity={}:{}:{} "
-               "upload={} render={} presenter={} sourceTex={} targetTex={} targetFbo={} presenterTex={} "
-               "presenterFbo={}",
-               record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
-               record.presentation.epoch, record.presentation.sequence,
-               record.presentation.timelineGeneration, GpuStageFenceStateName(record.upload.state),
-               GpuStageFenceStateName(record.render.state),
-               GpuStageFenceStateName(record.presenter.state), TextureIds(record.sourceTextures),
-               record.targetTexture, record.targetFramebuffer, record.presenterTexture,
-               record.presenterFramebuffer);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGWARNING,
+        "PLAYBACK-GPU-STAGE snapshot work={} handle=slot {}:{} identity={}:{}:{} "
+        "upload={} render={} presenter={} sourceTex={} targetTex={} targetFbo={} presenterTex={} "
+        "presenterFbo={}",
+        record.work.workGeneration, record.work.slot.index, record.work.slot.generation,
+        record.presentation.epoch, record.presentation.sequence,
+        record.presentation.timelineGeneration, GpuStageFenceStateName(record.upload.state),
+        GpuStageFenceStateName(record.render.state), GpuStageFenceStateName(record.presenter.state),
+        TextureIds(record.sourceTextures), record.targetTexture, record.targetFramebuffer,
+        record.presenterTexture, record.presenterFramebuffer);
   }
 }
 

@@ -15,7 +15,8 @@
 // otherwise fails silently, so one flight identifies the blocker. Compiled out by default;
 // configure with -DKODI_OUTPUT_TRANSITION_DIAGNOSTICS to enable them for a diagnostic flight.
 // Probes in this file:
-//   R1-ACTIVATION-EXACT-PLAN-PROBE first failing check in stagedPhysicalReplacementPlanCurrent():
+//   TRANSITION-ACTIVATION-EXACT-PLAN-PROBE first failing check in
+//     stagedPhysicalReplacementPlanCurrent():
 //                                  preflight not complete / host plan not current, or which plan
 //                                  identity (predecessor/candidate runtime or target use) differs
 //                                  from the live runtimes. Found PREDECESSOR_TARGET_USE_ABSENT
@@ -4193,13 +4194,14 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       if (lastEarlyReason != reason)
       {
         lastEarlyReason = reason;
-        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
-                  "R1-ACTIVATION-EXACT-PLAN-PROBE reason={} planValid={} preflightResult={} "
-                  "rejection={} deferralBegun={}",
-                  reason, staged.outputPreparation.physicalActivationPlan.IsValid(),
-                  staged.outputPreparation.physicalPlanPreflightResult,
-                  staged.outputPreparation.physicalPlanPreflightRejection,
-                  staged.outputPreparation.deferralBegun);
+        KODI_OUTPUT_TRANSITION_DIAG_LOG(
+            LOGWARNING,
+            "TRANSITION-ACTIVATION-EXACT-PLAN-PROBE reason={} planValid={} preflightResult={} "
+            "rejection={} deferralBegun={}",
+            reason, staged.outputPreparation.physicalActivationPlan.IsValid(),
+            staged.outputPreparation.physicalPlanPreflightResult,
+            staged.outputPreparation.physicalPlanPreflightRejection,
+            staged.outputPreparation.deferralBegun);
       }
       return false;
     }
@@ -4246,19 +4248,19 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       if (lastReason != reason)
       {
         lastReason = reason;
-        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
-                  "R1-ACTIVATION-EXACT-PLAN-PROBE reason={} planPredecessor={}:{} current={}:{} "
-                  "planPredTarget={} currentTarget={} planCandTarget={} candidateTarget={}",
-                  reason,
-                  plan.predecessorRuntimeIdentity ? plan.predecessorRuntimeIdentity->owner.value : 0,
-                  plan.predecessorRuntimeIdentity
-                      ? plan.predecessorRuntimeIdentity->runtimeGeneration
-                      : 0,
-                  predecessorIdentity.owner.value, predecessorIdentity.runtimeGeneration,
-                  plan.predecessorTargetUse ? plan.predecessorTargetUse->targetGeneration.value : 0,
-                  m_currentRuntime->OutputPresentationTargetGeneration(),
-                  plan.candidateTargetUse ? plan.candidateTargetUse->targetGeneration.value : 0,
-                  staged.candidate->OutputPresentationTargetGeneration());
+        KODI_OUTPUT_TRANSITION_DIAG_LOG(
+            LOGWARNING,
+            "TRANSITION-ACTIVATION-EXACT-PLAN-PROBE reason={} planPredecessor={}:{} current={}:{} "
+            "planPredTarget={} currentTarget={} planCandTarget={} candidateTarget={}",
+            reason,
+            plan.predecessorRuntimeIdentity ? plan.predecessorRuntimeIdentity->owner.value : 0,
+            plan.predecessorRuntimeIdentity ? plan.predecessorRuntimeIdentity->runtimeGeneration
+                                            : 0,
+            predecessorIdentity.owner.value, predecessorIdentity.runtimeGeneration,
+            plan.predecessorTargetUse ? plan.predecessorTargetUse->targetGeneration.value : 0,
+            m_currentRuntime->OutputPresentationTargetGeneration(),
+            plan.candidateTargetUse ? plan.candidateTargetUse->targetGeneration.value : 0,
+            staged.candidate->OutputPresentationTargetGeneration());
       }
     }
     return exactPlan;
@@ -4751,13 +4753,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
 
         attempted = true;
         const auto result = m_host.PrepareCandidatePublication(*candidate);
-        KODI_VULKAN_DIAGNOSTIC_LOG(
-            LOGINFO,
-            "R1-ACTIVATION-CANDIDATE-PUBLICATION readiness={} correlation={} candidateOwner={} "
-            "beforeQuiescence=true",
-            static_cast<int>(result),
-            candidate->OutputTransitionProvenance().has_value(),
-            candidate->OwnerInstanceIdentity().value);
+        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                                   "TRANSITION-ACTIVATION-CANDIDATE-PUBLICATION readiness={} "
+                                   "correlation={} candidateOwner={} "
+                                   "beforeQuiescence=true",
+                                   static_cast<int>(result),
+                                   candidate->OutputTransitionProvenance().has_value(),
+                                   candidate->OwnerInstanceIdentity().value);
         if (result == CandidatePublicationReadiness::READY)
         {
           ready = true;
@@ -4896,7 +4898,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       {
         KODI_VULKAN_DIAGNOSTIC_LOG(
             LOGINFO,
-            "R1-CANDIDATE-T-SUPERSESSION action=REVOKE_UNPRESENTED_CANDIDATE "
+            "TRANSITION-CANDIDATE-T-SUPERSESSION action=REVOKE_UNPRESENTED_CANDIDATE "
             "owner={} runtime={} correlation={}:{} predecessorRetained=true",
             staged.candidate->OwnerInstanceIdentity().value, staged.candidate->Generation(),
             staged.presentationCorrelation->coordinatorLifetimeIdentity.value,
@@ -4976,11 +4978,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
             }
             KODI_VULKAN_DIAGNOSTIC_LOG(
                 LOGWARNING,
-                "R1-ACTIVATION-PREFLIGHT result=WAITING candidateOwner={} candidateRuntime={} "
+                "TRANSITION-ACTIVATION-PREFLIGHT result=WAITING candidateOwner={} "
+                "candidateRuntime={} "
                 "predecessorOwner={} predecessorRuntime={} correlation={}:{} "
                 "planValid={} coordinatorCode={} rejection={} retry=ON_AUTHORITY_STATE_CHANGE",
-                staged.candidate->OwnerInstanceIdentity().value,
-                staged.candidate->Generation(),
+                staged.candidate->OwnerInstanceIdentity().value, staged.candidate->Generation(),
                 m_currentRuntime ? m_currentRuntime->OwnerInstanceIdentity().value : 0,
                 m_currentRuntime ? m_currentRuntime->Generation() : 0,
                 staged.presentationCorrelation->coordinatorLifetimeIdentity.value,
@@ -5604,25 +5606,16 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
 
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGINFO,
-      "R1-PROMOTE-CHECK "
+      "TRANSITION-PROMOTE-CHECK "
       "recipeRevisionCurrent={} stagedKeyPresent={} candidateKeyPresent={} "
       "realizationKeyMatch={} suppliedSnapshotMatch={} latestSnapshotMatch={} "
       "desiredRecipeMatch={} preparedWithoutPresentation={} "
       "requiresCandidateExecution={} candidateExecutionReady={} pqOutputReady={} "
       "candidateExecutionSatisfied={} state={}",
-      recipeRevisionCurrent,
-      stagedKeyPresent,
-      candidateKeyPresent,
-      realizationKeyMatch,
-      suppliedSnapshotMatch,
-      latestSnapshotMatch,
-      desiredRecipeMatch,
-      preparedWithoutPresentation,
-      requiresCandidateExecution,
-      candidateExecutionReady,
-      pqOutputReady,
-      candidateExecutionSatisfied,
-      static_cast<int>(m_state.CurrentState()));
+      recipeRevisionCurrent, stagedKeyPresent, candidateKeyPresent, realizationKeyMatch,
+      suppliedSnapshotMatch, latestSnapshotMatch, desiredRecipeMatch, preparedWithoutPresentation,
+      requiresCandidateExecution, candidateExecutionReady, pqOutputReady,
+      candidateExecutionSatisfied, static_cast<int>(m_state.CurrentState()));
 
   if (!candidateExecutionSatisfied && !staged.preparationIntent)
   {
@@ -5648,10 +5641,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
       IsExactArmedGuiOnlyOutputCandidate(*staged.outputRequest, *staged.outputCandidateScope,
                                      *staged.presentationCorrelation, *staged.candidate);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
-      "R1-PROMOTE-ELIGIBILITY result={}",
-      static_cast<int>(promotionEligibility));
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "TRANSITION-PROMOTE-ELIGIBILITY result={}",
+                             static_cast<int>(promotionEligibility));
 
   if (promotionEligibility != VulkanRuntimePresentationEligibility::ELIGIBLE &&
       !qualifiedGuiOnlyActivation)
@@ -5689,11 +5680,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
   m_stagedSuccessor.reset();
   m_activationTransaction.emplace(std::move(transaction));
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
-      "R1-PROMOTE-TX-CREATE correlation={} state={}",
-      m_activationTransaction->correlation.has_value(),
-      static_cast<int>(m_state.CurrentState()));
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "TRANSITION-PROMOTE-TX-CREATE correlation={} state={}",
+                             m_activationTransaction->correlation.has_value(),
+                             static_cast<int>(m_state.CurrentState()));
 
   return ContinueActivationTransaction();
 }
@@ -5717,7 +5706,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     transaction.lastActivationDiagnosticState = activationDiagnosticState;
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
-        "R1-ACTIVATION-TX phase={} initial={} candidatePublicationAttempted={} "
+        "TRANSITION-ACTIVATION-TX phase={} initial={} candidatePublicationAttempted={} "
         "candidatePublicationReady={} correlationPresent={} reservationValid={} state={}",
         static_cast<int>(transaction.phase), transaction.initial,
         transaction.candidatePublicationAttempted, transaction.candidatePublicationReady,
@@ -6073,17 +6062,15 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         transaction.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR)
       KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGERROR,
-          "R1-INITIAL-PQ-HANDOFF result=BLOCKED reason=INITIAL_CANDIDATE_NOT_EXACT "
+          "TRANSITION-INITIAL-PQ-HANDOFF result=BLOCKED reason=INITIAL_CANDIDATE_NOT_EXACT "
           "eligibility={} requestValid={} guiOnly={} policyPq={} targetPq={} "
           "preparedWithoutPresentation={} deferredPromotion={}",
-          static_cast<int>(presentationEligibility),
-          transaction.runtimeOutputRequest->IsValid(),
+          static_cast<int>(presentationEligibility), transaction.runtimeOutputRequest->IsValid(),
           transaction.runtimeOutputRequest->participants ==
               KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY,
           outputPolicy && outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ,
-          candidateTargetIdentity.IsValid() &&
-              candidateTargetIdentity.output.targetEncoding ==
-                  KODI::VIDEO::OutputEncoding::PQ_BT2020,
+          candidateTargetIdentity.IsValid() && candidateTargetIdentity.output.targetEncoding ==
+                                                   KODI::VIDEO::OutputEncoding::PQ_BT2020,
           transaction.candidate->IsPreparedWithoutPresentation(),
           m_host.DefersPhysicalActivationPromotion());
     return VulkanRuntimeGenerationProgress::WAITING;
@@ -6092,7 +6079,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       presentationEligibility != VulkanRuntimePresentationEligibility::ELIGIBLE)
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
-        "R1-INITIAL-PQ-HANDOFF result=ALLOW_INTERNAL_PREPARATION eligibility={} "
+        "TRANSITION-INITIAL-PQ-HANDOFF result=ALLOW_INTERNAL_PREPARATION eligibility={} "
         "request={} targetGeneration={} physicalPromotion=DEFERRED",
         static_cast<int>(presentationEligibility), transaction.runtimeOutputRequest->generation,
         transaction.candidate->OutputPresentationTargetGeneration());
@@ -6105,13 +6092,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     transaction.candidatePublicationAttempted = true;
     const auto readiness = m_host.PrepareCandidatePublication(*transaction.candidate);
 
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
-        "R1-ACTIVATION-CANDIDATE-PUBLICATION readiness={} "
-        "correlation={} candidateOwner={} beforeQuiescence=true",
-        static_cast<int>(readiness),
-        transaction.correlation.has_value(),
-        transaction.candidate->OwnerInstanceIdentity().value);
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                               "TRANSITION-ACTIVATION-CANDIDATE-PUBLICATION readiness={} "
+                               "correlation={} candidateOwner={} beforeQuiescence=true",
+                               static_cast<int>(readiness), transaction.correlation.has_value(),
+                               transaction.candidate->OwnerInstanceIdentity().value);
 
     if (readiness == CandidatePublicationReadiness::WAITING)
       return VulkanRuntimeGenerationProgress::WAITING;
@@ -6150,11 +6135,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       }
       KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGWARNING,
-          "R1-ACTIVATION-PREFLIGHT result=WAITING candidateOwner={} candidateRuntime={} "
+          "TRANSITION-ACTIVATION-PREFLIGHT result=WAITING candidateOwner={} candidateRuntime={} "
           "predecessorOwner={} predecessorRuntime={} correlation={}:{} "
           "planValid={} coordinatorCode={} rejection={} retry=ON_AUTHORITY_STATE_CHANGE",
-          transaction.candidate->OwnerInstanceIdentity().value,
-          transaction.candidate->Generation(),
+          transaction.candidate->OwnerInstanceIdentity().value, transaction.candidate->Generation(),
           m_currentRuntime ? m_currentRuntime->OwnerInstanceIdentity().value : 0,
           m_currentRuntime ? m_currentRuntime->Generation() : 0,
           transaction.correlation->coordinatorLifetimeIdentity.value,
@@ -6287,12 +6271,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       transaction.lastOutputPreparationDiagnosticState = outputPreparationDiagnosticState;
       KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGINFO,
-          "R1-ACTIVATION-OUTPUT-PREP result={} reservationState={} "
+          "TRANSITION-ACTIVATION-OUTPUT-PREP result={} reservationState={} "
           "correlationPresent={} reservationCorrelationMatch={} preflightCoordinatorCode={}",
           static_cast<int>(preparation),
           transaction.outputReservation.IsValid() ? "VALID" : "NOT_CREATED",
-          transaction.correlation.has_value(),
-          reservationCorrelationMatches,
+          transaction.correlation.has_value(), reservationCorrelationMatches,
           transaction.outputPreparation.physicalPlanPreflightResult);
     }
 

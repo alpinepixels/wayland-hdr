@@ -136,7 +136,7 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
   if (codec)
   {
     CLog::Log(
-        LOGWARNING, "AUDIOCODEC selected name={} passthrough={} streamType={} allowPassthrough={}",
+        LOGINFO, "AUDIOCODEC selected name={} passthrough={} streamType={} allowPassthrough={}",
         codec->GetName(), codec->NeedPassthrough(), static_cast<int>(streamType), allowpassthrough);
   }
 

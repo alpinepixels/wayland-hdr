@@ -1762,11 +1762,10 @@ void VulkanVideoRenderer::PrepareQualifiedOutputRenderTarget(
   auto* graph = record ? record->GraphForExecution() : nullptr;
   if (!graph)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGDEBUG,
-        "R1-NATIVE-T-PREP result=WAIT "
-        "reason=FRAME_GRAPH_MISSING handle={}",
-        handle.ToString());
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
+                                "TRANSITION-NATIVE-T-PREP result=WAIT "
+                                "reason=FRAME_GRAPH_MISSING handle={}",
+                                handle.ToString());
     return;
   }
 
@@ -1919,7 +1918,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
   KODI::UTILS::FlightVideoTraceScope synchronousLogTrace{flightIdentity};
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
-      "VD5-RENDERER-SUBMIT carrier={} layout={} pixelFormat={} executionIdentity={}:{} "
+      "VULKAN-DECODE-RENDERER-SUBMIT carrier={} layout={} pixelFormat={} executionIdentity={}:{} "
       "frame={}:{}:{} handle={}",
       picture.vulkanDecodedPicture != nullptr, Vd5LayoutName(sourceLayout.kind),
       sourcePixelFormat ? sourcePixelFormat : "unknown",
@@ -2225,7 +2224,7 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
     // Submission is already backend-retained. Keep its source/runtime lease
     // until the normal release boundary; this impossible mismatch is observable.
     CLog::Log(LOGERROR,
-              "R1-NATIVE-T-PREP result=REJECT "
+              "TRANSITION-NATIVE-T-PREP result=REJECT "
               "reason=FRAME_PREPARATION_RECORD_IDENTITY_MISMATCH handle={}",
               handle.ToString());
   }

@@ -210,11 +210,12 @@ bool CLibplaceboIsolatedTargetPool::Commit(const IsolatedTargetReservation& rese
                        static_cast<uint8_t>(previousState), static_cast<uint8_t>(entry->state),
                        entry->slot, entry->presentation, entry->work, entry->targetIdentity,
                        entry->target.get());
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "STAGE5-TARGET render work={} handle={}:{} targetGeneration={} contextGeneration={}",
-             work.workGeneration, entry->slot.index, entry->slot.generation,
-             entry->targetIdentity.targetGeneration,
-             entry->targetIdentity.executionContext.contextGeneration);
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "PLAYBACK-TARGET render work={} handle={}:{} targetGeneration={} contextGeneration={}",
+      work.workGeneration, entry->slot.index, entry->slot.generation,
+      entry->targetIdentity.targetGeneration,
+      entry->targetIdentity.executionContext.contextGeneration);
   return true;
 }
 
@@ -411,10 +412,11 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
         content->physicalCompletion == RendererCompletionState::COMPLETE &&
         !entry.producerCompletionLogged)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-                 "STAGE5-TARGET producer-complete work={} targetGeneration={} contextGeneration={}",
-                 entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
-                 entry.targetIdentity.executionContext.contextGeneration);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGDEBUG,
+          "PLAYBACK-TARGET producer-complete work={} targetGeneration={} contextGeneration={}",
+          entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
+          entry.targetIdentity.executionContext.contextGeneration);
       entry.producerCompletionLogged = true;
     }
     if (entry.presentationSubmitted && entry.target->PendingPresenterUseCount() == 0 &&
@@ -422,7 +424,7 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
     {
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
-          "STAGE5-TARGET presentation-complete work={} targetGeneration={} contextGeneration={}",
+          "PLAYBACK-TARGET presentation-complete work={} targetGeneration={} contextGeneration={}",
           entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
           entry.targetIdentity.executionContext.contextGeneration);
       entry.presentationCompletionLogged = true;
@@ -440,10 +442,10 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
                          entry.slot, entry.presentation, entry.work, entry.targetIdentity,
                          entry.target.get());
     entry.state = State::FREE;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-TARGET free previousWork={} targetGeneration={} contextGeneration={}",
-               entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
-               entry.targetIdentity.executionContext.contextGeneration);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG, "PLAYBACK-TARGET free previousWork={} targetGeneration={} contextGeneration={}",
+        entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
+        entry.targetIdentity.executionContext.contextGeneration);
     entry.slot = {};
     entry.presentation = {};
     entry.field = {};

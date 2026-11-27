@@ -113,17 +113,15 @@ void LogVd5ImportBegin(
                                      expectedContext == backend.executionContext;
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
-      "VD5-IMPORT-BEGIN status={} frameFormat={} swFormat={} instanceMatch={} "
+      "VULKAN-DECODE-IMPORT-BEGIN status={} frameFormat={} swFormat={} instanceMatch={} "
       "physicalDeviceMatch={} deviceMatch={} executionLease={} executionContextMatch={} "
       "handle={}",
-      status ? status : "unknown", frame && frame->format == AV_PIX_FMT_VULKAN
-                                   ? "AV_PIX_FMT_VULKAN"
-                                   : "NOT_AV_PIX_FMT_VULKAN",
+      status ? status : "unknown",
+      frame && frame->format == AV_PIX_FMT_VULKAN ? "AV_PIX_FMT_VULKAN" : "NOT_AV_PIX_FMT_VULKAN",
       swFormat ? swFormat : "unknown", instanceMatch, physicalDeviceMatch, deviceMatch,
       executionLeaseValid ? "valid" : "invalid", exactExecutionContext,
-      resource.presentation.primaryHandle
-          ? resource.presentation.primaryHandle->ToString()
-          : "none");
+      resource.presentation.primaryHandle ? resource.presentation.primaryHandle->ToString()
+                                          : "none");
 }
 
 std::optional<LibplaceboImportedResourceLayout>
@@ -453,14 +451,15 @@ CVulkanLibplaceboFrameImporter::Import(
           m_gpu,
           mapped.get(),
           &params);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGINFO,
-      "VD5-IMPORT-MAP map=pl_map_avframe_ex status={} planeCount={} mappedFrame={} handle={}",
-      mapSucceeded ? "success" : "failure", mapSucceeded ? mapped->num_planes : 0,
-      mapSucceeded ? "present" : "absent",
-      request.resource.presentation.primaryHandle
-          ? request.resource.presentation.primaryHandle->ToString()
-          : "none");
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
+                              "VULKAN-DECODE-IMPORT-MAP map=pl_map_avframe_ex status={} "
+                              "planeCount={} mappedFrame={} handle={}",
+                              mapSucceeded ? "success" : "failure",
+                              mapSucceeded ? mapped->num_planes : 0,
+                              mapSucceeded ? "present" : "absent",
+                              request.resource.presentation.primaryHandle
+                                  ? request.resource.presentation.primaryHandle->ToString()
+                                  : "none");
   if (!mapSucceeded)
   {
     return {
@@ -493,7 +492,7 @@ CVulkanLibplaceboFrameImporter::Import(
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGINFO,
-        "VD5-IMPORT-MAP status=failure reason=invalid_mapped_plane_layout planeCount={} "
+        "VULKAN-DECODE-IMPORT-MAP status=failure reason=invalid_mapped_plane_layout planeCount={} "
         "mappedFrame=present handle={}",
         mapped->num_planes,
         request.resource.presentation.primaryHandle
@@ -600,9 +599,8 @@ CVulkanLibplaceboFrameImporter::Retire(
       imported.mappedFrame.get());
 
   if (imported.resource.presentation.primaryHandle)
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGINFO, "VD5-UNMAP handle={} count=1 terminal=true",
-        imported.resource.presentation.primaryHandle->ToString());
+    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-DECODE-UNMAP handle={} count=1 terminal=true",
+                                imported.resource.presentation.primaryHandle->ToString());
 
   imported.mappedFrame.reset();
 

@@ -83,7 +83,7 @@ void LogStage5FelRenderCompletion(const CLibplaceboRendererSlots& slots,
 
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGDEBUG,
-      "STAGE5-FEL gpu-complete work={} handle={} primaryIdentity={}:{}:{} primarySource={}:{} "
+      "PLAYBACK-FEL gpu-complete work={} handle={} primaryIdentity={}:{}:{} primarySource={}:{} "
       "enhancementSource={}:{} decoderEpoch={} targetGeneration={} enhancementLease={}:{}",
       completion.work.workGeneration, completion.work.resource.primaryHandle->ToString(),
       use.presentation.epoch, use.presentation.sequence, use.presentation.timelineGeneration,

@@ -45,16 +45,17 @@ void LogCadencePresenterNoDraw(const LibplaceboPresentationRequest& request,
 
   KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(reason);
   const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "STAGE5-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
-             "identity={}:{}:{} reason={}",
-             serials.renderLoopSerial, serials.swapSerial,
-             request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
-                                                 : "none",
-             request.diagnosticPastHandle.ToString(), request.work.workGeneration,
-             request.presentation.epoch, request.presentation.sequence,
-             request.presentation.timelineGeneration,
-             KODI::VIDEO::PresentationCadenceNoDrawReasonName(reason));
+  KODI_VULKAN_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "PLAYBACK-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
+      "identity={}:{}:{} reason={}",
+      serials.renderLoopSerial, serials.swapSerial,
+      request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
+                                          : "none",
+      request.diagnosticPastHandle.ToString(), request.work.workGeneration,
+      request.presentation.epoch, request.presentation.sequence,
+      request.presentation.timelineGeneration,
+      KODI::VIDEO::PresentationCadenceNoDrawReasonName(reason));
 }
 
 class COpenGLPresenterStateGuard
@@ -345,7 +346,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
       KODI::VIDEO::CPresentationCadenceTrace::RecordVideoDraw();
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
-          "STAGE5-CADENCE video-draw loop={} swap={} current={} past={} work={} "
+          "PLAYBACK-CADENCE video-draw loop={} swap={} current={} past={} work={} "
           "identity={}:{}:{} texture={} authorization=true draw=true",
           serials.renderLoopSerial, serials.swapSerial,
           request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()
@@ -360,7 +361,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
           KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_DRAW_DECLINED);
       KODI_VULKAN_DIAGNOSTIC_LOGF(
           LOGDEBUG,
-          "STAGE5-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
+          "PLAYBACK-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
           "identity={}:{}:{} reason={}",
           serials.renderLoopSerial, serials.swapSerial,
           request.work.resource.primaryHandle ? request.work.resource.primaryHandle->ToString()

@@ -172,18 +172,17 @@ void LogStateMutation(const char* operation,
        before.pendingRequestSemantics, after.pendingRequestSemantics,
        before.activeMetadataSemantics, after.activeMetadataSemantics,
        before.activeSurfaceSemantics, after.activeSurfaceSemantics});
-  CLog::Log(LOGINFO,
+  CLog::Log(LOGDEBUG,
             "OUTPUT-COORDINATOR-MUTATION operation={} incoming={}:{} result={} "
             "activeOwner={}->{} activeTransition={}->{} activeCorrelation={}:{}->{}:{} "
             "pending={}/{}->{} /{}",
-            operation,
-            incoming ? incoming->coordinatorLifetimeIdentity.value : 0,
-            incoming ? incoming->transitionGeneration : 0, result,
-            before.activeOwner, after.activeOwner, before.activeTransition,
-            after.activeTransition, before.activeCorrelationLifetime,
-            before.activeCorrelationTransition, after.activeCorrelationLifetime,
-            after.activeCorrelationTransition, before.pendingTransition, before.pendingState,
-            after.pendingTransition, after.pendingState);
+            operation, incoming ? incoming->coordinatorLifetimeIdentity.value : 0,
+            incoming ? incoming->transitionGeneration : 0, result, before.activeOwner,
+            after.activeOwner, before.activeTransition, after.activeTransition,
+            before.activeCorrelationLifetime, before.activeCorrelationTransition,
+            after.activeCorrelationLifetime, after.activeCorrelationTransition,
+            before.pendingTransition, before.pendingState, after.pendingTransition,
+            after.pendingState);
 }
 
 std::optional<OutputCoordinatorLifetimeIdentity> AllocateCoordinatorLifetimeIdentity()

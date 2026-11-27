@@ -3901,7 +3901,9 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
     }
     else
     {
-      CLog::LogF(LOGWARNING, "Unable to publish GUI presentation target: {}",
+      // The coordinator declines while its existing targets are still being resolved; the next
+      // geometry update publishes again.
+      CLog::LogF(LOGDEBUG, "GUI presentation target not published yet: result={}",
                  static_cast<int>(publication));
     }
   }

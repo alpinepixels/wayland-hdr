@@ -152,13 +152,14 @@ void CLibplaceboRenderCore::PreparePeakDetectionStateLocked(
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
-        "STAGE5-COLOR-PEAK render work={} identity={}:{}:{} source={} processing={} "
+        "PLAYBACK-COLOR-PEAK render work={} identity={}:{}:{} source={} processing={} "
         "peakMode={} peakQualified={} peakParamsPresent={} dynamicMetadata={} doviReshape={} "
         "output={} settingsGeneration={} temporalReset={}",
         request.authority.work.workGeneration, request.authority.presentationIdentity.epoch,
         request.authority.presentationIdentity.sequence,
         request.authority.presentationIdentity.timelineGeneration,
-        KODI::VIDEO::ToString(color->source.classification), static_cast<int>(color->processing.path),
+        KODI::VIDEO::ToString(color->source.classification),
+        static_cast<int>(color->processing.path),
         PeakDetectionModeName(color->processing.colorMap.peakDetection),
         KODI::VIDEO::IsVideoColorPeakDetectionQualified(*color), peakDetectionEnabled,
         static_cast<int>(color->processing.dynamicMetadata),
@@ -195,14 +196,15 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
     const bool enhancement = request.sourceFrame && request.sourceFrame->enhancement_layer != nullptr;
     if (dovi || enhancement)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL render-core rejected predicate=EXECUTION_REQUEST_STRUCTURAL_VALIDITY "
-                 "work={} authorityValid={} sourcePresent={} targetPresent={} paramsPresent={} "
-                 "leaseAccepted={} dovi={} nlq={} enhancement={}",
-                 authority.work.workGeneration, authority.IsStructurallyValid(),
-                 request.sourceFrame != nullptr, request.targetFrame != nullptr,
-                 request.renderParams != nullptr, request.executionLease.IsAccepted(), dovi, nlq,
-                 enhancement);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL render-core rejected predicate=EXECUTION_REQUEST_STRUCTURAL_VALIDITY "
+          "work={} authorityValid={} sourcePresent={} targetPresent={} paramsPresent={} "
+          "leaseAccepted={} dovi={} nlq={} enhancement={}",
+          authority.work.workGeneration, authority.IsStructurallyValid(),
+          request.sourceFrame != nullptr, request.targetFrame != nullptr,
+          request.renderParams != nullptr, request.executionLease.IsAccepted(), dovi, nlq,
+          enhancement);
     }
     return {authority.work, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt, std::nullopt};
   }
@@ -259,7 +261,7 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGINFO,
-        "VD5-SOURCE-FRAME importer=VULKAN_FRAME mappedFrame=true acquire={} release={} "
+        "VULKAN-DECODE-SOURCE-FRAME importer=VULKAN_FRAME mappedFrame=true acquire={} release={} "
         "planeCount={}",
         request.sourceFrame->acquire ? "present" : "absent",
         request.sourceFrame->release ? "present" : "absent", request.sourceFrame->num_planes);

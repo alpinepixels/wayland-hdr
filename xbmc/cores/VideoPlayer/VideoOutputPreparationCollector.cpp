@@ -368,34 +368,21 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
         target.systemNeutral &&
         authorization.owner == OutputAuthorizationOwner::SYSTEM_NEUTRAL;
 
-    CLog::Log(
-        LOGERROR,
-        "R1-T-STALE "
-        "targetNeutral={} authOwner={} neutralPair={} "
-        "identityMatch={} "
-        "targetIdentity={}:{}:{} authIdentity={}:{}:{} "
-        "handleMatch={} targetHandle={} authHandle={} "
-        "rendererMatch={} targetRenderer={} authRenderer={} "
-        "executionMatch={} targetExecution={} requestedExecution={}",
-        target.systemNeutral,
-        static_cast<int>(authorization.owner),
-        neutralPair,
-        identityMatch,
-        target.identity.epoch,
-        target.identity.sequence,
-        target.identity.timelineGeneration,
-        authorization.identity.epoch,
-        authorization.identity.sequence,
-        authorization.identity.timelineGeneration,
-        handleMatch,
-        target.handle.ToString(),
-        authorization.handle.ToString(),
-        rendererMatch,
-        target.rendererGeneration,
-        authorization.rendererGeneration,
-        executionMatch,
-        target.executionContextGeneration,
-        executionContextGeneration);
+    CLog::Log(LOGERROR,
+              "TRANSITION-T-STALE "
+              "targetNeutral={} authOwner={} neutralPair={} "
+              "identityMatch={} "
+              "targetIdentity={}:{}:{} authIdentity={}:{}:{} "
+              "handleMatch={} targetHandle={} authHandle={} "
+              "rendererMatch={} targetRenderer={} authRenderer={} "
+              "executionMatch={} targetExecution={} requestedExecution={}",
+              target.systemNeutral, static_cast<int>(authorization.owner), neutralPair,
+              identityMatch, target.identity.epoch, target.identity.sequence,
+              target.identity.timelineGeneration, authorization.identity.epoch,
+              authorization.identity.sequence, authorization.identity.timelineGeneration,
+              handleMatch, target.handle.ToString(), authorization.handle.ToString(), rendererMatch,
+              target.rendererGeneration, authorization.rendererGeneration, executionMatch,
+              target.executionContextGeneration, executionContextGeneration);
 
     result.status = VideoOutputPreparationStatus::STALE_RENDER_TARGET;
     return result;

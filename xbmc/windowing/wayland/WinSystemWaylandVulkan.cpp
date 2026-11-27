@@ -64,10 +64,11 @@
 //                                  candidate owner, controller state, LastProgressFailureReason
 //                                  and candidate execution/output readiness (first look for any
 //                                  live switch that never completes).
-//   R1-ACTIVATION-PLAN-STALE-PROBE first failing predicate of IsPhysicalActivationPlanCurrent()
+//   TRANSITION-ACTIVATION-PLAN-STALE-PROBE first failing predicate of
+//     IsPhysicalActivationPlanCurrent()
 //                                  (via PhysicalActivationPlanStaleReason).
-//   R1-ACTIVATION-PLAN-PREPARE-PROBE  coordinator result/rejection when a physical activation
-//                                  plan cannot be prepared.
+//   TRANSITION-ACTIVATION-PLAN-PREPARE-PROBE coordinator result/rejection when a physical
+//                                  activation plan cannot be prepared.
 #if defined(KODI_OUTPUT_TRANSITION_DIAGNOSTICS)
 #define KODI_OUTPUT_TRANSITION_DIAG_LOG(...) CLog::Log(__VA_ARGS__)
 #else
@@ -1170,8 +1171,10 @@ CWinSystemWaylandVulkan::PublishGuiPresentationTarget(
         m_unpresentedInitialActivationTicket &&
         m_unpresentedInitialActivationTicket->generation == before.preparing->generation &&
         m_unpresentedInitialActivationTicket->identity == before.preparing->identity;
+    // The drawable moved on before the preparing target presented; its own successor path
+    // publishes the new drawable. Nothing is lost.
     KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGWARNING,
+        LOGDEBUG,
         "PRESENTATION-TARGET-SUPERSESSION result=NOT_ATTEMPTED reason={} "
         "preparingGeneration={} oldDrawable={} newDrawable={} initialTicketPresent={} "
         "initialTicketMatches={} activePresent={} retiringPresent={}",
@@ -2423,8 +2426,11 @@ bool CWinSystemWaylandVulkan::UpdateRuntimeRecipeForVideoOutputTransition(
   if (recipePublished && staleSdrIntent && !CompleteAbandonedVideoPreparationCancellation())
     m_runtimeRecipeUpdatePending = true;
   KODI_VULKAN_DIAGNOSTIC_LOG(
-      recipePublished ? LOGINFO : LOGWARNING,
-      "VULKAN-VIDEO-POLICY transition correlation={}:{} outputPolicy={}/{} recipeStatus={} retryPending={}",
+      // An unpublished recipe is retried by the owner: the coordinator is waiting for its exact
+      // transition, not failing.
+      recipePublished ? LOGINFO : LOGDEBUG,
+      "VULKAN-VIDEO-POLICY transition correlation={}:{} outputPolicy={}/{} recipeStatus={} "
+      "retryPending={}",
       correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
       static_cast<int>(m_runtimeRecipe.outputPolicy.encoding),
       static_cast<int>(m_runtimeRecipe.outputPolicy.outputPrimaries),
@@ -8976,18 +8982,35 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
             : 6;
     if (reason != m_lastVideoGeometryRejectReason)
     {
-      static constexpr const char* reasons[]{
-          "PRESENTATION_NOT_CURRENT", "PUBLICATION_ABSENT", "COMPOSITION_TARGET_ABSENT",
-          "PUBLICATION_INVALID", "FRAME_IDENTITY_MISMATCH", "EXECUTION_TARGET_ABSENT",
-          "RESOLUTION_REJECTED"};
+      static constexpr const char* reasons[]{"PRESENTATION_NOT_CURRENT",  "PUBLICATION_ABSENT",
+                                             "COMPOSITION_TARGET_ABSENT", "PUBLICATION_INVALID",
+                                             "FRAME_IDENTITY_MISMATCH",   "EXECUTION_TARGET_ABSENT",
+                                             "RESOLUTION_REJECTED",       "NO_RESOLVED_FRAME_YET"};
+      using ResolutionReason = KODI::UTILS::FlightVideoFrameResolutionReason;
       const bool exactVideoTargetPending =
-          videoFrameResolutionReason ==
-          KODI::UTILS::FlightVideoFrameResolutionReason::EXACT_COMPLETED_VIDEO_TARGET_ABSENT;
-      CLog::Log(reason <= 2 || reason == 5 || exactVideoTargetPending ? LOGDEBUG : LOGWARNING,
-                "VIDEO-GEOMETRY-REJECT reason={} frame={}:{}:{} semantic={} targetGeneration={}",
-                exactVideoTargetPending ? "EXACT_COMPLETED_VIDEO_TARGET_ABSENT" : reasons[reason],
-                presentation.identity.epoch, presentation.identity.sequence,
-                presentation.identity.timelineGeneration,
+          videoFrameResolutionReason == ResolutionReason::EXACT_COMPLETED_VIDEO_TARGET_ABSENT;
+      // A seek or flush revokes the selected frame's work, and its exact target is produced a
+      // pass later: the next frame resolves. Structural rejections remain warnings.
+      // RESOLVED with no current frame means nothing was resolved this pass (for example the
+      // first pass of a new epoch), not that resolution refused the frame.
+      const bool notYetResolved =
+          reason == 6 && videoFrameResolutionReason == ResolutionReason::RESOLVED;
+      const bool transientResolution =
+          notYetResolved ||
+          (reason == 6 &&
+           (videoFrameResolutionReason == ResolutionReason::PRESENTATION_INVALID ||
+            videoFrameResolutionReason == ResolutionReason::RETAINED_WORK_NOT_ELIGIBLE ||
+            videoFrameResolutionReason == ResolutionReason::RENDER_MANAGER_WORK_TICKET_REVOKED));
+      CLog::Log(reason <= 2 || reason == 5 || exactVideoTargetPending || transientResolution
+                    ? LOGDEBUG
+                    : LOGWARNING,
+                "VIDEO-GEOMETRY-REJECT reason={} resolution={} frame={}:{}:{} semantic={} "
+                "targetGeneration={}",
+                exactVideoTargetPending ? "EXACT_COMPLETED_VIDEO_TARGET_ABSENT"
+                : notYetResolved        ? reasons[7]
+                                        : reasons[reason],
+                static_cast<int>(videoFrameResolutionReason), presentation.identity.epoch,
+                presentation.identity.sequence, presentation.identity.timelineGeneration,
                 presentation.geometryPublication
                     ? presentation.geometryPublication->semantic.identity.value
                     : 0,
@@ -11289,7 +11312,8 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
     if (retryKey != m_lastCandidateImageDescriptionRetryDiagnostic)
     {
       m_lastCandidateImageDescriptionRetryDiagnostic = retryKey;
-      CLog::Log(exactCandidate ? LOGINFO : LOGWARNING,
+      // Without a staged candidate there is nothing to retry; the owner has simply moved on.
+      CLog::Log(exactCandidate ? LOGINFO : LOGDEBUG,
                 "VULKAN-CANDIDATE-OUTPUT-METADATA stage=OWNER_RETRY result={} reason={} "
                 "source={}:{}:{} intent={} recipeAccepted={} stagedPresent={} runtimePresent={} "
                 "intentMatches={} ownerMatches={} runtimeGenerationMatches={} owner={} runtime={}",
@@ -14243,7 +14267,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivation(
     const auto& correlation = candidate.OutputTransitionProvenance();
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGERROR,
-        "R1-OUTPUT-ACT-PREPARATION result=FAILED stage={} reason={} coordinatorResult={} "
+        "TRANSITION-OUTPUT-ACT-PREPARATION result=FAILED stage={} reason={} coordinatorResult={} "
         "ownerBindingStatus={} ownerBindingFailure={} ownerBindingKind={} ownerBindingMatches={} "
         "reservationValid={} reservationCorrelation={} reservationPlan={} planGeneration={} "
         "surfaceToken={} attempt={} candidateOwner={} candidateRuntime={} correlation={}:{} "
@@ -14254,8 +14278,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivation(
         d.reservationCorrelationMatches, d.reservationPhysicalPlanMatches,
         d.coordinatorPhysicalActivationPlanGeneration, d.candidateSurfaceTokenGeneration,
         d.activationAttemptGeneration, candidate.OwnerInstanceIdentity().value,
-        candidate.Generation(),
-        correlation ? correlation->coordinatorLifetimeIdentity.value : 0,
+        candidate.Generation(), correlation ? correlation->coordinatorLifetimeIdentity.value : 0,
         correlation ? correlation->transitionGeneration : 0,
         preparation.correlation.coordinatorLifetimeIdentity.value,
         preparation.correlation.transitionGeneration, preparation.deferralBegun,
@@ -14300,20 +14323,18 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
     if (deferral == OutputActivationDeferralResult::STALE_CORRELATION)
     {
       m_lastOutputActivationDiagnostic.failureReason = "STALE_COORDINATOR_CORRELATION";
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGERROR,
-          "R1-OUTPUT-ACT-FAILED stage=STALE_COORDINATOR_CORRELATION "
-          "candidateOwner={} coordinatorLifetime={} transition={}",
-          candidate.OwnerInstanceIdentity().value,
-          correlation->coordinatorLifetimeIdentity.value, correlation->transitionGeneration);
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
+                                 "TRANSITION-OUTPUT-ACT-FAILED stage=STALE_COORDINATOR_CORRELATION "
+                                 "candidateOwner={} coordinatorLifetime={} transition={}",
+                                 candidate.OwnerInstanceIdentity().value,
+                                 correlation->coordinatorLifetimeIdentity.value,
+                                 correlation->transitionGeneration);
       return OutputActivationPreparation::FAILED;
     }
     if (deferral ==
         OutputActivationDeferralResult::WAITING_FOR_PENDING_READY)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "R1-OUTPUT-ACT-WAIT stage=DEFERRAL");
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "TRANSITION-OUTPUT-ACT-WAIT stage=DEFERRAL");
       return OutputActivationPreparation::WAITING;
     }
     preparation.deferralBegun = true;
@@ -14692,8 +14713,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
         !preparation.physicalActivationPlan.IsValid())
     {
       KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "R1-OUTPUT-ACT-WAIT stage=PHYSICAL_ACTIVATION_PLAN code={}",
+          LOGINFO, "TRANSITION-OUTPUT-ACT-WAIT stage=PHYSICAL_ACTIVATION_PLAN code={}",
           static_cast<int>(planResult.code));
       return planResult.code == OutputCoordinatorResultCode::INVALID_PREREQUISITES
                  ? OutputActivationPreparation::WAITING
@@ -14718,15 +14738,11 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
 
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGINFO,
-      "R1-OUTPUT-ACT-PATH deferralBegun={} destructive={} "
+      "TRANSITION-OUTPUT-ACT-PATH deferralBegun={} destructive={} "
       "attempt={} previousDestroyed={} surfaceToken={}",
-      preparation.deferralBegun,
-      destructiveActivation,
-      preparation.activationAttemptGeneration.value_or(0),
-      preparation.previousSurfaceDestroyed,
-      preparation.candidateSurfaceToken
-          ? preparation.candidateSurfaceToken->generation
-          : 0);
+      preparation.deferralBegun, destructiveActivation,
+      preparation.activationAttemptGeneration.value_or(0), preparation.previousSurfaceDestroyed,
+      preparation.candidateSurfaceToken ? preparation.candidateSurfaceToken->generation : 0);
 
   // A predecessor stops admitting normal work once its exact successor enters the irreversible
   // activation transaction, regardless of whether the native backing is preserved or destroyed.
@@ -14737,12 +14753,11 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
     auto* oldWayland = predecessor->WaylandTarget();
     if (!predecessor->IsLocallyQuiescent() || !oldWayland || !oldWayland->Target().IsReady())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "R1-OUTPUT-ACT-WAIT stage=PREDECESSOR "
-          "quiescent={} waylandPresent={} targetReady={}",
-          predecessor->IsLocallyQuiescent(), oldWayland != nullptr,
-          oldWayland && oldWayland->Target().IsReady());
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                                 "TRANSITION-OUTPUT-ACT-WAIT stage=PREDECESSOR "
+                                 "quiescent={} waylandPresent={} targetReady={}",
+                                 predecessor->IsLocallyQuiescent(), oldWayland != nullptr,
+                                 oldWayland && oldWayland->Target().IsReady());
       return OutputActivationPreparation::WAITING_FOR_PREDECESSOR;
     }
 
@@ -14776,10 +14791,8 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
           !begun.activationAttemptGeneration)
       {
         KODI_VULKAN_DIAGNOSTIC_LOG(
-            LOGINFO,
-            "R1-OUTPUT-ACT-WAIT stage=DESTRUCTIVE_BEGIN code={} attempt={}",
-            static_cast<int>(begun.code),
-            begun.activationAttemptGeneration.value_or(0));
+            LOGINFO, "TRANSITION-OUTPUT-ACT-WAIT stage=DESTRUCTIVE_BEGIN code={} attempt={}",
+            static_cast<int>(begun.code), begun.activationAttemptGeneration.value_or(0));
 
         return begun.code == OutputCoordinatorResultCode::INVALID_PREREQUISITES
                    ? OutputActivationPreparation::WAITING
@@ -14801,9 +14814,8 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
         {
           m_lastOutputActivationDiagnostic.stage =
               OutputActivationDiagnosticStage::PREDECESSOR_DESTROY;
-          KODI_VULKAN_DIAGNOSTIC_LOG(
-              LOGINFO,
-              "R1-OUTPUT-ACT-WAIT stage=DESTROY_PREDECESSOR");
+          KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                                     "TRANSITION-OUTPUT-ACT-WAIT stage=DESTROY_PREDECESSOR");
           return OutputActivationPreparation::WAITING;
         }
         preparation.previousSurfaceDestructionPerformed = true;
@@ -14826,9 +14838,8 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
         GetVideoOutputTransitionService().PreparedSurfaceOwnerToken(*correlation);
     if (!preparation.candidateSurfaceToken)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "R1-OUTPUT-ACT-WAIT stage=CANDIDATE_SURFACE_TOKEN");
+      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                                 "TRANSITION-OUTPUT-ACT-WAIT stage=CANDIDATE_SURFACE_TOKEN");
       return OutputActivationPreparation::WAITING;
     }
   }
@@ -14909,15 +14920,12 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
     if (!reservation.IsValid() || reservation.physicalPlan != preparation.physicalActivationPlan)
     {
       KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGERROR,
-          "R1-OUTPUT-ACT-RESERVATION result=FAILED reason=PLAN_LINEAGE_MISMATCH");
+          LOGERROR, "TRANSITION-OUTPUT-ACT-RESERVATION result=FAILED reason=PLAN_LINEAGE_MISMATCH");
       return OutputActivationPreparation::FAILED;
     }
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
-        "R1-OUTPUT-ACT-RESERVATION result=READY status={} valid={}",
-        static_cast<int>(status),
-        reservation.IsValid());
+    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+                               "TRANSITION-OUTPUT-ACT-RESERVATION result=READY status={} valid={}",
+                               static_cast<int>(status), reservation.IsValid());
     m_lastOutputActivationDiagnostic.stage = OutputActivationDiagnosticStage::READY;
     return OutputActivationPreparation::READY;
   }
@@ -14927,20 +14935,16 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGINFO,
-        "R1-OUTPUT-ACT-WAIT stage=COORDINATOR_RESERVATION "
+        "TRANSITION-OUTPUT-ACT-WAIT stage=COORDINATOR_RESERVATION "
         "status={} surfaceToken={} attempt={}",
         static_cast<int>(status),
-        preparation.candidateSurfaceToken
-            ? preparation.candidateSurfaceToken->generation
-            : 0,
+        preparation.candidateSurfaceToken ? preparation.candidateSurfaceToken->generation : 0,
         preparation.activationAttemptGeneration.value_or(0));
     return OutputActivationPreparation::WAITING;
   }
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
-      "R1-OUTPUT-ACT-RESERVATION result=FAILED status={}",
-      static_cast<int>(status));
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "TRANSITION-OUTPUT-ACT-RESERVATION result=FAILED status={}",
+                             static_cast<int>(status));
   return OutputActivationPreparation::FAILED;
 }
 
@@ -15019,14 +15023,14 @@ bool CWinSystemWaylandVulkan::IsSealedCandidateVideoOutputOvertaken(
 
   KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
       KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
-      "R1-CANDIDATE-T-SUPERSESSION result=EXACT_COMPLETED_OUTPUT_OVERTAKEN "
+      "TRANSITION-CANDIDATE-T-SUPERSESSION result=EXACT_COMPLETED_OUTPUT_OVERTAKEN "
       "owner={} runtime={} target={} correlation={}:{} sealed={}:{}:{} completed={}:{}:{} "
       "predecessorRetained=true",
       candidate.OwnerInstanceIdentity().value, candidate.Generation(),
       scope->presentationGeneration.value, correlation.coordinatorLifetimeIdentity.value,
-      correlation.transitionGeneration, sealed->frameIdentity.epoch,
-      sealed->frameIdentity.sequence, sealed->frameIdentity.timelineGeneration,
-      source->epoch, source->sequence, source->timelineGeneration);
+      correlation.transitionGeneration, sealed->frameIdentity.epoch, sealed->frameIdentity.sequence,
+      sealed->frameIdentity.timelineGeneration, source->epoch, source->sequence,
+      source->timelineGeneration);
   return true;
 }
 
@@ -15209,7 +15213,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
         lastWaitingWitness = key;
         KODI_VULKAN_DIAGNOSTIC_LOG(
             LOGDEBUG,
-            "R1-ACTIVATION-PREFLIGHT stage=VIDEO_WITNESS result=WAITING factsPresent={} "
+            "TRANSITION-ACTIVATION-PREFLIGHT stage=VIDEO_WITNESS result=WAITING factsPresent={} "
             "scopeSource={}:{}:{} frameSource={}:{}:{} commandScope={} commandPreparation={} "
             "composedSource={}:{}:{} sealedTupleValid={} outputComplete={} "
             "outputIdentityExact={} descriptionExact={} "
@@ -15217,16 +15221,14 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
             factsPresent, scope ? scope->sourceIdentity.epoch : 0,
             scope ? scope->sourceIdentity.sequence : 0,
             scope ? scope->sourceIdentity.timelineGeneration : 0,
-            frame ? frame->frameIdentity.epoch : 0,
-            frame ? frame->frameIdentity.sequence : 0,
+            frame ? frame->frameIdentity.epoch : 0, frame ? frame->frameIdentity.sequence : 0,
             frame ? frame->frameIdentity.timelineGeneration : 0,
             command && command->candidatePreparationScope.has_value(),
-            command && command->preparation.has_value(),
-            outputSource ? outputSource->epoch : 0,
+            command && command->preparation.has_value(), outputSource ? outputSource->epoch : 0,
             outputSource ? outputSource->sequence : 0,
-            outputSource ? outputSource->timelineGeneration : 0,
-            sealedTupleValid, outputComplete, outputIdentityExact, descriptionExact,
-            static_cast<int>(preflightPending->state), authority.QualificationGeneration());
+            outputSource ? outputSource->timelineGeneration : 0, sealedTupleValid, outputComplete,
+            outputIdentityExact, descriptionExact, static_cast<int>(preflightPending->state),
+            authority.QualificationGeneration());
       }
       return false;
     }
@@ -15245,15 +15247,16 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
       if (reason != lastStaleReason)
       {
         lastStaleReason = reason;
-        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGDEBUG,
-                  "R1-ACTIVATION-PLAN-STALE-PROBE reason={} candidateOwner={} candidateRuntime={} "
-                  "predecessorOwner={} correlation={}:{} planGeneration={} destructive={}",
-                  reason, candidate.OwnerInstanceIdentity().value, candidate.Generation(),
-                  predecessor ? predecessor->OwnerInstanceIdentity().value : 0,
-                  correlation->coordinatorLifetimeIdentity.value,
-                  correlation->transitionGeneration,
-                  preparation.physicalActivationPlan.generation,
-                  preparation.physicalActivationPlan.destructiveActivationRequired);
+        KODI_OUTPUT_TRANSITION_DIAG_LOG(
+            LOGDEBUG,
+            "TRANSITION-ACTIVATION-PLAN-STALE-PROBE reason={} candidateOwner={} "
+            "candidateRuntime={} "
+            "predecessorOwner={} correlation={}:{} planGeneration={} destructive={}",
+            reason, candidate.OwnerInstanceIdentity().value, candidate.Generation(),
+            predecessor ? predecessor->OwnerInstanceIdentity().value : 0,
+            correlation->coordinatorLifetimeIdentity.value, correlation->transitionGeneration,
+            preparation.physicalActivationPlan.generation,
+            preparation.physicalActivationPlan.destructiveActivationRequired);
       }
     }
     return planCurrent;
@@ -15307,22 +15310,22 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
     if (key != lastPrepareRejection)
     {
       lastPrepareRejection = key;
-      KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
-                "R1-ACTIVATION-PLAN-PREPARE-PROBE result=REJECTED coordinatorCode={} rejection={} "
-                "candidateOwner={} predecessorOwner={} pendingState={} activePresent={} "
-                "preparedActivation={} planValid={}",
-                static_cast<int>(result.code),
-                static_cast<int>(result.physicalActivationPlanRejection),
-                candidate.OwnerInstanceIdentity().value,
-                predecessor ? predecessor->OwnerInstanceIdentity().value : 0,
-                pending ? static_cast<int>(pending->state) : -1,
-                coordinator.GetActive().has_value(), coordinator.HasPreparedActivation(),
-                preparation.physicalActivationPlan.IsValid());
+      KODI_OUTPUT_TRANSITION_DIAG_LOG(
+          LOGWARNING,
+          "TRANSITION-ACTIVATION-PLAN-PREPARE-PROBE result=REJECTED coordinatorCode={} "
+          "rejection={} "
+          "candidateOwner={} predecessorOwner={} pendingState={} activePresent={} "
+          "preparedActivation={} planValid={}",
+          static_cast<int>(result.code), static_cast<int>(result.physicalActivationPlanRejection),
+          candidate.OwnerInstanceIdentity().value,
+          predecessor ? predecessor->OwnerInstanceIdentity().value : 0,
+          pending ? static_cast<int>(pending->state) : -1, coordinator.GetActive().has_value(),
+          coordinator.HasPreparedActivation(), preparation.physicalActivationPlan.IsValid());
     }
   }
   KODI_VULKAN_DIAGNOSTIC_LOG(
       prepared ? LOGINFO : LOGWARNING,
-      "R1-ACTIVATION-PREFLIGHT stage=PHYSICAL_PLAN result={} coordinatorCode={} "
+      "TRANSITION-ACTIVATION-PREFLIGHT stage=PHYSICAL_PLAN result={} coordinatorCode={} "
       "correlation={}:{} activeRecordPresent={} pendingState={} candidateOwner={} "
       "candidateRuntime={} candidatePta={}/{}:{} request={} predecessorPresent={} "
       "predecessorOwner={} predecessorRuntime={} activePta={}/{}:{} "
@@ -15330,8 +15333,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
       "preparedActivation={} rejection={}",
       prepared ? "READY" : "WAITING", static_cast<int>(result.code),
       correlation->coordinatorLifetimeIdentity.value, correlation->transitionGeneration,
-      coordinator.GetActive().has_value(),
-      pending ? static_cast<int>(pending->state) : -1,
+      coordinator.GetActive().has_value(), pending ? static_cast<int>(pending->state) : -1,
       candidate.OwnerInstanceIdentity().value, candidate.Generation(),
       candidate.OutputPresentationTargetGeneration(),
       candidate.OutputPresentationTargetIdentity().surface.generation,
@@ -16814,7 +16816,8 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
     // physical-presentation evidence: only CommitPresentedOutputActivation(), reached from the
     // exact owner-thread wp_presentation PRESENTED handoff, may promote PREPARING to ACTIVE.
     KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGERROR,
+        // Expected: promotion waits for the compositor's PRESENTED feedback.
+        LOGDEBUG,
         "WAYLAND-VULKAN runtime activation callback did not promote physical output; "
         "PRESENTED authority required ownerThread={} targetPresent={} targetActive={} "
         "candidateRuntime={} candidateGeneration={}",
@@ -18795,13 +18798,14 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
     if (baselineAvailable)
     {
       const auto& active = GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
-      CLog::Log(LOGINFO,
-                "OUTPUT-COORDINATOR-MUTATION operation=adopt-baseline activeOwner=0->{} "
-                "physicalTargetGeneration={} runtimeOwner={} runtimeGeneration={} "
-                "coordinatorPending={}",
-                active ? active->ownerIdentity.value : 0, presentation.active->generation.value,
-                baselineRuntime->OwnerInstanceIdentity().value, baselineRuntime->Generation(),
-                GetVideoOutputTransitionService().Observer().Coordinator().GetPending().has_value());
+      CLog::Log(
+          LOGDEBUG,
+          "OUTPUT-COORDINATOR-MUTATION operation=adopt-baseline activeOwner=0->{} "
+          "physicalTargetGeneration={} runtimeOwner={} runtimeGeneration={} "
+          "coordinatorPending={}",
+          active ? active->ownerIdentity.value : 0, presentation.active->generation.value,
+          baselineRuntime->OwnerInstanceIdentity().value, baselineRuntime->Generation(),
+          GetVideoOutputTransitionService().Observer().Coordinator().GetPending().has_value());
     }
     else
     {
@@ -18811,17 +18815,13 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
     }
   }
 
-  CLog::Log(
-      LOGINFO,
-      "R1-SG-PUBLISH runtimeGeneration={} swapchainGeneration={} "
-      "surfaceValid={} surfaceGeneration={} "
-      "guiValid={} guiGeneration={}",
-      baselineRuntime->Generation(),
-      physicalGeneration,
-      surfaceSnapshot.IsValid(),
-      surfaceSnapshot.publicationGeneration,
-      guiSnapshot.IsValid(),
-      guiSnapshot.publicationGeneration);
+  CLog::Log(LOGINFO,
+            "TRANSITION-SG-PUBLISH runtimeGeneration={} swapchainGeneration={} "
+            "surfaceValid={} surfaceGeneration={} "
+            "guiValid={} guiGeneration={}",
+            baselineRuntime->Generation(), physicalGeneration, surfaceSnapshot.IsValid(),
+            surfaceSnapshot.publicationGeneration, guiSnapshot.IsValid(),
+            guiSnapshot.publicationGeneration);
   return baselineAvailable ? finish(OutputPreparationFactsStatus::READY, "BASELINE_ADOPTED")
                            : finish(OutputPreparationFactsStatus::REJECTED,
                                     "TRANSITION_SERVICE_REJECTED", baselineTransitionStatus);
@@ -19975,7 +19975,7 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
   if (!UpdateRuntimeRecipeForVideoOutputTransition(correlation, desiredOutput,
                                                    authorization.identity))
     KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGWARNING,
+        LOGDEBUG,
         "WAYLAND-VULKAN output transition recipe remains pending coordinator_lifetime={} "
         "transition={}",
         correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration);

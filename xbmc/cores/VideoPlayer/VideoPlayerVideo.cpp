@@ -256,7 +256,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
   m_lastDecodedAdaptationEvidence.reset();
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
   m_rewindStalled = false;
-  CLog::Log(LOGWARNING, "RECOVERYSTATE owner-event=OpenStream epoch={}", m_pictureEpoch);
+  CLog::Log(LOGDEBUG, "RECOVERYSTATE owner-event=OpenStream epoch={}", m_pictureEpoch);
   m_recovery.Reset();
   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
   m_renderManager.ShowVideo(false);
@@ -533,7 +533,7 @@ void CVideoPlayerVideo::Process()
       m_pendingVideoStartTimestamp.reset();
       m_unpublishedRuntimePreparationRetries = 0;
 
-      CLog::Log(LOGWARNING, "RECOVERYSTATE owner-event=GENERAL_RESET epoch={}", m_pictureEpoch);
+      CLog::Log(LOGDEBUG, "RECOVERYSTATE owner-event=GENERAL_RESET epoch={}", m_pictureEpoch);
       m_recovery.Reset();
       m_droppingStats.Reset();
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
@@ -570,7 +570,7 @@ void CVideoPlayerVideo::Process()
                                     ? LastFramePolicy::PRESERVE
                                     : LastFramePolicy::INVALIDATE);
 
-      CLog::Log(LOGWARNING,
+      CLog::Log(LOGDEBUG,
                 "RECOVERYSTATE owner-event=GENERAL_FLUSH epoch={} policy={} "
                 "packets={} hasBoundary={}",
                 m_pictureEpoch,
@@ -714,7 +714,7 @@ void CVideoPlayerVideo::Process()
         }
         else
         {
-          CLog::Log(LOGWARNING,
+          CLog::Log(LOGDEBUG,
                     "VIDEORECOVERY boundary acquired epoch={} discardedPackets={} pts={:.3f}",
                     m_pictureEpoch, m_recovery.DiscardedPacketCount(), pPacket->pts);
 
@@ -1177,7 +1177,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
           static_cast<uint16_t>(decoderState), 1,
           {m_picture.sourcePacketSequence, m_pictureEpoch, m_pClock->GetTimelineGeneration(), 0, 0,
            0, 0, 0, 0, 0, 0, 0});
-      CLog::Log(LOGWARNING,
+      // Expected after a seek or flush: the picture belongs to the discarded epoch.
+      CLog::Log(LOGDEBUG,
                 "CVideoPlayerVideo - dropping stale decoder picture epoch={} "
                 "sequence={} timeline={} currentEpoch={}",
                 m_picture.identity.epoch, m_picture.identity.sequence,
@@ -1454,7 +1455,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
-        "STAGE5-CODEC-LOOP output-result=OUTPUT_DROPPED waitReason=OUTPUT_ADMISSION_CLOSED "
+        "PLAYBACK-CODEC-LOOP output-result=OUTPUT_DROPPED waitReason=OUTPUT_ADMISSION_CLOSED "
         "primarySequence={} timeline={} paused={} syncState={}",
         pPicture ? pPicture->sourceContributorIdentity.packetSequence : 0,
         pPicture ? pPicture->sourceContributorIdentity.timelineGeneration : 0, m_paused,
@@ -1505,7 +1506,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
-        "STAGE5-CODEC-LOOP output-result=OUTPUT_ABORT waitReason=RENDER_MANAGER_CONFIGURE_FAILED "
+        "PLAYBACK-CODEC-LOOP output-result=OUTPUT_ABORT waitReason=RENDER_MANAGER_CONFIGURE_FAILED "
         "primarySequence={} timeline={} paused={} syncState={} renderReferences={}",
         pPicture->sourceContributorIdentity.packetSequence,
         pPicture->sourceContributorIdentity.timelineGeneration, m_paused,

@@ -2848,12 +2848,12 @@ void VideoOutputShadowObserver::TryCompletePresentedGuiSdrPending() noexcept
           *correlation, m_presentedGuiSdrCompletion->target))
     return;
 
-  CLog::Log(LOGINFO,
+  CLog::Log(LOGDEBUG,
             "OUTPUT-COORDINATOR-MUTATION operation=completed-gui-sdr-request "
             "result=FULFILLED_BY_PRESENTED_BASELINE correlation={}:{} cancelledOwner={} "
             "presentedTarget={}",
-            correlation->coordinatorLifetimeIdentity.value,
-            correlation->transitionGeneration, m_cancelledRuntimeCandidate->owner.value,
+            correlation->coordinatorLifetimeIdentity.value, correlation->transitionGeneration,
+            m_cancelledRuntimeCandidate->owner.value,
             m_presentedGuiSdrCompletion->target.targetGeneration.value);
   m_currentCommand.reset();
   m_authorization.reset();
@@ -3010,13 +3010,12 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptPresentedGuiReplacement(
   m_presentedGuiSdrCompletion = PresentedGuiSdrCompletion{successor.targetUse, newOwner};
   TryCompletePresentedGuiSdrPending();
 
-  CLog::Log(LOGINFO,
+  CLog::Log(LOGDEBUG,
             "OUTPUT-COORDINATOR-MUTATION operation={} oldOwner={} newOwner={} oldTarget={} "
             "newTarget={} predecessorRetirement=RETAINED",
             geometryOnly ? "gui-sdr-geometry-presented-replacement"
-                          : "gui-sdr-presented-replacement",
-            oldOwner.value, newOwner.value,
-            predecessorTargetUse.targetGeneration.value,
+                         : "gui-sdr-presented-replacement",
+            oldOwner.value, newOwner.value, predecessorTargetUse.targetGeneration.value,
             successor.targetUse.targetGeneration.value);
   return adopted;
 }
@@ -3059,12 +3058,11 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         // only its enqueue-time lifetime and cannot invalidate this new one.
         const auto actual = m_coordinator.GenerationState();
         const auto& expected = event.invalidationProvenance->coordinator;
-        CLog::LogF(LOGINFO,
+        CLog::LogF(LOGDEBUG,
                    "AUTH_INVALIDATION state=STALE_COORDINATOR_LIFETIME "
                    "qualification={} expectedLifetime={} actualLifetime={} "
                    "expectedTransition={} actualTransition={} expectedOutput={} actualOutput={}",
-                   event.qualificationGeneration,
-                   expected.coordinatorLifetimeIdentity.value,
+                   event.qualificationGeneration, expected.coordinatorLifetimeIdentity.value,
                    actual.coordinatorLifetimeIdentity.value, expected.transitionGeneration,
                    actual.transitionGeneration, expected.outputGeneration, actual.outputGeneration);
         m_authorization.reset();
@@ -3084,7 +3082,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
           // A later request/promotion owns the changed coordinator state. Keep
           // its physical/output records and bindings; only retire the old
           // mailbox authorization carried by this invalidation.
-          CLog::LogF(LOGINFO,
+          CLog::LogF(LOGDEBUG,
                      "AUTH_INVALIDATION state=STALE_COORDINATOR_RECORD "
                      "qualification={} expectedTransition={} actualTransition={} "
                      "expectedOutput={} actualOutput={} expectedActiveRole={} expectedPending={} "
@@ -3094,9 +3092,8 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
                      actual.outputGeneration, expected.active.has_value(),
                      expected.pending ? expected.pending->correlation.transitionGeneration : 0,
                      m_coordinator.GetActive().has_value(),
-                     m_coordinator.GetPending()
-                         ? m_coordinator.GetPending()->transitionGeneration
-                         : 0);
+                     m_coordinator.GetPending() ? m_coordinator.GetPending()->transitionGeneration
+                                                : 0);
           m_authorization.reset();
           m_currentCommand.reset();
           observation.classification = VideoOutputShadowClassification::STALE_INVALIDATION;
@@ -3148,7 +3145,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
           BumpOwnerBindingRevision();
 
         const auto pendingBefore = m_coordinator.GetPending();
-        CLog::LogF(LOGINFO,
+        CLog::LogF(LOGDEBUG,
                    "AUTH_INVALIDATION state=APPLIED mode={} qualification={} "
                    "coordinatorLifetime={} transition={} output={} activation={} "
                    "resourceToken={} activeOwner={}",
@@ -3166,7 +3163,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         const auto pendingCorrelation =
             pendingBefore ? m_coordinator.Correlate(pendingBefore->transitionGeneration)
                           : std::nullopt;
-        CLog::Log(LOGINFO,
+        CLog::Log(LOGDEBUG,
                   "OUTPUT-COORDINATOR-MUTATION operation=shadow-invalidation-reset "
                   "incoming={}:{} result=DISCARD_COORDINATOR activeOwner={} "
                   "activeCorrelation={}:{} pending={}/{}->0/-1",
@@ -3188,17 +3185,15 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         // through the successor path; frame execution authority has already been revoked by
         // RenderManager independently of this deferred output reconciliation.
         m_requiresRequalification = true;
-        CLog::LogF(LOGINFO,
+        CLog::LogF(LOGDEBUG,
                    "AUTH_INVALIDATION state=REQUALIFICATION_PENDING qualification={} "
                    "coordinatorLifetime={} transition={} output={} activeOwner={} "
                    "drawable={} exactTarget={}",
-                   event.qualificationGeneration,
-                   m_coordinator.LifetimeIdentity().value,
+                   event.qualificationGeneration, m_coordinator.LifetimeIdentity().value,
                    m_coordinator.GenerationState().transitionGeneration,
                    m_coordinator.GenerationState().outputGeneration,
                    activeBefore ? activeBefore->ownerIdentity.value : 0,
-                   activeBefore && activeBefore->IsDrawable(),
-                   requalification);
+                   activeBefore && activeBefore->IsDrawable(), requalification);
       }
 
       m_authorization.reset();
@@ -3404,7 +3399,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
           const uint64_t metadataResourceGeneration =
               adapterPreparation ? adapterPreparation->metadata.preparedResourceGeneration : 0;
           CLog::Log(
-              LOGINFO,
+              LOGDEBUG,
               "BASELINE-ADOPT stage=ENTER coordinatorActivePresent={} runtimePresent={} "
               "runtimeOwner={} runtimeGeneration={} swapchainGeneration={} executionGeneration={} "
               "presentationActivePresent={} presentationGeneration={} surfaceId={} "
@@ -3430,9 +3425,8 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
               baseline && baseline->runtimeGeneration != 0, guiPresent, guiEncoding,
               guiReferenceWhiteNits, guiRange, guiResourceGeneration, metadataRequirement,
               metadataEncoding, metadataPrimaries, metadataTransfer, metadataRange,
-              metadataResourceGeneration,
-              event.qualificationGeneration, baseline.has_value(), targetUseMatches,
-              surfaceMatches);
+              metadataResourceGeneration, event.qualificationGeneration, baseline.has_value(),
+              targetUseMatches, surfaceMatches);
 
           const char* rejectReason = nullptr;
           if (activeBeforeBaseline)
@@ -3447,8 +3441,14 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             rejectReason = "PRESENTATION_TARGET_MISMATCH";
           else if (!surfaceMatches)
             rejectReason = "SURFACE_CONTRACT_MISMATCH";
+          // No staged physical baseline is the ordinary state on GL and before a first native
+          // presentation; only a contradicting baseline is a warning.
           if (rejectReason)
-            CLog::Log(LOGWARNING, "BASELINE-ADOPT stage=REJECT reason={}", rejectReason);
+          {
+            const bool noBaselineYet = !activeBeforeBaseline && !pendingBeforeBaseline && !baseline;
+            CLog::Log(noBaselineYet ? LOGDEBUG : LOGWARNING,
+                      "BASELINE-ADOPT stage=REJECT reason={}", rejectReason);
+          }
           m_baselineAdoptionDecisionLogged = true;
         }
 
@@ -3543,7 +3543,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
                                            OutputOwnerBindingLifecycle::TERMINAL});
                 m_existingPhysicalBaseline.reset();
                 BumpOwnerBindingRevision();
-                CLog::Log(LOGINFO,
+                CLog::Log(LOGDEBUG,
                           "OUTPUT-COORDINATOR-MUTATION operation=adopt-baseline activeOwner=0->{}",
                           owner.value);
               }
@@ -3570,40 +3570,39 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
               event.command->authorization, built.contracts, 0, m_requiresRequalification);
           const auto active = m_coordinator.GetActive();
           const auto pendingAfterRequest = m_coordinator.GetPending();
-          CLog::LogF(LOGINFO,
-                     "OUTPUT-COORDINATOR-MUTATION operation=request-pending origin=BASELINE_REBIND "
-                     "reason={} caller=VideoOutputShadowObserver::CommitPrepared source={}:{}:{} "
-                     "handle={} mailbox={} qualification={} activeOwner={} activeCorrelation={}:{} "
-                     "pendingBefore={}:{} roleBefore={} pendingAfter={}:{} roleAfter={} "
-                     "result={} transition={} outputGeneration={} requestCorrelation={}:{}",
-                     m_requiresRequalification ? "EXPLICIT_REQUALIFICATION" : "BASELINE_COMMAND",
-                     event.command->authorization.identity.epoch,
-                     event.command->authorization.identity.sequence,
-                     event.command->authorization.identity.timelineGeneration,
-                     event.command->authorization.handle.ToString(), event.command->mailboxGeneration,
-                     event.qualificationGeneration, active ? active->ownerIdentity.value : 0,
-                     active && active->transitionProvenance
-                         ? active->transitionProvenance->coordinatorLifetimeIdentity.value
-                         : 0,
-                     active && active->transitionProvenance
-                         ? active->transitionProvenance->transitionGeneration
-                         : 0,
-                     pendingCorrelationBeforeRequest
-                         ? pendingCorrelationBeforeRequest->coordinatorLifetimeIdentity.value
-                         : 0,
-                     pendingCorrelationBeforeRequest
-                         ? pendingCorrelationBeforeRequest->transitionGeneration
-                         : 0,
-                     pendingBeforeRequest ? static_cast<int>(pendingBeforeRequest->state) : -1,
-                     requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
-                                           : 0,
-                     requested.correlation ? requested.correlation->transitionGeneration : 0,
-                     pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
-                     static_cast<int>(requested.code), requested.transitionGeneration,
-                     requested.outputGeneration.value_or(0),
-                     requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
-                                           : 0,
-                     requested.correlation ? requested.correlation->transitionGeneration : 0);
+          CLog::LogF(
+              LOGDEBUG,
+              "OUTPUT-COORDINATOR-MUTATION operation=request-pending origin=BASELINE_REBIND "
+              "reason={} caller=VideoOutputShadowObserver::CommitPrepared source={}:{}:{} "
+              "handle={} mailbox={} qualification={} activeOwner={} activeCorrelation={}:{} "
+              "pendingBefore={}:{} roleBefore={} pendingAfter={}:{} roleAfter={} "
+              "result={} transition={} outputGeneration={} requestCorrelation={}:{}",
+              m_requiresRequalification ? "EXPLICIT_REQUALIFICATION" : "BASELINE_COMMAND",
+              event.command->authorization.identity.epoch,
+              event.command->authorization.identity.sequence,
+              event.command->authorization.identity.timelineGeneration,
+              event.command->authorization.handle.ToString(), event.command->mailboxGeneration,
+              event.qualificationGeneration, active ? active->ownerIdentity.value : 0,
+              active && active->transitionProvenance
+                  ? active->transitionProvenance->coordinatorLifetimeIdentity.value
+                  : 0,
+              active && active->transitionProvenance
+                  ? active->transitionProvenance->transitionGeneration
+                  : 0,
+              pendingCorrelationBeforeRequest
+                  ? pendingCorrelationBeforeRequest->coordinatorLifetimeIdentity.value
+                  : 0,
+              pendingCorrelationBeforeRequest
+                  ? pendingCorrelationBeforeRequest->transitionGeneration
+                  : 0,
+              pendingBeforeRequest ? static_cast<int>(pendingBeforeRequest->state) : -1,
+              requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
+              requested.correlation ? requested.correlation->transitionGeneration : 0,
+              pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
+              static_cast<int>(requested.code), requested.transitionGeneration,
+              requested.outputGeneration.value_or(0),
+              requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
+              requested.correlation ? requested.correlation->transitionGeneration : 0);
           const bool reboundActive = active && !m_coordinator.GetPending() &&
                                      requested.code == OutputCoordinatorResultCode::REBOUND_ACTIVE;
           if (requested.code != OutputCoordinatorResultCode::REQUESTED && !reboundActive)
@@ -3686,39 +3685,38 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             m_coordinator.Request(event.command->authorization, built.contracts, 0, forceSuccessor);
         const auto pendingAfterRequest = m_coordinator.GetPending();
         const auto activeAfterRequest = m_coordinator.GetActive();
-        CLog::LogF(LOGINFO,
-                   "OUTPUT-COORDINATOR-MUTATION operation=request-pending "
-                   "origin=ADAPTER_PREPARATION_COMMIT reason={} caller=VideoOutputShadowObserver::CommitPrepared "
-                   "source={}:{}:{} handle={} mailbox={} qualification={} activeOwner={} "
-                   "activeCorrelation={}:{} pendingBefore={}:{} roleBefore={} pendingAfter={}:{} "
-                   "roleAfter={} result={} transition={} outputGeneration={} requestCorrelation={}:{}",
-                   m_requiresRequalification ? "EXPLICIT_REQUALIFICATION" :
-                   metadataPhysicalReplacement ? "METADATA_PHYSICAL_REPLACEMENT" :
-                                                  "ADAPTER_PREPARATION_OR_CONTRACT_CHANGE",
-                   event.command->authorization.identity.epoch,
-                   event.command->authorization.identity.sequence,
-                   event.command->authorization.identity.timelineGeneration,
-                   event.command->authorization.handle.ToString(), event.command->mailboxGeneration,
-                   event.qualificationGeneration,
-                   activeAfterRequest ? activeAfterRequest->ownerIdentity.value : 0,
-                   activeAfterRequest && activeAfterRequest->transitionProvenance
-                       ? activeAfterRequest->transitionProvenance->coordinatorLifetimeIdentity.value
-                       : 0,
-                   activeAfterRequest && activeAfterRequest->transitionProvenance
-                       ? activeAfterRequest->transitionProvenance->transitionGeneration
-                       : 0,
-                   previousCorrelation ? previousCorrelation->coordinatorLifetimeIdentity.value : 0,
-                   previousCorrelation ? previousCorrelation->transitionGeneration : 0,
-                   pendingRoleBefore,
-                   requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
-                                         : 0,
-                   requested.correlation ? requested.correlation->transitionGeneration : 0,
-                   pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
-                   static_cast<int>(requested.code), requested.transitionGeneration,
-                   requested.outputGeneration.value_or(0),
-                   requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
-                                         : 0,
-                   requested.correlation ? requested.correlation->transitionGeneration : 0);
+        CLog::LogF(
+            LOGDEBUG,
+            "OUTPUT-COORDINATOR-MUTATION operation=request-pending "
+            "origin=ADAPTER_PREPARATION_COMMIT reason={} "
+            "caller=VideoOutputShadowObserver::CommitPrepared "
+            "source={}:{}:{} handle={} mailbox={} qualification={} activeOwner={} "
+            "activeCorrelation={}:{} pendingBefore={}:{} roleBefore={} pendingAfter={}:{} "
+            "roleAfter={} result={} transition={} outputGeneration={} requestCorrelation={}:{}",
+            m_requiresRequalification     ? "EXPLICIT_REQUALIFICATION"
+            : metadataPhysicalReplacement ? "METADATA_PHYSICAL_REPLACEMENT"
+                                          : "ADAPTER_PREPARATION_OR_CONTRACT_CHANGE",
+            event.command->authorization.identity.epoch,
+            event.command->authorization.identity.sequence,
+            event.command->authorization.identity.timelineGeneration,
+            event.command->authorization.handle.ToString(), event.command->mailboxGeneration,
+            event.qualificationGeneration,
+            activeAfterRequest ? activeAfterRequest->ownerIdentity.value : 0,
+            activeAfterRequest && activeAfterRequest->transitionProvenance
+                ? activeAfterRequest->transitionProvenance->coordinatorLifetimeIdentity.value
+                : 0,
+            activeAfterRequest && activeAfterRequest->transitionProvenance
+                ? activeAfterRequest->transitionProvenance->transitionGeneration
+                : 0,
+            previousCorrelation ? previousCorrelation->coordinatorLifetimeIdentity.value : 0,
+            previousCorrelation ? previousCorrelation->transitionGeneration : 0, pendingRoleBefore,
+            requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
+            requested.correlation ? requested.correlation->transitionGeneration : 0,
+            pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
+            static_cast<int>(requested.code), requested.transitionGeneration,
+            requested.outputGeneration.value_or(0),
+            requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
+            requested.correlation ? requested.correlation->transitionGeneration : 0);
         if (requested.code == OutputCoordinatorResultCode::REQUESTED && activeBeforeRequest)
         {
           const auto& activeContracts = activeBeforeRequest->contracts;
@@ -3759,13 +3757,14 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
                        binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
               });
           CLog::LogF(
-              LOGWARNING,
+              LOGDEBUG,
               "OUTPUT-SHADOW-SUCCESSOR reason={} firstDifference={} forced={} "
               "requiresRequalification={} metadataPhysicalReplacement={} "
               "activeOwner={} activeTransition={} activeCorrelation={}:{} "
               "requestedCorrelation={}:{} metadataRequestKind={} metadataRequestGeneration={} "
               "activeMetadataState={} activeMetadataToken={} bindingPresent={} bindingToken={} "
-              "bindingResourceGeneration={} bindingOwnerInstance={} contracts={}/{}/{}/{}/{}/{}/{}/{}",
+              "bindingResourceGeneration={} bindingOwnerInstance={} "
+              "contracts={}/{}/{}/{}/{}/{}/{}/{}",
               !sameSurface || !sameMetadata || !sameParticipants || !sameTargetRequirement ||
                       !sameOutputExtent || !sameExecutionContext || !sameTarget || !sameGui
                   ? "CONTRACT_CHANGED"
@@ -3898,7 +3897,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitRuntimeOutputCandi
   const auto requested = m_coordinator.Request(command.authorization, contracts, 0, true);
   const auto pendingAfterRequest = m_coordinator.GetPending();
   const auto activeAfterRequest = m_coordinator.GetActive();
-  CLog::LogF(LOGINFO,
+  CLog::LogF(LOGDEBUG,
              "OUTPUT-COORDINATOR-MUTATION operation=request-pending "
              "origin=RUNTIME_OUTPUT_CANDIDATE reason=RUNTIME_CANDIDATE_REPLACEMENT "
              "caller=VideoOutputShadowObserver::CommitRuntimeOutputCandidate source={}:{}:{} "

@@ -86,10 +86,10 @@ void LogSecondaryPacketNals(const AVPacket& packet,
     }
     cursor += payloadSize;
   }
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-            "STAGE5-P7 secondary-au identity={}:{} size={} firstVclType={} firstVclLayer={}",
-            identity.packetSequence, identity.timelineGeneration, packet.size, firstVclType,
-            firstVclLayer);
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGDEBUG, "PLAYBACK-P7 secondary-au identity={}:{} size={} firstVclType={} firstVclLayer={}",
+      identity.packetSequence, identity.timelineGeneration, packet.size, firstVclType,
+      firstVclLayer);
 }
 } // unnamed namespace
 
@@ -190,11 +190,12 @@ LayeredRecoveryFact FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact
 #endif
 
   m_layeredRecoveryFacts.insert_or_assign(fact.identity, fact);
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-            "STAGE5-FEL layered recovery identity={}:{} decoderEpoch={} elVclNalType={} "
-            "qualification={}",
-            fact.identity.packetSequence, fact.identity.timelineGeneration, fact.decoderEpoch,
-            fact.firstVclNalType, LayeredRecoveryQualificationName(fact.qualification));
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGDEBUG,
+      "PLAYBACK-FEL layered recovery identity={}:{} decoderEpoch={} elVclNalType={} "
+      "qualification={}",
+      fact.identity.packetSequence, fact.identity.timelineGeneration, fact.decoderEpoch,
+      fact.firstVclNalType, LayeredRecoveryQualificationName(fact.qualification));
   return fact;
 }
 
@@ -246,12 +247,13 @@ void FFmpegSecondaryContributorDecoder::AdvanceLayeredRecoveryState(
   m_layeredRecoveryState = ::AdvanceLayeredRecoveryState(m_layeredRecoveryState, *fact);
   if (previous != m_layeredRecoveryState)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-              "STAGE5-FEL layered recovery transition identity={}:{} decoderEpoch={} "
-              "elVclNalType={} qualification={} oldState={} newState={}",
-              identity.packetSequence, identity.timelineGeneration, decoderEpoch,
-              fact->firstVclNalType, LayeredRecoveryQualificationName(fact->qualification),
-              LayeredRecoveryStateName(previous), LayeredRecoveryStateName(m_layeredRecoveryState));
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGDEBUG,
+        "PLAYBACK-FEL layered recovery transition identity={}:{} decoderEpoch={} "
+        "elVclNalType={} qualification={} oldState={} newState={}",
+        identity.packetSequence, identity.timelineGeneration, decoderEpoch, fact->firstVclNalType,
+        LayeredRecoveryQualificationName(fact->qualification), LayeredRecoveryStateName(previous),
+        LayeredRecoveryStateName(m_layeredRecoveryState));
   }
 }
 
@@ -330,14 +332,15 @@ void FFmpegSecondaryContributorDecoder::LogDecoderCapacity(
   const int threadCount = std::max(m_decoder->thread_count, 0);
   const int derivedInputLeadBound = hasBFrames + delay;
   const int codecCapabilities = m_decoder->codec ? m_decoder->codec->capabilities : 0;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-            "STAGE5-FEL secondary decoder capacity reason={} codec={} refs={} hasBFrames={} "
-            "delay={} threadCount={} activeThreadType={} codecCapabilities={} "
-            "derivedInputLeadBound={}",
-            KODI::VIDEO::VideoLifecycleTransitionReasonName(reason),
-            m_decoder->codec && m_decoder->codec->name ? m_decoder->codec->name : "unknown", refs,
-            hasBFrames, delay, threadCount, m_decoder->active_thread_type, codecCapabilities,
-            derivedInputLeadBound);
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGDEBUG,
+      "PLAYBACK-FEL secondary decoder capacity reason={} codec={} refs={} hasBFrames={} "
+      "delay={} threadCount={} activeThreadType={} codecCapabilities={} "
+      "derivedInputLeadBound={}",
+      KODI::VIDEO::VideoLifecycleTransitionReasonName(reason),
+      m_decoder->codec && m_decoder->codec->name ? m_decoder->codec->name : "unknown", refs,
+      hasBFrames, delay, threadCount, m_decoder->active_thread_type, codecCapabilities,
+      derivedInputLeadBound);
 }
 
 FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::EnsureTimeline(
@@ -462,14 +465,14 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Drain
     }
     if (tracked.unavailablePosition.IsValid())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-                "STAGE5-FEL display association position={}:{} enhancement=UNAVAILABLE "
-                "sourcePacket={}:{} elVclNalType={} state={}",
-                tracked.unavailablePosition.packetSequence,
-                tracked.unavailablePosition.timelineGeneration,
-                provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
-                fact.firstVclNalType,
-                LayeredDisplayAssociation::StateName(m_displayAssociation.GetState()));
+      KODI_VULKAN_DIAGNOSTIC_LOG(
+          LOGDEBUG,
+          "PLAYBACK-FEL display association position={}:{} enhancement=UNAVAILABLE "
+          "sourcePacket={}:{} elVclNalType={} state={}",
+          tracked.unavailablePosition.packetSequence,
+          tracked.unavailablePosition.timelineGeneration, provenance->contributor.packetSequence,
+          provenance->contributor.timelineGeneration, fact.firstVclNalType,
+          LayeredDisplayAssociation::StateName(m_displayAssociation.GetState()));
     }
 
     m_inFlightPacket.emplace(
@@ -604,13 +607,14 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Admit
               provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
               provenance->decoderEpoch);
   }
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-            "STAGE5-FEL secondary output-order identity={}:{} decoderEpoch={} pts={:.3f} "
-            "dts={:.3f} pictType={} associationSequence={} displayAssociation={}",
-            provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
-            provenance->decoderEpoch, pts, dts, static_cast<int>(frame->pict_type),
-            association.packetSequence,
-            LayeredDisplayAssociation::StateName(m_displayAssociation.GetState()));
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGDEBUG,
+      "PLAYBACK-FEL secondary output-order identity={}:{} decoderEpoch={} pts={:.3f} "
+      "dts={:.3f} pictType={} associationSequence={} displayAssociation={}",
+      provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
+      provenance->decoderEpoch, pts, dts, static_cast<int>(frame->pict_type),
+      association.packetSequence,
+      LayeredDisplayAssociation::StateName(m_displayAssociation.GetState()));
   auto contributor = SecondaryVideoContributorFrame::Create(
       association, std::move(frame), {pts, dts}, std::nullopt, provenance->decoderEpoch,
       provenance->contributor);

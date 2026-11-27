@@ -581,16 +581,17 @@ void CWinSystemWaylandEGLContext::CompleteQualifiedVideoOutputActivation(
 
   m_outputPresentationAdmission.store(OutputPresentationAdmission::VIDEO_AND_GUI,
                                       std::memory_order_release);
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "STAGE5-RUNTIME milestone=OUTPUT_CONTRACT_ACTIVATED state=VIDEO_AND_GUI "
-            "identity={}:{}:{} handle={} encoding={} mode={} mailbox={} qualification={} "
-            "generations={}/{}/{}",
-            authorization.identity.epoch, authorization.identity.sequence,
-            authorization.identity.timelineGeneration, authorization.handle.ToString(),
-            static_cast<int>(command.policy.desiredOutput.encoding),
-            static_cast<int>(command.policy.desiredOutput.mode), command.mailboxGeneration,
-            command.qualificationGeneration, authorization.rendererGeneration,
-            authorization.displayGeneration, authorization.settingsGeneration);
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "PLAYBACK-RUNTIME milestone=OUTPUT_CONTRACT_ACTIVATED state=VIDEO_AND_GUI "
+      "identity={}:{}:{} handle={} encoding={} mode={} mailbox={} qualification={} "
+      "generations={}/{}/{}",
+      authorization.identity.epoch, authorization.identity.sequence,
+      authorization.identity.timelineGeneration, authorization.handle.ToString(),
+      static_cast<int>(command.policy.desiredOutput.encoding),
+      static_cast<int>(command.policy.desiredOutput.mode), command.mailboxGeneration,
+      command.qualificationGeneration, authorization.rendererGeneration,
+      authorization.displayGeneration, authorization.settingsGeneration);
 }
 
 bool CWinSystemWaylandEGLContext::IsHdrSurfaceEncoding(
@@ -960,7 +961,7 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
           const bool videoBlocked = IsVideoOutputPresentationBlocked();
           KODI_VULKAN_DIAGNOSTIC_LOGF(
               LOGDEBUG,
-              "STAGE5-CADENCE pre-swap swap={} loop={} videoDraws={} lastVideoDrawSwap={} "
+              "PLAYBACK-CADENCE pre-swap swap={} loop={} videoDraws={} lastVideoDrawSwap={} "
               "current={}:{} currentState={} past={}:{} pastState={} renderingVideo={} "
               "renderingVideoLayer={} hasRendered={} videoBlocked={} lastNoDrawReason={}",
               cadence.serials.swapSerial, cadence.serials.renderLoopSerial,
@@ -970,14 +971,14 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
               cadence.ownership.pastIndex, cadence.ownership.pastGeneration,
               KODI::VIDEO::PresentationCadenceSlotStateName(cadence.ownership.pastState),
               cadence.renderingVideo, cadence.renderingVideoLayer, cadence.hasRendered,
-              videoBlocked, KODI::VIDEO::PresentationCadenceNoDrawReasonName(
-                                cadence.lastNoDrawReason));
+              videoBlocked,
+              KODI::VIDEO::PresentationCadenceNoDrawReasonName(cadence.lastNoDrawReason));
           if (KODI::VIDEO::CPresentationCadenceTrace::IsZeroVideoDrawSwap(cadence,
                                                                             videoBlocked))
           {
             KODI_VULKAN_DIAGNOSTIC_LOGF(
                 LOGDEBUG,
-                "STAGE5-CADENCE ZERO-VIDEO-DRAW-SWAP swap={} loop={} current={}:{} "
+                "PLAYBACK-CADENCE ZERO-VIDEO-DRAW-SWAP swap={} loop={} current={}:{} "
                 "currentState={} past={}:{} pastState={} reason={}",
                 cadence.serials.swapSerial, cadence.serials.renderLoopSerial,
                 cadence.ownership.currentIndex, cadence.ownership.currentGeneration,

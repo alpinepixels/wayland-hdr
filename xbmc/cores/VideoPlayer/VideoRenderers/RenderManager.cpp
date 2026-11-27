@@ -3958,7 +3958,7 @@ bool CRenderManager::StageVulkanExistingOutputBaseline(
   const auto presentation = m_presentationTargetAuthority.Snapshot();
   const auto qualification = OutputPreparationCollectorQualificationGeneration();
   std::lock_guard lock(m_outputShadowMutex);
-  CLog::Log(LOGINFO,
+  CLog::Log(LOGDEBUG,
             "BASELINE-ADOPT stage=ENTER coordinatorActivePresent={} runtimePresent={} "
             "runtimeOwner={} runtimeGeneration={} presentationActivePresent={} "
             "surfacePresent={} surfaceGeneration={} drawableGeneration={} "
@@ -4319,22 +4319,19 @@ CRenderManager::BeginVulkanOutputActivationDeferral(
 
   if (!correlation.IsValid() || !pending || !correlationMatches)
   {
-    CLog::Log(
-        LOGERROR,
-        "R1-OUTPUT-DEFERRAL result=FAILED stage=STALE_PENDING_AUTHORITY "
-        "correlationValid={} pendingPresent={} pendingState={} "
-        "correlationMatches={}",
-        correlation.IsValid(),
-        pending.has_value(),
-        pending ? static_cast<int>(pending->state) : -1,
-        correlationMatches);
+    CLog::Log(LOGERROR,
+              "TRANSITION-OUTPUT-DEFERRAL result=FAILED stage=STALE_PENDING_AUTHORITY "
+              "correlationValid={} pendingPresent={} pendingState={} "
+              "correlationMatches={}",
+              correlation.IsValid(), pending.has_value(),
+              pending ? static_cast<int>(pending->state) : -1, correlationMatches);
     return VulkanOutputActivationDeferralResult::STALE_CORRELATION;
   }
   if (!pendingStateEligible)
   {
     KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
         KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGINFO,
-        "R1-OUTPUT-DEFERRAL result=WAITING stage=PENDING_NOT_READY "
+        "TRANSITION-OUTPUT-DEFERRAL result=WAITING stage=PENDING_NOT_READY "
         "pendingState={} correlationMatches=true",
         static_cast<int>(pending->state));
     return VulkanOutputActivationDeferralResult::WAITING_FOR_PENDING_READY;
@@ -4351,25 +4348,21 @@ CRenderManager::BeginVulkanOutputActivationDeferral(
     if (existing == correlation)
       return VulkanOutputActivationDeferralResult::BEGUN;
 
-    CLog::Log(
-        LOGINFO,
-        "R1-OUTPUT-DEFERRAL result=WAITING stage=MAILBOX "
-        "mailboxEmpty={} pendingCount={} activationDeferred={} "
-        "existingLifetime={} existingTransition={}",
-        m_outputAuthorizationMailbox.Empty(),
-        m_outputAuthorizationMailbox.PendingCount(),
-        m_outputAuthorizationMailbox.ActivationDeferred(),
-        existing ? existing->coordinatorLifetimeIdentity.value : 0,
-        existing ? existing->transitionGeneration : 0);
+    CLog::Log(LOGINFO,
+              "TRANSITION-OUTPUT-DEFERRAL result=WAITING stage=MAILBOX "
+              "mailboxEmpty={} pendingCount={} activationDeferred={} "
+              "existingLifetime={} existingTransition={}",
+              m_outputAuthorizationMailbox.Empty(), m_outputAuthorizationMailbox.PendingCount(),
+              m_outputAuthorizationMailbox.ActivationDeferred(),
+              existing ? existing->coordinatorLifetimeIdentity.value : 0,
+              existing ? existing->transitionGeneration : 0);
   }
   else
   {
-    CLog::Log(
-        LOGINFO,
-        "R1-OUTPUT-DEFERRAL result=READY "
-        "mailboxEmpty={} pendingCount={}",
-        m_outputAuthorizationMailbox.Empty(),
-        m_outputAuthorizationMailbox.PendingCount());
+    CLog::Log(LOGINFO,
+              "TRANSITION-OUTPUT-DEFERRAL result=READY "
+              "mailboxEmpty={} pendingCount={}",
+              m_outputAuthorizationMailbox.Empty(), m_outputAuthorizationMailbox.PendingCount());
   }
 
     return begun ? VulkanOutputActivationDeferralResult::BEGUN
@@ -4423,17 +4416,13 @@ bool CRenderManager::RequiresVulkanDestructiveActivation(
       deferralMatches &&
       m_outputShadowObserver.RequiresCoordinatorDestructiveSurfaceActivation(correlation);
 
-  CLog::Log(
-      LOGINFO,
-      "R1-DESTRUCTIVE-CLASSIFY result={} deferralMatch={} "
-      "activePresent={} pendingPresent={} pendingState={} "
-      "pendingTransition={}",
-      destructive,
-      deferralMatches,
-      active.has_value(),
-      pending.has_value(),
-      pending ? static_cast<int>(pending->state) : -1,
-      pending ? pending->transitionGeneration : 0);
+  CLog::Log(LOGINFO,
+            "TRANSITION-DESTRUCTIVE-CLASSIFY result={} deferralMatch={} "
+            "activePresent={} pendingPresent={} pendingState={} "
+            "pendingTransition={}",
+            destructive, deferralMatches, active.has_value(), pending.has_value(),
+            pending ? static_cast<int>(pending->state) : -1,
+            pending ? pending->transitionGeneration : 0);
 
   return destructive;
 }
@@ -4519,20 +4508,15 @@ void CRenderManager::RequalifyCurrentOutputTargetAfterVulkanActivation()
 
   {
     std::unique_lock lock(m_presentlock);
-    CLog::Log(
-        LOGINFO,
-        "R1-BOOTSTRAP-STATE frame={} accepting={} lifecycle={} "
-        "rendererPresent={} qualification={}",
-        current.handle.ToString(),
-        m_acceptingPresentations,
-        static_cast<int>(m_schedulerLifecycle),
-        m_pRenderer != nullptr,
-        m_outputPreparationAuthority.QualificationGeneration());
+    CLog::Log(LOGINFO,
+              "TRANSITION-BOOTSTRAP-STATE frame={} accepting={} lifecycle={} "
+              "rendererPresent={} qualification={}",
+              current.handle.ToString(), m_acceptingPresentations,
+              static_cast<int>(m_schedulerLifecycle), m_pRenderer != nullptr,
+              m_outputPreparationAuthority.QualificationGeneration());
   }
 
-  CLog::Log(LOGINFO,
-            "R1-ACTIVATION-TARGET-BOOTSTRAP frame={}",
-            current.handle.ToString());
+  CLog::Log(LOGINFO, "TRANSITION-ACTIVATION-TARGET-BOOTSTRAP frame={}", current.handle.ToString());
 
   PrepareQualifiedOutputTargetBeforePresentationAdmission(current);
 }
@@ -5032,12 +5016,10 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         renderedFrame, m_dvdClock.GetTimingSnapshot().timelineGeneration);
     if (!current)
     {
-      CLog::Log(
-          LOGDEBUG,
-          "R1-COLLECT-BLOCK reason=NO_CURRENT frame={} accepting={} lifecycle={}",
-          renderedFrame.handle.ToString(),
-          m_acceptingPresentations,
-          static_cast<int>(m_schedulerLifecycle));
+      CLog::Log(LOGDEBUG,
+                "TRANSITION-COLLECT-BLOCK reason=NO_CURRENT frame={} accepting={} lifecycle={}",
+                renderedFrame.handle.ToString(), m_acceptingPresentations,
+                static_cast<int>(m_schedulerLifecycle));
       return;
     }
 
@@ -5048,28 +5030,22 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
             ValidateOutputPreparationCollectorPublicationLocked(
                 collectorQualificationGeneration))
     {
-      CLog::Log(
-          LOGERROR,
-          "R1-COLLECT-BLOCK reason=VALIDATION status={} frame={} "
-          "accepting={} lifecycle={} qualification={}",
-          static_cast<int>(rejection->status),
-          renderedFrame.handle.ToString(),
-          m_acceptingPresentations,
-          static_cast<int>(m_schedulerLifecycle),
-          collectorQualificationGeneration);
+      CLog::Log(LOGERROR,
+                "TRANSITION-COLLECT-BLOCK reason=VALIDATION status={} frame={} "
+                "accepting={} lifecycle={} qualification={}",
+                static_cast<int>(rejection->status), renderedFrame.handle.ToString(),
+                m_acceptingPresentations, static_cast<int>(m_schedulerLifecycle),
+                collectorQualificationGeneration);
       return;
     }
 
     KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
         KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
-        "R1-T-COLLECT frame={} targetValid={} producerGeneration={} "
+        "TRANSITION-T-COLLECT frame={} targetValid={} producerGeneration={} "
         "targetExecution={} rendererGeneration={} qualification={}",
-        renderedFrame.handle.ToString(),
-        targetSnapshot.IsValid(),
-        targetSnapshot.publicationGeneration,
-        targetSnapshot.facts.executionContextGeneration,
-        current->authorization.rendererGeneration,
-        collectorQualificationGeneration);
+        renderedFrame.handle.ToString(), targetSnapshot.IsValid(),
+        targetSnapshot.publicationGeneration, targetSnapshot.facts.executionContextGeneration,
+        current->authorization.rendererGeneration, collectorQualificationGeneration);
 
     const auto accepted =
         [](const OutputPreparationPublicationResult& result)
@@ -5256,12 +5232,10 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
 
         KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
             KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
-            "R1-T-PUBLISH frame={} status={} assignedGeneration={} "
+            "TRANSITION-T-PUBLISH frame={} status={} assignedGeneration={} "
             "producerGeneration={} systemNeutral=false",
-            renderedFrame.handle.ToString(),
-            static_cast<int>(result.status),
-            result.publicationGeneration,
-            targetSnapshot.publicationGeneration);
+            renderedFrame.handle.ToString(), static_cast<int>(result.status),
+            result.publicationGeneration, targetSnapshot.publicationGeneration);
 
         if (accepted(result))
         {
@@ -5317,7 +5291,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
              scope->presentationGeneration.value, collectorQualificationGeneration});
         KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
             KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
-            "R1-CANDIDATE-T-PUBLISH result=DEFERRED reason=OUTPUT_ADAPTER_REQUALIFICATION "
+            "TRANSITION-CANDIDATE-T-PUBLISH result=DEFERRED reason=OUTPUT_ADAPTER_REQUALIFICATION "
             "owner={} target={} frame={}:{}:{} qualification={}",
             scope->runtimeCandidateOwner.value, scope->presentationGeneration.value,
             renderedFrame.identity.epoch, renderedFrame.identity.sequence,
@@ -5430,8 +5404,9 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
           KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
               KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
               candidateTargetJoinReady || (candidateCurrent && !candidateCompositionAdmitted)
-                  ? LOGDEBUG : LOGWARNING,
-              "R1-CANDIDATE-T-JOIN result={} reason={} owner={} runtime={} target={} "
+                  ? LOGDEBUG
+                  : LOGWARNING,
+              "TRANSITION-CANDIDATE-T-JOIN result={} reason={} owner={} runtime={} target={} "
               "scopeSource={}:{}:{} frame={}:{}:{} handle={} frameAuthPresent={} "
               "frameAuthValid={} authOwner={} authRuntime={} authPresentation={} "
               "authLifecycle={} authRenderer={} authExecution={} authFrame={}:{}:{} "
@@ -5450,21 +5425,18 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               frameAuthorizationValid,
               frameAuthorization ? frameAuthorization->executionBinding.owner.value : 0,
               frameAuthorization ? frameAuthorization->executionBinding.runtimeGeneration : 0,
-              frameAuthorization
-                  ? frameAuthorization->executionBinding.presentationGeneration.value
-                  : 0,
+              frameAuthorization ? frameAuthorization->executionBinding.presentationGeneration.value
+                                 : 0,
               frameAuthorization ? frameAuthorization->rendererLifecycleGeneration : 0,
               frameAuthorization ? frameAuthorization->rendererGeneration : 0,
               frameAuthorization ? frameAuthorization->rendererExecutionGeneration : 0,
               frameAuthorization ? frameAuthorization->frameIdentity.epoch : 0,
               frameAuthorization ? frameAuthorization->frameIdentity.sequence : 0,
               frameAuthorization ? frameAuthorization->frameIdentity.timelineGeneration : 0,
-              frameAuthorization ? frameAuthorization->frameHandle.ToString() : "none",
-              exactFrame, candidateCurrent, frameCurrent, intentCurrent,
-              rendererCurrent, environmentCurrent, desiredDomain,
-              static_cast<int>(targetSnapshot.facts.availability),
-              targetSnapshot.publicationGeneration,
-              targetSnapshot.facts.executionContextGeneration,
+              frameAuthorization ? frameAuthorization->frameHandle.ToString() : "none", exactFrame,
+              candidateCurrent, frameCurrent, intentCurrent, rendererCurrent, environmentCurrent,
+              desiredDomain, static_cast<int>(targetSnapshot.facts.availability),
+              targetSnapshot.publicationGeneration, targetSnapshot.facts.executionContextGeneration,
               targetSnapshot.facts.allocationWidth, targetSnapshot.facts.allocationHeight,
               static_cast<int>(targetSnapshot.facts.encoding), targetMatchesDomain,
               candidateDomain ? static_cast<int>(candidateDomain->targetEncoding) : -1,
@@ -5490,13 +5462,15 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         if (targetStatusKey != m_lastCandidateOutputJoinDiagnostic)
         {
           m_lastCandidateOutputJoinDiagnostic = targetStatusKey;
+          // A STALE target was superseded mid-transition; the successor publishes its own.
           const bool candidateTargetPublicationAccepted =
               targetPublished.status == OutputPreparationPublicationStatus::PUBLISHED ||
-              targetPublished.status == OutputPreparationPublicationStatus::UNCHANGED;
+              targetPublished.status == OutputPreparationPublicationStatus::UNCHANGED ||
+              targetPublished.status == OutputPreparationPublicationStatus::STALE;
           KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
               KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
               candidateTargetPublicationAccepted ? LOGDEBUG : LOGWARNING,
-              "R1-CANDIDATE-T-PUBLISH status={} owner={} runtime={} target={} "
+              "TRANSITION-CANDIDATE-T-PUBLISH status={} owner={} runtime={} target={} "
               "frame={}:{}:{} handle={} factsAvailability={} factsEncoding={} "
               "producerGeneration={} generation={}",
               static_cast<int>(targetPublished.status), candidateScope->runtimeCandidateOwner.value,
@@ -5504,8 +5478,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               renderedFrame.identity.epoch, renderedFrame.identity.sequence,
               renderedFrame.identity.timelineGeneration, renderedFrame.handle.ToString(),
               static_cast<int>(facts.availability), static_cast<int>(facts.encoding),
-              targetSnapshot.publicationGeneration,
-              targetPublished.publicationGeneration);
+              targetSnapshot.publicationGeneration, targetPublished.publicationGeneration);
         }
         if (targetPublished.status == OutputPreparationPublicationStatus::PUBLISHED ||
             targetPublished.status == OutputPreparationPublicationStatus::UNCHANGED)
@@ -5529,20 +5502,19 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
           {
             m_lastCandidateOutputJoinDiagnostic = preparationStatusKey;
             CLog::Log(prepared.IsValid() ? LOGINFO : LOGWARNING,
-                      "R1-CANDIDATE-PREPARATION status={} valid={} owner={} runtime={} "
+                      "TRANSITION-CANDIDATE-PREPARATION status={} valid={} owner={} runtime={} "
                       "target={} frame={}:{}:{} factsAvailability={} factsEncoding={} "
                       "producerGeneration={} componentMask={}",
                       static_cast<int>(prepared.status), prepared.IsValid(),
                       candidateScope->runtimeCandidateOwner.value,
                       candidateScope->runtimeGeneration,
-                      candidateScope->presentationGeneration.value,
-                      renderedFrame.identity.epoch, renderedFrame.identity.sequence,
-                      renderedFrame.identity.timelineGeneration,
+                      candidateScope->presentationGeneration.value, renderedFrame.identity.epoch,
+                      renderedFrame.identity.sequence, renderedFrame.identity.timelineGeneration,
                       static_cast<int>(facts.availability), static_cast<int>(facts.encoding),
                       targetSnapshot.publicationGeneration,
-                      static_cast<unsigned int>(m_outputPreparationAuthority
-                                                   .CandidateStoredComponentMask(*candidateScope)
-                                                   .value_or(OutputPreparationComponentMask::NONE)));
+                      static_cast<unsigned int>(
+                          m_outputPreparationAuthority.CandidateStoredComponentMask(*candidateScope)
+                              .value_or(OutputPreparationComponentMask::NONE)));
           }
           if (prepared.IsValid())
           {
@@ -5560,7 +5532,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               candidateCommandToPublish = std::move(candidateCommand);
             else
               CLog::Log(LOGWARNING,
-                        "R1-CANDIDATE-COMMAND result=BLOCKED reason=GUI_PREPARATION_ABSENT "
+                        "TRANSITION-CANDIDATE-COMMAND result=BLOCKED reason=GUI_PREPARATION_ABSENT "
                         "owner={} runtime={} target={}",
                         candidateScope->runtimeCandidateOwner.value,
                         candidateScope->runtimeGeneration,
@@ -6596,7 +6568,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
     XbmcThreads::EndTime<> endtime(5000ms);
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
-        "STAGE5-STARTUP-CONFIG wait-for-idle primarySequence={} timeline={} presentStep={} "
+        "PLAYBACK-STARTUP-CONFIG wait-for-idle primarySequence={} timeline={} presentStep={} "
         "schedulerLifecycle={} acceptingPresentations={}",
         picture.sourceContributorIdentity.packetSequence,
         picture.sourceContributorIdentity.timelineGeneration, static_cast<int>(m_presentstep),
@@ -6608,13 +6580,12 @@ bool CRenderManager::Configure(const VideoPicture& picture,
       {
         KODI_VULKAN_DIAGNOSTIC_LOG(
             LOGWARNING,
-            "STAGE5-STARTUP-CONFIG rejected predicate=PRESENT_STEP_NOT_IDLE "
+            "PLAYBACK-STARTUP-CONFIG rejected predicate=PRESENT_STEP_NOT_IDLE "
             "primarySequence={} timeline={} presentStep={} schedulerLifecycle={} "
             "acceptingPresentations={} waitMs=5000",
             picture.sourceContributorIdentity.packetSequence,
-            picture.sourceContributorIdentity.timelineGeneration,
-            static_cast<int>(m_presentstep), static_cast<int>(m_schedulerLifecycle),
-            m_acceptingPresentations);
+            picture.sourceContributorIdentity.timelineGeneration, static_cast<int>(m_presentstep),
+            static_cast<int>(m_schedulerLifecycle), m_acceptingPresentations);
         CLog::Log(LOGWARNING, "CRenderManager::Configure - timeout waiting for state");
         m_forceNext = false;
         return false;
@@ -6653,7 +6624,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
     m_presentevent.notifyAll();
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
-        "STAGE5-STARTUP-CONFIG request lifecycleGeneration={} presentStepBefore={} "
+        "PLAYBACK-STARTUP-CONFIG request lifecycleGeneration={} presentStepBefore={} "
         "presentStepAfter={} stateEventReset=true renderThreadWakeRequested=true "
         "primarySequence={} timeline={}",
         m_schedulerLifecycleGeneration, static_cast<int>(presentStepBefore),
@@ -6665,7 +6636,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,
-        "STAGE5-STARTUP-CONFIG rejected predicate=RENDER_THREAD_CONFIGURE_ACK_TIMEOUT "
+        "PLAYBACK-STARTUP-CONFIG rejected predicate=RENDER_THREAD_CONFIGURE_ACK_TIMEOUT "
         "primarySequence={} timeline={} waitMs=1000",
         picture.sourceContributorIdentity.packetSequence,
         picture.sourceContributorIdentity.timelineGeneration);
@@ -6696,7 +6667,7 @@ bool CRenderManager::Configure()
 
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGDEBUG,
-      "STAGE5-STARTUP-CONFIG render-thread-observe lifecycleGeneration={} presentStep={} "
+      "PLAYBACK-STARTUP-CONFIG render-thread-observe lifecycleGeneration={} presentStep={} "
       "renderState={} guiState={} acceptingPresentations={} configPicturePresent={} "
       "terminalShutdown={}",
       m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep),
@@ -6705,10 +6676,11 @@ bool CRenderManager::Configure()
 
   if (m_terminalShutdownPending)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
-              "STAGE5-STARTUP-CONFIG render-thread-skip predicate=TERMINAL_SHUTDOWN "
-              "lifecycleGeneration={} presentStep={}",
-              m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep));
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=TERMINAL_SHUTDOWN "
+        "lifecycleGeneration={} presentStep={}",
+        m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep));
     SetConfigurationResult(false);
     return false;
   }
@@ -6716,11 +6688,12 @@ bool CRenderManager::Configure()
   if (m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN ||
       !m_acceptingPresentations)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
-              "STAGE5-STARTUP-CONFIG render-thread-skip predicate=ADMISSION_OR_LIFECYCLE_CLOSED "
-              "lifecycleGeneration={} lifecycle={} presentStep={} acceptingPresentations={}",
-              m_schedulerLifecycleGeneration, static_cast<int>(m_schedulerLifecycle),
-              static_cast<int>(m_presentstep), m_acceptingPresentations);
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=ADMISSION_OR_LIFECYCLE_CLOSED "
+        "lifecycleGeneration={} lifecycle={} presentStep={} acceptingPresentations={}",
+        m_schedulerLifecycleGeneration, static_cast<int>(m_schedulerLifecycle),
+        static_cast<int>(m_presentstep), m_acceptingPresentations);
     SetConfigurationResult(false);
     return false;
   }
@@ -6867,10 +6840,11 @@ bool CRenderManager::Configure()
   // m_pConfigPicture while renderer configuration is in progress.
   if (!m_pConfigPicture)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
-              "STAGE5-STARTUP-CONFIG render-thread-skip predicate=CONFIG_PICTURE_MISSING "
-              "lifecycleGeneration={} presentStep={}",
-              m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep));
+    KODI_VULKAN_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=CONFIG_PICTURE_MISSING "
+        "lifecycleGeneration={} presentStep={}",
+        m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep));
     SetConfigurationResult(false);
     return false;
   }
@@ -6951,7 +6925,7 @@ bool CRenderManager::Configure()
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,
-        "STAGE5-STARTUP-CONFIG render-thread-skip predicate=CONFIGURATION_NO_LONGER_CURRENT "
+        "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=CONFIGURATION_NO_LONGER_CURRENT "
         "lifecycleGeneration={} renderState={} lifecycle={} acceptingPresentations={} "
         "rendererPresent={} terminalShutdown={} presentStep={}",
         m_schedulerLifecycleGeneration, static_cast<int>(m_renderState),
@@ -7006,7 +6980,7 @@ bool CRenderManager::Configure()
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,
-        "STAGE5-STARTUP-CONFIG render-thread-skip "
+        "PLAYBACK-STARTUP-CONFIG render-thread-skip "
         "predicate=CONFIGURATION_STALE_AFTER_SOURCE_LIFETIME_PROPAGATION "
         "lifecycleGeneration={} renderState={} lifecycle={} acceptingPresentations={} "
         "rendererPresent={} terminalShutdown={} presentStep={}",
@@ -7074,7 +7048,7 @@ bool CRenderManager::Configure()
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,
-        "STAGE5-STARTUP-CONFIG render-thread-skip "
+        "PLAYBACK-STARTUP-CONFIG render-thread-skip "
         "predicate=CONFIGURATION_STALE_AFTER_CAPABILITY_QUERY "
         "lifecycleGeneration={} renderState={} lifecycle={} acceptingPresentations={} "
         "rendererPresent={} terminalShutdown={} presentStep={}",
@@ -7186,7 +7160,7 @@ bool CRenderManager::Configure()
 
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
-        "STAGE5-STARTUP-CONFIG render-thread-ack lifecycleGeneration={} presentStepBefore={} "
+        "PLAYBACK-STARTUP-CONFIG render-thread-ack lifecycleGeneration={} presentStepBefore={} "
         "presentStepAfter={} stateEventSignaled=true rendererConfigured=true",
         m_schedulerLifecycleGeneration, static_cast<int>(presentStepBefore),
         static_cast<int>(m_presentstep));
@@ -7197,7 +7171,7 @@ bool CRenderManager::Configure()
   {
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGWARNING,
-        "STAGE5-STARTUP-CONFIG render-thread-skip predicate=BACKEND_CONFIGURE_FAILED "
+        "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=BACKEND_CONFIGURE_FAILED "
         "lifecycleGeneration={} presentStep={} rendererPresent={}",
         m_schedulerLifecycleGeneration, static_cast<int>(m_presentstep), m_pRenderer != nullptr);
     SetConfigurationResult(false);
@@ -7594,7 +7568,7 @@ void CRenderManager::FrameMove()
       }
       KODI_VULKAN_DIAGNOSTIC_LOG(
           LOGDEBUG,
-          "STAGE5-STARTUP-CONFIG render-thread-observe lifecycleGeneration={} "
+          "PLAYBACK-STARTUP-CONFIG render-thread-observe lifecycleGeneration={} "
           "presentStep={} renderingVideo={} guiState={} outputReady=not-applicable "
           "acceptingPresentations={} configPicturePresent={} renderState={}",
           lifecycleGeneration, static_cast<int>(presentStep), m_showVideo.load(), m_bRenderGUI,
@@ -7602,8 +7576,9 @@ void CRenderManager::FrameMove()
       lock.unlock();
       if (!Configure())
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
-                  "STAGE5-STARTUP-CONFIG render-thread-skip predicate=CONFIGURE_RETURNED_FALSE");
+        KODI_VULKAN_DIAGNOSTIC_LOG(
+            LOGWARNING,
+            "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=CONFIGURE_RETURNED_FALSE");
         return;
       }
       UpdateLatencyTweak();
@@ -9055,12 +9030,12 @@ void CRenderManager::PublishSourceLifetimeAuthorityLocked(
   if (renderer)
     renderer->SetCurrentSourceLifetimeAuthority(lifetime);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
-            "VIDEO-LIFETIME-AUTHORITY event={} reason={} oldEpoch={} oldTimeline={} "
-            "newEpoch={} newTimeline={} generation={} propagated={}",
-            event, reason, previous.epoch, previous.timelineGeneration, lifetime.epoch,
-            lifetime.timelineGeneration, m_sourceLifetimeAuthorityGeneration,
-            renderer != nullptr);
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGDEBUG,
+      "VIDEO-LIFETIME-AUTHORITY event={} reason={} oldEpoch={} oldTimeline={} "
+      "newEpoch={} newTimeline={} generation={} propagated={}",
+      event, reason, previous.epoch, previous.timelineGeneration, lifetime.epoch,
+      lifetime.timelineGeneration, m_sourceLifetimeAuthorityGeneration, renderer != nullptr);
 }
 
 void CRenderManager::UpdateSourceLifetimeTimeline(uint64_t timelineGeneration,
@@ -9132,8 +9107,7 @@ CBaseRenderer* CRenderManager::CreateRenderer(CVideoBuffer* buffer,
     return nullptr;
   }
 
-  CLog::Log(LOGINFO, "VIDEORENDER: CreateRenderer buffer={} type={}",
-            static_cast<void*>(buffer),
+  CLog::Log(LOGDEBUG, "VIDEORENDER: CreateRenderer buffer={} type={}", static_cast<void*>(buffer),
             buffer ? typeid(*buffer).name() : "null");
 
   const auto settingsComponent = CServiceBroker::GetSettingsComponent();
@@ -9434,7 +9408,7 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
     {
       KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
           KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
-          "R1-CURRENT-AUTHORIZATION result=REJECTED reason={} frame={} "
+          "TRANSITION-CURRENT-AUTHORIZATION result=REJECTED reason={} frame={} "
           "epoch={} sequence={} timelineGeneration={} expectedTimelineGeneration={} "
           "currentHandle={}",
           reason, frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
@@ -10773,8 +10747,11 @@ void CRenderManager::LogOutputPreparationTransitionLocked(
            status == VideoOutputPreparationStatus::STATIC_METADATA_UNSUPPORTED ||
            status == VideoOutputPreparationStatus::NATIVE_HLG_UNSUPPORTED)
   {
+    // Incoherent facts are the ordinary interval while a mailbox advances during an output
+    // transition; the next preparation observes the settled generation.
     KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGWARNING,
+        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT,
+        status == VideoOutputPreparationStatus::INCOHERENT_FACTS ? LOGDEBUG : LOGWARNING,
         "OUTPUT-PREPARATION state=REJECTED reason={} stableMailbox={} stableQualification={} "
         "components={}",
         ToString(status), stableMailboxGeneration, stableQualificationGeneration,
@@ -11424,11 +11401,12 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGDEBUG,
-        "STAGE5-CADENCE render-manager-render loop={} swap={} current={} currentState={} "
+        "PLAYBACK-CADENCE render-manager-render loop={} swap={} current={} currentState={} "
         "past={} pastState={} step={} renderingVideo={} renderingVideoLayer={}",
         serials.renderLoopSerial, serials.swapSerial, snapshot.current.handle.ToString(),
         KODI::VIDEO::PresentationCadenceSlotStateName(ownership.currentState),
-        snapshot.past.ToString(), KODI::VIDEO::PresentationCadenceSlotStateName(ownership.pastState),
+        snapshot.past.ToString(),
+        KODI::VIDEO::PresentationCadenceSlotStateName(ownership.pastState),
         static_cast<int>(snapshot.step), m_showVideo.load(),
         m_pRenderer->VideoBypassesFramebuffer());
   }
@@ -11484,8 +11462,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   bool videoDrawn = false;
   if (videoPresentationBlocked && snapshot.current.handle.QueueIndexValid(m_QueueSize))
   {
-    CLog::LogF(LOGWARNING,
-               "VIDEOPRESENT draw rejected by physical video-output authority frame={}",
+    // The frame is held, not lost, until the physical output contract for it is current.
+    CLog::LogF(LOGDEBUG, "VIDEOPRESENT draw rejected by physical video-output authority frame={}",
                snapshot.current.ToString());
 
     // The physical output contract has not activated yet, so no video may be
@@ -12133,12 +12111,13 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
   if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
   {
     const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-CADENCE render-manager-present-single loop={} swap={} current={} past={} "
-               "identity={}:{}:{} authorization=true",
-               serials.renderLoopSerial, serials.swapSerial, snapshot.current.handle.ToString(),
-               snapshot.past.ToString(), snapshot.current.identity.epoch,
-               snapshot.current.identity.sequence, snapshot.current.identity.timelineGeneration);
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG,
+        "PLAYBACK-CADENCE render-manager-present-single loop={} swap={} current={} past={} "
+        "identity={}:{}:{} authorization=true",
+        serials.renderLoopSerial, serials.swapSerial, snapshot.current.handle.ToString(),
+        snapshot.past.ToString(), snapshot.current.identity.epoch,
+        snapshot.current.identity.sequence, snapshot.current.identity.timelineGeneration);
   }
 
   if (snapshot.current.presentField == FS_BOT)
@@ -13314,7 +13293,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     vd5AdmissionLogged = true;
     KODI_VULKAN_DIAGNOSTIC_LOGF(
         LOGINFO,
-        "VD5-RM-ADMISSION frame={}:{}:{} handle={} carrier=true outputQualified={} "
+        "VULKAN-DECODE-RM-ADMISSION frame={}:{}:{} handle={} carrier=true outputQualified={} "
         "executionQualified={} result={} reason={}",
         picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
         reservation.handle.ToString(), outputQualified, executionQualified, result, reason);
@@ -13653,13 +13632,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         contributors.enhancement && contributors.enhancement->identity == contributors.primary;
     KODI_VULKAN_DIAGNOSTIC_LOG(
         LOGDEBUG,
-        "STAGE5-FEL association readiness stage=render-manager identity={}:{}:{} handle={} "
+        "PLAYBACK-FEL association readiness stage=render-manager identity={}:{}:{} handle={} "
         "primarySequence={} primaryTimeline={} expectedEnhancementSequence={} "
         "enhancementPresent={} enhancementSequence={} enhancementTimeline={} decoderEpoch={} "
         "residualRequirement={} exactAssociation={} result={}",
         picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
-        handle.ToString(), contributors.primary.packetSequence, contributors.primary.timelineGeneration,
-        contributors.primary.packetSequence, contributors.enhancement.has_value(),
+        handle.ToString(), contributors.primary.packetSequence,
+        contributors.primary.timelineGeneration, contributors.primary.packetSequence,
+        contributors.enhancement.has_value(),
         contributors.enhancement ? contributors.enhancement->identity.packetSequence : 0,
         contributors.enhancement ? contributors.enhancement->identity.timelineGeneration : 0,
         contributors.enhancement ? contributors.enhancement->decoderEpoch : 0,
@@ -14435,7 +14415,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   if (submission.status != RendererSubmissionStatus::ACCEPTED)
   {
     KODI_VULKAN_DIAGNOSTIC_LOGF(
-        submission.status == RendererSubmissionStatus::RETRY_LATER ? LOGDEBUG : LOGERROR,
+        submission.status == RendererSubmissionStatus::RETRY_LATER ||
+                submission.status == RendererSubmissionStatus::OPERATION_BUSY
+            ? LOGDEBUG
+            : LOGERROR,
         "FRAMEOWNER renderer submission rejected handle={} status={} disposition={}",
         handle.ToString(), static_cast<int>(submission.status),
         submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
@@ -16942,13 +16925,12 @@ CRenderManager::PreparePresentationResetLocked(
                 : KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple{});
   }
 
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGWARNING,
-      "FRAMEOWNER ResetPresentation queued={} retiring={} free={} "
-      "current={} past={}",
-      m_queued.size(), CountSlots(RenderSlotState::RETIRING),
-      CountSlots(RenderSlotState::FREE), m_current.ToString(),
-      m_past.ToString());
+  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
+                              "FRAMEOWNER ResetPresentation queued={} retiring={} free={} "
+                              "current={} past={}",
+                              m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+                              CountSlots(RenderSlotState::FREE), m_current.ToString(),
+                              m_past.ToString());
 
   for (int index = 1; index < m_QueueSize; ++index)
   {
@@ -19269,8 +19251,8 @@ void CRenderManager::CompleteRetiringFramesFromFlushResult(
             RendererSubmissionDisposition::BACKEND_RETAINED &&
         slot.physicallyCompletedGeneration != handle.generation)
     {
-      CLog::LogF(LOGWARNING,
-                 "FLUSHRECONCILE retained incomplete RETIRING frame={}",
+      // Expected: the backend still owns this frame until its completion releases it.
+      CLog::LogF(LOGDEBUG, "FLUSHRECONCILE retained incomplete RETIRING frame={}",
                  retiringFrame.ToString());
       continue;
     }

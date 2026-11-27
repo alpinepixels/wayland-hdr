@@ -4179,7 +4179,7 @@ void CVideoPlayer::HandleMessages()
       {
         m_pendingTrickplayRecoveryBackward = m_playSpeed < 0;
 
-        CLog::Log(LOGWARNING, "TRICKPLAYRECOVERY preserved-through-pause oldSpeed={} backward={}",
+        CLog::Log(LOGDEBUG, "TRICKPLAYRECOVERY preserved-through-pause oldSpeed={} backward={}",
                   m_playSpeed, *m_pendingTrickplayRecoveryBackward);
       }
 
@@ -4202,7 +4202,7 @@ void CVideoPlayer::HandleMessages()
         const bool recoveryBackward =
             wasFFRW ? (m_playSpeed < 0) : *m_pendingTrickplayRecoveryBackward;
 
-        CLog::Log(LOGWARNING,
+        CLog::Log(LOGDEBUG,
                   "TRICKPLAYRECOVERY enqueue source={} targetMs={:.3f} backward={} "
                   "oldSpeed={} requested={}",
                   wasFFRW ? "direct-ffrw" : "paused-ffrw", iTime, recoveryBackward, m_playSpeed,
@@ -4225,7 +4225,7 @@ void CVideoPlayer::HandleMessages()
 
       m_processInfo->SetFrameAdvance(false);
 
-      CLog::Log(LOGWARNING,
+      CLog::Log(LOGDEBUG,
                 "PLAYSPEED command old={} requested={} tempo={} caching={} "
                 "streamSpeed={} clockPaused={}",
                 m_playSpeed, speed, isTempoSpeed, static_cast<int>(m_caching), m_streamPlayerSpeed,
@@ -4239,7 +4239,7 @@ void CVideoPlayer::HandleMessages()
       m_VideoPlayerVideo->SetSpeed(speed);
       m_streamPlayerSpeed = speed;
 
-      CLog::Log(LOGWARNING,
+      CLog::Log(LOGDEBUG,
                 "PLAYSPEED applied current={} caching={} streamSpeed={} "
                 "clockPaused={} clockSpeed={:.6f}",
                 m_playSpeed, static_cast<int>(m_caching), m_streamPlayerSpeed,
@@ -4904,7 +4904,7 @@ int64_t CVideoPlayer::GetTime() const
 
 void CVideoPlayer::SetSpeed(float speed)
 {
-  CLog::Log(LOGWARNING,
+  CLog::Log(LOGDEBUG,
             "PLAYSPEED request external={} current={} caching={} streamSpeed={} "
             "clockPaused={}",
             speed, m_playSpeed, static_cast<int>(m_caching), m_streamPlayerSpeed,
@@ -5501,9 +5501,8 @@ void CVideoPlayer::FlushBuffers(double pts,
   uint64_t barrierTriggerIdentity{};
   m_syncStartPtsWait.reset();
   CLog::Log(LOGDEBUG, "CVideoPlayer::FlushBuffers - flushing buffers");
-  CLog::Log(LOGWARNING, "VIDEOFLUSH owner=CVideoPlayer pts={:.3f} accurate={} sync={} policy={}",
-            pts, accurate, sync,
-            videoPolicy == VideoFlushPolicy::PRESERVE ? "preserve" : "invalidate");
+  CLog::Log(LOGDEBUG, "VIDEOFLUSH owner=CVideoPlayer pts={:.3f} accurate={} sync={} policy={}", pts,
+            accurate, sync, videoPolicy == VideoFlushPolicy::PRESERVE ? "preserve" : "invalidate");
 
   double startpts;
   if (accurate)
@@ -5522,7 +5521,7 @@ void CVideoPlayer::FlushBuffers(double pts,
     // pending state here rather than when the seek is merely queued.
     if (m_pendingTrickplayRecoveryBackward.has_value())
     {
-      CLog::Log(LOGWARNING, "TRICKPLAYRECOVERY consumed-at-sync-flush backward={}",
+      CLog::Log(LOGDEBUG, "TRICKPLAYRECOVERY consumed-at-sync-flush backward={}",
                 *m_pendingTrickplayRecoveryBackward);
       m_pendingTrickplayRecoveryBackward.reset();
     }

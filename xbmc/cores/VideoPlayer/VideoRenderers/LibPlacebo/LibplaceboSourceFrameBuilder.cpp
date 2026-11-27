@@ -189,11 +189,11 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   {
     if (mandatoryEnhancement || request.enhancement)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL source-frame rejected predicate=FEL_ATTACHMENT_ADMISSION "
-                 "mandatoryEnhancement={} enhancementBorrowPresent={} executionQualified={}",
-                 mandatoryEnhancement, request.enhancement.has_value(),
-                 execution.IsGenerationQualified());
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL source-frame rejected predicate=FEL_ATTACHMENT_ADMISSION "
+          "mandatoryEnhancement={} enhancementBorrowPresent={} executionQualified={}",
+          mandatoryEnhancement, request.enhancement.has_value(), execution.IsGenerationQualified());
     }
     return {LibplaceboFrameBuildStatus::INVALID_SOURCE_COLOR, std::nullopt};
   }
@@ -251,14 +251,15 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL source-frame rejected predicate=PRIMARY_DESCRIPTION status={} "
-                 "primaryValid={} primaryPlanes={} primarySystem={} primaryLevels={} "
-                 "primaries={} transfer={} hdrPresent={}",
-                 static_cast<int>(description), request.imported.IsValid(), frame.num_planes,
-                 static_cast<int>(frame.repr.sys), static_cast<int>(frame.repr.levels),
-                 static_cast<int>(frame.color.primaries), static_cast<int>(frame.color.transfer),
-                 color && color->source.staticMetadata.IsStructurallyValid());
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL source-frame rejected predicate=PRIMARY_DESCRIPTION status={} "
+          "primaryValid={} primaryPlanes={} primarySystem={} primaryLevels={} "
+          "primaries={} transfer={} hdrPresent={}",
+          static_cast<int>(description), request.imported.IsValid(), frame.num_planes,
+          static_cast<int>(frame.repr.sys), static_cast<int>(frame.repr.levels),
+          static_cast<int>(frame.color.primaries), static_cast<int>(frame.color.transfer),
+          color && color->source.staticMetadata.IsStructurallyValid());
     }
     return {ToBuildStatus(description), std::nullopt,
             rejectionPredicate ? rejectionPredicate : "SOURCE_DESCRIPTION_REJECTED"};
@@ -275,11 +276,12 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     {
       if (residualFel)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                   "STAGE5-FEL source-frame rejected predicate=DOVI_DESCRIPTION status={} "
-                   "doviBefore={} doviAfter={} nlqActive={}",
-                   static_cast<int>(dolbyVision), false, frame.repr.dovi != nullptr,
-                   frame.repr.dovi && frame.repr.dovi->nlq_active);
+        KODI_VULKAN_DIAGNOSTIC_LOGF(
+            LOGERROR,
+            "PLAYBACK-FEL source-frame rejected predicate=DOVI_DESCRIPTION status={} "
+            "doviBefore={} doviAfter={} nlqActive={}",
+            static_cast<int>(dolbyVision), false, frame.repr.dovi != nullptr,
+            frame.repr.dovi && frame.repr.dovi->nlq_active);
       }
       return {ToBuildStatus(dolbyVision), std::nullopt};
     }
@@ -298,16 +300,17 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     const bool validPlaneTopology = enhancementValid && HasValidPlaneTopology(enhancementBorrow.Bundle());
     if (!enhancementValid || !enhancementRole || !exactPresentation || !validPlaneTopology)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL source-frame rejected predicate=ENHANCEMENT_ATTACHMENT_ELIGIBILITY "
-                 "enhancementValid={} role={} exactPresentation={} validPlaneTopology={} "
-                 "enhancementPlanes={} enhancementIdentity={}:{}:{} primaryIdentity={}:{}:{}",
-                 enhancementValid, enhancementRole, exactPresentation, validPlaneTopology,
-                 enhancementValid ? enhancementBorrow.Bundle().planes.size() : 0,
-                 enhancementValid ? enhancementBorrow.PresentationIdentity().epoch : 0,
-                 enhancementValid ? enhancementBorrow.PresentationIdentity().sequence : 0,
-                 enhancementValid ? enhancementBorrow.PresentationIdentity().timelineGeneration : 0,
-                 color->identity.epoch, color->identity.sequence, color->identity.timelineGeneration);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL source-frame rejected predicate=ENHANCEMENT_ATTACHMENT_ELIGIBILITY "
+          "enhancementValid={} role={} exactPresentation={} validPlaneTopology={} "
+          "enhancementPlanes={} enhancementIdentity={}:{}:{} primaryIdentity={}:{}:{}",
+          enhancementValid, enhancementRole, exactPresentation, validPlaneTopology,
+          enhancementValid ? enhancementBorrow.Bundle().planes.size() : 0,
+          enhancementValid ? enhancementBorrow.PresentationIdentity().epoch : 0,
+          enhancementValid ? enhancementBorrow.PresentationIdentity().sequence : 0,
+          enhancementValid ? enhancementBorrow.PresentationIdentity().timelineGeneration : 0,
+          color->identity.epoch, color->identity.sequence, color->identity.timelineGeneration);
       return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
     }
 
@@ -320,10 +323,11 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
                                                        enhancementFrame) !=
         LibplaceboSourceFrameDescriptionStatus::SUCCESS)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "STAGE5-FEL source-frame rejected predicate=ENHANCEMENT_DESCRIPTION "
-                 "enhancementPlanes={} layoutValid={}",
-                 enhancementFrame.num_planes, importedEnhancement.layout.IsStructurallyValid());
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "PLAYBACK-FEL source-frame rejected predicate=ENHANCEMENT_DESCRIPTION "
+          "enhancementPlanes={} layoutValid={}",
+          enhancementFrame.num_planes, importedEnhancement.layout.IsStructurallyValid());
       return {LibplaceboFrameBuildStatus::INVALID_LAYOUT, std::nullopt};
     }
 
@@ -344,32 +348,34 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     const bool enhancementAttached = presentation.Frames().size() == 2 &&
                                      primaryFrame.enhancement_layer ==
                                          &presentation.Frames().back().Frame();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "STAGE5-FEL source-frame qualified primaryValid={} primaryPlanes={} "
-               "enhancementValid={} enhancementPlanes={} dovi={} nlq={} enhancementAttached={} "
-               "executionGenerationValid={} presentationAuthorityValid={}",
-               presentation.Frames().front().Imported().IsStructurallyValid(), primaryFrame.num_planes,
-               presentation.Frames().size() == 2,
-               presentation.Frames().size() == 2 ? presentation.Frames().back().Frame().num_planes : 0,
-               primaryFrame.repr.dovi != nullptr,
-               primaryFrame.repr.dovi && primaryFrame.repr.dovi->nlq_active, enhancementAttached,
-               execution.IsGenerationQualified(),
-               SamePresentationIdentity(presentation.Identity(),
-                                        color ? color->identity : direct->identity));
+    KODI_VULKAN_DIAGNOSTIC_LOGF(
+        LOGDEBUG,
+        "PLAYBACK-FEL source-frame qualified primaryValid={} primaryPlanes={} "
+        "enhancementValid={} enhancementPlanes={} dovi={} nlq={} enhancementAttached={} "
+        "executionGenerationValid={} presentationAuthorityValid={}",
+        presentation.Frames().front().Imported().IsStructurallyValid(), primaryFrame.num_planes,
+        presentation.Frames().size() == 2,
+        presentation.Frames().size() == 2 ? presentation.Frames().back().Frame().num_planes : 0,
+        primaryFrame.repr.dovi != nullptr,
+        primaryFrame.repr.dovi && primaryFrame.repr.dovi->nlq_active, enhancementAttached,
+        execution.IsGenerationQualified(),
+        SamePresentationIdentity(presentation.Identity(),
+                                 color ? color->identity : direct->identity));
   }
   else
   {
     const auto& primaryFrame = presentation.Frames().front().Frame();
     if (diagnosticP7BlOnly)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-                 "STAGE5-P7 bl-only-frame identity={}:{}:{} dovi=false enhancement=false "
-                 "transfer={} primaries={} policyResidualFel={}",
-                 presentation.Identity().epoch, presentation.Identity().sequence,
-                 presentation.Identity().timelineGeneration,
-                 primaryFrame.color.transfer == PL_COLOR_TRC_PQ ? "PQ" : "OTHER",
-                 primaryFrame.color.primaries == PL_COLOR_PRIM_BT_2020 ? "BT2020" : "OTHER",
-                 policyResidualFel);
+      KODI_VULKAN_DIAGNOSTIC_LOGF(
+          LOGDEBUG,
+          "PLAYBACK-P7 bl-only-frame identity={}:{}:{} dovi=false enhancement=false "
+          "transfer={} primaries={} policyResidualFel={}",
+          presentation.Identity().epoch, presentation.Identity().sequence,
+          presentation.Identity().timelineGeneration,
+          primaryFrame.color.transfer == PL_COLOR_TRC_PQ ? "PQ" : "OTHER",
+          primaryFrame.color.primaries == PL_COLOR_PRIM_BT_2020 ? "BT2020" : "OTHER",
+          policyResidualFel);
     }
   }
   return {LibplaceboFrameBuildStatus::SUCCESS, std::move(presentation)};

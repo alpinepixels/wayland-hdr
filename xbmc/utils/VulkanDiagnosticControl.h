@@ -244,8 +244,9 @@ private:
   {
     return StartsWith(message, "VIDEO-LIFETIME-AUTHORITY") ||
            StartsWith(message, "VIDEOTIMELINE") || StartsWith(message, "DECODERGEN") ||
-           StartsWith(message, "APPLICATION-QUIESCENCE") || StartsWith(message, "STAGE5-RUNTIME") ||
-           StartsWith(message, "STAGE5-STARTUP-CONFIG") ||
+           StartsWith(message, "APPLICATION-QUIESCENCE") ||
+           StartsWith(message, "PLAYBACK-RUNTIME") ||
+           StartsWith(message, "PLAYBACK-STARTUP-CONFIG") ||
            StartsWith(message, "WAYLAND-VULKAN render-system active") ||
            StartsWith(message, "WAYLAND-VULKAN core admission begin") ||
            StartsWith(message, "WAYLAND-VULKAN expected physical identity:") ||
@@ -267,9 +268,9 @@ private:
       return VulkanDiagnosticCategory::VIDEO;
     if (StartsWith(message, "VULKAN-HDR10-CONTAINMENT phase=CONFIGURATION"))
       return VulkanDiagnosticCategory::COLOR;
-    if (StartsWith(message, "R1-T-") || StartsWith(message, "R1-OUTPUT-") ||
-        StartsWith(message, "R1-CURRENT-AUTHORIZATION") ||
-        StartsWith(message, "R1-NATIVE-T-PREP") || StartsWith(message, "VIDEO-GEOMETRY-"))
+    if (StartsWith(message, "TRANSITION-T-") || StartsWith(message, "TRANSITION-OUTPUT-") ||
+        StartsWith(message, "TRANSITION-CURRENT-AUTHORIZATION") ||
+        StartsWith(message, "TRANSITION-NATIVE-T-PREP") || StartsWith(message, "VIDEO-GEOMETRY-"))
       return VulkanDiagnosticCategory::VIDEO;
     if (StartsWith(message, "VIDEO_GUI_COMPOSITION") ||
         StartsWith(message, "VULKAN-SDR-PENDING-COMPOSITION") ||
@@ -293,13 +294,13 @@ private:
         return VulkanDiagnosticCategory::GUI;
       return VulkanDiagnosticCategory::RUNTIME;
     }
-    if (StartsWith(message, "VULKAN-VIDEO-COMPLETION") || StartsWith(message, "STAGE5-GPU-STAGE"))
+    if (StartsWith(message, "VULKAN-VIDEO-COMPLETION") || StartsWith(message, "PLAYBACK-GPU-STAGE"))
       return VulkanDiagnosticCategory::COMPLETION;
     if (StartsWith(message, "VIDEORECOVERY reject stale frame"))
       return VulkanDiagnosticCategory::VIDEO;
     if (StartsWith(message, "VULKAN-VIDEO-SUBMIT") || StartsWith(message, "VULKAN-VIDEO-TARGET") ||
-        StartsWith(message, "VULKAN-VIDEO-FRAME-BRIDGE") || StartsWith(message, "VD5-") ||
-        StartsWith(message, "STAGE5-CODEC-LOOP") || StartsWith(message, "STAGE5-P7") ||
+        StartsWith(message, "VULKAN-VIDEO-FRAME-BRIDGE") || StartsWith(message, "VULKAN-DECODE-") ||
+        StartsWith(message, "PLAYBACK-CODEC-LOOP") || StartsWith(message, "PLAYBACK-P7") ||
         StartsWith(message, "STANDALONE-LIBPLACEBO") || StartsWith(message, "SUBMISSION-DIAG"))
       return VulkanDiagnosticCategory::VIDEO;
     if (StartsWith(message, "VULKAN-FRAME-COORDINATOR") ||
@@ -310,8 +311,8 @@ private:
         StartsWith(message, "VULKAN-SDR-OUTPUT") ||
         StartsWith(message, "VULKAN-SDR-REALIZATION-DIAG"))
       return VulkanDiagnosticCategory::OUTPUT;
-    if (StartsWith(message, "VULKAN-NATIVE-PRESENT") || StartsWith(message, "STAGE5-PRESENT") ||
-        StartsWith(message, "STAGE5-PRESENTATION") || StartsWith(message, "STAGE5-CADENCE"))
+    if (StartsWith(message, "VULKAN-NATIVE-PRESENT") || StartsWith(message, "PLAYBACK-PRESENT") ||
+        StartsWith(message, "PLAYBACK-PRESENTATION") || StartsWith(message, "PLAYBACK-CADENCE"))
       return VulkanDiagnosticCategory::PRESENTATION;
     if (StartsWith(message, "VULKAN-GUI-PIXEL-PROBE"))
       return VulkanDiagnosticCategory::SPECIAL_PROBE;
@@ -321,11 +322,11 @@ private:
         StartsWith(message, "LIBPLACEBO-SOURCE-DIAG") ||
         StartsWith(message, "LIBPLACEBO-TARGET-DIAG") ||
         StartsWith(message, "LIBPLACEBO-IMAGE-QUALITY") ||
-        StartsWith(message, "STAGE5-COLOR-PEAK") || StartsWith(message, "STAGE5-FEL"))
+        StartsWith(message, "PLAYBACK-COLOR-PEAK") || StartsWith(message, "PLAYBACK-FEL"))
       return VulkanDiagnosticCategory::COLOR;
-    if (StartsWith(message, "STAGE5-TARGET") || StartsWith(message, "FRAMEOWNER"))
+    if (StartsWith(message, "PLAYBACK-TARGET") || StartsWith(message, "FRAMEOWNER"))
       return VulkanDiagnosticCategory::OWNERSHIP;
-    if (StartsWith(message, "STAGE5-RUNTIME") || StartsWith(message, "STAGE5-STARTUP-CONFIG") ||
+    if (StartsWith(message, "PLAYBACK-RUNTIME") || StartsWith(message, "PLAYBACK-STARTUP-CONFIG") ||
         StartsWith(message, "WAYLAND-VULKAN") || StartsWith(message, "VULKAN-VIDEO-PREPARE") ||
         StartsWith(message, "VULKAN-VIDEO-ATTACH") || StartsWith(message, "APPLICATION-QUIESCENCE"))
       return VulkanDiagnosticCategory::RUNTIME;
