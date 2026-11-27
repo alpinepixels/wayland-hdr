@@ -10,6 +10,7 @@
 #pragma once
 
 #include "BaseRenderer.h"
+#include "OverlayContentState.h"
 #include "OverlayRendererFactory.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
 #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
@@ -256,10 +257,8 @@ namespace OVERLAY {
 
     std::shared_ptr<struct KODI::SUBTITLES::STYLE::style> m_overlayStyle;
     std::atomic<bool> m_isSettingsChanged{false};
-    // Whether last frame had any image/SPU overlay. Used by PrepareOverlays
-    // to detect arrival/disappearance transitions (image/SPU have no
-    // per-frame change signal of their own, unlike libass detect_change).
-    bool m_prevHadImageSpu{false};
+    // Observe ordered visible content independently of geometry conversion.
+    COverlayContentState m_contentState;
     // Slot whose libass output PrepareOverlays cached this frame.
     int m_preparedIdx{-1};
   };

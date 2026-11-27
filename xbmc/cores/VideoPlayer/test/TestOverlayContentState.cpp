@@ -1,0 +1,101 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "cores/VideoPlayer/VideoRenderers/OverlayContentState.h"
+
+#include <initializer_list>
+
+#include <gtest/gtest.h>
+
+namespace
+{
+using OVERLAY::COverlayContentState;
+
+bool Observe(COverlayContentState& state,
+             std::initializer_list<std::shared_ptr<CDVDOverlay>> visible,
+             bool pixelsChanged = false)
+{
+  state.BeginObservation();
+  for (const auto& overlay : visible)
+    state.ObserveVisible(overlay);
+  return state.FinishObservation(pixelsChanged);
+}
+} // namespace
+
+TEST(TestOverlayContentState, StableBitmapIgnoresConvertedTextureIdentity)
+{
+  COverlayContentState state;
+  auto image = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+  EXPECT_FALSE(Observe(state, {}));
+  EXPECT_TRUE(Observe(state, {image}));
+  const auto revision = state.Revision();
+  image->m_textureid = 17;
+  EXPECT_FALSE(Observe(state, {image}));
+  EXPECT_EQ(state.Revision(), revision);
+  EXPECT_TRUE(Observe(state, {}));
+  EXPECT_EQ(state.Revision(), revision + 1);
+  EXPECT_FALSE(Observe(state, {}));
+}
+
+TEST(TestOverlayContentState, CachedReplacementPartialRemovalAndOrderChange)
+{
+  COverlayContentState state;
+  auto a = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+  auto b = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+  auto c = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_SPU);
+  a->m_textureid = 1;
+  b->m_textureid = 2;
+  c->m_textureid = 3;
+  EXPECT_TRUE(Observe(state, {a, c}));
+  EXPECT_TRUE(Observe(state, {b, c}));
+  EXPECT_TRUE(Observe(state, {c, b}));
+  EXPECT_TRUE(Observe(state, {b}));
+  EXPECT_FALSE(Observe(state, {b}));
+  EXPECT_EQ(state.Revision(), 4u);
+}
+
+TEST(TestOverlayContentState, LibassChangeAndDisappearanceWithoutChangeSignal)
+{
+  COverlayContentState state;
+  auto text = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_TEXT);
+  EXPECT_TRUE(Observe(state, {text}, true));
+  EXPECT_FALSE(Observe(state, {text}));
+  EXPECT_TRUE(Observe(state, {text}, true));
+  EXPECT_FALSE(Observe(state, {text}));
+  // Container removal or an invalid current video slot can result in no
+  // ass_render_frame invocation, so there is no libass detect_change signal.
+  EXPECT_TRUE(Observe(state, {}));
+  EXPECT_FALSE(Observe(state, {}));
+  EXPECT_EQ(state.Revision(), 3u);
+}
+
+TEST(TestOverlayContentState, InvalidationAndStereoChangesAdvanceRevision)
+{
+  COverlayContentState state;
+  auto text = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_SSA);
+  EXPECT_TRUE(Observe(state, {text}));
+  state.Invalidate();
+  EXPECT_TRUE(Observe(state, {text}, true));
+  EXPECT_FALSE(Observe(state, {text}));
+  text->m_stereoView = DVDOverlayStereoView::LEFT;
+  EXPECT_TRUE(Observe(state, {text}));
+  EXPECT_FALSE(Observe(state, {text}));
+  EXPECT_EQ(state.Revision(), 3u);
+}
+
+TEST(TestOverlayContentState, ObservationDoesNotExtendOverlayLifetime)
+{
+  COverlayContentState state;
+  auto image = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+  std::weak_ptr<CDVDOverlay> witness = image;
+  EXPECT_TRUE(Observe(state, {image}));
+  image.reset();
+  EXPECT_TRUE(witness.expired());
+  EXPECT_TRUE(Observe(state, {}));
+  EXPECT_FALSE(Observe(state, {}));
+}

@@ -129,6 +129,8 @@ void CRenderer::Flush()
     Release(buffer);
 
   ReleaseCache();
+  m_preparedIdx = -1;
+  m_contentState.Invalidate();
   Reset();
 }
 
@@ -500,8 +502,20 @@ void CRenderer::CreateSubtitlesStyle()
 void CRenderer::PrepareOverlays(int idx)
 {
   std::unique_lock lock(m_section);
+  m_contentState.BeginObservation();
   if (idx < 0 || idx >= NUM_BUFFERS)
+  {
+    if (m_preparedIdx != -1)
+    {
+      for (auto& buffer : m_buffers)
+        for (auto& element : buffer)
+          element.renderedImages = nullptr;
+    }
+    m_preparedIdx = -1;
+    if (m_contentState.FinishObservation())
+      MarkDirty();
     return;
+  }
 
   // One libass container is shared by the elements of every slot, and each
   // ass_render_frame invalidates every image list libass returned before. Clear
@@ -514,6 +528,7 @@ void CRenderer::PrepareOverlays(int idx)
   m_preparedIdx = idx;
 
   bool doMarkDirty = false;
+  bool pixelsChanged = false;
   bool hasImageSpu = false;
   for (auto& e : m_buffers[idx])
   {
@@ -528,13 +543,13 @@ void CRenderer::PrepareOverlays(int idx)
     CDVDOverlay& o = *e.overlay_dvd;
 
     // PGS/DVB and DVD SPU: only added to m_buffers at their visible PTS,
-    // so finding one means it is on screen now. m_textureid == 0 is the
-    // "new arrival" signal (also true every frame for animated PGS where
-    // each frame is a fresh CDVDOverlay). Disappearance is caught after
-    // the loop by the hasImageSpu vs m_prevHadImageSpu check.
+    // so finding one means it is on screen now. Observe its semantic
+    // identity, even if a texture already exists. Keep the existing dirty
+    // retry for a bitmap whose geometry has not yet been converted.
     if (o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) || o.IsOverlayType(DVDOVERLAY_TYPE_SPU))
     {
       hasImageSpu = true;
+      m_contentState.ObserveVisible(e.overlay_dvd);
       if (o.m_textureid == 0)
         doMarkDirty = true;
       continue;
@@ -666,20 +681,20 @@ void CRenderer::PrepareOverlays(int idx)
     int currentChange = 0;
     e.renderedImages = ovAss.GetLibassHandler()->RenderImage(e.pts, rOpts, updateStyle,
                                                              m_overlayStyle, &currentChange);
+    if (e.renderedImages)
+      m_contentState.ObserveVisible(e.overlay_dvd);
     if (currentChange > 0)
     {
       // Persist on the overlay so a skipped GUI render does not drop the change.
       ovAss.m_pendingChange = currentChange;
-      doMarkDirty = true;
+      pixelsChanged = true;
     }
   }
 
-  // PGS/DVB/SPU disappearance: arrival is caught by m_textureid==0 in
-  // the loop above. Without this, a PGS subtitle ending leaves its
-  // cached bitmap on the GUI plane until something else dirties.
-  if (hasImageSpu != m_prevHadImageSpu)
+  // Compare the complete ordered visible set, including replacements and
+  // disappearance of individual cues or the whole libass container.
+  if (m_contentState.FinishObservation(pixelsChanged))
     doMarkDirty = true;
-  m_prevHadImageSpu = hasImageSpu;
 
   // Subtitle diagnostic category: log each change in what the renderer holds for the slot.
   if (::KODI::UTILS::VulkanDiagnosticControl::IsEnabled(

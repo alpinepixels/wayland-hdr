@@ -6924,8 +6924,9 @@ void CRenderManager::FrameMove()
   // to use during the render pass. PrepareOverlays MarkDirty's on libass
   // changes and on PGS/DVB/SPU arrival/disappearance.
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
-  if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
-    m_overlays.PrepareOverlays(snapshot.current.handle.index);
+  m_overlays.PrepareOverlays(snapshot.current.handle.QueueIndexValid(m_QueueSize)
+                                 ? snapshot.current.handle.index
+                                 : -1);
 
   ManageCaptures();
   ApplyPresentationTargetRetirementProgress();
