@@ -180,6 +180,105 @@ TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementWaitsForExactCompletion)
   EXPECT_EQ(abandoned, 0);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementSharesOneTimelineObservation)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second, third;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(third), VulkanCompletionIssueStatus::SUCCESS);
+  int destroyed{};
+  int abandoned{};
+  VulkanDeferredRetirement retirement(*completion);
+  ASSERT_TRUE(retirement.RetainWithoutCompletion(
+      std::make_unique<RetirementProbe>(destroyed, abandoned)));
+  // The first sampled token is pending; lower, completed tokens follow it.
+  for (const auto& token : {third, first, second})
+    ASSERT_TRUE(retirement.Retire(token, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+
+  state.queryCalls = 0;
+  state.counter = second.timelineValue;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(retirement.PendingCount(), 2U);
+  EXPECT_EQ(destroyed, 2);
+  EXPECT_EQ(abandoned, 0);
+
+  state.counter = third.timelineValue;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 2);
+  EXPECT_EQ(retirement.PendingCount(), 1U);
+  EXPECT_EQ(destroyed, 3);
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 2); // Unmarked resources cannot use a timeline observation.
+  EXPECT_EQ(destroyed, 3);
+  retirement.AbandonForDeviceTeardown();
+  EXPECT_EQ(abandoned, 1);
+  EXPECT_EQ(destroyed, 4);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementQueryFailureDoesNotProveCompletion)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  int destroyed{};
+  int abandoned{};
+  VulkanDeferredRetirement retirement(*completion);
+  for (const auto& token : {first, second})
+    ASSERT_TRUE(retirement.Retire(token, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+
+  state.counter = second.timelineValue;
+  for (const auto error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST})
+  {
+    state.queryResult = error;
+    retirement.Poll();
+    EXPECT_EQ(retirement.PendingCount(), 2U);
+    EXPECT_EQ(destroyed, 0);
+  }
+
+  state.queryResult = VK_SUCCESS;
+  state.queryCalls = 0;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(retirement.PendingCount(), 0U);
+  EXPECT_EQ(destroyed, 2);
+  EXPECT_EQ(abandoned, 0);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementRejectsReplacedCompletionDomain)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken oldToken;
+  ASSERT_EQ(completion->IssueMarker(oldToken), VulkanCompletionIssueStatus::SUCCESS);
+  int destroyed{};
+  int abandoned{};
+  VulkanQueueAuthority replacementQueue(
+      Identity(20), std::vector<VulkanQueueAuthority::QueueBinding>{{{{3, 0}, Queue}}});
+  VulkanDeferredRetirement retirement(*completion);
+  ASSERT_TRUE(retirement.Retire(oldToken, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+
+  // The fake API deliberately reuses the semaphore handle in a new domain.
+  *completion = VulkanCompletionAuthority(Device, replacementQueue, Identity(20),
+                                           VulkanQueueCoordinate{3, 0}, UINT64_MAX, Api());
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken newToken;
+  ASSERT_EQ(completion->IssueMarker(newToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_TRUE(retirement.Retire(newToken, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+  state.counter = newToken.timelineValue;
+  state.queryCalls = 0;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(retirement.PendingCount(), 1U);
+  EXPECT_EQ(destroyed, 1);
+  retirement.AbandonForDeviceTeardown();
+  EXPECT_EQ(abandoned, 1);
+}
+
 TEST_F(VulkanCompletionAuthorityTest, DeviceTeardownAbandonsRetiredResources)
 {
   auto completion = Make();

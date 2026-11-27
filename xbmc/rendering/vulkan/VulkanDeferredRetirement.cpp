@@ -1,9 +1,17 @@
 #include "VulkanDeferredRetirement.h"
 
-#include <algorithm>
-
 namespace KODI::RENDERING::VULKAN
 {
+namespace
+{
+bool MatchesCompletionDomain(const VulkanCompletionAuthority& completion,
+                             const VulkanCompletionToken& token) noexcept
+{
+  return token.IsValid() && token.executionContext == completion.ExecutionContext() &&
+         token.queue == completion.QueueCoordinate() && token.semaphore == completion.Semaphore();
+}
+} // namespace
+
 VulkanDeferredRetirement::~VulkanDeferredRetirement()
 {
   AbandonForDeviceTeardown();
@@ -13,10 +21,7 @@ bool VulkanDeferredRetirement::Retire(
     const VulkanCompletionToken& token,
     std::unique_ptr<VulkanDeferredRetirementItem> item) noexcept
 {
-  if (!m_completion || !token.IsValid() ||
-      token.executionContext != m_completion->ExecutionContext() ||
-      token.queue != m_completion->QueueCoordinate() ||
-      token.semaphore != m_completion->Semaphore() || !item)
+  if (!m_completion || !MatchesCompletionDomain(*m_completion, token) || !item)
     return false;
   Entry entry{token, std::move(item)};
   try
@@ -55,14 +60,31 @@ void VulkanDeferredRetirement::Poll() noexcept
 {
   if (!m_completion)
     return;
+  // All admitted tokens belong to this owner-local completion domain. A single
+  // successful timeline observation proves every matching value at or below it.
+  // Pending values are revisited on the next poll; never persist the observation
+  // across owner passes or use it to resolve an unmarked resource.
+  std::optional<uint64_t> observedCounter;
   for (auto it = m_items.begin(); it != m_items.end();)
   {
-    if (!it->token)
+    if (!it->token || !MatchesCompletionDomain(*m_completion, *it->token))
     {
       ++it;
       continue;
     }
-    if (m_completion->Poll(*it->token) == VulkanCompletionPollStatus::COMPLETE)
+    if (!observedCounter)
+    {
+      uint64_t counter{};
+      const auto status = m_completion->Poll(*it->token, counter);
+      if (status != VulkanCompletionPollStatus::COMPLETE &&
+          status != VulkanCompletionPollStatus::PENDING)
+      {
+        ++it;
+        continue;
+      }
+      observedCounter = counter;
+    }
+    if (it->token->timelineValue <= *observedCounter)
       it = m_items.erase(it);
     else
       ++it;
