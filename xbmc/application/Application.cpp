@@ -1805,9 +1805,15 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                  m_WaitingExternalCalls != 0 ||
                                  (eventServer && eventServer->Running() &&
                                   eventServer->HasPendingInput());
+        static const bool longIdleExperiment = []
+        {
+          const char* value = std::getenv("KODI_GUI_DEADLINE_IDLE_PILOT_MAX_MS");
+          return value && value[0] == '5' && value[1] == '0' && value[2] == '0' &&
+                 value[3] == '\0';
+        }();
         settledGuiBoundMs = KODI::APPLICATION::SettledGuiPilotWaitBoundMs(
             historicalGuiBoundMs, true, pendingWork, ownerObservation,
-            std::chrono::steady_clock::now());
+            std::chrono::steady_clock::now(), longIdleExperiment);
         if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
           settledGuiBoundMs = std::min(
               settledGuiBoundMs, static_cast<float>(m_guiRefreshTimer.GetTimeLeft().count()));

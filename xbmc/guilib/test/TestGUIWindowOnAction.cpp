@@ -2267,3 +2267,29 @@ TEST(TestGUIProcessingObservation, EmptyUnloadedMultiImageDoesNotRequireCadence)
                     SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now));
   }
 }
+
+TEST(TestGUIProcessingObservation, LongIdleExperimentPreservesDeadlineAndCadenceGates)
+{
+  using namespace std::chrono_literals;
+  using KODI::APPLICATION::SettledGuiPilotWaitBoundMs;
+  using KODI::GUILIB::GUIProcessingObservation;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservation observation;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now, true), 500.0f);
+  observation.earliestDeadline = now + 230ms;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now, true), 230.0f);
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now), 100.0f);
+  observation.earliestDeadline = now + 700ms;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now, true), 500.0f);
+  observation.earliestDeadline = now - 1ms;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now, true), 0.0f);
+  observation.earliestDeadline.reset();
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, std::nullopt, now, true), 16.0f);
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, false, false, observation, now, true), 16.0f);
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, true, observation, now, true), 16.0f);
+  observation.requiresCadence = true;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now, true), 16.0f);
+  observation.requiresCadence = false;
+  observation.skippedOrNestedTraversal = true;
+  EXPECT_FLOAT_EQ(SettledGuiPilotWaitBoundMs(16.0f, true, false, observation, now, true), 16.0f);
+}

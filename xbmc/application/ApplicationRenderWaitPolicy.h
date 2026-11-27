@@ -48,25 +48,26 @@ inline float SettledGuiWaitBoundMs(float ordinaryBoundMs,
   return std::max(ordinaryBoundMs, std::min(1000.0f / refreshHz, MAINTENANCE_BOUND_MS));
 }
 //! Opt-in bounded experiment: the collector reports positive obligations only.
-//! The 100 ms ceiling retains polling for skin conditions and other as yet
-//! unqualified producers. It is not a certificate of deadline completeness.
+//! Both ceilings retain polling for skin conditions and other as yet
+//! unqualified producers. Neither certifies deadline completeness.
 inline float SettledGuiPilotWaitBoundMs(
     float historicalBoundMs,
     bool eligible,
     bool pendingWork,
     const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
+    bool longIdleExperiment = false)
 {
   if (!eligible || pendingWork || !observation || observation->requiresCadence ||
       observation->skippedOrNestedTraversal)
     return historicalBoundMs;
 
-  constexpr float UNQUALIFIED_POLL_BOUND_MS = 100.0f;
+  const float pollBoundMs = longIdleExperiment ? 500.0f : 100.0f;
   if (!observation->earliestDeadline)
-    return UNQUALIFIED_POLL_BOUND_MS;
+    return pollBoundMs;
 
   const float remainingMs = std::chrono::duration<float, std::milli>(
                                 *observation->earliestDeadline - now).count();
-  return std::clamp(remainingMs, 0.0f, UNQUALIFIED_POLL_BOUND_MS);
+  return std::clamp(remainingMs, 0.0f, pollBoundMs);
 }
 } // namespace KODI::APPLICATION
