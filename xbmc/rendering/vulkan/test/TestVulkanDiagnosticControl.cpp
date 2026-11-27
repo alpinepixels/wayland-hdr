@@ -18,6 +18,46 @@
 using KODI::UTILS::VulkanDiagnosticCategory;
 using KODI::UTILS::VulkanDiagnosticControl;
 
+TEST(VulkanDiagnosticControlTest, LiteralFormatPolicyPreservesVisibilityAndSeverity)
+{
+  constexpr auto runtime = VulkanDiagnosticControl::ClassifyFormat("WAYLAND-VULKAN callback state={}");
+  static_assert(runtime.category == VulkanDiagnosticCategory::RUNTIME && !runtime.alwaysVisible);
+  constexpr auto lifecycle =
+      VulkanDiagnosticControl::ClassifyFormat("WAYLAND-VULKAN render-system active");
+  static_assert(lifecycle.category == VulkanDiagnosticCategory::RUNTIME && lifecycle.alwaysVisible);
+  constexpr auto probe = VulkanDiagnosticControl::ClassifyFormat("VULKAN-GUI-PIXEL-PROBE result={}");
+  static_assert(probe.category == VulkanDiagnosticCategory::SPECIAL_PROBE);
+  constexpr auto unclassified = VulkanDiagnosticControl::ClassifyFormat("ordinary Kodi message");
+  static_assert(!unclassified.category && !unclassified.alwaysVisible);
+
+  for (const auto config : {"", "runtime", "video", "gui", "presentation", "all"})
+  {
+    const auto parsed = VulkanDiagnosticControl::Parse(config);
+    for (const std::string_view message : {
+             "WAYLAND-VULKAN callback state={}",
+             "WAYLAND-VULKAN render-system active",
+             "VULKAN-GUI-PIXEL-PROBE result={}",
+             "ordinary Kodi message",
+             "VIDEO-LIFETIME-AUTHORITY state={}",
+             "VULKAN-FRAME-DISPATCH GUI PRESENT result={}",
+             "VULKAN-FRAME-DISPATCH GUI result={}",
+             "VULKAN-FRAME-DISPATCH result={}",
+             "FRAME_PRESENT_SCHEDULER state=REJECTED",
+             "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status={}",
+         })
+    {
+      const auto policy = VulkanDiagnosticControl::ClassifyFormat(message);
+      for (const auto level : {LOGDEBUG, LOGINFO, LOGWARNING, LOGERROR, LOGFATAL})
+      {
+        EXPECT_EQ(VulkanDiagnosticControl::ShouldLog(parsed, level, message),
+                  VulkanDiagnosticControl::ShouldLog(parsed, level, policy)) << message;
+        EXPECT_EQ(VulkanDiagnosticControl::EffectiveLevel(parsed, level, message),
+                  VulkanDiagnosticControl::EffectiveLevel(parsed, level, policy)) << message;
+      }
+    }
+  }
+}
+
 TEST(VulkanDiagnosticControlTest, UnsetOrEmptyConfigurationDisablesQualification)
 {
   const auto unset = VulkanDiagnosticControl::Parse("");
