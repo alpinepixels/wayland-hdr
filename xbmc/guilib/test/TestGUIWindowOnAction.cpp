@@ -2448,3 +2448,28 @@ TEST(TestGUIProcessingObservation, RetainedSelectionFallbackHonorsRefreshAndGuiD
   EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, true, observation, now),
                   retainedBound);
 }
+
+TEST(TestGUIProcessingObservation, PostPresentationCallbackUsesBoundedCurrentObservation)
+{
+  using namespace std::chrono_literals;
+  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
+  using KODI::GUILIB::GUIProcessingObservation;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservation observation;
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now),
+                  1000.0f / 144.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(24.0f, true, observation, now), 20.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(0.0f, true, observation, now), 0.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, false, observation, now), 0.0f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now), 0.0f);
+  observation.earliestDeadline = now + 2ms;
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now), 2.0f);
+  observation.earliestDeadline = now - 1ms;
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now), 0.0f);
+  observation.earliestDeadline.reset();
+  observation.requiresCadence = true;
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now), 0.0f);
+  observation.requiresCadence = false;
+  observation.skippedOrNestedTraversal = true;
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now), 0.0f);
+}

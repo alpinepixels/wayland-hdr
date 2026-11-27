@@ -6639,7 +6639,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // The callback just armed by this exact native opportunity is enough to schedule the
   // first no-image retry. Requiring a *previously completed* callback here makes the
   // retry unreachable after an ordinary NONE path canceled the prior callback.
-  const bool exactSteadyStateForWsiRetry =
+  const bool exactSteadyStateNativeCallback =
       armNativeFrameCallback && !firstCandidatePresentation && !hasPendingFpa &&
       m_runtimeController &&
       m_runtimeController->CurrentState() ==
@@ -6663,7 +6663,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       !m_pqSurfaceActivation.HasTransition();
   bool retryAfterFrameCallback =
       disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::
-                         WAITING_FOR_FRAME_CALLBACK && exactSteadyStateForWsiRetry;
+                         WAITING_FOR_FRAME_CALLBACK && exactSteadyStateNativeCallback;
   bool presentationFeedbackCancelledForCallbackRetry{};
   if (retryAfterFrameCallback && presentationFeedbackId != 0 &&
       !(m_cancelUncommittedPresentationFeedbackForTesting
@@ -7149,6 +7149,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   const bool earlySelectionPilot = VideoSelectionIdlePilotEnabled();
   using SelectionQualification = KODI::UTILS::FlightVideoSelectionWaitQualification;
   SelectionQualification selectionQualification = SelectionQualification::NOT_ELIGIBLE_PASS;
+  auto selectionDeadlineFailure =
+      KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::NONE;
   const bool earlyVideoSelectionIdle = [&]()
   {
     if (!earlySelectionPilot || !steadyStateIdlePass || rendered || !videoLayer || !frameCallbackReady ||
@@ -7215,7 +7217,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         {presentedNs, refreshNs}, nowNs,
         m_selectedTargetVblankNs.load(std::memory_order_relaxed),
         SelectionLatchLeadNs(refreshNs), SelectionSubmitMarginNs(refreshNs),
-        SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing->distanceToNearDueUs, timing->displayPeriodUs);
+        SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing->distanceToNearDueUs, timing->displayPeriodUs,
+        &selectionDeadlineFailure);
     if (!delay)
       return false;
     m_idleVideoSelectionDeadline = monotonicBeforeSample + std::chrono::nanoseconds(*delay);
@@ -7231,7 +7234,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         {KODI::UTILS::CurrentFlightApplicationIteration(), presentOpportunityIdentity,
          presentationFeedbackId, OutstandingNativePresentationFeedbackCount(),
          static_cast<uint64_t>(sdrCompositionInFlight), static_cast<uint64_t>(sdrOutputInFlight),
-         earlyVideoSelectionIdle ? IdleVideoSelectionDelayNs() : 0});
+         earlyVideoSelectionIdle ? IdleVideoSelectionDelayNs() : 0,
+         static_cast<uint64_t>(selectionDeadlineFailure)});
 
   // The first candidate's retry waits for its GPU output, the same event as an output wait.
   m_idlePresentRender = retryFirstCandidateAfterFrameCallback ? IdlePresentWait::OUTPUT
@@ -7311,6 +7315,29 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   presentRenderSpan.SetFact(8, static_cast<uint64_t>(pqReadiness));
 
   const auto postTargets = GetPresentationTargetAuthority().Snapshot();
+  // Native submission already committed the callback. In a clean ordinary
+  // SDR video pass the next PrepareRenderFrame would only discover the closed
+  // callback gate. Report that exact obligation after servicing Wayland state,
+  // without consuming a callback or granting a render permit. The application
+  // independently bounds the first wait by its current GUI observation.
+  if (earlySelectionPilot && exactSteadyStateNativeCallback && !rendered && videoLayer &&
+      disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+      !presentation.retiring && !postTargets.preparing && !postTargets.retiring &&
+      postTargets.active && presentation.active &&
+      postTargets.active->identity == presentation.active->identity &&
+      postTargets.active->generation == presentation.active->generation &&
+      !m_runtimeRecipeUpdatePending && steadyStateNormalVideoGuiRuntime() == runtime &&
+      m_runtimeController->LatestRequestedGeneration() == m_runtimeController->AdmittedGeneration() &&
+      HasFrameCallbackTraceRequest() && IsFrameCallbackWakeImminent())
+  {
+    const auto geometry = GetPresentationGeometry();
+    const auto surface = GetPresentationSurfaceIdentity();
+    if (geometry && geometry->drawableGeneration && surface &&
+        *geometry->drawableGeneration == postTargets.active->identity.drawable &&
+        *surface == postTargets.active->identity.surface &&
+        !HasOpenVulkanSdrReservation(*surface))
+      m_idlePresentRender = IdlePresentWait::POST_PRESENTATION_CALLBACK;
+  }
   uint64_t pendingFlags{};
   if (m_runtimeRecipeUpdatePending)
     pendingFlags |= uint64_t{1} << 0;

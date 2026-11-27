@@ -291,6 +291,8 @@ private:
     AWAITING_VIDEO_SELECTION,
     //! Exact selection deadline and a clean native GUI publication from this pass.
     AWAITING_VIDEO_SELECTION_RETAINED_GUI,
+    //! A successful native present already established the next callback gate.
+    AWAITING_POST_PRESENTATION_CALLBACK,
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();
@@ -308,6 +310,7 @@ private:
     bool retainedGuiWait{false};
     bool settledGui{false};
     bool idleAwaitingVideoSelection{false};
+    bool postPresentationCallback{false};
   };
   //! Idle-wait counters reported by the owner loop's periodic summary.
   struct RenderPassIdleCounters

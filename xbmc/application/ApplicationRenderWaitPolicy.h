@@ -50,6 +50,27 @@ inline float EarlyVideoSelectionWaitBoundMs(
   return remainingMs;
 }
 
+//! A just-committed native callback can replace the otherwise immediate
+//! closed-gate probe. Limit this first wait to one refresh (at most 20 ms),
+//! not the longer maintenance bound used after an actual gate evaluation.
+//! Unknown/active GUI work must keep the immediate owner pass.
+inline float PostPresentationCallbackWaitBoundMs(
+    float refreshHz,
+    bool eligible,
+    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
+{
+  if (!eligible || !observation || observation->requiresCadence ||
+      observation->skippedOrNestedTraversal || !std::isfinite(refreshHz) || refreshHz <= 0.0f)
+    return 0.0f;
+
+  float bound = std::min(1000.0f / refreshHz, 20.0f);
+  if (observation->earliestDeadline)
+    bound = std::min(bound, std::max(0.0f, std::chrono::duration<float, std::milli>(
+        *observation->earliestDeadline - now).count()));
+  return bound;
+}
+
 //! Scheduling bound only; does not grant rendering or presentation authority.
 inline float RetainedGuiFeedbackWaitBoundMs(float ordinaryBoundMs,
                                             float refreshHz,

@@ -100,7 +100,7 @@ enum class GuiCompositeRenderDisposition
   BLOCKED,
 };
 
-//! What a presentation pass that submitted nothing is waiting for.
+//! What a presentation pass left for the application owner to wait for.
 enum class IdlePresentWait
 {
   //! The pass made progress, or the backend does not report idle passes.
@@ -121,6 +121,9 @@ enum class IdlePresentWait
   SETTLED_GUI,
   //! A verified early video selection with no independently progressing work.
   VIDEO_SELECTION,
+  //! A committed native submission armed a callback which still closes the
+  //! render gate. The owner may wait briefly without a redundant probe pass.
+  POST_PRESENTATION_CALLBACK,
 };
 
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
