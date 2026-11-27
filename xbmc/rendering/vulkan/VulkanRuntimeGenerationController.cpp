@@ -3776,6 +3776,11 @@ bool VulkanRuntimeGenerationController::IsDiscardedGeometrySuccessorRetirementCu
   const auto& retirement = m_discardedGeometrySuccessorRetirement;
   if (retirement && retirement->pqVideoGui)
   {
+    // The exact cancelled candidate and its retained predecessor are the authority
+    // for retirement. The desired recipe may already have withdrawn VIDEO_GUI or
+    // replaced its preparation intent. That cannot revoke ownership of work which
+    // has already been admitted. The host still independently requalifies any
+    // replacement before it is allowed to execute or present.
     if (m_state.CurrentState() != State::QUIESCING || retirement->executionRuntimeRetired ||
         !m_currentRuntime || !retirement->executionRecord ||
         retirement->executionRecord->Runtime() != m_currentRuntime.get() ||
@@ -3815,14 +3820,6 @@ bool VulkanRuntimeGenerationController::IsDiscardedGeometrySuccessorRetirementCu
         retirement->initiallyRequestedSuccessor.formatAlpha !=
             targets.active->identity.formatAlpha ||
         retirement->initiallyRequestedSuccessor.drawable == targets.active->identity.drawable ||
-        !m_recipe.runtimeOutputRequest ||
-        m_recipe.runtimeOutputRequest->domain != RuntimeOutputDomain::HDR ||
-        m_recipe.runtimeOutputRequest->participants != RuntimeOutputParticipants::VIDEO_GUI ||
-        !m_recipe.videoOutputPreparationIntent ||
-        m_recipe.videoOutputPreparationIntent->presentationTargetGeneration !=
-            retirement->executionTargetGeneration ||
-        m_recipe.videoOutputPreparationIntent->presentationTargetIdentity !=
-            retirement->executionTargetIdentity ||
         m_currentRuntime->OutputTransform().surfaceEncoding != OutputSurfaceEncoding::PQ ||
         m_retainedPredecessor->OutputTransform().surfaceEncoding != OutputSurfaceEncoding::PQ)
       return false;
