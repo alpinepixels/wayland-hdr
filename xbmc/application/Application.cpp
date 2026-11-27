@@ -3231,10 +3231,14 @@ int CApplication::Run()
   // Diagnostic budget of render-loop passes: what each kind of pass costs, where in the refresh
   // the passes that made progress ended, and how long output waits lasted. It changes nothing;
   // it measures what a refresh-deadline schedule would need to budget for.
-  KODI::UTILS::CRefreshPassBudgetSamples progressedPassNs;
-  KODI::UTILS::CRefreshPassBudgetSamples idlePassNs;
-  KODI::UTILS::CRefreshPassBudgetSamples progressedEndPhaseNs;
-  KODI::UTILS::CRefreshPassBudgetSamples outputWaitNs;
+  const bool collectPassBudget = KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
+      KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO);
+  const std::size_t passBudgetCapacity =
+      collectPassBudget ? KODI::UTILS::CRefreshPassBudgetSamples::DEFAULT_CAPACITY : 0;
+  KODI::UTILS::CRefreshPassBudgetSamples progressedPassNs(passBudgetCapacity);
+  KODI::UTILS::CRefreshPassBudgetSamples idlePassNs(passBudgetCapacity);
+  KODI::UTILS::CRefreshPassBudgetSamples progressedEndPhaseNs(passBudgetCapacity);
+  KODI::UTILS::CRefreshPassBudgetSamples outputWaitNs(passBudgetCapacity);
   uint64_t budgetFeedbackPasses = 0;
   uint64_t budgetCallbackPasses = 0;
   uint64_t budgetLateProgressedPasses = 0;
@@ -3254,14 +3258,15 @@ int CApplication::Run()
 
     lastFrameTime = std::chrono::steady_clock::now();
     const auto passStartTime = lastFrameTime;
-    KODI::UTILS::FlightDiagnosticSpan processSpan(
-        KODI::UTILS::FlightGuiPathReason::APPLICATION_PROCESS, {m_bStop, 0, 0, 0, 0, 0, 0, 0, 0});
     {
+      KODI::UTILS::FlightDiagnosticSpan processSpan(
+          KODI::UTILS::FlightGuiPathReason::APPLICATION_PROCESS,
+          {m_bStop, 0, 0, 0, 0, 0, 0, 0, 0});
       KODI::APPLICATION::ApplicationProcessIdentityScope processIdentityScope(
           processSpan.Identity());
       Process();
+      processSpan.SetResult(m_bStop ? 0 : 1);
     }
-    processSpan.SetResult(m_bStop ? 0 : 1);
 
     bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
     if (!m_bStop)
@@ -3276,7 +3281,8 @@ int CApplication::Run()
       const RenderIterationResult renderResult = RenderFrame();
       pass = ClassifyRenderPass(renderResult);
 
-      const auto* const budgetWinSystem = CServiceBroker::GetWinSystem();
+      const auto* const budgetWinSystem =
+          collectPassBudget ? CServiceBroker::GetWinSystem() : nullptr;
       const auto refreshPhase =
           budgetWinSystem ? budgetWinSystem->GetPresentationRefreshPhase() : std::nullopt;
       if (refreshPhase)
@@ -3334,8 +3340,8 @@ int CApplication::Run()
     // the backend's GPU progress instead. The bound only limits input and message latency while
     // the GPU has nothing in flight; a bound expiry is counted, so a flight shows how often it
     // decided the wait.
-    WaitForRenderOpportunity(pass, appIteration, wakeGeneration, idleCounters, &outputWaitNs,
-                             ownerObservation);
+    WaitForRenderOpportunity(pass, appIteration, wakeGeneration, idleCounters,
+                             collectPassBudget ? &outputWaitNs : nullptr, ownerObservation);
 
     if (pass.idlePresentPass)
     {
@@ -3378,7 +3384,7 @@ int CApplication::Run()
         idlePresentSummaryTime = summaryNow;
       }
     }
-    if (budgetRefreshNs > 0)
+    if (collectPassBudget && budgetRefreshNs > 0)
     {
       const auto summaryNow = std::chrono::steady_clock::now();
       if (summaryNow - passBudgetSummaryTime >= std::chrono::seconds(1))
