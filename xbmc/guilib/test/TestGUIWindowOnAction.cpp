@@ -1625,6 +1625,61 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
 }
 
+TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
+{
+  class CZeroAgeWinSystem : public CTestWinSystem
+  {
+  public:
+    int GetBufferAge() override { return 0; }
+  };
+
+  CZeroAgeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(osd));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+
+  unsigned int currentTime = 1;
+  const auto settle = [&]()
+  {
+    for (unsigned int i = 0; i < 4; ++i)
+    {
+      manager.Process(currentTime++);
+      ASSERT_TRUE(manager.Render());
+    }
+    manager.Process(currentTime++);
+    ASSERT_TRUE(manager.CanDeferFullscreenVideoProcessing());
+  };
+  settle();
+  fullscreen->SetInvalid();
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  settle();
+  manager.MarkDirty();
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  settle();
+  manager.RegisterDialog(osd);
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  settle();
+
+  // A registry change invalidates the processing snapshot independently of
+  // whether the newly registered window is visible.
+  ASSERT_TRUE(manager.Add(new CTestAnimatedWindow(5496)));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  manager.Remove(5496);
+  manager.Remove(WINDOW_DIALOG_VIDEO_OSD);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+}
+
 TEST(TestGUIWindowTransition, GuiOnlyHomeRetentionRequiresSettledContent)
 {
   CheckGuiOnlyWindowRetention(WINDOW_HOME, true);

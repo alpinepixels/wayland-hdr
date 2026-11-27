@@ -14,6 +14,33 @@
 
 namespace KODI::APPLICATION
 {
+//! A bounded maintenance deadline, not a certificate that all skin dependencies
+//! are known. The caller must recheck current GUI and playback eligibility.
+inline std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>
+FullscreenGuiMaintenanceDeadline(
+    const KODI::GUILIB::GUIProcessingObservation& observation,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point traversalStart)
+{
+  if (observation.requiresCadence || observation.skippedOrNestedTraversal)
+    return std::nullopt;
+
+  // Round down to keep the maintenance interval within one 60 Hz period.
+  auto deadline = traversalStart + std::chrono::milliseconds(16);
+  if (observation.earliestDeadline)
+    deadline = std::min(deadline, *observation.earliestDeadline);
+  return deadline;
+}
+
+inline bool CanDeferFullscreenGuiTraversal(
+    const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& deadline,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
+    bool eligible,
+    uint64_t processedGuiWork,
+    uint64_t currentGuiWork)
+{
+  return eligible && deadline && now < *deadline && processedGuiWork == currentGuiWork;
+}
+
 //! A qualified, stable built-in Process Info dialog can share the already
 //! certified video-selection wait. Other dialogs and recent ordinary GUI
 //! activity keep the historical path. The caller must independently verify

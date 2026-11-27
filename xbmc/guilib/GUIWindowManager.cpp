@@ -1629,6 +1629,20 @@ bool CGUIWindowManager::HasStableVideoOsd() const
   return foundOsd || foundMediaInfo;
 }
 
+bool CGUIWindowManager::CanDeferFullscreenVideoProcessing() const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || IsNested() || m_waitingForWindowClose ||
+      !m_pendingWindowTransitions.empty() || !m_activeDialogs.empty() ||
+      !m_processWindowSnapshot || CGUIControlProfiler::IsRunning() ||
+      m_unrenderedGuiChanges.load(std::memory_order_acquire) || HasDirtyRegions())
+    return false;
+
+  const auto* fullscreen = GetWindow(WINDOW_FULLSCREEN_VIDEO);
+  return fullscreen && !fullscreen->IsCustom() && fullscreen->HasProcessed() &&
+         !fullscreen->IsControlDirty() && fullscreen->CanRetainGuiOnlyControl();
+}
+
 bool CGUIWindowManager::CanDeferRenderDepth(const CGUIWindow* window) const
 {
   // Keep the existing processing lifecycle on other backends and special GUI

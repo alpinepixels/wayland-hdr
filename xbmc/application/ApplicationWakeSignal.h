@@ -56,10 +56,20 @@ public:
     return m_diagnosticInstanceIdentity;
   }
 
-  Generation Snapshot() const
+  Generation Snapshot(Generation* guiWork = nullptr) const
   {
     std::lock_guard lock(m_mutex);
+    if (guiWork)
+      *guiWork = m_guiWorkGeneration;
     return m_generation;
+  }
+
+  // A pure presentation wake does not invalidate a bounded GUI maintenance interval.
+  // Unknown reasons are conservatively treated as GUI work. This does not change waiting.
+  Generation SnapshotGuiWork() const
+  {
+    std::lock_guard lock(m_mutex);
+    return m_guiWorkGeneration;
   }
 
   void Notify(ApplicationWakeReason reason = ApplicationWakeReason::UNSPECIFIED,
@@ -74,6 +84,10 @@ public:
       before = m_generation;
       ++m_generation;
       after = m_generation;
+      if (reason != ApplicationWakeReason::FRAME_CALLBACK &&
+          reason != ApplicationWakeReason::PRESENTATION_FEEDBACK &&
+          reason != ApplicationWakeReason::VIDEO_ADMISSION)
+        m_guiWorkGeneration = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
                               ? KODI::UTILS::FlightRecorderMonotonicNowNs()
@@ -99,6 +113,7 @@ public:
       before = m_generation;
       ++m_generation;
       after = m_generation;
+      m_guiWorkGeneration = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
                               ? KODI::UTILS::FlightRecorderMonotonicNowNs()
@@ -149,5 +164,6 @@ private:
   mutable std::mutex m_mutex;
   std::condition_variable m_changed;
   Generation m_generation{0};
+  Generation m_guiWorkGeneration{0};
   bool m_closed{false};
 };

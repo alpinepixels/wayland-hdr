@@ -117,6 +117,8 @@ public:
   // survives multiple Process calls while the backend declines admission.
   static bool IsRetainedVideoOsdEnabled();
   bool HasStableVideoOsd() const;
+  //! Current clean fullscreen lifecycle gate for bounded processing deferral.
+  bool CanDeferFullscreenVideoProcessing() const;
   //! Owner-thread eligibility for retaining a settled, qualified GUI-only publication.
   //! Does not establish backend publication or presentation authority.
   bool CanRetainGuiOnlyWindow() const;

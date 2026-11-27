@@ -249,6 +249,11 @@ protected:
   //! The active window when the window manager last processed the GUI; see RenderFrame().
   int m_lastProcessedActiveWindow{-1};
   std::optional<KODI::GUILIB::GUIProcessingObservation> m_guiProcessingObservation;
+  // A previous complete traversal may bound maintenance, but is never reused
+  // as the current pass's GUI processing observation.
+  std::optional<std::chrono::steady_clock::time_point> m_fullscreenGuiProcessDeadline;
+  uint64_t m_fullscreenGuiWorkGeneration{0};
+  uint64_t m_guiWorkAtPassStart{0};
   //! GUI frame time of the last executed GUI render; see the same-frame-time skip in FrameMove.
   std::optional<unsigned int> m_lastGuiRenderedFrameTime;
   bool m_skipGuiRender = false;

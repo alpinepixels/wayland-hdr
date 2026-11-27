@@ -852,6 +852,36 @@ TEST(TestApplicationWakeSignal, DetailedWaitReturnsExactGenerationAndClosureSnap
   EXPECT_EQ(signal.DiagnosticInstanceIdentity(), instanceIdentity);
 }
 
+TEST(TestApplicationWakeSignal, PresentationWakesDoNotConsumeGuiWorkGeneration)
+{
+  CApplicationWakeSignal signal;
+  CApplicationWakeSignal::Generation initial{};
+  const auto owner = signal.Snapshot(&initial);
+  EXPECT_EQ(initial, signal.SnapshotGuiWork());
+  for (const auto reason : {ApplicationWakeReason::FRAME_CALLBACK,
+                            ApplicationWakeReason::PRESENTATION_FEEDBACK,
+                            ApplicationWakeReason::VIDEO_ADMISSION})
+    signal.Notify(reason);
+  EXPECT_EQ(signal.SnapshotGuiWork(), initial);
+  EXPECT_NE(signal.Snapshot(), owner);
+
+  for (const auto reason : {ApplicationWakeReason::APP_INPUT, ApplicationWakeReason::GUI_STATE,
+                            ApplicationWakeReason::MESSAGE, ApplicationWakeReason::WAYLAND_INPUT,
+                            ApplicationWakeReason::CALLBACK_INVALIDATED,
+                            ApplicationWakeReason::OUTPUT_ENVIRONMENT,
+                            ApplicationWakeReason::UNSPECIFIED})
+  {
+    const auto previous = signal.SnapshotGuiWork();
+    signal.Notify(reason);
+    EXPECT_NE(signal.SnapshotGuiWork(), previous);
+    EXPECT_EQ(signal.SnapshotGuiWork(), signal.Snapshot());
+    signal.Notify(ApplicationWakeReason::FRAME_CALLBACK);
+    EXPECT_NE(signal.SnapshotGuiWork(), signal.Snapshot());
+  }
+  signal.Close();
+  EXPECT_EQ(signal.SnapshotGuiWork(), signal.Snapshot());
+}
+
 TEST(TestApplicationWakeSignal, ClosedPortCannotAccumulateNewNotifications)
 {
   CApplicationWakeSignal signal;

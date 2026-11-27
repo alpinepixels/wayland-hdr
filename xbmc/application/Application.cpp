@@ -1669,6 +1669,16 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       !guiActive && displayRefreshHz > 0.0f
           ? std::min(1000.0f / displayRefreshHz, IDLE_FEEDBACK_MAXIMUM_BOUND_MS)
           : IDLE_FEEDBACK_BOUND_MS;
+  // The maintenance deadline can only shorten an existing wait. It is not
+  // evidence for extending one, and it is recomputed before each wait.
+  const auto remainingGuiMaintenanceNs = [this]() -> std::optional<uint64_t>
+  {
+    if (!m_fullscreenGuiProcessDeadline)
+      return std::nullopt;
+    const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        *m_fullscreenGuiProcessDeadline - std::chrono::steady_clock::now()).count();
+    return static_cast<uint64_t>(std::max<int64_t>(0, remaining));
+  };
   bool idleOutputProgressWaited = false;
   if (idleAwaitingOutput && !m_bStop)
   {
@@ -1690,6 +1700,12 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                    IDLE_OUTPUT_PROGRESS_BOUND_NS, IDLE_OUTPUT_MAXIMUM_BOUND_NS);
         ++counters.idleOutputWaitsToSelectionStep;
       }
+    }
+    if (const auto remaining = remainingGuiMaintenanceNs())
+    {
+      if (*remaining == 0)
+        return;
+      outputBoundNs = std::min(outputBoundNs, *remaining);
     }
     const bool traceOutputWait = KODI::UTILS::FlightRecorderIsEnabled();
     const uint64_t outputWaitSpanIdentity =
@@ -1874,7 +1890,7 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
             feedbackBoundMs, CServiceBroker::GetWinSystem()->IdleVideoSelectionDelayNs(),
             eligible, ownerObservation, std::chrono::steady_clock::now());
     }
-    const float remainingMs =
+    float remainingMs =
         frameCallbackPending
             ? (pass.postPresentationCallback ? std::min(deadlineMs, postPresentationCallbackBoundMs)
                                              : deadlineMs)
@@ -1887,6 +1903,12 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                        : pass.settledGui ? settledGuiBoundMs
                                        : pass.idleAwaitingVideoSelection ? videoSelectionBoundMs
                                                                         : feedbackBoundMs);
+    if (const auto remaining = remainingGuiMaintenanceNs())
+    {
+      if (*remaining == 0)
+        return;
+      remainingMs = std::min(remainingMs, static_cast<float>(*remaining) / 1'000'000.0f);
+    }
     const uint64_t waitStartNs =
         KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     if (waitStartNs != 0)
@@ -3010,6 +3032,8 @@ void CApplication::UnlockFrameMoveGuard()
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
   m_guiProcessingObservation.reset();
+  if (!processEvents || !processGUI)
+    m_fullscreenGuiProcessDeadline.reset();
   KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
       KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
       {processEvents, processGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
@@ -3020,6 +3044,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
 
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
+  if (!renderGUI || m_bStop)
+    m_fullscreenGuiProcessDeadline.reset();
   if (processEvents)
   {
     // currently we calculate the repeat time (ie time from last similar keypress) just global as fps
@@ -3115,17 +3141,69 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
 
     if (!m_bStop)
     {
-      KODI::UTILS::FlightDiagnosticSpan guiProcessSpan(
-          KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
-          {CTimeUtils::GetFrameTime(),
-           static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()), 0,
-           0, 0, 0, 0, 0, 0});
       auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
-      const int processedWindow = windowManager.GetActiveWindow();
-      auto observation = windowManager.Process(CTimeUtils::GetFrameTime());
-      m_lastProcessedActiveWindow = windowManager.GetActiveWindow();
-      if (processEvents && processedWindow == m_lastProcessedActiveWindow)
-        m_guiProcessingObservation = observation;
+      auto* const winSystem = CServiceBroker::GetWinSystem();
+      const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+      const auto eligibleForMaintenance = [&]()
+      {
+        if (!processEvents || !m_pMsgHandling || m_bInitializing ||
+            !CGUIWindowManager::IsRetainedVideoOsdEnabled() ||
+            windowManager.GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO ||
+            m_lastProcessedActiveWindow != WINDOW_FULLSCREEN_VIDEO ||
+            winSystem->GetName() != "wayland-vulkan" ||
+            !winSystem->GetGfxContext().IsFullScreenVideo() ||
+            winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
+            winSystem->IsVideoOutputPresentationBlocked() || settings->m_guiSmartRedraw ||
+            settings->m_guiVisualizeDirtyRegions ||
+            std::chrono::steady_clock::now() - m_lastGuiRenderExecutionTime < 250ms ||
+            !appPlayer->IsPlayingVideo() || appPlayer->IsPausedPlayback() ||
+            appPlayer->GetPlaySpeed() != 1.0f || !appPlayer->IsRenderingVideoLayer() ||
+            appPlayer->IsCaching() || appPlayer->IsInMenu() ||
+            appPlayer->GetSeekHandler().InProgress() || appPlayer->GetSubtitleVisible() ||
+            m_pInertialScrollingHandler->IsScrolling() || m_WaitingExternalCalls != 0 ||
+            CGUIDialogKaiToast::HasPendingNotifications() ||
+            !windowManager.CanDeferFullscreenVideoProcessing())
+          return false;
+
+        const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+        return skin && skin->ID() == "skin.estuary";
+      };
+
+      const bool eligible = eligibleForMaintenance();
+      const auto guiWorkGeneration =
+          eligible ? m_pMsgHandling->WorkAvailable().SnapshotGuiWork() : 0;
+      const auto traversalStart = std::chrono::steady_clock::now();
+      // A skipped traversal is not a fresh owner observation for longer waits.
+      // Dirty and render authority, FrameMove and video progression are unchanged.
+      const bool deferTraversal = KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+          m_fullscreenGuiProcessDeadline, traversalStart, eligible,
+          m_fullscreenGuiWorkGeneration, guiWorkGeneration);
+      frameMoveSpan.SetFact(4, deferTraversal);
+      if (!deferTraversal)
+      {
+        m_fullscreenGuiProcessDeadline.reset();
+        KODI::UTILS::FlightDiagnosticSpan guiProcessSpan(
+            KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
+            {CTimeUtils::GetFrameTime(), static_cast<uint64_t>(windowManager.GetActiveWindow()),
+             0, 0, 0, 0, 0, 0, 0});
+        const int processedWindow = windowManager.GetActiveWindow();
+        auto observation = windowManager.Process(CTimeUtils::GetFrameTime());
+        m_lastProcessedActiveWindow = windowManager.GetActiveWindow();
+        if (processEvents && processedWindow == m_lastProcessedActiveWindow)
+        {
+          m_guiProcessingObservation = observation;
+          // Only work observed before Process() is known to have had a chance
+          // to run. A notification raised during the pass must force another
+          // traversal, even if it arrived before FrameMove sampled the port.
+          if (eligible && guiWorkGeneration == m_guiWorkAtPassStart &&
+              eligibleForMaintenance())
+          {
+            m_fullscreenGuiProcessDeadline =
+                KODI::APPLICATION::FullscreenGuiMaintenanceDeadline(observation, traversalStart);
+            m_fullscreenGuiWorkGeneration = m_guiWorkAtPassStart;
+          }
+        }
+      }
     }
 
     // Dirty-driven skip: on paths with a persistent framebuffer (D2P plane or
@@ -3248,7 +3326,8 @@ int CApplication::Run()
   // Run the app
   while (!m_bStop)
   {
-    const auto wakeGeneration = appWakePort ? appWakePort->WorkAvailable().Snapshot() : 0;
+    const auto wakeGeneration =
+        appWakePort ? appWakePort->WorkAvailable().Snapshot(&m_guiWorkAtPassStart) : 0;
     const uint64_t appIteration = KODI::UTILS::NextFlightDiagnosticIdentity();
     KODI::UTILS::FlightApplicationIterationScope iterationScope(appIteration);
     KODI::UTILS::FlightDiagnosticSpan iterationSpan(
