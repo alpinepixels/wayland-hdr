@@ -1,14 +1,14 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanLibplaceboCompletionProvider.h"
-#include "utils/VulkanDiagnosticControl.h"
+
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/log.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <utility>
 #include <vector>
-
-#include "utils/log.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -196,41 +196,41 @@ RendererCompletionPollBatch VulkanLibplaceboCompletionProvider::Poll(
       if (record.pollCount == 1 || record.pollCount % 120 == 0)
       {
         const auto& work = record.reservation.key.renderWork;
-        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                   "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition=PENDING polls={} "
-                   "sourceWorkSlot={}:{} sourceWorkGeneration={} resourceAuxiliaryId={} "
-                   "resourceAuxiliaryGeneration={} primaryHandle={}:{} reservationGeneration={} "
-                   "executionGeneration={} queue={}:{} semaphore={} tokenValue={} "
-                   "observedCounter={}",
-                   record.pollCount, work.slot.index, work.slot.generation, work.workGeneration,
-                   work.resource.auxiliaryIdentity ? work.resource.auxiliaryIdentity->resourceId : 0,
-                   work.resource.auxiliaryIdentity
-                       ? work.resource.auxiliaryIdentity->lifetimeGeneration
-                       : 0,
-                   work.resource.primaryHandle ? work.resource.primaryHandle->index : -1,
-                   work.resource.primaryHandle ? work.resource.primaryHandle->generation : 0,
-                   record.reservation.reservationGeneration,
-                   record.token.executionContext.contextGeneration, record.token.queue.family,
-                   record.token.queue.index,
-                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(record.token.semaphore)),
-                   record.token.timelineValue, observedCounter);
+        KODI_VIDEO_DIAGNOSTIC_LOGF(
+            LOGINFO,
+            "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition=PENDING polls={} "
+            "sourceWorkSlot={}:{} sourceWorkGeneration={} resourceAuxiliaryId={} "
+            "resourceAuxiliaryGeneration={} primaryHandle={}:{} reservationGeneration={} "
+            "executionGeneration={} queue={}:{} semaphore={} tokenValue={} "
+            "observedCounter={}",
+            record.pollCount, work.slot.index, work.slot.generation, work.workGeneration,
+            work.resource.auxiliaryIdentity ? work.resource.auxiliaryIdentity->resourceId : 0,
+            work.resource.auxiliaryIdentity ? work.resource.auxiliaryIdentity->lifetimeGeneration
+                                            : 0,
+            work.resource.primaryHandle ? work.resource.primaryHandle->index : -1,
+            work.resource.primaryHandle ? work.resource.primaryHandle->generation : 0,
+            record.reservation.reservationGeneration,
+            record.token.executionContext.contextGeneration, record.token.queue.family,
+            record.token.queue.index,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(record.token.semaphore)),
+            record.token.timelineValue, observedCounter);
       }
       batch.results.push_back({record.reservation, RendererCompletionPollDisposition::PENDING});
     }
     else if (status == PollStatus::COMPLETE)
     {
       const auto& work = record.reservation.key.renderWork;
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                 "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition=COMPLETE polls={} "
-                 "sourceWorkSlot={}:{} sourceWorkGeneration={} reservationGeneration={} "
-                 "executionGeneration={} queue={}:{} semaphore={} tokenValue={} "
-                 "observedCounter={}",
-                 record.pollCount + 1, work.slot.index, work.slot.generation, work.workGeneration,
-                 record.reservation.reservationGeneration,
-                 record.token.executionContext.contextGeneration, record.token.queue.family,
-                 record.token.queue.index,
-                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(record.token.semaphore)),
-                 record.token.timelineValue, observedCounter);
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
+          LOGINFO,
+          "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition=COMPLETE polls={} "
+          "sourceWorkSlot={}:{} sourceWorkGeneration={} reservationGeneration={} "
+          "executionGeneration={} queue={}:{} semaphore={} tokenValue={} "
+          "observedCounter={}",
+          record.pollCount + 1, work.slot.index, work.slot.generation, work.workGeneration,
+          record.reservation.reservationGeneration, record.token.executionContext.contextGeneration,
+          record.token.queue.family, record.token.queue.index,
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(record.token.semaphore)),
+          record.token.timelineValue, observedCounter);
       record.state = RendererCompletionReservationState::TERMINAL;
       if (record.receipt.complete != nullptr)
         record.receipt.complete(record.receipt.context);
@@ -239,18 +239,18 @@ RendererCompletionPollBatch VulkanLibplaceboCompletionProvider::Poll(
     else
     {
       const auto& work = record.reservation.key.renderWork;
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                 "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition={} polls={} "
-                 "sourceWorkSlot={}:{} sourceWorkGeneration={} reservationGeneration={} "
-                 "executionGeneration={} queue={}:{} semaphore={} tokenValue={} "
-                 "observedCounter={}",
-                 PollStatusName(status), record.pollCount + 1, work.slot.index,
-                 work.slot.generation, work.workGeneration,
-                 record.reservation.reservationGeneration,
-                 record.token.executionContext.contextGeneration, record.token.queue.family,
-                 record.token.queue.index,
-                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(record.token.semaphore)),
-                 record.token.timelineValue, observedCounter);
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
+          LOGERROR,
+          "VULKAN-VIDEO-COMPLETION TOKEN_POLL disposition={} polls={} "
+          "sourceWorkSlot={}:{} sourceWorkGeneration={} reservationGeneration={} "
+          "executionGeneration={} queue={}:{} semaphore={} tokenValue={} "
+          "observedCounter={}",
+          PollStatusName(status), record.pollCount + 1, work.slot.index, work.slot.generation,
+          work.workGeneration, record.reservation.reservationGeneration,
+          record.token.executionContext.contextGeneration, record.token.queue.family,
+          record.token.queue.index,
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(record.token.semaphore)),
+          record.token.timelineValue, observedCounter);
       record.state = RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE;
       record.containedDisposition =
           status == PollStatus::DEVICE_LOST ? RendererCompletionPollDisposition::BACKEND_LOST

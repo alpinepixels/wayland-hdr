@@ -7,8 +7,6 @@
  */
 
 #include "GUIWindowManager.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "utils/VulkanBackgroundVideoTrace.h"
 
 #include "GUIAudioManager.h"
 #include "GUIDialog.h"
@@ -25,6 +23,7 @@
 #include "application/ApplicationPlayer.h"
 #include "events/windows/GUIWindowEventLog.h"
 #include "favourites/GUIWindowFavourites.h"
+#include "guilib/GUITextureVulkan.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 #include "messaging/ApplicationMessenger.h"
@@ -37,21 +36,22 @@
 #include "music/windows/GUIWindowVisualisation.h"
 #include "pictures/GUIWindowPictures.h"
 #include "pictures/GUIWindowSlideShow.h"
-#include "guilib/GUITextureVulkan.h"
-#include "rendering/RenderSystem.h"
 #include "profiles/windows/GUIWindowSettingsProfile.h"
 #include "programs/GUIWindowPrograms.h"
+#include "rendering/RenderSystem.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/windows/GUIWindowSettings.h"
 #include "settings/windows/GUIWindowSettingsCategory.h"
 #include "settings/windows/GUIWindowSettingsScreenCalibration.h"
 #include "threads/SingleLock.h"
+#include "utils/FlightRecorder.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
 #include "utils/log.h"
-#include "utils/FlightRecorder.h"
 #include "video/dialogs/GUIDialogVideoInfo.h"
 #include "video/dialogs/GUIDialogVideoManagerExtras.h"
 #include "video/dialogs/GUIDialogVideoManagerVersions.h"
@@ -1356,17 +1356,17 @@ void RenderDialogWithOsdDiagnostic(CGUIWindow& window, const char* pass)
   window.DoRender();
   const auto after = CRenderSystemBase::m_GUIElementCount;
   const auto draw = CGUITextureVulkan::EndDrawDiagnosticCapture();
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-GUI-OSD phase=DIALOG_RENDER dialogId={} pass={} running={} "
-            "drawItemsSubmitted={} quads={} vertices={} missingTexture={} diffuse={} clipped={} "
-            "accumulatorBlend={} opaqueBlend={} hdrBlend={} alphaZero={} alphaPartial={} "
-            "boundsValid={} bounds=({},{} .. {},{}) guiElementCountBefore={} "
-            "guiElementCountAfter={}",
-            window.GetID(), pass, window.IsDialogRunning(), draw.items, draw.quads,
-            draw.vertices, draw.missingTexture, draw.diffuse, draw.clipped,
-            draw.accumulatorBlend, draw.opaqueBlend, draw.hdrBlend, draw.alphaZero,
-            draw.alphaPartial, draw.hasBounds, draw.minX, draw.minY, draw.maxX, draw.maxY,
-            before, after);
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-GUI-OSD phase=DIALOG_RENDER dialogId={} pass={} running={} "
+      "drawItemsSubmitted={} quads={} vertices={} missingTexture={} diffuse={} clipped={} "
+      "accumulatorBlend={} opaqueBlend={} hdrBlend={} alphaZero={} alphaPartial={} "
+      "boundsValid={} bounds=({},{} .. {},{}) guiElementCountBefore={} "
+      "guiElementCountAfter={}",
+      window.GetID(), pass, window.IsDialogRunning(), draw.items, draw.quads, draw.vertices,
+      draw.missingTexture, draw.diffuse, draw.clipped, draw.accumulatorBlend, draw.opaqueBlend,
+      draw.hdrBlend, draw.alphaZero, draw.alphaPartial, draw.hasBounds, draw.minX, draw.minY,
+      draw.maxX, draw.maxY, before, after);
 }
 
 void CGUIWindowManager::Process(unsigned int currentTime)
@@ -1525,8 +1525,9 @@ void CGUIWindowManager::RenderEx() const
               appPlayer->IsPlayingVideo() && activeWindow != WINDOW_FULLSCREEN_VIDEO,
               pWindow != nullptr);
   }
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
-             activeWindow, pWindow != nullptr);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGDEBUG, "VULKAN-FRAME-DISPATCH WINDOW_RENDEREX activeWindow={} windowPresent={}",
+      activeWindow, pWindow != nullptr);
   if (pWindow)
     pWindow->RenderEx();
 
@@ -1568,10 +1569,11 @@ bool CGUIWindowManager::Render()
   const auto guiElementCountBefore = CRenderSystemBase::m_GUIElementCount;
   if (videoOsdVisible)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-GUI-OSD phase=GUI_FRAME osdVisible=true activeWindow={} bufferAge={} "
-              "dirtyRegionCount={} guiElementCountBefore={}",
-              GetActiveWindow(), bufferAge, dirtyRegions.size(), guiElementCountBefore);
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-GUI-OSD phase=GUI_FRAME osdVisible=true activeWindow={} bufferAge={} "
+        "dirtyRegionCount={} guiElementCountBefore={}",
+        GetActiveWindow(), bufferAge, dirtyRegions.size(), guiElementCountBefore);
   }
 
   bool hasRendered = false;
@@ -1621,12 +1623,13 @@ bool CGUIWindowManager::Render()
 
   if (videoOsdVisible)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-GUI-OSD phase=GUI_FRAME_END osdVisible=true activeWindow={} "
-              "rendered={} dirtyRegionCount={} drawItemsSubmitted={} guiElementCountAfter={}",
-              GetActiveWindow(), hasRendered, dirtyRegions.size(),
-              CRenderSystemBase::m_GUIElementCount - guiElementCountBefore,
-              CRenderSystemBase::m_GUIElementCount);
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-GUI-OSD phase=GUI_FRAME_END osdVisible=true activeWindow={} "
+        "rendered={} dirtyRegionCount={} drawItemsSubmitted={} guiElementCountAfter={}",
+        GetActiveWindow(), hasRendered, dirtyRegions.size(),
+        CRenderSystemBase::m_GUIElementCount - guiElementCountBefore,
+        CRenderSystemBase::m_GUIElementCount);
   }
 
   renderSpan.SetResult(hasRendered ? 1 : 0);

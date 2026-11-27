@@ -60,7 +60,7 @@
 #include "events/EventLog.h"
 #include "events/NotificationEvent.h"
 #include "utils/FlightRecorder.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/VulkanBackgroundVideoTrace.h"
 #ifdef HAVE_LIBBLURAY
 #include "filesystem/BlurayDiscCache.h"
@@ -1839,7 +1839,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   }
 
   auto* renderSystem = CServiceBroker::GetRenderSystem();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-FRAME-DISPATCH APP_RENDER_ENTER activeWindow={} renderGUI={} "
       "playingVideo={} renderingVideo={} videoLayer={} skipGui={}",
@@ -1849,8 +1849,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       appPlayer->IsRenderingVideoLayer(), m_skipGuiRender);
   const bool beginRender = renderSystem->BeginRender();
   renderSpan.SetFact(0, beginRender);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}",
-                              beginRender);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH APP_RENDER_BEGIN_RESULT success={}",
+                             beginRender);
   if (!beginRender)
   {
     // A refused begin ran no GUI, video or presentation pass. Only the backend knows whether it
@@ -1913,7 +1913,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
   if (guiReconstructionRequested && CServiceBroker::GetWinSystem()->GetBufferAge() != 0)
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-FRAME-DISPATCH APP_RENDER_GUI_DECISION enabled={} force={} willRender={} "
       "disposition={}",
@@ -1964,12 +1964,12 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     CServiceBroker::GetWinSystem()->EndGuiComposite();
   }
   // render video layer
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                              "VULKAN-FRAME-DISPATCH APP_RENDER_VIDEO_DISPATCH activeWindow={} "
-                              "renderingVideo={} videoLayer={} guiExecuted={}",
-                              CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
-                              appPlayer->IsRenderingVideo(), appPlayer->IsRenderingVideoLayer(),
-                              guiRenderExecuted);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                             "VULKAN-FRAME-DISPATCH APP_RENDER_VIDEO_DISPATCH activeWindow={} "
+                             "renderingVideo={} videoLayer={} guiExecuted={}",
+                             CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(),
+                             appPlayer->IsRenderingVideo(), appPlayer->IsRenderingVideoLayer(),
+                             guiRenderExecuted);
   CServiceBroker::GetGUI()->GetWindowManager().RenderEx();
 
   // RenderEx() is outside CGUIWindowManager::Render(), so its writes are not
@@ -2005,9 +2005,9 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   renderSpan.SetFact(1, guiWillRender);
   renderSpan.SetFact(2, guiRenderExecuted);
   renderSpan.SetFact(3, hasRendered);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                              "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
-                              endRender, hasRendered);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                             "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
+                             endRender, hasRendered);
   if (renderSystem->ConsumeGuiReconstructionRequest())
     CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
 
@@ -2986,20 +2986,22 @@ int CApplication::Run()
       const auto summaryNow = std::chrono::steady_clock::now();
       if (summaryNow - idlePresentSummaryTime >= std::chrono::seconds(1))
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-            KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO,
-                  "APP-IDLE-PRESENT-WAIT outputWaits={} outputEndedByGpuProgress={} "
-                  "outputEndedByBound={} outputBoundMs={} outputPollFallbacks={} "
-                  "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
-                  "feedbackEndedByBound={} feedbackBoundMs={} feedbackWaitsGuiIdle={} "
-                  "releaseWaits={} outputWaitsToSelectionStep={} admissionWaits={}",
-                  idleCounters.idleOutputWaits, idleCounters.idleOutputWaitsProgressed,
-                  idleCounters.idleOutputWaits - idleCounters.idleOutputWaitsProgressed,
-                  IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000, idleCounters.idleOutputPollFallbacks,
-                  IDLE_OUTPUT_POLL_MS, idleCounters.idleFeedbackWaits, idleCounters.idleFeedbackWaitsNotified,
-                  idleCounters.idleFeedbackWaits - idleCounters.idleFeedbackWaitsNotified, IDLE_FEEDBACK_BOUND_MS,
-                  idleCounters.idleFeedbackWaitsGuiIdle, idleCounters.idleReleaseWaits, idleCounters.idleOutputWaitsToSelectionStep,
-                  idleCounters.idleAdmissionWaits);
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO,
+            "APP-IDLE-PRESENT-WAIT outputWaits={} outputEndedByGpuProgress={} "
+            "outputEndedByBound={} outputBoundMs={} outputPollFallbacks={} "
+            "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
+            "feedbackEndedByBound={} feedbackBoundMs={} feedbackWaitsGuiIdle={} "
+            "releaseWaits={} outputWaitsToSelectionStep={} admissionWaits={}",
+            idleCounters.idleOutputWaits, idleCounters.idleOutputWaitsProgressed,
+            idleCounters.idleOutputWaits - idleCounters.idleOutputWaitsProgressed,
+            IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000, idleCounters.idleOutputPollFallbacks,
+            IDLE_OUTPUT_POLL_MS, idleCounters.idleFeedbackWaits,
+            idleCounters.idleFeedbackWaitsNotified,
+            idleCounters.idleFeedbackWaits - idleCounters.idleFeedbackWaitsNotified,
+            IDLE_FEEDBACK_BOUND_MS, idleCounters.idleFeedbackWaitsGuiIdle,
+            idleCounters.idleReleaseWaits, idleCounters.idleOutputWaitsToSelectionStep,
+            idleCounters.idleAdmissionWaits);
         idleCounters.idleOutputWaits = 0;
         idleCounters.idleOutputWaitsProgressed = 0;
         idleCounters.idleOutputPollFallbacks = 0;
@@ -3022,18 +3024,17 @@ int CApplication::Run()
         const auto endPhase = progressedEndPhaseNs.Summarise();
         const auto outputWait = outputWaitNs.Summarise();
         const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1'000'000.0; };
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-            KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO,
-                  "APP-PASS-BUDGET refreshMs={:.3f} progressedPasses={} "
-                  "progressedMs={:.3f}/{:.3f}/{:.3f} progressedEndPhaseMs={:.3f}/{:.3f}/{:.3f} "
-                  "lateProgressed={} idlePasses={} feedbackPasses={} idleMs={:.3f}/{:.3f}/{:.3f} "
-                  "callbackPasses={} outputWaits={} outputWaitMs={:.3f}/{:.3f}/{:.3f}",
-                  ms(budgetRefreshNs), progressed.count, ms(progressed.p50Ns),
-                  ms(progressed.p95Ns), ms(progressed.maxNs), ms(endPhase.p50Ns),
-                  ms(endPhase.p95Ns), ms(endPhase.maxNs), budgetLateProgressedPasses, idle.count,
-                  budgetFeedbackPasses, ms(idle.p50Ns), ms(idle.p95Ns), ms(idle.maxNs),
-                  budgetCallbackPasses, outputWait.count, ms(outputWait.p50Ns),
-                  ms(outputWait.p95Ns), ms(outputWait.maxNs));
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO,
+            "APP-PASS-BUDGET refreshMs={:.3f} progressedPasses={} "
+            "progressedMs={:.3f}/{:.3f}/{:.3f} progressedEndPhaseMs={:.3f}/{:.3f}/{:.3f} "
+            "lateProgressed={} idlePasses={} feedbackPasses={} idleMs={:.3f}/{:.3f}/{:.3f} "
+            "callbackPasses={} outputWaits={} outputWaitMs={:.3f}/{:.3f}/{:.3f}",
+            ms(budgetRefreshNs), progressed.count, ms(progressed.p50Ns), ms(progressed.p95Ns),
+            ms(progressed.maxNs), ms(endPhase.p50Ns), ms(endPhase.p95Ns), ms(endPhase.maxNs),
+            budgetLateProgressedPasses, idle.count, budgetFeedbackPasses, ms(idle.p50Ns),
+            ms(idle.p95Ns), ms(idle.maxNs), budgetCallbackPasses, outputWait.count,
+            ms(outputWait.p50Ns), ms(outputWait.p95Ns), ms(outputWait.maxNs));
         progressedPassNs.Clear();
         idlePassNs.Clear();
         progressedEndPhaseNs.Clear();
@@ -3054,7 +3055,7 @@ int CApplication::Run()
     // A window-system quiescence failure leaves it as the last owner able to
     // reconcile accepted physical work. Returning to ordinary process
     // teardown would destroy that owner despite its fail-closed result.
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGFATAL, "APPLICATION-QUIESCENCE refusing destructive teardown after cleanup failure");
     std::terminate();
   }
@@ -3151,7 +3152,7 @@ bool CApplication::Cleanup()
                         [&] { windowSystemPrepared = winSystem->PrepareWindowSystemDestruction(); });
       if (!windowSystemPrepared)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR,
             "APPLICATION-QUIESCENCE window-system preparation left unresolved physical work");
         return false;
@@ -3168,7 +3169,7 @@ bool CApplication::Cleanup()
                         [&] { windowDestroyed = winSystem->DestroyWindow(); });
       if (!windowDestroyed)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR, "APPLICATION-QUIESCENCE window destruction left unresolved physical work");
         return false;
       }
@@ -3225,7 +3226,7 @@ bool CApplication::Cleanup()
                         [&] { windowSystemDestroyed = winSystem->DestroyWindowSystem(); });
       if (!windowSystemDestroyed)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR,
             "APPLICATION-QUIESCENCE window-system destruction left unresolved physical work");
         return false;

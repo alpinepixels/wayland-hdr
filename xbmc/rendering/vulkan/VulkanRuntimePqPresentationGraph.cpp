@@ -1,8 +1,8 @@
 #include "VulkanRuntimePqPresentationGraph.h"
 
-#include "utils/log.h"
 #include "utils/FlightRecorder.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/log.h"
 
 #include <atomic>
 
@@ -322,8 +322,8 @@ const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() c
                                             "CANDIDATE_OWNER_MISMATCH", "RUNTIME_GENERATION_MISMATCH",
                                             "EXECUTION_CONTEXT_MISMATCH", "WAYLAND_TARGET_NOT_READY",
                                             "SWAPCHAIN_ABSENT", "PRESENTATION_CONTRACT_MISMATCH"};
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::OUTPUT, LOGDEBUG,
         "PQ_READY_OUTPUT result={} qualification={} candidate={} runtimeGeneration={} "
         "frame={}:{}:{} targetGeneration={} executorState={} releasePending={}",
         available ? "AVAILABLE" : "BLOCKED", reasons[reason], state.owner, state.runtimeGeneration,

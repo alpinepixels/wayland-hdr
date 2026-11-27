@@ -1,7 +1,7 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanCompletedVideoTargetPublication.h"
-#include "utils/VulkanDiagnosticControl.h"
 
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -499,8 +499,8 @@ void VulkanCompletedVideoTargetPublication::Invalidate()
 bool VulkanCompletedVideoTargetPublication::RetireSource(
     const VideoPictureIdentity& source)
 {
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::OWNERSHIP, LOGDEBUG,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::OWNERSHIP, LOGDEBUG,
       "VULKAN-VIDEO-PUBLICATION retire_source requested={}:{}:{} prepared={}:{}:{} ticket={} "
       "retainedCount={} current={}:{}:{}",
       source.epoch, source.sequence, source.timelineGeneration,
@@ -945,19 +945,20 @@ VulkanCompletedVideoTargetReadStatus VulkanCompletedVideoTargetPublication::Acqu
                                               publication.targetGeneration, publication.imageGeneration,
                                               publication.publicationIdentity,
                                               &completion};
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-SIGNAL-ENVELOPE STABLE_READ source={}:{}:{} targetGeneration={} "
-            "imageGeneration={} known={} minimum={} maximum={} unit={} provenance={} "
-            "envelopeGeneration={} policyKind={} policyGeneration={}",
-            source.epoch, source.sequence, source.timelineGeneration, publication.targetGeneration,
-            publication.imageGeneration, publication.signalEnvelope.IsKnown(),
-            publication.signalEnvelope.minimumLinearComponent,
-            publication.signalEnvelope.maximumLinearComponent,
-            static_cast<int>(publication.signalEnvelope.unit),
-            static_cast<int>(publication.signalEnvelope.provenance),
-            publication.signalEnvelope.compositionGeneration,
-            static_cast<int>(publication.signalEnvelopePolicy.kind),
-            publication.signalEnvelopePolicy.generation);
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-SIGNAL-ENVELOPE STABLE_READ source={}:{}:{} targetGeneration={} "
+      "imageGeneration={} known={} minimum={} maximum={} unit={} provenance={} "
+      "envelopeGeneration={} policyKind={} policyGeneration={}",
+      source.epoch, source.sequence, source.timelineGeneration, publication.targetGeneration,
+      publication.imageGeneration, publication.signalEnvelope.IsKnown(),
+      publication.signalEnvelope.minimumLinearComponent,
+      publication.signalEnvelope.maximumLinearComponent,
+      static_cast<int>(publication.signalEnvelope.unit),
+      static_cast<int>(publication.signalEnvelope.provenance),
+      publication.signalEnvelope.compositionGeneration,
+      static_cast<int>(publication.signalEnvelopePolicy.kind),
+      publication.signalEnvelopePolicy.generation);
   return VulkanCompletedVideoTargetReadStatus::ACQUIRED;
 }
 

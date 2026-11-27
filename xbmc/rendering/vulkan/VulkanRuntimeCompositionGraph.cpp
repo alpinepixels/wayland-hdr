@@ -1,8 +1,7 @@
 #include "VulkanRuntimeCompositionGraph.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
-
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 namespace KODI::RENDERING::VULKAN
@@ -230,14 +229,15 @@ VulkanRuntimeCompositionGraph::CreateDescriptorSet(
 
   if (rejectionReason)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_DESCRIPTOR_REJECT reason={} mode={} "
-              "foundation={} pipeline={} descriptorLayout={} guiImageView={} guiLayout={} "
-              "videoImageView={} videoLayout={}",
-              rejectionReason, static_cast<int>(images.mode), m_foundation != nullptr,
-              m_pipeline != nullptr, layout != VK_NULL_HANDLE,
-              images.guiImageView != VK_NULL_HANDLE, static_cast<int>(images.guiLayout),
-              images.videoImageView != VK_NULL_HANDLE, static_cast<int>(images.videoLayout));
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_DESCRIPTOR_REJECT reason={} mode={} "
+        "foundation={} pipeline={} descriptorLayout={} guiImageView={} guiLayout={} "
+        "videoImageView={} videoLayout={}",
+        rejectionReason, static_cast<int>(images.mode), m_foundation != nullptr,
+        m_pipeline != nullptr, layout != VK_NULL_HANDLE, images.guiImageView != VK_NULL_HANDLE,
+        static_cast<int>(images.guiLayout), images.videoImageView != VK_NULL_HANDLE,
+        static_cast<int>(images.videoLayout));
     return nullptr;
   }
   auto result = CreateVulkanCompositionDescriptorSet(

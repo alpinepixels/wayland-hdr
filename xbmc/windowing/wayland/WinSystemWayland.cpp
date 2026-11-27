@@ -12,35 +12,31 @@
 #include "MutterSharedDisplaySnapshot.h"
 #include <wayland-client-core.h>
 #endif
-#include "WinSystemWayland.h"
-#include "KWinOutputPolicyProjection.h"
-#include "utils/FlightRecorder.h"
-#include "utils/VulkanDiagnosticControl.h"
-
-#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "CompileInfo.h"
 #include "Connection.h"
-#include "GamescopeHdrControl.h"
 #include "DisplayOutputSnapshot.h"
-#include "windowing/PhysicalDisplayModeProjection.h"
+#include "GamescopeHdrControl.h"
+#include "KWinOutputPolicyProjection.h"
 #include "OSScreenSaverIdleInhibitUnstableV1.h"
 #include "OptionalsReg.h"
+#include "PresentationFeedbackTiming.h"
 #include "Registry.h"
 #include "ServiceBroker.h"
 #include "ShellSurfaceWlShell.h"
 #include "ShellSurfaceXdgShell.h"
 #include "ShellSurfaceXdgShellUnstableV6.h"
 #include "Util.h"
-#include "PresentationFeedbackTiming.h"
 #include "VideoSyncWpPresentation.h"
 #include "WaylandGraphicsDeviceFeedback.h"
 #include "WaylandRuntimeStateProtocol.h"
 #include "WinEventsWayland.h"
+#include "WinSystemWayland.h"
 #include "WindowDecorator.h"
-#include "application/Application.h"
 #include "application/AppInboundProtocol.h"
+#include "application/Application.h"
 #include "cores/RetroPlayer/process/wayland/RPProcessInfoWayland.h"
 #include "cores/VideoPlayer/Process/wayland/ProcessInfoWayland.h"
+#include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/VideoReferenceClock.h"
 #include "guilib/DispResource.h"
 #include "input/InputManager.h"
@@ -55,29 +51,33 @@
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
 #include "utils/ActorProtocol.h"
+#include "utils/FlightRecorder.h"
 #include "utils/MathUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/TimeUtils.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
+#include "windowing/PhysicalDisplayModeProjection.h"
 #include "windowing/linux/OSScreenSaverFreedesktop.h"
 
 #include "platform/linux/TimeUtils.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
-#include <cerrno>
-#include <fcntl.h>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
-#include <sys/stat.h>
 #include <string_view>
 #include <thread>
 #include <tuple>
+
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace KODI::WINDOWING;
@@ -3887,15 +3887,14 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
         KODI::VIDEO::PresentationTargetCoordinatorResult::RETIREMENT_SLOT_OCCUPIED)
     {
       const auto targetSnapshot = GetPresentationTargetAuthority().Snapshot();
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                 "VULKAN-FRAME-DISPATCH GUI_SUCCESSOR_DEFERRED active={} preparing={} retiring={} "
-                 "retiringUseAdmission={}",
-                 targetSnapshot.active ? targetSnapshot.active->generation.value : 0,
-                 targetSnapshot.preparing ? targetSnapshot.preparing->generation.value : 0,
-                 targetSnapshot.retiring ? targetSnapshot.retiring->generation.value : 0,
-                 targetSnapshot.retiring
-                     ? static_cast<int>(targetSnapshot.retiring->useAdmission)
-                     : -1);
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
+          LOGINFO,
+          "VULKAN-FRAME-DISPATCH GUI_SUCCESSOR_DEFERRED active={} preparing={} retiring={} "
+          "retiringUseAdmission={}",
+          targetSnapshot.active ? targetSnapshot.active->generation.value : 0,
+          targetSnapshot.preparing ? targetSnapshot.preparing->generation.value : 0,
+          targetSnapshot.retiring ? targetSnapshot.retiring->generation.value : 0,
+          targetSnapshot.retiring ? static_cast<int>(targetSnapshot.retiring->useAdmission) : -1);
       CLog::Log(LOGINFO,
                 "GUI presentation target successor deferred while the retiring target is in use");
     }
@@ -4471,12 +4470,12 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       {
         const auto timestampNs = static_cast<uint64_t>(tv.tv_sec) * 1000000000ULL +
                                  static_cast<uint64_t>(tv.tv_nsec);
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                  "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
-                  "result=PRESENTED presentedTimestampNs={} refreshIntervalNs={} "
-                  "compositorSequence={} syncOutputId={} syncOutputRefreshHz={}",
-                  correlatedFeedbackId, timestampNs, refresh, msc, m_syncOutputID,
-                  m_syncOutputRefreshRate.load());
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                  "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
+                                  "result=PRESENTED presentedTimestampNs={} refreshIntervalNs={} "
+                                  "compositorSequence={} syncOutputId={} syncOutputRefreshHz={}",
+                                  correlatedFeedbackId, timestampNs, refresh, msc, m_syncOutputID,
+                                  m_syncOutputRefreshRate.load());
       }
       if (correlatedFeedbackId != 0)
       {
@@ -4547,10 +4546,10 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
            diagnosticOpportunityIdentity, 0});
       if (correlatedFeedbackId != 0)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                  "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
-                  "result=DISCARDED",
-                  correlatedFeedbackId);
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                  "VULKAN-NATIVE-PRESENT phase=FEEDBACK presentationFeedbackId={} "
+                                  "result=DISCARDED",
+                                  correlatedFeedbackId);
       }
       if (correlatedFeedbackId != 0)
       {

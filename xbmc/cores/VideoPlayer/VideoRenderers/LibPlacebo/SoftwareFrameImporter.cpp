@@ -4,11 +4,11 @@
  */
 
 #include "SoftwareFrameImporter.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/SecondaryVideoContributor.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 extern "C"
@@ -257,12 +257,14 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
     const int sourceStrides[YuvImage::MAX_PLANES],
     std::unique_ptr<IImportedSourceLifetime> sourceLifetime = {})
 {
-  const auto logImport = [](const char* stage, const char* reason,
-                            LibplaceboOperationStatus status, int plane) {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_IMPORT substage={} status={}({}) "
-               "reason={} plane={}",
-               stage, OperationStatusName(status), static_cast<int>(status), reason, plane);
+  const auto logImport =
+      [](const char* stage, const char* reason, LibplaceboOperationStatus status, int plane)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_IMPORT substage={} status={}({}) "
+        "reason={} plane={}",
+        stage, OperationStatusName(status), static_cast<int>(status), reason, plane);
   };
   const auto logEnhancementFailure = [&](const char* predicate, int plane) {
     if (!resource.IsPresentation() ||
@@ -271,7 +273,7 @@ LibplaceboFrameImportResult ImportSoftwarePlanes(
 
     const auto identity = resource.presentation.auxiliaryIdentity.value_or(
         PresentationResourceLeaseIdentity{});
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGERROR,
         "PLAYBACK-FEL enhancement upload rejected predicate={} lease={}:{} format={} "
         "extent={}x{} planes={} sampleDepth={} storageDepth={} bitShift={} plane={} "
@@ -700,18 +702,19 @@ LibplaceboFrameImportAdmission CSoftwareFrameImporter::CanImport(
                                        request.backend.executionContext.IsValid() &&
                                        request.expectedExecutionContext ==
                                            request.backend.executionContext;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_CAN_IMPORT admission={}({}) reason={} "
-               "layoutKind={} pixelFormat={} planeCount={} sampleDepth={} storageDepth={} "
-               "bitShift={} pixelStructureSpecified={} pixelStructureValid={} "
-               "videoBufferPresent={} readinessPresent={} readinessKind={} readinessValid={} "
-               "executionContextMatch={}",
-               ImportAdmissionName(admission), static_cast<int>(admission), reason, layoutKind,
-               pixelFormat, planeCount, sampleDepth, storageDepth, bitShift,
-               pixelStructureSpecified, pixelStructureValid, picture && picture->videoBuffer != nullptr,
-               request.readiness.has_value(),
-               request.readiness ? static_cast<int>(request.readiness->kind) : -1,
-               request.readiness && request.readiness->IsStructurallyValid(), executionContextMatch);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_CAN_IMPORT admission={}({}) reason={} "
+        "layoutKind={} pixelFormat={} planeCount={} sampleDepth={} storageDepth={} "
+        "bitShift={} pixelStructureSpecified={} pixelStructureValid={} "
+        "videoBufferPresent={} readinessPresent={} readinessKind={} readinessValid={} "
+        "executionContextMatch={}",
+        ImportAdmissionName(admission), static_cast<int>(admission), reason, layoutKind,
+        pixelFormat, planeCount, sampleDepth, storageDepth, bitShift, pixelStructureSpecified,
+        pixelStructureValid, picture && picture->videoBuffer != nullptr,
+        request.readiness.has_value(),
+        request.readiness ? static_cast<int>(request.readiness->kind) : -1,
+        request.readiness && request.readiness->IsStructurallyValid(), executionContextMatch);
     return admission;
   };
 
@@ -768,11 +771,12 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::Import(
   const auto admission = CanImport(request);
   if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_IMPORT substage=IMPORT_PRECONDITION "
-               "status={}({}) reason=CAN_IMPORT_REJECTED",
-               OperationStatusName(ToImportStatus(admission)),
-               static_cast<int>(ToImportStatus(admission)));
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VULKAN-VIDEO-SUBMIT stage=SOFTWARE_IMPORT substage=IMPORT_PRECONDITION "
+        "status={}({}) reason=CAN_IMPORT_REJECTED",
+        OperationStatusName(ToImportStatus(admission)),
+        static_cast<int>(ToImportStatus(admission)));
     return {ToImportStatus(admission), std::nullopt};
   }
 
@@ -810,7 +814,7 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
   const AVFrame* frame = request.contributor->GetDecodedFrame();
   if (!layout || frame == nullptr)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGERROR,
         "PLAYBACK-FEL enhancement import rejected predicate=SECONDARY_FRAME_LAYOUT "
         "identity={}:{} epoch={} framePresent={}",
@@ -833,7 +837,7 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
       std::make_unique<CSecondaryContributorImportLifetime>(request.contributor));
   if (result.status != LibplaceboOperationStatus::SUCCESS || !result.imported)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGERROR,
         "PLAYBACK-FEL enhancement import failed status={} identity={}:{} epoch={} format={} "
         "extent={}x{} planes={}",
@@ -844,7 +848,7 @@ LibplaceboFrameImportResult CSoftwareFrameImporter::ImportSecondary(
   }
   else
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-FEL enhancement import qualified format={} extent={}x{} planes={} textures={}",
         av_get_pix_fmt_name(layout->pixelFormat), layout->decodedWidth, layout->decodedHeight,
@@ -897,12 +901,13 @@ LibplaceboOperationStatus CSoftwareFrameImporter::DrainReusableTextures(
   for (auto& reusable : m_reusableTextures)
     m_api.destroyTexture(backend.gpu, &reusable.texture);
   const auto diagnostics = GetReusableTextureDiagnostics();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "STANDALONE-LIBPLACEBO software-texture-pool hits={} misses={} fresh={} "
-             "mismatches={} evictions={} free={} maxFree={} capacity={}",
-             diagnostics.poolHits, diagnostics.poolMisses, diagnostics.freshUploads,
-             diagnostics.compatibilityMismatches, diagnostics.poolEvictions, diagnostics.currentFree,
-             diagnostics.maximumFree, m_reusableTextureCapacity);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGDEBUG,
+      "STANDALONE-LIBPLACEBO software-texture-pool hits={} misses={} fresh={} "
+      "mismatches={} evictions={} free={} maxFree={} capacity={}",
+      diagnostics.poolHits, diagnostics.poolMisses, diagnostics.freshUploads,
+      diagnostics.compatibilityMismatches, diagnostics.poolEvictions, diagnostics.currentFree,
+      diagnostics.maximumFree, m_reusableTextureCapacity);
   m_reusableTextures.clear();
   return LibplaceboOperationStatus::SUCCESS;
 }

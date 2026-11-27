@@ -4,16 +4,16 @@
  */
 
 #include "OpenGLLibplaceboDmaBufImporter.h"
-#include "utils/VulkanDiagnosticControl.h"
 
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
-#include "system_gl.h"
 
 #include <algorithm>
 #include <array>
 #include <string>
 #include <utility>
 
+#include "system_gl.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -44,22 +44,16 @@ LibplaceboOperationStatus ValidateTopology(
           descriptor,
           decodedImage))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGWARNING,
-        "STANDALONE-LIBPLACEBO GL DMA-BUF rejected "
-        "neutral/physical topology "
-        "descriptor={}x{} layers={} "
-        "decoded={}x{} planes={} "
-        "sampleDepth={} storageDepth={} bitShift={}",
-        descriptor.width,
-        descriptor.height,
-        descriptor.layers.size(),
-        decodedImage.decodedWidth,
-        decodedImage.decodedHeight,
-        decodedImage.planes.size(),
-        decodedImage.packing.sampleDepth,
-        decodedImage.packing.storageDepth,
-        decodedImage.packing.bitShift);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGWARNING,
+                              "STANDALONE-LIBPLACEBO GL DMA-BUF rejected "
+                              "neutral/physical topology "
+                              "descriptor={}x{} layers={} "
+                              "decoded={}x{} planes={} "
+                              "sampleDepth={} storageDepth={} bitShift={}",
+                              descriptor.width, descriptor.height, descriptor.layers.size(),
+                              decodedImage.decodedWidth, decodedImage.decodedHeight,
+                              decodedImage.planes.size(), decodedImage.packing.sampleDepth,
+                              decodedImage.packing.storageDepth, decodedImage.packing.bitShift);
 
     return LibplaceboOperationStatus::
         UNSUPPORTED_EXTERNAL_TOPOLOGY;

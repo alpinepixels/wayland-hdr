@@ -36,8 +36,8 @@
 #include "utils/StreamUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/XTimeUtils.h"
-#include "utils/VulkanDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -838,29 +838,31 @@ void CDVDDemuxFFmpeg::EnableStream(int id, bool enable)
   {
     m_runtimeDisabledStreams.insert(id);
     ffmpegStream->discard = AVDISCARD_ALL;
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG, "SUBTITLE-DIAG demux-enable id={} type={} enable=false discard={}->{}",
-              id, static_cast<int>(stream->type), discardBefore,
-              static_cast<int>(ffmpegStream->discard));
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+        "SUBTITLE-DIAG demux-enable id={} type={} enable=false discard={}->{}", id,
+        static_cast<int>(stream->type), discardBefore, static_cast<int>(ffmpegStream->discard));
     return;
   }
 
   const bool wasRuntimeDisabled = m_runtimeDisabledStreams.erase(id) != 0;
   if (stream->disabled || (!wasRuntimeDisabled && ffmpegStream->discard == AVDISCARD_ALL))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG,
-              "SUBTITLE-DIAG demux-enable id={} type={} enable=true IGNORED disabled={} "
-              "wasRuntimeDisabled={} discard={}",
-              id, static_cast<int>(stream->type), stream->disabled, wasRuntimeDisabled,
-              discardBefore);
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+        "SUBTITLE-DIAG demux-enable id={} type={} enable=true IGNORED disabled={} "
+        "wasRuntimeDisabled={} discard={}",
+        id, static_cast<int>(stream->type), stream->disabled, wasRuntimeDisabled, discardBefore);
     return;
   }
 
   ffmpegStream->discard = ResolveCurrentPlaybackDiscard();
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG,
-            "SUBTITLE-DIAG demux-enable id={} type={} enable=true wasRuntimeDisabled={} "
-            "discard={}->{}",
-            id, static_cast<int>(stream->type), wasRuntimeDisabled, discardBefore,
-            static_cast<int>(ffmpegStream->discard));
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+      "SUBTITLE-DIAG demux-enable id={} type={} enable=true wasRuntimeDisabled={} "
+      "discard={}->{}",
+      id, static_cast<int>(stream->type), wasRuntimeDisabled, discardBefore,
+      static_cast<int>(ffmpegStream->discard));
 }
 
 void CDVDDemuxFFmpeg::OpenStream(int id)

@@ -1,7 +1,7 @@
 #include "VulkanGuiLiveTextureAssociation.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "guilib/Texture.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 namespace KODI::RENDERING::VULKAN
 {
@@ -57,11 +57,12 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
   const auto identity = texture.SourceIdentity();
   if (!identity.IsValid() || !m_resolver)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-GUI-DRAW phase=SOURCE_ASSOCIATION sourceInstance={} generation={} "
-              "identityValid={} resolverAvailable={} result=INVALID_SOURCE reason={}",
-              identity.instance.value, identity.generation.value, identity.IsValid(),
-              m_resolver != nullptr, !identity.IsValid() ? "invalid_source_identity" : "resolver_absent");
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-GUI-DRAW phase=SOURCE_ASSOCIATION sourceInstance={} generation={} "
+        "identityValid={} resolverAvailable={} result=INVALID_SOURCE reason={}",
+        identity.instance.value, identity.generation.value, identity.IsValid(),
+        m_resolver != nullptr, !identity.IsValid() ? "invalid_source_identity" : "resolver_absent");
     return {};
   }
 
@@ -71,11 +72,12 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
                                          : m_resolver->Resolve(*found->second.snapshot);
     if (result.status == VulkanGuiTextureResolveStatus::INVALID_SOURCE)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                "VULKAN-GUI-DRAW phase=SOURCE_RESOLVE sourceInstance={} generation={} "
-                "snapshotIdentity={} result={} reason=resolver_rejected_associated_snapshot",
-                identity.instance.value, identity.generation.value,
-                found->second.snapshot->Identity(), ResolveStatusName(result.status));
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-GUI-DRAW phase=SOURCE_RESOLVE sourceInstance={} generation={} "
+          "snapshotIdentity={} result={} reason=resolver_rejected_associated_snapshot",
+          identity.instance.value, identity.generation.value, found->second.snapshot->Identity(),
+          ResolveStatusName(result.status));
     }
     return result;
   }
@@ -83,16 +85,16 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
   const auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture);
   if (captured.status != VulkanGuiTextureSourceSnapshotStatus::SUCCESS)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-GUI-DRAW phase=SOURCE_SNAPSHOT sourceInstance={} generation={} "
-              "snapshotStatus={} pixels={} textureExtent={}x{} imageExtent={}x{} pitch={} "
-              "format={} swizzle={} scaling={} mipmapped={} reason=snapshot_capture_rejected",
-              identity.instance.value, identity.generation.value,
-              SnapshotStatusName(captured.status), texture.GetPixels() ? "non-null" : "null",
-              texture.GetTextureWidth(), texture.GetTextureHeight(), texture.GetWidth(),
-              texture.GetHeight(), texture.GetPitch(), static_cast<int>(texture.GetFormat()),
-              static_cast<int>(texture.GetSwizzle()), static_cast<int>(texture.GetScalingMethod()),
-              texture.IsMipmapped());
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-GUI-DRAW phase=SOURCE_SNAPSHOT sourceInstance={} generation={} "
+        "snapshotStatus={} pixels={} textureExtent={}x{} imageExtent={}x{} pitch={} "
+        "format={} swizzle={} scaling={} mipmapped={} reason=snapshot_capture_rejected",
+        identity.instance.value, identity.generation.value, SnapshotStatusName(captured.status),
+        texture.GetPixels() ? "non-null" : "null", texture.GetTextureWidth(),
+        texture.GetTextureHeight(), texture.GetWidth(), texture.GetHeight(), texture.GetPitch(),
+        static_cast<int>(texture.GetFormat()), static_cast<int>(texture.GetSwizzle()),
+        static_cast<int>(texture.GetScalingMethod()), texture.IsMipmapped());
     VulkanGuiTextureResolveResult result;
     result.status = captured.status == VulkanGuiTextureSourceSnapshotStatus::SOURCE_UNAVAILABLE
                         ? VulkanGuiTextureResolveStatus::INVALID_SOURCE
@@ -128,11 +130,12 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
                                        : m_resolver->Resolve(*replacement);
   if (result.status == VulkanGuiTextureResolveStatus::INVALID_SOURCE)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-GUI-DRAW phase=SOURCE_RESOLVE sourceInstance={} generation={} "
-              "snapshotIdentity={} result={} reason=resolver_rejected_new_snapshot",
-              identity.instance.value, identity.generation.value, replacement->Identity(),
-              ResolveStatusName(result.status));
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-GUI-DRAW phase=SOURCE_RESOLVE sourceInstance={} generation={} "
+        "snapshotIdentity={} result={} reason=resolver_rejected_new_snapshot",
+        identity.instance.value, identity.generation.value, replacement->Identity(),
+        ResolveStatusName(result.status));
   }
   return result;
 }

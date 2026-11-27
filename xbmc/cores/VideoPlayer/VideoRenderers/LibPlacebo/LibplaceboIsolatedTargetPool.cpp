@@ -1,8 +1,8 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboIsolatedTargetPool.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "utils/FlightRecorder.h"
 
+#include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -210,7 +210,7 @@ bool CLibplaceboIsolatedTargetPool::Commit(const IsolatedTargetReservation& rese
                        static_cast<uint8_t>(previousState), static_cast<uint8_t>(entry->state),
                        entry->slot, entry->presentation, entry->work, entry->targetIdentity,
                        entry->target.get());
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGDEBUG,
       "PLAYBACK-TARGET render work={} handle={}:{} targetGeneration={} contextGeneration={}",
       work.workGeneration, entry->slot.index, entry->slot.generation,
@@ -412,7 +412,7 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
         content->physicalCompletion == RendererCompletionState::COMPLETE &&
         !entry.producerCompletionLogged)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "PLAYBACK-TARGET producer-complete work={} targetGeneration={} contextGeneration={}",
           entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
@@ -422,7 +422,7 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
     if (entry.presentationSubmitted && entry.target->PendingPresenterUseCount() == 0 &&
         !entry.presentationCompletionLogged)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "PLAYBACK-TARGET presentation-complete work={} targetGeneration={} contextGeneration={}",
           entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
@@ -442,7 +442,7 @@ void CLibplaceboIsolatedTargetPool::Reclaim(const GraphicsExecutionContextIdenti
                          entry.slot, entry.presentation, entry.work, entry.targetIdentity,
                          entry.target.get());
     entry.state = State::FREE;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG, "PLAYBACK-TARGET free previousWork={} targetGeneration={} contextGeneration={}",
         entry.work ? entry.work->workGeneration : 0, entry.targetIdentity.targetGeneration,
         entry.targetIdentity.executionContext.contextGeneration);

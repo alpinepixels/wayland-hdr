@@ -1,11 +1,11 @@
 #include "VulkanRuntimeVideoGraph.h"
-#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
-#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
-#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
-#include "utils/VulkanDiagnosticControl.h"
 
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#include "utils/VideoDiagnosticControl.h"
 #if defined(HAVE_LIBVA)
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufExportAdapter.h"
 #endif
@@ -730,12 +730,12 @@ void VulkanRuntimeVideoGraph::ProgressProcessingReexecutionOwned(OperationClaim&
   }
   if (retirement &&
       m_producer->Publication().RetireSupersededSourceWork(retirement->first, retirement->second))
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                                "VULKAN-VIDEO-REEXECUTION superseded=RETIRED source={}:{}:{} "
-                                "ticket={}",
-                                retirement->first.epoch, retirement->first.sequence,
-                                retirement->first.timelineGeneration,
-                                retirement->second.identity.value);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                               "VULKAN-VIDEO-REEXECUTION superseded=RETIRED source={}:{}:{} "
+                               "ticket={}",
+                               retirement->first.epoch, retirement->first.sequence,
+                               retirement->first.timelineGeneration,
+                               retirement->second.identity.value);
   if (!pending)
     return;
 
@@ -753,11 +753,11 @@ void VulkanRuntimeVideoGraph::ProgressProcessingReexecutionOwned(OperationClaim&
   if (!lifetimeCurrent || pending->successor.runtimeGeneration != m_runtimeGeneration ||
       !m_producer->Publication().FindExactForTicket(source, pending->predecessor))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                                "VULKAN-VIDEO-REEXECUTION result=DROPPED source={}:{}:{} "
-                                "lifetimeCurrent={} successor={}",
-                                source.epoch, source.sequence, source.timelineGeneration,
-                                lifetimeCurrent, pending->successor.identity.value);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                               "VULKAN-VIDEO-REEXECUTION result=DROPPED source={}:{}:{} "
+                               "lifetimeCurrent={} successor={}",
+                               source.epoch, source.sequence, source.timelineGeneration,
+                               lifetimeCurrent, pending->successor.identity.value);
     return;
   }
   const auto result =
@@ -767,12 +767,12 @@ void VulkanRuntimeVideoGraph::ProgressProcessingReexecutionOwned(OperationClaim&
   if (result.status == LibplaceboOperationStatus::SUCCESS)
   {
     m_submittedProcessingReexecution = pending->successor;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                                "VULKAN-VIDEO-REEXECUTION result=SUBMITTED source={}:{}:{} "
-                                "predecessor={} successor={}",
-                                source.epoch, source.sequence, source.timelineGeneration,
-                                pending->predecessor.identity.value,
-                                pending->successor.identity.value);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                               "VULKAN-VIDEO-REEXECUTION result=SUBMITTED source={}:{}:{} "
+                               "predecessor={} successor={}",
+                               source.epoch, source.sequence, source.timelineGeneration,
+                               pending->predecessor.identity.value,
+                               pending->successor.identity.value);
     return;
   }
   if (result.status == LibplaceboOperationStatus::RETRY_LATER ||
@@ -784,13 +784,13 @@ void VulkanRuntimeVideoGraph::ProgressProcessingReexecutionOwned(OperationClaim&
       m_requestedProcessingReexecution = std::move(pending);
     return;
   }
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
-                              "VULKAN-VIDEO-REEXECUTION result=REJECTED source={}:{}:{} "
-                              "successor={} status={} predicate={}",
-                              source.epoch, source.sequence, source.timelineGeneration,
-                              pending->successor.identity.value, static_cast<int>(result.status),
-                              result.rejectionPredicate.empty() ? "NONE"
-                                                                : result.rejectionPredicate);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGWARNING,
+                             "VULKAN-VIDEO-REEXECUTION result=REJECTED source={}:{}:{} "
+                             "successor={} status={} predicate={}",
+                             source.epoch, source.sequence, source.timelineGeneration,
+                             pending->successor.identity.value, static_cast<int>(result.status),
+                             result.rejectionPredicate.empty() ? "NONE"
+                                                               : result.rejectionPredicate);
 }
 
 KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* VulkanRuntimeVideoGraph::ImporterFor(
@@ -916,7 +916,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitI
       if ((m_bobAdmissionDiagnosticMask.fetch_or(predicateBit, std::memory_order_relaxed) &
            predicateBit) == 0)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
+        KODI_VIDEO_DIAGNOSTIC_LOGF(
             LOGERROR,
             "VULKAN-BOB-GRAPH-ADMISSION result=REJECTED predicate={} "
             "source={}:{}:{} handle={}:{} rendererExecutionGeneration={} "
@@ -928,14 +928,12 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitI
             "field1OperationPresent={} field1Ordinal={} field1OperationRendererGeneration={} "
             "field1OperationRuntimeGeneration={} expectedField1Present={}",
             predicate, picture.identity.epoch, picture.identity.sequence,
-            picture.identity.timelineGeneration,
-            execution.Handle() ? execution.Handle()->index : 0,
+            picture.identity.timelineGeneration, execution.Handle() ? execution.Handle()->index : 0,
             execution.Handle() ? execution.Handle()->generation : 0,
             execution.RendererExecutionGeneration(), m_runtimeGeneration, ticket != nullptr,
-            ticket && ticket->IsValid(),
-            ticket ? ticket->identity.authorityGeneration : 0, ticket ? ticket->identity.value : 0,
-            ticket ? ticket->source.epoch : 0, ticket ? ticket->source.sequence : 0,
-            ticket ? ticket->source.timelineGeneration : 0,
+            ticket && ticket->IsValid(), ticket ? ticket->identity.authorityGeneration : 0,
+            ticket ? ticket->identity.value : 0, ticket ? ticket->source.epoch : 0,
+            ticket ? ticket->source.sequence : 0, ticket ? ticket->source.timelineGeneration : 0,
             ticket ? ticket->runtimeGeneration : 0, static_cast<int>(field.pass),
             static_cast<int>(field.field), field.outputOperation.has_value(),
             field.outputOperation
@@ -1045,8 +1043,9 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
       KODI::UTILS::FlightVideoStage::GRAPH_ADMISSION, traceIdentity};
   if (!m_acceptingNewWork.load(std::memory_order_acquire))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=false "
-                         "status=RETRY_LATER");
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                               "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=false "
+                               "status=RETRY_LATER");
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
     return result;
@@ -1060,7 +1059,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
       m_foundation->HasDevice() && m_producer && m_vulkanImporter &&
       m_producer->Backend().Snapshot().IsReady() &&
       m_producer->Backend().Snapshot().executionContext == m_identity;
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-DECODE-GRAPH-ROUTE carrier={} layout={} route={} runtimeActive={} frame={}:{}:{}",
       hasVulkanCarrier, LayoutKindName(picture.sourceColorState.layout.kind),
@@ -1069,7 +1068,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
   if (hasVulkanCarrier &&
       route != KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::VULKAN_FRAME)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGINFO,
         "VULKAN-DECODE-GRAPH-ROUTE-FAIL reason=vulkan_carrier_did_not_select_vulkan_frame "
         "frame={}:{}:{}",
@@ -1077,7 +1076,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
   }
   if (!IsImportRouteRuntimeEligible(route, vulkanRuntimeActive))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGWARNING,
         "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE status=UNSUPPORTED_SOURCE_RESOURCE "
         "vulkanCarrier={} nativeVulkanRuntimeActive={} route={}",
@@ -1088,18 +1087,19 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
   }
   if (AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION attachmentState={} status=RETRY_LATER",
-               static_cast<int>(AttachmentState()));
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
+        LOGINFO, "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION attachmentState={} status=RETRY_LATER",
+        static_cast<int>(AttachmentState()));
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
     return result;
   }
   if (!m_producer || m_pendingSubmission || m_producer->HasActiveTransaction())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=true status=RETRY_LATER "
-               "reason=ACTIVE_TRANSACTION");
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
+        LOGINFO,
+        "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=true status=RETRY_LATER "
+        "reason=ACTIVE_TRANSACTION");
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
     return result;
@@ -1107,26 +1107,27 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
   auto* importer = ImporterFor(picture);
   const bool softwareImporterPresent = m_softwareImporter != nullptr;
   const bool hardwareImporterPresent = m_vaapiImporter != nullptr;
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=true");
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE sourceLayout={} importerPresent={} "
-             "importerKind={} importerKindNumeric={} softwareImporterPresent={} "
-             "hardwareImporterPresent={}",
-             LayoutKindName(picture.sourceColorState.layout.kind), importer != nullptr,
-             importer ? ImporterKindName(importer->Kind()) : "UNKNOWN",
-             importer ? static_cast<int>(importer->Kind()) : -1, softwareImporterPresent,
-             hardwareImporterPresent);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                             "VULKAN-VIDEO-SUBMIT stage=GRAPH_ADMISSION acceptingNewWork=true");
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE sourceLayout={} importerPresent={} "
+      "importerKind={} importerKindNumeric={} softwareImporterPresent={} "
+      "hardwareImporterPresent={}",
+      LayoutKindName(picture.sourceColorState.layout.kind), importer != nullptr,
+      importer ? ImporterKindName(importer->Kind()) : "UNKNOWN",
+      importer ? static_cast<int>(importer->Kind()) : -1, softwareImporterPresent,
+      hardwareImporterPresent);
   if (importer == nullptr)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE status=UNSUPPORTED_SOURCE_RESOURCE "
-               "reason=no_importer");
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
+        LOGINFO, "VULKAN-VIDEO-SUBMIT stage=IMPORTER_ROUTE status=UNSUPPORTED_SOURCE_RESOURCE "
+                 "reason=no_importer");
     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult result;
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
     return result;
   }
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=ENTER_EXECUTE_PRODUCTION");
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=ENTER_EXECUTE_PRODUCTION");
   admissionSpan.SetResult(1);
   admissionSpan.Finish();
   KODI::UTILS::FlightVideoSpan producerSpan{
@@ -1180,22 +1181,20 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(OperationClaim& claim) 
   canonicalLifetime = m_canonicalSourceLifetimeAuthority;
   const uint64_t canonicalAuthorityGeneration = m_canonicalSourceLifetimeAuthorityGeneration;
   const auto publicationSource = PublicationSourceAuthoritySnapshot();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-VIDEO-COMPLETION RECONCILE_ENTER source={}:{}:{} "
-             "presentationSource={}:{}:{} presentationSourcePresent={} "
-             "canonicalLifetime={}:{} canonicalLifetimePresent={} "
-             "canonicalAuthorityGeneration={} handle={} "
-             "owner=runtime_graph",
-             pending.identity.epoch, pending.identity.sequence,
-             pending.identity.timelineGeneration,
-             publicationSource ? publicationSource->epoch : 0,
-             publicationSource ? publicationSource->sequence : 0,
-             publicationSource ? publicationSource->timelineGeneration : 0,
-             publicationSource.has_value(),
-             canonicalLifetime ? canonicalLifetime->epoch : 0,
-             canonicalLifetime ? canonicalLifetime->timelineGeneration : 0,
-             canonicalLifetime.has_value(), canonicalAuthorityGeneration,
-             pending.handle.ToString());
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-VIDEO-COMPLETION RECONCILE_ENTER source={}:{}:{} "
+      "presentationSource={}:{}:{} presentationSourcePresent={} "
+      "canonicalLifetime={}:{} canonicalLifetimePresent={} "
+      "canonicalAuthorityGeneration={} handle={} "
+      "owner=runtime_graph",
+      pending.identity.epoch, pending.identity.sequence, pending.identity.timelineGeneration,
+      publicationSource ? publicationSource->epoch : 0,
+      publicationSource ? publicationSource->sequence : 0,
+      publicationSource ? publicationSource->timelineGeneration : 0, publicationSource.has_value(),
+      canonicalLifetime ? canonicalLifetime->epoch : 0,
+      canonicalLifetime ? canonicalLifetime->timelineGeneration : 0, canonicalLifetime.has_value(),
+      canonicalAuthorityGeneration, pending.handle.ToString());
   const auto currentSource = publicationSource.value_or(::VideoPictureIdentity{});
   const auto currentLifetime = canonicalLifetime.value_or(::VideoSourceLifetimeIdentity{});
   KODI::UTILS::FlightVideoSpan reconcileSpan{
@@ -1204,24 +1203,24 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(OperationClaim& claim) 
   const auto result = m_producer->Reconcile(currentSource, currentLifetime, pending.color);
   reconcileSpan.SetResult(static_cast<uint16_t>(result.status));
   reconcileSpan.Finish();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-VIDEO-COMPLETION RECONCILE_RESULT source={}:{}:{} "
-             "canonicalLifetime={}:{} canonicalAuthorityGeneration={} status={} pending={} "
-             "completed={} contained={} owner=runtime_graph",
-             pending.identity.epoch, pending.identity.sequence,
-             pending.identity.timelineGeneration, currentLifetime.epoch,
-             currentLifetime.timelineGeneration, canonicalAuthorityGeneration,
-             KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatusName(result.status),
-             result.pending, result.completed, result.contained);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-VIDEO-COMPLETION RECONCILE_RESULT source={}:{}:{} "
+      "canonicalLifetime={}:{} canonicalAuthorityGeneration={} status={} pending={} "
+      "completed={} contained={} owner=runtime_graph",
+      pending.identity.epoch, pending.identity.sequence, pending.identity.timelineGeneration,
+      currentLifetime.epoch, currentLifetime.timelineGeneration, canonicalAuthorityGeneration,
+      KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatusName(result.status), result.pending,
+      result.completed, result.contained);
   if (result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS ||
       result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED)
   {
     m_pendingSubmission.reset();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-COMPLETION TRANSACTION_RELEASED source={}:{}:{} "
-               "owner=runtime_graph",
-               pending.identity.epoch, pending.identity.sequence,
-               pending.identity.timelineGeneration);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                               "VULKAN-VIDEO-COMPLETION TRANSACTION_RELEASED source={}:{}:{} "
+                               "owner=runtime_graph",
+                               pending.identity.epoch, pending.identity.sequence,
+                               pending.identity.timelineGeneration);
   }
   if (result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
   {
@@ -1251,15 +1250,14 @@ VulkanRuntimeVideoGraph::ProgressPendingBobOperation(OperationClaim& claim) noex
   {
     const auto& source = m_pendingBobOperation->picture.identity;
     const auto publicationSource = PublicationSourceAuthoritySnapshot();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGWARNING,
-        "VULKAN-VIDEO-BOB successor=DROPPED reason={} source={}:{}:{} "
-        "publicationSource={}:{}:{} publicationSourcePresent={}",
-        reason, source.epoch, source.sequence, source.timelineGeneration,
-        publicationSource ? publicationSource->epoch : 0,
-        publicationSource ? publicationSource->sequence : 0,
-        publicationSource ? publicationSource->timelineGeneration : 0,
-        publicationSource.has_value());
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGWARNING,
+                              "VULKAN-VIDEO-BOB successor=DROPPED reason={} source={}:{}:{} "
+                              "publicationSource={}:{}:{} publicationSourcePresent={}",
+                              reason, source.epoch, source.sequence, source.timelineGeneration,
+                              publicationSource ? publicationSource->epoch : 0,
+                              publicationSource ? publicationSource->sequence : 0,
+                              publicationSource ? publicationSource->timelineGeneration : 0,
+                              publicationSource.has_value());
     m_pendingBobOperation.reset();
     return RendererCompletionReconcileResult{status, 0, 0, 0};
   };
@@ -1317,16 +1315,16 @@ VulkanRuntimeVideoGraph::ProgressPendingBobOperation(OperationClaim& claim) noex
     m_pendingBobOperation.reset();
   else if (result.status == LibplaceboOperationStatus::CPU_BUSY)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGDEBUG,
-        "VULKAN-VIDEO-BOB successor=DEFERRED reason=GRAPH_OPERATION_BUSY "
-        "source={}:{}:{} ticket={}",
-        source.epoch, source.sequence, source.timelineGeneration, ticket->identity.value);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                              "VULKAN-VIDEO-BOB successor=DEFERRED reason=GRAPH_OPERATION_BUSY "
+                              "source={}:{}:{} ticket={}",
+                              source.epoch, source.sequence, source.timelineGeneration,
+                              ticket->identity.value);
     return {RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
   }
   else if (result.status != LibplaceboOperationStatus::RETRY_LATER)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-VIDEO-BOB successor=REJECTED source={}:{}:{} ticket={} status={} predicate={}",
         source.epoch, source.sequence, source.timelineGeneration, ticket->identity.value,
@@ -1470,8 +1468,8 @@ KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult VulkanRuntimeVideoGra
     return {RendererCompletionReconcileStatus::STALE_IDENTITY, result.completed, result.pending,
             result.contained};
   }
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO,
       result.status == RendererCompletionReconcileStatus::SUCCESS ? LOGINFO : LOGDEBUG,
       "VULKAN-VIDEO-PREPARATION queued_completion source={}:{}:{} ticket={} current={}:{}:{} "
       "result={} completed={} pending={} contained={} currentPublicationUnchanged=true",
@@ -1653,8 +1651,8 @@ VulkanPreparedReadAccessStatus VulkanRuntimeVideoGraph::ProgressPreparedReadOwne
     m_preparationRead.reset();
   const bool candidateRevoked = release == VulkanCompletedVideoTargetReadStatus::ACQUIRED &&
                                 RevokePreparedCandidateImpl(workTicket, preparedReadLock);
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, candidateRevoked ? LOGDEBUG : LOGWARNING,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO, candidateRevoked ? LOGDEBUG : LOGWARNING,
       "VULKAN-VIDEO-PREPARATION queued_read_revoked source={}:{}:{} ticket={} "
       "result={} candidateRetired={} targetRetainedByOtherOwners={}",
       source.epoch, source.sequence, source.timelineGeneration, ticket, static_cast<int>(release),
@@ -1704,10 +1702,11 @@ bool VulkanRuntimeVideoGraph::RevokePreparedCandidateImpl(
       m_pendingSubmission->handle == ticket.handle &&
       (!producerTicket || *producerTicket != ticket))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-               "VULKAN-VIDEO-COMPLETION TRANSACTION_RELEASED source={}:{}:{} "
-               "reason=PREPARED_CANDIDATE_REVOKED owner=runtime_graph",
-               ticket.source.epoch, ticket.source.sequence, ticket.source.timelineGeneration);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                               "VULKAN-VIDEO-COMPLETION TRANSACTION_RELEASED source={}:{}:{} "
+                               "reason=PREPARED_CANDIDATE_REVOKED owner=runtime_graph",
+                               ticket.source.epoch, ticket.source.sequence,
+                               ticket.source.timelineGeneration);
     m_pendingSubmission.reset();
   }
   return revoked;
@@ -1760,14 +1759,13 @@ VulkanCompletedVideoTargetPublicationStatus VulkanRuntimeVideoGraph::AdoptPrepar
     if (released == VulkanCompletedVideoTargetReadStatus::ACQUIRED)
       m_preparationRead.reset();
     else
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
-          LOGWARNING,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGWARNING,
           "VULKAN-VIDEO-PREPARATION selected_read_release_pending source={}:{}:{} ticket={} "
           "status={}",
           snapshot.workTicket.source.epoch, snapshot.workTicket.source.sequence,
-          snapshot.workTicket.source.timelineGeneration,
-          snapshot.workTicket.identity.value, static_cast<int>(released));
+          snapshot.workTicket.source.timelineGeneration, snapshot.workTicket.identity.value,
+          static_cast<int>(released));
   }
   if (adopted == VulkanCompletedVideoTargetPublicationStatus::SUCCESS && m_pendingBobOperation &&
       m_pendingBobOperation->picture.identity == snapshot.workTicket.source &&
@@ -1824,16 +1822,16 @@ VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
 {
   if (input.outputPolicy && !input.outputPolicy->IsValid())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status=INVALID_INPUT "
-              "reason=OUTPUT_POLICY_INVALID");
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status=INVALID_INPUT "
+                              "reason=OUTPUT_POLICY_INVALID");
     return {VulkanRuntimeVideoGraphStatus::INVALID_INPUT, nullptr};
   }
   if (!input.foundation.HasDevice() || input.foundation.Device().Get() == VK_NULL_HANDLE)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status=INVALID_INPUT "
-              "reason=FOUNDATION_DEVICE_UNAVAILABLE");
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status=INVALID_INPUT "
+                              "reason=FOUNDATION_DEVICE_UNAVAILABLE");
     return {VulkanRuntimeVideoGraphStatus::INVALID_INPUT, nullptr};
   }
 
@@ -1843,9 +1841,9 @@ VulkanRuntimeVideoGraph::Create(const VulkanRuntimeVideoGraphInput& input)
   auto result = VulkanLibplaceboProducerBundle::Create(request);
   if (!result.Succeeded())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=PRODUCER_CREATE status={} diagnostic={}",
-              ProducerStatusName(result.status), result.diagnostic);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-PREPARE phase=PRODUCER_CREATE status={} diagnostic={}",
+                              ProducerStatusName(result.status), result.diagnostic);
     return {VulkanRuntimeVideoGraphStatus::PRODUCER_FAILED, nullptr};
   }
 

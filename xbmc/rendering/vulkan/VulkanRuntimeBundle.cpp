@@ -1,23 +1,24 @@
 #include "VulkanRuntimeBundle.h"
+
+#include "ServiceBroker.h"
 #include "VulkanGamescopePqActivation.h"
 #include "VulkanVideoDiagnosticMode.h"
-#include "windowing/wayland/ImageDescriptionPreparation.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "utils/VulkanBackgroundVideoTrace.h"
 #include "VulkanVideoRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
-#include "utils/log.h"
-#include "ServiceBroker.h"
 #include "guilib/GUIWindowManager.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
+#include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
 
 #include <cassert>
-#include <string>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include <fmt/format.h>
@@ -524,7 +525,7 @@ bool VulkanRuntimeBundle::AuthorizeUnpresentedCandidateRetirement() noexcept
     return false;
 
   m_unpresentedCandidateRetirementAuthorized = true;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-CANDIDATE-RETIREMENT authorization=UNPRESENTED_GUI_DISCARD owner={} "
       "runtimeGeneration={} targetGeneration={} surfaceGeneration={} drawableGeneration={} "
@@ -576,7 +577,7 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
                                                : nullptr;
   if (rejectReason)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-PRESENTATION phase=INITIAL_SUPERSESSION_CHECK result=REJECTED "
         "reason={} runtimeOwner={} runtimeGeneration={} ptaGeneration={} runtimeState={} "
@@ -601,14 +602,14 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
         !m_frameCoordinator->CancelFirstCandidateGuiOnlySdrForSupersededTarget(
             runtimeIdentity, generation.value, identity, exactOutput))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-RUNTIME-PRESENTATION phase=INITIAL_SUPERSESSION_CHECK result=REJECTED "
           "reason=FIRST_CANDIDATE_OUTPUT_RETIREMENT_PENDING runtimeOwner={} "
           "runtimeGeneration={} ptaGeneration={} outputPoolGeneration={} outputSlot={} "
           "outputSlotGeneration={}",
-          m_ownerInstanceIdentity.value, m_generation, generation.value,
-          exactOutput.poolGeneration, exactOutput.slot, exactOutput.slotGeneration);
+          m_ownerInstanceIdentity.value, m_generation, generation.value, exactOutput.poolGeneration,
+          exactOutput.slot, exactOutput.slotGeneration);
       return false;
     }
     m_lastPresentedOutput.reset();
@@ -626,7 +627,7 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
     if (cancellation == VulkanRuntimePqPresentationGraphStatus::FAILED)
       return false;
     if (cancellation == VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE)
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-RUNTIME-PRESENTATION phase=SUPERSEDE_CANCEL result=WAITING "
           "reason=EXACT_PRE_SUBMIT_ACQUIRE_OWNED owner={} runtimeGeneration={} "
@@ -645,7 +646,7 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
         (!publication->IsValid() || publication->candidate != m_ownerInstanceIdentity ||
          publication->runtimeGeneration != m_generation))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "VULKAN-RUNTIME-PRESENTATION phase=INITIAL_SUPERSESSION_CHECK result=REJECTED "
           "reason=PQ_OUTPUT_PUBLICATION_IDENTITY_MISMATCH runtimeOwner={} runtimeGeneration={}",
@@ -660,7 +661,7 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
       {
         if (discarded)
           static_cast<void>(m_native.pqOutput->Publication().Publish(std::move(*discarded)));
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING,
             "VULKAN-RUNTIME-PRESENTATION phase=INITIAL_SUPERSESSION_CHECK result=REJECTED "
             "reason=PQ_OUTPUT_TARGET_NOT_RETIRED runtimeOwner={} runtimeGeneration={}",
@@ -678,7 +679,7 @@ bool VulkanRuntimeBundle::RevokeUnsubmittedPresentationForSupersededTarget(
   m_supersededTargetGeneration = generation;
   m_supersededTargetIdentity = identity;
   m_supersededGuiPoolGeneration = m_native.gui ? m_native.gui->Targets().PoolGeneration() : 0;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-PRESENTATION state=INITIAL_TARGET_SUPERSEDED owner={} runtime={} "
       "ptaGeneration={} drawable={} drainSubmission=SUPPRESSED",
@@ -768,7 +769,7 @@ bool VulkanRuntimeBundle::ReleaseRetainedGuiContentAfterPresentedSuccessor() noe
   const auto status = m_native.gui->ReleaseRetainedCurrentContent(identity);
   const bool released = status == VulkanGuiTargetPoolStatus::ACQUIRED &&
                         !m_native.gui->HasOutstandingOwnership();
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       released ? LOGINFO : LOGERROR,
       "VULKAN-GUI-PHYSICAL-HANDOFF result={} owner={} runtimeGeneration={} "
       "poolGeneration={} slot={} slotGeneration={} targetGeneration={} "
@@ -914,12 +915,11 @@ void VulkanRuntimeBundle::ReleaseQuiescentCandidateVideoInputRetention() noexcep
     released = true;
 
   if (released)
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-CANDIDATE-INPUT-RETENTION result=RELEASED reason=TERMINAL_CANCEL "
         "owner={} runtimeGeneration={} targetGeneration={} drawable={}",
-        m_ownerInstanceIdentity.value, m_generation,
-        m_pendingPresentationGeneration,
+        m_ownerInstanceIdentity.value, m_generation, m_pendingPresentationGeneration,
         m_presentationTargetIdentity.drawable.value);
 }
 
@@ -992,7 +992,7 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
       {
         const auto release = m_native.gui->Targets().ReleaseUnconsumed(*lease);
         if (release != VulkanGuiTargetPoolStatus::ACQUIRED)
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGWARNING,
               "VULKAN-GUI-RETIREMENT result=WAITING reason=LEASE_RELEASE_REJECTED "
               "owner={} runtimeGeneration={} status={}",
@@ -1007,12 +1007,11 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
   {
     const bool retired = m_native.pqOutput->RetireUnpresentedCompletedOutputForQuiesce();
     if (retired)
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "VULKAN-CANDIDATE-OUTPUT-QUIESCE owner={} runtimeGeneration={} "
-          "retiredUnpresentedCompletedOutput=true publicationCurrent=false "
-          "presentationOwnership=false",
-          m_ownerInstanceIdentity.value, m_generation);
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                "VULKAN-CANDIDATE-OUTPUT-QUIESCE owner={} runtimeGeneration={} "
+                                "retiredUnpresentedCompletedOutput=true publicationCurrent=false "
+                                "presentationOwnership=false",
+                                m_ownerInstanceIdentity.value, m_generation);
   }
   auto certificate = ObserveLocalQuiescenceCertificate();
   if (!certificate)
@@ -1021,8 +1020,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
     if (diagnostic != m_lastQuiescenceProgressDiagnostic)
     {
       m_lastQuiescenceProgressDiagnostic = diagnostic;
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGWARNING,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::ALWAYS, LOGWARNING,
           "VULKAN-RUNTIME-QUIESCE result=WAITING reason=FOUNDATION_OBSERVATION_UNAVAILABLE "
           "owner={} runtimeGeneration={}",
           m_ownerInstanceIdentity.value, m_generation);
@@ -1183,8 +1182,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
         const auto* retained =
             coordinator ? coordinator->CompletedCompositionForDiagnostics() : nullptr;
         const auto* prepared = coordinator ? coordinator->PreparedVideoGuiOutput() : nullptr;
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-            KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGINFO,
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::ALWAYS, LOGINFO,
             "VULKAN-RUNTIME-QUIESCE-COMPOSITION owner={} runtimeGeneration={} slots=[{}] "
             "executorState={} executorLease={} executorCompleted={} preparationState={} "
             "preparationLease={} preparationCompleted={} coordinatorState={} "
@@ -1196,8 +1195,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
             composition->Executor().HasOutputLease(), composition->Executor().HasCompletedResult(),
             static_cast<int>(preparation.State()), preparation.HasOutputLease(),
             preparation.HasCompletedResult(),
-            coordinator ? static_cast<int>(coordinator->State()) : -1,
-            pendingTarget.has_value(), pendingTarget ? static_cast<int64_t>(pendingTarget->slot) : -1,
+            coordinator ? static_cast<int>(coordinator->State()) : -1, pendingTarget.has_value(),
+            pendingTarget ? static_cast<int64_t>(pendingTarget->slot) : -1,
             coordinator && coordinator->PendingSdrSubmittedForDiagnostics(),
             coordinator ? static_cast<int>(coordinator->InputCompositionModeForDiagnostics()) : -1,
             coordinator ? static_cast<int>(coordinator->LastAcceptedCompositionMode()) : -1,
@@ -1206,8 +1205,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
             coordinator && coordinator->HasQueuedVideoGuiTransaction(), prepared != nullptr,
             prepared ? static_cast<int64_t>(prepared->view.identity.slot) : -1);
       }
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGINFO,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::ALWAYS, LOGINFO,
           "VULKAN-RUNTIME-QUIESCE result=WAITING reason={} owner={} runtimeGeneration={} "
           "graphOwnership={}/{}/{}/{}/{} foundationStatus={} commandPoolAvailable={} "
           "commands={} sameOwner={} unknownOrigin={} foreignUnqualified={} foreignQualified={} "
@@ -1265,8 +1264,8 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
     return false;
   }
   m_lastQuiescenceProgressDiagnostic.clear();
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGINFO,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::ALWAYS, LOGINFO,
       "VULKAN-RUNTIME-QUIESCE result=COMPLETE owner={} runtimeGeneration={} "
       "graphOwnership={}/{}/{}/{}/{} retainedGuiContent={} retainedGuiPool={} "
       "retainedGuiSlot={} retainedGuiSlotGeneration={} retainedGuiContentGeneration={} "
@@ -1427,7 +1426,7 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
         input.presentationTargetIdentity.output.primaries !=
             KODI::VIDEO::OutputColorPrimaries::BT2020)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "PRESENTATION-CONDUCTOR pq-realization rejected reason=INVALID_EXACT_TARGET "
           "inputGeneration={} inputIdentityValid={} nativeTargetReady={} "
@@ -1937,16 +1936,16 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
   const bool stateAllowsAttach = m_state == VulkanRuntimeState::PREPARING ||
                                  m_state == VulkanRuntimeState::READY ||
                                  m_state == VulkanRuntimeState::ACTIVE;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_CHECK runtimeGeneration={} state={} "
-            "nativeReady={} videoAlreadyPresent={} foundationPresent={} guiPresent={} "
-            "compositionPresent={} frameCoordinatorPresent={} frameCoordinatorState={} "
-            "stateAllowsAttach={}",
-            m_generation, RuntimeStateName(m_state),
-            m_nativeReady, m_native.video != nullptr, foundation != nullptr, m_native.gui != nullptr,
-            m_native.composition != nullptr, m_frameCoordinator != nullptr,
-            m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
-            stateAllowsAttach);
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_CHECK runtimeGeneration={} state={} "
+      "nativeReady={} videoAlreadyPresent={} foundationPresent={} guiPresent={} "
+      "compositionPresent={} frameCoordinatorPresent={} frameCoordinatorState={} "
+      "stateAllowsAttach={}",
+      m_generation, RuntimeStateName(m_state), m_nativeReady, m_native.video != nullptr,
+      foundation != nullptr, m_native.gui != nullptr, m_native.composition != nullptr,
+      m_frameCoordinator != nullptr,
+      m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1, stateAllowsAttach);
   if (!m_nativeReady || m_native.video || !foundation || !m_native.gui ||
       !m_native.composition ||
       !stateAllowsAttach)
@@ -1957,35 +1956,37 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
                          !m_native.gui ? "GUI_GRAPH_MISSING" :
                          !m_native.composition ? "COMPOSITION_GRAPH_MISSING" :
                                                  "RUNTIME_STATE_DISALLOWS_ATTACH";
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED reason={}", reason);
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED reason={}",
+        reason);
     return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED, reason};
   }
   VulkanRuntimeVideoGraphInput graphInput{*foundation, request, m_generation, m_outputPolicy};
   auto result = VulkanRuntimeVideoGraph::Create(graphInput);
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status={} graphPresent={}",
-            RuntimeVideoGraphStatusName(result.first), result.second != nullptr);
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO, "VULKAN-VIDEO-PREPARE phase=VIDEO_GRAPH_CREATE status={} graphPresent={}",
+      RuntimeVideoGraphStatusName(result.first), result.second != nullptr);
   if (result.first != VulkanRuntimeVideoGraphStatus::SUCCESS || !result.second)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED "
-              "reason=VIDEO_GRAPH_CREATE_FAILED graphStatus={}",
-              RuntimeVideoGraphStatusName(result.first));
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED "
+                              "reason=VIDEO_GRAPH_CREATE_FAILED graphStatus={}",
+                              RuntimeVideoGraphStatusName(result.first));
     return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED, "VIDEO_GRAPH_CREATE_FAILED"};
   }
   const auto graphIdentity = result.second->ExecutionContext();
   const auto foundationIdentity = foundation->Device().ExecutionContext();
   const bool identityMatches = graphIdentity == foundationIdentity;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-VIDEO-PREPARE phase=GRAPH_IDENTITY graphGeneration={} "
-            "foundationGeneration={} matches={}",
-            graphIdentity.contextGeneration, foundationIdentity.contextGeneration, identityMatches);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                            "VULKAN-VIDEO-PREPARE phase=GRAPH_IDENTITY graphGeneration={} "
+                            "foundationGeneration={} matches={}",
+                            graphIdentity.contextGeneration, foundationIdentity.contextGeneration,
+                            identityMatches);
   if (!identityMatches)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED "
-              "reason=EXECUTION_CONTEXT_MISMATCH");
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=REJECTED "
+                              "reason=EXECUTION_CONTEXT_MISMATCH");
     return {VulkanRuntimeVideoGraphAttachDisposition::REJECTED,
             "EXECUTION_CONTEXT_MISMATCH"};
   }
@@ -1995,14 +1996,16 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
     // pending GUI-only transaction that must continue to reconcile after the
     // video graph is attached. Replacing the coordinator would strand that
     // executor in PENDING and turn the next Execute() into INVALID_INPUT.
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=COORDINATOR_ATTACH_ENTER coordinatorPresent=1");
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-VIDEO-PREPARE phase=COORDINATOR_ATTACH_ENTER coordinatorPresent=1");
     const auto attachResult = m_frameCoordinator->AttachVideoGraph(*result.second, m_generation);
     if (!attachResult.IsAccepted())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                "VULKAN-VIDEO-PREPARE phase=COORDINATOR_ATTACH_RESULT status=REJECTED "
-                "reason={}", attachResult.reason);
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-VIDEO-PREPARE phase=COORDINATOR_ATTACH_RESULT status=REJECTED "
+          "reason={}",
+          attachResult.reason);
       return attachResult;
     }
     {
@@ -2015,13 +2018,12 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
         m_presentedVideoFrame
             ? std::optional<::VideoPictureIdentity>{m_presentedVideoFrame->source}
             : std::nullopt);
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status={} reason={}",
-              attachResult.disposition ==
-                      VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE
-                  ? "ACTIVE"
-                  : "PENDING",
-              attachResult.reason);
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status={} reason={}",
+        attachResult.disposition == VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE
+            ? "ACTIVE"
+            : "PENDING",
+        attachResult.reason);
     return attachResult;
   }
   else
@@ -2056,12 +2058,13 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeBundle::AttachVideoGraph(
     }
     return attachResult;
   }
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=SUCCESS "
-            "runtimeGeneration={} graphPresent=1 runtimeState={} coordinatorPresent={} "
-            "coordinatorState={}",
-            m_generation, RuntimeStateName(m_state), m_frameCoordinator != nullptr,
-            m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1);
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-VIDEO-PREPARE phase=BUNDLE_ATTACH_RESULT status=SUCCESS "
+      "runtimeGeneration={} graphPresent=1 runtimeState={} coordinatorPresent={} "
+      "coordinatorState={}",
+      m_generation, RuntimeStateName(m_state), m_frameCoordinator != nullptr,
+      m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1);
   return {VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE,
           "COORDINATOR_CREATED_WITH_VIDEO_GRAPH"};
 }
@@ -2139,10 +2142,11 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
     if (videoFrame &&
         (!videoFrame->IsValid() || videoFrame->runtimeGeneration != m_generation))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 reason=INVALID_FRAME "
-                "expected={} framePresent={} oldExpected={} oldFramePresent={}",
-                videoExpected, videoFrame.has_value(), oldExpected, oldFramePresent);
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 reason=INVALID_FRAME "
+          "expected={} framePresent={} oldExpected={} oldFramePresent={}",
+          videoExpected, videoFrame.has_value(), oldExpected, oldFramePresent);
       return false;
     }
     if (videoFrame && videoFrame->geometry &&
@@ -2150,12 +2154,13 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
                                                m_presentationTargetIdentity,
                                                {m_pendingPresentationGeneration}))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 reason=STALE_GEOMETRY_TARGET "
-          "runtimeOwner={} runtimeGeneration={} frameTargetGeneration={} runtimeTargetGeneration={}",
-          m_ownerInstanceIdentity.value, m_generation,
-          videoFrame->geometry->targetGeneration.value, m_pendingPresentationGeneration);
+          "runtimeOwner={} runtimeGeneration={} frameTargetGeneration={} "
+          "runtimeTargetGeneration={}",
+          m_ownerInstanceIdentity.value, m_generation, videoFrame->geometry->targetGeneration.value,
+          m_pendingPresentationGeneration);
       return false;
     }
     if (videoFrame && videoFrame->candidateAuthorization &&
@@ -2165,8 +2170,8 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
          !videoFrame->candidateInputRetentionLease->WorkTicket() ||
          *videoFrame->candidateInputRetentionLease->WorkTicket() != *videoFrame->workTicket))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
           "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 reason=CANDIDATE_INPUT_LEASE_INVALID "
           "owner={} runtimeGeneration={} source={}:{}:{}",
           m_ownerInstanceIdentity.value, m_generation, videoFrame->source.epoch,
@@ -2176,11 +2181,11 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
   }
   else if (videoFrame)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 "
-              "reason=FRAME_WITHOUT_EXPECTATION expected=0 framePresent=1 "
-              "oldExpected={} oldFramePresent={}",
-              oldExpected, oldFramePresent);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=0 "
+                              "reason=FRAME_WITHOUT_EXPECTATION expected=0 framePresent=1 "
+                              "oldExpected={} oldFramePresent={}",
+                              oldExpected, oldFramePresent);
     return false;
   }
 
@@ -2221,7 +2226,7 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
                                      videoFrame->source, videoFrame->fieldOperation,
                                      videoFrame->rendererExecutionGeneration)
                                : std::nullopt;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "VULKAN-VIDEO-FRAME-SOURCE-CHANGE runtimeOwner={} runtimeGeneration={} "
         "old={}:{}:{} oldTicket={} oldT={} oldTGeneration={} new={}:{}:{} newTicket={} "
@@ -2281,20 +2286,21 @@ bool VulkanRuntimeBundle::SetPresentedVideoFrame(
                            : "CURRENT_PRESENTATION_UNAVAILABLE";
   if (oldExpected != m_videoFrameExpected)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-VIDEO-FRAME-BRIDGE EXPECTATION old={} new={} reason={}",
-              oldExpected, m_videoFrameExpected, reason);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-FRAME-BRIDGE EXPECTATION old={} new={} reason={}",
+                              oldExpected, m_videoFrameExpected, reason);
   }
   if (!m_presentedVideoFrame)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-FRAME-BRIDGE CLEAR reason={} previousFramePresent={} "
-              "expectedBefore={} expectedAfter={}",
-              reason, oldFramePresent, oldExpected, m_videoFrameExpected);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-FRAME-BRIDGE CLEAR reason={} previousFramePresent={} "
+                              "expectedBefore={} expectedAfter={}",
+                              reason, oldFramePresent, oldExpected, m_videoFrameExpected);
   }
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=1 expected={} "
-            "framePresent={} reason={}",
-            m_videoFrameExpected, m_presentedVideoFrame.has_value(), reason);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                            "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_RESULT stored=1 expected={} "
+                            "framePresent={} reason={}",
+                            m_videoFrameExpected, m_presentedVideoFrame.has_value(), reason);
   return true;
 }
 
@@ -2311,8 +2317,8 @@ bool VulkanRuntimeBundle::EndFrame() noexcept
 void VulkanRuntimeBundle::LogVideoGuiCompositionState(
     uint8_t phase, int operationResult, const VideoPictureIdentity* compositionSource) noexcept
 {
-  if (!KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
-          KODI::UTILS::VulkanDiagnosticCategory::COMPOSITION, LOGDEBUG))
+  if (!KODI::UTILS::VideoDiagnosticControl::ShouldLogCategory(
+          KODI::UTILS::VideoDiagnosticCategory::COMPOSITION, LOGDEBUG))
     return;
 
   VideoGuiCompositionDiagnosticState state;
@@ -2357,30 +2363,29 @@ void VulkanRuntimeBundle::LogVideoGuiCompositionState(
                                         "SUPERSEDED_BEFORE_PRESENT", "PRESENT_SELECTED",
                                         "NATIVE_PRESENT_RESULT"};
   const char* phaseName = phase < std::size(phases) ? phases[phase] : "UNKNOWN";
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-            KODI::UTILS::VulkanDiagnosticCategory::COMPOSITION, LOGINFO,
-            "VIDEO_GUI_COMPOSITION phase={} schedulerSource={}:{}:{} compositionSource={}:{}:{} "
-            "runtimeOwner={} runtimeGeneration={} "
-            "executionGeneration={} ptaGeneration={} surface={} drawable={} "
-            "compositionExecutorState={} coordinatorState={} compositionMode={} "
-            "videoRenderTargetGeneration={} outputExecutorState={} outputCandidate={} "
-            "outputRuntimeGeneration={} outputTargetGeneration={} outputSlotGeneration={} "
-            "outputImageGeneration={} completionValue={} operationResult={} guiExecutorState={} "
-            "guiContentDefined={}",
-            phaseName, state.frameEpoch, state.frameSequence, state.frameTimeline,
-            state.compositionEpoch, state.compositionSequence, state.compositionTimeline,
-            m_ownerInstanceIdentity.value, m_generation,
-            m_native.composition ? m_native.composition->ExecutionContext().contextGeneration : 0,
-            m_pendingPresentationGeneration, m_presentationTargetIdentity.surface.generation,
-            m_presentationTargetIdentity.drawable.value, state.compositionExecutorState,
-            state.coordinatorState,
-            m_frameCoordinator ? static_cast<int>(m_frameCoordinator->LastAcceptedCompositionMode()) : -1,
-            state.frameTargetGeneration, state.outputExecutorState,
-            output ? output->candidate.value : 0, output ? output->runtimeGeneration : 0,
-            state.outputTargetGeneration, state.outputSlotGeneration, state.outputImageIndex,
-            state.completionValue, state.operationResult,
-            m_native.gui ? static_cast<int>(m_native.gui->Frame().State()) : -1,
-            m_guiInitialContentComplete);
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::COMPOSITION, LOGINFO,
+      "VIDEO_GUI_COMPOSITION phase={} schedulerSource={}:{}:{} compositionSource={}:{}:{} "
+      "runtimeOwner={} runtimeGeneration={} "
+      "executionGeneration={} ptaGeneration={} surface={} drawable={} "
+      "compositionExecutorState={} coordinatorState={} compositionMode={} "
+      "videoRenderTargetGeneration={} outputExecutorState={} outputCandidate={} "
+      "outputRuntimeGeneration={} outputTargetGeneration={} outputSlotGeneration={} "
+      "outputImageGeneration={} completionValue={} operationResult={} guiExecutorState={} "
+      "guiContentDefined={}",
+      phaseName, state.frameEpoch, state.frameSequence, state.frameTimeline, state.compositionEpoch,
+      state.compositionSequence, state.compositionTimeline, m_ownerInstanceIdentity.value,
+      m_generation,
+      m_native.composition ? m_native.composition->ExecutionContext().contextGeneration : 0,
+      m_pendingPresentationGeneration, m_presentationTargetIdentity.surface.generation,
+      m_presentationTargetIdentity.drawable.value, state.compositionExecutorState,
+      state.coordinatorState,
+      m_frameCoordinator ? static_cast<int>(m_frameCoordinator->LastAcceptedCompositionMode()) : -1,
+      state.frameTargetGeneration, state.outputExecutorState, output ? output->candidate.value : 0,
+      output ? output->runtimeGeneration : 0, state.outputTargetGeneration,
+      state.outputSlotGeneration, state.outputImageIndex, state.completionValue,
+      state.operationResult, m_native.gui ? static_cast<int>(m_native.gui->Frame().State()) : -1,
+      m_guiInitialContentComplete);
   m_lastVideoGuiCompositionDiagnostic = state;
 }
 
@@ -2702,24 +2707,26 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     if (m_frameCoordinator->CancelPendingVideoGraph(*m_native.video))
     {
       m_native.video->Invalidate();
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
-                "VULKAN-VIDEO-ATTACH state=CANCELLED reason=RUNTIME_GENERATION_CHANGED "
-                "requestedGeneration={} currentGeneration={}",
-                requestedGeneration, m_generation);
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGWARNING,
+          "VULKAN-VIDEO-ATTACH state=CANCELLED reason=RUNTIME_GENERATION_CHANGED "
+          "requestedGeneration={} currentGeneration={}",
+          requestedGeneration, m_generation);
     }
   }
   const auto coordinatorState = m_frameCoordinator
                                     ? static_cast<int>(m_frameCoordinator->State())
                                     : -1;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_BEGIN mode={} runtimeState={} active={} "
-            "gui={} coordinator={} coordinatorState={} videoPending={} videoActive={} "
-            "presentationPending={}",
-            static_cast<int>(mode), static_cast<int>(m_state), IsActive(), m_native.gui != nullptr,
-            m_frameCoordinator != nullptr, coordinatorState,
-            m_native.video && m_native.video->HasPendingSubmission(),
-            m_native.video && m_native.video->ProducerTransactionMayBeActive(),
-            m_native.presentation && m_native.presentation->Coordinator().IsPending());
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_BEGIN mode={} runtimeState={} active={} "
+      "gui={} coordinator={} coordinatorState={} videoPending={} videoActive={} "
+      "presentationPending={}",
+      static_cast<int>(mode), static_cast<int>(m_state), IsActive(), m_native.gui != nullptr,
+      m_frameCoordinator != nullptr, coordinatorState,
+      m_native.video && m_native.video->HasPendingSubmission(),
+      m_native.video && m_native.video->ProducerTransactionMayBeActive(),
+      m_native.presentation && m_native.presentation->Coordinator().IsPending());
   if (Foundation())
     Foundation()->Retirement().Poll();
   const bool candidateExecution = mode == NativeFrameProgressMode::CANDIDATE_EXECUTION;
@@ -2774,11 +2781,12 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     }
     if (progressFlightEnabled)
       progressResult = -2; // exact skip predicates are in the owner-entry snapshot and gate below
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_SKIPPED mode={} runtimeState={} active={} "
-              "gui={} coordinator={}",
-              static_cast<int>(mode), static_cast<int>(m_state), IsActive(),
-              m_native.gui != nullptr, m_frameCoordinator != nullptr);
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_SKIPPED mode={} runtimeState={} active={} "
+        "gui={} coordinator={}",
+        static_cast<int>(mode), static_cast<int>(m_state), IsActive(), m_native.gui != nullptr,
+        m_frameCoordinator != nullptr);
     return false;
   }
 
@@ -2838,8 +2846,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
                                m_native.output->Publication().Current().has_value()),
          static_cast<uint64_t>(m_native.presentation &&
                                m_native.presentation->Coordinator().IsPending())});
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH GUI_PROGRESS status={}",
-                             guiPollStatus);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH GUI_PROGRESS status={}", guiPollStatus);
 
   VulkanRuntimeFrameInput input;
   input.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
@@ -2933,7 +2940,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
          completed->videoSourceIdentity->IsPresentationAdmissible());
     if (!exactCompletedCandidateTarget)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGWARNING,
           "VULKAN-GUI-PROGRESS phase=UNPRESENTED_COMPOSITION_RETIRE result=BLOCKED "
           "reason=EXACT_COMPLETED_CANDIDATE_TARGET_UNAVAILABLE owner={} runtimeGeneration={}",
@@ -2943,7 +2950,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
 
     const auto targetIdentity = completed->lease.Identity();
     const auto released = completed->lease.ReleaseCompleted();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         released == VulkanCompositionTargetPoolStatus::ACQUIRED ? LOGINFO : LOGWARNING,
         "VULKAN-GUI-PROGRESS phase=UNPRESENTED_COMPOSITION_RETIRE result={} owner={} "
         "runtimeGeneration={} poolGeneration={} targetGeneration={} slot={} "
@@ -2965,7 +2972,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     VulkanGuiTargetSlotIdentity releasedIdentity;
     const auto status =
         m_native.gui->Frame().ReleaseUnpresentedContentLease(releasedIdentity);
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         status == VulkanGuiTargetPoolStatus::ACQUIRED ? LOGINFO : LOGWARNING,
         "VULKAN-GUI-PROGRESS phase=ABANDONED_VIDEO_CANDIDATE_GUI_LEASE result={} "
         "owner={} runtimeGeneration={} drawableGeneration={} poolGeneration={} "
@@ -2996,7 +3003,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     const auto identity = lease ? lease->Identity() : VulkanGuiTargetSlotIdentity{};
     const auto status = lease ? m_native.gui->Targets().ReleaseUnconsumed(*lease)
                               : VulkanGuiTargetPoolStatus::INVALID_LEASE;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         status == VulkanGuiTargetPoolStatus::ACQUIRED ? LOGINFO : LOGWARNING,
         "VULKAN-GUI-PROGRESS phase=UNPRESENTABLE_CANDIDATE_LEASE_RETIRE result={} "
         "owner={} runtimeGeneration={} targetGeneration={} drawableGeneration={} "
@@ -3023,7 +3030,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         m_native.gui->Targets().PoolGeneration() == m_supersededGuiPoolGeneration;
     if (!exactObsoleteRuntime)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "VULKAN-GUI-PROGRESS phase=OBSOLETE_RUNTIME_GATE result=REJECTED "
           "reason=SUPERSESSION_IDENTITY_MISMATCH owner={} runtimeGeneration={} "
@@ -3058,7 +3065,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
       auto obsoleteComposition = m_frameCoordinator->TakeCompletedComposition();
       if (!obsoleteComposition)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR,
             "VULKAN-GUI-PROGRESS phase=OBSOLETE_COMPOSITION_DRAIN result=REJECTED "
             "reason=COMPLETED_TARGET_UNAVAILABLE owner={} runtimeGeneration={}",
@@ -3080,7 +3087,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
           m_native.gui->Targets().ReleaseUnconsumed(*obsoleteGuiContent) !=
               VulkanGuiTargetPoolStatus::ACQUIRED)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING,
             "VULKAN-GUI-PROGRESS phase=OBSOLETE_GUI_CONTENT_RELEASE result=PENDING "
             "reason=EXACT_UNCONSUMED_LEASE_UNAVAILABLE owner={} runtimeGeneration={} "
@@ -3090,7 +3097,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         return false;
       }
       m_obsoleteGuiContentReleased = true;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-GUI-PROGRESS phase=OBSOLETE_GUI_CONTENT_RELEASE result=RELEASED "
           "owner={} runtimeGeneration={} ptaGeneration={} drawableGeneration={} "
@@ -3108,7 +3115,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
             publication->runtimeGeneration != m_generation ||
             publication->executionContext != m_native.pqOutput->ExecutionContext())
         {
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGERROR,
               "VULKAN-GUI-PROGRESS phase=OBSOLETE_OUTPUT_RETIRE result=REJECTED "
               "reason=PUBLICATION_IDENTITY_MISMATCH owner={} runtimeGeneration={}",
@@ -3121,7 +3128,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         {
           if (obsoleteOutput)
             static_cast<void>(m_native.pqOutput->Publication().Publish(std::move(*obsoleteOutput)));
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGWARNING,
               "VULKAN-GUI-PROGRESS phase=OBSOLETE_OUTPUT_RETIRE result=PENDING "
               "reason=EXACT_OUTPUT_LEASE_NOT_RETIRED owner={} runtimeGeneration={}",
@@ -3177,12 +3184,12 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
       const char* const reason = m_unpresentedCandidateRetirementAuthorized
                                      ? "UNPRESENTED_CANDIDATE_RETIRING"
                                      : "QUIESCING_DRAIN_NO_NEW_WORK";
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "VULKAN-GUI-PROGRESS phase=INITIAL_MATERIALIZATION_SUPPRESSED "
-          "reason={} owner={} runtimeGeneration={} "
-          "executorState={} guiContentDefined=false",
-          reason, m_ownerInstanceIdentity.value, m_generation, static_cast<int>(executorState));
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                "VULKAN-GUI-PROGRESS phase=INITIAL_MATERIALIZATION_SUPPRESSED "
+                                "reason={} owner={} runtimeGeneration={} "
+                                "executorState={} guiContentDefined=false",
+                                reason, m_ownerInstanceIdentity.value, m_generation,
+                                static_cast<int>(executorState));
       // Continue through completion/reconciliation below: an already-admitted transaction may
       // still need those owner paths even while GUI content is temporarily undefined. The
       // coordinator's DRAIN gate prevents starting fresh work without a concrete accepted input.
@@ -3203,7 +3210,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
                   static_cast<int>(m_native.gui->Frame().State()), m_videoFrameExpected,
                   m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
                   m_presentationTargetIdentity.drawable.value);
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGINFO,
             "VULKAN-GUI-PROGRESS phase=MATERIALIZATION_SUBMITTED owner={} "
             "runtimeGeneration={} executionGeneration={} runtimeState={} executorState={} "
@@ -3231,7 +3238,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
                     static_cast<int>(status), m_videoFrameExpected,
                     m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
                     m_presentationTargetIdentity.drawable.value);
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGINFO,
               "VULKAN-GUI-PROGRESS phase=MATERIALIZATION_WAIT owner={} runtimeGeneration={} "
               "executionGeneration={} runtimeState={} executorState={} result={} "
@@ -3268,7 +3275,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
               "drawableGeneration={} source=INITIAL_POOL_CONTENT",
               m_ownerInstanceIdentity.value, m_generation,
               m_presentationTargetIdentity.drawable.value);
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-GUI-PROGRESS phase=INITIAL_CONTENT_COMPLETE owner={} runtimeGeneration={} "
         "executionGeneration={} runtimeState={} executorState={} guiContent=DEFINED "
@@ -3285,7 +3292,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   if (candidateExecution && m_native.video && !m_candidateVideoExecutionReady)
   {
     m_candidateVideoExecutionReady = true;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} readiness=READY "
         "reason={} presentation=UNCHANGED",
@@ -3302,21 +3309,20 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     const auto producerBeforePending = m_native.video->HasPendingSubmission();
     const auto producerBeforeActive = m_native.video->ProducerTransactionMayBeActive();
     const auto producerResult = m_native.video->ReconcilePendingSubmission();
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRODUCER beforePending={} beforeActive={} "
-              "status={} pending={} completed={} contained={} afterPending={} afterActive={}",
-              producerBeforePending, producerBeforeActive,
-              static_cast<int>(producerResult.status), producerResult.pending,
-              producerResult.completed, producerResult.contained,
-              m_native.video->HasPendingSubmission(),
-              m_native.video->ProducerTransactionMayBeActive());
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRODUCER beforePending={} beforeActive={} "
+        "status={} pending={} completed={} contained={} afterPending={} afterActive={}",
+        producerBeforePending, producerBeforeActive, static_cast<int>(producerResult.status),
+        producerResult.pending, producerResult.completed, producerResult.contained,
+        m_native.video->HasPendingSubmission(), m_native.video->ProducerTransactionMayBeActive());
   }
 
   if (!pqPresentationReconciledBeforeGui && m_native.pqPresentation &&
       m_native.pqPresentation->IsPending())
   {
     const auto status = m_native.pqPresentation->Reconcile();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO, "VULKAN-FRAME-DISPATCH PQ_PRESENTATION_RECONCILE status={} pendingAfter={}",
         static_cast<int>(status), m_native.pqPresentation->IsPending());
   }
@@ -3329,10 +3335,9 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     // occupied. Once its exact consumer releases that mailbox, revisit the existing transfer
     // path on the next owner pass; COMPLETE does not mean the result was published.
     const auto status = m_native.pqOutput->Reconcile();
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                               "VULKAN-FRAME-DISPATCH PQ_OUTPUT_RECONCILE status={} published={}",
-                               static_cast<int>(status),
-                               m_native.pqOutput->Publication().HasCurrent());
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-FRAME-DISPATCH PQ_OUTPUT_RECONCILE status={} published={}",
+        static_cast<int>(status), m_native.pqOutput->Publication().HasCurrent());
   }
 
   // Reconcile PQ completion before checking whether a completed GUI_ONLY publication can yield
@@ -3383,9 +3388,9 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
              : m_native.output->Publication().Retire());
     if (retiredGuiOnlyOutput)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
-      "VULKAN-VIDEO-GUI-OUTPUT-SUPERSESSION result=RETIRED "
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::OUTPUT, LOGDEBUG,
+          "VULKAN-VIDEO-GUI-OUTPUT-SUPERSESSION result=RETIRED "
           "reason=EXACT_VIDEO_COMPOSITION_INPUT_READY runtimeOwner={} runtimeGeneration={} "
           "source={}:{}:{}",
           m_ownerInstanceIdentity.value, m_generation, input.videoFrame->source.epoch,
@@ -3468,20 +3473,20 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     const auto targetGeneration = completedPqOutput
                                       ? completedPqOutput->view.handle.targetGeneration
                                       : completedSdrOutput->view.handle.targetGeneration;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
-        "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} readiness=VIDEO_OUTPUT_COMPLETE "
+        "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} "
+        "readiness=VIDEO_OUTPUT_COMPLETE "
         "outputKind={} compositionMode={} videoExpected={} videoSource={}:{}:{} "
         "outputDomain={} targetGeneration={} presentation=UNCHANGED",
         m_ownerInstanceIdentity.value, m_generation,
         completedVideoSource ? (m_frameCoordinator->LastAcceptedCompositionMode() ==
-                               VulkanCompositionMode::VIDEO_ONLY
-                           ? "VIDEO_ONLY"
-                           : "VIDEO_GUI")
-                    : "GUI_ONLY",
-        m_frameCoordinator
-            ? static_cast<int>(m_frameCoordinator->LastAcceptedCompositionMode())
-            : -1,
+                                        VulkanCompositionMode::VIDEO_ONLY
+                                    ? "VIDEO_ONLY"
+                                    : "VIDEO_GUI")
+                             : "GUI_ONLY",
+        m_frameCoordinator ? static_cast<int>(m_frameCoordinator->LastAcceptedCompositionMode())
+                           : -1,
         m_videoFrameExpected, completedVideoSource ? completedVideoSource->epoch : 0,
         completedVideoSource ? completedVideoSource->sequence : 0,
         completedVideoSource ? completedVideoSource->timelineGeneration : 0,
@@ -3494,9 +3499,9 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   if (presentation && presentation->IsPending())
   {
     const auto presentationResult = presentation->Reconcile(diagnosticOpportunityIdentity);
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRESENTATION status={} pendingAfter={}",
-              static_cast<int>(presentationResult.result), presentation->IsPending());
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRESENTATION status={} pendingAfter={}",
+        static_cast<int>(presentationResult.result), presentation->IsPending());
     if (!presentation->IsPending() && m_native.output &&
         m_native.output->Publication().Current())
     {
@@ -3538,13 +3543,13 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
   {
     if (progressFlightEnabled)
       progressFlags |= uint64_t{1} << 1;
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=RECONCILE "
-              "stateBefore={} executorState={} tokenValid={} tokenValue={}",
-              static_cast<int>(m_frameCoordinator->State()),
-              static_cast<int>(m_native.composition->Executor().State()),
-              m_native.composition->Executor().HasPendingCompletionToken(),
-              m_native.composition->Executor().PendingCompletionValue());
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=RECONCILE "
+                              "stateBefore={} executorState={} tokenValid={} tokenValue={}",
+                              static_cast<int>(m_frameCoordinator->State()),
+                              static_cast<int>(m_native.composition->Executor().State()),
+                              m_native.composition->Executor().HasPendingCompletionToken(),
+                              m_native.composition->Executor().PendingCompletionValue());
     const auto status = retiringUnpresentedCandidate || failedCoordinatorHasPendingComposition
                             ? m_frameCoordinator->ReconcileRevokedCandidate(
                                   diagnosticOpportunityIdentity)
@@ -3598,15 +3603,17 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     }
     if (status == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE)
       LogVideoGuiCompositionState(1);
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_RECONCILE status={}",
-              static_cast<int>(status));
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR result=RECONCILE "
-              "status={} stateAfter={} executorStateAfter={} tokenValidAfter={} tokenValueAfter={}",
-              static_cast<int>(status), static_cast<int>(m_frameCoordinator->State()),
-              static_cast<int>(m_native.composition->Executor().State()),
-              m_native.composition->Executor().HasPendingCompletionToken(),
-              m_native.composition->Executor().PendingCompletionValue());
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_RECONCILE status={}",
+                              static_cast<int>(status));
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR result=RECONCILE "
+        "status={} stateAfter={} executorStateAfter={} tokenValidAfter={} tokenValueAfter={}",
+        static_cast<int>(status), static_cast<int>(m_frameCoordinator->State()),
+        static_cast<int>(m_native.composition->Executor().State()),
+        m_native.composition->Executor().HasPendingCompletionToken(),
+        m_native.composition->Executor().PendingCompletionValue());
   }
 
   // The frame coordinator owns the composition lease until it reconciles the
@@ -3625,8 +3632,8 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
       m_native.pqOutput->RetireCompletedVideoOutputForDisposition(
           *m_videoPresentationOutputDisposition))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::OUTPUT, LOGDEBUG,
         "VULKAN-PQ-OUTPUT-SUPERSESSION result=RETIRED reason=RENDERMANAGER_DISPOSITION "
         "eligibilityReason={} runtimeOwner={} runtimeGeneration={} outputSource={}:{}:{} "
         "ticket={} publication={} slotGeneration={}",
@@ -3674,7 +3681,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     }
     if (!outputExecutionEligible)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-FRAME-DISPATCH PQ_OUTPUT_WAIT reason=TARGET_OR_PUBLICATION_OWNED "
           "compositionRetained=1 outputState={} publicationCurrent={}",
@@ -3686,7 +3693,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
       auto completed = m_frameCoordinator->TakeCompletedComposition();
       if (!completed)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR, "VULKAN-FRAME-DISPATCH PQ_OUTPUT_FAILED predicate=TAKE_COMPOSITION");
       }
       else
@@ -3696,7 +3703,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
             m_outputTransform, *completed);
         if (!targetBoundTransform)
         {
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGERROR,
               "VULKAN-FRAME-DISPATCH PQ_OUTPUT_FAILED predicate=TARGET_BOUND_TRANSFORM "
               "source={}:{}:{} targetGeneration={}",
@@ -3715,7 +3722,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
         }
         LogVideoGuiCompositionState(2, static_cast<int>(status),
                                    compositionSource ? &*compositionSource : nullptr);
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGINFO,
             "VULKAN-FRAME-DISPATCH PQ_OUTPUT_EXECUTE status={} outputState={} "
             "sourceRetained={}",
@@ -3764,7 +3771,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     }
     if (m_native.pqOutput && !outputExecutionEligible)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-FRAME-DISPATCH PQ_FRAME_ADMISSION blocked=1 outputState={} publicationCurrent={}",
           static_cast<int>(m_native.pqOutput->Executor().State()),
@@ -3776,7 +3783,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
              !m_native.gui->Frame().HasUnconsumedCompletedLease() &&
              !m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=STOP_DRAIN "
           "reason=ACCEPTED_WORK_EXHAUSTED state={} completedGuiLease=0 "
@@ -3785,7 +3792,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
     }
     else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=PROGRESS_ACCEPTED "
           "stateBefore={}",
@@ -3833,35 +3840,36 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(NativeFrameProgressMode mode,
                   static_cast<int>(m_native.composition->Executor().State()));
         m_guiOnlyCompositionSubmittedLogged = true;
       }
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO, "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_PROGRESS status={}",
-          static_cast<int>(status));
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_PROGRESS status={}",
+                                static_cast<int>(status));
     }
   }
   else if (m_frameCoordinator->State() ==
            VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH COORDINATOR_GATE state=COMPOSITION_FAILED "
-              "startAllowed=0 reconcileAllowed=0 reason=STATUS6_STICKY_STATE "
-              "videoGraph={} outputGraph={} videoExpected={} hasVideoFrame={}",
-              m_native.video != nullptr, m_native.output != nullptr, m_videoFrameExpected,
-              m_presentedVideoFrame.has_value());
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-FRAME-DISPATCH COORDINATOR_GATE state=COMPOSITION_FAILED "
+                              "startAllowed=0 reconcileAllowed=0 reason=STATUS6_STICKY_STATE "
+                              "videoGraph={} outputGraph={} videoExpected={} hasVideoFrame={}",
+                              m_native.video != nullptr, m_native.output != nullptr,
+                              m_videoFrameExpected, m_presentedVideoFrame.has_value());
   }
   else
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=NONE state={}",
-              static_cast<int>(m_frameCoordinator->State()));
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_COORDINATOR action=NONE state={}",
+        static_cast<int>(m_frameCoordinator->State()));
   }
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_END runtimeState={} coordinatorState={} "
-            "videoPending={} videoActive={} presentationPending={}",
-            static_cast<int>(m_state), static_cast<int>(m_frameCoordinator->State()),
-            m_native.video && m_native.video->HasPendingSubmission(),
-            m_native.video && m_native.video->ProducerTransactionMayBeActive(),
-            m_native.presentation && m_native.presentation->Coordinator().IsPending());
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_END runtimeState={} coordinatorState={} "
+      "videoPending={} videoActive={} presentationPending={}",
+      static_cast<int>(m_state), static_cast<int>(m_frameCoordinator->State()),
+      m_native.video && m_native.video->HasPendingSubmission(),
+      m_native.video && m_native.video->ProducerTransactionMayBeActive(),
+      m_native.presentation && m_native.presentation->Coordinator().IsPending());
 
   // Publication is work progression, not permission to issue WSI work. In particular,
   // RENDERER_BEGIN has not established the Wayland callback/feedback association. Leave
@@ -4192,7 +4200,7 @@ void VulkanRuntimeBundle::LogPrePresentationSdrVideoOutputBlocker(
                                                                    waylandRealization->colorSpace)
                                       : 0;
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-CANDIDATE-EXECUTION-GATE result=SKIPPED controllerCurrent=true "
       "firstFailure={} candidateOwner={} runtimeGeneration={} state={} stale={} "
@@ -4206,7 +4214,8 @@ void VulkanRuntimeBundle::LogPrePresentationSdrVideoOutputBlocker(
       "{}:{}/{}/{}/{} candidateTarget(generation,surface,drawable)={}/{}/{} "
       "key(present,valid,surface,presentation,drawable)={}/{}/{}/{}/{} "
       "surfaceOwner(present,generation)={}/{} geometry(valid,surfaceGeneration,drawable)={}/{}/{} "
-      "surfaceFacts(valid,generation)={}/{} realizations(format,colorSpace,encoding,primaries,transfer)="
+      "surfaceFacts(valid,generation)={}/{} "
+      "realizations(format,colorSpace,encoding,primaries,transfer)="
       "{},{},{},{},{} vs {},{},{},{},{} realizationPolicyGeneration(renderer,display,settings)="
       "{}/{}/{} vs {}/{}/{} realizationAdapterGeneration(surface,metadata,metadataResource,"
       "renderTarget,execution,gui,guiResource)={}/{}/{}/{}/{}/{}/{} vs {}/{}/{}/{}/{}/{}/{} "
@@ -4228,9 +4237,8 @@ void VulkanRuntimeBundle::LogPrePresentationSdrVideoOutputBlocker(
       environment ? environment->settingsGeneration : 0, static_cast<bool>(request),
       request && request->IsValid(), request ? request->generation : 0,
       request ? static_cast<int>(request->domain) : -1,
-      request ? static_cast<int>(request->participants) : -1,
-      preparation != nullptr, preparation && preparation->IsValid(),
-      preparation ? preparation->source.epoch : 0,
+      request ? static_cast<int>(request->participants) : -1, preparation != nullptr,
+      preparation && preparation->IsValid(), preparation ? preparation->source.epoch : 0,
       preparation ? preparation->source.sequence : 0,
       preparation ? preparation->source.timelineGeneration : 0,
       preparation ? preparation->intentGeneration : 0,
@@ -4239,10 +4247,10 @@ void VulkanRuntimeBundle::LogPrePresentationSdrVideoOutputBlocker(
       preparation ? preparation->presentationGeneration.value : 0,
       preparation ? preparation->presentationIdentity.surface.generation : 0,
       preparation ? preparation->presentationIdentity.drawable.value : 0,
-      prepIdentity.surface.generation, prepIdentity.drawable.value,
-      key.has_value(), key && key->IsValid(), key ? key->surface.generation : 0,
-      key ? key->presentation.value : 0, key ? key->drawable.value : 0, owner != nullptr,
-      owner ? owner->SurfaceGeneration() : 0, waylandGeometry && waylandGeometry->IsValid(),
+      prepIdentity.surface.generation, prepIdentity.drawable.value, key.has_value(),
+      key && key->IsValid(), key ? key->surface.generation : 0, key ? key->presentation.value : 0,
+      key ? key->drawable.value : 0, owner != nullptr, owner ? owner->SurfaceGeneration() : 0,
+      waylandGeometry && waylandGeometry->IsValid(),
       waylandGeometry && waylandGeometry->generation ? waylandGeometry->generation->value : 0,
       waylandGeometry && waylandGeometry->drawableGeneration
           ? waylandGeometry->drawableGeneration->value
@@ -4251,8 +4259,8 @@ void VulkanRuntimeBundle::LogPrePresentationSdrVideoOutputBlocker(
       waylandFormat, waylandColorSpace,
       waylandRealization ? static_cast<int>(waylandRealization->surfaceEncoding) : -1,
       waylandRealization ? static_cast<int>(waylandRealization->primaries) : -1,
-      waylandRealization ? static_cast<int>(waylandRealization->transfer) : -1,
-      outputFormat, outputColorSpace,
+      waylandRealization ? static_cast<int>(waylandRealization->transfer) : -1, outputFormat,
+      outputColorSpace,
       outputRealization ? static_cast<int>(outputRealization->surfaceEncoding) : -1,
       outputRealization ? static_cast<int>(outputRealization->primaries) : -1,
       outputRealization ? static_cast<int>(outputRealization->transfer) : -1,
@@ -4569,10 +4577,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     if (mode == NativeFrameProgressMode::DRAIN &&
         !m_native.pqPresentation->HasOutstandingOwnership())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "VULKAN-FRAME-DISPATCH PRESENTATION_SUPPRESSED mode=DRAIN "
-          "reason=NO_ACCEPTED_PQ_PRESENTATION_REQUEST");
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH PRESENTATION_SUPPRESSED mode=DRAIN "
+                                         "reason=NO_ACCEPTED_PQ_PRESENTATION_REQUEST");
       recordOwnerGate(4);
       return result;
     }
@@ -4622,7 +4628,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
                 target.swapchainGeneration);
       m_nativePresentationSubmittedLogged = true;
     }
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-FRAME-DISPATCH PQ_PRESENTATION_SUBMIT status={} outputPublished={} "
         "presentationPending={} targetReady={}",
@@ -4753,10 +4759,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
 
   if (mode == NativeFrameProgressMode::DRAIN)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
-        "VULKAN-FRAME-DISPATCH PRESENTATION_SUPPRESSED mode=DRAIN "
-        "reason=NO_ACCEPTED_SDR_PRESENTATION_REQUEST");
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH PRESENTATION_SUPPRESSED mode=DRAIN "
+                                       "reason=NO_ACCEPTED_SDR_PRESENTATION_REQUEST");
     recordSdrDecision(7, &*sdrPublication->Current(), false);
     return result;
   }
@@ -4839,33 +4843,31 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
         IsVideoCompositionMode(m_frameCoordinator->LastAcceptedCompositionMode()))
     {
       const auto* const swapchain = m_native.wayland->Target().Swapchain();
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                "VULKAN-NATIVE-PRESENT phase=SUBMIT presentationFeedbackId={} "
-                "outputTargetGeneration={} "
-                "outputImageGeneration={} outputPoolGeneration={} outputSlot={} "
-                "outputSlotGeneration={} outputPublicationGeneration={} "
-                "outputRealizationGeneration={} outputExtent={}x{} outputLayout={} "
-                "executionPhysicalDevice={} executionContextGeneration={} "
-                "presentationTargetGeneration={} surfaceGeneration={} drawableGeneration={} "
-                "swapchainGeneration={} swapchainVkFormat={} acquiredImageIndex={} "
-                "acquiredImageGeneration={} "
-                "commandSubmitAttempted={} commandSubmitVkResult={} queuePresentResult={} "
-                "feedbackAvailable={} result=SUBMITTED",
-                presentationFeedbackId, output.view.handle.targetGeneration,
-                output.view.handle.imageGeneration,
-                output.view.handle.poolGeneration, output.view.handle.slot,
-                output.view.handle.slotGeneration, output.outputTransformGeneration,
-                output.realizationGeneration, output.view.extent.width,
-                output.view.extent.height, static_cast<int>(output.view.layout),
-                output.view.handle.executionContext.physicalDevice.value,
-                output.view.handle.executionContext.contextGeneration,
-                targetIdentity.presentationGeneration, targetIdentity.surface.generation,
-                targetIdentity.drawable.value, targetIdentity.swapchainGeneration,
-                swapchain ? static_cast<int>(swapchain->Format())
-                          : static_cast<int>(VK_FORMAT_UNDEFINED),
-                receipt.imageIndex, receipt.imageGeneration, receipt.nativeSubmitAttempted,
-                static_cast<int>(receipt.nativeSubmitResult), presentResult,
-                presentationFeedbackId != 0);
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-NATIVE-PRESENT phase=SUBMIT presentationFeedbackId={} "
+          "outputTargetGeneration={} "
+          "outputImageGeneration={} outputPoolGeneration={} outputSlot={} "
+          "outputSlotGeneration={} outputPublicationGeneration={} "
+          "outputRealizationGeneration={} outputExtent={}x{} outputLayout={} "
+          "executionPhysicalDevice={} executionContextGeneration={} "
+          "presentationTargetGeneration={} surfaceGeneration={} drawableGeneration={} "
+          "swapchainGeneration={} swapchainVkFormat={} acquiredImageIndex={} "
+          "acquiredImageGeneration={} "
+          "commandSubmitAttempted={} commandSubmitVkResult={} queuePresentResult={} "
+          "feedbackAvailable={} result=SUBMITTED",
+          presentationFeedbackId, output.view.handle.targetGeneration,
+          output.view.handle.imageGeneration, output.view.handle.poolGeneration,
+          output.view.handle.slot, output.view.handle.slotGeneration,
+          output.outputTransformGeneration, output.realizationGeneration, output.view.extent.width,
+          output.view.extent.height, static_cast<int>(output.view.layout),
+          output.view.handle.executionContext.physicalDevice.value,
+          output.view.handle.executionContext.contextGeneration,
+          targetIdentity.presentationGeneration, targetIdentity.surface.generation,
+          targetIdentity.drawable.value, targetIdentity.swapchainGeneration,
+          swapchain ? static_cast<int>(swapchain->Format()) : static_cast<int>(VK_FORMAT_UNDEFINED),
+          receipt.imageIndex, receipt.imageGeneration, receipt.nativeSubmitAttempted,
+          static_cast<int>(receipt.nativeSubmitResult), presentResult, presentationFeedbackId != 0);
     }
     m_lastPresentedOutput = output.view.handle;
     result.presentation = VulkanNativePresentationDisposition::SUBMITTED;

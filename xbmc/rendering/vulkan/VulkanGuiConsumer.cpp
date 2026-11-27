@@ -1,9 +1,9 @@
 #include "VulkanGuiConsumer.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiTargetPool.h"
 #include "guilib/Texture.h"
 #include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -354,7 +354,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
         }
       }
       const auto alpha = static_cast<unsigned int>((item.color >> 24) & 0xff);
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-GUI-DRAW phase=ITEM_RESULT frameSequence={} targetFrameGeneration={} "
           "itemOrdinal={} "
@@ -721,19 +721,19 @@ VulkanGuiFrameStatus VulkanGuiConsumer::EndFrame() noexcept
     m_frameEnded = true;
   if (m_drawItemCount != 0 || !m_materializationComplete)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-GUI-OSD phase=CONSUMER_FRAME status={} executorState={} targetGeneration={} "
-              "sequence={} completionToken={} drawItems={} quads={} recordedItems={} "
-              "emptyNoOps={} statusRecorded={} statusIncomplete={} statusPending={} "
-              "statusUnsupported={} statusSourceUnavailable={} statusFailed={} statusContained={} "
-              "materializationComplete={} initialLayout={}",
-              static_cast<int>(status), static_cast<int>(m_frame.State()),
-              m_transaction.targetGeneration, m_transaction.sequence,
-              m_transaction.completionToken.timelineValue, m_drawItemCount, m_quadCount,
-              m_recordedItemCount, m_emptyNoOpCount, m_statusCounts[0], m_statusCounts[1],
-              m_statusCounts[2], m_statusCounts[3], m_statusCounts[4], m_statusCounts[5],
-              m_statusCounts[6], m_materializationComplete,
-              static_cast<int>(m_transaction.initialLayout));
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-GUI-OSD phase=CONSUMER_FRAME status={} executorState={} targetGeneration={} "
+        "sequence={} completionToken={} drawItems={} quads={} recordedItems={} "
+        "emptyNoOps={} statusRecorded={} statusIncomplete={} statusPending={} "
+        "statusUnsupported={} statusSourceUnavailable={} statusFailed={} statusContained={} "
+        "materializationComplete={} initialLayout={}",
+        static_cast<int>(status), static_cast<int>(m_frame.State()), m_transaction.targetGeneration,
+        m_transaction.sequence, m_transaction.completionToken.timelineValue, m_drawItemCount,
+        m_quadCount, m_recordedItemCount, m_emptyNoOpCount, m_statusCounts[0], m_statusCounts[1],
+        m_statusCounts[2], m_statusCounts[3], m_statusCounts[4], m_statusCounts[5],
+        m_statusCounts[6], m_materializationComplete,
+        static_cast<int>(m_transaction.initialLayout));
   }
   RecordGuiConsumerFrameReturn(201, static_cast<uint64_t>(status), stateBefore, m_frame.State(),
                                m_transaction.targetGeneration, m_diagnosticFrameSequence,

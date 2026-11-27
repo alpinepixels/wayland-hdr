@@ -1,8 +1,7 @@
 #include "VulkanGuiTextureResolver.h"
 
 #include "utils/FlightRecorder.h"
-#include "utils/VulkanDiagnosticControl.h"
-
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -63,12 +62,14 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
     result.status = status;
     return std::move(result);
   };
-  const auto invalidSource = [&](const char* reason) {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-GUI-DRAW phase=RESOLVER_REJECT sourceIdentity={} extent={}x{} "
-              "pixelBytes={} result=INVALID_SOURCE reason={}",
-              source.Identity(), source.Extent().width, source.Extent().height,
-              source.Pixels().size(), reason);
+  const auto invalidSource = [&](const char* reason)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-GUI-DRAW phase=RESOLVER_REJECT sourceIdentity={} extent={}x{} "
+        "pixelBytes={} result=INVALID_SOURCE reason={}",
+        source.Identity(), source.Extent().width, source.Extent().height, source.Pixels().size(),
+        reason);
     return finish(VulkanGuiTextureResolveStatus::INVALID_SOURCE);
   };
   const auto pendingDependency = [&](uint64_t sourceIdentity, Entry& entry) {

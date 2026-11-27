@@ -1,12 +1,10 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "OpenGLLibplaceboPresenter.h"
-#include "utils/VulkanDiagnosticControl.h"
-
-#include "LibplaceboGpuStageFences.h"
-#include "StandaloneVideoRenderExtent.h"
 
 #include "../PresentationCadenceTrace.h"
-#include "system_gl.h"
+#include "LibplaceboGpuStageFences.h"
+#include "StandaloneVideoRenderExtent.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -16,6 +14,8 @@
 #include <limits>
 #include <optional>
 #include <utility>
+
+#include "system_gl.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -45,7 +45,7 @@ void LogCadencePresenterNoDraw(const LibplaceboPresentationRequest& request,
 
   KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(reason);
   const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGDEBUG,
       "PLAYBACK-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
       "identity={}:{}:{} reason={}",
@@ -344,7 +344,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     if (issued)
     {
       KODI::VIDEO::CPresentationCadenceTrace::RecordVideoDraw();
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "PLAYBACK-CADENCE video-draw loop={} swap={} current={} past={} work={} "
           "identity={}:{}:{} texture={} authorization=true draw=true",
@@ -359,7 +359,7 @@ LibplaceboPresentationResult COpenGLLibplaceboPresenter::Present(
     {
       KODI::VIDEO::CPresentationCadenceTrace::RecordNoDraw(
           KODI::VIDEO::PresentationCadenceNoDrawReason::PRESENTER_DRAW_DECLINED);
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "PLAYBACK-CADENCE video-no-draw loop={} swap={} current={} past={} work={} "
           "identity={}:{}:{} reason={}",
@@ -506,10 +506,10 @@ bool COpenGLLibplaceboPresenter::EnsureDrawResources()
     return false;
   }
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-            "STANDALONE-LIBPLACEBO presenter resources created program={} vao={} "
-            "nearestSampler={} linearSampler={}",
-            m_program, m_vao, m_nearestSampler, m_linearSampler);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                            "STANDALONE-LIBPLACEBO presenter resources created program={} vao={} "
+                            "nearestSampler={} linearSampler={}",
+                            m_program, m_vao, m_nearestSampler, m_linearSampler);
   return true;
 }
 

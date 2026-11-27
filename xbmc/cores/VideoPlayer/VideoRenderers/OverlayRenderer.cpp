@@ -23,7 +23,7 @@
 #include "settings/DisplaySettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
@@ -682,8 +682,8 @@ void CRenderer::PrepareOverlays(int idx)
   m_prevHadImageSpu = hasImageSpu;
 
   // Subtitle diagnostic category: log each change in what the renderer holds for the slot.
-  if (::KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
-          ::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE))
+  if (::KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+          ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE))
   {
     static size_t s_lastElements{SIZE_MAX};
     static bool s_lastLibassImages{};
@@ -702,11 +702,12 @@ void CRenderer::PrepareOverlays(int idx)
       s_lastElements = m_buffers[idx].size();
       s_lastLibassImages = libassImages;
       s_lastImageSpu = hasImageSpu;
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG,
-                "SUBTITLE-DIAG prepare idx={} elements={} libassImages={} libassPts={:.3f} "
-                "imageSpu={} markDirty={} videoRect={}x{}",
-                idx, m_buffers[idx].size(), libassImages, libassPts / 1000000.0, hasImageSpu,
-                doMarkDirty, m_rd.Width(), m_rd.Height());
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+          "SUBTITLE-DIAG prepare idx={} elements={} libassImages={} libassPts={:.3f} "
+          "imageSpu={} markDirty={} videoRect={}x{}",
+          idx, m_buffers[idx].size(), libassImages, libassPts / 1000000.0, hasImageSpu, doMarkDirty,
+          m_rd.Width(), m_rd.Height());
     }
   }
 

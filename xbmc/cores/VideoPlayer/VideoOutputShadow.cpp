@@ -5,14 +5,14 @@
 
 #include "VideoOutputShadow.h"
 
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/log.h"
+
 #include <algorithm>
 #include <cassert>
 #include <iterator>
 #include <limits>
 #include <mutex>
-
-#include "utils/VulkanDiagnosticControl.h"
-#include "utils/log.h"
 
 namespace KODI::VIDEO
 {
@@ -1105,8 +1105,8 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::TryMarkCoordinatorReady()
       return;
     m_lastCoordinatorReadinessDiagnosticKey = key;
     m_lastCoordinatorReadinessDiagnosticKeyValid = true;
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGINFO,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::OUTPUT, LOGINFO,
         "OUTPUT-TRANSITION-OWNER-READINESS state={} missing={} status={} correlation={}:{} "
         "pendingState={} bindingRevision={} activeOwner={} participants={} "
         "coordinatorCode={}",

@@ -1,14 +1,13 @@
 #include "VulkanCompositionFrameExecutor.h"
+
+#include "ServiceBroker.h"
 #include "VulkanCompositionColor.h"
 #include "VulkanGuiNavigationTrace.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "utils/VulkanBackgroundVideoTrace.h"
-
-#include "utils/FlightRecorder.h"
-
-#include "utils/log.h"
-#include "ServiceBroker.h"
 #include "guilib/GUIWindowManager.h"
+#include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
+#include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
@@ -422,7 +421,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   }
   if (failedGate != 0)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "VULKAN-COMPOSITION execute rejected failedGate={} state={} recordingValid={} "
         "completedResult={} authoritiesPresent={} contextValid={} guiPipelinePresent={} "
@@ -434,8 +433,9 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
         HasGuiCompositionInput(input.compositionMode) && input.guiLease.IsValid(),
         HasGuiCompositionInput(input.compositionMode) && m_guiPool &&
             input.guiLease.Identity().poolGeneration == m_guiPool->PoolGeneration(),
-        input.descriptors.IsValid(input.compositionMode), m_compositionApi.beginRendering != nullptr,
-        m_compositionApi.endRendering != nullptr, static_cast<int>(input.compositionMode));
+        input.descriptors.IsValid(input.compositionMode),
+        m_compositionApi.beginRendering != nullptr, m_compositionApi.endRendering != nullptr,
+        static_cast<int>(input.compositionMode));
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::COMPOSITION, KODI::UTILS::FlightEvent::REJECT,
         failedGate, 0,
@@ -495,14 +495,14 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
                                   returned;
       reject.videoLeasePresent = true;
     }
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "VULKAN-COMPOSITION admission-reject inputs failedGate={} videoReadPredicate={} "
         "source={}:{}:{} ticket={} guiLease={} guiReturned={} videoLease={} videoReturned={}",
         failedGate, reject.videoReadPredicate, input.source.epoch, input.source.sequence,
-        input.source.timelineGeneration,
-        input.workTicket ? input.workTicket->identity.value : 0, reject.guiLeasePresent,
-        reject.guiLeaseReturned, reject.videoLeasePresent, reject.videoLeaseReturned);
+        input.source.timelineGeneration, input.workTicket ? input.workTicket->identity.value : 0,
+        reject.guiLeasePresent, reject.guiLeaseReturned, reject.videoLeasePresent,
+        reject.videoLeaseReturned);
     m_lastAdmissionReject = reject;
     return VulkanCompositionFrameStatus::INVALID_INPUT;
   }
@@ -538,7 +538,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
               m_input.fieldOutputOperation)
       {
         const auto preparedView = m_preparationVideoLease->View();
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING,
             "VULKAN-COMPOSITION preparation-read rejected source={}:{}:{} ticket={} "
             "leaseValid={} leaseTicketMatch={} viewSourceMatch={} viewTicketPresent={} "
@@ -640,7 +640,7 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
   {
     const auto gui = m_guiLease->View();
     const auto videoView = VideoReadView();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-VIDEO-GUI phase=COMPOSITION_INPUT mode=VIDEO_GUI "
         "guiPoolGeneration={} guiSlot={} guiSlotGeneration={} guiTargetGeneration={} "
@@ -749,27 +749,27 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
                                   VideoReadView().signalEnvelope, mappedGuiEnvelope,
                                   blend);
   const auto videoEnvelope = sourceEnvelope;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-SIGNAL-ENVELOPE COMPOSITION mode={} targetGeneration={} status={} "
-            "videoKnown={} videoMinimum={} videoMaximum={} videoUnit={} videoProvenance={} "
-            "videoEnvelopeGeneration={} guiKnown={} guiMinimum={} guiMaximum={} "
-            "guiUnit={} guiProvenance={} guiEnvelopeGeneration={} resultKnown={} "
-            "resultMinimum={} resultMaximum={} resultUnit={} resultProvenance={} "
-            "resultEnvelopeGeneration={}",
-            static_cast<int>(m_input.compositionMode), outputIdentity.targetGeneration,
-            static_cast<int>(envelope.status), videoEnvelope.IsKnown(),
-            videoEnvelope.minimumLinearComponent, videoEnvelope.maximumLinearComponent,
-            static_cast<int>(videoEnvelope.unit), static_cast<int>(videoEnvelope.provenance),
-            videoEnvelope.compositionGeneration, m_input.guiSignalEnvelope.IsKnown(),
-            m_input.guiSignalEnvelope.minimumLinearComponent,
-            m_input.guiSignalEnvelope.maximumLinearComponent,
-            static_cast<int>(m_input.guiSignalEnvelope.unit),
-            static_cast<int>(m_input.guiSignalEnvelope.provenance),
-            m_input.guiSignalEnvelope.compositionGeneration, envelope.envelope.IsKnown(),
-            envelope.envelope.minimumLinearComponent, envelope.envelope.maximumLinearComponent,
-            static_cast<int>(envelope.envelope.unit),
-            static_cast<int>(envelope.envelope.provenance),
-            envelope.envelope.compositionGeneration);
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-SIGNAL-ENVELOPE COMPOSITION mode={} targetGeneration={} status={} "
+      "videoKnown={} videoMinimum={} videoMaximum={} videoUnit={} videoProvenance={} "
+      "videoEnvelopeGeneration={} guiKnown={} guiMinimum={} guiMaximum={} "
+      "guiUnit={} guiProvenance={} guiEnvelopeGeneration={} resultKnown={} "
+      "resultMinimum={} resultMaximum={} resultUnit={} resultProvenance={} "
+      "resultEnvelopeGeneration={}",
+      static_cast<int>(m_input.compositionMode), outputIdentity.targetGeneration,
+      static_cast<int>(envelope.status), videoEnvelope.IsKnown(),
+      videoEnvelope.minimumLinearComponent, videoEnvelope.maximumLinearComponent,
+      static_cast<int>(videoEnvelope.unit), static_cast<int>(videoEnvelope.provenance),
+      videoEnvelope.compositionGeneration, m_input.guiSignalEnvelope.IsKnown(),
+      m_input.guiSignalEnvelope.minimumLinearComponent,
+      m_input.guiSignalEnvelope.maximumLinearComponent,
+      static_cast<int>(m_input.guiSignalEnvelope.unit),
+      static_cast<int>(m_input.guiSignalEnvelope.provenance),
+      m_input.guiSignalEnvelope.compositionGeneration, envelope.envelope.IsKnown(),
+      envelope.envelope.minimumLinearComponent, envelope.envelope.maximumLinearComponent,
+      static_cast<int>(envelope.envelope.unit), static_cast<int>(envelope.envelope.provenance),
+      envelope.envelope.compositionGeneration);
   if (envelope.status == KODI::VIDEO::LinearSignalEnvelopeStatus::INVALID_CONTRACT)
   {
     KODI::UTILS::RecordFlightEvent(
@@ -1048,19 +1048,19 @@ bool VulkanCompositionFrameExecutor::BindVideoProvider(
                          m_state == VulkanCompositionFrameStatus::COMPLETE ? "EXECUTOR_COMPLETE" :
                          m_state == VulkanCompositionFrameStatus::CONTAINED ? "EXECUTOR_CONTAINED" :
                                                                             "PENDING_NON_GUI_TRANSACTION";
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PROVIDER status=REJECTED "
-              "reason={} executorState={} compositionMode={} videoLease={} completed={}",
-              reason, static_cast<int>(m_state), static_cast<int>(m_input.compositionMode),
-              m_videoLease.has_value() || m_preparationVideoLease.has_value(),
-              m_completed.has_value());
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PROVIDER status=REJECTED "
+        "reason={} executorState={} compositionMode={} videoLease={} completed={}",
+        reason, static_cast<int>(m_state), static_cast<int>(m_input.compositionMode),
+        m_videoLease.has_value() || m_preparationVideoLease.has_value(), m_completed.has_value());
     return false;
   }
   m_videoProvider = &videoProvider;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PROVIDER status=SUCCESS "
-            "executorState={} compositionMode={}",
-            static_cast<int>(m_state), static_cast<int>(m_input.compositionMode));
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                            "VULKAN-VIDEO-PREPARE phase=EXECUTOR_BIND_PROVIDER status=SUCCESS "
+                            "executorState={} compositionMode={}",
+                            static_cast<int>(m_state), static_cast<int>(m_input.compositionMode));
   return true;
 }
 
@@ -1077,12 +1077,12 @@ bool VulkanCompositionFrameExecutor::UnbindVideoProvider(
 
 VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcept
 {
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-FRAME-DISPATCH COMPOSITION_RECONCILE_ENTER state={} tokenValid={} "
-            "tokenValue={} recording={} outputLease={} videoLease={} guiLease={}",
-            static_cast<int>(m_state), m_token.IsValid(), m_token.timelineValue,
-            m_recording.IsValid(), m_outputLease.has_value(), HasVideoReadLease(),
-            m_guiLease.has_value());
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-FRAME-DISPATCH COMPOSITION_RECONCILE_ENTER state={} tokenValid={} "
+      "tokenValue={} recording={} outputLease={} videoLease={} guiLease={}",
+      static_cast<int>(m_state), m_token.IsValid(), m_token.timelineValue, m_recording.IsValid(),
+      m_outputLease.has_value(), HasVideoReadLease(), m_guiLease.has_value());
   if (m_state == VulkanCompositionFrameStatus::COMPLETE)
     return m_state;
   if (m_state != VulkanCompositionFrameStatus::PENDING ||
@@ -1092,10 +1092,11 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Reconcile() noexcep
                : VulkanCompositionFrameStatus::INVALID_STATE;
 
   const auto command = m_commandPool->Poll(m_recording, m_executionContext);
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-FRAME-DISPATCH COMPOSITION_RECONCILE_COMMAND status={} tokenValid={} "
-            "tokenValue={}",
-            static_cast<int>(command), m_token.IsValid(), m_token.timelineValue);
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-FRAME-DISPATCH COMPOSITION_RECONCILE_COMMAND status={} tokenValid={} "
+      "tokenValue={}",
+      static_cast<int>(command), m_token.IsValid(), m_token.timelineValue);
   if (command == VulkanCommandPollStatus::PENDING)
     return m_state;
   if (command != VulkanCommandPollStatus::COMPLETE)

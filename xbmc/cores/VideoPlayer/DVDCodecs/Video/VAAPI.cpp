@@ -18,21 +18,21 @@
 #include "settings/lib/Setting.h"
 #include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
-#include <array>
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <optional>
-#include <unistd.h>
 
 #include <drm_fourcc.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <unistd.h>
 #include <va/va_drm.h>
 #include <va/va_drmcommon.h>
 
@@ -1203,12 +1203,11 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
     CVaapiDecodedPicture *pic = new CVaapiDecodedPicture();
     static_cast<ICallbackHWAccel*>(avctx->opaque)->GetPictureCommon(&(pic->DVDPic));
 
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "Q2A3-SCAN VAAPI-INGRESS pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
         "scanOrigin={} fieldOrigin={}",
-        pic->DVDPic.pts,
-        static_cast<unsigned int>(pic->DVDPic.iFlags),
+        pic->DVDPic.pts, static_cast<unsigned int>(pic->DVDPic.iFlags),
         static_cast<int>(pic->DVDPic.sourceScanState.scan),
         static_cast<int>(pic->DVDPic.sourceScanState.fieldOrder),
         static_cast<int>(pic->DVDPic.sourceScanState.scanOrigin),
@@ -1396,12 +1395,11 @@ bool CDecoder::GetPicture(AVCodecContext* avctx, VideoPicture* picture)
 
   picture->SetParams(m_presentPicture->DVDPic);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
       "Q2A3-SCAN VAAPI-EGRESS pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
       "scanOrigin={} fieldOrigin={}",
-      picture->pts,
-      static_cast<unsigned int>(picture->iFlags),
+      picture->pts, static_cast<unsigned int>(picture->iFlags),
       static_cast<int>(picture->sourceScanState.scan),
       static_cast<int>(picture->sourceScanState.fieldOrder),
       static_cast<int>(picture->sourceScanState.scanOrigin),
@@ -2722,12 +2720,11 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
   CVaapiRenderPicture *retPic;
   retPic = m_bufferPool->GetVaapi();
 
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
       "Q2A3-SCAN VAAPI-PROCESSED pts={:f} iFlags=0x{:x} sourceScan={} sourceField={} "
       "scanOrigin={} fieldOrigin={}",
-      pic.DVDPic.pts,
-      static_cast<unsigned int>(pic.DVDPic.iFlags),
+      pic.DVDPic.pts, static_cast<unsigned int>(pic.DVDPic.iFlags),
       static_cast<int>(pic.DVDPic.sourceScanState.scan),
       static_cast<int>(pic.DVDPic.sourceScanState.fieldOrder),
       static_cast<int>(pic.DVDPic.sourceScanState.scanOrigin),

@@ -15,7 +15,7 @@
 #include "DVDSubtitles/DVDSubtitleParser.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <atomic>
@@ -74,7 +74,9 @@ void CVideoPlayerSubtitle::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priori
     if (pMsgDemuxerPacket->GetPacketDrop())
     {
       if (SubtitleDiagSample(diagPacket))
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG, "SUBTITLE-DIAG packet n={} dropped=true", diagPacket);
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE,
+                                           LOGDEBUG, "SUBTITLE-DIAG packet n={} dropped=true",
+                                           diagPacket);
       return;
     }
 
@@ -84,14 +86,14 @@ void CVideoPlayerSubtitle::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priori
     {
       OverlayMessage result = m_pOverlayCodec->Decode(pPacket);
       if (SubtitleDiagSample(diagPacket))
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG,
-                  "SUBTITLE-DIAG packet n={} pts={:.3f} dts={:.3f} duration={:.3f} size={} "
-                  "result={} containerSize={}",
-                  diagPacket, pPacket ? pPacket->pts / DVD_TIME_BASE : -1.0,
-                  pPacket ? pPacket->dts / DVD_TIME_BASE : -1.0,
-                  pPacket ? pPacket->duration / DVD_TIME_BASE : -1.0,
-                  pPacket ? pPacket->iSize : -1, static_cast<int>(result),
-                  m_pOverlayContainer->GetSize());
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+            "SUBTITLE-DIAG packet n={} pts={:.3f} dts={:.3f} duration={:.3f} size={} "
+            "result={} containerSize={}",
+            diagPacket, pPacket ? pPacket->pts / DVD_TIME_BASE : -1.0,
+            pPacket ? pPacket->dts / DVD_TIME_BASE : -1.0,
+            pPacket ? pPacket->duration / DVD_TIME_BASE : -1.0, pPacket ? pPacket->iSize : -1,
+            static_cast<int>(result), m_pOverlayContainer->GetSize());
 
       if (result == OverlayMessage::OC_OVERLAY)
       {
@@ -149,9 +151,11 @@ void CVideoPlayerSubtitle::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priori
   else if( pMsg->IsType(CDVDMsg::GENERAL_FLUSH)
         || pMsg->IsType(CDVDMsg::GENERAL_RESET) )
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG, "SUBTITLE-DIAG {} containerSizeBefore={} fileParser={}",
-              pMsg->IsType(CDVDMsg::GENERAL_FLUSH) ? "FLUSH" : "RESET",
-              m_pOverlayContainer->GetSize(), m_pSubtitleFileParser != nullptr);
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+                                       "SUBTITLE-DIAG {} containerSizeBefore={} fileParser={}",
+                                       pMsg->IsType(CDVDMsg::GENERAL_FLUSH) ? "FLUSH" : "RESET",
+                                       m_pOverlayContainer->GetSize(),
+                                       m_pSubtitleFileParser != nullptr);
     m_dvdspus.Reset();
     if (m_pSubtitleFileParser)
       m_pSubtitleFileParser->Reset();
@@ -176,8 +180,9 @@ bool CVideoPlayerSubtitle::OpenStream(CDVDStreamInfo &hints, std::string &filena
   CloseStream(false);
   m_streaminfo = hints;
   g_subtitleDiagPackets = 0;
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG, "SUBTITLE-DIAG open codec={} file={}", static_cast<int>(hints.codec),
-            !filename.empty());
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+                                     "SUBTITLE-DIAG open codec={} file={}",
+                                     static_cast<int>(hints.codec), !filename.empty());
 
   // okey check if this is a filesubtitle
   if (!filename.empty() && filename != "dvd")

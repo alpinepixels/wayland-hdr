@@ -7,17 +7,17 @@
  */
 
 #include "DVDVideoCodecFFmpeg.h"
-#include "utils/VulkanDiagnosticControl.h"
 
-#include "FFmpegVideoPacketProvenance.h"
-#include "FFmpegVideoPacket.h"
 #include "DVDCodecs/DVDCodecs.h"
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDStreamInfo.h"
-#include "VideoDecodeOverride.h"
+#include "FFmpegVideoPacket.h"
+#include "FFmpegVideoPacketProvenance.h"
 #include "VaapiSettingsPolicy.h"
-#include "cores/VideoPlayer/FelVideoCapture.h"
 #include "VideoColorStateFFmpeg.h"
+#include "VideoDecodeOverride.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
+#include "utils/VideoDiagnosticControl.h"
 #ifdef HAVE_LIBPOSTPROC
 #include "DVDVideoPPFFmpeg.h"
 #endif
@@ -270,9 +270,9 @@ void LogPackedP7PacketNals(const char* branch,
 {
   if (!PackedP7PacketDiagnosticsEnabled())
     return;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG, "PLAYBACK-P7 {}-au identity={}:{} {}", branch,
-                             identity.packetSequence, identity.timelineGeneration,
-                             DescribeHevcPacketNals(packet, nalLengthSize));
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG, "PLAYBACK-P7 {}-au identity={}:{} {}", branch,
+                            identity.packetSequence, identity.timelineGeneration,
+                            DescribeHevcPacketNals(packet, nalLengthSize));
 }
 } // unnamed namespace
 
@@ -891,7 +891,7 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
     vulkanFormatListed = vulkanFormatListed || *format == AV_PIX_FMT_VULKAN;
   if (avctx->codec_id == AV_CODEC_ID_H264)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGINFO, "VULKAN-DECODE-FORMAT-OFFER codec=H264 vulkanOffered={} vulkanEligible={}",
         vulkanFormatListed, vulkanEligible);
   }
@@ -974,8 +974,8 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
           CLog::Log(LOGINFO, "VulkanDecode codec={} selected FFmpeg pixel format=AV_PIX_FMT_VULKAN",
                     avctx->codec_id);
           if (avctx->codec_id == AV_CODEC_ID_H264)
-            KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                                       "VULKAN-DECODE-FORMAT-SELECT format=AV_PIX_FMT_VULKAN");
+            KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                      "VULKAN-DECODE-FORMAT-SELECT format=AV_PIX_FMT_VULKAN");
           session.selectedFormatLogged = true;
         }
         ctx->m_processInfo.SetVideoPixelFormat("vulkan");
@@ -1321,11 +1321,10 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
             decodeOverride != StartupDecodeOverride::AUTO, hints.codec);
   if (m_diagnosticP7SoftwarePrimary)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGDEBUG,
-        "PLAYBACK-P7 software-primary-probe enabled=true codec-open=software "
-        "profile={}",
-        hints.dovi.dv_profile);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                              "PLAYBACK-P7 software-primary-probe enabled=true codec-open=software "
+                              "profile={}",
+                              hints.dovi.dv_profile);
   }
 
   const AVCodec* pCodec = nullptr;
@@ -1464,7 +1463,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
           return;
         const std::string queue = queueFamily ? std::to_string(*queueFamily) : "none";
         const std::string device = deviceIdentity ? std::to_string(deviceIdentity) : "none";
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
+        KODI_VIDEO_DIAGNOSTIC_LOGF(
             LOGINFO,
             "VULKAN-DECODE-DECODE-ELIGIBILITY codec=H264 nativeVulkanRuntime={} ffmpegHwConfig={} "
             "backendEligible={} queueFamily={} device={} sessionArmed={}",
@@ -1877,7 +1876,7 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
 
     if (admissionResult == PackedP7InputAdmissionQueue::AdmitResult::INVALID_PACKET)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "PLAYBACK-FEL packet admission identity={}:{} result=INVALID_PACKET pendingDepth={}",
           identity.packetSequence, identity.timelineGeneration, m_packedP7InputAdmissions.Size());
@@ -1887,7 +1886,7 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
     {
       // Neither branch has received this packet. The caller may retry without
       // duplicating a secondary source submission.
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGDEBUG,
           "PLAYBACK-FEL packet admission identity={}:{} primaryConsumed=false "
           "secondaryConsumed=false result=RETRY pendingDepth={}",
@@ -1896,18 +1895,18 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
     }
     if (admissionResult == PackedP7InputAdmissionQueue::AdmitResult::PRIMARY_ALREADY_CONSUMED)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGWARNING,
-          "PLAYBACK-FEL packet admission identity={}:{} primaryConsumed=true "
-          "secondaryConsumed=true result=RETRY pendingDepth={}",
-          identity.packetSequence, identity.timelineGeneration, m_packedP7InputAdmissions.Size());
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGWARNING,
+                                "PLAYBACK-FEL packet admission identity={}:{} primaryConsumed=true "
+                                "secondaryConsumed=true result=RETRY pendingDepth={}",
+                                identity.packetSequence, identity.timelineGeneration,
+                                m_packedP7InputAdmissions.Size());
       return true;
     }
 
     auto* admission = m_packedP7InputAdmissions.Find(identity);
     if (!admission)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "PLAYBACK-FEL packet admission identity={}:{} result=INTERNAL_MISSING_ADMISSION",
           identity.packetSequence, identity.timelineGeneration);
@@ -1926,13 +1925,13 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
       {
         if (pendingSecondary->identity != admission->identity)
         {
-          KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-                                     "PLAYBACK-FEL secondary ordering current={}:{} selected={}:{} "
-                                     "action=OLDER_SECONDARY_FIRST",
-                                     admission->identity.packetSequence,
-                                     admission->identity.timelineGeneration,
-                                     pendingSecondary->identity.packetSequence,
-                                     pendingSecondary->identity.timelineGeneration);
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                                    "PLAYBACK-FEL secondary ordering current={}:{} selected={}:{} "
+                                    "action=OLDER_SECONDARY_FIRST",
+                                    admission->identity.packetSequence,
+                                    admission->identity.timelineGeneration,
+                                    pendingSecondary->identity.packetSequence,
+                                    pendingSecondary->identity.timelineGeneration);
         }
 
         if (!SubmitPackedP7Secondary(*pendingSecondary) &&
@@ -1950,7 +1949,7 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
     const bool primaryPumpAdvanced = PumpPackedP7PrimaryInputAdmissions();
     if (m_primaryP7FilterFailed)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR, "PLAYBACK-P7 packet admission identity={}:{} result=PRIMARY_FILTER_FAILED",
           identity.packetSequence, identity.timelineGeneration);
       return false;
@@ -1958,7 +1957,7 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
     const bool primaryConsumed = m_packedP7InputAdmissions.IsPrimaryConsumed(identity);
     m_startedInput = true;
 
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-FEL packet admission identity={}:{} primaryConsumed={} "
         "secondaryConsumed={} primaryPumpAdvanced={} result={} pendingDepth={}",
@@ -2133,7 +2132,7 @@ CDVDVideoCodecFFmpeg::FilterPackedP7Primary(PackedP7InputAdmissionQueue::Admissi
       // The queue only ever filters its FIFO primary head. Therefore an
       // unread predecessor output is an ownership violation, not permission
       // to submit another source AU or replay this one under a new identity.
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "PLAYBACK-P7 primary filter rejected predicate=UNEXPECTED_BSF_BACKPRESSURE "
           "identity={}:{}",
@@ -2142,7 +2141,7 @@ CDVDVideoCodecFFmpeg::FilterPackedP7Primary(PackedP7InputAdmissionQueue::Admissi
     }
     if (sendResult < 0)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "PLAYBACK-P7 primary filter rejected predicate=BSF_SEND_FAILED identity={}:{} "
           "result={}",
@@ -2155,7 +2154,7 @@ CDVDVideoCodecFFmpeg::FilterPackedP7Primary(PackedP7InputAdmissionQueue::Admissi
     // the packed packet after this transition.
     admission.primaryFilterInputPacket.reset();
     admission.primaryFilterState = FilterState::FILTER_INPUT_ACCEPTED;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG, "PLAYBACK-P7 primary-filter accepted identity={}:{} mode=bl_rpu",
         admission.identity.packetSequence, admission.identity.timelineGeneration);
   }
@@ -2170,7 +2169,7 @@ CDVDVideoCodecFFmpeg::FilterPackedP7Primary(PackedP7InputAdmissionQueue::Admissi
     // dovi_split is packet-local. An accepted packed P7 packet which did not
     // yield a BL+RPU packet is ambiguous/malformed for the primary branch and
     // must never fall through to the raw hardware decoder.
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "PLAYBACK-P7 primary filter rejected predicate=MISSING_BL_RPU_OUTPUT identity={}:{}",
         admission.identity.packetSequence, admission.identity.timelineGeneration);
@@ -2178,7 +2177,7 @@ CDVDVideoCodecFFmpeg::FilterPackedP7Primary(PackedP7InputAdmissionQueue::Admissi
   }
   if (receiveResult < 0)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "PLAYBACK-P7 primary filter rejected predicate=BSF_RECEIVE_FAILED identity={}:{} "
         "result={}",
@@ -2190,7 +2189,7 @@ CDVDVideoCodecFFmpeg::FilterPackedP7Primary(PackedP7InputAdmissionQueue::Admissi
   if (!provenance || provenance->contributor != admission.identity ||
       provenance->decoderEpoch != m_pictureEpoch)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "PLAYBACK-P7 primary filter rejected predicate=PROVENANCE_MISMATCH identity={}:{}",
         admission.identity.packetSequence, admission.identity.timelineGeneration);
@@ -2241,7 +2240,7 @@ bool CDVDVideoCodecFFmpeg::PumpPackedP7PrimaryInputAdmissions()
 
     if (ret == AVERROR(EAGAIN))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGDEBUG,
           "PLAYBACK-FEL primary decoder backpressure "
           "predicate=AVCODEC_SEND_EAGAIN_RECEIVE_REQUIRED inputSequence={} timeline={} "
@@ -2258,15 +2257,15 @@ bool CDVDVideoCodecFFmpeg::PumpPackedP7PrimaryInputAdmissions()
     if (m_packedP7InputAdmissions.CommitOldestPrimary(identity) !=
         PackedP7InputAdmissionQueue::CommitPrimaryResult::COMMITTED)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR, "PLAYBACK-FEL packet admission identity={}:{} result=PRIMARY_COMMIT_REJECTED",
           identity.packetSequence, identity.timelineGeneration);
       return false;
     }
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-                               "PLAYBACK-P7 primary-au accepted identity={}:{} branch=primary "
-                               "filteredPacketAccepted=true",
-                               identity.packetSequence, identity.timelineGeneration);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                              "PLAYBACK-P7 primary-au accepted identity={}:{} branch=primary "
+                              "filteredPacketAccepted=true",
+                              identity.packetSequence, identity.timelineGeneration);
 
     ++m_iLastKeyframe;
     // Put a limit on convergence count to avoid huge memory usage on streams
@@ -2289,7 +2288,7 @@ void CDVDVideoCodecFFmpeg::LogPackedP7PendingProgress() const
   if (!pending)
     return;
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PLAYBACK-FEL pending progress primarySequence={} timeline={} "
       "exactEnhancementAvailable={} secondaryInputsSincePending={} completed=false",
@@ -2420,7 +2419,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     if (!m_primaryDrainDeferredLogged)
     {
       const auto head = m_pendingPrimaryContributors.OldestIdentity();
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGDEBUG,
           "PLAYBACK-FEL decoded primary containment "
           "predicate=DECODED_PRIMARY_FIFO_AT_CAPACITY headSequence={} headTimeline={} "
@@ -2523,9 +2522,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     if (KODI::VIDEO::DECODE::ResolveHardwareNegotiationFailure(decodeOverride) ==
         KODI::VIDEO::DECODE::HardwareNegotiationFailureAction::TERMINAL)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGERROR,
-          "VIDEO-DECODE failure=FORCED_HARDWARE_UNAVAILABLE action=TERMINAL codec={}",
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGERROR, "VIDEO-DECODE failure=FORCED_HARDWARE_UNAVAILABLE action=TERMINAL codec={}",
           m_pCodecContext ? m_pCodecContext->codec_id : AV_CODEC_ID_NONE);
       return VC_FATAL;
     }
@@ -2715,14 +2713,12 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     av_frame_unref(m_pFrame);
     av_frame_move_ref(m_pFrame, m_pDecodedFrame);
 
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "Q2A3-SCAN RAW-FFMPEG pts={} flags=0x{:x} interlaced={} topFirst={} repeatPict={}",
-        m_pFrame->best_effort_timestamp,
-        static_cast<unsigned int>(m_pFrame->flags),
+        m_pFrame->best_effort_timestamp, static_cast<unsigned int>(m_pFrame->flags),
         (m_pFrame->flags & AV_FRAME_FLAG_INTERLACED) != 0,
-        (m_pFrame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0,
-        m_pFrame->repeat_pict);
+        (m_pFrame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0, m_pFrame->repeat_pict);
 
     CDVDVideoCodec::VCReturn ret = m_pHardware->Decode(m_pCodecContext, m_pFrame);
     if (ret == VC_FLUSHED)
@@ -2837,7 +2833,7 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
             ? reinterpret_cast<const AVHWFramesContext*>(m_pFrame->hw_frames_ctx->data)
             : nullptr;
     const char* swFormat = frames ? av_get_pix_fmt_name(frames->sw_format) : nullptr;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGINFO,
         "VULKAN-DECODE-CARRIER retain={} frameFormat=AV_PIX_FMT_VULKAN hwFramesContext={} "
         "swFormat={} width={} height={} frame={}:{}:{}",
@@ -2847,10 +2843,10 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
         pVideoPicture->identity.timelineGeneration);
     if (!pVideoPicture->vulkanDecodedPicture)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-DECODE-CARRIER-FAIL frame={}:{}:{} reason={}",
-                                  pVideoPicture->identity.epoch, pVideoPicture->identity.sequence,
-                                  pVideoPicture->identity.timelineGeneration,
-                                  retainFailure ? retainFailure : "unknown_retain_failure");
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-DECODE-CARRIER-FAIL frame={}:{}:{} reason={}",
+                                 pVideoPicture->identity.epoch, pVideoPicture->identity.sequence,
+                                 pVideoPicture->identity.timelineGeneration,
+                                 retainFailure ? retainFailure : "unknown_retain_failure");
       CLog::Log(LOGERROR,
                 "VulkanDecode codec={} returned AV_PIX_FMT_VULKAN frame that could not be retained",
                 m_hints.codec);
@@ -2872,7 +2868,7 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
       if (m_vulkanDecodeSession->lastVd5SourceConfiguration != key.str())
       {
         m_vulkanDecodeSession->lastVd5SourceConfiguration = key.str();
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
+        KODI_VIDEO_DIAGNOSTIC_LOGF(
             LOGINFO,
             "VULKAN-DECODE-SOURCE layout={} pixelFormat={} planeCount={} sampleDepth={} "
             "storageDepth={} "
@@ -3046,10 +3042,10 @@ void CDVDVideoCodecFFmpeg::ConfigureSecondaryContributorMailboxCapacity() noexce
   const std::size_t mailboxCapacity = inputLead + decoderLead;
   m_secondaryContributorMailbox->SetMaximumDepth(mailboxCapacity);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-                             "PLAYBACK-FEL layered flow capacity "
-                             "codecInputLead={} secondaryDecoderLead={} mailboxCapacity={}",
-                             inputLead, decoderLead, mailboxCapacity);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                            "PLAYBACK-FEL layered flow capacity "
+                            "codecInputLead={} secondaryDecoderLead={} mailboxCapacity={}",
+                            inputLead, decoderLead, mailboxCapacity);
 }
 
 void CDVDVideoCodecFFmpeg::UpdateSecondaryContributorProduction(
@@ -3100,7 +3096,7 @@ void CDVDVideoCodecFFmpeg::LogPackedP7DecoderCapacity(
   const std::size_t hardwareDecodedLead =
       m_pHardware ? static_cast<std::size_t>(m_pHardware->GetDecodedResourceLeadBound()) : 0;
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PLAYBACK-FEL primary decoder capacity reason={} codec={} refs={} hasBFrames={} "
       "delay={} threadCount={} activeThreadType={} codecCapabilities={} "
@@ -3126,9 +3122,9 @@ void CDVDVideoCodecFFmpeg::InvalidatePackedP7InputAdmissions(
   m_primaryDrainDeferredLogged = false;
   if (invalidated != 0)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGDEBUG, "PLAYBACK-FEL packet admission invalidated pendingDepth={} reason={}",
-        invalidated, KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                              "PLAYBACK-FEL packet admission invalidated pendingDepth={} reason={}",
+                              invalidated, KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
   }
 }
 
@@ -3139,7 +3135,7 @@ void CDVDVideoCodecFFmpeg::InvalidatePendingPrimaryContributors(
   for (const SourceContributorIdentity& identity :
        m_pendingPrimaryContributors.Invalidate(activeTimelineGeneration))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG, "PLAYBACK-FEL decoded primary released sequence={} timeline={} reason={}",
         identity.packetSequence, identity.timelineGeneration,
         KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
@@ -3180,7 +3176,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
       case PendingPrimaryContributorQueue::CompleteResult::EMPTY:
         return VC_NONE;
       case PendingPrimaryContributorQueue::CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR:
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGDEBUG,
             "PLAYBACK-FEL recovery head primarySequence={} exactEnhancementAvailable=false "
             "qualification={} recoveryState={} action=WAIT",
@@ -3190,7 +3186,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
             LayeredRecoveryStateName(recoveryState));
         return VC_BUFFER;
       case PendingPrimaryContributorQueue::CompleteResult::SECONDARY_RECOVERY_UNAVAILABLE:
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING,
             "PLAYBACK-FEL recovery head primarySequence={} exactEnhancementAvailable=false "
             "qualification={} recoveryState={} "
@@ -3199,11 +3195,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
             LayeredRecoveryQualificationName(recoveryFact ? recoveryFact->qualification
                                                           : LayeredRecoveryQualification::UNKNOWN),
             LayeredRecoveryStateName(recoveryState));
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-                                   "PLAYBACK-FEL decoded primary released sequence={} timeline={} "
-                                   "reason=SECONDARY_RECOVERY_UNAVAILABLE",
-                                   head ? head->packetSequence : 0,
-                                   head ? head->timelineGeneration : 0);
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                                  "PLAYBACK-FEL decoded primary released sequence={} timeline={} "
+                                  "reason=SECONDARY_RECOVERY_UNAVAILABLE",
+                                  head ? head->packetSequence : 0,
+                                  head ? head->timelineGeneration : 0);
         if (m_secondaryContributorDecoder && head && headEpoch)
           m_secondaryContributorDecoder->ForgetLayeredRecoveryFact(*head, *headEpoch);
         // Retiring an explicitly non-recoverable prefix preserves FIFO order:
@@ -3212,7 +3208,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
       case PendingPrimaryContributorQueue::CompleteResult::STALE_PRIMARY_DISCARDED:
         if (m_secondaryContributorDecoder && head && headEpoch)
           m_secondaryContributorDecoder->ForgetLayeredRecoveryFact(*head, *headEpoch);
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING, "PLAYBACK-FEL primary pending invalidated reason=STALE_PENDING_PRIMARY");
         return VC_BUFFER;
       case PendingPrimaryContributorQueue::CompleteResult::COMPLETED:
@@ -3228,7 +3224,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
   }
 
   const auto& enhancement = picture->enhancementContributor;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PLAYBACK-FEL decoded primary released sequence={} timeline={} "
       "reason=EXACT_ASSOCIATED enhancementSequence={} decoderEpoch={} fifoDepth={}",
@@ -3260,7 +3256,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
     auto enhancement = TakeSecondaryContributor(picture->sourceContributorIdentity);
     const bool exactAssociation = enhancement &&
                                   enhancement->GetIdentity() == picture->sourceContributorIdentity;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-FEL association readiness stage=codec-output primarySequence={} "
         "primaryTimeline={} "
@@ -3280,7 +3276,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
           std::make_shared<SecondaryVideoContributorFrame>(std::move(*enhancement));
       if (!m_secondaryContributorAssociationLogged)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGDEBUG,
             "PLAYBACK-RUNTIME milestone=FIRST_ENHANCEMENT_ASSOCIATED "
             "source=packed-profile-7 primarySequence={} enhancementSequence={} "
@@ -3311,7 +3307,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
   const auto retained = m_pendingPrimaryContributors.Retain(*picture, requiresExactEnhancement);
   if (retained != PendingPrimaryContributorQueue::RetainResult::RETAINED)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR, "PLAYBACK-FEL primary pending rejected primarySequence={} timeline={} result={}",
         picture->sourceContributorIdentity.packetSequence,
         picture->sourceContributorIdentity.timelineGeneration, static_cast<int>(retained));
@@ -3320,7 +3316,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
   }
 
   const auto head = m_pendingPrimaryContributors.OldestIdentity();
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PLAYBACK-FEL decoded primary retained sequence={} timeline={} fifoDepth={} "
       "headSequence={}",
@@ -3379,7 +3375,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   if (!sourceColorState.IsStructurallyValid())
   {
     if (m_pFrame->format == AV_PIX_FMT_VULKAN)
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGINFO,
           "VULKAN-DECODE-SOURCE status=invalid reason=source_color_state_structural_validation "
           "layoutValid={} pixelFormat={} planeCount={} sampleDepth={} storageDepth={} "
@@ -3428,7 +3424,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   if (m_diagnosticP7SoftwarePrimary)
   {
     const char* pixelFormat = av_get_pix_fmt_name(sourceColorState.layout.pixelFormat);
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-P7 software-primary-decoded identity={}:{} pixfmt={} width={} height={} "
         "planes={} sampleDepth={} storageBits={} bitShift={} strides=[{},{},{}] hardware=false",
@@ -3444,7 +3440,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   {
     const bool exactAssociation =
         m_secondaryContributorMailbox && m_secondaryContributorMailbox->HasExact(contributor);
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-FEL association readiness stage=codec-picture primarySequence={} "
         "primaryTimeline={} "
@@ -3740,11 +3736,11 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
       const bool fieldPicture = (m_pFrame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
       if (fieldPicture)
         pVideoPicture->iRepeatPicture = -0.5;
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGDEBUG,
-                                 "VIDEOTIMING duplicate decoder timestamp pts={:.3f} "
-                                 "fieldPicture={} action={}",
-                                 pVideoPicture->pts, fieldPicture,
-                                 fieldPicture ? "SECOND_FIELD_HALF_FRAME" : "PREDICT_NEXT_FRAME");
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                                "VIDEOTIMING duplicate decoder timestamp pts={:.3f} "
+                                "fieldPicture={} action={}",
+                                pVideoPicture->pts, fieldPicture,
+                                fieldPicture ? "SECOND_FIELD_HALF_FRAME" : "PREDICT_NEXT_FRAME");
       pVideoPicture->pts = DVD_NOPTS_VALUE;
       pVideoPicture->dts = DVD_NOPTS_VALUE;
     }

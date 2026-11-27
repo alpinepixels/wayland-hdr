@@ -7,20 +7,19 @@
  */
 
 #include "WinSystemWaylandEGLContext.h"
-#include "utils/FlightRecorder.h"
-#include "utils/VulkanDiagnosticControl.h"
-
-#include <algorithm>
-#include <limits>
 
 #include "Connection.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationCadenceTrace.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 
+#include <algorithm>
+#include <limits>
 #include <vector>
 
 #include <EGL/eglext.h>
@@ -581,7 +580,7 @@ void CWinSystemWaylandEGLContext::CompleteQualifiedVideoOutputActivation(
 
   m_outputPresentationAdmission.store(OutputPresentationAdmission::VIDEO_AND_GUI,
                                       std::memory_order_release);
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "PLAYBACK-RUNTIME milestone=OUTPUT_CONTRACT_ACTIVATED state=VIDEO_AND_GUI "
       "identity={}:{}:{} handle={} encoding={} mode={} mailbox={} qualification={} "
@@ -959,7 +958,7 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
         {
           const auto cadence = KODI::VIDEO::CPresentationCadenceTrace::Snapshot();
           const bool videoBlocked = IsVideoOutputPresentationBlocked();
-          KODI_VULKAN_DIAGNOSTIC_LOGF(
+          KODI_VIDEO_DIAGNOSTIC_LOGF(
               LOGDEBUG,
               "PLAYBACK-CADENCE pre-swap swap={} loop={} videoDraws={} lastVideoDrawSwap={} "
               "current={}:{} currentState={} past={}:{} pastState={} renderingVideo={} "
@@ -976,7 +975,7 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
           if (KODI::VIDEO::CPresentationCadenceTrace::IsZeroVideoDrawSwap(cadence,
                                                                             videoBlocked))
           {
-            KODI_VULKAN_DIAGNOSTIC_LOGF(
+            KODI_VIDEO_DIAGNOSTIC_LOGF(
                 LOGDEBUG,
                 "PLAYBACK-CADENCE ZERO-VIDEO-DRAW-SWAP swap={} loop={} current={}:{} "
                 "currentState={} past={}:{} pastState={} reason={}",

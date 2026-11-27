@@ -21,17 +21,17 @@
 #include "settings/SettingsComponent.h"
 #include "utils/FlightRecorder.h"
 #include "utils/MathUtils.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
 #include <bit>
 #include <chrono>
+#include <cstdint>
 #include <iomanip>
 #include <iterator>
 #include <memory>
-#include <cstdint>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -879,7 +879,7 @@ bool CVideoPlayerVideo::StartNewDecoderGeneration(DecoderGenerationReason reason
       break;
   }
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "DECODERGEN transition oldTimeline={} newTimeline={} oldEpoch={} newEpoch={} reason={} "
       "lastFramePolicy={}",
@@ -1411,8 +1411,8 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource,
     }
 
     // Subtitle diagnostic category: log each change in what this frame hands to the renderer.
-    if (::KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
-            ::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE))
+    if (::KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+            ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE))
     {
       static bool s_lastRenderSubs{};
       static size_t s_lastContainer{SIZE_MAX};
@@ -1427,22 +1427,22 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource,
         s_lastMatched = overlays.size();
         s_lastSync = static_cast<int>(m_syncState);
         const auto& first = pVecOverlays->empty() ? nullptr : pVecOverlays->front();
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG,
-                  "SUBTITLE-DIAG process pts={:.3f} renderSubs={} sync={} delay={:.3f} "
-                  "container={} matched={} firstType={} firstForced={} firstStart={:.3f} "
-                  "firstStop={:.3f} handle={}",
-                  pts / DVD_TIME_BASE, m_bRenderSubs, static_cast<int>(m_syncState),
-                  m_iSubtitleDelay / DVD_TIME_BASE, containerSize, overlays.size(),
-                  first ? (first->IsOverlayType(DVDOVERLAY_TYPE_GROUP)   ? 5
-                           : first->IsOverlayType(DVDOVERLAY_TYPE_SSA)   ? 4
-                           : first->IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ? 3
-                           : first->IsOverlayType(DVDOVERLAY_TYPE_TEXT)  ? 2
-                           : first->IsOverlayType(DVDOVERLAY_TYPE_SPU)   ? 1
-                                                                         : 0)
-                        : -1, first ? first->bForced : false,
-                  first ? first->iPTSStartTime / DVD_TIME_BASE : -1.0,
-                  first ? first->iPTSStopTime / DVD_TIME_BASE : -1.0,
-                  reservation.handle.index);
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+            "SUBTITLE-DIAG process pts={:.3f} renderSubs={} sync={} delay={:.3f} "
+            "container={} matched={} firstType={} firstForced={} firstStart={:.3f} "
+            "firstStop={:.3f} handle={}",
+            pts / DVD_TIME_BASE, m_bRenderSubs, static_cast<int>(m_syncState),
+            m_iSubtitleDelay / DVD_TIME_BASE, containerSize, overlays.size(),
+            first ? (first->IsOverlayType(DVDOVERLAY_TYPE_GROUP)   ? 5
+                     : first->IsOverlayType(DVDOVERLAY_TYPE_SSA)   ? 4
+                     : first->IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ? 3
+                     : first->IsOverlayType(DVDOVERLAY_TYPE_TEXT)  ? 2
+                     : first->IsOverlayType(DVDOVERLAY_TYPE_SPU)   ? 1
+                                                                   : 0)
+                  : -1,
+            first ? first->bForced : false, first ? first->iPTSStartTime / DVD_TIME_BASE : -1.0,
+            first ? first->iPTSStopTime / DVD_TIME_BASE : -1.0, reservation.handle.index);
       }
     }
   }
@@ -1453,7 +1453,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   auto outputAdmission = m_outputAdmission.TryAdmit();
   if (!outputAdmission)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-CODEC-LOOP output-result=OUTPUT_DROPPED waitReason=OUTPUT_ADMISSION_CLOSED "
         "primarySequence={} timeline={} paused={} syncState={}",
@@ -1469,7 +1469,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
 
   if (IsStaleRecoveryPicture(forceNextPicture, m_recoveryBoundaryPts, pPicture->pts))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO, "VIDEORECOVERY reject stale frame pts={} boundary={} epoch={} sequence={}",
         pPicture->pts, m_recoveryBoundaryPts, pPicture->identity.epoch,
         pPicture->identity.sequence);
@@ -1504,7 +1504,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   if (!m_renderManager.Configure(*pPicture, static_cast<float>(config_framerate), orientation,
                                  renderReferences))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-CODEC-LOOP output-result=OUTPUT_ABORT waitReason=RENDER_MANAGER_CONFIGURE_FAILED "
         "primarySequence={} timeline={} paused={} syncState={} renderReferences={}",
@@ -1685,7 +1685,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
         submission.result == CRenderManager::PictureSubmissionResult::RUNTIME_TRANSITION_PENDING;
     const bool retryableSubmission = capacityRetry || graphOperationBusy ||
                                      runtimePreparationRetry || runtimeTransitionRetry;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         retryableSubmission ? LOGDEBUG : LOGWARNING,
         "SUBMISSION-DIAG caller result={} resources=free:{}/reservations:{}/retiring:{} "
         "backendCapacity:{}/producerBlock:{}/admission:{}",

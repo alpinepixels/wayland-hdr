@@ -4,9 +4,9 @@
  */
 
 #include "LibplaceboRenderCore.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <cstdint>
@@ -150,7 +150,7 @@ void CLibplaceboRenderCore::PreparePeakDetectionStateLocked(
 
   if (PeakDetectionDiagnosticsEnabled() && color != nullptr)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-COLOR-PEAK render work={} identity={}:{}:{} source={} processing={} "
         "peakMode={} peakQualified={} peakParamsPresent={} dynamicMetadata={} doviReshape={} "
@@ -196,7 +196,7 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
     const bool enhancement = request.sourceFrame && request.sourceFrame->enhancement_layer != nullptr;
     if (dovi || enhancement)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL render-core rejected predicate=EXECUTION_REQUEST_STRUCTURAL_VALIDITY "
           "work={} authorityValid={} sourcePresent={} targetPresent={} paramsPresent={} "
@@ -259,7 +259,7 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   if (!authority.importedResources.empty() && request.sourceFrame != nullptr &&
       authority.importedResources.front()->importer == LibplaceboFrameImporterKind::VULKAN_FRAME)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGINFO,
         "VULKAN-DECODE-SOURCE-FRAME importer=VULKAN_FRAME mappedFrame=true acquire={} release={} "
         "planeCount={}",

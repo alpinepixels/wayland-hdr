@@ -1,8 +1,8 @@
 #include "VulkanSdrOutputExecutor.h"
-#include "VulkanGuiNavigationTrace.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "utils/FlightRecorder.h"
 
+#include "VulkanGuiNavigationTrace.h"
+#include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <atomic>
@@ -176,7 +176,7 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
            snapshot.executionContextGeneration,
            static_cast<uint64_t>(VulkanSdrOutputExecutorStatus::INVALID_INPUT), 0});
     }
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-SDR-OUTPUT EXECUTE_ADMISSION result=INVALID_INPUT(4) state={} stateReady={} "
         "outputLeaseAvailable={} noCompletedOutput={} authoritiesPresent={} "
@@ -195,21 +195,19 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
         "realizationGeneration={} waitCount=0 signalCount=0",
         static_cast<int>(m_state), stateReady, outputLeaseAvailable, noCompletedOutput,
         authoritiesPresent, executionContextValid, sourceLeaseValid, pendingReadValid,
-        sourceOwnershipMatches, sourceViewValid,
-        sourceViewContextMatch, sourceLayoutValid, sourceExtentMatch, sourceEnvelopeKnown,
-        sourceEnvelopeGenerationMatch, transformValid, transformSourceMatches, transformModeValid,
-        transformEncodingValid,
-        transformDepthValid, bt1886ParametersValid, outputTransformGenerationValid,
-        realizationGenerationValid,
+        sourceOwnershipMatches, sourceViewValid, sourceViewContextMatch, sourceLayoutValid,
+        sourceExtentMatch, sourceEnvelopeKnown, sourceEnvelopeGenerationMatch, transformValid,
+        transformSourceMatches, transformModeValid, transformEncodingValid, transformDepthValid,
+        bt1886ParametersValid, outputTransformGenerationValid, realizationGenerationValid,
         descriptorValid, sourceAuthorityMatch, outputAuthorityMatch, pipelineMatch,
         request.sourceView.identity.targetGeneration, request.sourceView.identity.imageGeneration,
         request.sourceView.extent.width, request.sourceView.extent.height,
         m_outputPool ? m_outputPool->Extent().width : 0,
         m_outputPool ? m_outputPool->Extent().height : 0,
         static_cast<int>(request.sourceView.layout), static_cast<int>(request.sourceView.format),
-        static_cast<int>(request.transform.inputMode), static_cast<int>(request.transform.surfaceEncoding),
-        request.transform.channelDepth, request.outputTransformGeneration,
-        request.realizationGeneration);
+        static_cast<int>(request.transform.inputMode),
+        static_cast<int>(request.transform.surfaceEncoding), request.transform.channelDepth,
+        request.outputTransformGeneration, request.realizationGeneration);
     if (KODI::UTILS::FlightRecorderIsEnabled())
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::SDR_OUTPUT_LIFECYCLE,
@@ -246,35 +244,33 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
                                                         std::memory_order_relaxed);
   if (previousRealizationGeneration != m_request.realizationGeneration)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-SDR-REALIZATION-DIAG realizationGeneration={} sourceTargetGeneration={} "
-              "sourceImageGeneration={} sourceFormat={} sourceLayout={} sourceExtent={}x{} "
-              "compositionTransfer=LINEAR outputPoolGeneration={} outputSlot={} "
-              "outputSlotGeneration={} outputTargetGeneration={} outputImageGeneration={} "
-              "outputExtent={}x{} outputVkFormat={} outputEncoding={} outputTransfer={} "
-              "outputPrimaries={} outputRange={} outputDepth={} "
-              "clamp=MAX_LINEAR_ZERO_then_LEGAL_CODE_RANGE scale=BT1886_DELINEARIZE "
-              "bt1886Black={} bt1886White={} bt1886A={} bt1886B={} "
-              "referenceWhiteNits={} "
-              "dither=ORDERED_2x2_PHASE outputPipeline={} shader=vulkan_sdr_output.frag "
-              "swapchainFormat=reported_at_native_presentation_boundary",
-              m_request.realizationGeneration,
-              m_request.sourceView.identity.targetGeneration,
-              m_request.sourceView.identity.imageGeneration,
-              static_cast<int>(m_request.sourceView.format),
-              static_cast<int>(m_request.sourceView.layout),
-              m_request.sourceView.extent.width, m_request.sourceView.extent.height,
-              output.handle.poolGeneration, output.handle.slot,
-              output.handle.slotGeneration, output.handle.targetGeneration,
-              output.handle.imageGeneration, output.extent.width, output.extent.height,
-              static_cast<int>(output.format), static_cast<int>(m_request.transform.encoding),
-              static_cast<int>(m_request.transform.transfer),
-              static_cast<int>(m_request.transform.primaries),
-              static_cast<int>(m_request.transform.range), m_request.transform.channelDepth,
-              bt1886Parameters->normalizedBlack, bt1886Parameters->normalizedWhite,
-              bt1886Parameters->a, bt1886Parameters->b,
-              m_request.transform.sdrReferenceWhiteNits,
-              reinterpret_cast<uintptr_t>(m_pipeline));
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-SDR-REALIZATION-DIAG realizationGeneration={} sourceTargetGeneration={} "
+        "sourceImageGeneration={} sourceFormat={} sourceLayout={} sourceExtent={}x{} "
+        "compositionTransfer=LINEAR outputPoolGeneration={} outputSlot={} "
+        "outputSlotGeneration={} outputTargetGeneration={} outputImageGeneration={} "
+        "outputExtent={}x{} outputVkFormat={} outputEncoding={} outputTransfer={} "
+        "outputPrimaries={} outputRange={} outputDepth={} "
+        "clamp=MAX_LINEAR_ZERO_then_LEGAL_CODE_RANGE scale=BT1886_DELINEARIZE "
+        "bt1886Black={} bt1886White={} bt1886A={} bt1886B={} "
+        "referenceWhiteNits={} "
+        "dither=ORDERED_2x2_PHASE outputPipeline={} shader=vulkan_sdr_output.frag "
+        "swapchainFormat=reported_at_native_presentation_boundary",
+        m_request.realizationGeneration, m_request.sourceView.identity.targetGeneration,
+        m_request.sourceView.identity.imageGeneration,
+        static_cast<int>(m_request.sourceView.format),
+        static_cast<int>(m_request.sourceView.layout), m_request.sourceView.extent.width,
+        m_request.sourceView.extent.height, output.handle.poolGeneration, output.handle.slot,
+        output.handle.slotGeneration, output.handle.targetGeneration, output.handle.imageGeneration,
+        output.extent.width, output.extent.height, static_cast<int>(output.format),
+        static_cast<int>(m_request.transform.encoding),
+        static_cast<int>(m_request.transform.transfer),
+        static_cast<int>(m_request.transform.primaries),
+        static_cast<int>(m_request.transform.range), m_request.transform.channelDepth,
+        bt1886Parameters->normalizedBlack, bt1886Parameters->normalizedWhite, bt1886Parameters->a,
+        bt1886Parameters->b, m_request.transform.sdrReferenceWhiteNits,
+        reinterpret_cast<uintptr_t>(m_pipeline));
   }
   const bool sourceReadBarrier = pendingReadValid
       ? m_request.pendingSourceRead.RecordLayoutBarrier(
@@ -579,7 +575,7 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Reconcile(
       outputPoll != VulkanOutputTargetPoolStatus::COMPLETE || !committedSource ||
       !committedOutput)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-SDR-OUTPUT reconcile=TERMINAL reason=EXACT_DEPENDENCY_REJECTED "
         "command={} dependentRead={} sourcePoll={} sourceState={} sourceComplete={} "
@@ -601,13 +597,12 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Reconcile(
     const auto target = m_request.pendingSourceRead.Identity();
     if (!m_request.pendingSourceRead.ReleaseCompleted())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "VULKAN-SDR-OUTPUT reconcile=TERMINAL reason=DEPENDENT_READ_RELEASE_REJECTED "
           "token={} source={}:{}:{}:{} sourceState={}",
-          m_token.timelineValue, target.poolGeneration, target.slot,
-          target.slotGeneration, target.targetGeneration,
-          static_cast<int>(m_sourcePool->State(target.slot)));
+          m_token.timelineValue, target.poolGeneration, target.slot, target.slotGeneration,
+          target.targetGeneration, static_cast<int>(m_sourcePool->State(target.slot)));
       ContainIssued();
       emit(m_state, command);
       return m_state;

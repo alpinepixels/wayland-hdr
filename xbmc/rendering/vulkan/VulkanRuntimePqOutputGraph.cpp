@@ -1,6 +1,7 @@
 #include "VulkanRuntimePqOutputGraph.h"
-#include "utils/VulkanDiagnosticControl.h"
+
 #include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <array>
@@ -517,7 +518,7 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
   if (rejection)
   {
     m_lastPendingCompositionRejection = rejection;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-PQ-PENDING-INPUT result=REJECTED reason={} source={}:{}:{} ticket={} "
         "runtimeGeneration={} ticketRuntimeGeneration={} executionContext={} "
@@ -529,8 +530,7 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
         source.videoSourceIdentity ? source.videoSourceIdentity->sequence : 0,
         source.videoSourceIdentity ? source.videoSourceIdentity->timelineGeneration : 0,
         source.workTicket ? source.workTicket->identity.value : 0, m_runtimeGeneration,
-        source.workTicket ? source.workTicket->runtimeGeneration : 0,
-        m_identity.contextGeneration,
+        source.workTicket ? source.workTicket->runtimeGeneration : 0, m_identity.contextGeneration,
         source.workTicket ? source.workTicket->executionContextGeneration : 0,
         source.view.identity.poolGeneration, source.view.identity.slot,
         source.view.identity.slotGeneration, source.view.identity.targetGeneration,
@@ -539,10 +539,9 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
         static_cast<int>(source.view.layout), static_cast<int>(transform.inputLayout),
         static_cast<int>(transform.inputMode), static_cast<int>(transform.surfaceEncoding),
         static_cast<int>(transform.transfer), static_cast<int>(transform.primaries),
-        static_cast<int>(transform.encoding), transform.channelDepth,
-        outputTransformGeneration, m_executor ? static_cast<int>(m_executor->State()) : -1,
-        m_executor && m_executor->HasOutputLease(),
-        m_executor && m_executor->HasCompletedResult(),
+        static_cast<int>(transform.encoding), transform.channelDepth, outputTransformGeneration,
+        m_executor ? static_cast<int>(m_executor->State()) : -1,
+        m_executor && m_executor->HasOutputLease(), m_executor && m_executor->HasCompletedResult(),
         m_targets && m_targets->HasFreeTarget(), source.IsValid());
     RecordAdmissionObservation(source.videoSourceIdentity, source.workTicket, 1,
                                static_cast<uint16_t>(VulkanRuntimePqOutputProgressStatus::INVALID_INPUT),
@@ -554,7 +553,7 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
   if (!descriptor)
   {
     m_lastPendingCompositionRejection = "DESCRIPTOR_UNAVAILABLE";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-PQ-PENDING-INPUT result=REJECTED reason=DESCRIPTOR_UNAVAILABLE "
         "source={}:{}:{} ticket={} target={}:{}:{}:{}",
@@ -572,7 +571,7 @@ VulkanRuntimePqOutputProgressStatus VulkanRuntimePqOutputGraph::ExecutePendingCo
   if (!source.lease.ReserveDependentRead(source.producerDependency, readLease))
   {
     m_lastPendingCompositionRejection = "SOURCE_READ_LEASE_UNAVAILABLE";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-PQ-PENDING-INPUT result=REJECTED reason=SOURCE_READ_LEASE_UNAVAILABLE "
         "source={}:{}:{} ticket={} target={}:{}:{}:{} producerCompletion={} "
@@ -695,7 +694,7 @@ VulkanRuntimePqOutputGraph::ExecutePendingGuiOnlyComposition(
     m_lastPendingCompositionRejection = !exactGuiOnlyProducer ? "GUI_ONLY_PRODUCER_MISMATCH"
                                        : !exactPqTransform ? "PQ_TRANSFORM_MISMATCH"
                                                            : "PQ_CAPACITY_UNAVAILABLE";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-PQ-PENDING-GUI result=REJECTED reason={} videoIdentityPresent={} "
         "ticketPresent={} producerToken={} dependencyToken={} target={}:{}:{}:{} "

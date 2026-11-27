@@ -1,20 +1,17 @@
 #include "CRenderSystemVulkan.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "VulkanGuiFrameBridge.h"
-
 #include "cores/VideoPlayer/VideoRenderers/OverlayRendererVulkan.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
-
 #include "guilib/GUIFontTTFVulkan.h"
 #include "guilib/GUITextureVulkan.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/log.h"
 
 #include <algorithm>
 #include <cassert>
 #include <limits>
 #include <utility>
-
-#include "utils/log.h"
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -251,10 +248,11 @@ bool CRenderSystemVulkan::BeginRender()
   RecordGuiSuppressionTransition(m_guiFrameSuppressed);
   const bool baseReady = m_bRenderCreated && m_bundle && !m_state.frameOpen;
   const bool bundleFrame = baseReady && m_bundle->BeginFrame();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-FRAME-DISPATCH VULKAN_BEGIN_RENDER created={} bundle={} frameOpen={} "
-             "bundleBegin={}",
-             m_bRenderCreated, m_bundle != nullptr, m_state.frameOpen, bundleFrame);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-FRAME-DISPATCH VULKAN_BEGIN_RENDER created={} bundle={} frameOpen={} "
+      "bundleBegin={}",
+      m_bRenderCreated, m_bundle != nullptr, m_state.frameOpen, bundleFrame);
   if (!bundleFrame)
     return false;
   if (!m_guiFrameSuppressed && !m_guiAdmissionDeferred && m_guiBridge)
@@ -262,8 +260,8 @@ bool CRenderSystemVulkan::BeginRender()
     const auto guiStatus = m_guiBridge->BeginFrame();
     if (m_guiBridge->ConsumeFullReconstructionRequest())
       m_guiReconstructionRequested.store(true, std::memory_order_release);
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH VULKAN_GUI_BEGIN status={}",
-               static_cast<int>(guiStatus));
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH VULKAN_GUI_BEGIN status={}",
+                               static_cast<int>(guiStatus));
     if (guiStatus != VulkanGuiFrameStatus::SUCCESS || !FlushPendingGuiClear())
     {
       if (guiStatus == VulkanGuiFrameStatus::SUCCESS)

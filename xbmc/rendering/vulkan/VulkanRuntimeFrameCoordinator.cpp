@@ -1,9 +1,9 @@
 #include "VulkanRuntimeFrameCoordinator.h"
+
 #include "VulkanCompositionColor.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
-
-#include "utils/VulkanDiagnosticControl.h"
 #include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -64,16 +64,15 @@ void LogOutputFinalizeFailure(const char* predicate,
       output && outputLeaseHandle.IsValid()
           ? static_cast<int>(output->Targets().State(outputLeaseHandle.slot))
           : -1;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
-      "VULKAN-FRAME-DISPATCH OUTPUT_FINALIZE predicate={} result={} "
-      "targetGeneration={} publicationGeneration={} compositionLeaseValid={} "
-      "outputLeaseValid={} outputLeaseState={} outputExecutorState={} "
-      "coordinatorState={}",
-      predicate, result, targetGeneration, publicationGeneration, compositionLeaseValid,
-      outputLeaseValid, outputLeaseState,
-      output ? static_cast<int>(output->Executor().State()) : -1,
-      static_cast<int>(coordinatorState));
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                            "VULKAN-FRAME-DISPATCH OUTPUT_FINALIZE predicate={} result={} "
+                            "targetGeneration={} publicationGeneration={} compositionLeaseValid={} "
+                            "outputLeaseValid={} outputLeaseState={} outputExecutorState={} "
+                            "coordinatorState={}",
+                            predicate, result, targetGeneration, publicationGeneration,
+                            compositionLeaseValid, outputLeaseValid, outputLeaseState,
+                            output ? static_cast<int>(output->Executor().State()) : -1,
+                            static_cast<int>(coordinatorState));
 }
 
 } // namespace
@@ -241,8 +240,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
     rejection = "LIVE_SNAPSHOT_STALE";
   if (rejection)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-VIDEO-PREPARATION phase=ADMISSION result=REJECTED reason={} source={}:{}:{} "
         "ticket={}",
         rejection, snapshot.workTicket.source.epoch, snapshot.workTicket.source.sequence,
@@ -253,11 +252,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
   const auto scheduler = renderManager.GetVideoPresentationInfo();
   if (!scheduler.valid || !scheduler.current || scheduler.identity == snapshot.workTicket.source)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-VIDEO-PREPARATION phase=ADMISSION result=REJECTED reason={} "
-                 "source={}:{}:{} current={}:{}:{}",
-        !scheduler.valid ? "SCHEDULER_INVALID"
+        "source={}:{}:{} current={}:{}:{}",
+        !scheduler.valid     ? "SCHEDULER_INVALID"
         : !scheduler.current ? "NO_CURRENT_SOURCE"
                              : "SOURCE_ALREADY_CURRENT",
         snapshot.workTicket.source.epoch, snapshot.workTicket.source.sequence,
@@ -301,15 +300,14 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
     resourceRejection = "COMPOSITION_TARGET_EXTENT_MISMATCH";
   if (resourceRejection)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-VIDEO-PREPARATION phase=ADMISSION result=REJECTED reason={} "
-                 "source={}:{}:{} ticket={} viewTarget={} viewImage={} geometryTarget={} "
-                 "geometryImage={}",
-        resourceRejection, snapshot.workTicket.source.epoch,
-        snapshot.workTicket.source.sequence, snapshot.workTicket.source.timelineGeneration,
-        snapshot.workTicket.identity.value, videoViewForAdmission.targetGeneration,
-        videoViewForAdmission.imageGeneration,
+        "source={}:{}:{} ticket={} viewTarget={} viewImage={} geometryTarget={} "
+        "geometryImage={}",
+        resourceRejection, snapshot.workTicket.source.epoch, snapshot.workTicket.source.sequence,
+        snapshot.workTicket.source.timelineGeneration, snapshot.workTicket.identity.value,
+        videoViewForAdmission.targetGeneration, videoViewForAdmission.imageGeneration,
         input.videoFrame->geometry->compositionResourceIdentity.targetGeneration,
         input.videoFrame->geometry->compositionResourceIdentity.imageGeneration);
     return VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
@@ -330,8 +328,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
     guiRejection = "GUI_CONTENT_GENERATION_MISSING";
   if (guiRejection)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-VIDEO-PREPARATION phase=ADMISSION result=REJECTED reason={} "
         "source={}:{}:{} ticket={} guiSlot={} guiPool={} guiTarget={} guiContent={} "
         "guiLayout={} guiViewValid={}",
@@ -387,8 +385,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
   m_preparationDescriptor = std::move(descriptor);
   m_preparedVideoGui.emplace(PreparedVideoGuiTransaction{
       snapshot, input, guiContent, std::nullopt});
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-VIDEO-PREPARATION phase=VIDEO_GUI_SUBMITTED source={}:{}:{} ticket={} "
       "current={}:{}:{} guiPool={} guiSlot={} guiContentGeneration={} "
       "currentCoordinatorState={} currentPublicationUntouched=true nativePermit=false",
@@ -474,11 +472,11 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparationImpl(
         return VulkanRuntimeFrameCoordinatorStatus::PENDING;
     }
     m_preparedVideoGui.reset();
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-VIDEO-PREPARATION phase=CANCELLED result=RETIRED reason={} "
         "source={}:{}:{} ticket={} gpuWorkTerminal=true",
-        videoDetach ? "VIDEO_GRAPH_DETACH_AUTHORITY_REVOKED"
+        videoDetach                                     ? "VIDEO_GRAPH_DETACH_AUTHORITY_REVOKED"
         : guiRuntimeStillExact && guiSnapshotStillExact ? "LIVE_TICKET_REVOKED_OR_SNAPSHOT_STALE"
                                                         : "GUI_SNAPSHOT_AUTHORITY_INVALID",
         source.epoch, source.sequence, source.timelineGeneration, ticket);
@@ -610,8 +608,8 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
     // A lease that cannot be released yet keeps the prepared composition and its old behaviour.
     if (prepared.completed->lease.ReleaseCompleted() == VulkanCompositionTargetPoolStatus::ACQUIRED)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
           "VULKAN-VIDEO-PREPARATION phase=CANCELLED result=RETIRED reason=GUI_CONTENT_SUPERSEDED "
           "source={}:{}:{} ticket={} preparedGuiContentGeneration={} "
           "currentGuiContentGeneration={}",
@@ -643,14 +641,13 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
   m_lastVideoGuiTransaction = adoptedTransaction;
   m_lastAcceptedCompositionMode = VulkanCompositionMode::VIDEO_GUI;
   m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE;
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-VIDEO-PREPARATION phase=ADOPTED source={}:{}:{} ticket={} "
       "targetGeneration={} guiContentGeneration={} currentPublicationExact=true "
       "nativePermit=false",
-      adoptedSource.epoch, adoptedSource.sequence, adoptedSource.timelineGeneration,
-      adoptedTicket, m_compositionTarget->view.identity.targetGeneration,
-      adoptedGuiContentGeneration);
+      adoptedSource.epoch, adoptedSource.sequence, adoptedSource.timelineGeneration, adoptedTicket,
+      m_compositionTarget->view.identity.targetGeneration, adoptedGuiContentGeneration);
   return true;
 }
 
@@ -808,13 +805,12 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
 {
   auto compositionMode = input.compositionMode;
   auto effectiveInput = input;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_START mode={} videoGraph={} outputGraph={} "
       "pqOutputGraph={} guiState={}",
       static_cast<int>(compositionMode), m_video != nullptr, m_output != nullptr,
-      m_pqOutput != nullptr,
-      m_gui ? static_cast<int>(m_gui->Frame().State()) : -1);
+      m_pqOutput != nullptr, m_gui ? static_cast<int>(m_gui->Frame().State()) : -1);
   if (!m_gui || !m_composition)
     return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
 
@@ -942,8 +938,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
 
     if (decision != m_lastCompositionDecision)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::COMPOSITION, LOGINFO,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::COMPOSITION, LOGINFO,
           "VULKAN-VIDEO-COMPOSITION DECISION participantExpected={} requestedMode={} "
           "effectiveMode={} exactPublicationUsable={} reason={} source={}:{}:{} "
           "guiPoolState={} guiContentCurrent={} executionGeneration={} next={}",
@@ -1011,7 +1007,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
        !effectiveInput.videoFrame->workTicket->IsValid() ||
        effectiveInput.videoFrame->workTicket->source != effectiveInput.videoFrame->source))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "VULKAN-FRAME-COORDINATOR VIDEO_GUI_ADMISSION result=DEFERRED "
         "reason=EXACT_WORK_TICKET_UNAVAILABLE source={}:{}:{} ticketPresent={} ticketValid={} "
@@ -1031,7 +1027,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
   // executor or target lease has been acquired and the coordinator remains COMPLETE.
   if (m_output && input.realizationGeneration == 0)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-FRAME-DISPATCH SDR_OUTPUT_WAIT reason=REALIZATION_NOT_COMMITTED "
         "coordinatorState={} compositionMode={} sourceEnvelope=NOT_YET_COMPOSED",
@@ -1064,8 +1060,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     guiLease = m_gui->Frame().AcquireCurrentLease();
     if (!guiLease)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                                 "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_GUI status=unavailable");
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_GUI status=unavailable");
       return VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
     }
     if (!guiLease->IsValid())
@@ -1107,32 +1103,31 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
         effectiveInput.realizationGeneration == previous.realizationGeneration;
     if (sameTransaction)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
           "VULKAN-FRAME-DISPATCH VIDEO_GUI_DUPLICATE_SUPPRESSED source={}:{}:{} ticket={} "
           "guiPool={} guiSlot={} guiSlotGeneration={} guiTargetGeneration={} "
           "guiContentGeneration={} "
           "outputTransformGeneration={} realizationGeneration={}",
           frame.source.epoch, frame.source.sequence, frame.source.timelineGeneration,
           frame.workTicket ? frame.workTicket->identity.value : 0,
-          guiContentIdentity.poolGeneration,
-          guiContentIdentity.slot, guiContentIdentity.slotGeneration,
-          guiContentIdentity.targetGeneration, guiContentGeneration,
-          effectiveInput.outputTransformGeneration,
+          guiContentIdentity.poolGeneration, guiContentIdentity.slot,
+          guiContentIdentity.slotGeneration, guiContentIdentity.targetGeneration,
+          guiContentGeneration, effectiveInput.outputTransformGeneration,
           effectiveInput.realizationGeneration);
       const auto released = guiLease
                                 ? m_gui->Targets().ReleaseUnconsumed(*guiLease)
                                 : VulkanGuiTargetPoolStatus::ACQUIRED;
       if (released != VulkanGuiTargetPoolStatus::ACQUIRED)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR,
             "VULKAN-FRAME-DISPATCH VIDEO_GUI_DUPLICATE_SUPPRESSED result=LEASE_RELEASE_FAILED "
             "poolStatus={} pool={} slot={} slotGeneration={} targetGeneration={} "
             "contentGeneration={}",
-            static_cast<int>(released), guiContentIdentity.poolGeneration,
-            guiContentIdentity.slot, guiContentIdentity.slotGeneration,
-            guiContentIdentity.targetGeneration, guiContentGeneration);
+            static_cast<int>(released), guiContentIdentity.poolGeneration, guiContentIdentity.slot,
+            guiContentIdentity.slotGeneration, guiContentIdentity.targetGeneration,
+            guiContentGeneration);
         return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
       }
       return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
@@ -1169,12 +1164,12 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                                     : VulkanGuiTargetPoolStatus::ACQUIRED;
         if (guiRelease != VulkanGuiTargetPoolStatus::ACQUIRED)
         {
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGERROR,
               "VULKAN-FRAME-DISPATCH VIDEO_GUI_READ result=BUSY guiLeaseRelease=FAILED "
               "poolStatus={} source={}:{}:{}",
-              static_cast<int>(guiRelease), current->key.source.epoch,
-              current->key.source.sequence, current->key.source.timelineGeneration);
+              static_cast<int>(guiRelease), current->key.source.epoch, current->key.source.sequence,
+              current->key.source.timelineGeneration);
           return VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
         }
         // No composition state or video read identity has been transferred or published. Keep
@@ -1222,19 +1217,16 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
        guiLayout, compositionMode});
   if (!m_compositionDescriptor)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_STATUS6 predicate=COMPOSITION_DESCRIPTOR "
         "mode={} coordinatorState={} guiImageView={} guiLayout={} videoImageView={} "
         "videoLayout={} videoGraph={} outputGraph={} pendingWork=0",
         static_cast<int>(compositionMode), static_cast<int>(m_state),
         guiImageView != VK_NULL_HANDLE, static_cast<int>(guiLayout),
-        IsVideoCompositionMode(compositionMode)
-            ? videoView.imageView != VK_NULL_HANDLE
-            : false,
-        IsVideoCompositionMode(compositionMode)
-            ? static_cast<int>(videoView.layout)
-            : static_cast<int>(VK_IMAGE_LAYOUT_UNDEFINED),
+        IsVideoCompositionMode(compositionMode) ? videoView.imageView != VK_NULL_HANDLE : false,
+        IsVideoCompositionMode(compositionMode) ? static_cast<int>(videoView.layout)
+                                                : static_cast<int>(VK_IMAGE_LAYOUT_UNDEFINED),
         m_video != nullptr, m_output != nullptr);
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   }
@@ -1296,11 +1288,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                                   : 0});
   }
   const auto compositionResult = m_composition->Executor().Execute(std::move(compositionInput));
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH COMPOSITION_EXECUTE status={}",
-                             static_cast<int>(compositionResult));
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH COMPOSITION_EXECUTE status={}",
+                            static_cast<int>(compositionResult));
   if (compositionResult != VulkanCompositionFrameStatus::SUCCESS)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-FRAME-DISPATCH FRAME_COORDINATOR_STATUS6 predicate=COMPOSITION_EXECUTE "
         "compositionStatus={} mode={} coordinatorState={} pendingWork={}",
@@ -1328,7 +1320,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     {
       m_compositionDescriptor.reset();
       m_input = inputBeforeAdmission;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-FRAME-DISPATCH COMPOSITION_ADMISSION_WITHDRAWN failedGate={} "
           "videoReadPredicate={} mode={} source={}:{}:{} coordinatorState={} next=NEXT_EXACT_"
@@ -1356,7 +1348,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     auto pending = m_composition->Executor().TakePendingVideoGui();
     if (!pending || !pending->IsValid())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "VULKAN-FRAME-COORDINATOR VIDEO_GUI_CHAIN result=FAILED reason={} "
           "source={}:{}:{} ticket={} coordinatorState={} compositionState={} "
@@ -1369,8 +1361,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
               ? input.videoFrame->workTicket->identity.value
               : 0,
           static_cast<int>(m_state), static_cast<int>(m_composition->Executor().State()),
-          m_pqOutput != nullptr,
-          m_pqOutput && m_pqOutput->CanAcceptComposition(), pending && pending->IsValid(),
+          m_pqOutput != nullptr, m_pqOutput && m_pqOutput->CanAcceptComposition(),
+          pending && pending->IsValid(),
           pending ? pending->producerDependency.Token().timelineValue : 0);
       m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
       return m_state;
@@ -1384,20 +1376,20 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
           input.outputTransform, *m_pendingCompositionTarget);
       if (!targetBoundTransform)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
-            LOGERROR,
-            "VULKAN-FRAME-COORDINATOR VIDEO_GUI_CHAIN result=FAILED "
-            "reason=PQ_TRANSFORM_BINDING_REJECTED source={}:{}:{} ticket={} "
-            "compositionTargetGeneration={} outputPolicyTargetGeneration={} "
-            "contextMatch={} targetValid={} outputTransformGeneration={}",
-            input.videoFrame->source.epoch, input.videoFrame->source.sequence,
-            input.videoFrame->source.timelineGeneration,
-            input.videoFrame->workTicket->identity.value,
-            m_pendingCompositionTarget->view.identity.targetGeneration,
-            input.outputTransform.inputTarget.targetGeneration,
-            input.outputTransform.inputExecutionContext ==
-                m_pendingCompositionTarget->executionContext,
-            m_pendingCompositionTarget->IsValid(), input.outputTransformGeneration);
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGERROR,
+                                  "VULKAN-FRAME-COORDINATOR VIDEO_GUI_CHAIN result=FAILED "
+                                  "reason=PQ_TRANSFORM_BINDING_REJECTED source={}:{}:{} ticket={} "
+                                  "compositionTargetGeneration={} outputPolicyTargetGeneration={} "
+                                  "contextMatch={} targetValid={} outputTransformGeneration={}",
+                                  input.videoFrame->source.epoch, input.videoFrame->source.sequence,
+                                  input.videoFrame->source.timelineGeneration,
+                                  input.videoFrame->workTicket->identity.value,
+                                  m_pendingCompositionTarget->view.identity.targetGeneration,
+                                  input.outputTransform.inputTarget.targetGeneration,
+                                  input.outputTransform.inputExecutionContext ==
+                                      m_pendingCompositionTarget->executionContext,
+                                  m_pendingCompositionTarget->IsValid(),
+                                  input.outputTransformGeneration);
         m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
         return m_state;
       }
@@ -1406,7 +1398,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
           input.outputTransformGeneration);
       if (pqStatus != VulkanRuntimePqOutputProgressStatus::SUBMITTED)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR,
             "VULKAN-FRAME-COORDINATOR VIDEO_GUI_CHAIN result=FAILED "
             "reason=PQ_PENDING_COMPOSITION_NOT_SUBMITTED pqStatus={} "
@@ -1418,8 +1410,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
             input.videoFrame->workTicket->identity.value, static_cast<int>(m_state),
             static_cast<int>(m_composition->Executor().State()),
             static_cast<int>(m_pqOutput->Executor().State()),
-            m_pqOutput->Executor().HasOutputLease(),
-            m_pqOutput->Publication().HasCurrent(), m_pendingCompositionTarget->IsValid(),
+            m_pqOutput->Executor().HasOutputLease(), m_pqOutput->Publication().HasCurrent(),
+            m_pendingCompositionTarget->IsValid(),
             m_pendingCompositionTarget->producerDependency.Token().timelineValue,
             input.outputTransformGeneration);
         m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
@@ -1435,9 +1427,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     auto pending = m_composition->Executor().TakePendingGuiOnly();
     if (!pending || !pending->IsValid())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGERROR,
-          "VULKAN-SDR-PENDING-COMPOSITION result=REJECTED reason={} mode=GUI_ONLY",
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGERROR, "VULKAN-SDR-PENDING-COMPOSITION result=REJECTED reason={} mode=GUI_ONLY",
           pending ? "PENDING_TARGET_INVALID" : "PENDING_TARGET_UNAVAILABLE");
       return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
     }
@@ -1453,10 +1444,9 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     auto pending = m_composition->Executor().TakePendingGuiOnly();
     if (!pending || !pending->IsValid())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGERROR,
-          "VULKAN-PQ-PENDING-GUI result=REJECTED reason={} mode=GUI_ONLY",
-          pending ? "PENDING_TARGET_INVALID" : "PENDING_TARGET_UNAVAILABLE");
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGERROR,
+                                "VULKAN-PQ-PENDING-GUI result=REJECTED reason={} mode=GUI_ONLY",
+                                pending ? "PENDING_TARGET_INVALID" : "PENDING_TARGET_UNAVAILABLE");
       return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
     }
     m_pendingCompositionTarget.emplace(std::move(*pending));
@@ -1840,19 +1830,19 @@ bool VulkanRuntimeFrameCoordinator::CanCancelFirstCandidateGuiOnlySdrForSupersed
                          lifecycleQuiescent && outputExact && readersDrained;
   if (!canCancel)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGDEBUG,
         "VULKAN-FIRST-CANDIDATE-SDR-SUPERSESSION result=BLOCKED runtimeValid={} targetValid={} "
         "handleValid={} bindingPresent={} bindingConsistent={} bindingMatches={} "
         "cancellationRequested={} coordinatorState={} pendingSdr={} pendingComposition={} "
         "heldOutput={} publicationPresent={} publicationValid={} publicationVideo={} "
         "handleMatches={} readers={} requestedOwner={} requestedRuntime={} "
         "requestedTargetGeneration={}",
-        runtimeValid, targetValid, handleValid, bindingPresent, bindingConsistent,
-        bindingMatches, m_firstCandidateSdrCancellationRequested,
-        static_cast<int>(m_state), m_pendingSdrSubmitted, m_pendingCompositionTarget.has_value(),
-        m_heldFirstCandidateSdr.has_value(), publication.has_value(),
-        publication && publication->IsValid(), publication && publication->videoSourceIdentity,
+        runtimeValid, targetValid, handleValid, bindingPresent, bindingConsistent, bindingMatches,
+        m_firstCandidateSdrCancellationRequested, static_cast<int>(m_state), m_pendingSdrSubmitted,
+        m_pendingCompositionTarget.has_value(), m_heldFirstCandidateSdr.has_value(),
+        publication.has_value(), publication && publication->IsValid(),
+        publication && publication->videoSourceIdentity,
         publication && publication->view.handle == outputHandle,
         m_firstCandidateSdrPublication.ReaderCount(), runtime.owner.value,
         runtime.runtimeGeneration, targetGeneration);
@@ -1938,8 +1928,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
     m_pendingCompositionTarget.emplace(std::move(pending));
     m_pendingPqSubmitted = false;
     m_state = VulkanRuntimeFrameCoordinatorStatus::PENDING;
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-VIDEO-PREPARATION phase=ADOPTED_COMPOSITION_TO_PQ source={}:{}:{} ticket={} "
         "targetGeneration={} producerCompletion={} exactDependency=true compositionReused=true",
         m_input.videoFrame->source.epoch, m_input.videoFrame->source.sequence,
@@ -1954,7 +1944,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
                              ? "RETURN_EXISTING_STATE"
                          : m_compositionTarget && m_outputDescriptor ? "RECONCILE_OUTPUT"
                                                                      : "RECONCILE_COMPOSITION";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-FRAME-COORDINATOR phase=RECONCILE_DISPATCH source={}:{}:{} mode={} "
         "coordinatorState={} compositionState={} compositionResultAvailable={} "
@@ -1979,7 +1969,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
   {
     if (IsVideoCompositionMode(m_input.compositionMode))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-FRAME-COORDINATOR OUTPUT_TRANSITION phase=RECONCILE_GUARD "
           "coordinatorState={} compositionState={} compositionTargetRetained={} "
@@ -2144,7 +2134,7 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui(
            {invocation, diagnosticOpportunityIdentity, 8, 0, 0,
             m_pendingCompositionTarget->producerDependency.Token().timelineValue,
             0, 0, 0, 0, 0, 0});
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "VULKAN-FRAME-COORDINATOR VIDEO_GUI_CHAIN result=FAILED "
           "reason=PQ_TRANSFORM_BINDING_REJECTED source={}:{}:{} ticket={} "
@@ -2361,7 +2351,7 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
       !m_composition || m_input.compositionMode != VulkanCompositionMode::GUI_ONLY ||
       m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "VULKAN-SDR-PENDING-COMPOSITION result=REJECTED reason=HANDOFF_STATE_INVALID "
         "coordinatorState={} pendingTargetPresent={} pendingTargetValid={} outputGraph={} "
@@ -2408,7 +2398,7 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
            static_cast<uint64_t>(publication != nullptr),
            publication ? publication->view.handle.slot : UINT64_MAX,
            publication ? publication->view.handle.slotGeneration : 0});
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-SDR-PENDING-COMPOSITION result=WAITING reason=NO_TARGET_AVAILABLE "
         "coordinatorState={} pendingCompositionTarget={}:{}:{}:{} producerToken={} "
@@ -2428,7 +2418,7 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
                                                                        source);
   if (!boundTransform)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-SDR-PENDING-COMPOSITION result=REJECTED "
         "reason=OUTPUT_TRANSFORM_BINDING_REJECTED producerToken={} target={}:{}:{}:{}",
@@ -2444,7 +2434,7 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
       source.lease.ReserveDependentRead(source.producerDependency, readLease);
   if (!readReserved)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-SDR-PENDING-COMPOSITION result=REJECTED reason={} target={}:{}:{}:{} "
         "producerToken={} descriptorAvailable={}",
@@ -2476,7 +2466,7 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
                                                          diagnosticOpportunityIdentity);
   if (outputStatus != VulkanSdrOutputExecutorStatus::SUCCESS)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-SDR-PENDING-COMPOSITION result=REJECTED reason=SDR_EXECUTOR status={} "
         "producerToken={} target={}:{}:{}:{}",
@@ -2501,7 +2491,7 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
          static_cast<uint64_t>(m_composition->Executor().State()),
          static_cast<uint64_t>(m_output->Targets().TargetCount()),
          static_cast<uint64_t>(m_pendingSdrSubmitted)});
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "VULKAN-SDR-PENDING-COMPOSITION result=SUBMITTED mode=GUI_ONLY "
       "producerToken={} dependentRead=true timelineWaitStage=FRAGMENT_SHADER "
@@ -2509,8 +2499,8 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
       source.producerCompletion.timelineValue, m_output->Executor().CompletionToken().timelineValue,
       source.view.identity.poolGeneration, source.view.identity.slot,
       source.view.identity.slotGeneration, source.view.identity.targetGeneration,
-      m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE
-          ? "HOST_COMPLETE" : "PENDING");
+      m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE ? "HOST_COMPLETE"
+                                                                                  : "PENDING");
   return VulkanRuntimeFrameCoordinatorStatus::PENDING;
 }
 
@@ -2537,7 +2527,7 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingGuiOnlySdr(
   if (compositionStatus != VulkanCompositionFrameStatus::PENDING &&
       compositionStatus != VulkanCompositionFrameStatus::COMPLETE)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-SDR-PENDING-GUI reconcile=FAILED reason=COMPOSITION_RECONCILE_TERMINAL "
         "coordinatorState={} compositionStatus={} compositionState={} "
@@ -2555,13 +2545,11 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingGuiOnlySdr(
         m_pendingCompositionTarget->producerCompletion.timelineValue,
         m_pendingCompositionTarget->producerDependency.Token().timelineValue,
         static_cast<int>(m_output->Executor().State()),
-        m_output->Executor().CompletionToken().timelineValue,
-        m_output->Executor().HasOutputLease(),
+        m_output->Executor().CompletionToken().timelineValue, m_output->Executor().HasOutputLease(),
         m_output->Publication().Current().has_value(), m_pendingSdrSubmitted,
         m_pendingCompositionTarget->view.identity.targetGeneration,
         m_pendingCompositionTarget->executionContext.contextGeneration,
-        m_input.outputTransformGeneration,
-        diagnosticOpportunityIdentity);
+        m_input.outputTransformGeneration, diagnosticOpportunityIdentity);
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   }
 
@@ -2692,8 +2680,8 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingGuiOnlySdr(
        m_composition->ExecutionContext().contextGeneration, 0, 0, 0, 0, 0});
   if (!m_composition->Executor().RearmForNextFrame())
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-SDR-PENDING-COMPOSITION result=RETIRED producerToken={} dependentReadReleased=true "
       "outputPublished=true target={}:{}:{}:{}",
       m_pendingCompositionTarget->producerCompletion.timelineValue,
@@ -2736,7 +2724,7 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlyPq(
       diagnosticOpportunityIdentity);
   if (result != VulkanRuntimePqOutputProgressStatus::SUBMITTED)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-PQ-PENDING-GUI result=REJECTED reason=PQ_EXECUTOR status={} detail={} "
         "producerToken={} target={}:{}:{}:{}",
@@ -2759,14 +2747,14 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlyPq(
          m_pqOutput->Executor().CompletionToken().timelineValue,
          m_pqOutput->Executor().CommandRecordingInstance(),
          static_cast<uint64_t>(m_composition->Executor().State()), 1, 0});
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-PQ-PENDING-GUI result=SUBMITTED producerToken={} outputToken={} "
       "dependentRead=true timelineWaitStage=FRAGMENT_SHADER hostProducerState={}",
       source.producerCompletion.timelineValue,
       m_pqOutput->Executor().CompletionToken().timelineValue,
-      m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE
-          ? "HOST_COMPLETE" : "PENDING");
+      m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE ? "HOST_COMPLETE"
+                                                                                  : "PENDING");
   return VulkanRuntimeFrameCoordinatorStatus::PENDING;
 }
 
@@ -2835,7 +2823,7 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingGuiOnlyPq(
     return m_state;
   if (outputStatus != VulkanRuntimePqOutputProgressStatus::COMPLETE)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-PQ-PENDING-GUI reconcile=FAILED reason=PQ_OUTPUT_RECONCILE_TERMINAL "
         "coordinatorState={} outputStatus={} compositionStatus={} "
@@ -2844,13 +2832,11 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingGuiOnlyPq(
         "producerDependency={} targetGeneration={} executionContextGeneration={} "
         "outputTransformGeneration={} opportunity={}",
         static_cast<int>(m_state), static_cast<int>(outputStatus),
-        static_cast<int>(compositionStatus),
-        static_cast<int>(m_composition->Executor().State()),
+        static_cast<int>(compositionStatus), static_cast<int>(m_composition->Executor().State()),
         m_composition->Executor().PendingCompletionValue(),
         static_cast<int>(m_pqOutput->Executor().State()),
         m_pqOutput->Executor().CompletionToken().timelineValue,
-        m_pqOutput->Executor().HasOutputLease(),
-        m_pqOutput->Publication().HasCurrent(),
+        m_pqOutput->Executor().HasOutputLease(), m_pqOutput->Publication().HasCurrent(),
         m_pendingCompositionTarget->view.identity.poolGeneration,
         m_pendingCompositionTarget->view.identity.slot,
         m_pendingCompositionTarget->view.identity.slotGeneration,
@@ -2859,8 +2845,7 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingGuiOnlyPq(
         m_pendingCompositionTarget->producerDependency.Token().timelineValue,
         m_pendingCompositionTarget->view.identity.targetGeneration,
         m_pendingCompositionTarget->executionContext.contextGeneration,
-        m_input.outputTransformGeneration,
-        diagnosticOpportunityIdentity);
+        m_input.outputTransformGeneration, diagnosticOpportunityIdentity);
     return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   }
   if (compositionStatus != VulkanCompositionFrameStatus::COMPLETE)
@@ -2897,12 +2882,12 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingGuiOnlyPq(
   m_pendingGuiOnlyPqSubmitted = false;
   m_compositionDescriptor.reset();
   m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
-      "VULKAN-PQ-PENDING-GUI result=RETIRED producerToken={} outputToken={} "
-      "dependentReadReleased=true published=true target={}:{}:{}:{}",
-      producerToken, published->completion.timelineValue, target.poolGeneration,
-      target.slot, target.slotGeneration, target.targetGeneration);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                            "VULKAN-PQ-PENDING-GUI result=RETIRED producerToken={} outputToken={} "
+                            "dependentReadReleased=true published=true target={}:{}:{}:{}",
+                            producerToken, published->completion.timelineValue,
+                            target.poolGeneration, target.slot, target.slotGeneration,
+                            target.targetGeneration);
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::GUI_ONLY_PQ_HANDOFF,
@@ -3015,10 +3000,10 @@ VulkanRuntimeVideoGraphAttachResult VulkanRuntimeFrameCoordinator::AttachVideoGr
   m_pendingVideo = &video;
   m_pendingVideoExecutionContext = video.ExecutionContext();
   m_pendingVideoRuntimeGeneration = runtimeGeneration;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                             "VULKAN-VIDEO-ATTACH state=PENDING reason=COORDINATOR_TRANSACTION "
-                             "runtimeOwned=1 executionGeneration={}",
-                             m_pendingVideoExecutionContext.contextGeneration);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                            "VULKAN-VIDEO-ATTACH state=PENDING reason=COORDINATOR_TRANSACTION "
+                            "runtimeOwned=1 executionGeneration={}",
+                            m_pendingVideoExecutionContext.contextGeneration);
   return {VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION,
           "COORDINATOR_TRANSACTION_IN_FLIGHT"};
 }
@@ -3053,9 +3038,9 @@ bool VulkanRuntimeFrameCoordinator::ActivatePendingVideoGraph() noexcept
       m_pendingVideo = nullptr;
       m_pendingVideoExecutionContext = {};
       m_pendingVideoRuntimeGeneration = 0;
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                                 "VULKAN-VIDEO-ATTACH state=CANCELLED reason=RUNTIME_QUIESCING "
-                                 "activation=NOT_PUBLISHED");
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                "VULKAN-VIDEO-ATTACH state=CANCELLED reason=RUNTIME_QUIESCING "
+                                "activation=NOT_PUBLISHED");
       return true;
     }
     return false;
@@ -3074,7 +3059,7 @@ bool VulkanRuntimeFrameCoordinator::ActivatePendingVideoGraph() noexcept
     m_pendingVideo = nullptr;
     m_pendingVideoExecutionContext = {};
     m_pendingVideoRuntimeGeneration = 0;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING, "VULKAN-VIDEO-ATTACH state=CANCELLED reason=STALE_EXECUTION_IDENTITY");
     return true;
   }
@@ -3109,10 +3094,10 @@ bool VulkanRuntimeFrameCoordinator::ActivatePendingVideoGraph() noexcept
   m_pendingVideoExecutionContext = {};
   m_pendingVideoRuntimeGeneration = 0;
   m_pendingVideoRuntimeGeneration = 0;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                             "VULKAN-VIDEO-ATTACH state=ACTIVE activation=TRANSACTION_REARM "
-                             "executionGeneration={}",
-                             video->ExecutionContext().contextGeneration);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                            "VULKAN-VIDEO-ATTACH state=ACTIVE activation=TRANSACTION_REARM "
+                            "executionGeneration={}",
+                            video->ExecutionContext().contextGeneration);
   return true;
 }
 
@@ -3166,7 +3151,7 @@ bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGra
   {
     if (m_lastVideoDetachBlocker != blocker)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-VIDEO-DETACH state=WAITING blocker={} coordinatorState={} videoOwned={} "
           "pendingVideo={} compositionTarget={} pendingCompositionTarget={} "
@@ -3283,7 +3268,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevo
     // Keep the coordinator failure latched. The owner is quiescing, and turning this failed
     // transaction into COMPLETE would make the drain path eligible to admit the same unconsumed
     // source again on its next pass.
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-FAILED-COMPOSITION-DRAIN result=RETIRED reason=NO_DOWNSTREAM_SUBMISSION "
         "coordinatorState={} source={}:{}:{} ticket={} target={}:{}:{}:{} completion={}",
@@ -3335,8 +3320,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComp
   if (videoGui)
   {
     const auto& target = m_compositionTarget->view;
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-FRAME-COORDINATOR OUTPUT_TRANSITION phase=COMPOSITION_COMPLETE "
         "sourceEpoch={} sourceSequence={} sourceTimelineGeneration={} "
         "coordinatorState={} compositionState={} compositionReconcileStatus={} "
@@ -3397,8 +3382,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileComp
   const auto outputResult = m_output->Executor().Execute(std::move(request));
   if (videoGui)
   {
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-FRAME-COORDINATOR OUTPUT_TRANSITION phase=OUTPUT_EXECUTE "
         "sourceEpoch={} sourceSequence={} sourceTimelineGeneration={} "
         "compositionTargetGeneration={} result={} outputExecutorState={} "
@@ -3471,8 +3456,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
   const auto status = m_output->Executor().Reconcile(diagnosticOpportunityIdentity);
   if (IsVideoCompositionMode(outputInput.compositionMode))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-FRAME-COORDINATOR OUTPUT_TRANSITION phase=OUTPUT_RECONCILE "
         "sourceEpoch={} sourceSequence={} sourceTimelineGeneration={} "
         "result={} outputExecutorState={} outputLeaseValid={} completedAvailable={} "
@@ -3616,7 +3601,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
   }
   if (IsVideoCompositionMode(outputInput.compositionMode))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-OUTPUT-PUBLICATION sourceEpoch={} sourceSequence={} "
         "sourceTimelineGeneration={} published=true targetGeneration={} imageGeneration={} "
@@ -3646,7 +3631,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
   }
   if (IsVideoCompositionMode(outputInput.compositionMode))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-FRAME-COORDINATOR phase=TRANSACTION_REARM source={}:{}:{} "
         "previousState={} newState={} mode={} compositionState={} "
@@ -3658,7 +3643,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
         outputInput.videoFrame ? outputInput.videoFrame->source.timelineGeneration : 0,
         static_cast<int>(m_state), static_cast<int>(VulkanRuntimeFrameCoordinatorStatus::COMPLETE),
         static_cast<int>(outputInput.compositionMode),
-        static_cast<int>(m_composition->Executor().State()), (flight != nullptr || m_compositionTarget.has_value()),
+        static_cast<int>(m_composition->Executor().State()),
+        (flight != nullptr || m_compositionTarget.has_value()),
         (m_compositionTarget && m_compositionTarget->lease.IsValid()),
         static_cast<int>(m_output->Executor().State()), m_output->Executor().HasOutputLease(),
         m_output->Publication().Current().has_value(), compositionSourceTargetGeneration,
@@ -3673,10 +3659,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
   if (m_state == VulkanRuntimeFrameCoordinatorStatus::COMPLETE &&
       !ActivatePendingVideoGraph())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
-                               "VULKAN-VIDEO-ATTACH activation=FAILED boundary=TRANSACTION_REARM "
-                               "pendingRetained={} coordinatorState={}",
-                               m_pendingVideo != nullptr, static_cast<int>(m_state));
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGERROR,
+                              "VULKAN-VIDEO-ATTACH activation=FAILED boundary=TRANSACTION_REARM "
+                              "pendingRetained={} coordinatorState={}",
+                              m_pendingVideo != nullptr, static_cast<int>(m_state));
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   }
   return m_state;
@@ -3715,10 +3701,10 @@ std::optional<VulkanCompletedCompositionTarget> VulkanRuntimeFrameCoordinator::
   m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
   if (!ActivatePendingVideoGraph())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGERROR,
-                               "VULKAN-VIDEO-ATTACH activation=FAILED boundary=COMPOSITION_REARM "
-                               "pendingRetained={} coordinatorState={}",
-                               m_pendingVideo != nullptr, static_cast<int>(m_state));
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGERROR,
+                              "VULKAN-VIDEO-ATTACH activation=FAILED boundary=COMPOSITION_REARM "
+                              "pendingRetained={} coordinatorState={}",
+                              m_pendingVideo != nullptr, static_cast<int>(m_state));
     m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
     return std::nullopt;
   }

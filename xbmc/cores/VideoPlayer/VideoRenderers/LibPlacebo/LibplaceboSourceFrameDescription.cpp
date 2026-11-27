@@ -10,7 +10,7 @@
 #include "LibplaceboHdr10PlusCapability.h"
 #include "LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -108,7 +108,7 @@ bool RequiresUsableDolbyVisionRpu(KODI::VIDEO::VideoSourceClassification classif
 void LogFelReshapeCopyRejection(const KODI::VIDEO::DolbyVisionReshapeState& source,
                                 const char* predicate)
 {
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGERROR,
       "PLAYBACK-FEL source-frame rejected predicate={} reshapeComplete={} hasNlq={} "
       "residualDisabled={} elBitDepth={} coefficientLog2Denominator={} nlqActive={} "
@@ -152,7 +152,7 @@ bool CopyDolbyVisionReshape(const KODI::VIDEO::DolbyVisionReshapeState& source,
     {
       if (residualFel)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
+        KODI_VIDEO_DIAGNOSTIC_LOGF(
             LOGERROR,
             "PLAYBACK-FEL source-frame rejected predicate=RESHAPE_CAPACITY component={} "
             "pivots={} destinationPivots={} pieces={} destinationPieces={}",
@@ -669,7 +669,7 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
                                 : "IMPORTED_LAYOUT_NOT_STRUCTURALLY_VALID";
     if (IsS084DolbyVisionFelProcessingAdmitted(request))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame rejected predicate=SOURCE_OR_IMPORTED_LAYOUT_INVALID "
           "sourceValid={} importedLayoutValid={}",
@@ -683,7 +683,7 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
     if (rejectionPredicate)
       *rejectionPredicate = geometry.failure;
     if (IsS084DolbyVisionFelProcessingAdmitted(request))
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame rejected predicate=SOURCE_GEOMETRY failure={} "
           "sourceDecoded={}x{} sourceCoded={}x{} importedAllocation={}x{} "
@@ -709,7 +709,7 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
       !qualifiedDolbyVisionReshape)
   {
     if (IsS084DolbyVisionFelProcessingAdmitted(request))
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame rejected predicate=DV_TRANSFER_UNSPECIFIED classification={}",
           KODI::VIDEO::ToString(request.source.classification));
@@ -740,7 +740,7 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboSourceFrameDescription(
   if (!MapHdr10PlusMetadata(request, frame.color.hdr))
   {
     if (IsS084DolbyVisionFelProcessingAdmitted(request))
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR, "PLAYBACK-FEL source-frame rejected predicate=HDR10PLUS_METADATA_MAPPING");
     return LibplaceboSourceFrameDescriptionStatus::INVALID_DYNAMIC_METADATA;
   }
@@ -864,7 +864,7 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
   {
     if (residualFel || (hasDvDescription && request.source.dolbyVision->profile == 7))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame rejected predicate=DOVI_EXECUTION_GATE "
           "classification={} profile={} residualRequirement={} capability={} "
@@ -907,7 +907,7 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboDolbyVisionDescription(
     frame.color.hdr.avg_pq_y = *luminance.averagePqY;
   if (residualFel)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-FEL DOVI description qualified classification={} profile={} "
         "residualRequirement={} doviBefore={} doviAfter={} nlqActive={} nlqMethod=LINEAR "

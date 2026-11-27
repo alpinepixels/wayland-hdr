@@ -4,10 +4,10 @@
  */
 
 #include "VaapiDmaBufExportAdapter.h"
-#include "utils/VulkanDiagnosticControl.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -360,21 +360,16 @@ CVaapiDmaBufExportAdapter::Export(
           std::size(
               vaDescriptor.layers))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGWARNING,
-        "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
-        "rejected neutral/physical topology coverage "
-        "transportFourcc={} exportedFourcc={} "
-        "sourcePlanes={} exportedLayers={} "
-        "decoded={}x{} exported={}x{}",
-        picture->procPic.fourcc,
-        vaDescriptor.fourcc,
-        decodedImage->planes.size(),
-        vaDescriptor.num_layers,
-        decodedImage->decodedWidth,
-        decodedImage->decodedHeight,
-        vaDescriptor.width,
-        vaDescriptor.height);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGWARNING,
+                              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
+                              "rejected neutral/physical topology coverage "
+                              "transportFourcc={} exportedFourcc={} "
+                              "sourcePlanes={} exportedLayers={} "
+                              "decoded={}x{} exported={}x{}",
+                              picture->procPic.fourcc, vaDescriptor.fourcc,
+                              decodedImage->planes.size(), vaDescriptor.num_layers,
+                              decodedImage->decodedWidth, decodedImage->decodedHeight,
+                              vaDescriptor.width, vaDescriptor.height);
 
     return ExportFailure(
         LibplaceboOperationStatus::
@@ -456,18 +451,13 @@ CVaapiDmaBufExportAdapter::Export(
             vaDescriptor.num_objects ||
         layer.pitch[0] == 0)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGWARNING,
-          "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
-          "rejected physical layer={} "
-          "expectedFormat={} actualFormat={} "
-          "planes={} object={} pitch={}",
-          index,
-          expectedDrmFormat,
-          layer.drm_format,
-          layer.num_planes,
-          layer.object_index[0],
-          layer.pitch[0]);
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGWARNING,
+                                "STANDALONE-LIBPLACEBO VAAPI DMA-BUF "
+                                "rejected physical layer={} "
+                                "expectedFormat={} actualFormat={} "
+                                "planes={} object={} pitch={}",
+                                index, expectedDrmFormat, layer.drm_format, layer.num_planes,
+                                layer.object_index[0], layer.pitch[0]);
 
       return ExportFailure(
           LibplaceboOperationStatus::
@@ -600,11 +590,11 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
       AdmitExternalImageDeviceDomain(exported.decodeDeviceDomain, importDomain);
   if (domainAdmission != ExternalImageDeviceDomainAdmission::ACCEPTED)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGWARNING,
-              "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected device domain decode={} import={} "
-              "admission={}",
-              exported.decodeDeviceDomain.value, importDomain.value,
-              static_cast<int>(domainAdmission));
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "STANDALONE-LIBPLACEBO VAAPI DMA-BUF rejected device domain decode={} import={} "
+        "admission={}",
+        exported.decodeDeviceDomain.value, importDomain.value, static_cast<int>(domainAdmission));
     return {LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN, std::nullopt};
   }
 

@@ -1,26 +1,25 @@
 #pragma once
 
-#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/PresentationTargetUseCorrelation.h"
-
+#include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "rendering/vulkan/CRenderSystemVulkan.h"
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
-#include "rendering/vulkan/VulkanPqSurfaceActivation.h"
 #include "rendering/vulkan/VulkanPqPresentationRpuFeedbackJoin.h"
+#include "rendering/vulkan/VulkanPqSurfaceActivation.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
+#include "settings/lib/ISettingCallback.h"
+#include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticKeys.h"
 #include "windowing/wayland/PresentationFeedbackTiming.h"
 #include "windowing/wayland/WinSystemWayland.h"
-#include "settings/lib/ISettingCallback.h"
-#include "utils/VulkanDiagnosticKeys.h"
-#include "utils/FlightRecorder.h"
 
-#include <atomic>
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
-#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>

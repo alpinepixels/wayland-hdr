@@ -1,10 +1,10 @@
 #include "VulkanGuiFrameExecutor.h"
-#include "utils/VulkanDiagnosticControl.h"
 
-#include "VulkanGuiWorkingTargetContract.h"
 #include "VulkanGuiResourceRetirement.h"
-#include "utils/log.h"
+#include "VulkanGuiWorkingTargetContract.h"
 #include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/log.h"
 
 #include <algorithm>
 #include <limits>
@@ -840,8 +840,9 @@ VulkanGuiGeometryArenaStatus VulkanGuiFrameExecutor::ReserveGeometry(
       return status;
     }
     ++m_nextGeometryArenaGeneration;
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-GUI-GEOMETRY phase=ARENA_CREATE generation={} capacity={} bytes",
-              arena->Generation(), arena->Capacity());
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-GUI-GEOMETRY phase=ARENA_CREATE generation={} capacity={} bytes",
+        arena->Generation(), arena->Capacity());
     try
     {
       m_geometryArenas.emplace_back(std::move(arena));
@@ -893,9 +894,10 @@ VulkanGuiGeometryArenaStatus VulkanGuiFrameExecutor::ReserveGeometry(
     return status;
   }
   ++m_nextGeometryArenaGeneration;
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-            "VULKAN-GUI-GEOMETRY phase=ARENA_GROW oldGeneration={} newGeneration={} capacity={} bytes",
-            m_geometryArenas.back()->Generation(), successor->Generation(), successor->Capacity());
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-GUI-GEOMETRY phase=ARENA_GROW oldGeneration={} newGeneration={} capacity={} bytes",
+      m_geometryArenas.back()->Generation(), successor->Generation(), successor->Capacity());
   try
   {
     m_geometryArenas.emplace_back(std::move(successor));

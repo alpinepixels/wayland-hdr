@@ -1,26 +1,26 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboRenderExecutor.h"
-#include "cores/VideoPlayer/FelVideoCapture.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "LibplaceboGpuStageFences.h"
-#include "utils/VulkanDiagnosticKeys.h"
-
-#include "system_gl.h"
-#include "utils/log.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
 #include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/VideoDiagnosticKeys.h"
+#include "utils/log.h"
 
-#include <cstdlib>
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 
+#include <libavutil/pixdesc.h>
 #include <libplacebo/opengl.h>
 #include <libplacebo/vulkan.h>
-#include <libavutil/pixdesc.h>
+
+#include "system_gl.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -175,8 +175,8 @@ std::string ImportedTextureIds(pl_gpu gpu, const LibplaceboImportedResourceBundl
 
 bool FelResourceIdentityDiagnosticsEnabled()
 {
-  return KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
-      KODI::UTILS::VulkanDiagnosticCategory::COLOR);
+  return KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+      KODI::UTILS::VideoDiagnosticCategory::COLOR);
 }
 
 bool DiagnosticP7BlOnlyProbeEnabled(const KODI::VIDEO::VideoColorRenderRequest* color)
@@ -319,7 +319,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL realization rejected status=STALE_RESOURCE "
           "predicate=FEL_PRIMARY_EXECUTION_BINDING handle={} slot={}:{} "
@@ -363,7 +363,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL realization rejected status=STALE_RESOURCE "
           "predicate=FEL_PRIMARY_IMPORTED_BORROW handle={} slot={}:{} identity={}:{}:{} "
@@ -406,7 +406,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     if (!slotContextMatches || !slotPresentationMatches || !auxiliaryLeasePresent ||
         !exactAssociation)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL realization rejected status=STALE_RESOURCE "
           "predicate=FEL_ENHANCEMENT_RESOURCE_PRECONDITION handle={} slot={}:{} "
@@ -431,7 +431,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
                                                          snapshot.executionContext);
     if (!borrowed.IsAccepted())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL realization rejected status=STALE_RESOURCE "
           "predicate=FEL_ENHANCEMENT_IMPORTED_BORROW handle={} slot={}:{} "
@@ -467,7 +467,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       felEnhancementValid ? enhancementBorrow->Bundle().planes.size() : 0;
   if (diagnosticP7BlOnly)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG, "PLAYBACK-P7 bl-only-probe identity={}:{}:{} enabled=true policyResidualFel={}",
         presentation.epoch, presentation.sequence, presentation.timelineGeneration,
         policyResidualFel);
@@ -479,7 +479,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame build rejected handle={}:{} identity={}:{}:{} status={} "
           "primaryValid={} enhancementValid={} primaryPlanes={} enhancementPlanes={}",
@@ -509,7 +509,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   if (diagnosticP7SoftwarePrimary)
   {
     const auto& sourceFrame = source.prepared->Frames().front().Frame();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-P7 software-primary-render identity={}:{}:{} dovi={} enhancement={} "
         "transfer={} primaries={}",
@@ -529,7 +529,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL target-frame build rejected handle={}:{} identity={}:{}:{} status={}",
           slot.index, slot.generation, presentation.epoch, presentation.sequence,
@@ -570,7 +570,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL render-params build rejected handle={}:{} identity={}:{}:{} status={}",
           slot.index, slot.generation, presentation.epoch, presentation.sequence,
@@ -596,8 +596,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
   if (color && color->source.classification == KODI::VIDEO::VideoSourceClassification::HDR10)
   {
-    if (KODI::UTILS::VulkanDiagnosticControl::ShouldLogCategory(
-            KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG))
+    if (KODI::UTILS::VideoDiagnosticControl::ShouldLogCategory(
+            KODI::UTILS::VideoDiagnosticCategory::COLOR, LOGDEBUG))
     {
       const auto& effectiveParams = params.prepared->Params();
       const auto* const hook = effectiveParams.num_hooks == 1 && effectiveParams.hooks
@@ -638,8 +638,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       }
       if (emitConfiguration)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-            KODI::UTILS::VulkanDiagnosticCategory::COLOR, LOGDEBUG,
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::COLOR, LOGDEBUG,
             "VULKAN-HDR10-CONTAINMENT phase=CONFIGURATION source={}:{}:{} "
             "rendererGeneration={} executionGeneration={} displayGeneration={} "
             "settingsGeneration={} targetGeneration={} libplaceboApiVersion={} "
@@ -812,40 +812,39 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
     if (ShouldEmitImageQualityDiagnostic(g_lastSourceDiagnosticKey, key.str()))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                "LIBPLACEBO-SOURCE-DIAG config={} sourceFormat={}({}) planeCount={} "
-                "sourceExtent={}x{} actualCrop={},{},{},{} sampleDepth={} storageDepth={} "
-                "bitShift={} libplaceboSampleDepth={} libplaceboColorDepth={} "
-                "libplaceboBitShift={} sourceRange={} sourceMatrix={} sourcePrimaries={} "
-                "sourceTransfer={} levels={}({}) matrix={}({}) primaries={}({}) "
-                "transfer={}({}) chromaLocation={} chromaOrigin={} alpha={}({}) "
-                "frameField={} filmGrainType={}",
-                key.str(), pixelFormatName ? pixelFormatName : "unknown",
-                static_cast<int>(sourceSemantics->layout.pixelFormat), actualSourceFrame.num_planes,
-                sourceSemantics->layout.decodedWidth, sourceSemantics->layout.decodedHeight,
-                actualSourceFrame.crop.x0, actualSourceFrame.crop.y0, actualSourceFrame.crop.x1,
-                actualSourceFrame.crop.y1, actualImported.layout.sampleDepth,
-                actualImported.layout.storageDepth, actualImported.layout.bitShift,
-                actualSourceFrame.repr.bits.sample_depth,
-                actualSourceFrame.repr.bits.color_depth, actualSourceFrame.repr.bits.bit_shift,
-                static_cast<int>(sourceSemantics->encoding.range),
-                static_cast<int>(sourceSemantics->encoding.matrix),
-                static_cast<int>(sourceSemantics->encoding.primaries),
-                static_cast<int>(sourceSemantics->encoding.transfer),
-                PlLevelsName(actualSourceFrame.repr.levels),
-                static_cast<int>(actualSourceFrame.repr.levels),
-                pl_color_system_name(actualSourceFrame.repr.sys),
-                static_cast<int>(actualSourceFrame.repr.sys),
-                pl_color_primaries_name(actualSourceFrame.color.primaries),
-                static_cast<int>(actualSourceFrame.color.primaries),
-                pl_color_transfer_name(actualSourceFrame.color.transfer),
-                static_cast<int>(actualSourceFrame.color.transfer),
-                static_cast<int>(sourceSemantics->encoding.chromaLocation),
-                ChromaLocationOrigin(sourceSemantics->encoding.chromaLocation, sourceYuv),
-                PlAlphaName(actualSourceFrame.repr.alpha),
-                static_cast<int>(actualSourceFrame.repr.alpha),
-                static_cast<int>(actualSourceFrame.field),
-                static_cast<int>(actualSourceFrame.film_grain.type));
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "LIBPLACEBO-SOURCE-DIAG config={} sourceFormat={}({}) planeCount={} "
+          "sourceExtent={}x{} actualCrop={},{},{},{} sampleDepth={} storageDepth={} "
+          "bitShift={} libplaceboSampleDepth={} libplaceboColorDepth={} "
+          "libplaceboBitShift={} sourceRange={} sourceMatrix={} sourcePrimaries={} "
+          "sourceTransfer={} levels={}({}) matrix={}({}) primaries={}({}) "
+          "transfer={}({}) chromaLocation={} chromaOrigin={} alpha={}({}) "
+          "frameField={} filmGrainType={}",
+          key.str(), pixelFormatName ? pixelFormatName : "unknown",
+          static_cast<int>(sourceSemantics->layout.pixelFormat), actualSourceFrame.num_planes,
+          sourceSemantics->layout.decodedWidth, sourceSemantics->layout.decodedHeight,
+          actualSourceFrame.crop.x0, actualSourceFrame.crop.y0, actualSourceFrame.crop.x1,
+          actualSourceFrame.crop.y1, actualImported.layout.sampleDepth,
+          actualImported.layout.storageDepth, actualImported.layout.bitShift,
+          actualSourceFrame.repr.bits.sample_depth, actualSourceFrame.repr.bits.color_depth,
+          actualSourceFrame.repr.bits.bit_shift, static_cast<int>(sourceSemantics->encoding.range),
+          static_cast<int>(sourceSemantics->encoding.matrix),
+          static_cast<int>(sourceSemantics->encoding.primaries),
+          static_cast<int>(sourceSemantics->encoding.transfer),
+          PlLevelsName(actualSourceFrame.repr.levels),
+          static_cast<int>(actualSourceFrame.repr.levels),
+          pl_color_system_name(actualSourceFrame.repr.sys),
+          static_cast<int>(actualSourceFrame.repr.sys),
+          pl_color_primaries_name(actualSourceFrame.color.primaries),
+          static_cast<int>(actualSourceFrame.color.primaries),
+          pl_color_transfer_name(actualSourceFrame.color.transfer),
+          static_cast<int>(actualSourceFrame.color.transfer),
+          static_cast<int>(sourceSemantics->encoding.chromaLocation),
+          ChromaLocationOrigin(sourceSemantics->encoding.chromaLocation, sourceYuv),
+          PlAlphaName(actualSourceFrame.repr.alpha), static_cast<int>(actualSourceFrame.repr.alpha),
+          static_cast<int>(actualSourceFrame.field),
+          static_cast<int>(actualSourceFrame.film_grain.type));
 
       for (std::size_t index = 0; index < actualImported.planes.size(); ++index)
       {
@@ -868,27 +867,27 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
           format = plane.texture->params.format;
           image = pl_vulkan_unwrap(snapshot.gpu, plane.texture, &vkFormat, nullptr);
         }
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                  "LIBPLACEBO-SOURCE-DIAG plane={} role={} extent={}x{} rowStride={} "
-                  "normalizedRowStride={} plFormat={} plFormatSignature={} vkImage={} "
-                  "vkFormat={} components={} swizzle=[{},{},{},{}] shifts={},{} flipped={} "
-                  "componentDepth=[{},{},{},{}]",
-                  index,
-                  sourceYuv ? (index == 0 ? "Y" : index == 1 ? "U/Cb" : index == 2 ? "V/Cr" : "A/other")
-                            : "RGB/other",
-                  importedPlane.descriptor.width, importedPlane.descriptor.height, rowStride,
-                  normalizedRowStride, format && format->name ? format->name : "unknown",
-                  format ? format->signature : 0,
-                  static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image)),
-                  static_cast<int>(vkFormat), plane.components,
-                  PlChannelName(plane.component_mapping[0]),
-                  PlChannelName(plane.component_mapping[1]),
-                  PlChannelName(plane.component_mapping[2]),
-                  PlChannelName(plane.component_mapping[3]), plane.shift_x, plane.shift_y,
-                  plane.flipped, format ? format->component_depth[0] : 0,
-                  format ? format->component_depth[1] : 0,
-                  format ? format->component_depth[2] : 0,
-                  format ? format->component_depth[3] : 0);
+        KODI_VIDEO_DIAGNOSTIC_LOG(
+            LOGINFO,
+            "LIBPLACEBO-SOURCE-DIAG plane={} role={} extent={}x{} rowStride={} "
+            "normalizedRowStride={} plFormat={} plFormatSignature={} vkImage={} "
+            "vkFormat={} components={} swizzle=[{},{},{},{}] shifts={},{} flipped={} "
+            "componentDepth=[{},{},{},{}]",
+            index,
+            sourceYuv ? (index == 0   ? "Y"
+                         : index == 1 ? "U/Cb"
+                         : index == 2 ? "V/Cr"
+                                      : "A/other")
+                      : "RGB/other",
+            importedPlane.descriptor.width, importedPlane.descriptor.height, rowStride,
+            normalizedRowStride, format && format->name ? format->name : "unknown",
+            format ? format->signature : 0,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image)), static_cast<int>(vkFormat),
+            plane.components, PlChannelName(plane.component_mapping[0]),
+            PlChannelName(plane.component_mapping[1]), PlChannelName(plane.component_mapping[2]),
+            PlChannelName(plane.component_mapping[3]), plane.shift_x, plane.shift_y, plane.flipped,
+            format ? format->component_depth[0] : 0, format ? format->component_depth[1] : 0,
+            format ? format->component_depth[2] : 0, format ? format->component_depth[3] : 0);
       }
     }
   }
@@ -901,7 +900,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     if (source.prepared->Frames().size() != 2 ||
         sourceFrame.Frame().enhancement_layer != &source.prepared->Frames().back().Frame())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL prepared-frame linkage rejected handle={}:{} work={} frames={} "
           "enhancementAttached={} enhancementPlanes={}",
@@ -938,7 +937,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
   if (residualFel)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-FEL render prepared handle={}:{} work={} dovi={} nlq={} enhancement={} "
         "primaryPlanes={} enhancementPlanes={} targetValid={} authorityValid={}",
@@ -955,7 +954,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         FelResourceIdentityDiagnosticsEnabled()
             ? ImportedTextureIds(snapshot.gpu, source.prepared->Frames().back().Imported())
             : "<disabled>";
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-FEL resource issue primaryIdentity={}:{}:{} primarySource={}:{} "
         "enhancementSource={}:{} decoderEpoch={} slot={}:{} work={} targetGeneration={} "
@@ -1010,46 +1009,41 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         nativeVulkanTextureAccess && effectiveTargetFrame.planes[0].texture
             ? effectiveTargetFrame.planes[0].texture->params.format
             : nullptr;
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "LIBPLACEBO-IMAGE-QUALITY rendererGeneration={} executionGeneration={} "
-              "settingsGeneration={} preset=pl_render_default_params upscaler={} downscaler={} "
-              "chromaUpscaler={} chromaDownscaler={} debandEnabled={} debandIterations={} "
-              "debandThreshold={} debandRadius={} debandGrain={} ditheringEnabled={} "
-              "ditherMethod={} ditherLutSize={} targetDepth={} sharpening=filter_defined "
-              "antiringing={} contrastRecovery={} peakDetection={} toneMapping={} gamutMapping={} "
-              "sigmoidization={} sigmoidCenter={} sigmoidSlope={} customHooks={} "
-              "lutPresent={} distortion={} blending={} "
-              "filmGrainType={} filmGrainPresent={}",
-              color ? color->rendererGeneration : direct->rendererGeneration,
-              color ? color->rendererExecutionGeneration : direct->rendererExecutionGeneration,
-              color ? color->settingsGeneration : direct->settingsGeneration,
-              FilterName(effectiveParams.upscaler), FilterName(effectiveParams.downscaler),
-              FilterName(effectiveParams.plane_upscaler),
-              FilterName(effectiveParams.plane_downscaler), paramsDeband != nullptr,
-              paramsDeband ? paramsDeband->iterations : 0,
-              paramsDeband ? paramsDeband->threshold : 0.0F,
-              paramsDeband ? paramsDeband->radius : 0.0F,
-              paramsDeband ? paramsDeband->grain : 0.0F, paramsDither != nullptr,
-              paramsDither ? static_cast<int>(paramsDither->method) : -1,
-              paramsDither ? paramsDither->lut_size : -1,
-              targetFormat ? targetFormat->component_depth[0] : 0,
-              effectiveParams.antiringing_strength,
-              paramsColorMap ? paramsColorMap->contrast_recovery : 0.0F,
-              paramsPeak != nullptr,
-              paramsColorMap && paramsColorMap->tone_mapping_function
-                  ? paramsColorMap->tone_mapping_function->name
-                  : "none",
-              paramsColorMap && paramsColorMap->gamut_mapping
-                  ? paramsColorMap->gamut_mapping->name
-                  : "none",
-              effectiveParams.sigmoid_params != nullptr,
-              effectiveParams.sigmoid_params ? effectiveParams.sigmoid_params->center : 0.0F,
-              effectiveParams.sigmoid_params ? effectiveParams.sigmoid_params->slope : 0.0F,
-              effectiveParams.num_hooks,
-              effectiveParams.lut != nullptr, effectiveParams.distort_params != nullptr,
-              effectiveParams.blend_params != nullptr,
-              static_cast<int>(actualSourceFrame.film_grain.type),
-              actualSourceFrame.film_grain.type != PL_FILM_GRAIN_NONE);
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "LIBPLACEBO-IMAGE-QUALITY rendererGeneration={} executionGeneration={} "
+        "settingsGeneration={} preset=pl_render_default_params upscaler={} downscaler={} "
+        "chromaUpscaler={} chromaDownscaler={} debandEnabled={} debandIterations={} "
+        "debandThreshold={} debandRadius={} debandGrain={} ditheringEnabled={} "
+        "ditherMethod={} ditherLutSize={} targetDepth={} sharpening=filter_defined "
+        "antiringing={} contrastRecovery={} peakDetection={} toneMapping={} gamutMapping={} "
+        "sigmoidization={} sigmoidCenter={} sigmoidSlope={} customHooks={} "
+        "lutPresent={} distortion={} blending={} "
+        "filmGrainType={} filmGrainPresent={}",
+        color ? color->rendererGeneration : direct->rendererGeneration,
+        color ? color->rendererExecutionGeneration : direct->rendererExecutionGeneration,
+        color ? color->settingsGeneration : direct->settingsGeneration,
+        FilterName(effectiveParams.upscaler), FilterName(effectiveParams.downscaler),
+        FilterName(effectiveParams.plane_upscaler), FilterName(effectiveParams.plane_downscaler),
+        paramsDeband != nullptr, paramsDeband ? paramsDeband->iterations : 0,
+        paramsDeband ? paramsDeband->threshold : 0.0F, paramsDeband ? paramsDeband->radius : 0.0F,
+        paramsDeband ? paramsDeband->grain : 0.0F, paramsDither != nullptr,
+        paramsDither ? static_cast<int>(paramsDither->method) : -1,
+        paramsDither ? paramsDither->lut_size : -1,
+        targetFormat ? targetFormat->component_depth[0] : 0, effectiveParams.antiringing_strength,
+        paramsColorMap ? paramsColorMap->contrast_recovery : 0.0F, paramsPeak != nullptr,
+        paramsColorMap && paramsColorMap->tone_mapping_function
+            ? paramsColorMap->tone_mapping_function->name
+            : "none",
+        paramsColorMap && paramsColorMap->gamut_mapping ? paramsColorMap->gamut_mapping->name
+                                                        : "none",
+        effectiveParams.sigmoid_params != nullptr,
+        effectiveParams.sigmoid_params ? effectiveParams.sigmoid_params->center : 0.0F,
+        effectiveParams.sigmoid_params ? effectiveParams.sigmoid_params->slope : 0.0F,
+        effectiveParams.num_hooks, effectiveParams.lut != nullptr,
+        effectiveParams.distort_params != nullptr, effectiveParams.blend_params != nullptr,
+        static_cast<int>(actualSourceFrame.film_grain.type),
+        actualSourceFrame.film_grain.type != PL_FILM_GRAIN_NONE);
   }
 
   const auto& targetIdentity = targetFrame.prepared->Identity();
@@ -1088,42 +1082,39 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
       targetPlFormat = targetPlane->texture->params.format;
       vkTargetImage = pl_vulkan_unwrap(snapshot.gpu, targetPlane->texture, &vkTargetFormat, nullptr);
     }
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "LIBPLACEBO-TARGET-DIAG targetGeneration={} contentGeneration={} extent={}x{} "
-              "planeCount={} plFormat={} plFormatSignature={} vkImage={} vkFormat={} "
-              "componentDepth={} primaries={}({}) transfer={}({}) levels={}({}) system={}({}) "
-              "alpha={}({}) linear={} referenceWhiteNits={} crop={},{},{},{} "
-              "executionRoute={} targetMinLumaNits={} targetMaxLumaNits={} "
-              "qualifiedPeakPresent={} qualifiedPeakNits={} luminanceSource={}",
-              targetIdentity.targetGeneration, reservation.content.contentGeneration,
-              target.Descriptor().width, target.Descriptor().height,
-              effectiveTargetFrame.num_planes,
-              targetPlFormat && targetPlFormat->name ? targetPlFormat->name : "unknown",
-              targetPlFormat ? targetPlFormat->signature : 0,
-              static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vkTargetImage)),
-              static_cast<int>(vkTargetFormat),
-              targetPlFormat ? targetPlFormat->component_depth[0] : 0,
-              pl_color_primaries_name(effectiveTargetFrame.color.primaries),
-              static_cast<int>(effectiveTargetFrame.color.primaries),
-              pl_color_transfer_name(effectiveTargetFrame.color.transfer),
-              static_cast<int>(effectiveTargetFrame.color.transfer),
-              PlLevelsName(effectiveTargetFrame.repr.levels),
-              static_cast<int>(effectiveTargetFrame.repr.levels),
-              pl_color_system_name(effectiveTargetFrame.repr.sys),
-              static_cast<int>(effectiveTargetFrame.repr.sys),
-              PlAlphaName(effectiveTargetFrame.repr.alpha),
-              static_cast<int>(effectiveTargetFrame.repr.alpha),
-              effectiveTargetFrame.color.transfer == PL_COLOR_TRC_LINEAR,
-              outputEnvironment && *outputEnvironment &&
-                      (*outputEnvironment)->guiReferenceWhiteNits
-                  ? *(*outputEnvironment)->guiReferenceWhiteNits
-                  : 0.0F,
-              effectiveTargetFrame.crop.x0, effectiveTargetFrame.crop.y0,
-              effectiveTargetFrame.crop.x1, effectiveTargetFrame.crop.y1,
-              executionRoute, actualTargetMinNits, actualTargetMaxNits,
-              qualifiedTarget.peakLuminanceNits.has_value(),
-              qualifiedTarget.peakLuminanceNits.value_or(0.0F),
-              static_cast<int>(qualifiedTarget.luminanceSource));
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "LIBPLACEBO-TARGET-DIAG targetGeneration={} contentGeneration={} extent={}x{} "
+        "planeCount={} plFormat={} plFormatSignature={} vkImage={} vkFormat={} "
+        "componentDepth={} primaries={}({}) transfer={}({}) levels={}({}) system={}({}) "
+        "alpha={}({}) linear={} referenceWhiteNits={} crop={},{},{},{} "
+        "executionRoute={} targetMinLumaNits={} targetMaxLumaNits={} "
+        "qualifiedPeakPresent={} qualifiedPeakNits={} luminanceSource={}",
+        targetIdentity.targetGeneration, reservation.content.contentGeneration,
+        target.Descriptor().width, target.Descriptor().height, effectiveTargetFrame.num_planes,
+        targetPlFormat && targetPlFormat->name ? targetPlFormat->name : "unknown",
+        targetPlFormat ? targetPlFormat->signature : 0,
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vkTargetImage)),
+        static_cast<int>(vkTargetFormat), targetPlFormat ? targetPlFormat->component_depth[0] : 0,
+        pl_color_primaries_name(effectiveTargetFrame.color.primaries),
+        static_cast<int>(effectiveTargetFrame.color.primaries),
+        pl_color_transfer_name(effectiveTargetFrame.color.transfer),
+        static_cast<int>(effectiveTargetFrame.color.transfer),
+        PlLevelsName(effectiveTargetFrame.repr.levels),
+        static_cast<int>(effectiveTargetFrame.repr.levels),
+        pl_color_system_name(effectiveTargetFrame.repr.sys),
+        static_cast<int>(effectiveTargetFrame.repr.sys),
+        PlAlphaName(effectiveTargetFrame.repr.alpha),
+        static_cast<int>(effectiveTargetFrame.repr.alpha),
+        effectiveTargetFrame.color.transfer == PL_COLOR_TRC_LINEAR,
+        outputEnvironment && *outputEnvironment && (*outputEnvironment)->guiReferenceWhiteNits
+            ? *(*outputEnvironment)->guiReferenceWhiteNits
+            : 0.0F,
+        effectiveTargetFrame.crop.x0, effectiveTargetFrame.crop.y0, effectiveTargetFrame.crop.x1,
+        effectiveTargetFrame.crop.y1, executionRoute, actualTargetMinNits, actualTargetMaxNits,
+        qualifiedTarget.peakLuminanceNits.has_value(),
+        qualifiedTarget.peakLuminanceNits.value_or(0.0F),
+        static_cast<int>(qualifiedTarget.luminanceSource));
   }
   if (felQ1ExecutionApi && residualFel && color && execution.contributors.enhancement)
   {
@@ -1155,12 +1146,12 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
           params.prepared->Hdr10ContainmentEnabled(), diagnosticIdentity,
           color->source.dynamicMetadata.dolbyVisionRpu.payload, *felQ1ExecutionApi);
       const bool wroteResult = WriteLibplaceboFelQ1Result(selection.resultPath, diagnostic);
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           diagnostic.status == LibplaceboFelQ1Status::SUCCESS ? LOGINFO : LOGERROR,
           "FEL-Q1 status={} picture={}:{}:{} rpuSha256={} conclusion={} resultFileWritten={}",
-          LibplaceboFelQ1StatusName(diagnostic.status), presentation.epoch,
-          presentation.sequence, presentation.timelineGeneration, diagnostic.rpuSha256,
-          diagnostic.conclusion, wroteResult);
+          LibplaceboFelQ1StatusName(diagnostic.status), presentation.epoch, presentation.sequence,
+          presentation.timelineGeneration, diagnostic.rpuSha256, diagnostic.conclusion,
+          wroteResult);
     }
   }
 

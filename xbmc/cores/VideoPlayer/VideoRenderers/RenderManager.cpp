@@ -7,19 +7,19 @@
  */
 
 #include "RenderManager.h"
-#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboScalerPresets.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "utils/VulkanBackgroundVideoTrace.h"
-#include "cores/VideoPlayer/VideoScanPresentationPolicy.h"
-#include "cores/VideoPlayer/VideoScanPresentationPolicyAdapter.h"
-#include "cores/VideoPlayer/FelVideoCapture.h"
 
 #include "RenderFlushTransaction.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboScalerPresets.h"
+#include "cores/VideoPlayer/VideoScanPresentationPolicy.h"
+#include "cores/VideoPlayer/VideoScanPresentationPolicyAdapter.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/VulkanBackgroundVideoTrace.h"
 
-#include <cassert>
 #include <atomic>
-#include <chrono>
 #include <bit>
+#include <cassert>
+#include <chrono>
 #include <cmath>
 
 /* to use the same as player */
@@ -4329,8 +4329,8 @@ CRenderManager::BeginVulkanOutputActivationDeferral(
   }
   if (!pendingStateEligible)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGINFO,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGINFO,
         "TRANSITION-OUTPUT-DEFERRAL result=WAITING stage=PENDING_NOT_READY "
         "pendingState={} correlationMatches=true",
         static_cast<int>(pending->state));
@@ -5039,8 +5039,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       return;
     }
 
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "TRANSITION-T-COLLECT frame={} targetValid={} producerGeneration={} "
         "targetExecution={} rendererGeneration={} qualification={}",
         renderedFrame.handle.ToString(), targetSnapshot.IsValid(),
@@ -5230,8 +5230,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
              renderedFrame.handle.generation, facts.executionContextGeneration,
              result.publicationGeneration, targetSnapshot.publicationGeneration});
 
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-            KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
             "TRANSITION-T-PUBLISH frame={} status={} assignedGeneration={} "
             "producerGeneration={} systemNeutral=false",
             renderedFrame.handle.ToString(), static_cast<int>(result.status),
@@ -5289,8 +5289,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
             {renderedFrame.identity.epoch, renderedFrame.identity.sequence,
              renderedFrame.identity.timelineGeneration, scope->runtimeCandidateOwner.value,
              scope->presentationGeneration.value, collectorQualificationGeneration});
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-            KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
             "TRANSITION-CANDIDATE-T-PUBLISH result=DEFERRED reason=OUTPUT_ADAPTER_REQUALIFICATION "
             "owner={} target={} frame={}:{}:{} qualification={}",
             scope->runtimeCandidateOwner.value, scope->presentationGeneration.value,
@@ -5401,8 +5401,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         if (diagnosticKey != m_lastCandidateOutputJoinDiagnostic)
         {
           m_lastCandidateOutputJoinDiagnostic = diagnosticKey;
-          KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-              KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
+          KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+              KODI::UTILS::VideoDiagnosticCategory::VIDEO,
               candidateTargetJoinReady || (candidateCurrent && !candidateCompositionAdmitted)
                   ? LOGDEBUG
                   : LOGWARNING,
@@ -5467,8 +5467,8 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
               targetPublished.status == OutputPreparationPublicationStatus::PUBLISHED ||
               targetPublished.status == OutputPreparationPublicationStatus::UNCHANGED ||
               targetPublished.status == OutputPreparationPublicationStatus::STALE;
-          KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-              KODI::UTILS::VulkanDiagnosticCategory::VIDEO,
+          KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+              KODI::UTILS::VideoDiagnosticCategory::VIDEO,
               candidateTargetPublicationAccepted ? LOGDEBUG : LOGWARNING,
               "TRANSITION-CANDIDATE-T-PUBLISH status={} owner={} runtime={} target={} "
               "frame={}:{}:{} handle={} factsAvailability={} factsEncoding={} "
@@ -6566,7 +6566,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
   {
     std::unique_lock lock(m_presentlock);
     XbmcThreads::EndTime<> endtime(5000ms);
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-STARTUP-CONFIG wait-for-idle primarySequence={} timeline={} presentStep={} "
         "schedulerLifecycle={} acceptingPresentations={}",
@@ -6578,7 +6578,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
     {
       if (endtime.IsTimePast())
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING,
             "PLAYBACK-STARTUP-CONFIG rejected predicate=PRESENT_STEP_NOT_IDLE "
             "primarySequence={} timeline={} presentStep={} schedulerLifecycle={} "
@@ -6622,7 +6622,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
     SetSchedulerLifecycleLocked(KODI::VIDEO::PresentationLifecycleState::RECONFIGURING);
     m_presentstep = PRESENT_READY;
     m_presentevent.notifyAll();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-STARTUP-CONFIG request lifecycleGeneration={} presentStepBefore={} "
         "presentStepAfter={} stateEventReset=true renderThreadWakeRequested=true "
@@ -6634,7 +6634,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
 
   if (!m_stateEvent.Wait(1000ms))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "PLAYBACK-STARTUP-CONFIG rejected predicate=RENDER_THREAD_CONFIGURE_ACK_TIMEOUT "
         "primarySequence={} timeline={} waitMs=1000",
@@ -6665,7 +6665,7 @@ bool CRenderManager::Configure()
   std::unique_lock lock2(m_presentlock);
   std::unique_lock lock3(m_datalock);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PLAYBACK-STARTUP-CONFIG render-thread-observe lifecycleGeneration={} presentStep={} "
       "renderState={} guiState={} acceptingPresentations={} configPicturePresent={} "
@@ -6676,7 +6676,7 @@ bool CRenderManager::Configure()
 
   if (m_terminalShutdownPending)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=TERMINAL_SHUTDOWN "
         "lifecycleGeneration={} presentStep={}",
@@ -6688,7 +6688,7 @@ bool CRenderManager::Configure()
   if (m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN ||
       !m_acceptingPresentations)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=ADMISSION_OR_LIFECYCLE_CLOSED "
         "lifecycleGeneration={} lifecycle={} presentStep={} acceptingPresentations={}",
@@ -6840,7 +6840,7 @@ bool CRenderManager::Configure()
   // m_pConfigPicture while renderer configuration is in progress.
   if (!m_pConfigPicture)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=CONFIG_PICTURE_MISSING "
         "lifecycleGeneration={} presentStep={}",
@@ -6923,7 +6923,7 @@ bool CRenderManager::Configure()
   // have invalidated this request while backend work was in progress.
   if (!IsConfigurationStillCurrentLocked())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=CONFIGURATION_NO_LONGER_CURRENT "
         "lifecycleGeneration={} renderState={} lifecycle={} acceptingPresentations={} "
@@ -6978,7 +6978,7 @@ bool CRenderManager::Configure()
 
   if (!IsConfigurationStillCurrentLocked())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "PLAYBACK-STARTUP-CONFIG render-thread-skip "
         "predicate=CONFIGURATION_STALE_AFTER_SOURCE_LIFETIME_PROPAGATION "
@@ -7046,7 +7046,7 @@ bool CRenderManager::Configure()
   // candidate renderer or its lifetime-qualified capability snapshot.
   if (!IsConfigurationStillCurrentLocked())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "PLAYBACK-STARTUP-CONFIG render-thread-skip "
         "predicate=CONFIGURATION_STALE_AFTER_CAPABILITY_QUERY "
@@ -7158,7 +7158,7 @@ bool CRenderManager::Configure()
                 m_publishedRendererCapabilities->rendererExecutionGeneration);
     }
 
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-STARTUP-CONFIG render-thread-ack lifecycleGeneration={} presentStepBefore={} "
         "presentStepAfter={} stateEventSignaled=true rendererConfigured=true",
@@ -7169,7 +7169,7 @@ bool CRenderManager::Configure()
   }
   else
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=BACKEND_CONFIGURE_FAILED "
         "lifecycleGeneration={} presentStep={} rendererPresent={}",
@@ -7234,14 +7234,12 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
           !handle.HasGeneration() ||
           m_backendHandles[handle.index] != handle)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
+        KODI_VIDEO_DIAGNOSTIC_LOGF(
             LOGERROR,
             "FRAMEOWNER replacement reaper stale retiring ownership {} "
             "currentGeneration={}",
             retiringFrame.ToString(),
-            handle.QueueIndexValid(m_QueueSize)
-                ? m_backendHandles[handle.index].generation
-                : 0);
+            handle.QueueIndexValid(m_QueueSize) ? m_backendHandles[handle.index].generation : 0);
         continue;
       }
 
@@ -7257,16 +7255,13 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
         const bool terminalized =
             ReleaseRetiringFrame(retiringFrame, terminalizationSource);
 
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             terminalized ? LOGDEBUG : LOGERROR,
             "FRAMEOWNER replacement lifecycle operation=terminal-release "
             "handle={} identity={}:{}:{} "
             "backendReleaseResult=NOT_REQUIRED rmTerminalization={}",
-            handle.ToString(),
-            retiringFrame.identity.epoch,
-            retiringFrame.identity.sequence,
-            retiringFrame.identity.timelineGeneration,
-            terminalized ? "SUCCESS" : "FAILURE");
+            handle.ToString(), retiringFrame.identity.epoch, retiringFrame.identity.sequence,
+            retiringFrame.identity.timelineGeneration, terminalized ? "SUCCESS" : "FAILURE");
         continue;
       }
 
@@ -7340,11 +7335,10 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
               attempt.frame.identity.timelineGeneration ||
           m_backendHandles[handle.index] != handle)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
-            LOGDEBUG,
-            "FRAMEOWNER replacement ignoring stale backend release result "
-            "handle={}",
-            handle.ToString());
+        KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                                   "FRAMEOWNER replacement ignoring stale backend release result "
+                                   "handle={}",
+                                   handle.ToString());
         continue;
       }
 
@@ -7353,24 +7347,18 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
       static_cast<void>(RecordRetirementReleasePollLocked(
           *current, attempt.status, std::chrono::steady_clock::now()));
 
-      const auto logRelease =
-          [&](int level, const char* action)
-          {
-            KODI_VULKAN_DIAGNOSTIC_LOG(
-                level,
-                "FRAMEOWNER replacement lifecycle operation=terminal-release "
-                "handle={} identity={}:{}:{} state={} retirementReason={} "
-                "rendererGeneration={} releaseResult={} action={}",
-                handle.ToString(),
-                current->identity.epoch,
-                current->identity.sequence,
-                current->identity.timelineGeneration,
-                RenderSlotStateName(slot.state),
-                RetirementReasonName(slot.retirementReason),
-                current->colorPolicy.rendererGeneration,
-                RendererReleaseStatusName(attempt.status),
-                action);
-          };
+      const auto logRelease = [&](int level, const char* action)
+      {
+        KODI_VIDEO_DIAGNOSTIC_LOG(
+            level,
+            "FRAMEOWNER replacement lifecycle operation=terminal-release "
+            "handle={} identity={}:{}:{} state={} retirementReason={} "
+            "rendererGeneration={} releaseResult={} action={}",
+            handle.ToString(), current->identity.epoch, current->identity.sequence,
+            current->identity.timelineGeneration, RenderSlotStateName(slot.state),
+            RetirementReasonName(slot.retirementReason), current->colorPolicy.rendererGeneration,
+            RendererReleaseStatusName(attempt.status), action);
+      };
 
       switch (attempt.status)
       {
@@ -7391,19 +7379,16 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
           const bool terminalized =
               ReleaseRetiringFrame(*current, terminalizationSource);
 
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               terminalized ? LOGDEBUG : LOGERROR,
               "FRAMEOWNER replacement lifecycle operation=terminal-release "
               "handle={} identity={}:{}:{} state={} retirementReason={} "
               "rendererGeneration={} backendReleaseResult=RELEASED "
               "rmTerminalization={}",
-              handle.ToString(),
-              current->identity.epoch,
-              current->identity.sequence,
+              handle.ToString(), current->identity.epoch, current->identity.sequence,
               current->identity.timelineGeneration,
               terminalized ? "FREE" : RenderSlotStateName(slot.state),
-              RetirementReasonName(retirementReason),
-              current->colorPolicy.rendererGeneration,
+              RetirementReasonName(retirementReason), current->colorPolicy.rendererGeneration,
               terminalized ? "SUCCESS" : "FAILURE");
           break;
         }
@@ -7482,7 +7467,7 @@ bool CRenderManager::IsConfigured() const
 
 void CRenderManager::ShowVideo(bool enable)
 {
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "FRAMEOWNER ShowVideo enable={}", enable);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG, "FRAMEOWNER ShowVideo enable={}", enable);
 
   m_showVideo = enable;
 }
@@ -7566,7 +7551,7 @@ void CRenderManager::FrameMove()
         acceptingPresentations = m_acceptingPresentations;
         configPicturePresent = m_pConfigPicture != nullptr;
       }
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGDEBUG,
           "PLAYBACK-STARTUP-CONFIG render-thread-observe lifecycleGeneration={} "
           "presentStep={} renderingVideo={} guiState={} outputReady=not-applicable "
@@ -7576,7 +7561,7 @@ void CRenderManager::FrameMove()
       lock.unlock();
       if (!Configure())
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING,
             "PLAYBACK-STARTUP-CONFIG render-thread-skip predicate=CONFIGURE_RETURNED_FALSE");
         return;
@@ -7775,8 +7760,9 @@ void CRenderManager::FrameMove()
           current->identity.timelineGeneration != attempt.frame.identity.timelineGeneration ||
           m_backendHandles[handle.index] != handle)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "FRAMEOWNER ignoring stale backend release result handle={}",
-                   handle.ToString());
+        KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                                   "FRAMEOWNER ignoring stale backend release result handle={}",
+                                   handle.ToString());
         continue;
       }
 
@@ -7785,22 +7771,18 @@ void CRenderManager::FrameMove()
       static_cast<void>(RecordRetirementReleasePollLocked(
           *current, attempt.status, std::chrono::steady_clock::now()));
 
-      const auto logRelease =
-          [&](int level, const char* action)
-          {
-            KODI_VULKAN_DIAGNOSTIC_LOG(
-                level,
-                "FRAMEOWNER lifecycle operation=terminal-release handle={} "
-                "identity={}:{}:{} state={} retirementReason={} "
-                "rendererGeneration={} releaseResult={} action={}",
-                handle.ToString(), current->identity.epoch,
-                current->identity.sequence,
-                current->identity.timelineGeneration,
-                RenderSlotStateName(slot.state),
-                RetirementReasonName(slot.retirementReason),
-                current->colorPolicy.rendererGeneration,
-                RendererReleaseStatusName(attempt.status), action);
-          };
+      const auto logRelease = [&](int level, const char* action)
+      {
+        KODI_VIDEO_DIAGNOSTIC_LOG(
+            level,
+            "FRAMEOWNER lifecycle operation=terminal-release handle={} "
+            "identity={}:{}:{} state={} retirementReason={} "
+            "rendererGeneration={} releaseResult={} action={}",
+            handle.ToString(), current->identity.epoch, current->identity.sequence,
+            current->identity.timelineGeneration, RenderSlotStateName(slot.state),
+            RetirementReasonName(slot.retirementReason), current->colorPolicy.rendererGeneration,
+            RendererReleaseStatusName(attempt.status), action);
+      };
 
       switch (attempt.status)
       {
@@ -7821,18 +7803,16 @@ void CRenderManager::FrameMove()
           const RendererRetirementReason retirementReason = slot.retirementReason;
           const bool terminalized =
               ReleaseRetiringFrame(*current, "frame-move-backend-released");
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               terminalized ? LOGDEBUG : LOGERROR,
               "FRAMEOWNER lifecycle operation=terminal-release handle={} "
               "identity={}:{}:{} state={} retirementReason={} "
               "rendererGeneration={} backendReleaseResult=RELEASED "
               "rmTerminalization={}",
-              handle.ToString(), current->identity.epoch,
-              current->identity.sequence,
+              handle.ToString(), current->identity.epoch, current->identity.sequence,
               current->identity.timelineGeneration,
               terminalized ? "FREE" : RenderSlotStateName(slot.state),
-              RetirementReasonName(retirementReason),
-              current->colorPolicy.rendererGeneration,
+              RetirementReasonName(retirementReason), current->colorPolicy.rendererGeneration,
               terminalized ? "SUCCESS" : "FAILURE");
           break;
         }
@@ -8529,15 +8509,13 @@ bool CRenderManager::ReconcileRendererShutdown(
           shutdownOwnership.orphanBackendHandleCount != 0 ||
           shutdownOwnership.invalidRetiringRecordCount != 0)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR,
             "FRAMEOWNER shutdown physical-domain classification "
             "unresolved={} actionable={} deferred={} outOfConfiguredPool={} "
             "orphanBackend={} invalidRetiring={}",
-            shutdownOwnership.unresolvedCount,
-            shutdownOwnership.actionableCount,
-            shutdownOwnership.deferredCount,
-            shutdownOwnership.outOfConfiguredPoolCount,
+            shutdownOwnership.unresolvedCount, shutdownOwnership.actionableCount,
+            shutdownOwnership.deferredCount, shutdownOwnership.outOfConfiguredPoolCount,
             shutdownOwnership.orphanBackendHandleCount,
             shutdownOwnership.invalidRetiringRecordCount);
       }
@@ -8592,9 +8570,8 @@ bool CRenderManager::ReconcileRendererShutdown(
               frame.identity.timelineGeneration ||
           m_backendHandles[frame.handle.index] != frame.handle)
         {
-          KODI_VULKAN_DIAGNOSTIC_LOGF(
-              LOGDEBUG,
-              "FRAMEOWNER shutdown ignoring stale backend release result handle={}",
+          KODI_VIDEO_DIAGNOSTIC_LOGF(
+              LOGDEBUG, "FRAMEOWNER shutdown ignoring stale backend release result handle={}",
               frame.handle.ToString());
           continue;
         }
@@ -8604,22 +8581,18 @@ bool CRenderManager::ReconcileRendererShutdown(
         static_cast<void>(RecordRetirementReleasePollLocked(
           *current, releaseStatus, std::chrono::steady_clock::now()));
 
-        const auto logRelease =
-          [&](int level, const char* action)
-          {
-            KODI_VULKAN_DIAGNOSTIC_LOG(
-                level,
-                "FRAMEOWNER lifecycle operation=terminal-release handle={} "
-                "identity={}:{}:{} state={} retirementReason={} "
-                "rendererGeneration={} releaseResult={} action={}",
-                frame.handle.ToString(), current->identity.epoch,
-                current->identity.sequence,
-                current->identity.timelineGeneration,
-                RenderSlotStateName(slot.state),
-                RetirementReasonName(slot.retirementReason),
-                current->colorPolicy.rendererGeneration,
-                RendererReleaseStatusName(releaseStatus), action);
-          };
+        const auto logRelease = [&](int level, const char* action)
+        {
+          KODI_VIDEO_DIAGNOSTIC_LOG(
+              level,
+              "FRAMEOWNER lifecycle operation=terminal-release handle={} "
+              "identity={}:{}:{} state={} retirementReason={} "
+              "rendererGeneration={} releaseResult={} action={}",
+              frame.handle.ToString(), current->identity.epoch, current->identity.sequence,
+              current->identity.timelineGeneration, RenderSlotStateName(slot.state),
+              RetirementReasonName(slot.retirementReason), current->colorPolicy.rendererGeneration,
+              RendererReleaseStatusName(releaseStatus), action);
+        };
 
         switch (releaseStatus)
         {
@@ -8640,18 +8613,16 @@ bool CRenderManager::ReconcileRendererShutdown(
             const RendererRetirementReason retirementReason = slot.retirementReason;
             const bool terminalized =
                 ReleaseRetiringFrame(*current, "shutdown-backend-released");
-            KODI_VULKAN_DIAGNOSTIC_LOG(
+            KODI_VIDEO_DIAGNOSTIC_LOG(
                 terminalized ? LOGDEBUG : LOGERROR,
                 "FRAMEOWNER lifecycle operation=terminal-release handle={} "
                 "identity={}:{}:{} state={} retirementReason={} "
                 "rendererGeneration={} backendReleaseResult=RELEASED "
                 "rmTerminalization={}",
-                frame.handle.ToString(), current->identity.epoch,
-                current->identity.sequence,
+                frame.handle.ToString(), current->identity.epoch, current->identity.sequence,
                 current->identity.timelineGeneration,
                 terminalized ? "FREE" : RenderSlotStateName(slot.state),
-                RetirementReasonName(retirementReason),
-                current->colorPolicy.rendererGeneration,
+                RetirementReasonName(retirementReason), current->colorPolicy.rendererGeneration,
                 terminalized ? "SUCCESS" : "FAILURE");
             break;
           }
@@ -8759,7 +8730,7 @@ void CRenderManager::LogPhysicalOwnershipCensus(
     const char* reason,
     const PhysicalOwnershipCensus& census) const
 {
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGERROR,
       "FRAMEOWNER physical-ownership-census reason={} queueSize={} slotCapacity={} "
       "managerUnresolved={} managerUnresolvedCount={} rendererSupported={} "
@@ -8769,23 +8740,17 @@ void CRenderManager::LogPhysicalOwnershipCensus(
       "targetHasCurrentContent={} targetContentLifecycle={} targetContentCompletion={} "
       "completionPresent={} completionCapacity={} completionActive={} "
       "completionAttachedPending={} completionContained={}",
-      reason, m_QueueSize, m_slots.size(), census.managerUnresolved,
-      census.managerUnresolvedCount, census.renderer.supported,
-      census.renderer.available, census.renderer.rendererExecutionGeneration,
-      census.rendererUnresolved, census.renderer.slots.size(),
-      census.renderer.target.present, census.renderer.target.lifecycle,
-      census.renderer.target.borrowCount,
-      census.renderer.target.outstandingUseCount,
-      census.renderer.target.pendingPresenterUseCount,
-      census.renderer.target.renderUseRecordCount,
-      census.renderer.target.hasCurrentContent,
+      reason, m_QueueSize, m_slots.size(), census.managerUnresolved, census.managerUnresolvedCount,
+      census.renderer.supported, census.renderer.available,
+      census.renderer.rendererExecutionGeneration, census.rendererUnresolved,
+      census.renderer.slots.size(), census.renderer.target.present,
+      census.renderer.target.lifecycle, census.renderer.target.borrowCount,
+      census.renderer.target.outstandingUseCount, census.renderer.target.pendingPresenterUseCount,
+      census.renderer.target.renderUseRecordCount, census.renderer.target.hasCurrentContent,
       census.renderer.target.currentContentLifecycle,
-      census.renderer.target.currentContentPhysicalCompletion,
-      census.renderer.completion.present,
-      census.renderer.completion.capacity,
-      census.renderer.completion.activeReservations,
-      census.renderer.completion.attachedPending,
-      census.renderer.completion.contained);
+      census.renderer.target.currentContentPhysicalCompletion, census.renderer.completion.present,
+      census.renderer.completion.capacity, census.renderer.completion.activeReservations,
+      census.renderer.completion.attachedPending, census.renderer.completion.contained);
 
   for (const auto& diagnostic : census.managerSlots)
   {
@@ -8800,7 +8765,7 @@ void CRenderManager::LogPhysicalOwnershipCensus(
             ? static_cast<int>(diagnostic.presentation->submissionDisposition)
             : -1;
 
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "FRAMEOWNER physical-ownership-census-manager reason={} index={} "
         "insideConfiguredQueue={} state={} presentationPresent={} "
@@ -8812,30 +8777,27 @@ void CRenderManager::LogPhysicalOwnershipCensus(
         reason, diagnostic.index, diagnostic.insideConfiguredQueue,
         RenderSlotStateName(diagnostic.state), diagnostic.presentation.has_value(),
         presentationHandle.ToString(), identity.epoch, identity.sequence,
-        identity.timelineGeneration, submissionDisposition,
-        diagnostic.backendHandle.ToString(), diagnostic.backendMatchesPresentation,
-        RetirementReasonName(diagnostic.retirementReason),
-        diagnostic.retirementNotificationPending,
-        diagnostic.physicallyCompletedGeneration, diagnostic.hasReleaseStatus,
-        RendererReleaseStatusName(diagnostic.lastReleaseStatus),
+        identity.timelineGeneration, submissionDisposition, diagnostic.backendHandle.ToString(),
+        diagnostic.backendMatchesPresentation, RetirementReasonName(diagnostic.retirementReason),
+        diagnostic.retirementNotificationPending, diagnostic.physicallyCompletedGeneration,
+        diagnostic.hasReleaseStatus, RendererReleaseStatusName(diagnostic.lastReleaseStatus),
         diagnostic.queuedMember, diagnostic.currentMember, diagnostic.pastMember);
   }
 
   for (const auto& slot : census.renderer.slots)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "FRAMEOWNER physical-ownership-census-renderer reason={} slot={} generation={} "
         "state={} identity={}:{}:{} primaryHandle={} contextGeneration={} "
         "resourceCount={}",
-        reason, slot.slotIndex, slot.slotGeneration, slot.state,
-        slot.presentationIdentity.epoch, slot.presentationIdentity.sequence,
-        slot.presentationIdentity.timelineGeneration, slot.primaryHandle.ToString(),
-        slot.contextGeneration, slot.resources.size());
+        reason, slot.slotIndex, slot.slotGeneration, slot.state, slot.presentationIdentity.epoch,
+        slot.presentationIdentity.sequence, slot.presentationIdentity.timelineGeneration,
+        slot.primaryHandle.ToString(), slot.contextGeneration, slot.resources.size());
 
     for (const auto& resource : slot.resources)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "FRAMEOWNER physical-ownership-census-renderer-resource reason={} "
           "slot={} generation={} role={} state={} hasPrimaryHandle={} "
@@ -8845,9 +8807,9 @@ void CRenderManager::LogPhysicalOwnershipCensus(
           reason, slot.slotIndex, slot.slotGeneration, resource.role, resource.state,
           resource.hasPrimaryHandle, resource.primaryHandle.ToString(),
           resource.auxiliaryResourceId, resource.auxiliaryLifetimeGeneration,
-          resource.outstandingWorkCount, resource.renderWorkCount,
-          resource.importedImageCount, resource.hasImporter, resource.importerKind,
-          resource.activeBorrows, resource.retirementRequested);
+          resource.outstandingWorkCount, resource.renderWorkCount, resource.importedImageCount,
+          resource.hasImporter, resource.importerKind, resource.activeBorrows,
+          resource.retirementRequested);
     }
   }
 }
@@ -9030,7 +8992,7 @@ void CRenderManager::PublishSourceLifetimeAuthorityLocked(
   if (renderer)
     renderer->SetCurrentSourceLifetimeAuthority(lifetime);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "VIDEO-LIFETIME-AUTHORITY event={} reason={} oldEpoch={} oldTimeline={} "
       "newEpoch={} newTimeline={} generation={} propagated={}",
@@ -9406,8 +9368,8 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
   {
     if (m_lastCurrentOutputAuthorizationFailureReason != reason)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
           "TRANSITION-CURRENT-AUTHORIZATION result=REJECTED reason={} frame={} "
           "epoch={} sequence={} timelineGeneration={} expectedTimelineGeneration={} "
           "currentHandle={}",
@@ -10718,8 +10680,8 @@ void CRenderManager::LogOutputPreparationTransitionLocked(
   }
   m_outputPreparationDiagnosticState = state;
 
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::OUTPUT, LOGDEBUG,
       "OUTPUT-PREPARATION state=EVALUATE stableMailbox={} stableQualification={} "
       "currentIdentity={}:{}:{} currentHandle={} components={}",
       stableMailboxGeneration, stableQualificationGeneration, current.authorization.identity.epoch,
@@ -10727,16 +10689,16 @@ void CRenderManager::LogOutputPreparationTransitionLocked(
       current.authorization.handle.ToString(), ToString(components));
   if (imageDescriptionRequested)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::ALWAYS, LOGINFO,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::ALWAYS, LOGINFO,
         "OUTPUT-PREPARATION state=IMAGE_DESCRIPTION_REQUESTED stableMailbox={} "
         "stableQualification={} components={}",
         stableMailboxGeneration, stableQualificationGeneration, ToString(components));
   }
   else if (status == VideoOutputPreparationStatus::VALID)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::OUTPUT, LOGDEBUG,
         "OUTPUT-PREPARATION state=ACCEPTED stableMailbox={} stableQualification={} components={}",
         stableMailboxGeneration, stableQualificationGeneration, ToString(components));
   }
@@ -10749,8 +10711,8 @@ void CRenderManager::LogOutputPreparationTransitionLocked(
   {
     // Incoherent facts are the ordinary interval while a mailbox advances during an output
     // transition; the next preparation observes the settled generation.
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::OUTPUT,
         status == VideoOutputPreparationStatus::INCOHERENT_FACTS ? LOGDEBUG : LOGWARNING,
         "OUTPUT-PREPARATION state=REJECTED reason={} stableMailbox={} stableQualification={} "
         "components={}",
@@ -10759,8 +10721,8 @@ void CRenderManager::LogOutputPreparationTransitionLocked(
   }
   else
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::OUTPUT, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::OUTPUT, LOGDEBUG,
         "OUTPUT-PREPARATION state=WAITING missing={} stableMailbox={} stableQualification={} "
         "components={}",
         ToString(status), stableMailboxGeneration, stableQualificationGeneration,
@@ -11367,20 +11329,22 @@ RESOLUTION CRenderManager::GetResolution()
 
 void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 {
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-             "VULKAN-FRAME-DISPATCH RM_RENDER_ENTER gui={} show={} rendererPresent={} "
-             "rendererConfigured=deferred",
-             gui, m_showVideo.load(), m_pRenderer != nullptr);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-FRAME-DISPATCH RM_RENDER_ENTER gui={} show={} rendererPresent={} "
+      "rendererConfigured=deferred",
+      gui, m_showVideo.load(), m_pRenderer != nullptr);
   if (!ValidateRendererLifecycleThread())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=LIFECYCLE_THREAD");
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                               "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=LIFECYCLE_THREAD");
     CLog::LogF(LOGERROR, "renderer use rejected from a non-owner thread");
     return;
   }
 
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SNAPSHOT current={}",
-             snapshot.current.handle.ToString());
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SNAPSHOT current={}",
+                             snapshot.current.handle.ToString());
 
   if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
   {
@@ -11399,7 +11363,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
                   : KODI::VIDEO::PresentationCadenceSlotState::NONE};
     KODI::VIDEO::CPresentationCadenceTrace::RecordOwnership(ownership);
     const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-CADENCE render-manager-render loop={} swap={} current={} currentState={} "
         "past={} pastState={} step={} renderingVideo={} renderingVideoLayer={}",
@@ -11417,10 +11381,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     std::unique_lock lock(m_statelock);
     if (m_renderState != STATE_CONFIGURED)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=NOT_CONFIGURED");
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                                 "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=NOT_CONFIGURED");
       return;
     }
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_CONFIGURED");
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_CONFIGURED");
   }
 
   if (!gui)
@@ -11428,7 +11393,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     const bool isGuiLayer = m_pRenderer->IsGuiLayer();
     if (isGuiLayer)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=GUI_LAYER_NON_GUI_CALL");
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
+          LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_SKIP predicate=GUI_LAYER_NON_GUI_CALL");
       return;
     }
   }
@@ -11564,8 +11530,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     std::unique_lock lock(m_presentlock);
 
     ++m_renderCount;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_DISPATCH handle={}",
-               snapshot.current.handle.ToString());
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-FRAME-DISPATCH RM_RENDER_DISPATCH handle={}",
+                               snapshot.current.handle.ToString());
 
     if (m_current == snapshot.current.handle)
     {
@@ -11598,8 +11564,9 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     }
     else
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG, "FRAMEOWNER render snapshot superseded rendered={} current={}",
-                 snapshot.current.handle.ToString(), m_current.ToString());
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                                 "FRAMEOWNER render snapshot superseded rendered={} current={}",
+                                 snapshot.current.handle.ToString(), m_current.ToString());
     }
 
     m_presentevent.notifyAll();
@@ -12111,7 +12078,7 @@ void CRenderManager::PresentSingle(const PresentationSnapshot& snapshot,
   if (KODI::VIDEO::CPresentationCadenceTrace::IsEnabled())
   {
     const auto serials = KODI::VIDEO::CPresentationCadenceTrace::CurrentSerials();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-CADENCE render-manager-present-single loop={} swap={} current={} past={} "
         "identity={}:{}:{} authorization=true",
@@ -13291,7 +13258,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     if (!picture.vulkanDecodedPicture || vd5AdmissionLogged)
       return;
     vd5AdmissionLogged = true;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGINFO,
         "VULKAN-DECODE-RM-ADMISSION frame={}:{}:{} handle={} carrier=true outputQualified={} "
         "executionQualified={} result={} reason={}",
@@ -13315,11 +13282,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                 result == PictureSubmissionResult::FIELD_EXECUTION_UNQUALIFIED
             ? LOGDEBUG
             : LOGWARNING;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         diagnosticLevel,
         "SUBMISSION-DIAG result={} handle={} identity={}:{} timeline={} "
         "transport=direct:{}/qualified:{}/status:{} policySupplied={}/{}/{} "
-        "policyCurrent={}/{}/{} output={}/{} rendererObserved={} rendererPresent={} signalCalled={} "
+        "policyCurrent={}/{}/{} output={}/{} rendererObserved={} rendererPresent={} "
+        "signalCalled={} "
         "signalResult={} submitCalled={} backendStatus={} backendDisposition={} "
         "semantic=source:{}/disposition:{}/execution:{}/fallbackExecution:{}/reason:{} "
         "processing=path:{}/reshape:{}/toneMap:{}/dynamicMetadata:{}/colorMap:{}/peakDetection:{} "
@@ -13329,21 +13297,19 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         "authorizationPolicyCurrent={}/{}/{} resources={}/{}/{}/{}/{}/{}",
         static_cast<int>(result), reservation.handle.ToString(), picture.identity.epoch,
         picture.identity.sequence, picture.identity.timelineGeneration, directColorTransport,
-        qualifiedColorTransport, static_cast<int>(colorTransport),
-        colorPolicy.rendererGeneration, colorPolicy.displayGeneration,
-        colorPolicy.settingsGeneration,
+        qualifiedColorTransport, static_cast<int>(colorTransport), colorPolicy.rendererGeneration,
+        colorPolicy.displayGeneration, colorPolicy.settingsGeneration,
         currentSnapshots ? currentSnapshots->renderer.generation : 0,
         currentSnapshots ? currentSnapshots->display.generation : 0,
         currentSnapshots ? currentSnapshots->settings.generation : 0,
         static_cast<int>(colorPolicy.desiredOutput.encoding),
         static_cast<int>(colorPolicy.desiredOutput.mode), rendererObserved, rendererPresent,
-        signalSubmissionCalled, static_cast<int>(signalSubmission),
-        submitVideoPictureCalled, static_cast<int>(submission.status),
-        static_cast<int>(submission.disposition),
+        signalSubmissionCalled, static_cast<int>(signalSubmission), submitVideoPictureCalled,
+        static_cast<int>(submission.status), static_cast<int>(submission.disposition),
         static_cast<int>(picture.sourceColorState.classification),
         static_cast<int>(colorPolicy.disposition), static_cast<int>(colorPolicy.execution),
-        static_cast<int>(colorPolicy.safeFallbackExecution),
-        static_cast<int>(colorPolicy.reason), static_cast<int>(colorPolicy.processing.path),
+        static_cast<int>(colorPolicy.safeFallbackExecution), static_cast<int>(colorPolicy.reason),
+        static_cast<int>(colorPolicy.processing.path),
         static_cast<int>(colorPolicy.processing.dolbyVisionReshape),
         static_cast<int>(colorPolicy.processing.toneMap),
         static_cast<int>(colorPolicy.processing.dynamicMetadata),
@@ -13351,16 +13317,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
         static_cast<int>(colorPolicy.processing.colorMap.peakDetection),
         static_cast<int>(colorPolicy.desiredOutput.outputSignal.decision),
         static_cast<int>(colorPolicy.desiredOutput.outputSignal.equivalence),
-        presentationAuthorized,
-        m_acceptingPresentations, static_cast<int>(m_schedulerLifecycle),
-        m_schedulerLifecycleGeneration, submissionLifecycleGeneration,
-        currentTimelineGeneration,
+        presentationAuthorized, m_acceptingPresentations, static_cast<int>(m_schedulerLifecycle),
+        m_schedulerLifecycleGeneration, submissionLifecycleGeneration, currentTimelineGeneration,
         currentSnapshots ? currentSnapshots->renderer.generation : 0,
         currentSnapshots ? currentSnapshots->display.generation : 0,
-        currentSnapshots ? currentSnapshots->settings.generation : 0,
-        resources.logicalFreeSlots, resources.reservationSlots,
-        resources.retiringLifetimes, static_cast<int>(resources.backendCapacity),
-        static_cast<int>(resources.producerBlock), resources.admissionOpen);
+        currentSnapshots ? currentSnapshots->settings.generation : 0, resources.logicalFreeSlots,
+        resources.reservationSlots, resources.retiringLifetimes,
+        static_cast<int>(resources.backendCapacity), static_cast<int>(resources.producerBlock),
+        resources.admissionOpen);
     return {result, resources};
   };
 
@@ -13393,11 +13357,11 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
   if (!picture.identity.IsPresentationAdmissible())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-               "FRAMEOWNER refusing picture with invalid identity epoch={} "
-               "sequence={} timeline={}",
-               picture.identity.epoch, picture.identity.sequence,
-               picture.identity.timelineGeneration);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGERROR,
+                               "FRAMEOWNER refusing picture with invalid identity epoch={} "
+                               "sequence={} timeline={}",
+                               picture.identity.epoch, picture.identity.sequence,
+                               picture.identity.timelineGeneration);
     cancelExactReservation();
     return rejectSubmission(PictureSubmissionResult::INVALID_IDENTITY);
   }
@@ -13499,11 +13463,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
   if (!picture.sourceColorState.IsStructurallyValid())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-               "FRAMEOWNER refusing picture with structurally invalid source color state "
-               "handle={} epoch={} sequence={} timeline={}",
-               handle.ToString(), picture.identity.epoch, picture.identity.sequence,
-               picture.identity.timelineGeneration);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
+        LOGERROR,
+        "FRAMEOWNER refusing picture with structurally invalid source color state "
+        "handle={} epoch={} sequence={} timeline={}",
+        handle.ToString(), picture.identity.epoch, picture.identity.sequence,
+        picture.identity.timelineGeneration);
     CancelSubmission(*reservedFrame);
     return rejectSubmission(PictureSubmissionResult::INVALID_SOURCE_COLOR_STATE);
   }
@@ -13514,7 +13479,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       colorPolicy.displayGeneration != publishedSnapshots->display.generation ||
       colorPolicy.settingsGeneration != publishedSnapshots->settings.generation)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGERROR,
         "FRAMEOWNER refusing stale color policy handle={} supplied={}/{}/{} current={}/{}/{}",
         handle.ToString(), colorPolicy.rendererGeneration, colorPolicy.displayGeneration,
@@ -13630,7 +13595,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   {
     const bool exactAssociation =
         contributors.enhancement && contributors.enhancement->identity == contributors.primary;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-FEL association readiness stage=render-manager identity={}:{}:{} handle={} "
         "primarySequence={} primaryTimeline={} expectedEnhancementSequence={} "
@@ -14401,20 +14366,21 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       return rejectSubmission(PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED);
     }
 
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-               "FRAMEOWNER presentation authorisation already revoked during renderer "
-               "submission handle={} disposition={}",
-               handle.ToString(),
-               submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
-                   ? "backend-retained"
-                   : "caller-retained");
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
+        LOGDEBUG,
+        "FRAMEOWNER presentation authorisation already revoked during renderer "
+        "submission handle={} disposition={}",
+        handle.ToString(),
+        submission.disposition == RendererSubmissionDisposition::BACKEND_RETAINED
+            ? "backend-retained"
+            : "caller-retained");
 
     return rejectSubmission(PictureSubmissionResult::PRESENTATION_AUTHORIZATION_REVOKED);
   }
 
   if (submission.status != RendererSubmissionStatus::ACCEPTED)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         submission.status == RendererSubmissionStatus::RETRY_LATER ||
                 submission.status == RendererSubmissionStatus::OPERATION_BUSY
             ? LOGDEBUG
@@ -14511,15 +14477,14 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       return rejectSubmission(PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED);
     }
 
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "FRAMEOWNER presentation authorisation revoked during renderer submission "
         "handle={} admission={} lifecycle={} lifecycleGeneration={}/{} timeline={}/{} "
         "policy={}/{}/{} current={}/{}/{} disposition={}",
-        handle.ToString(), m_acceptingPresentations,
-        static_cast<int>(m_schedulerLifecycle), submissionLifecycleGeneration,
-        m_schedulerLifecycleGeneration, submittingFrame.identity.timelineGeneration,
-        currentTimelineGeneration,
+        handle.ToString(), m_acceptingPresentations, static_cast<int>(m_schedulerLifecycle),
+        submissionLifecycleGeneration, m_schedulerLifecycleGeneration,
+        submittingFrame.identity.timelineGeneration, currentTimelineGeneration,
         submittingFrame.colorPolicy.rendererGeneration,
         submittingFrame.colorPolicy.displayGeneration,
         submittingFrame.colorPolicy.settingsGeneration,
@@ -15976,8 +15941,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
 
   if (deferOrdinaryGeometryCandidateCommand)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-OUTPUT-AUTHORITY command=DEFERRED reason={} "
         "source={}:{}:{} owner={} target={}",
         selectedCurrent.colorPolicy.desiredOutput.encoding == OutputEncoding::PQ_BT2020
@@ -15987,7 +15952,6 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
         selectedCurrent.identity.timelineGeneration,
         selectedCurrent.workTicket->runtimeOwnerIdentity,
         selectedCurrent.workTicket->presentationTargetGeneration);
-
   }
   else if (const auto command =
           BuildCurrentOutputAuthorizationCommandLocked(*selected, currentTiming.timelineGeneration))
@@ -16318,8 +16282,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
        static_cast<uint64_t>(decision.reason)});
   const auto* const schedulerAuthorization =
       publishedOutputCommand && *publishedOutputCommand ? &**publishedOutputCommand : nullptr;
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-      KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
       "FRAME_PRESENT_SCHEDULER state=SELECTED source={}:{}:{} handle={} timeline={} "
       "policyGeneration={} decisionReason={} lifecycleGeneration={} presentStep={} "
       "show={} outputAuthorization={} mailbox={} qualification={} targetUse={} "
@@ -16682,16 +16646,15 @@ void CRenderManager::PrepareNextRender()
       }
       else if (clock.absoluteTime - diagnostic.windowStart >= DVD_TIME_BASE)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-            KODI::UTILS::VulkanDiagnosticCategory::PRESENTATION, LOGINFO,
-                  "CADENCE-HOLD eligible={} anchored={} side={} samples={} phaseMinMs={:.3f} "
-                  "phaseMaxMs={:.3f} heldPasses={} maxOffsetMs={:.3f} crossings={} "
-                  "periodMs={:.3f}",
-                  proposedClockSync.m_cadenceHoldEligible, anchored,
-                  proposedClockSync.m_cadenceSide, diagnostic.samples,
-                  diagnostic.phaseMin / 1000.0, diagnostic.phaseMax / 1000.0,
-                  diagnostic.heldPasses, diagnostic.maxOffset / 1000.0, diagnostic.crossings,
-                  frameDuration / 1000.0);
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO,
+            "CADENCE-HOLD eligible={} anchored={} side={} samples={} phaseMinMs={:.3f} "
+            "phaseMaxMs={:.3f} heldPasses={} maxOffsetMs={:.3f} crossings={} "
+            "periodMs={:.3f}",
+            proposedClockSync.m_cadenceHoldEligible, anchored, proposedClockSync.m_cadenceSide,
+            diagnostic.samples, diagnostic.phaseMin / 1000.0, diagnostic.phaseMax / 1000.0,
+            diagnostic.heldPasses, diagnostic.maxOffset / 1000.0, diagnostic.crossings,
+            frameDuration / 1000.0);
         diagnostic = {};
         diagnostic.windowStart = clock.absoluteTime;
       }
@@ -16925,12 +16888,12 @@ CRenderManager::PreparePresentationResetLocked(
                 : KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple{});
   }
 
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-                              "FRAMEOWNER ResetPresentation queued={} retiring={} free={} "
-                              "current={} past={}",
-                              m_queued.size(), CountSlots(RenderSlotState::RETIRING),
-                              CountSlots(RenderSlotState::FREE), m_current.ToString(),
-                              m_past.ToString());
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                             "FRAMEOWNER ResetPresentation queued={} retiring={} free={} "
+                             "current={} past={}",
+                             m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+                             CountSlots(RenderSlotState::FREE), m_current.ToString(),
+                             m_past.ToString());
 
   for (int index = 1; index < m_QueueSize; ++index)
   {
@@ -18083,15 +18046,14 @@ void CRenderManager::CommitSlotRetirement(const PresentationFrame& frame,
   slot.lastReleaseStatus = RendererReleaseStatus::PENDING;
   slot.hasReleaseStatus = false;
 
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
-      LOGDEBUG,
-      "FRAMEOWNER lifecycle operation=retire handle={} identity={}:{}:{} "
-      "state={}->{} retirementReason={} rendererGeneration={} "
-      "releaseResult=not-requested action=retain",
-      frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
-      frame.identity.timelineGeneration, RenderSlotStateName(slot.state),
-      RenderSlotStateName(RenderSlotState::RETIRING), RetirementReasonName(reason),
-      frame.colorPolicy.rendererGeneration);
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                             "FRAMEOWNER lifecycle operation=retire handle={} identity={}:{}:{} "
+                             "state={}->{} retirementReason={} rendererGeneration={} "
+                             "releaseResult=not-requested action=retain",
+                             frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
+                             frame.identity.timelineGeneration, RenderSlotStateName(slot.state),
+                             RenderSlotStateName(RenderSlotState::RETIRING),
+                             RetirementReasonName(reason), frame.colorPolicy.rendererGeneration);
 
   CommitSlotTransition(frame, RenderSlotState::RETIRING);
 }
@@ -18811,8 +18773,8 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame,
 
   if (HasCurrentCandidateInputRetentionLeaseLocked(frame))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VulkanDiagnosticCategory::VIDEO, LOGDEBUG,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "FRAMEOWNER candidate-input-retained handle={} source={}:{}:{} ticket={} "
         "action=defer-terminalization",
         handle.ToString(), frame.identity.epoch, frame.identity.sequence,
@@ -18842,7 +18804,7 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame,
         const bool currentMatch = m_current == handle;
         const bool pastMatch = m_past == handle;
 
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGERROR,
             "FRAMEOWNER rm-terminalization failure source={} detail={} "
             "handle={} slotIndexValid={} state={} presentationPresent={} "
@@ -18850,18 +18812,13 @@ bool CRenderManager::ReleaseRetiringFrame(const PresentationFrame& frame,
             "backendMatch={} notificationPending={} "
             "physicallyCompletedGeneration={} submissionDisposition={} "
             "queuedMember={} currentMatch={} pastMatch={}",
-            source ? source : "unspecified", detail, handle.ToString(),
-            slotIndexValid,
-            slot ? RenderSlotStateName(slot->state) : "OUT_OF_RANGE",
-            presentationPresent, presentationMatch,
-            backendIndexValid ? m_backendHandles[handle.index].index : -1,
-            backendIndexValid ? m_backendHandles[handle.index].generation : 0,
-            backendMatch,
+            source ? source : "unspecified", detail, handle.ToString(), slotIndexValid,
+            slot ? RenderSlotStateName(slot->state) : "OUT_OF_RANGE", presentationPresent,
+            presentationMatch, backendIndexValid ? m_backendHandles[handle.index].index : -1,
+            backendIndexValid ? m_backendHandles[handle.index].generation : 0, backendMatch,
             slot ? slot->retirementNotificationPending : false,
             slot ? slot->physicallyCompletedGeneration : 0,
-            presentationPresent
-                ? static_cast<int>(slot->presentation->submissionDisposition)
-                : -1,
+            presentationPresent ? static_cast<int>(slot->presentation->submissionDisposition) : -1,
             queuedMember, currentMatch, pastMatch);
       };
 
@@ -18935,17 +18892,18 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame,
 {
   const RenderFrameHandle& handle = frame.handle;
 
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-             "FRAMEOWNER RETIRE REQUEST slot={} generation={} identity={}:{}:{} reason={}",
-             handle.index, handle.generation, frame.identity.epoch, frame.identity.sequence,
-             frame.identity.timelineGeneration, RetirementReasonName(reason));
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGDEBUG, "FRAMEOWNER RETIRE REQUEST slot={} generation={} identity={}:{}:{} reason={}",
+      handle.index, handle.generation, frame.identity.epoch, frame.identity.sequence,
+      frame.identity.timelineGeneration, RetirementReasonName(reason));
 
   if (handle.IsReservedPresentation())
     return true;
 
   if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING, "FRAMEOWNER ignoring invalid retirement frame={}", frame.ToString());
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGWARNING, "FRAMEOWNER ignoring invalid retirement frame={}",
+                               frame.ToString());
     return false;
   }
 
@@ -18991,11 +18949,12 @@ bool CRenderManager::RetirePresentationFrame(const PresentationFrame& frame,
       break;
 
     case RenderSlotState::RETIRING:
-      KODI_VULKAN_DIAGNOSTIC_LOGF(LOGWARNING,
-                 "FRAMEOWNER duplicate retirement ignored frame={} existingReason={} "
-                 "requestedReason={} action=preserve-original",
-                 frame.ToString(), RetirementReasonName(slot.retirementReason),
-                 RetirementReasonName(reason));
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
+          LOGWARNING,
+          "FRAMEOWNER duplicate retirement ignored frame={} existingReason={} "
+          "requestedReason={} action=preserve-original",
+          frame.ToString(), RetirementReasonName(slot.retirementReason),
+          RetirementReasonName(reason));
       return true;
 
     case RenderSlotState::SUBMITTING:
@@ -19049,10 +19008,9 @@ void CRenderManager::DrainRendererRetirementNotifications(CBaseRenderer* rendere
           slot.retirementReason == RendererRetirementReason::NONE ||
           m_backendHandles[index] != handle)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOGF(LOGERROR,
-                   "FRAMEOWNER invalid pending renderer retirement frame={} reason={}",
-                   frame.ToString(),
-                   RetirementReasonName(slot.retirementReason));
+        KODI_VIDEO_DIAGNOSTIC_LOGF(
+            LOGERROR, "FRAMEOWNER invalid pending renderer retirement frame={} reason={}",
+            frame.ToString(), RetirementReasonName(slot.retirementReason));
         continue;
       }
 
@@ -19119,11 +19077,10 @@ void CRenderManager::DeliverRendererRetirementNotifications(
             notification.frame.identity.timelineGeneration ||
         m_backendHandles[handle.index] != handle)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
-          LOGDEBUG,
-          "FRAMEOWNER ignoring stale renderer retirement acknowledgement "
-          "handle={} acknowledgement={}",
-          handle.ToString(), static_cast<int>(acknowledgement.status));
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                                 "FRAMEOWNER ignoring stale renderer retirement acknowledgement "
+                                 "handle={} acknowledgement={}",
+                                 handle.ToString(), static_cast<int>(acknowledgement.status));
       continue;
     }
 
@@ -19143,14 +19100,14 @@ void CRenderManager::DeliverRendererRetirementNotifications(
 
     if (!acknowledged)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
-          acknowledgement.status == RendererRetirementNotificationStatus::OPERATION_BUSY
-              ? LOGDEBUG
-              : LOGWARNING,
-          "FRAMEOWNER renderer retirement NOT acknowledged "
-          "handle={} reason={} acknowledgement={} pending=yes",
-          handle.ToString(), RetirementReasonName(notification.reason),
-          static_cast<int>(acknowledgement.status));
+      KODI_VIDEO_DIAGNOSTIC_LOGF(acknowledgement.status ==
+                                         RendererRetirementNotificationStatus::OPERATION_BUSY
+                                     ? LOGDEBUG
+                                     : LOGWARNING,
+                                 "FRAMEOWNER renderer retirement NOT acknowledged "
+                                 "handle={} reason={} acknowledgement={} pending=yes",
+                                 handle.ToString(), RetirementReasonName(notification.reason),
+                                 static_cast<int>(acknowledgement.status));
       continue;
     }
 
@@ -19159,12 +19116,11 @@ void CRenderManager::DeliverRendererRetirementNotifications(
     ++m_retirementNotificationAcknowledgementSequence;
     slot.retirementNotificationPending = false;
 
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
-        LOGDEBUG,
-        "FRAMEOWNER renderer retirement acknowledged "
-        "handle={} reason={} acknowledgement={} pending=no",
-        handle.ToString(), RetirementReasonName(notification.reason),
-        static_cast<int>(acknowledgement.status));
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                               "FRAMEOWNER renderer retirement acknowledged "
+                               "handle={} reason={} acknowledgement={} pending=no",
+                               handle.ToString(), RetirementReasonName(notification.reason),
+                               static_cast<int>(acknowledgement.status));
 
     if (current->submissionDisposition ==
             RendererSubmissionDisposition::CALLER_RETAINED ||

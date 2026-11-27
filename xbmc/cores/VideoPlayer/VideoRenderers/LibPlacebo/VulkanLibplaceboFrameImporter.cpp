@@ -6,7 +6,7 @@
 #include "VulkanLibplaceboFrameImporter.h"
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 
 extern "C"
 {
@@ -111,7 +111,7 @@ void LogVd5ImportBegin(
                            frameDevice->act_dev == libplaceboVulkan->device;
   const bool exactExecutionContext = expectedContext.IsValid() &&
                                      expectedContext == backend.executionContext;
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-DECODE-IMPORT-BEGIN status={} frameFormat={} swFormat={} instanceMatch={} "
       "physicalDeviceMatch={} deviceMatch={} executionLease={} executionContextMatch={} "
@@ -318,8 +318,7 @@ CVulkanLibplaceboFrameImporter::CanImport(
   const auto vulkanRequest = BuildRequest(request);
   if (!vulkanRequest)
   {
-    if (KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
-            KODI::UTILS::VulkanDiagnosticCategory::VIDEO))
+    if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(KODI::UTILS::VideoDiagnosticCategory::VIDEO))
       LogVd5ImportBegin(*request.picture->vulkanDecodedPicture, request.backend,
                         request.expectedExecutionContext, m_api.getVulkan(m_gpu), false,
                         "rejected_execution_lease", request.resource);
@@ -328,8 +327,7 @@ CVulkanLibplaceboFrameImporter::CanImport(
 
   const auto status = CanImport(*vulkanRequest);
   if (status != LibplaceboOperationStatus::SUCCESS &&
-      KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
-          KODI::UTILS::VulkanDiagnosticCategory::VIDEO))
+      KODI::UTILS::VideoDiagnosticControl::IsEnabled(KODI::UTILS::VideoDiagnosticCategory::VIDEO))
     LogVd5ImportBegin(*vulkanRequest->picture, vulkanRequest->backend,
                       vulkanRequest->expectedExecutionContext, m_api.getVulkan(m_gpu), true,
                       "rejected_identity_or_frame", vulkanRequest->resource);
@@ -437,8 +435,7 @@ CVulkanLibplaceboFrameImporter::Import(
   params.frame = request.picture->Frame();
   params.map_dovi = true;
 
-  if (KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
-          KODI::UTILS::VulkanDiagnosticCategory::VIDEO))
+  if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(KODI::UTILS::VideoDiagnosticCategory::VIDEO))
     LogVd5ImportBegin(
         *request.picture, request.backend, request.expectedExecutionContext,
         m_api.getVulkan(m_gpu),
@@ -451,15 +448,15 @@ CVulkanLibplaceboFrameImporter::Import(
           m_gpu,
           mapped.get(),
           &params);
-  KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO,
-                              "VULKAN-DECODE-IMPORT-MAP map=pl_map_avframe_ex status={} "
-                              "planeCount={} mappedFrame={} handle={}",
-                              mapSucceeded ? "success" : "failure",
-                              mapSucceeded ? mapped->num_planes : 0,
-                              mapSucceeded ? "present" : "absent",
-                              request.resource.presentation.primaryHandle
-                                  ? request.resource.presentation.primaryHandle->ToString()
-                                  : "none");
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+                             "VULKAN-DECODE-IMPORT-MAP map=pl_map_avframe_ex status={} "
+                             "planeCount={} mappedFrame={} handle={}",
+                             mapSucceeded ? "success" : "failure",
+                             mapSucceeded ? mapped->num_planes : 0,
+                             mapSucceeded ? "present" : "absent",
+                             request.resource.presentation.primaryHandle
+                                 ? request.resource.presentation.primaryHandle->ToString()
+                                 : "none");
   if (!mapSucceeded)
   {
     return {
@@ -490,7 +487,7 @@ CVulkanLibplaceboFrameImporter::Import(
 
   if (!layout)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGINFO,
         "VULKAN-DECODE-IMPORT-MAP status=failure reason=invalid_mapped_plane_layout planeCount={} "
         "mappedFrame=present handle={}",
@@ -599,8 +596,8 @@ CVulkanLibplaceboFrameImporter::Retire(
       imported.mappedFrame.get());
 
   if (imported.resource.presentation.primaryHandle)
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-DECODE-UNMAP handle={} count=1 terminal=true",
-                                imported.resource.presentation.primaryHandle->ToString());
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-DECODE-UNMAP handle={} count=1 terminal=true",
+                               imported.resource.presentation.primaryHandle->ToString());
 
   imported.mappedFrame.reset();
 

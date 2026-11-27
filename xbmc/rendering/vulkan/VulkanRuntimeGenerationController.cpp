@@ -1,11 +1,11 @@
 
 #include "VulkanRuntimeGenerationController.h"
-#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
-#include "utils/VulkanDiagnosticControl.h"
-#include "windowing/wayland/ImageDescriptionPreparation.h"
 
-#include "utils/log.h"
+#include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "utils/FlightRecorder.h"
+#include "utils/VideoDiagnosticControl.h"
+#include "utils/log.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
 
 #include <limits>
 #include <map>
@@ -514,8 +514,8 @@ void VulkanRuntimeGenerationController::RefreshPendingEnvironmentTransitionObser
         {
           m_lastSdrVideoSuccessorDiagnosticKey = diagnosticKey;
           m_lastSdrVideoSuccessorDiagnosticKeyValid = true;
-          KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(
-              KODI::UTILS::VulkanDiagnosticCategory::RUNTIME, LOGINFO,
+          KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+              KODI::UTILS::VideoDiagnosticCategory::RUNTIME, LOGINFO,
               "VULKAN-RUNTIME-STAGING phase=SDR_GUI_TO_VIDEO_GUI_SUCCESSOR status=QUALIFIED "
               "activeOwner={} activeRuntime={} activeRequestGeneration={} activeDomain={} "
               "activeParticipants={} desiredRequestGeneration={} desiredDomain={} "
@@ -533,9 +533,8 @@ void VulkanRuntimeGenerationController::RefreshPendingEnvironmentTransitionObser
               m_recipe.outputEnvironment.Identity().displayGeneration,
               m_recipe.outputEnvironment.Identity().settingsGeneration,
               activePolicy->authorityIdentity, activePolicy->generation,
-              active->OutputPresentationTargetGeneration(), staged ? staged->OwnerInstanceIdentity().value
-                                                                   : 0,
-              staged ? staged->Generation() : 0,
+              active->OutputPresentationTargetGeneration(),
+              staged ? staged->OwnerInstanceIdentity().value : 0, staged ? staged->Generation() : 0,
               m_stagedSuccessor && m_stagedSuccessor->stale);
         }
       }
@@ -644,7 +643,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
          (!sameStream || next.sourceIdentity.sequence < previous.sourceIdentity.sequence)) ||
         (sameStream && next.sourceIdentity.sequence < previous.sourceIdentity.sequence))
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
           "reason=STALE_PREPARATION_INTENT previousIntent={} previousSource={}:{}:{} "
@@ -660,10 +659,10 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   const auto state = m_state.CurrentState();
   if (m_state.ShutdownRequested())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
-              "reason=SHUTDOWN_REQUESTED state={} activationTransactionPresent={}",
-              GenerationStateName(state), m_activationTransaction.has_value());
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+                              "reason=SHUTDOWN_REQUESTED state={} activationTransactionPresent={}",
+                              GenerationStateName(state), m_activationTransaction.has_value());
     recordWait(4);
     return false;
   }
@@ -845,7 +844,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
       {
         transaction.videoOutputPreparationIntent = recipe.videoOutputPreparationIntent;
         refreshedUncorrelatedPqVideoGuiIntent = true;
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGINFO,
             "VULKAN-VIDEO-PREPARE phase=ACTIVATION_INTENT_REFRESH result=ACCEPTED "
             "reason=EXACT_UNCORRELATED_PQ_GEOMETRY_FRAME_ADVANCE owner={} runtimeGeneration={} "
@@ -869,20 +868,19 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     m_deferredSuccessorAdmission.reset();
     m_stagedPreparationFailure.reset();
     RefreshPendingEnvironmentTransitionObservation();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
-        "VULKAN-VIDEO-PREPARE phase=TRANSACTION_DESIRED_RECIPE_ACCEPTED "
-        "transactionPhase={} transactionCorrelation={} desiredCorrelation={} "
-        "environmentSettingsGeneration={} frameIntentRefreshed={}",
-        postCommit ? "COMMITTING" : "PRECOMMIT",
-        m_activationTransaction->correlation
-            ? m_activationTransaction->correlation->transitionGeneration
-            : 0,
-        m_recipe.outputTransitionCorrelation
-            ? m_recipe.outputTransitionCorrelation->transitionGeneration
-            : 0,
-        m_recipe.outputEnvironment.Identity().settingsGeneration,
-        refreshedUncorrelatedPqVideoGuiIntent);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "VULKAN-VIDEO-PREPARE phase=TRANSACTION_DESIRED_RECIPE_ACCEPTED "
+                              "transactionPhase={} transactionCorrelation={} desiredCorrelation={} "
+                              "environmentSettingsGeneration={} frameIntentRefreshed={}",
+                              postCommit ? "COMMITTING" : "PRECOMMIT",
+                              m_activationTransaction->correlation
+                                  ? m_activationTransaction->correlation->transitionGeneration
+                                  : 0,
+                              m_recipe.outputTransitionCorrelation
+                                  ? m_recipe.outputTransitionCorrelation->transitionGeneration
+                                  : 0,
+                              m_recipe.outputEnvironment.Identity().settingsGeneration,
+                              refreshedUncorrelatedPqVideoGuiIntent);
     closeWait(KODI::UTILS::FlightEvent::COMPLETE);
     return true;
   }
@@ -892,19 +890,20 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     // recipe publication is the retry signal; never pretend that the predecessor resumed.
     if (m_currentRuntime && !m_currentRuntime->IsLocallyQuiescent())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
-                "reason=ACTIVE_RUNTIME_NOT_QUIESCENT state={} activeRuntimeGeneration={}",
-                GenerationStateName(state), m_currentRuntime->Generation());
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+          "reason=ACTIVE_RUNTIME_NOT_QUIESCENT state={} activeRuntimeGeneration={}",
+          GenerationStateName(state), m_currentRuntime->Generation());
       recordWait(7);
       return false;
     }
     if (m_retainedPredecessor)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
-                "reason=RETAINED_PREDECESSOR_PRESENT state={}",
-                GenerationStateName(state));
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                "VULKAN-VIDEO-PREPARE phase=CONTROLLER_RECIPE_REJECTED "
+                                "reason=RETAINED_PREDECESSOR_PRESENT state={}",
+                                GenerationStateName(state));
       recordWait(8);
       return false;
     }
@@ -995,7 +994,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     const auto& previousPolicy = m_recipe.outputPolicy;
     const auto& incomingPolicy = recipe.outputPolicy;
     const auto& candidate = *m_stagedSuccessor->candidate;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY result=REVOKE_OUTER "
         "reason=RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE candidateOwner={} "
@@ -1013,11 +1012,10 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
         candidate.OwnerInstanceIdentity().value, candidate.Generation(),
         RuntimeBundleStateName(candidate.State()), candidateRequiresVideoExecution,
         candidateHasRetainableVideoPreparation, m_stagedSuccessor->stale,
-        static_cast<int>(m_stagedSuccessor->presentationArm),
-        m_stagedSuccessor->recipeRevision, m_recipeRevision,
-        m_stagedSuccessor->recipeRevision == m_recipeRevision, m_recipe.videoRequest.has_value(),
-        recipe.videoRequest.has_value(), previousRequest.has_value(),
-        previousRequest ? previousRequest->generation : 0,
+        static_cast<int>(m_stagedSuccessor->presentationArm), m_stagedSuccessor->recipeRevision,
+        m_recipeRevision, m_stagedSuccessor->recipeRevision == m_recipeRevision,
+        m_recipe.videoRequest.has_value(), recipe.videoRequest.has_value(),
+        previousRequest.has_value(), previousRequest ? previousRequest->generation : 0,
         previousRequest ? static_cast<int>(previousRequest->domain) : -1,
         previousRequest ? static_cast<int>(previousRequest->participants) : -1,
         incomingRequest.has_value(), incomingRequest ? incomingRequest->generation : 0,
@@ -1029,8 +1027,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
         previousCorrelation ? 1 : 0,
         incomingCorrelation ? incomingCorrelation->coordinatorLifetimeIdentity.value : 0,
         incomingCorrelation ? incomingCorrelation->transitionGeneration : 0,
-        incomingCorrelation ? 1 : 0,
-        !previousCorrelation && !incomingCorrelation,
+        incomingCorrelation ? 1 : 0, !previousCorrelation && !incomingCorrelation,
         previousPolicy.authorityIdentity, previousPolicy.generation,
         static_cast<int>(previousPolicy.encoding), static_cast<int>(previousPolicy.outputPrimaries),
         incomingPolicy.authorityIdentity, incomingPolicy.generation,
@@ -1231,7 +1228,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
                                    : std::nullopt;
       const auto incomingTarget = next.presentationTargetIdentity;
       const auto snapshot = latest;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-CANDIDATE-RECIPE-COMPATIBILITY result=REVOKE "
           "reason=RECIPE_REPLACEMENT_NOT_EXECUTION_COMPATIBLE candidateOwner={} "
@@ -1249,7 +1246,8 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
           "displaySettingsPrevious={}/{} displaySettingsIncoming={}/{} "
           "policyAuthorityPrevious={}/{} policyAuthorityIncoming={}/{} "
           "targetPrevious={}/{}/{} targetIncoming={}/{}/{} "
-          "descriptionPrevious={} descriptionIncoming={} outputStatePrevious={} outputStateIncoming={} "
+          "descriptionPrevious={} descriptionIncoming={} outputStatePrevious={} "
+          "outputStateIncoming={} "
           "targetOutputPrevious={}/{}/{}/{}/{} targetOutputIncoming={}/{}/{}/{}/{} "
           "processingPrevious={} processingIncoming={} candidateRealization={} "
           "candidateDescriptionOwnerPresent={} candidateDescriptionState={} "
@@ -1266,28 +1264,27 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
           m_recipe.videoRequest.has_value() && recipe.videoRequest.has_value(),
           noTransitionCorrelation, sameRuntimeOutputRequest, sameRecipePolicyAndEnvironment,
           previousAndNextValid, intentProgression, intentGenerationNondecreasing,
-          sameEpochAndTimeline,
-          sourceSequenceNondecreasing, sameRendererGenerations, sameDisplaySettingsGenerations,
-          sameOutputPolicyIdentity, samePresentationTarget, outputDescriptionMatches,
-          targetContractMatches, sameProcessingEnvironment, candidatePolicyMatches,
-          candidateTargetMatches, candidateHasRealization, snapshotMatches, desiredRecipeMatches,
-          previous.sourceIdentity.epoch, previous.sourceIdentity.sequence,
+          sameEpochAndTimeline, sourceSequenceNondecreasing, sameRendererGenerations,
+          sameDisplaySettingsGenerations, sameOutputPolicyIdentity, samePresentationTarget,
+          outputDescriptionMatches, targetContractMatches, sameProcessingEnvironment,
+          candidatePolicyMatches, candidateTargetMatches, candidateHasRealization, snapshotMatches,
+          desiredRecipeMatches, previous.sourceIdentity.epoch, previous.sourceIdentity.sequence,
           previous.sourceIdentity.timelineGeneration, next.sourceIdentity.epoch,
           next.sourceIdentity.sequence, next.sourceIdentity.timelineGeneration,
-          previous.intentGeneration, next.intentGeneration,
-          previous.rendererLifecycleGeneration, previous.rendererExecutionGeneration,
-          previous.rendererPolicyGeneration, next.rendererLifecycleGeneration,
-          next.rendererExecutionGeneration, next.rendererPolicyGeneration,
-          previous.displayPolicyGeneration, previous.settingsPolicyGeneration,
-          next.displayPolicyGeneration, next.settingsPolicyGeneration,
-          previous.outputPolicyAuthorityIdentity, previous.outputPolicyGeneration,
-          next.outputPolicyAuthorityIdentity, next.outputPolicyGeneration,
-          previous.presentationTargetGeneration.value,
+          previous.intentGeneration, next.intentGeneration, previous.rendererLifecycleGeneration,
+          previous.rendererExecutionGeneration, previous.rendererPolicyGeneration,
+          next.rendererLifecycleGeneration, next.rendererExecutionGeneration,
+          next.rendererPolicyGeneration, previous.displayPolicyGeneration,
+          previous.settingsPolicyGeneration, next.displayPolicyGeneration,
+          next.settingsPolicyGeneration, previous.outputPolicyAuthorityIdentity,
+          previous.outputPolicyGeneration, next.outputPolicyAuthorityIdentity,
+          next.outputPolicyGeneration, previous.presentationTargetGeneration.value,
           previous.presentationTargetIdentity.surface.generation,
           previous.presentationTargetIdentity.drawable.value,
           next.presentationTargetGeneration.value, incomingTarget.surface.generation,
           incomingTarget.drawable.value, describeDescription(previous.outputImageDescription),
-          describeDescription(next.outputImageDescription), describeOutputState(previous.desiredOutputState),
+          describeDescription(next.outputImageDescription),
+          describeOutputState(previous.desiredOutputState),
           describeOutputState(next.desiredOutputState),
           static_cast<int>(previous.presentationTargetIdentity.output.surfaceEncoding),
           static_cast<int>(previous.presentationTargetIdentity.output.primaries),
@@ -1301,19 +1298,19 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
           static_cast<int>(next.presentationTargetIdentity.output.range),
           describeProcessing(previous.outputProcessingIntent),
           describeProcessing(next.outputProcessingIntent),
-          candidateKey ? fmt::format("present(surface={},presentation={},drawable={},device={})",
-                                     candidateKey->surface.generation,
-                                     candidateKey->presentation.value,
-                                     candidateKey->drawable.value,
-                                     candidateKey->physicalDevice.value)
-                       : std::string{"absent"},
+          candidateKey
+              ? fmt::format("present(surface={},presentation={},drawable={},device={})",
+                            candidateKey->surface.generation, candidateKey->presentation.value,
+                            candidateKey->drawable.value, candidateKey->physicalDevice.value)
+              : std::string{"absent"},
           static_cast<bool>(candidateDescriptionOwner),
           candidateDescription ? static_cast<int>(candidateDescription->state) : -1,
           candidateDescription ? candidateDescription->preparedResourceGeneration : 0,
           candidateDescription ? describeDescription(candidateDescription->parameters)
                                : std::string{"absent"},
           previousRuntimeEnvironment ? previousRuntimeEnvironment->Identity().displayGeneration : 0,
-          previousRuntimeEnvironment ? previousRuntimeEnvironment->Identity().settingsGeneration : 0,
+          previousRuntimeEnvironment ? previousRuntimeEnvironment->Identity().settingsGeneration
+                                     : 0,
           recipe.outputEnvironment.Identity().displayGeneration,
           recipe.outputEnvironment.Identity().settingsGeneration,
           candidatePolicy ? candidatePolicy->authorityIdentity : 0,
@@ -1325,17 +1322,16 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
           static_cast<int>(recipe.outputPolicy.outputPrimaries),
           snapshot ? snapshot->surfaceIdentity.generation : 0,
           snapshot ? snapshot->drawableGeneration.value : 0,
-          snapshot && snapshot->physicalDeviceIdentity ? snapshot->physicalDeviceIdentity->value : 0,
+          snapshot && snapshot->physicalDeviceIdentity ? snapshot->physicalDeviceIdentity->value
+                                                       : 0,
           snapshot ? snapshot->outputEnvironmentIdentity.displayGeneration : 0,
           snapshot ? snapshot->outputEnvironmentIdentity.settingsGeneration : 0,
-          snapshot ? snapshot->guiExtent.width : 0,
-          snapshot ? snapshot->guiExtent.height : 0,
+          snapshot ? snapshot->guiExtent.width : 0, snapshot ? snapshot->guiExtent.height : 0,
           recipe.runtimeOutputRequest.has_value(),
           recipe.runtimeOutputRequest ? recipe.runtimeOutputRequest->generation : 0,
           recipe.runtimeOutputRequest ? static_cast<int>(recipe.runtimeOutputRequest->domain) : -1,
-          recipe.runtimeOutputRequest
-              ? static_cast<int>(recipe.runtimeOutputRequest->participants)
-              : -1,
+          recipe.runtimeOutputRequest ? static_cast<int>(recipe.runtimeOutputRequest->participants)
+                                      : -1,
           recipe.outputTransitionCorrelation
               ? recipe.outputTransitionCorrelation->coordinatorLifetimeIdentity.value
               : 0,
@@ -1344,8 +1340,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
               : 0,
           recipe.outputTransitionCorrelation.has_value(),
           recipe.outputEnvironment.Identity().displayGeneration,
-          recipe.outputEnvironment.Identity().settingsGeneration,
-          recipe.surfaceIdentity.generation,
+          recipe.outputEnvironment.Identity().settingsGeneration, recipe.surfaceIdentity.generation,
           recipe.guiTargetGeneration);
     }
   }
@@ -1427,7 +1422,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
   {
     m_stagedSuccessor->recipeRevision = m_recipeRevision;
     m_stagedSuccessor->preparationIntent = m_recipe.videoOutputPreparationIntent;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-VIDEO-CANDIDATE state=RETAINED reason=FRAME_INTENT_REFRESH "
         "candidateOwner={} runtimeGeneration={} sourceEpoch={} sourceSequence={} "
@@ -1449,7 +1444,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
     // ArmStagedSdrVideoGuiCandidate(), which adopts the correlation as output provenance after
     // the host confirms it is current; presentation authority is unchanged.
     m_stagedSuccessor->recipeRevision = m_recipeRevision;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-VIDEO-CANDIDATE state=RETAINED reason=SDR_VIDEO_GUI_CORRELATION_ADOPTION "
         "candidateOwner={} runtimeGeneration={} correlation={}:{} recipeRevision={} "
@@ -1669,7 +1664,7 @@ bool VulkanRuntimeGenerationController::ArmStagedCandidateForPresentation(
     transaction.correlation = correlation;
     m_recipe.outputTransitionCorrelation = correlation;
     ++m_recipeRevision;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} presentationArm=ARMED "
         "route=PQ_VIDEO_GUI_ACTIVATION_TRANSACTION correlation={}:{} targetGeneration={} "
@@ -1729,13 +1724,12 @@ bool VulkanRuntimeGenerationController::ArmStagedCandidateForPresentation(
   // This changes only the staged candidate's authorization to approach the existing physical
   // activation transaction. It does not mutate PTA or the active presentation target.
   m_stagedSuccessor->presentationArm = VulkanRuntimePresentationArmState::ARMED;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} presentationArm=ARMED "
       "correlation={}:{}",
       binding.candidateOwner.value, binding.candidateRuntimeGeneration,
-      correlation.coordinatorLifetimeIdentity.value,
-      correlation.transitionGeneration);
+      correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration);
   return true;
 }
 
@@ -1795,7 +1789,7 @@ bool VulkanRuntimeGenerationController::ArmStagedRuntimeOutputCandidate(
   staged.outputCandidateScope = scope;
   staged.presentationCorrelation = correlation;
   staged.presentationArm = VulkanRuntimePresentationArmState::ARMED;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} presentationArm=ARMED "
       "participant=GUI_ONLY request={} correlation={}:{} targetGeneration={} surfaceGeneration={} "
@@ -1818,15 +1812,14 @@ bool VulkanRuntimeGenerationController::ArmStagedSdrVideoGuiCandidate(
     if (reason != lastRejection)
     {
       lastRejection = reason;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-RUNTIME-EXECUTION route=COLLECTOR_SDR_VIDEO_GUI arm=REJECTED stage=CONTROLLER "
           "candidate={} correlation={}:{} reason={}",
           m_stagedSuccessor && m_stagedSuccessor->candidate
               ? m_stagedSuccessor->candidate->OwnerInstanceIdentity().value
               : 0,
-          correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
-          reason);
+          correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration, reason);
     }
     return false;
   };
@@ -1949,7 +1942,7 @@ bool VulkanRuntimeGenerationController::ArmStagedSdrVideoGuiCandidate(
 
   staged.presentationCorrelation = correlation;
   staged.presentationArm = VulkanRuntimePresentationArmState::ARMED;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} presentationArm=ARMED "
       "route=COLLECTOR_SDR_VIDEO_GUI correlation={}:{} recipeRevision={} "
@@ -1979,7 +1972,7 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
       m_state.CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
       m_state.ShutdownRequested() || m_retainedPredecessor)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-EXECUTION-HANDOFF result=REJECTED reason=CONTROLLER_STATE "
         "scopeValid={} correlationValid={} stagedPresent={} candidatePresent={} "
@@ -2034,7 +2027,7 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
       qualification->executionContextGeneration == scope.executionContextGeneration;
   if (!resourcesMatch)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-EXECUTION-HANDOFF result=REJECTED reason=CANDIDATE_RESOURCES "
         "ownerMatch={} runtimeMatch={} realizationMatch={} ptaGenerationMatch={} "
@@ -2054,10 +2047,10 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
         qualification && qualification->presentationGeneration == scope.presentationGeneration &&
             qualification->presentationIdentity == scope.presentationIdentity,
         qualification && qualification->imageDescriptionResourceGeneration ==
-                              scope.imageDescriptionResourceGeneration,
+                             scope.imageDescriptionResourceGeneration,
         qualification && qualification->guiTargetPoolGeneration == scope.guiResourceGeneration,
-        qualification && qualification->executionContextGeneration ==
-                              scope.executionContextGeneration);
+        qualification &&
+            qualification->executionContextGeneration == scope.executionContextGeneration);
     return VulkanRuntimeExecutionHandoffResult::REJECTED_CANDIDATE_RESOURCES;
   }
 
@@ -2067,7 +2060,7 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
                                   !candidate.IsActive();
   if (!preparationMatches)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-EXECUTION-HANDOFF result=REJECTED reason=CANDIDATE_PREPARATION "
         "preparedWithoutPresentation={} targetPresent={} targetReady={} candidateActive={}",
@@ -2129,7 +2122,7 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
   m_activeExecutionRecord = staged.executionRecord;
   staged.executionHandedOff = true;
   staged.executionPublished = true;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-EXECUTION-HANDOFF result=EXECUTION_CURRENT request={} "
       "correlation={}:{} predecessorOwner={} predecessorRuntimeGeneration={} "
@@ -2187,9 +2180,8 @@ bool VulkanRuntimeGenerationController::CanBeginUncorrelatedPqGeometryVideoFrame
     if (!loggedNoTransaction)
     {
       loggedNoTransaction = true;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "VULKAN-PQ-GEOMETRY-BOOTSTRAP result=REJECTED reason=NO_ACTIVATION_TRANSACTION");
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO, "VULKAN-PQ-GEOMETRY-BOOTSTRAP result=REJECTED reason=NO_ACTIVATION_TRANSACTION");
     }
     return false;
   }
@@ -2205,8 +2197,8 @@ bool VulkanRuntimeGenerationController::CanBeginUncorrelatedPqGeometryVideoFrame
     if (reason != lastMissing)
     {
       lastMissing = reason;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGINFO, "VULKAN-PQ-GEOMETRY-BOOTSTRAP result=REJECTED reason={}", reason);
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-PQ-GEOMETRY-BOOTSTRAP result=REJECTED reason={}",
+                                reason);
     }
     return false;
   }
@@ -2370,24 +2362,24 @@ bool VulkanRuntimeGenerationController::BeginRender() noexcept
                              ? "GENERATION_ADMISSION_REJECTED"
                          : !baseRenderReady ? "BASE_RENDER_REJECTED"
                                             : "ADMITTED";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-              LOGINFO,
-              "VULKAN-GUI-BEGIN-RENDER result={} reason={} progressReason={} controllerProgress={} "
-              "generationState={} admittedDrawable={} latestDrawable={} runtimeOwner={} "
-              "runtimeGeneration={} runtimeState={} guiPresent={} guiExecutorState={} "
-              "guiContentDefined={} firstPresentationAuthority={} firstAttemptState={} "
-              "generationAdmitted={} baseRenderEntered={} baseRenderReady={} "
-              "uncorrelatedPqVideoBootstrap={}",
-              baseRenderReady, reason, LastProgressFailureReason(), static_cast<int>(progress),
-              GenerationStateName(m_state.CurrentState()), AdmittedGeneration(),
-              LatestRequestedGeneration(),
-              m_currentRuntime ? m_currentRuntime->OwnerInstanceIdentity().value : 0,
-              m_currentRuntime ? m_currentRuntime->Generation() : 0,
-              m_currentRuntime ? static_cast<int>(m_currentRuntime->State()) : -1,
-              gui != nullptr, gui ? static_cast<int>(gui->Frame().State()) : -1, guiDefined,
-              m_pendingFirstPresentationAuthority.has_value(),
-              static_cast<int>(m_firstPresentationAttemptState), generationAdmitted,
-              baseRenderEntered, baseRenderReady, uncorrelatedPqFrame);
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-GUI-BEGIN-RENDER result={} reason={} progressReason={} controllerProgress={} "
+        "generationState={} admittedDrawable={} latestDrawable={} runtimeOwner={} "
+        "runtimeGeneration={} runtimeState={} guiPresent={} guiExecutorState={} "
+        "guiContentDefined={} firstPresentationAuthority={} firstAttemptState={} "
+        "generationAdmitted={} baseRenderEntered={} baseRenderReady={} "
+        "uncorrelatedPqVideoBootstrap={}",
+        baseRenderReady, reason, LastProgressFailureReason(), static_cast<int>(progress),
+        GenerationStateName(m_state.CurrentState()), AdmittedGeneration(),
+        LatestRequestedGeneration(),
+        m_currentRuntime ? m_currentRuntime->OwnerInstanceIdentity().value : 0,
+        m_currentRuntime ? m_currentRuntime->Generation() : 0,
+        m_currentRuntime ? static_cast<int>(m_currentRuntime->State()) : -1, gui != nullptr,
+        gui ? static_cast<int>(gui->Frame().State()) : -1, guiDefined,
+        m_pendingFirstPresentationAuthority.has_value(),
+        static_cast<int>(m_firstPresentationAttemptState), generationAdmitted, baseRenderEntered,
+        baseRenderReady, uncorrelatedPqFrame);
   }
   // Keep the test-visible snapshot current even when an unchanged refusal is correctly
   // suppressed from the flight log.
@@ -2486,7 +2478,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       m_firstPresentationFeedbackId = 0;
       m_pendingFirstPresentationOutcome.reset();
       m_firstPresentationAttemptState = FirstPresentationAttemptState::DISCARDED;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "PRESENTATION_ATTEMPT state=DISCARDED_CONSUMED feedbackId={} retry=ELIGIBLE "
           "activationAuthority=RETAINED",
@@ -2658,10 +2650,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       return VulkanRuntimeGenerationProgress::WAITING;
     if (abandonment != KODI::VIDEO::OutputActivationCommitGateResult::COMMITTED)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGFATAL,
-          "PHYSICAL_ACTIVATION_ABANDON phase=COMMIT result=REJECTED "
-          "reason=EXACT_AUTHORITY_NO_LONGER_CURRENT");
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGFATAL,
+                                "PHYSICAL_ACTIVATION_ABANDON phase=COMMIT result=REJECTED "
+                                "reason=EXACT_AUTHORITY_NO_LONGER_CURRENT");
       return VulkanRuntimeGenerationProgress::UNAVAILABLE;
     }
 
@@ -2674,11 +2665,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
                                        "POST_EXECUTION_ACTIVATION_ABANDONED");
     RevokeStagedSuccessor();
     m_stagedPreparationFailure.reset();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO,
-        "PHYSICAL_ACTIVATION_ABANDON phase=COMMIT result=COMPLETE "
-        "feedbackProvenance={} candidateExecutionHistory=PRESERVED predecessorPhysicalTruth=PRESERVED",
-        provenance);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "PHYSICAL_ACTIVATION_ABANDON phase=COMMIT result=COMPLETE "
+                              "feedbackProvenance={} candidateExecutionHistory=PRESERVED "
+                              "predecessorPhysicalTruth=PRESERVED",
+                              provenance);
   }
 
   if (m_state.ShutdownRequested())
@@ -2819,7 +2810,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       return VulkanRuntimeGenerationProgress::WAITING;
     }
     m_discardedGeometrySuccessorRetirement.reset();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-PQ-GEOMETRY-SUPERSESSION phase=NEW_CANDIDATE_AUTHORIZED drawable={} "
         "preparingTargetWasReleased=true physicalPredecessorRetained=true",
@@ -2882,12 +2873,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       if (m_currentRuntime && m_stagedSuccessor && m_stagedSuccessor->candidate &&
           m_stagedSuccessor->candidatePublicationReady)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
-            LOGINFO,
-            "VULKAN_RUNTIME_STAGE state=PROMOTE_PREPARED_STAGED_SUCCESSOR "
-            "drawable_generation={} recipe_revision={}",
-            snapshot->drawableGeneration.value,
-            m_recipeRevision);
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                  "VULKAN_RUNTIME_STAGE state=PROMOTE_PREPARED_STAGED_SUCCESSOR "
+                                  "drawable_generation={} recipe_revision={}",
+                                  snapshot->drawableGeneration.value, m_recipeRevision);
 
         return PromoteStagedSuccessor(*snapshot);
       }
@@ -3250,7 +3239,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
   if (snapshot->drawableGeneration.value != m_state.LatestRequestedGeneration())
   {
     m_lastProgressFailureReason = "REPLACEMENT_NATIVE_DRAWABLE_NOT_LATEST";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-REPLACEMENT result=WAITING stage=NATIVE_DRAWABLE_NOT_LATEST "
         "snapshotDrawable={} controllerDesiredDrawable={} surface={} geometryDrawable={} "
@@ -3258,8 +3247,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
         snapshot->drawableGeneration.value, m_state.LatestRequestedGeneration(),
         snapshot->surfaceIdentity.generation,
         snapshot->geometry.drawableGeneration ? snapshot->geometry.drawableGeneration->value : 0,
-        snapshot->guiExtent.width,
-        snapshot->guiExtent.height);
+        snapshot->guiExtent.width, snapshot->guiExtent.height);
     m_state.CandidateBecameStale(snapshot->drawableGeneration.value);
     return VulkanRuntimeGenerationProgress::WAITING;
   }
@@ -3337,7 +3325,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
     m_lastProgressFailureReason =
         realizationIdentityMatches ? "REPLACEMENT_FINAL_OUTPUT_ENVIRONMENT_MISMATCH"
                                    : "REPLACEMENT_FINAL_REALIZATION_IDENTITY_MISMATCH";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "VULKAN-RUNTIME-REPLACEMENT result=WAITING stage=FINAL_SNAPSHOT_MISMATCH "
         "reason={} candidateOwner={} candidateRuntimeGeneration={} "
@@ -3347,8 +3335,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
         m_lastProgressFailureReason, candidate->OwnerInstanceIdentity().value,
         candidate->Generation(), latest->surfaceIdentity.generation,
         latest->geometry.generation ? latest->geometry.generation->value : 0,
-        latest->drawableGeneration.value,
-        candidateKey ? candidateKey->surface.generation : 0,
+        latest->drawableGeneration.value, candidateKey ? candidateKey->surface.generation : 0,
         candidateKey ? candidateKey->surface.generation : 0,
         candidateKey ? candidateKey->presentation.value : 0,
         candidateKey ? candidateKey->drawable.value : 0,
@@ -3412,7 +3399,7 @@ void VulkanRuntimeGenerationController::RevokeStagedSuccessor(const char* reason
       if (m_activeExecutionRecord == staged.executionRecord)
         m_activeExecutionRecord.reset();
       m_state.Fail();
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "VULKAN-RUNTIME-EXECUTION-HANDOFF result=REVOKE_FAILED "
           "reason=EXACT_CANDIDATE_NOT_CURRENT candidateOwner={} candidateRuntimeGeneration={}",
@@ -3454,15 +3441,16 @@ void VulkanRuntimeGenerationController::RevokeStagedSuccessor(const char* reason
         !unpresentedCandidate || staged.candidate->AuthorizeUnpresentedCandidateRetirement();
     if (unpresentedCandidate && !retirementAuthorized)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
-          LOGWARNING,
-          "VULKAN-CANDIDATE-RETIREMENT authorization=REJECTED reason=PHYSICAL_PRESENTATION_IN_FLIGHT "
-          "candidateOwner={} runtimeGeneration={} recipeRevision={}/{}",
-          staged.candidate->OwnerInstanceIdentity().value, staged.candidate->Generation(),
-          staged.recipeRevision, m_recipeRevision);
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGWARNING,
+                                "VULKAN-CANDIDATE-RETIREMENT authorization=REJECTED "
+                                "reason=PHYSICAL_PRESENTATION_IN_FLIGHT "
+                                "candidateOwner={} runtimeGeneration={} recipeRevision={}/{}",
+                                staged.candidate->OwnerInstanceIdentity().value,
+                                staged.candidate->Generation(), staged.recipeRevision,
+                                m_recipeRevision);
     }
     const bool quiesceStarted = staged.candidate->BeginQuiesce();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         quiesceStarted ? LOGWARNING : LOGERROR,
         "VULKAN-CANDIDATE-EXECUTION transition={}->{} reason={} authority=RUNTIME_RECIPE "
         "candidateOwner={} "
@@ -3677,7 +3665,7 @@ void VulkanRuntimeGenerationController::ReportStagedSuccessorRetirement(
     return;
   m_lastStagedSuccessorRetirementDiagnostic = std::move(key);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-STALE-CANDIDATE-RETIREMENT owner={} runtimeGeneration={} "
       "desiredRecipeRevision={} stagedRecipeRevision={} lifecycle={} executionLeases={} "
@@ -3691,8 +3679,7 @@ void VulkanRuntimeGenerationController::ReportStagedSuccessorRetirement(
       staged.executionRecord ? staged.executionRecord->OutstandingLeases() : 0, ownership.gui,
       ownership.video, ownership.composition, ownership.output, ownership.presentation,
       candidate.IsLocallyQuiescent(), candidate.IsSharedFoundationQuiescent(),
-      runtimeCommands.runtimeOutstanding,
-      runtimeCommands.sameOwnerOtherGenerationOutstanding,
+      runtimeCommands.runtimeOutstanding, runtimeCommands.sameOwnerOtherGenerationOutstanding,
       runtimeCommands.unknownOutstanding, runtimeCommands.otherRuntimeOutstanding,
       static_cast<int>(commandObservation.status), commandObservation.obligations.size(),
       static_cast<int>(hostProgress),
@@ -3700,7 +3687,7 @@ void VulkanRuntimeGenerationController::ReportStagedSuccessorRetirement(
       runtimeRetired, reason);
 
   if (pqOutput)
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-STALE-CANDIDATE-PQ-OUTPUT owner={} runtimeGeneration={} "
         "executorState={} executorLease={} executorCompletedResult={} "
@@ -3719,7 +3706,7 @@ void VulkanRuntimeGenerationController::ReportStagedSuccessorRetirement(
   {
     for (const auto& command : commandObservation.obligations)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-STALE-CANDIDATE-COMMAND owner={} runtimeGeneration={} "
           "commandOwner={} commandRuntimeGeneration={} commandBackend={} commandPhysicalDevice={} "
@@ -3733,12 +3720,11 @@ void VulkanRuntimeGenerationController::ReportStagedSuccessorRetirement(
           static_cast<int>(command.origin.executionContext.backendType),
           command.origin.executionContext.physicalDevice.value,
           command.origin.executionContext.contextGeneration,
-          command.origin.runtimeLocalDependenciesQualified, command.slot,
-          command.instance.value, static_cast<int>(command.state),
-          static_cast<int>(command.action), command.completion.executionContext.contextGeneration,
-          command.completion.queue.family, command.completion.queue.index,
-          command.completion.timelineValue, static_cast<int>(command.failure.phase),
-          static_cast<int>(command.failure.submission),
+          command.origin.runtimeLocalDependenciesQualified, command.slot, command.instance.value,
+          static_cast<int>(command.state), static_cast<int>(command.action),
+          command.completion.executionContext.contextGeneration, command.completion.queue.family,
+          command.completion.queue.index, command.completion.timelineValue,
+          static_cast<int>(command.failure.phase), static_cast<int>(command.failure.submission),
           static_cast<int>(command.failure.queueSubmitResult),
           static_cast<int>(command.failure.markerStatus),
           static_cast<int>(command.failure.completionStatus));
@@ -3988,7 +3974,7 @@ VulkanRuntimeGenerationController::ProgressDiscardedGeometrySuccessorRetirement(
   const auto pqVideoGui = m_discardedGeometrySuccessorRetirement->pqVideoGui;
   const auto predecessorIdentity =
       m_discardedGeometrySuccessorRetirement->physicalPredecessorRuntime;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-GEOMETRY-RETIREMENT phase=DISCARDED_EXECUTION_SUCCESSOR_TERMINAL "
       "discardedOwner={} discardedRuntimeGeneration={} discardedTargetGeneration={} "
@@ -4054,7 +4040,7 @@ VulkanRuntimeGenerationController::ProgressDiscardedGeometrySuccessorRetirement(
       return Progress::WAITING;
     }
     m_discardedGeometrySuccessorRetirement.reset();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-PQ-GEOMETRY-SUPERSESSION phase=NEW_CANDIDATE_AUTHORIZED drawable={} "
         "preparingTargetWasReleased=true physicalPredecessorRetained=true",
@@ -4064,7 +4050,7 @@ VulkanRuntimeGenerationController::ProgressDiscardedGeometrySuccessorRetirement(
 
   m_discardedGeometrySuccessorRetirement.reset();
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-GEOMETRY-RETIREMENT phase=PHYSICAL_PREDECESSOR_RETAINED_FOR_BUILD "
       "owner={} runtimeGeneration={} activeDrawable={} requestedDrawable={}",
@@ -4145,7 +4131,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     }
     ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority, m_activeExecutionRecord,
                                        "DISCARDED_GEOMETRY_SUCCESSOR_QUIESCE");
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-GEOMETRY-RETIREMENT phase=DISCARDED_EXECUTION_SUCCESSOR_QUIESCING "
         "discardedOwner={} discardedRuntimeGeneration={} discardedDrawable={} "
@@ -4501,7 +4487,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     m_failedPreparationTargetCancellationComplete =
         m_host.CancelFailedVideoOutputPreparation(*m_recipe.videoOutputPreparationIntent);
     if (m_failedPreparationTargetCancellationComplete)
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-CANDIDATE-PREPARATION result=PARKED targetCancelled=true "
           "intent={} targetGeneration={} source={}:{}:{}",
@@ -4630,120 +4616,113 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
 
     const auto targetGeneration = [](const auto& target)
     { return target ? target->generation.value : uint64_t{0}; };
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-RUNTIME-STAGE-GATE recipeRevision={} route={} outputPolicy={}/{} "
-              "prepPresent={} prepSource={}:{} prepTarget={}/{}:{} "
-              "ptaActive={}/{}:{}:{}/{}/{}/{}/{} ptaPreparing={}/{}:{}:{}/{}/{}/{}/{} "
-              "ptaRetiring={}/{}:{}:{}/{}/{}/{}/{} activeRuntime={} activePta={}/{}:{} "
-              "retainedRuntime={} retainedPta={}/{}:{} requiredByPTA={} retainedLeases={} "
-              "retainedRefs={}/{}/{}/{}/{} candidateDescriptionTerminal={} "
-              "retainedResourcesTerminal={} hostCanStage={} eligible={} buildReadiness={} "
-              "candidateAttempted={} candidateGeneration={} result={} reason={}",
-              m_recipeRevision,
-              m_recipe.videoOutputPreparationIntent ? "VIDEO_GUI_SUCCESSOR" : "RUNTIME_SUCCESSOR",
-              static_cast<int>(m_recipe.outputPolicy.encoding),
-              static_cast<int>(m_recipe.outputPolicy.outputPrimaries),
-              m_recipe.videoOutputPreparationIntent.has_value(),
-              m_recipe.videoOutputPreparationIntent
-                  ? m_recipe.videoOutputPreparationIntent->sourceIdentity.epoch
-                  : 0,
-              m_recipe.videoOutputPreparationIntent
-                  ? m_recipe.videoOutputPreparationIntent->sourceIdentity.timelineGeneration
-                  : 0,
-              m_recipe.videoOutputPreparationIntent
-                  ? m_recipe.videoOutputPreparationIntent->presentationTargetGeneration.value
-                  : 0,
-              m_recipe.videoOutputPreparationIntent
-                  ? m_recipe.videoOutputPreparationIntent->presentationTargetIdentity.surface.generation
-                  : 0,
-              m_recipe.videoOutputPreparationIntent
-                  ? m_recipe.videoOutputPreparationIntent->presentationTargetIdentity.drawable.value
-                  : 0,
-              targetGeneration(presentationTargets.active),
-              presentationTargets.active ? presentationTargets.active->identity.surface.generation : 0,
-              presentationTargets.active ? presentationTargets.active->identity.drawable.value : 0,
-              presentationTargets.active
-                  ? static_cast<int>(presentationTargets.active->identity.output.surfaceEncoding)
-                  : -1,
-              presentationTargets.active
-                  ? static_cast<int>(presentationTargets.active->identity.output.primaries)
-                  : -1,
-              presentationTargets.active
-                  ? static_cast<int>(presentationTargets.active->identity.output.transfer)
-                  : -1,
-              presentationTargets.active
-                  ? static_cast<int>(presentationTargets.active->identity.output.range)
-                  : -1,
-              presentationTargets.active
-                  ? static_cast<int>(presentationTargets.active->identity.output.targetEncoding)
-                  : -1,
-              targetGeneration(presentationTargets.preparing),
-              presentationTargets.preparing
-                  ? presentationTargets.preparing->identity.surface.generation
-                  : 0,
-              presentationTargets.preparing
-                  ? presentationTargets.preparing->identity.drawable.value
-                  : 0,
-              presentationTargets.preparing
-                  ? static_cast<int>(presentationTargets.preparing->identity.output.surfaceEncoding)
-                  : -1,
-              presentationTargets.preparing
-                  ? static_cast<int>(presentationTargets.preparing->identity.output.primaries)
-                  : -1,
-              presentationTargets.preparing
-                  ? static_cast<int>(presentationTargets.preparing->identity.output.transfer)
-                  : -1,
-              presentationTargets.preparing
-                  ? static_cast<int>(presentationTargets.preparing->identity.output.range)
-                  : -1,
-              presentationTargets.preparing
-                  ? static_cast<int>(presentationTargets.preparing->identity.output.targetEncoding)
-                  : -1,
-              targetGeneration(presentationTargets.retiring),
-              presentationTargets.retiring
-                  ? presentationTargets.retiring->identity.surface.generation
-                  : 0,
-              presentationTargets.retiring
-                  ? presentationTargets.retiring->identity.drawable.value
-                  : 0,
-              presentationTargets.retiring
-                  ? static_cast<int>(presentationTargets.retiring->identity.output.surfaceEncoding)
-                  : -1,
-              presentationTargets.retiring
-                  ? static_cast<int>(presentationTargets.retiring->identity.output.primaries)
-                  : -1,
-              presentationTargets.retiring
-                  ? static_cast<int>(presentationTargets.retiring->identity.output.transfer)
-                  : -1,
-              presentationTargets.retiring
-                  ? static_cast<int>(presentationTargets.retiring->identity.output.range)
-                  : -1,
-              presentationTargets.retiring
-                  ? static_cast<int>(presentationTargets.retiring->identity.output.targetEncoding)
-                  : -1,
-              m_currentRuntime->Generation(), m_currentRuntime->OutputPresentationTargetGeneration(),
-              m_currentRuntime->OutputPresentationTargetIdentity().surface.generation,
-              m_currentRuntime->OutputPresentationTargetIdentity().drawable.value,
-              m_retainedPredecessor ? m_retainedPredecessor->Generation() : 0,
-              m_retainedPredecessor
-                  ? m_retainedPredecessor->OutputPresentationTargetGeneration()
-                  : 0,
-              m_retainedPredecessor
-                  ? m_retainedPredecessor->OutputPresentationTargetIdentity().surface.generation
-                  : 0,
-              m_retainedPredecessor
-                  ? m_retainedPredecessor->OutputPresentationTargetIdentity().drawable.value
-                  : 0,
-              retainedRequiredByPta,
-              m_retainedExecutionRecord ? m_retainedExecutionRecord->OutstandingLeases() : 0,
-              retainedOwnership.gui, retainedOwnership.composition, retainedOwnership.output,
-              retainedOwnership.presentation, retainedOwnership.video,
-              m_retainedPredecessor
-                  ? m_retainedPredecessor->IsCandidateImageDescriptionRetirementTerminal()
-                  : true,
-              retainedResourcesTerminal, hostCanStage(), static_cast<int>(eligibility),
-              static_cast<int>(buildReadiness), candidateConstructionAttempted,
-              candidate ? candidate->Generation() : 0, result, reason);
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-RUNTIME-STAGE-GATE recipeRevision={} route={} outputPolicy={}/{} "
+        "prepPresent={} prepSource={}:{} prepTarget={}/{}:{} "
+        "ptaActive={}/{}:{}:{}/{}/{}/{}/{} ptaPreparing={}/{}:{}:{}/{}/{}/{}/{} "
+        "ptaRetiring={}/{}:{}:{}/{}/{}/{}/{} activeRuntime={} activePta={}/{}:{} "
+        "retainedRuntime={} retainedPta={}/{}:{} requiredByPTA={} retainedLeases={} "
+        "retainedRefs={}/{}/{}/{}/{} candidateDescriptionTerminal={} "
+        "retainedResourcesTerminal={} hostCanStage={} eligible={} buildReadiness={} "
+        "candidateAttempted={} candidateGeneration={} result={} reason={}",
+        m_recipeRevision,
+        m_recipe.videoOutputPreparationIntent ? "VIDEO_GUI_SUCCESSOR" : "RUNTIME_SUCCESSOR",
+        static_cast<int>(m_recipe.outputPolicy.encoding),
+        static_cast<int>(m_recipe.outputPolicy.outputPrimaries),
+        m_recipe.videoOutputPreparationIntent.has_value(),
+        m_recipe.videoOutputPreparationIntent
+            ? m_recipe.videoOutputPreparationIntent->sourceIdentity.epoch
+            : 0,
+        m_recipe.videoOutputPreparationIntent
+            ? m_recipe.videoOutputPreparationIntent->sourceIdentity.timelineGeneration
+            : 0,
+        m_recipe.videoOutputPreparationIntent
+            ? m_recipe.videoOutputPreparationIntent->presentationTargetGeneration.value
+            : 0,
+        m_recipe.videoOutputPreparationIntent
+            ? m_recipe.videoOutputPreparationIntent->presentationTargetIdentity.surface.generation
+            : 0,
+        m_recipe.videoOutputPreparationIntent
+            ? m_recipe.videoOutputPreparationIntent->presentationTargetIdentity.drawable.value
+            : 0,
+        targetGeneration(presentationTargets.active),
+        presentationTargets.active ? presentationTargets.active->identity.surface.generation : 0,
+        presentationTargets.active ? presentationTargets.active->identity.drawable.value : 0,
+        presentationTargets.active
+            ? static_cast<int>(presentationTargets.active->identity.output.surfaceEncoding)
+            : -1,
+        presentationTargets.active
+            ? static_cast<int>(presentationTargets.active->identity.output.primaries)
+            : -1,
+        presentationTargets.active
+            ? static_cast<int>(presentationTargets.active->identity.output.transfer)
+            : -1,
+        presentationTargets.active
+            ? static_cast<int>(presentationTargets.active->identity.output.range)
+            : -1,
+        presentationTargets.active
+            ? static_cast<int>(presentationTargets.active->identity.output.targetEncoding)
+            : -1,
+        targetGeneration(presentationTargets.preparing),
+        presentationTargets.preparing ? presentationTargets.preparing->identity.surface.generation
+                                      : 0,
+        presentationTargets.preparing ? presentationTargets.preparing->identity.drawable.value : 0,
+        presentationTargets.preparing
+            ? static_cast<int>(presentationTargets.preparing->identity.output.surfaceEncoding)
+            : -1,
+        presentationTargets.preparing
+            ? static_cast<int>(presentationTargets.preparing->identity.output.primaries)
+            : -1,
+        presentationTargets.preparing
+            ? static_cast<int>(presentationTargets.preparing->identity.output.transfer)
+            : -1,
+        presentationTargets.preparing
+            ? static_cast<int>(presentationTargets.preparing->identity.output.range)
+            : -1,
+        presentationTargets.preparing
+            ? static_cast<int>(presentationTargets.preparing->identity.output.targetEncoding)
+            : -1,
+        targetGeneration(presentationTargets.retiring),
+        presentationTargets.retiring ? presentationTargets.retiring->identity.surface.generation
+                                     : 0,
+        presentationTargets.retiring ? presentationTargets.retiring->identity.drawable.value : 0,
+        presentationTargets.retiring
+            ? static_cast<int>(presentationTargets.retiring->identity.output.surfaceEncoding)
+            : -1,
+        presentationTargets.retiring
+            ? static_cast<int>(presentationTargets.retiring->identity.output.primaries)
+            : -1,
+        presentationTargets.retiring
+            ? static_cast<int>(presentationTargets.retiring->identity.output.transfer)
+            : -1,
+        presentationTargets.retiring
+            ? static_cast<int>(presentationTargets.retiring->identity.output.range)
+            : -1,
+        presentationTargets.retiring
+            ? static_cast<int>(presentationTargets.retiring->identity.output.targetEncoding)
+            : -1,
+        m_currentRuntime->Generation(), m_currentRuntime->OutputPresentationTargetGeneration(),
+        m_currentRuntime->OutputPresentationTargetIdentity().surface.generation,
+        m_currentRuntime->OutputPresentationTargetIdentity().drawable.value,
+        m_retainedPredecessor ? m_retainedPredecessor->Generation() : 0,
+        m_retainedPredecessor ? m_retainedPredecessor->OutputPresentationTargetGeneration() : 0,
+        m_retainedPredecessor
+            ? m_retainedPredecessor->OutputPresentationTargetIdentity().surface.generation
+            : 0,
+        m_retainedPredecessor
+            ? m_retainedPredecessor->OutputPresentationTargetIdentity().drawable.value
+            : 0,
+        retainedRequiredByPta,
+        m_retainedExecutionRecord ? m_retainedExecutionRecord->OutstandingLeases() : 0,
+        retainedOwnership.gui, retainedOwnership.composition, retainedOwnership.output,
+        retainedOwnership.presentation, retainedOwnership.video,
+        m_retainedPredecessor
+            ? m_retainedPredecessor->IsCandidateImageDescriptionRetirementTerminal()
+            : true,
+        retainedResourcesTerminal, hostCanStage(), static_cast<int>(eligibility),
+        static_cast<int>(buildReadiness), candidateConstructionAttempted,
+        candidate ? candidate->Generation() : 0, result, reason);
   };
   const auto prepareCandidatePublication =
       [this](const std::shared_ptr<VulkanRuntimeBundle>& candidate, bool& attempted,
@@ -4753,13 +4732,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
 
         attempted = true;
         const auto result = m_host.PrepareCandidatePublication(*candidate);
-        KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                                   "TRANSITION-ACTIVATION-CANDIDATE-PUBLICATION readiness={} "
-                                   "correlation={} candidateOwner={} "
-                                   "beforeQuiescence=true",
-                                   static_cast<int>(result),
-                                   candidate->OutputTransitionProvenance().has_value(),
-                                   candidate->OwnerInstanceIdentity().value);
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                  "TRANSITION-ACTIVATION-CANDIDATE-PUBLICATION readiness={} "
+                                  "correlation={} candidateOwner={} "
+                                  "beforeQuiescence=true",
+                                  static_cast<int>(result),
+                                  candidate->OutputTransitionProvenance().has_value(),
+                                  candidate->OwnerInstanceIdentity().value);
         if (result == CandidatePublicationReadiness::READY)
         {
           ready = true;
@@ -4806,7 +4785,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
           m_executionAuthority->PublishCandidate(staged.executionRecord,
                                                  "CANDIDATE_VIDEO_EXECUTION_READY");
           staged.executionPublished = true;
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGINFO,
               "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} authority=AVAILABLE "
               "presentation=UNCHANGED",
@@ -4896,7 +4875,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
           m_host.IsSealedCandidateVideoOutputOvertaken(
               *staged.candidate, *staged.presentationCorrelation))
       {
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGINFO,
             "TRANSITION-CANDIDATE-T-SUPERSESSION action=REVOKE_UNPRESENTED_CANDIDATE "
             "owner={} runtime={} correlation={}:{} predecessorRetained=true",
@@ -4976,7 +4955,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
               m_host.FinishOutputActivationCancellation(staged.outputPreparation);
               staged.outputPreparation.deferralBegun = false;
             }
-            KODI_VULKAN_DIAGNOSTIC_LOG(
+            KODI_VIDEO_DIAGNOSTIC_LOG(
                 LOGWARNING,
                 "TRANSITION-ACTIVATION-PREFLIGHT result=WAITING candidateOwner={} "
                 "candidateRuntime={} "
@@ -5337,16 +5316,14 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
         if (!runtimeQuiesceStarted)
         {
           m_lastProgressFailureReason = "ARMED_CANDIDATE_RUNTIME_QUIESCE_REJECTED";
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGERROR,
               "VULKAN-RUNTIME-REVERSE-OUTPUT result=UNAVAILABLE "
               "reason={} state={} runtimeState={} "
               "candidateRuntime={} candidateGeneration={}",
-              m_lastProgressFailureReason,
-              GenerationStateName(m_state.CurrentState()),
+              m_lastProgressFailureReason, GenerationStateName(m_state.CurrentState()),
               static_cast<int>(m_currentRuntime->State()),
-              m_currentRuntime->OwnerInstanceIdentity().value,
-              m_currentRuntime->Generation());
+              m_currentRuntime->OwnerInstanceIdentity().value, m_currentRuntime->Generation());
           RevokeStagedSuccessor();
           m_state.Fail();
           return VulkanRuntimeGenerationProgress::UNAVAILABLE;
@@ -5472,14 +5449,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
         observation != VulkanRuntimeGenerationState::Observation::QUIESCE_REQUIRED
             ? "NON_STAGEABLE_REPLACEMENT_REJECTED"
             : "NON_STAGEABLE_RUNTIME_QUIESCE_REJECTED";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "VULKAN-RUNTIME-REVERSE-OUTPUT result=UNAVAILABLE "
         "reason={} observation={} state={} runtimeState={} "
         "candidateRuntime={} candidateGeneration={}",
         m_lastProgressFailureReason, static_cast<int>(observation),
-        GenerationStateName(m_state.CurrentState()),
-        static_cast<int>(m_currentRuntime->State()),
+        GenerationStateName(m_state.CurrentState()), static_cast<int>(m_currentRuntime->State()),
         m_currentRuntime->OwnerInstanceIdentity().value, m_currentRuntime->Generation());
     m_state.Fail();
     return VulkanRuntimeGenerationProgress::UNAVAILABLE;
@@ -5578,7 +5554,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
       m_executionAuthority->PublishCandidate(staged.executionRecord,
                                              "REALIZING_VIDEO_SUCCESSOR_EXECUTION_READY");
       staged.executionPublished = true;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} authority=AVAILABLE "
           "presentation=UNCHANGED reason=REALIZING_VIDEO_SUCCESSOR_READY",
@@ -5604,7 +5580,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
       !requiresCandidateExecution ||
       (candidateExecutionReady && pqOutputReady);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "TRANSITION-PROMOTE-CHECK "
       "recipeRevisionCurrent={} stagedKeyPresent={} candidateKeyPresent={} "
@@ -5641,8 +5617,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
       IsExactArmedGuiOnlyOutputCandidate(*staged.outputRequest, *staged.outputCandidateScope,
                                      *staged.presentationCorrelation, *staged.candidate);
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "TRANSITION-PROMOTE-ELIGIBILITY result={}",
-                             static_cast<int>(promotionEligibility));
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "TRANSITION-PROMOTE-ELIGIBILITY result={}",
+                            static_cast<int>(promotionEligibility));
 
   if (promotionEligibility != VulkanRuntimePresentationEligibility::ELIGIBLE &&
       !qualifiedGuiOnlyActivation)
@@ -5680,9 +5656,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
   m_stagedSuccessor.reset();
   m_activationTransaction.emplace(std::move(transaction));
 
-  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO, "TRANSITION-PROMOTE-TX-CREATE correlation={} state={}",
-                             m_activationTransaction->correlation.has_value(),
-                             static_cast<int>(m_state.CurrentState()));
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "TRANSITION-PROMOTE-TX-CREATE correlation={} state={}",
+                            m_activationTransaction->correlation.has_value(),
+                            static_cast<int>(m_state.CurrentState()));
 
   return ContinueActivationTransaction();
 }
@@ -5704,7 +5680,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
   if (transaction.lastActivationDiagnosticState != activationDiagnosticState)
   {
     transaction.lastActivationDiagnosticState = activationDiagnosticState;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "TRANSITION-ACTIVATION-TX phase={} initial={} candidatePublicationAttempted={} "
         "candidatePublicationReady={} correlationPresent={} reservationValid={} state={}",
@@ -5877,7 +5853,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     const auto& sealed = transaction.videoOutputPreparationIntent;
     const auto& desired = m_recipe.videoOutputPreparationIntent;
     m_lastProgressFailureReason = "ACTIVATION_VIDEO_PREPARATION_INTENT_CHANGED";
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-ACTIVATION candidate=STALE reason=VIDEO_PREPARATION_INTENT_CHANGED "
         "sealedPresent={} sealedSource={}:{}:{} desiredPresent={} desiredSource={}:{}:{} "
@@ -5885,8 +5861,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         sealed.has_value(), sealed ? sealed->sourceIdentity.epoch : 0,
         sealed ? sealed->sourceIdentity.sequence : 0,
         sealed ? sealed->sourceIdentity.timelineGeneration : 0, desired.has_value(),
-        desired ? desired->sourceIdentity.epoch : 0,
-        desired ? desired->sourceIdentity.sequence : 0,
+        desired ? desired->sourceIdentity.epoch : 0, desired ? desired->sourceIdentity.sequence : 0,
         desired ? desired->sourceIdentity.timelineGeneration : 0, generation,
         m_currentRuntime && m_currentRuntime->IsLocallyQuiescent());
     CancelActivationTransaction();
@@ -5994,16 +5969,14 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       m_executionAuthority->PublishCandidate(transaction.executionRecord,
                                              "ACTIVATION_PQ_VIDEO_GUI_EXECUTION_READY");
       transaction.candidateVideoExecutionPublished = true;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-RUNTIME-EXECUTION candidate={} runtimeGeneration={} authority=AVAILABLE "
           "presentation=UNCHANGED reason=ACTIVATION_PQ_VIDEO_GUI_OUTPUT_BOOTSTRAP "
           "targetGeneration={} drawableGeneration={} correlationPresent={} correlation={}:{}",
-          transaction.candidate->OwnerInstanceIdentity().value,
-          transaction.candidate->Generation(),
+          transaction.candidate->OwnerInstanceIdentity().value, transaction.candidate->Generation(),
           transaction.candidate->OutputPresentationTargetGeneration(),
-          candidateTarget.drawable.value,
-          transaction.correlation.has_value(),
+          candidateTarget.drawable.value, transaction.correlation.has_value(),
           transaction.correlation ? transaction.correlation->coordinatorLifetimeIdentity.value : 0,
           transaction.correlation ? transaction.correlation->transitionGeneration : 0);
     }
@@ -6060,7 +6033,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
   {
     if (transaction.initial && transaction.runtimeOutputRequest &&
         transaction.runtimeOutputRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR)
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGERROR,
           "TRANSITION-INITIAL-PQ-HANDOFF result=BLOCKED reason=INITIAL_CANDIDATE_NOT_EXACT "
           "eligibility={} requestValid={} guiOnly={} policyPq={} targetPq={} "
@@ -6077,7 +6050,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
   }
   if (initialGuiOnlyPqHandoff &&
       presentationEligibility != VulkanRuntimePresentationEligibility::ELIGIBLE)
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "TRANSITION-INITIAL-PQ-HANDOFF result=ALLOW_INTERNAL_PREPARATION eligibility={} "
         "request={} targetGeneration={} physicalPromotion=DEFERRED",
@@ -6092,11 +6065,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     transaction.candidatePublicationAttempted = true;
     const auto readiness = m_host.PrepareCandidatePublication(*transaction.candidate);
 
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-                               "TRANSITION-ACTIVATION-CANDIDATE-PUBLICATION readiness={} "
-                               "correlation={} candidateOwner={} beforeQuiescence=true",
-                               static_cast<int>(readiness), transaction.correlation.has_value(),
-                               transaction.candidate->OwnerInstanceIdentity().value);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                              "TRANSITION-ACTIVATION-CANDIDATE-PUBLICATION readiness={} "
+                              "correlation={} candidateOwner={} beforeQuiescence=true",
+                              static_cast<int>(readiness), transaction.correlation.has_value(),
+                              transaction.candidate->OwnerInstanceIdentity().value);
 
     if (readiness == CandidatePublicationReadiness::WAITING)
       return VulkanRuntimeGenerationProgress::WAITING;
@@ -6133,7 +6106,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         m_host.FinishOutputActivationCancellation(transaction.outputPreparation);
         transaction.outputPreparation.deferralBegun = false;
       }
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGWARNING,
           "TRANSITION-ACTIVATION-PREFLIGHT result=WAITING candidateOwner={} candidateRuntime={} "
           "predecessorOwner={} predecessorRuntime={} correlation={}:{} "
@@ -6269,7 +6242,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     if (transaction.lastOutputPreparationDiagnosticState != outputPreparationDiagnosticState)
     {
       transaction.lastOutputPreparationDiagnosticState = outputPreparationDiagnosticState;
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "TRANSITION-ACTIVATION-OUTPUT-PREP result={} reservationState={} "
           "correlationPresent={} reservationCorrelationMatch={} preflightCoordinatorCode={}",
@@ -6575,15 +6548,15 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     m_host.OutputExecutionPublished(predecessor, *candidate, completed.outputReservation,
                                     *completed.hostTicket,
                                     completed.runtimeOutputCandidateScope);
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-ACTIVATION phase=EXECUTION_CURRENT promotion=HELD "
         "feedbackProvenance={} plan={} request={} transition={} candidateOwner={} "
         "candidateRuntime={} candidatePta={} predecessorPta={}",
-        m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity,
-        authority.plan.generation, authority.plan.requestGeneration,
-        authority.plan.correlation.transitionGeneration, authority.candidateRuntime.owner.value,
-        authority.candidateRuntime.runtimeGeneration, authority.candidateTarget.generation.value,
+        m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity, authority.plan.generation,
+        authority.plan.requestGeneration, authority.plan.correlation.transitionGeneration,
+        authority.candidateRuntime.owner.value, authority.candidateRuntime.runtimeGeneration,
+        authority.candidateTarget.generation.value,
         authority.predecessorTarget ? authority.predecessorTarget->generation.value : 0);
   }
   else
@@ -6671,7 +6644,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
           m_firstPresentationFeedbackId = 0;
           m_pendingFirstPresentationOutcome.reset();
           m_pendingFirstPresentationAuthority = std::move(authority);
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGINFO,
               "VULKAN-RUNTIME-ACTIVATION phase=EXECUTION_CURRENT promotion=INITIAL_HELD "
               "feedbackProvenance={} candidateOwner={} candidateRuntime={} candidatePta={} "
@@ -6769,7 +6742,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
           m_pendingFirstPresentationOutcome.reset();
           m_pendingFirstPresentationAuthority = std::move(authority);
           exactGuiSdrReplacement = true;
-          KODI_VULKAN_DIAGNOSTIC_LOG(
+          KODI_VIDEO_DIAGNOSTIC_LOG(
               LOGINFO,
               "VULKAN-RUNTIME-ACTIVATION phase=EXECUTION_CURRENT "
               "promotion=GUI_ONLY_SDR_REPLACEMENT_HELD feedbackProvenance={} "
@@ -6907,7 +6880,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
             m_pendingFirstPresentationOutcome.reset();
             m_pendingFirstPresentationAuthority = std::move(authority);
             exactGuiGeometryReplacement = true;
-            KODI_VULKAN_DIAGNOSTIC_LOG(
+            KODI_VIDEO_DIAGNOSTIC_LOG(
                 LOGINFO,
                 "VULKAN-RUNTIME-ACTIVATION phase=EXECUTION_CURRENT "
                 "promotion=GUI_ONLY_GEOMETRY_REPLACEMENT_HELD feedbackProvenance={} "
@@ -6931,7 +6904,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
             m_retainedPredecessor ? m_retainedPredecessor->WaylandTarget() : nullptr;
         const auto priorDomain = priorWayland ? priorWayland->SurfaceDomain() : nullptr;
         const auto successorDomain = wayland ? wayland->SurfaceDomain() : nullptr;
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING,
             "VULKAN-GUI-SDR-REPLACEMENT-CHECK candidateOwner={} predecessorPresent={} "
             "stagedPresent={} pendingAuthority={} activePresent={} preparingPresent={} "
@@ -6965,8 +6938,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
             m_retainedPredecessor && m_retainedPredecessor->OutputPolicy() &&
                 m_retainedPredecessor->OutputPolicy()->encoding ==
                     KODI::VIDEO::OutputSurfaceEncoding::SDR,
-            candidate->OutputPolicy() && candidate->OutputPolicy()->encoding ==
-                KODI::VIDEO::OutputSurfaceEncoding::SDR,
+            candidate->OutputPolicy() &&
+                candidate->OutputPolicy()->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR,
             targets.active && m_retainedPredecessor &&
                 m_retainedPredecessor->OutputPresentationTargetGeneration() ==
                     targets.active->generation.value &&
@@ -6981,9 +6954,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
                 priorDomain->IsValid(),
             targets.active && priorDomain &&
                 priorDomain->SurfaceIdentity() == targets.active->identity.surface,
-            exactRuntimeIdentity, exactRealization, exactNativeOwner,
-            exactExecutionAndComposition, executionReady, feedbackAuthorityAvailable);
-        KODI_VULKAN_DIAGNOSTIC_LOG(
+            exactRuntimeIdentity, exactRealization, exactNativeOwner, exactExecutionAndComposition,
+            executionReady, feedbackAuthorityAvailable);
+        KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING,
             "VULKAN-RUNTIME-ACTIVATION phase=INITIAL_HELD result=UNAVAILABLE "
             "reason=INITIAL_NO_PREDECESSOR_PROOF_INCOMPLETE targetPresent={} activePresent={} "
@@ -7479,7 +7452,7 @@ bool VulkanRuntimeGenerationController::RecordFirstPresentationFeedback(
       !IsPendingFirstPresentationAuthorityCurrent(*m_pendingFirstPresentationAuthority))
     return false;
   m_pendingFirstPresentationOutcome = outcome;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-ACTIVATION phase=FEEDBACK feedbackProvenance={} result={} promotion=DEFERRED",
       feedbackProvenanceIdentity,
@@ -7501,14 +7474,14 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
          m_state.ShutdownRequested())) ||
       !IsPendingFirstPresentationAuthorityCurrent(*m_pendingFirstPresentationAuthority))
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGERROR,
         "PHYSICAL_PROMOTION phase=VALIDATE result=REJECTED reason=STALE_PRESENTATION_AUTHORITY");
     return VulkanRuntimeGenerationProgress::UNAVAILABLE;
   }
 
   auto& authority = *m_pendingFirstPresentationAuthority;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "PHYSICAL_PROMOTION phase=VALIDATE feedbackProvenance={} request={} transition={} "
       "candidateOwner={} candidateRuntime={} candidatePta={} predecessorPta={} "
@@ -7560,7 +7533,7 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
   {
     // PRESENTED is already physical evidence. A failed exact commit is not recoverable by
     // selecting another candidate or retrying against current/latest state.
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGFATAL,
         "PHYSICAL_PROMOTION phase=COMMIT result=FAILED reason=SEALED_AUTHORITY_COMMIT_REJECTED");
     m_state.Fail();
@@ -7577,14 +7550,13 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
       m_retainedPredecessor->LocalQuiescenceCertificate()->retainedGuiContent &&
       !m_retainedPredecessor->ReleaseRetainedGuiContentAfterPresentedSuccessor())
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGFATAL,
         "PHYSICAL_PROMOTION phase=PREDECESSOR_GUI_RELEASE result=FAILED "
         "reason=EXACT_RETAINED_CONTENT_NO_LONGER_MATCHES predecessorOwner={} "
         "predecessorRuntime={} successorOwner={} successorRuntime={}",
-        m_retainedPredecessor->OwnerInstanceIdentity().value,
-        m_retainedPredecessor->Generation(), m_currentRuntime->OwnerInstanceIdentity().value,
-        m_currentRuntime->Generation());
+        m_retainedPredecessor->OwnerInstanceIdentity().value, m_retainedPredecessor->Generation(),
+        m_currentRuntime->OwnerInstanceIdentity().value, m_currentRuntime->Generation());
     m_state.Fail();
     return VulkanRuntimeGenerationProgress::UNAVAILABLE;
   }
@@ -7602,18 +7574,14 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
             authority.candidateTarget.generation.value,
             authority.candidateTarget.identity.drawable.value);
   m_pendingFirstPresentationAuthority.reset();
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
-      "PRESENTATION_ATTEMPT state=PRESENT_PENDING_TO_PRESENTED feedbackProvenance={}",
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO, "PRESENTATION_ATTEMPT state=PRESENT_PENDING_TO_PRESENTED feedbackProvenance={}",
       identity);
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
-      "FEEDBACK state=CONSUMED feedbackProvenance={}", identity);
-  KODI_VULKAN_DIAGNOSTIC_LOG(
-      LOGINFO,
-      "PHYSICAL_PROMOTION phase=COMMIT result=COMPLETE feedbackProvenance={} "
-      "candidateRuntime={} feedback=CONSUMED predecessorTerminal=NO",
-      identity, candidateGeneration);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "FEEDBACK state=CONSUMED feedbackProvenance={}", identity);
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                            "PHYSICAL_PROMOTION phase=COMMIT result=COMPLETE feedbackProvenance={} "
+                            "candidateRuntime={} feedback=CONSUMED predecessorTerminal=NO",
+                            identity, candidateGeneration);
   return VulkanRuntimeGenerationProgress::CURRENT;
 }
 
@@ -7632,7 +7600,7 @@ bool VulkanRuntimeGenerationController::MarkFirstPresentationSubmitted(
     return false;
   m_firstPresentationFeedbackId = feedbackId;
   m_firstPresentationAttemptState = FirstPresentationAttemptState::SUBMITTED;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-ACTIVATION phase=PRESENT_PENDING feedbackProvenance={} promotion=DEFERRED",
       feedbackProvenanceIdentity);
@@ -7654,7 +7622,7 @@ bool VulkanRuntimeGenerationController::MarkFirstPresentationSubmissionUncertain
     return false;
   m_firstPresentationFeedbackId = feedbackId;
   m_firstPresentationAttemptState = FirstPresentationAttemptState::SUBMISSION_UNCERTAIN;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "PRESENTATION_ATTEMPT state=NATIVE_OUTCOME_UNCERTAIN feedbackProvenance={} feedbackId={} "
       "physicalPromotion=DEFERRED",
@@ -7701,7 +7669,7 @@ bool VulkanRuntimeGenerationController::RevokeUnsubmittedInitialFirstPresentatio
     rejectReason = "RUNTIME_PRESENTATION_NOT_UNSUBMITTED";
   if (rejectReason)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGWARNING,
         "VULKAN-RUNTIME-ACTIVATION phase=INITIAL_SUPERSESSION result=REJECTED reason={} "
         "attemptState={} claimed={} feedbackId={} outcomePending={} pendingAuthority={}",
@@ -7715,7 +7683,7 @@ bool VulkanRuntimeGenerationController::RevokeUnsubmittedInitialFirstPresentatio
   const auto provenance = m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity;
   m_pendingFirstPresentationAuthority.reset();
   m_firstPresentationAttemptState = FirstPresentationAttemptState::ABANDONED;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-ACTIVATION phase=INITIAL_FIRST_PRESENT_REVOKED "
       "feedbackProvenance={} reason=EXACT_DRAWABLE_SUPERSESSION result=REVOKED",
@@ -7804,7 +7772,7 @@ bool VulkanRuntimeGenerationController::RevokeUnsubmittedGeometryReplacementFirs
   }
   if (rejectReason)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-ACTIVATION phase=GEOMETRY_SUPERSESSION result=REJECTED reason={} "
         "attemptState={} claimed={} feedbackId={} outcomePending={} pendingAuthority={}",
@@ -7836,7 +7804,7 @@ bool VulkanRuntimeGenerationController::RevokeUnsubmittedGeometryReplacementFirs
   m_firstPresentationAttemptState = FirstPresentationAttemptState::ABANDONED;
   m_firstPresentationFeedbackId = 0;
   m_pendingFirstPresentationOutcome.reset();
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-RUNTIME-ACTIVATION phase=GEOMETRY_SUPERSESSION result=REVOKED "
       "feedbackProvenance={} oldDrawable={} newDrawable={} physicalPredecessorPreserved=true",
@@ -7938,7 +7906,7 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
   if (rejectReason)
   {
     m_lastProgressFailureReason = rejectReason;
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "VULKAN-PQ-GEOMETRY-SUPERSESSION phase=CANCEL_PREFLIGHT result=DEFERRED "
         "reason={} attemptState={} candidateOwner={} runtimeGeneration={} ptaGeneration={} "
@@ -8019,13 +7987,13 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
   const char* const attemptDisposition = exactDiscardedPresentationTerminal
                                              ? "DISCARDED_AND_GPU_WSI_TERMINAL"
                                              : "READY_PRE_SUBMIT";
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO,
       "VULKAN-PQ-GEOMETRY-SUPERSESSION phase=CANCELLED correlation={}:{} "
       "owner={} runtimeGeneration={} oldTarget={} oldDrawable={} requestedDrawable={} "
       "attemptDisposition={} nativeWsiOwnership=false",
-      correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration,
-      owner.value, pending->candidateRuntime.runtimeGeneration,
+      correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration, owner.value,
+      pending->candidateRuntime.runtimeGeneration,
       m_discardedGeometrySuccessorRetirement->executionTargetGeneration.value,
       m_discardedGeometrySuccessorRetirement->executionTargetIdentity.drawable.value,
       successorIdentity.drawable.value, attemptDisposition);
@@ -8293,7 +8261,7 @@ VulkanRuntimeGenerationController::ReapRetainedPredecessor() noexcept
     if (key == m_lastRetainedReapDiagnostic)
       return;
     m_lastRetainedReapDiagnostic = std::move(key);
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGINFO,
         "VULKAN-RUNTIME-REAP owner={} runtimeGeneration={} ptaTarget={}/{}:{} "
         "requiredByPTA={} leases={} refs={}/{}/{}/{}/{} candidateDescriptionTerminal={} "
@@ -8306,8 +8274,7 @@ VulkanRuntimeGenerationController::ReapRetainedPredecessor() noexcept
         m_retainedExecutionRecord ? m_retainedExecutionRecord->OutstandingLeases() : 0,
         ownership.gui, ownership.composition, ownership.output, ownership.presentation,
         ownership.video, candidateDescriptionTerminal, static_cast<int>(runtime.State()),
-        runtime.IsLocallyQuiescent(), runtime.IsSharedFoundationQuiescent(),
-        resourcesTerminal,
+        runtime.IsLocallyQuiescent(), runtime.IsSharedFoundationQuiescent(), resourcesTerminal,
         result, reason, static_cast<int>(progress));
   };
   // Keep polling the retained predecessor's exact present release even while

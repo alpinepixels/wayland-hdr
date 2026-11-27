@@ -6,10 +6,10 @@
  */
 
 #include "FFmpegSecondaryContributorDecoder.h"
-#include "cores/VideoPlayer/FelVideoCapture.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "FFmpegVideoPacketProvenance.h"
+#include "cores/VideoPlayer/FelVideoCapture.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -86,7 +86,7 @@ void LogSecondaryPacketNals(const AVPacket& packet,
     }
     cursor += payloadSize;
   }
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG, "PLAYBACK-P7 secondary-au identity={}:{} size={} firstVclType={} firstVclLayer={}",
       identity.packetSequence, identity.timelineGeneration, packet.size, firstVclType,
       firstVclLayer);
@@ -190,7 +190,7 @@ LayeredRecoveryFact FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact
 #endif
 
   m_layeredRecoveryFacts.insert_or_assign(fact.identity, fact);
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PLAYBACK-FEL layered recovery identity={}:{} decoderEpoch={} elVclNalType={} "
       "qualification={}",
@@ -247,7 +247,7 @@ void FFmpegSecondaryContributorDecoder::AdvanceLayeredRecoveryState(
   m_layeredRecoveryState = ::AdvanceLayeredRecoveryState(m_layeredRecoveryState, *fact);
   if (previous != m_layeredRecoveryState)
   {
-    KODI_VULKAN_DIAGNOSTIC_LOG(
+    KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-FEL layered recovery transition identity={}:{} decoderEpoch={} "
         "elVclNalType={} qualification={} oldState={} newState={}",
@@ -332,7 +332,7 @@ void FFmpegSecondaryContributorDecoder::LogDecoderCapacity(
   const int threadCount = std::max(m_decoder->thread_count, 0);
   const int derivedInputLeadBound = hasBFrames + delay;
   const int codecCapabilities = m_decoder->codec ? m_decoder->codec->capabilities : 0;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PLAYBACK-FEL secondary decoder capacity reason={} codec={} refs={} hasBFrames={} "
       "delay={} threadCount={} activeThreadType={} codecCapabilities={} "
@@ -465,7 +465,7 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Drain
     }
     if (tracked.unavailablePosition.IsValid())
     {
-      KODI_VULKAN_DIAGNOSTIC_LOG(
+      KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGDEBUG,
           "PLAYBACK-FEL display association position={}:{} enhancement=UNAVAILABLE "
           "sourcePacket={}:{} elVclNalType={} state={}",
@@ -607,7 +607,7 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Admit
               provenance->contributor.packetSequence, provenance->contributor.timelineGeneration,
               provenance->decoderEpoch);
   }
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PLAYBACK-FEL secondary output-order identity={}:{} decoderEpoch={} pts={:.3f} "
       "dts={:.3f} pictType={} associationSequence={} displayAssociation={}",

@@ -4,10 +4,9 @@
  */
 
 #include "LibplaceboCompletion.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "RendererSlots.h"
-
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -81,7 +80,7 @@ void LogStage5FelRenderCompletion(const CLibplaceboRendererSlots& slots,
   if (enhancement == snapshot->resources.auxiliaryResources.cend())
     return;
 
-  KODI_VULKAN_DIAGNOSTIC_LOGF(
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGDEBUG,
       "PLAYBACK-FEL gpu-complete work={} handle={} primaryIdentity={}:{}:{} primarySource={}:{} "
       "enhancementSource={}:{} decoderEpoch={} targetGeneration={} enhancementLease={}:{}",

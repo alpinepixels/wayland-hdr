@@ -1,25 +1,25 @@
 #include "../VulkanRuntimeGenerationController.h"
-#include "windowing/wayland/VulkanGamescopePresentedPredecessorPolicy.h"
 #include "VulkanNativeGraphTestFixture.h"
-#include "VulkanRuntimeGenerationControllerTestAccess.h"
 #include "VulkanNativeRuntimeTestUtilities.h"
 #include "VulkanRuntimeExecutionAuthorityTestAccess.h"
+#include "VulkanRuntimeGenerationControllerTestAccess.h"
 #include "cores/VideoPlayer/DVDClock.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "cores/VideoPlayer/VideoOutputPreparationCollector.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
+#include "windowing/wayland/VulkanGamescopePresentedPredecessorPolicy.h"
 #include "windowing/wayland/WaylandRuntimeStateProtocol.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
 
-#include <sstream>
 #include <algorithm>
 #include <cmath>
 #include <deque>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1647,8 +1647,8 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
       "videoRequestPreviousPresent=true videoRequestIncomingPresent=true "
       "outputRequestPreviousPresent=false outputRequestIncomingPresent=true "
       "outputRequestEqual=false correlationBothAbsent=true policyEqual=true environmentEqual=true"};
-  EXPECT_TRUE(KODI::UTILS::VulkanDiagnosticControl::ShouldLogFormat(
-      LOGINFO, compatibilityDiagnostic))
+  EXPECT_TRUE(
+      KODI::UTILS::VideoDiagnosticControl::ShouldLogFormat(LOGINFO, compatibilityDiagnostic))
       << "outer-gate evidence must be visible without opt-in diagnostic filtering";
 
   auto incoming = host.recipe;

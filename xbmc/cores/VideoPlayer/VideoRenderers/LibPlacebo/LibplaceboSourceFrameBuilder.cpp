@@ -4,9 +4,9 @@
  */
 
 #include "LibplaceboSourceFrameBuilder.h"
-#include "utils/VulkanDiagnosticControl.h"
 
 #include "LibplaceboTargetFrameBuilder.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -189,7 +189,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   {
     if (mandatoryEnhancement || request.enhancement)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame rejected predicate=FEL_ATTACHMENT_ADMISSION "
           "mandatoryEnhancement={} enhancementBorrowPresent={} executionQualified={}",
@@ -251,7 +251,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
   {
     if (residualFel)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame rejected predicate=PRIMARY_DESCRIPTION status={} "
           "primaryValid={} primaryPlanes={} primarySystem={} primaryLevels={} "
@@ -276,7 +276,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     {
       if (residualFel)
       {
-        KODI_VULKAN_DIAGNOSTIC_LOGF(
+        KODI_VIDEO_DIAGNOSTIC_LOGF(
             LOGERROR,
             "PLAYBACK-FEL source-frame rejected predicate=DOVI_DESCRIPTION status={} "
             "doviBefore={} doviAfter={} nlqActive={}",
@@ -300,7 +300,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     const bool validPlaneTopology = enhancementValid && HasValidPlaneTopology(enhancementBorrow.Bundle());
     if (!enhancementValid || !enhancementRole || !exactPresentation || !validPlaneTopology)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame rejected predicate=ENHANCEMENT_ATTACHMENT_ELIGIBILITY "
           "enhancementValid={} role={} exactPresentation={} validPlaneTopology={} "
@@ -323,7 +323,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
                                                        enhancementFrame) !=
         LibplaceboSourceFrameDescriptionStatus::SUCCESS)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGERROR,
           "PLAYBACK-FEL source-frame rejected predicate=ENHANCEMENT_DESCRIPTION "
           "enhancementPlanes={} layoutValid={}",
@@ -348,7 +348,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     const bool enhancementAttached = presentation.Frames().size() == 2 &&
                                      primaryFrame.enhancement_layer ==
                                          &presentation.Frames().back().Frame();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-FEL source-frame qualified primaryValid={} primaryPlanes={} "
         "enhancementValid={} enhancementPlanes={} dovi={} nlq={} enhancementAttached={} "
@@ -367,7 +367,7 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
     const auto& primaryFrame = presentation.Frames().front().Frame();
     if (diagnosticP7BlOnly)
     {
-      KODI_VULKAN_DIAGNOSTIC_LOGF(
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
           LOGDEBUG,
           "PLAYBACK-P7 bl-only-frame identity={}:{}:{} dovi=false enhancement=false "
           "transfer={} primaries={} policyResidualFel={}",

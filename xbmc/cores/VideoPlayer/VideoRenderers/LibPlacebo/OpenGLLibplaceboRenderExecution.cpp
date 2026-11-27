@@ -4,14 +4,15 @@
  */
 
 #include "OpenGLLibplaceboRenderExecution.h"
-#include "utils/VulkanDiagnosticControl.h"
 
-#include "system_gl.h"
+#include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <cstdlib>
 #include <new>
 #include <string_view>
+
+#include "system_gl.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -50,7 +51,7 @@ bool Finalize(void*, void* transaction, bool submitted, const LibplaceboRenderEx
   if (submitted && DiagnosticGpuFinishEnabled())
   {
     const auto& authority = request.authority;
-    KODI_VULKAN_DIAGNOSTIC_LOGF(
+    KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,
         "PLAYBACK-FEL gpu-sync work={} handle={}:{} primaryIdentity={}:{}:{} "
         "targetGeneration={} enhancementAttached={} glFinishBegin=true",
@@ -60,10 +61,10 @@ bool Finalize(void*, void* transaction, bool submitted, const LibplaceboRenderEx
         request.sourceFrame->enhancement_layer != nullptr);
     glFinish();
     const GLenum error = glGetError();
-    KODI_VULKAN_DIAGNOSTIC_LOGF(LOGDEBUG,
-                                "PLAYBACK-FEL gpu-sync-complete work={} handle={}:{} glError={}",
-                                authority.work.workGeneration, authority.work.slot.index,
-                                authority.work.slot.generation, static_cast<unsigned int>(error));
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                               "PLAYBACK-FEL gpu-sync-complete work={} handle={}:{} glError={}",
+                               authority.work.workGeneration, authority.work.slot.index,
+                               authority.work.slot.generation, static_cast<unsigned int>(error));
   }
 
   glBindVertexArray(static_cast<GLuint>(state->callerVao));

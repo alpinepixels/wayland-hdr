@@ -21,7 +21,7 @@
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPresentationPolicy.h"
 #include "network/NetworkFileItemClassify.h"
-#include "utils/VulkanDiagnosticControl.h"
+#include "utils/VideoDiagnosticControl.h"
 #if defined(HAVE_LIBBLURAY)
 #include "DVDInputStreams/DVDInputStreamBluray.h"
 #endif
@@ -3168,7 +3168,7 @@ void CVideoPlayer::TimelineNormalizer::Reset(KODI::VIDEO::VideoLifecycleTransiti
   const uint64_t previousGeneration = m_generation;
   m_offset = 0.0;
   ++m_generation;
-  KODI_VULKAN_DIAGNOSTIC_LOG(
+  KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGINFO, "VIDEOTIMELINE transition oldTimeline={} newTimeline={} reason={}",
       previousGeneration, m_generation, KODI::VIDEO::VideoLifecycleTransitionReasonName(reason));
 }
@@ -4810,8 +4810,10 @@ void CVideoPlayer::SetEnableStream(CCurrentStream& current, bool isEnabled)
 
 void CVideoPlayer::SetSubtitleVisibleInternal(bool bVisible)
 {
-  KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG, "SUBTITLE-DIAG visible={} current={}/{} source={}", bVisible,
-            m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id, m_CurrentSubtitle.source);
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+                                     "SUBTITLE-DIAG visible={} current={}/{} source={}", bVisible,
+                                     m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id,
+                                     m_CurrentSubtitle.source);
   m_VideoPlayerVideo->EnableSubtitle(bVisible);
 
   if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
