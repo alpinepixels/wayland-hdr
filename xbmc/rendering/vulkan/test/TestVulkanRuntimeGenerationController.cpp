@@ -354,6 +354,7 @@ public:
   bool ownerTaskPending{};
   bool outputTransitionPending{};
   bool allowActiveSuccessorPreparation{};
+  bool nativeDisplayMutationInProgress{};
   unsigned int failedPreparationCancellationCalls{};
   bool failedPreparationCancellationReady{true};
   std::optional<VulkanVideoOutputPreparationIntent> failedPreparationCancellationIntent;
@@ -378,6 +379,11 @@ public:
                                              : KODI::VIDEO::OutputEnvironmentIdentity{};
     current = Snapshot(generation);
     current->outputEnvironmentIdentity = environmentIdentity;
+  }
+
+  bool NativeDisplayMutationInProgress() const noexcept override
+  {
+    return nativeDisplayMutationInProgress;
   }
 
   bool HasPendingOutputTransition() const noexcept override
@@ -3653,6 +3659,72 @@ TEST_F(VulkanRuntimeGenerationControllerTest, InitialPublicationUsesRealBundleAn
             (KODI::VIDEO::OutputEnvironmentIdentity{1, 1}));
   EXPECT_FLOAT_EQ(*controller.CurrentExecutionRuntime()->OutputEnvironment()->guiReferenceWhiteNits,
                   203.0F);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest, NativeDisplayMutationDefersInitialPublication)
+{
+  host.nativeDisplayMutationInProgress = true;
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_TRUE(host.builds.empty());
+  EXPECT_FALSE(controller.HasPresentationTransitionInFlight());
+  host.nativeDisplayMutationInProgress = false;
+  PublishInitial();
+  EXPECT_EQ(host.builds, (std::vector<uint64_t>{1}));
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest, NativeDisplayMutationDefersReplacementAndRevalidates)
+{
+  PublishInitial();
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  host.nativeDisplayMutationInProgress = true;
+  EXPECT_TRUE(controller.BeginRender()); // exact old route remains available
+  host.SetDrawableSnapshot(2);
+  EXPECT_FALSE(controller.BeginRender()); // changed drawable is not admitted
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_FALSE(controller.HasPresentationTransitionInFlight());
+  EXPECT_EQ(host.builds, (std::vector<uint64_t>{1}));
+  host.SetDrawableSnapshot(3);
+  host.nativeDisplayMutationInProgress = false;
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
+  EXPECT_TRUE(controller.HasPresentationTransitionInFlight());
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(host.builds, (std::vector<uint64_t>{1, 3}));
+  EXPECT_FALSE(controller.HasPresentationTransitionInFlight());
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest, NativeDisplayMutationDefersSameDrawableEnvironmentReplacement)
+{
+  PublishInitial();
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  host.nativeDisplayMutationInProgress = true;
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  host.current->outputEnvironmentIdentity = recipe.outputEnvironment.Identity();
+  ASSERT_TRUE(controller.SetRecipe(recipe));
+  EXPECT_FALSE(controller.BeginRender());
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_EQ(host.builds, (std::vector<uint64_t>{1}));
+  EXPECT_EQ(controller.AdmittedGeneration(), 1u);
+
+  host.nativeDisplayMutationInProgress = false;
+  for (unsigned int i = 0; i < 8 && controller.RuntimeInstanceGeneration() == 1; ++i)
+    ASSERT_NE(controller.Progress(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
+  ASSERT_EQ(controller.RuntimeInstanceGeneration(), 2u);
+  EXPECT_EQ(controller.AdmittedGeneration(), 1u);
+  ASSERT_NE(controller.CurrentExecutionRuntime(), nullptr);
+  ASSERT_TRUE(controller.CurrentExecutionRuntime()->OutputEnvironment());
+  EXPECT_EQ(controller.CurrentExecutionRuntime()->OutputEnvironment()->Identity(),
+            recipe.outputEnvironment.Identity());
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest, NativeDisplayMutationDoesNotBlockFinalShutdown)
+{
+  PublishInitial();
+  host.nativeDisplayMutationInProgress = true;
+  controller.RequestShutdown();
+  EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(host.builds, (std::vector<uint64_t>{1}));
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), nullptr);
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest, ShutdownWithdrawsOnlyCommittedExecutionAuthority)

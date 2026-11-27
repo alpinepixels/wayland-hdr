@@ -1214,6 +1214,9 @@ CVideoPlayer::~CVideoPlayer()
 
 bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
 {
+  if (HasPendingRendererShutdown())
+    return false;
+
   static std::atomic<uint64_t> openAttemptSequence{0};
   const uint64_t attempt = openAttemptSequence.fetch_add(1, std::memory_order_relaxed) + 1;
   const bool threadRunning = IsRunning();
@@ -1262,6 +1265,8 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options
   m_error = false;
   m_bCloseRequest = false;
   m_closeFinalized = false;
+  m_rendererShutdownStarted = false;
+  m_rendererShutdownComplete = false;
   m_outputAdmission.Open();
   CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=PREINIT_ENTER attempt={} threadRunning=0",
             attempt);
@@ -1309,34 +1314,44 @@ bool CVideoPlayer::CloseFile(bool reopen)
     return RequestIdleOutputTransition(m_renderManager);
   }
 
-  CLog::Log(LOGINFO, "CVideoPlayer::CloseFile()");
+  if (m_rendererShutdownComplete)
+  {
+    m_closeFinalized = RequestIdleOutputTransition(m_renderManager);
+    return true;
+  }
 
-  // Terminal control outranks transport capacity. Close() publishes CLOSED
-  // before this callback, so wake admitted output before waiting for quiescence.
-  m_outputAdmission.Close(
-      [this]()
-      {
-        if (m_VideoPlayerAudio)
-          m_VideoPlayerAudio->AbortOutput();
+  const bool firstClose = !m_rendererShutdownStarted;
+  CLog::Log(firstClose ? LOGINFO : LOGDEBUG, "CVideoPlayer::CloseFile()");
 
-        m_renderManager.ClosePresentationAdmission();
-      });
+  if (firstClose)
+  {
+    // Terminal control outranks transport capacity. Close() publishes CLOSED
+    // before this callback, so wake admitted output before waiting for quiescence.
+    m_outputAdmission.Close(
+        [this]()
+        {
+          if (m_VideoPlayerAudio)
+            m_VideoPlayerAudio->AbortOutput();
 
-  // set the abort request so that other threads can finish up
-  m_bAbortRequest = true;
-  m_bCloseRequest = true;
+          m_renderManager.ClosePresentationAdmission();
+        });
 
-  // tell demuxer to abort
-  if (m_pDemuxer)
-    m_pDemuxer->Abort();
+    // set the abort request so that other threads can finish up
+    m_bAbortRequest = true;
+    m_bCloseRequest = true;
 
-  if (m_pSubtitleDemuxer)
-    m_pSubtitleDemuxer->Abort();
+    // tell demuxer to abort
+    if (m_pDemuxer)
+      m_pDemuxer->Abort();
 
-  if (m_pInputStream)
-    m_pInputStream->Abort();
+    if (m_pSubtitleDemuxer)
+      m_pSubtitleDemuxer->Abort();
 
-  CLog::Log(LOGINFO, "VideoPlayer: waiting for threads to exit");
+    if (m_pInputStream)
+      m_pInputStream->Abort();
+
+    CLog::Log(LOGINFO, "VideoPlayer: waiting for threads to exit");
+  }
 
   // OnExit closes the stream players, joins their worker/output threads, and
   // destroys the codecs. Keep the renderer alive until that ownership has
@@ -1348,14 +1363,19 @@ bool CVideoPlayer::CloseFile(bool reopen)
     // Completion producers may require the graphics context while renderer
     // shutdown polls. Keep it released through both thread join and UnInit().
     CSingleExit exitlock(system->GetGfxContext());
-    StopThread();
+    if (!m_rendererShutdownStarted)
+      StopThread();
+    m_rendererShutdownStarted = true;
     rendererShutdownComplete = m_renderManager.UnInit(CRenderManager::ProducersQuiesced{});
   }
   else
   {
-    StopThread();
+    if (!m_rendererShutdownStarted)
+      StopThread();
+    m_rendererShutdownStarted = true;
     rendererShutdownComplete = m_renderManager.UnInit(CRenderManager::ProducersQuiesced{});
   }
+  m_rendererShutdownComplete = rendererShutdownComplete;
 
   // Renderer detach has already published the persistent application GUI_ONLY request for
   // runtime-policy backends. Keep that exact request (HDR or SDR); only legacy backends without
@@ -1369,14 +1389,17 @@ bool CVideoPlayer::CloseFile(bool reopen)
   }
   m_closeFinalized = idleSdrAccepted;
 
-  m_Edl.Clear();
-  CServiceBroker::GetDataCacheCore().Reset();
-  m_processInfo->SetDataCache(&CServiceBroker::GetDataCacheCore());
+  if (firstClose)
+  {
+    m_Edl.Clear();
+    CServiceBroker::GetDataCacheCore().Reset();
+    m_processInfo->SetDataCache(&CServiceBroker::GetDataCacheCore());
 
-  m_HasVideo = false;
-  m_HasAudio = false;
+    m_HasVideo = false;
+    m_HasAudio = false;
 
-  CLog::Log(LOGINFO, "VideoPlayer: finished waiting");
+    CLog::Log(LOGINFO, "VideoPlayer: finished waiting");
+  }
   return rendererShutdownComplete;
 }
 

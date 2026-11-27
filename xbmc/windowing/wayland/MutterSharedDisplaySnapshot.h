@@ -96,6 +96,13 @@ public:
         return Reject();
       colour.preferredNativeSdr = SharedColour(static_cast<std::uint32_t>(*preferredSdr));
     }
+    // If playback starts on an HDR desktop with no observed SDR preference,
+    // Mutter's advertised DEFAULT_SDR is the explicit automatic-SDR policy
+    // target. It is not the desktop baseline: restoration still uses the exact
+    // originally observed native mode. Never guess native-gamut SDR.
+    else if (SupportsColor(*monitor, NativeColorMode::DEFAULT_SDR))
+      colour.preferredNativeSdr = SharedColour(
+          static_cast<std::uint32_t>(NativeColorMode::DEFAULT_SDR));
     if (!colour.HasCompleteWitness())
       return Reject();
 

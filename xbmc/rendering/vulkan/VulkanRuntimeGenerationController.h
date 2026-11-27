@@ -494,6 +494,9 @@ public:
   }
   //! Progress platform-owned state before BeginRender takes its freshness snapshot.
   virtual void ProgressRuntimeStateBeforeRender() noexcept {}
+  //! Owner-sequence observation of an admitted compositor-native display mutation.
+  //! No new activation may start while that mutation is being reconciled.
+  [[nodiscard]] virtual bool NativeDisplayMutationInProgress() const noexcept { return false; }
   //! The native Wayland owner must re-probe this exact PREPARING candidate
   //! at irreversible commit. The earlier SDR PRESENTED receipt may establish
   //! surface/output association, but can never authorize successor frames.
@@ -1262,6 +1265,9 @@ public:
   //! current source frame. It grants no output, activation, or presentation authority.
   [[nodiscard]] bool CanBeginUncorrelatedPqGeometryVideoFrame() const noexcept;
   void RequestShutdown() noexcept;
+  //! Owner-sequence observation only; native admission cannot take precedence
+  //! over an already sealed/committing or unpresented activation.
+  [[nodiscard]] bool HasPresentationTransitionInFlight() const noexcept;
   [[nodiscard]] bool CanBeginRender(uint64_t currentGeneration) const noexcept
   {
     return m_state.CanBeginRender(currentGeneration);

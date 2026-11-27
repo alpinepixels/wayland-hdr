@@ -487,6 +487,13 @@ public:
   bool MessagePump() override;
 
 protected:
+  //! Application-owner sequence only: native preparation and runtime activation
+  //! are mutually exclusive, but already admitted native work must keep pumping.
+  [[nodiscard]] virtual bool RuntimePresentationTransitionInFlight() const noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] bool MutterNativeMutationInProgress() const;
   //! Called on Wayland output/surface events that may change output-environment facts.
   virtual void OnOutputEnvironmentMayHaveChanged();
   //! Isolated test seam for the shared nonblocking application render gate.

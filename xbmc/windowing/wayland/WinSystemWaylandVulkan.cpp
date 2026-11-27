@@ -330,6 +330,16 @@ class CVulkanVaapiProxy
 
 CWinSystemWaylandVulkan::CWinSystemWaylandVulkan() = default;
 
+bool CWinSystemWaylandVulkan::RuntimePresentationTransitionInFlight() const noexcept
+{
+  return m_runtimeController && m_runtimeController->HasPresentationTransitionInFlight();
+}
+
+bool CWinSystemWaylandVulkan::NativeDisplayMutationInProgress() const noexcept
+{
+  return MutterNativeMutationInProgress();
+}
+
 bool CWinSystemWaylandVulkan::MessagePump()
 {
   // Finish dispatching compositor/runtime events before asking RenderManager to consume any
@@ -6816,7 +6826,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                   const auto failUnissuedReservation = [this, surface](
                                                                            const char* reason)
                                   {
-                                    KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
+                                    CLog::Log(LOGDEBUG,
                                               "VULKAN-SDR-UNSET-PROBE result=RESERVATION_FAILED "
                                               "reason={} surface={}",
                                               reason, surface.generation);
@@ -6873,6 +6883,11 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                       : m_pqSurfaceActivation.RecordDescriptionUnsetIssued(settlement);
                                   if (!recorded)
                                   {
+                                    CLog::Log(LOGDEBUG,
+                                              "VULKAN-SDR-UNSET-PROBE result=RESERVATION_FAILED "
+                                              "reason=POST_ISSUE_SETTLEMENT_REJECTED surface={} "
+                                              "feedback={}",
+                                              settlement.surface.generation, presentationFeedbackId);
                                     m_pqSurfaceActivation.PoisonSurface(settlement.surface);
                                     return false;
                                   }

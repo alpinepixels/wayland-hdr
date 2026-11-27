@@ -15,6 +15,7 @@
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
+#include "application/ApplicationPlayer.h"
 #include "application/ApplicationPresentationPolicy.h"
 #include "cores/IPlayerCallback.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMEFlush.h"
@@ -112,6 +113,12 @@ public:
   {
     return preservePresentationTargetOnVideoDetach;
   }
+  void DetachVideoRenderManager(CRenderManager& manager) override
+  {
+    ++terminalDetachCount;
+    CWinSystemBase::DetachVideoRenderManager(manager);
+  }
+  size_t terminalDetachCount{0};
   HDR_STATUS GetOSHDRStatus() override { return osHdrStatus; }
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
@@ -948,6 +955,13 @@ public:
 class CTestRenderManagerFlushAccess
 {
 public:
+  static void InstallApplicationPlayer(CApplicationPlayer& application,
+                                       const std::shared_ptr<IPlayer>& player)
+  {
+    std::unique_lock lock(application.m_playerLock);
+    application.m_pPlayer = player;
+  }
+
   struct SubmissionSnapshot
   {
     VideoPictureIdentity identity;
@@ -16141,6 +16155,54 @@ TEST(TestRenderManagerOutputShadow,
   player.reset();
   stillInstalledCompletionHandler(exactIdleCommand, true);
   EXPECT_EQ(winSystem.completionResult, SystemNeutralOutputCompletionLedgerResult::STALE);
+}
+
+TEST(TestRenderManagerShutdown, DeferredTerminalInvalidationRetainsParticipantUntilExactRelease)
+{
+  using namespace KODI::VIDEO;
+  CScopedProcessThreadMessenger registeredProcessThread;
+  CScopedJobManagerRegistration registeredJobManager;
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.platformPresentationActivation = true;
+  winSystem.preservePresentationTargetOnVideoDetach = true;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  CTestPlayerCallback callback;
+  CApplicationPlayer application;
+  auto player = std::make_shared<CTestVideoPlayerForIdleCompletion>(callback);
+  std::weak_ptr<CTestVideoPlayerForIdleCompletion> lifetime = player;
+  auto& manager = player->RenderManagerForTest();
+  ASSERT_TRUE(winSystem.PrepareVideoRenderer(manager));
+  CTestRenderManagerFlushAccess::InstallApplicationPlayer(application, player);
+  const OutputTransitionCorrelation deferral{{91}, 4};
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::BeginOutputActivationDeferral(manager, deferral));
+
+  // The application-owned lifetime is the critical boundary, not just the
+  // return value of CloseFile. Natural completion must retain the same player.
+  application.ResetPlayer();
+  EXPECT_TRUE(application.HasPlayer());
+  EXPECT_TRUE(player->HasPendingRendererShutdown());
+  EXPECT_FALSE(player->CanRetryRendererShutdown());
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::IsPlaybackStartAllowed(manager));
+  EXPECT_EQ(winSystem.terminalDetachCount, 0U);
+  const auto pending = CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager);
+  EXPECT_GT(pending, 0U);
+  EXPECT_FALSE(application.ClosePlayer());
+  EXPECT_TRUE(application.HasPlayer());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), pending);
+  EXPECT_EQ(winSystem.terminalDetachCount, 0U);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::EndOutputActivationDeferral(manager, {{91}, 5}));
+  EXPECT_FALSE(player->CanRetryRendererShutdown());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::EndOutputActivationDeferral(manager, deferral));
+  EXPECT_TRUE(player->CanRetryRendererShutdown());
+  EXPECT_TRUE(application.ClosePlayer());
+  EXPECT_FALSE(application.HasPlayer());
+  EXPECT_FALSE(player->HasPendingRendererShutdown());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::IsPlaybackStartAllowed(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
+  EXPECT_EQ(winSystem.terminalDetachCount, 1U);
+  player.reset();
+  EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ(winSystem.terminalDetachCount, 1U);
 }
 
 TEST(TestRenderManagerOutputShadow,

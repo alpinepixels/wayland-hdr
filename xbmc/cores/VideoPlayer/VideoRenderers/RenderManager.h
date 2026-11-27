@@ -899,6 +899,8 @@ protected:
 
   bool HasUnresolvedPhysicalOwnership() const;
   bool IsPlaybackStartAllowed() const;
+  bool CanRetryTerminalOutputDetach() const;
+  bool FinishTerminalOutputDetach();
   static TerminalOwnershipDisposition ClassifyTerminalOwnership(
       bool hasRenderer, const PhysicalOwnershipCensus& census);
   static void EnforceTerminalDestructorPolicy(TerminalOwnershipDisposition disposition);
@@ -974,6 +976,8 @@ protected:
   VideoSourceLifetimeIdentity m_sourceLifetimeAuthority;
   uint64_t m_sourceLifetimeAuthorityGeneration{0};
   bool m_terminalShutdownPending{false}; // m_statelock
+  bool m_terminalRendererRetired{false}; // m_statelock
+  bool m_terminalOutputInvalidationQueued{false}; // m_outputShadowMutex
   bool m_bTriggerUpdateResolution = false; // m_statelock
   bool m_bRenderGUI = true; // m_presentlock
   bool m_renderedDebugOverlay = false;

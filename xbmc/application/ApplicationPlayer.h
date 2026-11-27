@@ -43,7 +43,7 @@ public:
   CApplicationPlayer();
 
   // player management
-  void ClosePlayer();
+  bool ClosePlayer();
   void ResetPlayer();
   std::string GetCurrentPlayer() const;
   float GetPlaySpeed() const;
@@ -232,6 +232,7 @@ public:
   bool IsTrayEmpty() const;
 
 private:
+  friend class CTestRenderManagerFlushAccess;
   struct AdaptationMailboxEntry
   {
     KODI::WINDOWING::PlaybackVideoContentEvidence evidence;
@@ -271,10 +272,12 @@ private:
   std::shared_ptr<const IPlayer> GetInternal() const;
   std::shared_ptr<IPlayer> GetInternal();
   void CreatePlayer(const CPlayerCoreFactory &factory, const std::string &player, IPlayerCallback& callback);
-  void CloseFile(bool reopen = false);
+  bool CloseFile(const std::shared_ptr<IPlayer>& player, bool reopen = false);
+  bool ReleasePlayer(const std::shared_ptr<IPlayer>& player, bool close);
 
   std::shared_ptr<IPlayer> m_pPlayer;
   mutable CCriticalSection m_playerLock;
+  std::chrono::steady_clock::time_point m_nextTerminalRendererRetry{}; // application owner
   CSeekHandler m_seekHandler;
 
   // cache player state

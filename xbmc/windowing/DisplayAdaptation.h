@@ -1354,6 +1354,17 @@ struct PhysicalDisplayModeIntent
          snapshot.capabilities.CanVerifyColour(snapshot.currentObservation->colour);
 }
 
+//! Prospective playback evidence is read-only. In particular, consuming a native
+//! write slot must not revoke the very content authorization for that write.
+[[nodiscard]] inline bool CanQualifyProspectiveNativeColour(
+    const PhysicalDisplayAdaptationBackendStatus& backend,
+    const QualifiedPhysicalDisplaySnapshot& snapshot) noexcept
+{
+  return backend.supported && snapshot.HasQualifiedCurrentMode() &&
+         snapshot.currentObservation->colour.HasCompleteWitness() &&
+         snapshot.capabilities.CanObserveColour(snapshot.currentObservation->colour);
+}
+
 //! Application-side publication qualification. Native permission is an independent backend fact;
 //! a supported manual colour path never grants playback permission.
 [[nodiscard]] inline bool IsPlaybackDisplayConfigurationQualified(
@@ -1920,10 +1931,13 @@ BuildPlaybackConfigurationRequirement(PhysicalDisplayRestorationScope scope,
     if (current.colour.UsesNativeModes())
     {
       requirement.nativeColourMode = current.colour.ResolveNativeHdrTarget(*desiredHdr);
-      if (!requirement.nativeColourMode)
+      if (!requirement.nativeColourMode && (!changeMode || *desiredHdr))
         return std::nullopt;
     }
-    requirement.hdr = desiredHdr;
+    // A missing native colour target cannot cancel an independently qualified
+    // refresh change. Retain the observed colour with the full native witness.
+    if (!current.colour.UsesNativeModes() || requirement.nativeColourMode)
+      requirement.hdr = desiredHdr;
   }
   requirement.requireColourWitness = true;
   requirement.requireNativeColourWitness = current.colour.UsesNativeModes();

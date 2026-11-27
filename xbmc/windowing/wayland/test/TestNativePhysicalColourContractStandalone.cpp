@@ -147,6 +147,10 @@ int main()
   auto noPreference = observed;
   noPreference.colour.preferredNativeSdr.reset();
   CHECK(!BuildPlaybackConfigurationRequirement(scope, noPreference, false, false));
+  const auto refreshDespiteColour = BuildPlaybackConfigurationRequirement(scope, noPreference, true, false);
+  CHECK(refreshDespiteColour && !refreshDespiteColour->hdr && !refreshDespiteColour->nativeColourMode &&
+        refreshDespiteColour->requireNativeColourWitness && refreshDespiteColour->requireColourWitness &&
+        refreshDespiteColour->mode == PhysicalDisplayModeRequirement::SELECT);
   auto modeOnly = BuildPlaybackConfigurationRequirement(scope, baseline, true, std::nullopt);
   CHECK(modeOnly && modeOnly->requireNativeColourWitness && !modeOnly->nativeColourMode);
   auto preserve = intent;

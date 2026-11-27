@@ -168,15 +168,35 @@ public:
     {
       m_surface = surface;
       m_current.reset();
+      m_suspended.reset();
     }
   }
+  // Only a submitted native transaction may suspend a zero-entered-output
+  // association. No current evidence is exposed during the gap. Registry
+  // removal, ambiguity, a different output or surface replacement revokes it.
+  void Suspend()
+  {
+    if (m_current)
+      m_suspended = std::move(m_current);
+    m_current.reset();
+  }
+  void DiscardSuspended() { m_suspended.reset(); }
   void Observe(std::uint32_t global, const std::string& connector)
   {
     if (!m_lifetime || !m_surface || !global || connector.empty())
     {
       m_current.reset();
+      m_suspended.reset();
       return;
     }
+    if (m_suspended && m_suspended->globalName == global &&
+        m_suspended->connector == connector)
+    {
+      m_current = std::move(m_suspended);
+      m_suspended.reset();
+      return;
+    }
+    m_suspended.reset();
     if (m_current && m_current->globalName == global && m_current->connector == connector)
       return;
     m_current.reset();
@@ -188,6 +208,8 @@ public:
   {
     if (m_current && m_current->globalName == global)
       m_current.reset();
+    if (m_suspended && m_suspended->globalName == global)
+      m_suspended.reset();
   }
   [[nodiscard]] std::uint64_t Surface() const { return m_surface; }
   [[nodiscard]] const std::optional<WaylandOutputEvidence>& Current() const { return m_current; }
@@ -195,7 +217,7 @@ public:
 private:
   const std::uint64_t m_lifetime;
   std::uint64_t m_surface{}, m_generation{};
-  std::optional<WaylandOutputEvidence> m_current;
+  std::optional<WaylandOutputEvidence> m_current, m_suspended;
 };
 
 struct QualifiedMonitorAssociation

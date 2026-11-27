@@ -183,7 +183,11 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
       return finish(VulkanWaylandFrameStatus::DEVICE_LOST, operation);
     case VulkanWaylandPresentStatus::OUT_OF_MEMORY:
       return finish(VulkanWaylandFrameStatus::PRESENT_FAILED, operation);
-    default: return finish(VulkanWaylandFrameStatus::PRESENT_FAILED, operation);
+    default:
+      // An ambiguous native result cannot enter the never-enqueued image release path.
+      if (operation.enqueue == VulkanWaylandPresentEnqueueDisposition::UNKNOWN)
+        record->state = VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN;
+      return finish(VulkanWaylandFrameStatus::PRESENT_FAILED, operation);
   }
 }
 
@@ -444,6 +448,8 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::AbandonAcquired(
     return released == VulkanWaylandAcquiredReleaseStatus::UNSUPPORTED
                ? VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED
                : VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED;
+  // Releasing an acquired image can replace its render-finished semaphore.
+  record->renderFinishedSemaphore = swapchain.RenderFinishedSemaphore(acquired.index);
   record->state = VulkanWaylandImageState::FREE;
   return VulkanWaylandFrameStatus::SUCCESS;
 }
@@ -468,10 +474,23 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::CompleteSubmission(
   }
   if (record->state != VulkanWaylandImageState::SUBMITTED)
     return VulkanWaylandFrameStatus::INVALID_STATE;
+  if (record->presentOperation &&
+      record->presentOperation->enqueue != VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED)
+    return VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
   const auto released = swapchain.ReleaseAcquiredImage(acquired, true, false);
   if (released != VulkanWaylandAcquiredReleaseStatus::RELEASED)
     return VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED;
+  // The completed copy and exact native image release terminate the never-enqueued attempt.
+  // Do not carry its operation into the next acquisition: it has no present fence to poll.
+  // ReleaseAcquiredImage also replaces the unconsumed render-finished semaphore.
   record->completion = {};
+  record->presentOperation.reset();
+  record->presentEnqueue = VulkanWaylandPresentEnqueueDisposition::UNKNOWN;
+  record->renderFinishedSemaphore = swapchain.RenderFinishedSemaphore(acquired.index);
+  record->acquireSemaphore = VK_NULL_HANDLE;
+  record->acquireFence = VK_NULL_HANDLE;
+  // A future copy overwrites the entire image; its old contents are not preserved.
+  record->layout = VK_IMAGE_LAYOUT_UNDEFINED;
   record->state = VulkanWaylandImageState::FREE;
   return VulkanWaylandFrameStatus::SUCCESS;
 }

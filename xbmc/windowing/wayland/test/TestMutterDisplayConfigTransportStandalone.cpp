@@ -218,8 +218,13 @@ int main()
     Check(owner.Begin(2, hdr, Owner::Clock::now()), "begin rejected verify");
     drive(transport);
     Check(owner.Result() == Result::REJECTED && service.applies == 2, "verify error cannot apply");
+    Check(owner.Failure() && owner.Failure()->phase == NativeCommandKind::VERIFY &&
+          owner.Failure()->reason == "NATIVE_METHOD_FAILED" &&
+          owner.Failure()->detail == "org.freedesktop.DBus.Error.Failed: rejected verify",
+          "retain correlated VERIFY rejection name and text");
     service.rejectVerify = false;
     Check(owner.Begin(2, hdr, Owner::Clock::now()), "begin revoked request");
+    Check(!owner.Failure(), "new transaction does not inherit previous diagnostic");
     transport.Pump(Owner::Clock::now(), identity, false);
     Check(owner.Result() == Result::REVOKED && service.applies == 2, "revocation prevents send");
     // An old in-flight READ must not retain the slot after explicit revocation.

@@ -464,8 +464,14 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
     WithdrawUnsubmittedPlaybackIntent();
     WithdrawUnsubmittedRestorationIntent();
     if (m_adaptationPlaybackStopped && !queuedNextItem && m_trackedAdaptationRequests.empty() &&
-        !backend.transactionOutstanding)
+        !backend.transactionOutstanding && m_displaySessionIdentity.IsValid())
+    {
+      // Native completion without physical attribution cannot authorize a
+      // restoration. Explicitly close the exact baseline owner before allowing
+      // the next independent playback session to acquire authority.
+      winSystem->ReleasePlaybackDisplaySession(m_displaySessionIdentity);
       m_displaySessionIdentity = {};
+    }
     return;
   }
 
@@ -893,7 +899,7 @@ finish_display_session:
                                                                     changeMode, desiredHdr);
   if (!configuration)
   {
-    if (initialOnly && refreshResolved)
+    if (initialOnly && refreshResolved && !changeMode)
       m_adaptationItemStartPending = false;
     return;
   }
@@ -1033,8 +1039,8 @@ finish_display_session:
     return;
   }
 
-  const bool restorationRequired = (colourAware && desiredHdr &&
-                                    desiredHdr != current.colour.hdrEnabled) ||
+  const bool restorationRequired = (colourAware && configuration->hdr &&
+                                    configuration->hdr != current.colour.hdrEnabled) ||
                                    RequiresPlaybackModeRestoration(policy->refreshAdjustment);
   m_trackedAdaptationRequests.push_back(
       {intent, evidence.session, m_displaySessionIdentity, restorationRequired, std::nullopt,
@@ -1059,7 +1065,7 @@ finish_display_session:
             identity.issuerLifetime, identity.sequence, intent.target.mode.pixelExtent.Width(),
             intent.target.mode.pixelExtent.Height(), intent.target.mode.refreshMilliHz,
             intent.target.nativeModeIdentity.value, static_cast<int>(publication), colourAware,
-            desiredHdr ? (*desiredHdr ? "on" : "off") : "keep");
+            configuration->hdr ? (*configuration->hdr ? "on" : "off") : "keep");
 }
 
 std::shared_ptr<const IPlayer> CApplicationPlayer::GetInternal() const
@@ -1074,32 +1080,42 @@ std::shared_ptr<IPlayer> CApplicationPlayer::GetInternal()
   return m_pPlayer;
 }
 
-void CApplicationPlayer::ClosePlayer()
+bool CApplicationPlayer::ClosePlayer()
 {
   m_seekHandler.ResetAndClearSeekStepValue();
   m_nextItem.pItem.reset();
-  std::shared_ptr<IPlayer> player = GetInternal();
-  if (player)
-  {
-    CloseFile();
-    ResetPlayer();
-  }
+  return ReleasePlayer(GetInternal(), true);
 }
 
 void CApplicationPlayer::ResetPlayer()
 {
-  // we need to do this directly on the member
-  std::unique_lock lock(m_playerLock);
-  m_pPlayer.reset();
+  // Natural playback end must observe the same terminal renderer handoff as
+  // explicit stop; the destructor is too late to retain a failed close.
+  ReleasePlayer(GetInternal(), false);
 }
 
-void CApplicationPlayer::CloseFile(bool reopen)
+bool CApplicationPlayer::CloseFile(const std::shared_ptr<IPlayer>& player, bool reopen)
 {
-  std::shared_ptr<IPlayer> player = GetInternal();
-  if (player)
-  {
-    player->CloseFile(reopen);
-  }
+  if (!player)
+    return true;
+  player->CloseFile(reopen);
+  const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player);
+  // The video player's idle-output request may be pending independently of
+  // renderer shutdown. Only an incomplete renderer handoff retains the player.
+  return !video || !video->HasPendingRendererShutdown();
+}
+
+bool CApplicationPlayer::ReleasePlayer(const std::shared_ptr<IPlayer>& player, bool close)
+{
+  if (!player)
+    return true;
+  if ((close || std::dynamic_pointer_cast<CVideoPlayer>(player)) && !CloseFile(player))
+    return false;
+
+  std::unique_lock lock(m_playerLock);
+  if (m_pPlayer == player)
+    m_pPlayer.reset();
+  return true;
 }
 
 void CApplicationPlayer::CreatePlayer(const CPlayerCoreFactory &factory, const std::string &player, IPlayerCallback& callback)
@@ -1138,6 +1154,9 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
   // check if we need to close current player
   // VideoPlayer can open a new file while playing
   std::shared_ptr<IPlayer> player = GetInternal();
+  if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player);
+      video && video->HasPendingRendererShutdown())
+    return false;
   CLog::Log(LOGINFO,
             "VIDEOPLAYER-BOOTSTRAP phase=APPPLAYER_OPEN requestedCore={} currentPlayerPresent={} "
             "currentCore={} currentType={} currentIsPlaying={}",
@@ -1163,11 +1182,16 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
       m_nextItem.playerName = newPlayer;
       m_nextItem.callback = &callback;
 
-      CloseFile();
+      if (!CloseFile(player))
+      {
+        m_nextItem.pItem.reset();
+        return false;
+      }
       if (player->m_name != newPlayer)
       {
         std::unique_lock lock(m_playerLock);
-        m_pPlayer.reset();
+        if (m_pPlayer == player)
+          m_pPlayer.reset();
       }
       CLog::Log(LOGINFO,
                 "VIDEOPLAYER-BOOTSTRAP phase=APPPLAYER_OPEN_RESULT "
@@ -1178,12 +1202,9 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
   }
   else if (player && player->m_name != newPlayer)
   {
-    CloseFile();
-    {
-      std::unique_lock lock(m_playerLock);
-      m_pPlayer.reset();
-      player.reset();
-    }
+    if (!ReleasePlayer(player, true))
+      return false;
+    player.reset();
   }
 
   if (!player)
@@ -1938,6 +1959,17 @@ void CApplicationPlayer::FrameMove()
 {
   ProgressPlaybackDisplayAdaptation();
   std::shared_ptr<IPlayer> player = GetInternal();
+  // Keep the exact participant alive while platform activation owns the
+  // deferral. Once released, resume only the terminal output handoff.
+  if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player);
+      video && video->CanRetryRendererShutdown() &&
+      std::chrono::steady_clock::now() >= m_nextTerminalRendererRetry)
+  {
+    m_nextTerminalRendererRetry = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(100);
+    if (ReleasePlayer(player, true))
+      player.reset();
+  }
   if (player)
   {
     if (CDataCacheCore::GetInstance().IsPlayerStateChanged())

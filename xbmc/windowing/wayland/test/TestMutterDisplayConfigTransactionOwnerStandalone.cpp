@@ -85,6 +85,23 @@ int main()
 
   {
     Owner o(identity);
+    check(o.Begin(1, request, now, baseline), "begin admitted snapshot check");
+    auto read = take(o, Kind::READ);
+    auto foreign = baseline;
+    ++foreign.serial;
+    o.SnapshotReply(read, foreign, now);
+    check(o.Result() == Result::FOREIGN_CHANGE && o.Failure() &&
+          o.Failure()->phase == Kind::READ && o.Failure()->reason == "ADMITTED_SNAPSHOT_CHANGED",
+          "record exact first-read failure without changing ownership");
+    check(o.Begin(2, request, now, baseline) && !o.Failure(), "new request clears diagnostic");
+    auto verify = prepare(o, baseline);
+    o.MethodReply(verify, false, now, "native verify error");
+    check(o.Result() == Result::REJECTED && o.Failure() && o.Failure()->phase == Kind::VERIFY &&
+          o.Failure()->detail == "native verify error" && !o.MayHaveUnverifiedMutation(),
+          "record VERIFY rejection before submission");
+  }
+  {
+    Owner o(identity);
     first(o);
     check(!o.ReleaseBaseline(2) && o.OwnsDisplaySession(1), "wrong session cannot release baseline");
     check(o.ReleaseBaseline(1) && !o.HasBaseline(), "explicit no-restore session end releases baseline");
@@ -338,6 +355,118 @@ int main()
     o.SnapshotReply(read, foreign, now);
     check(o.State() == State::FOREIGN_CHANGE && o.HasBaseline() &&
           !o.CompletedSnapshot() && !o.Take(now, true), "foreign restoration cannot overwrite");
+  }
+  {
+    Owner o(identity);
+    check(o.Begin(1, request, now, baseline), "begin refreshed catalogue observation");
+    auto changed = hdr;
+    // Capabilities can be regenerated independently of the applied configuration.
+    changed.monitors[0].modes[0].preferred = false;
+    changed.monitors[0].modes[1].preferred = true;
+    changed.monitors[0].modes[1].preferredScale = 2.0;
+    changed.monitors[0].modes[1].supportedScales = {2.0, 1.0};
+    changed.monitors[0].modes.erase(changed.monitors[0].modes.begin() + 2);
+    std::reverse(changed.monitors[0].modes.begin(), changed.monitors[0].modes.end());
+    std::reverse(changed.monitors.begin(), changed.monitors.end());
+    complete(o, submit(o, baseline), changed);
+    check(o.CompletedSnapshot() == changed && o.OwnsDisplaySession(1),
+          "retain actual refreshed catalogue rather than predicted inventory");
+    check(o.BeginRestore(1, now, changed), "restore from exact refreshed catalogue");
+    complete(o, submit(o, changed), restored);
+    check(!o.HasBaseline(), "exact original configuration restored despite catalogue refresh");
+  }
+  for (int scenario = 0; scenario < 9; ++scenario)
+  {
+    Owner o(identity);
+    check(o.Begin(1, request, now), "begin strict configuration control");
+    auto apply = submit(o, baseline);
+    o.MethodReply(apply, true, now);
+    auto observe = take(o, Kind::OBSERVE, false);
+    auto actual = hdr;
+    switch (scenario)
+    {
+      case 0: actual.monitors[1].rgbRange = 2; break;
+      case 1: actual.monitors[1].underscanning = false; break;
+      case 2: actual.monitors[1].modes[0].refreshHz = 143.0; break;
+      case 3: actual.monitors[1].identity.serial = "other"; break;
+      case 4: actual.monitors[0].modes.erase(actual.monitors[0].modes.begin()); break;
+      case 5: actual.monitors[0].modes[0].supportedScales = {2.0}; break;
+      case 6: actual.monitors[0].supportedColorModes = std::vector<std::uint32_t>{0, 1}; break;
+      case 7: actual.monitors[0].modes[1].supportedScales = {2.0}; break;
+      case 8: actual.globalScaleRequired = true; break;
+    }
+    o.SnapshotReply(observe, actual, now);
+    check(o.State() == State::UNCERTAIN && o.MayHaveUnverifiedMutation() &&
+          !o.HasBaseline() && !o.CompletedSnapshot() && o.Failure() &&
+          !o.Failure()->detail.empty() && !o.BeginRestore(1, now),
+          "configuration drift or non-restorable baseline remains quarantined with detail");
+  }
+  {
+    Owner o(identity);
+    check(o.Begin(1, request, now), "begin preapply inventory change control");
+    auto verify = prepare(o, baseline);
+    o.MethodReply(verify, true, now);
+    auto fresh = take(o, Kind::PREAPPLY_READ);
+    auto changed = baseline;
+    changed.monitors[0].modes[1].preferred = true;
+    o.SnapshotReply(fresh, changed, now);
+    check(o.Result() == Result::FOREIGN_CHANGE && !o.MayHaveUnverifiedMutation() &&
+          !o.Take(now, true) && o.Failure() &&
+          o.Failure()->detail == "HDMI-1.mode[film].preferred",
+          "preapply catalogue drift never authorizes possible send");
+  }
+  {
+    Owner o(identity);
+    first(o);
+    check(o.BeginRestore(1, now), "begin later catalogue change control");
+    auto read = take(o, Kind::READ);
+    auto changed = hdr;
+    changed.monitors[0].modes[1].preferred = true;
+    o.SnapshotReply(read, changed, now);
+    check(o.State() == State::FOREIGN_CHANGE && o.HasBaseline() && !o.Take(now, true),
+          "later inventory change cannot silently rebase restoration");
+  }
+  {
+    Owner o(identity);
+    auto readState = baseline;
+    readState.monitors[0].modes[0].preferredScale = 1.5;
+    check(o.Begin(1, request, now, baseline), "admit exact snapshot before scale recommendation update");
+    auto verify = prepare(o, readState);
+    o.MethodReply(verify, true, now);
+    auto fresh = take(o, Kind::PREAPPLY_READ);
+    auto preapply = readState;
+    preapply.monitors[0].modes[0].preferredScale = 2.0;
+    o.SnapshotReply(fresh, preapply, now);
+    auto apply = take(o, Kind::APPLY_TEMPORARY);
+    complete(o, apply, hdr);
+    check(o.HasBaseline(), "preferred scale change does not revoke verified ownership");
+    auto later = hdr;
+    later.monitors[0].modes[0].preferredScale = 1.5;
+    check(o.BeginRestore(1, now, hdr), "restore after preferred scale recommendation changed");
+    complete(o, submit(o, later), restored);
+    check(!o.HasBaseline(), "restore exact active configuration despite scale recommendation change");
+  }
+  for (int scenario = 0; scenario < 6; ++scenario)
+  {
+    Owner o(identity);
+    check(o.Begin(1, request, now), "begin preferred-scale negative control");
+    auto verify = prepare(o, baseline);
+    o.MethodReply(verify, true, now);
+    auto fresh = take(o, Kind::PREAPPLY_READ);
+    auto changed = baseline;
+    changed.monitors[0].modes[0].preferredScale = 2.0;
+    switch (scenario)
+    {
+      case 0: ++changed.serial; break;
+      case 1: changed.logicalMonitors[0].scale = 2.0; break;
+      case 2: changed.monitors[0].modes[1].supportedScales = {2.0}; break;
+      case 3: changed.monitors[1].colorMode = 0; break;
+      case 4: changed.monitors[0].modes[0].preferredScale = 0.0; break;
+      case 5: changed.monitors[1].identity.serial = "other"; break;
+    }
+    o.SnapshotReply(fresh, changed, now);
+    check(o.Result() == Result::FOREIGN_CHANGE && !o.MayHaveUnverifiedMutation() &&
+          !o.Take(now, true), "preferred scale exception cannot conceal unrelated changes");
   }
   std::cout << "PASS: " << count << " native transaction owner checks\n";
 }

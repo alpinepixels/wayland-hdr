@@ -3410,7 +3410,16 @@ bool CApplication::Stop(int exitCode)
 
   CLog::Log(LOGINFO, "Stopping player");
   const auto appPlayer = GetComponent<CApplicationPlayer>();
-  TimedShutdownStep("app/close-player", [&] { appPlayer->ClosePlayer(); });
+  bool playerClosed = false;
+  TimedShutdownStep("app/close-player", [&] { playerClosed = appPlayer->ClosePlayer(); });
+  if (!playerClosed)
+  {
+    // The application owner must remain available to progress the exact
+    // platform handoff. Do not destroy the retained video participant or
+    // stop the message/render loop while its borrow remains outstanding.
+    CLog::Log(LOGWARNING, "Application shutdown deferred: video participant still owned");
+    return false;
+  }
   TimedShutdownStep("app/gpu-telemetry", [] {
     KODI::UTILS::GpuTelemetrySamplingService::GetInstance().Shutdown();
   });

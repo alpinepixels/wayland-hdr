@@ -292,6 +292,8 @@ public:
   ~CVideoPlayer() override;
   bool OpenFile(const CFileItem& file, const CPlayerOptions &options) override;
   bool CloseFile(bool reopen = false) override;
+  bool HasPendingRendererShutdown() const { return !m_renderManager.IsPlaybackStartAllowed(); }
+  bool CanRetryRendererShutdown() const { return m_renderManager.CanRetryTerminalOutputDetach(); }
   bool IsPlaying() const override;
   void Pause() override;
   bool HasVideo() const override;
@@ -613,6 +615,8 @@ protected:
   // stop path. Remember successful terminal teardown so that this legitimate
   // repeated call cannot reset a still-pending canonical idle-output command.
   bool m_closeFinalized{false};
+  bool m_rendererShutdownStarted{false};
+  bool m_rendererShutdownComplete{false};
 
   ECacheState  m_caching;
   XbmcThreads::EndTime<> m_cachingTimer;

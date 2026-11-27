@@ -169,10 +169,12 @@ private:
   void Send(NativeCommand command, Time now)
   {
     ApplyMessage message(nullptr, dbus_message_unref);
+    std::string error = "command owner mismatch";
     if (command.owner == m_identity)
     {
       if (IsRead(command.kind))
       {
+        error = "cannot allocate GetCurrentState message";
         message.reset(dbus_message_new_method_call(m_identity.uniqueBusOwner.c_str(),
             "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig", "GetCurrentState"));
         if (message)
@@ -180,15 +182,16 @@ private:
       }
       else if (command.plan)
       {
-        std::string error;
         message = EncodeApplyConfiguration(m_identity.uniqueBusOwner,
             command.kind == NativeCommandKind::VERIFY ? ApplyMethod::VERIFY : ApplyMethod::TEMPORARY,
             *command.plan, error);
       }
+      else
+        error = "missing prepared configuration";
     }
     if (!message)
     {
-      m_owner.NotSent(command, now);
+      m_owner.NotSent(command, now, std::move(error));
       return;
     }
     // Store the command before crossing the possible-send boundary. A successful
@@ -225,6 +228,33 @@ private:
            text == "Invalid layout mode specified";
   }
 
+  static std::string ReplyFailure(DBusMessage* reply, bool correlated)
+  {
+    if (!reply)
+      return "no D-Bus reply or pending handle";
+    // A bus-generated error (e.g. NoReply) need not come from the compositor.
+    // Retain its diagnostic text, but never use it to establish native denial.
+    std::string detail = correlated ? "" : "uncorrelated reply: ";
+    if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_ERROR)
+    {
+      if (const char* name = dbus_message_get_error_name(reply))
+        detail += name;
+      const char* message = nullptr;
+      if (dbus_message_has_signature(reply, "s") &&
+          dbus_message_get_args(reply, nullptr, DBUS_TYPE_STRING, &message, DBUS_TYPE_INVALID) && message)
+      {
+        detail += ": ";
+        detail += message;
+      }
+    }
+    else
+    {
+      detail += "unexpected D-Bus reply signature: ";
+      detail += dbus_message_get_signature(reply);
+    }
+    return detail;
+  }
+
   void Complete(const NativeCommand& command, dbus_uint32_t serial, DBusMessage* reply, Time now)
   {
     const bool correlated = reply && serial && dbus_message_get_reply_serial(reply) == serial &&
@@ -233,7 +263,7 @@ private:
     if (correlated && command.kind == NativeCommandKind::APPLY_TEMPORARY &&
         IsPreMutationDenial(reply))
     {
-      m_owner.ApplyDenied(command, now);
+      m_owner.ApplyDenied(command, now, ReplyFailure(reply, correlated));
       return;
     }
     if (IsRead(command.kind))
@@ -243,10 +273,13 @@ private:
       if (snapshot)
         m_owner.SnapshotReply(command, *snapshot, now);
       else
-        m_owner.ReadFailed(command, now);
+        m_owner.ReadFailed(command, now, exact ? std::move(error) : ReplyFailure(reply, correlated));
     }
     else
-      m_owner.MethodReply(command, exact && dbus_message_has_signature(reply, ""), now);
+    {
+      const bool success = exact && dbus_message_has_signature(reply, "");
+      m_owner.MethodReply(command, success, now, success ? std::string{} : ReplyFailure(reply, correlated));
+    }
   }
 
   PrivateBus m_ownedBus;

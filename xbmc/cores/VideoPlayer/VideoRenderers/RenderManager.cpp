@@ -8079,6 +8079,18 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
     }
   }
 
+  // A previous close may have completed physical renderer retirement while the
+  // platform still owns an activation deferral. Resume only its terminal output
+  // handoff; never repeat renderer teardown or append another invalidation.
+  {
+    std::unique_lock stateLock(m_statelock);
+    if (m_terminalRendererRetired)
+    {
+      stateLock.unlock();
+      return FinishTerminalOutputDetach();
+    }
+  }
+
   constexpr size_t MAX_SHUTDOWN_ATTEMPTS = 101;
   constexpr auto SHUTDOWN_RETRY_INTERVAL = 10ms;
   std::vector<KODI::VIDEO::PresentationTargetUseCorrelation> videoTargetsToComplete;
@@ -8289,10 +8301,20 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
   m_presentevent.notifyAll();
 
   m_renderState = STATE_UNCONFIGURED;
-  m_terminalShutdownPending = false;
+  m_terminalRendererRetired = true;
   m_picture.Reset();
   m_bRenderGUI = false;
 
+  lock3.unlock();
+  lock2.unlock();
+  lock.unlock();
+  return FinishTerminalOutputDetach();
+}
+
+bool CRenderManager::FinishTerminalOutputDetach()
+{
+  using namespace KODI::VIDEO;
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
   // The transition shadow now outlives this video participant. Revoke its
   // exact video authorization explicitly before returning instead of relying
   // on CRenderManager destruction to erase the mailbox and observer. A
@@ -8302,32 +8324,47 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
       winSystem && winSystem->UsesPlatformPresentationActivation()
           ? KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT
           : KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR;
-  KODI::VIDEO::CurrentOutputMailboxResult invalidationResult;
   {
     std::lock_guard shadowLock(m_outputShadowMutex);
-    const auto provenance = KODI::VIDEO::CurrentOutputInvalidationProvenance::Capture(
-        m_outputShadowObserver.Coordinator());
-    invalidationResult = m_outputAuthorizationMailbox.Invalidate(invalidationMode, provenance);
-  }
-  if (invalidationResult != KODI::VIDEO::CurrentOutputMailboxResult::INVALIDATED)
-  {
-    CLog::LogF(LOGERROR,
-               "output transition service video-participant invalidation failed: status={}",
-               static_cast<int>(invalidationResult));
-    m_initEvent.Set();
-    return false;
+    if (!m_terminalOutputInvalidationQueued)
+    {
+      const auto provenance = CurrentOutputInvalidationProvenance::Capture(
+          m_outputShadowObserver.Coordinator());
+      const auto result = m_outputAuthorizationMailbox.Invalidate(invalidationMode, provenance);
+      if (result != CurrentOutputMailboxResult::INVALIDATED &&
+          result != CurrentOutputMailboxResult::DEFERRED)
+      {
+        CLog::LogF(LOGERROR, "terminal video invalidation not admitted: status={}",
+                   static_cast<int>(result));
+        m_initEvent.Set();
+        return false;
+      }
+      m_terminalOutputInvalidationQueued = true;
+    }
+    if (m_outputAuthorizationMailbox.ActivationDeferred())
+    {
+      m_initEvent.Set();
+      return false;
+    }
   }
   DrainOutputShadowMailbox();
   {
     std::lock_guard shadowLock(m_outputShadowMutex);
-    if (!m_outputAuthorizationMailbox.Empty() || m_outputShadowObserver.Authorization() ||
+    if (m_outputAuthorizationMailbox.ActivationDeferred() ||
+        !m_outputAuthorizationMailbox.Empty() || m_outputShadowObserver.Authorization() ||
         m_outputShadowObserver.CurrentCommand())
     {
-      CLog::LogF(LOGERROR,
-                 "output transition service retained video authorization after renderer detach");
       m_initEvent.Set();
       return false;
     }
+    m_terminalOutputInvalidationQueued = false;
+  }
+  {
+    std::unique_lock stateLock(m_statelock);
+    // The exact handoff proof queried by the platform requires terminal state.
+    // No new playback can be admitted on the application owner until detach returns.
+    m_terminalShutdownPending = false;
+    m_terminalRendererRetired = false;
   }
 
   // The window system holds a non-owning RenderManager reference published during video
@@ -8345,6 +8382,15 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
 
   m_initEvent.Set();
   return true;
+}
+
+bool CRenderManager::CanRetryTerminalOutputDetach() const
+{
+  std::unique_lock stateLock(m_statelock);
+  if (!m_terminalShutdownPending || !m_terminalRendererRetired)
+    return false;
+  std::unique_lock shadowLock(m_outputShadowMutex);
+  return !m_outputAuthorizationMailbox.ActivationDeferred();
 }
 
 CRenderManager::ShutdownPhysicalOwnershipScan
@@ -12564,11 +12610,11 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
     const auto* winSystem = CServiceBroker::GetWinSystem();
     const auto backend = winSystem ? winSystem->GetPhysicalDisplayAdaptationBackendStatus()
                                    : PhysicalDisplayAdaptationBackendStatus{};
-    const auto physical = backend.colourRequestsPermitted
+    const auto physical = backend.supported
                               ? winSystem->GetQualifiedPhysicalDisplaySnapshot()
                               : std::nullopt;
     const auto scan = KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
-    if (physical && physical->HasQualifiedCurrentMode() && scan)
+    if (physical && CanQualifyProspectiveNativeColour(backend, *physical) && scan)
     {
       std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
       const auto currentPolicy = m_colorPolicySnapshotOwner.GetPublished();

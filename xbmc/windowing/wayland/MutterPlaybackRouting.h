@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "MutterDisplayConfigTransactionOwner.h"
 #include "windowing/DisplayAdaptation.h"
 
 #include <atomic>
@@ -44,6 +45,25 @@ struct MutterPlaybackRouting
   {
     return releaseSession || (outcome && (outcome->outcome == Kind::PENDING_ADMISSION ||
                        !outcome->CanStartAnotherNativeTransaction()));
+  }
+
+  // Only an admitted, actively progressing native transaction excludes a new
+  // renderer activation. A queued intent must not exclude the activation it
+  // is waiting behind; terminal uncertainty still blocks native writes via
+  // Outstanding(), but must not indefinitely prohibit ordinary rendering.
+  [[nodiscard]] bool BlocksRuntimeActivation() const
+  {
+    return selected && outcome &&
+           (outcome->outcome == Kind::PREPARED || outcome->outcome == Kind::SUBMITTED ||
+            outcome->outcome == Kind::ACKNOWLEDGED);
+  }
+
+  [[nodiscard]] bool DeferNativePreparation(
+      bool presentationTransitionInFlight, Time now,
+      std::optional<DisplayAdaptationPolicyRevision> policy) const
+  {
+    return presentationTransitionInFlight && outcome &&
+           outcome->outcome == Kind::PENDING_ADMISSION && Authorized(now, policy);
   }
 
   [[nodiscard]] bool PollNeeded() const
@@ -223,6 +243,33 @@ struct MutterPlaybackRouting
       candidate.resolutionEvidence = PhysicalDisplayResolutionEvidence{
           Evidence::COLOUR_FAILED_CALLBACK_RECONCILED, *candidate.transaction,
           std::move(observation), deniedAt};
+    if (!MatchesPlaybackDisplayConfigurationOutcome(candidate, *intent))
+      return false;
+    outcome = std::move(candidate);
+    return true;
+  }
+
+  // Native mutation is conclusively finished, but independent physical
+  // attribution could not be established. This is not a timeout-based
+  // cancellation of a possible send. Preserve the session baseline until
+  // explicit session release, and never claim physical success.
+  [[nodiscard]] bool ResolveAcknowledgedUnverified(
+      const MutterDisplayConfigTransactionOwner& native)
+  {
+    if (!intent || !intent->displaySession || !outcome || !outcome->transaction ||
+        !outcome->HasOutstandingNativeReconciliation() ||
+        intent->configuration.IsLegacyModeOnly() ||
+        !native.VerifiedForSession(intent->displaySession->value) ||
+        outcome->transaction->owner != BackendScopedDisplayIdentity{
+            "mutter-display-config", native.Identity().uniqueBusOwner} ||
+        outcome->transaction->ownerLifetime != native.Identity().waylandLifetime)
+      return false;
+    auto candidate = *outcome;
+    candidate.outcome = Kind::FAILED_AFTER_SUBMISSION_RESOLVED;
+    candidate.nativeConfiguration = Release::RELEASED;
+    candidate.resolutionEvidence = PhysicalDisplayResolutionEvidence{
+        PhysicalDisplayResolutionEvidenceKind::COLOUR_ACKNOWLEDGED_UNVERIFIED,
+        *candidate.transaction, std::nullopt, native.CompletedAt()};
     if (!MatchesPlaybackDisplayConfigurationOutcome(candidate, *intent))
       return false;
     outcome = std::move(candidate);

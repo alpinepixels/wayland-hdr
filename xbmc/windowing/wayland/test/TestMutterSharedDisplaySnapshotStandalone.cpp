@@ -111,6 +111,11 @@ int main()
   CHECK(route.Status().State() == PhysicalDisplayAdaptationBackendState::READY);
   CHECK(route.Publish(intent, now) == Route::Publication::ACCEPTED);
   CHECK(route.Outstanding() && route.PollNeeded());
+  CHECK(!route.BlocksRuntimeActivation()); // pending native request cannot block its predecessor
+  CHECK(route.DeferNativePreparation(true, now, revision));
+  CHECK(!route.DeferNativePreparation(false, now, revision));
+  CHECK(!route.DeferNativePreparation(true, now + std::chrono::seconds{6}, revision));
+  CHECK(!route.DeferNativePreparation(true, now, DisplayAdaptationPolicyRevision{7}));
   CHECK(route.Outcome(intent.identity)->outcome == Route::Kind::PENDING_ADMISSION);
   CHECK(!route.Consume(intent.identity));
   CHECK(route.Authorized(now, revision));
@@ -129,6 +134,8 @@ int main()
   CHECK(route.Outcome(routed.identity)->configurationBaseline->observation ==
         *first.currentObservation);
   CHECK(route.Outcome(routed.identity)->outcome == Route::Kind::PREPARED);
+  CHECK(route.BlocksRuntimeActivation());
+  CHECK(!route.DeferNativePreparation(true, now, revision)); // progress admitted work
   CHECK(route.Withdraw(routed.identity) == Route::Withdrawal::PREPARATION_CANCELLATION_REQUESTED);
   CHECK(!route.Authorized(now, revision));
   route.FinishBeforeSubmission(Route::Kind::SUPERSEDED_BEFORE_SUBMISSION);
@@ -138,11 +145,13 @@ int main()
   CHECK(route.Publish(routed, now) == Route::Publication::ACCEPTED);
   CHECK(route.Prepare({"mutter-display-config", owner.uniqueBusOwner}, owner.busLifetime));
   route.Submitted();
+  CHECK(route.BlocksRuntimeActivation());
   CHECK(route.Withdraw(routed.identity) == Route::Withdrawal::ALREADY_SUBMITTED);
   CHECK(!route.Verified(*first.currentObservation));
   CHECK(!route.Consume(routed.identity));
   CHECK(route.Verified(*second.currentObservation));
   CHECK(route.Outcome(routed.identity)->IsPhysicallyVerified());
+  CHECK(!route.BlocksRuntimeActivation()); // terminal native proof releases ordering gate
   CHECK(route.Consume(routed.identity)->nativeConfiguration == Route::Release::RELEASED);
   CHECK(!route.Outcome(routed.identity));
 
@@ -152,6 +161,7 @@ int main()
   route.Submitted();
   route.Unresolved();
   CHECK(route.Outstanding() && !route.PollNeeded());
+  CHECK(!route.BlocksRuntimeActivation()); // retain native ownership, not a permanent render embargo
   route.observationPending = true;
   CHECK(!route.PollNeeded()); // unresolved mutation remains explicitly fail-closed
   CHECK(!route.Consume(routed.identity));
@@ -192,6 +202,88 @@ int main()
     const auto outcome = denied.Consume(intent.identity);
     CHECK(outcome && AssessTerminalColourConfigurationEffect(*outcome, intent) ==
                         PhysicalDisplayConfigurationEffect::UNKNOWN);
+  }
+
+  {
+    // Model a native transaction with a brief wl_surface output leave/re-enter.
+    // The shared intent must still be verified against its original association.
+    WaylandOutputAssociationTracker tracker(owner.waylandLifetime);
+    tracker.SetSurface(10);
+    tracker.Observe(output.globalName, output.connector);
+    MutterSharedDisplaySnapshot joined;
+    CHECK(joined.Publish(gate, owner, *tracker.Current(), 10, baseline, now, true));
+    const auto original = *joined.Current();
+    auto request = intent;
+    request.output = original.inventory.association;
+    request.target = original.inventory.modes[1];
+    Route busy;
+    busy.selected = busy.permitted = true;
+    busy.snapshot = original;
+    busy.Authorize({*request.session, *request.contentRevision, false, false,
+                    request.nativeColourRequirement});
+    CHECK(CanQualifyProspectiveNativeColour(busy.Status(), original));
+    CHECK(busy.Publish(request, now) == Route::Publication::ACCEPTED);
+    CHECK(busy.Prepare({"mutter-display-config", owner.uniqueBusOwner}, owner.waylandLifetime));
+    busy.permitted = false;
+    CHECK(!busy.Status().colourRequestsPermitted);
+    CHECK(CanQualifyProspectiveNativeColour(busy.Status(), original));
+    CHECK(busy.Authorized(now, revision));
+    CHECK(!IsPlaybackDisplayConfigurationQualified(request, original, busy.Status(), now,
+                                                     std::chrono::seconds{5}));
+    auto noColour = original;
+    noColour.capabilities.nativeColourModeObservation = false;
+    CHECK(!CanQualifyProspectiveNativeColour(busy.Status(), noColour));
+    CHECK(!CanQualifyProspectiveNativeColour({}, original));
+    busy.Submitted();
+    tracker.Suspend();
+    busy.InvalidateObservation();
+    CHECK(!tracker.Current() && !busy.snapshot && busy.PollNeeded());
+    tracker.Observe(output.globalName, output.connector);
+    CHECK(joined.Publish(gate, owner, *tracker.Current(), 10, hdr,
+                         now + std::chrono::seconds{1}, false));
+    CHECK(busy.Verified(*joined.Current()->currentObservation));
+    CHECK(busy.Consume(request.identity)->IsPhysicallyVerified());
+  }
+  {
+    // Terminal acknowledgement without independent attribution must not be
+    // confused with a possible-send failure, or leave the next session blocked.
+    Route terminal;
+    terminal.selected = terminal.permitted = true;
+    terminal.snapshot = first;
+    CHECK(terminal.Publish(intent, now) == Route::Publication::ACCEPTED);
+    CHECK(terminal.Prepare({"mutter-display-config", owner.uniqueBusOwner}, owner.waylandLifetime));
+    MutterDisplayConfigTransactionOwner native(owner);
+    CHECK(native.Begin(admission->displaySession.value, admission->request, now, baseline));
+    auto read = native.Take(now, true);
+    CHECK(read && read->kind == NativeCommandKind::READ);
+    native.SnapshotReply(*read, baseline, now);
+    auto verify = native.Take(now, true);
+    CHECK(verify && verify->kind == NativeCommandKind::VERIFY);
+    native.MethodReply(*verify, true, now);
+    auto preapply = native.Take(now, true);
+    CHECK(preapply && preapply->kind == NativeCommandKind::PREAPPLY_READ);
+    native.SnapshotReply(*preapply, baseline, now);
+    auto apply = native.Take(now, true);
+    CHECK(apply && apply->kind == NativeCommandKind::APPLY_TEMPORARY);
+    terminal.Submitted();
+    CHECK(!terminal.ResolveAcknowledgedUnverified(native));
+    CHECK(terminal.Outstanding() && !native.ReleaseBaseline(99));
+    native.MethodReply(*apply, true, now);
+    auto observe = native.Take(now, false);
+    CHECK(observe && observe->kind == NativeCommandKind::OBSERVE);
+    native.SnapshotReply(*observe, hdr, now + std::chrono::milliseconds{1});
+    CHECK(native.VerifiedForSession(99) && !native.VerifiedForSession(100));
+    CHECK(terminal.ResolveAcknowledgedUnverified(native));
+    const auto outcome = terminal.Consume(intent.identity);
+    CHECK(outcome && !outcome->IsPhysicallyVerified() && !terminal.Outstanding());
+    CHECK(AssessTerminalColourConfigurationEffect(*outcome, intent) ==
+          PhysicalDisplayConfigurationEffect::UNKNOWN);
+    CHECK(native.OwnsDisplaySession(99) && !native.ReleaseBaseline(100));
+    CHECK(native.ReleaseBaseline(99) && !native.HasBaseline());
+    auto manual = baseline;
+    manual.serial++;
+    manual.monitors[0].colorMode = 0;
+    CHECK(native.Begin(100, admission->request, now, manual));
   }
 
   MutterDisplayConfigTransactionOwner nativeOwner(owner);
@@ -244,7 +336,13 @@ int main()
   changed.monitors[0].modes[2].refreshHz = 23.9762;
   CHECK(publisher.Publish(gate, owner, output, 10, changed, now + std::chrono::seconds{2}, true));
   CHECK(publisher.Current()->inventory.catalogue != second.inventory.catalogue);
-  CHECK(!publisher.Current()->currentObservation->colour.preferredNativeSdr);
+  CHECK(publisher.Current()->currentObservation->colour.preferredNativeSdr &&
+        publisher.Current()->currentObservation->colour.preferredNativeSdr->identity.value == "0");
+  auto fromHdr = BuildPlaybackConfigurationRequirement(
+      PhysicalDisplayRestorationScope::MODE_AND_COLOUR,
+      *publisher.Current()->currentObservation, true, false);
+  CHECK(fromHdr && fromHdr->hdr == std::optional{false} && fromHdr->nativeColourMode &&
+        fromHdr->nativeColourMode->identity.value == "0");
   CHECK(!publisher.Project(intent, now + std::chrono::seconds{2}, gate, true));
   CHECK(publisher.Publish(gate, owner, output, 10, changed, now + std::chrono::seconds{3}, false));
   CHECK(!publisher.Current()->CanRequestMode() && publisher.Current()->HasQualifiedCurrentMode());

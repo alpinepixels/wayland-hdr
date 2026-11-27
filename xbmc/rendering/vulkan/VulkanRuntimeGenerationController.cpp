@@ -1966,6 +1966,8 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
 {
   using namespace KODI::VIDEO;
   using namespace KODI::WINDOWING;
+  if (m_host.NativeDisplayMutationInProgress())
+    return VulkanRuntimeExecutionHandoffResult::REJECTED_CONTROLLER_STATE;
   if (!scope.IsValid() || !correlation.IsValid() || !m_stagedSuccessor ||
       m_stagedSuccessor->stale || !m_stagedSuccessor->candidate ||
       !m_stagedSuccessor->executionRecord || !m_currentRuntime ||
@@ -2385,6 +2387,18 @@ bool VulkanRuntimeGenerationController::BeginRender() noexcept
   // suppressed from the flight log.
   m_lastBeginRenderDiagnostic = std::move(key);
   return baseRenderReady;
+}
+
+bool VulkanRuntimeGenerationController::HasPresentationTransitionInFlight() const noexcept
+{
+  using State = VulkanRuntimeGenerationState::State;
+  return m_activationTransaction || m_pendingFirstPresentationAuthority ||
+         m_discardedGeometrySuccessorRetirement ||
+         m_state.CurrentState() == State::QUIESCING || m_state.CurrentState() == State::REALIZING ||
+         (m_stagedSuccessor && (m_stagedSuccessor->executionHandedOff ||
+                                m_stagedSuccessor->outputPreparation.deferralBegun ||
+                                m_stagedSuccessor->outputPreparation.destructiveAttemptBegun ||
+                                m_stagedSuccessor->outputReservation.IsValid()));
 }
 
 VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() noexcept
@@ -2839,6 +2853,23 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     m_lastProgressFailureReason = snapshot ? "OWNER_PROGRESS_DRAWABLE_INVALID"
                                            : "OWNER_PROGRESS_NATIVE_SNAPSHOT_UNAVAILABLE";
     return VulkanRuntimeGenerationProgress::WAITING;
+  }
+
+  // Native display admission and this controller run on the same owner sequence.
+  // A native transaction admitted first must finish before we seal a new
+  // activation to its changing output environment. Do not block shutdown,
+  // existing activation feedback or retirement above this boundary. A still
+  // exact active predecessor may continue to render; no stale target is admitted.
+  if (m_host.NativeDisplayMutationInProgress())
+  {
+    m_lastProgressFailureReason = "NATIVE_DISPLAY_MUTATION_IN_PROGRESS";
+    return m_state.CurrentState() == State::ACTIVE && m_currentRuntime &&
+                   m_currentRuntime->IsActive() && m_currentRuntime->CanAcceptNewWork() &&
+                   CurrentExecutionRuntime() == m_currentRuntime.get() &&
+                   CanBeginRender(snapshot->drawableGeneration.value) &&
+                   SnapshotMatchesRuntime(*snapshot, *m_currentRuntime)
+               ? VulkanRuntimeGenerationProgress::CURRENT
+               : VulkanRuntimeGenerationProgress::WAITING;
   }
 
   switch (m_state.CurrentState())

@@ -32,6 +32,39 @@ struct NativeCommand
   std::optional<PreparedConfiguration> plan;
 };
 
+struct NativeTransactionFailure
+{
+  NativeCommandKind phase{};
+  std::uint64_t ticket{};
+  std::string reason;
+  std::string detail;
+};
+
+// Preferred scale is a recommendation, not part of ApplyMonitorsConfig's
+// active configuration. Keep the serial, identities, all supported scales,
+// active scale, mode facts and all other catalogue properties exact.
+[[nodiscard]] inline bool SameSnapshotExceptPreferredScale(const Snapshot& expected,
+                                                           const Snapshot& actual)
+{
+  if (expected == actual)
+    return true;
+  if (expected.monitors.size() != actual.monitors.size())
+    return false;
+  auto normalized = actual;
+  for (std::size_t i = 0; i < expected.monitors.size(); ++i)
+  {
+    if (expected.monitors[i].modes.size() != actual.monitors[i].modes.size())
+      return false;
+    for (std::size_t j = 0; j < expected.monitors[i].modes.size(); ++j)
+    {
+      if (!PositiveFinite(actual.monitors[i].modes[j].preferredScale))
+        return false;
+      normalized.monitors[i].modes[j].preferredScale = expected.monitors[i].modes[j].preferredScale;
+    }
+  }
+  return normalized == expected;
+}
+
 enum class NativeTransactionState { IDLE, PENDING, UNCERTAIN, FOREIGN_CHANGE, LOST };
 enum class NativeTransactionResult
 {
@@ -56,6 +89,7 @@ public:
 
   [[nodiscard]] NativeTransactionState State() const { return m_state; }
   [[nodiscard]] NativeTransactionResult Result() const { return m_result; }
+  [[nodiscard]] const std::optional<NativeTransactionFailure>& Failure() const { return m_failure; }
   [[nodiscard]] const NativeOwnerIdentity& Identity() const { return m_owner; }
   [[nodiscard]] bool HasBaseline() const { return m_applied.has_value(); }
   [[nodiscard]] bool OwnsDisplaySession(std::uint64_t session) const
@@ -85,6 +119,13 @@ public:
   {
     return m_completedSnapshot;
   }
+  [[nodiscard]] Time CompletedAt() const { return m_completedAt; }
+  [[nodiscard]] bool VerifiedForSession(std::uint64_t session) const
+  {
+    return session && session == m_session && m_state == NativeTransactionState::IDLE &&
+           m_result == NativeTransactionResult::VERIFIED && !m_mutationOutstanding &&
+           m_completedSnapshot && m_completedAt != Time{};
+  }
   // Only a correlated, source-qualified pre-mutation denial supplies this
   // witness. It is the pre-apply baseline, NOT a fresh physical observation.
   [[nodiscard]] const std::optional<Snapshot>& DeniedBaseline() const { return m_deniedBaseline; }
@@ -104,10 +145,12 @@ public:
     m_request = std::move(request);
     m_admittedSnapshot = std::move(admittedSnapshot);
     m_completedSnapshot.reset();
+    m_completedAt = {};
     m_deniedBaseline.reset();
     m_deniedAt = {};
     m_restore = false;
     m_result = NativeTransactionResult::NONE;
+    m_failure.reset();
     return Queue(NativeCommandKind::READ, now);
   }
 
@@ -120,10 +163,12 @@ public:
     m_restore = true;
     m_admittedSnapshot = std::move(admittedSnapshot);
     m_completedSnapshot.reset();
+    m_completedAt = {};
     m_deniedBaseline.reset();
     m_deniedAt = {};
     m_request.reset();
     m_result = NativeTransactionResult::NONE;
+    m_failure.reset();
     return Queue(NativeCommandKind::READ, now);
   }
 
@@ -137,6 +182,7 @@ public:
       return std::nullopt;
     if (!authorized && m_command->kind != NativeCommandKind::OBSERVE)
     {
+      RecordFailure("AUTHORIZATION_REVOKED");
       Finish(NativeTransactionResult::REVOKED);
       return std::nullopt;
     }
@@ -147,31 +193,33 @@ public:
   }
 
   // Only transport-proven local non-submission may clear possible-send status.
-  void NotSent(const NativeCommand& command, Time now)
+  void NotSent(const NativeCommand& command, Time now, std::string detail = {})
   {
     Tick(now);
     if (!Matches(command))
       return;
     if (command.kind == NativeCommandKind::APPLY_TEMPORARY)
       m_mutationOutstanding = false;
+    RecordFailure("LOCAL_NOT_SENT", std::move(detail));
     Fail(NativeTransactionResult::REJECTED);
   }
 
   // The transport must have proved a terminal server rejection before
   // native mutation. Do not use this for InvalidArgs, timeout or generic errors.
-  void ApplyDenied(const NativeCommand& command, Time now)
+  void ApplyDenied(const NativeCommand& command, Time now, std::string detail = {})
   {
     Tick(now);
     if (!Matches(command) || command.kind != NativeCommandKind::APPLY_TEMPORARY ||
         !m_mutationOutstanding || !m_preparedFrom)
       return;
+    RecordFailure("NATIVE_PRE_MUTATION_DENIAL", std::move(detail));
     m_deniedBaseline = m_preparedFrom;
     m_deniedAt = now;
     m_mutationOutstanding = false;
     Finish(NativeTransactionResult::APPLY_DENIED);
   }
 
-  void MethodReply(const NativeCommand& command, bool success, Time now)
+  void MethodReply(const NativeCommand& command, bool success, Time now, std::string detail = {})
   {
     Tick(now);
     if (!Matches(command) || (command.kind != NativeCommandKind::VERIFY &&
@@ -179,6 +227,7 @@ public:
       return;
     if (!success)
     {
+      RecordFailure("NATIVE_METHOD_FAILED", std::move(detail));
       Fail(NativeTransactionResult::REJECTED);
       return;
     }
@@ -195,36 +244,43 @@ public:
       return;
     if (command.kind == NativeCommandKind::OBSERVE)
     {
-      CompleteObservation(state);
+      CompleteObservation(state, now);
       return;
     }
     if (command.kind == NativeCommandKind::PREAPPLY_READ)
     {
-      if (!m_preparedFrom || state != *m_preparedFrom)
+      if (!m_preparedFrom || !SameSnapshotExceptPreferredScale(*m_preparedFrom, state))
       {
+        RecordFailure("PREAPPLY_SNAPSHOT_CHANGED", m_preparedFrom
+                          ? DescribeSnapshotDifference(*m_preparedFrom, state) : "missing prepared snapshot");
         if (m_applied)
           Block(NativeTransactionState::FOREIGN_CHANGE, NativeTransactionResult::FOREIGN_CHANGE);
         else
           Finish(NativeTransactionResult::FOREIGN_CHANGE);
         return;
       }
+      m_preparedFrom = state; // retain the actual pre-send observation
       (void)Queue(NativeCommandKind::APPLY_TEMPORARY, now);
       return;
     }
     // Do not silently rebase an intent selected from an earlier shared observation.
-    // Compare the whole native snapshot, including same-serial external changes.
-    if (m_admittedSnapshot && state != *m_admittedSnapshot)
+    // Compare all configuration and catalogue facts, including same-serial
+    // external changes, except the non-configurable preferred-scale recommendation.
+    if (m_admittedSnapshot && !SameSnapshotExceptPreferredScale(*m_admittedSnapshot, state))
     {
+      RecordFailure("ADMITTED_SNAPSHOT_CHANGED", DescribeSnapshotDifference(*m_admittedSnapshot, state));
       if (m_applied)
         Block(NativeTransactionState::FOREIGN_CHANGE, NativeTransactionResult::FOREIGN_CHANGE);
       else
         Finish(NativeTransactionResult::FOREIGN_CHANGE);
       return;
     }
-    // An opaque server serial need not increase. Exact equality to our previous
-    // verified snapshot is required for a new owned write or restoration.
-    if (m_applied && (!m_lastObserved || state != *m_lastObserved))
+    // An opaque server serial need not increase. The previous verified snapshot
+    // must match, except for a preferred-scale recommendation, before an owned write.
+    if (m_applied && (!m_lastObserved || !SameSnapshotExceptPreferredScale(*m_lastObserved, state)))
     {
+      RecordFailure("OWNED_SNAPSHOT_CHANGED", m_lastObserved
+                        ? DescribeSnapshotDifference(*m_lastObserved, state) : "missing owned snapshot");
       Block(NativeTransactionState::FOREIGN_CHANGE, NativeTransactionResult::FOREIGN_CHANGE);
       return;
     }
@@ -232,6 +288,7 @@ public:
                        : PrepareNativeConfiguration(state, *m_request);
     if (!m_plan)
     {
+      RecordFailure(m_restore ? "RESTORATION_PROJECTION_REJECTED" : "CONFIGURATION_PROJECTION_REJECTED");
       Finish(NativeTransactionResult::REJECTED);
       return;
     }
@@ -241,8 +298,8 @@ public:
       Finish(NativeTransactionResult::NO_CHANGE);
       return;
     }
-    // Construct an exact expected observation, retaining even the inactive
-    // inventory and all unrelated mode facts. Normalization is not guessed.
+    // Predict the configurable state and selected physical mode identities.
+    // The observed catalogue is independently validated after the possible send.
     m_preparedFrom = state;
     m_expected = state;
     for (auto& monitor : m_expected->monitors)
@@ -259,13 +316,16 @@ public:
     (void)Queue(NativeCommandKind::VERIFY, now);
   }
 
-  void ReadFailed(const NativeCommand& command, Time now)
+  void ReadFailed(const NativeCommand& command, Time now, std::string detail = {})
   {
     Tick(now);
     if (Matches(command) && (command.kind == NativeCommandKind::READ ||
                              command.kind == NativeCommandKind::PREAPPLY_READ ||
                              command.kind == NativeCommandKind::OBSERVE))
+    {
+      RecordFailure("NATIVE_READ_FAILED", std::move(detail));
       Fail(NativeTransactionResult::REJECTED);
+    }
   }
 
   // Never cancel cleanup observation after a possible mutation. Revocation only
@@ -273,19 +333,26 @@ public:
   void Revoke()
   {
     if (m_state == NativeTransactionState::PENDING && !m_mutationOutstanding)
+    {
+      RecordFailure("AUTHORIZATION_REVOKED");
       Finish(NativeTransactionResult::REVOKED);
+    }
   }
 
   void Tick(Time now)
   {
     if (m_state == NativeTransactionState::PENDING && now >= m_deadline)
+    {
+      RecordFailure("PHASE_TIMEOUT");
       Fail(NativeTransactionResult::TIMEOUT);
+    }
   }
 
   void OwnerLost()
   {
     // Retain any baseline or uncertain mutation evidence for diagnostics. This
     // instance can never admit another request, even if the name is reacquired.
+    RecordFailure("NATIVE_OWNER_LOST");
     Block(NativeTransactionState::LOST, NativeTransactionResult::OWNER_LOST);
   }
 
@@ -321,10 +388,121 @@ private:
            command.session == m_command->session && command.kind == m_command->kind;
   }
 
-  void CompleteObservation(const Snapshot& state)
+  void RecordFailure(std::string reason, std::string detail = {})
+  {
+    if (m_command)
+      m_failure = NativeTransactionFailure{m_command->kind, m_command->ticket,
+                                            std::move(reason), std::move(detail)};
+  }
+
+  // The full snapshot still gates all pre-submission and subsequent owned writes.
+  // Name the first differing field rather than discarding the rejection evidence.
+  [[nodiscard]] static std::string DescribeSnapshotDifference(const Snapshot& expected,
+                                                               const Snapshot& actual)
+  {
+    if (expected.serial != actual.serial)
+      return "serial expected=" + std::to_string(expected.serial) +
+             " observed=" + std::to_string(actual.serial);
+    if (expected.layoutMode != actual.layoutMode) return "layoutMode";
+    if (expected.supportsChangingLayoutMode != actual.supportsChangingLayoutMode)
+      return "supportsChangingLayoutMode";
+    if (expected.globalScaleRequired != actual.globalScaleRequired) return "globalScaleRequired";
+    if (expected.logicalMonitors.size() != actual.logicalMonitors.size())
+      return "logicalMonitors.count";
+    for (std::size_t i = 0; i < expected.logicalMonitors.size(); ++i)
+    {
+      const auto& a = expected.logicalMonitors[i];
+      const auto& b = actual.logicalMonitors[i];
+      const auto prefix = "logicalMonitors[" + std::to_string(i) + "].";
+      if (a.monitors != b.monitors) return prefix + "members/order";
+      if (a.x != b.x) return prefix + "x";
+      if (a.y != b.y) return prefix + "y";
+      if (a.scale != b.scale) return prefix + "scale";
+      if (a.transform != b.transform) return prefix + "transform";
+      if (a.primary != b.primary) return prefix + "primary";
+    }
+    if (expected.monitors.size() != actual.monitors.size()) return "monitors.count";
+    for (std::size_t i = 0; i < expected.monitors.size(); ++i)
+    {
+      const auto& a = expected.monitors[i];
+      const auto& b = actual.monitors[i];
+      const auto prefix = a.identity.connector + ".";
+      if (a.identity != b.identity) return prefix + "identity/order";
+      if (a.underscanning != b.underscanning) return prefix + "underscanning";
+      if (a.forLease != b.forLease) return prefix + "forLease";
+      if (a.colorMode != b.colorMode) return prefix + "colorMode";
+      if (a.rgbRange != b.rgbRange) return prefix + "rgbRange";
+      if (a.supportedColorModes != b.supportedColorModes) return prefix + "supportedColorModes";
+      if (a.modes.size() != b.modes.size()) return prefix + "modes.count";
+      for (std::size_t j = 0; j < a.modes.size(); ++j)
+      {
+        const auto& x = a.modes[j];
+        const auto& y = b.modes[j];
+        const auto mode = prefix + "mode[" + x.id + "].";
+        if (x.id != y.id) return mode + "id/order";
+        if (x.width != y.width) return mode + "width";
+        if (x.height != y.height) return mode + "height";
+        if (x.refreshHz != y.refreshHz) return mode + "refreshHz";
+        if (x.interlaced != y.interlaced) return mode + "interlaced";
+        if (x.variableRefresh != y.variableRefresh) return mode + "variableRefresh";
+        if (x.current != y.current) return mode + "current";
+        if (x.preferred != y.preferred) return mode + "preferred";
+        if (x.preferredScale != y.preferredScale) return mode + "preferredScale";
+        if (x.supportedScales != y.supportedScales) return mode + "supportedScales";
+      }
+    }
+    return "no difference";
+  }
+
+  // Only the correlated post-apply read may introduce a refreshed capability
+  // inventory. Keep all monitor identities, configurable properties (including
+  // inactive outputs), layout and selected physical mode facts invariant.
+  // Never infer a selected mode from its ID alone. ReconstructConfiguration
+  // independently validates the observed active modes, scales and colours.
+  [[nodiscard]] static std::optional<std::string> VerifyAppliedObservation(
+      const Snapshot& expected, const Snapshot& actual)
+  {
+    if (expected.layoutMode != actual.layoutMode ||
+        expected.supportsChangingLayoutMode != actual.supportsChangingLayoutMode ||
+        expected.globalScaleRequired != actual.globalScaleRequired ||
+        expected.logicalMonitors != actual.logicalMonitors)
+      return "layout: " + DescribeSnapshotDifference(expected, actual);
+    if (expected.monitors.size() != actual.monitors.size()) return "monitors.count";
+    for (const auto& a : expected.monitors)
+    {
+      const auto prefix = a.identity.connector + ".";
+      const auto found = std::find_if(actual.monitors.begin(), actual.monitors.end(),
+                                     [&](const Monitor& m) { return m.identity == a.identity; });
+      if (found == actual.monitors.end()) return prefix + "identity";
+      const auto& b = *found;
+      if (a.underscanning != b.underscanning) return prefix + "underscanning";
+      if (a.forLease != b.forLease) return prefix + "forLease";
+      if (a.colorMode != b.colorMode) return prefix + "colorMode";
+      if (a.rgbRange != b.rgbRange) return prefix + "rgbRange";
+      if (b.supportedColorModes &&
+          std::any_of(b.supportedColorModes->begin(), b.supportedColorModes->end(),
+                      [](auto color) { return color > 2; }))
+        return prefix + "unknown supportedColorModes";
+      const auto current = [](const Mode& mode) { return mode.current; };
+      if (std::count_if(a.modes.begin(), a.modes.end(), current) !=
+          std::count_if(b.modes.begin(), b.modes.end(), current))
+        return prefix + "current mode count";
+      for (const auto& mode : a.modes)
+      {
+        if (!mode.current) continue;
+        const auto observed = std::find_if(b.modes.begin(), b.modes.end(),
+            [&](const Mode& m) { return m.current && SameModeIdentity(mode, m); });
+        if (observed == b.modes.end()) return prefix + "current mode identity[" + mode.id + "]";
+      }
+    }
+    return std::nullopt;
+  }
+
+  void CompleteObservation(const Snapshot& state, Time now)
   {
     if (!m_plan || !m_expected)
     {
+      RecordFailure("MISSING_EXPECTED_OBSERVATION");
       Fail(NativeTransactionResult::UNPROVEN_MUTATION);
       return;
     }
@@ -333,19 +511,33 @@ private:
     const auto actual = ReconstructConfiguration(state);
     // Mutter 51.1 may rebuild the monitor configuration without bumping its
     // hardware inventory serial. Freshness is the correlated post-apply read.
-    if (state != expected || !actual ||
-        !SameConfiguration(*actual, m_plan->desired))
+    auto mismatch = VerifyAppliedObservation(expected, state);
+    if (!actual && !mismatch)
+      mismatch = "observed configuration cannot be reconstructed: " +
+                 DescribeSnapshotDifference(expected, state);
+    if (actual && !SameConfiguration(*actual, m_plan->desired) && !mismatch)
+      mismatch = "configurable state differs: " + DescribeSnapshotDifference(expected, state);
+    if (mismatch)
     {
+      RecordFailure("POSTAPPLY_SNAPSHOT_MISMATCH", *mismatch);
       Fail(NativeTransactionResult::UNPROVEN_MUTATION);
       return;
     }
-    if (!m_applied)
-      m_applied = m_plan;
-    else
+    // Keep the original session baseline, but require the newly observed
+    // inventory to still support its exact restoration before granting ownership.
+    auto applied = m_applied.value_or(*m_plan);
+    applied.desired = m_plan->desired;
+    applied.desiredMode = m_plan->desiredMode;
+    const bool restored = SameConfiguration(applied.baseline, applied.desired) &&
+                          SameModeIdentity(applied.originalMode, applied.desiredMode);
+    if (!restored && !PrepareNativeRestoration(state, applied))
     {
-      m_applied->desired = m_plan->desired;
-      m_applied->desiredMode = m_plan->desiredMode;
+      RecordFailure("POSTAPPLY_SNAPSHOT_MISMATCH", "original session baseline no longer restorable: " +
+                    DescribeSnapshotDifference(expected, state));
+      Fail(NativeTransactionResult::UNPROVEN_MUTATION);
+      return;
     }
+    m_applied = std::move(applied);
     m_lastObserved = state;
     if (SameConfiguration(m_applied->baseline, m_applied->desired) &&
         SameModeIdentity(m_applied->originalMode, m_applied->desiredMode))
@@ -355,6 +547,7 @@ private:
     }
     m_mutationOutstanding = false;
     m_completedSnapshot = state;
+    m_completedAt = now;
     Finish(NativeTransactionResult::VERIFIED);
   }
 
@@ -387,6 +580,7 @@ private:
   const NativeOwnerIdentity m_owner;
   NativeTransactionState m_state{NativeTransactionState::IDLE};
   NativeTransactionResult m_result{NativeTransactionResult::NONE};
+  std::optional<NativeTransactionFailure> m_failure;
   std::uint64_t m_ticket{};
   std::uint64_t m_session{};
   bool m_restore{};
@@ -403,6 +597,6 @@ private:
   std::optional<Snapshot> m_admittedSnapshot;
   std::optional<Snapshot> m_completedSnapshot;
   std::optional<Snapshot> m_deniedBaseline;
-  Time m_deniedAt{};
+  Time m_deniedAt{}, m_completedAt{};
 };
 } // namespace KODI::WINDOWING::WAYLAND::MUTTER

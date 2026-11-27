@@ -211,5 +211,45 @@ int main()
         "connector replacement changes association");
   tracker.SetSurface(0);
   Check(!tracker.Current(), "surface destruction revokes association");
+  // Native submitted-transaction suspension preserves identity, but publishes
+  // no evidence until the same still-live output is independently observed.
+  tracker.SetSurface(20);
+  tracker.Observe(7, "HDMI-1");
+  const auto suspended = *tracker.Current();
+  tracker.Suspend();
+  Check(!tracker.Current(), "temporary absence has no current evidence");
+  tracker.Suspend();
+  tracker.Remove(8);
+  tracker.Observe(7, "HDMI-1");
+  Check(tracker.Current() == suspended, "same live output re-enters submitted transaction");
+  tracker.Suspend();
+  tracker.Remove(7);
+  tracker.Observe(7, "HDMI-1");
+  Check(tracker.Current()->associationGeneration > suspended.associationGeneration,
+        "registry removal while suspended revokes retained association");
+  auto prior = *tracker.Current();
+  tracker.Suspend();
+  tracker.SetSurface(21);
+  tracker.Observe(7, "HDMI-1");
+  Check(tracker.Current()->associationGeneration > prior.associationGeneration,
+        "surface replacement while suspended revokes retained association");
+  prior = *tracker.Current();
+  tracker.Suspend();
+  tracker.Observe(8, "HDMI-2");
+  tracker.Observe(7, "HDMI-1");
+  Check(tracker.Current()->associationGeneration > prior.associationGeneration,
+        "different output during gap revokes retained association");
+  prior = *tracker.Current();
+  tracker.Suspend();
+  tracker.Observe(0, "");
+  tracker.Observe(7, "HDMI-1");
+  Check(tracker.Current()->associationGeneration > prior.associationGeneration,
+        "ambiguous association during gap revokes retained association");
+  prior = *tracker.Current();
+  tracker.Suspend();
+  tracker.DiscardSuspended();
+  tracker.Observe(7, "HDMI-1");
+  Check(tracker.Current()->associationGeneration > prior.associationGeneration,
+        "terminal transaction cannot revive suspended association");
   std::cout << "PASS: " << checks << " native compositor association checks\n";
 }

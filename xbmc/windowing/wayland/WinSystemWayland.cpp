@@ -208,19 +208,31 @@ public:
     {
       m_association.SetSurface(surface);
       m_mode.reset();
+      m_verifyReadEvidence.reset();
       m_routing.InvalidateObservation();
     }
   }
 
   void ObserveOutput(std::uint32_t global, const std::string& connector,
-                     std::optional<PhysicalDisplayMode> mode)
+                     std::optional<PhysicalDisplayMode> mode, bool temporaryLeave = false)
   {
     std::scoped_lock lock{m_mutex, m_routing.mutex};
     const auto before = ReadEvidence();
-    m_association.Observe(global, connector);
+    const bool reconciling = m_routing.outcome &&
+                             m_routing.outcome->HasOutstandingNativeReconciliation();
+    if (!reconciling)
+      m_association.DiscardSuspended();
+    if (temporaryLeave && reconciling && m_admissionEvidence &&
+        (!before || SameAssociation(*before, *m_admissionEvidence)))
+      m_association.Suspend();
+    else
+      m_association.Observe(global, connector);
     m_mode = m_association.Current() ? std::move(mode) : std::nullopt;
     if (before != ReadEvidence())
+    {
+      m_verifyReadEvidence.reset();
       m_routing.InvalidateObservation();
+    }
   }
 
   void RemoveOutput(std::uint32_t global)
@@ -231,12 +243,15 @@ public:
     if (!m_association.Current())
       m_mode.reset();
     if (before != ReadEvidence())
+    {
+      m_verifyReadEvidence.reset();
       m_routing.InvalidateObservation();
+    }
   }
 
-  void Pump(wl_display* display, bool kwinPresent)
+  void Pump(wl_display* display, bool kwinPresent, bool presentationTransitionInFlight)
   {
-    PumpNative(display, kwinPresent);
+    PumpNative(display, kwinPresent, presentationTransitionInFlight);
     std::scoped_lock lock{m_mutex, m_routing.mutex};
     const auto evidence = ReadEvidence();
     // A pending discovery/read has no application wake-port notification.
@@ -248,7 +263,7 @@ public:
   }
 
 private:
-  void PumpNative(wl_display* display, bool kwinPresent)
+  void PumpNative(wl_display* display, bool kwinPresent, bool presentationTransitionInFlight)
   {
     // No setting callbacks while holding the publication/possible-send lock.
     std::optional<QualifiedPhysicalDisplaySnapshot> policySnapshot;
@@ -333,6 +348,11 @@ private:
 
     if (m_routing.outcome && m_routing.outcome->outcome == Kind::PENDING_ADMISSION)
     {
+      // Do not start a native modeset while the renderer owns a sealed
+      // activation. Expiration and authorization revocation still take the
+      // ordinary BeginNative rejection path; this is not a lease extension.
+      if (m_routing.DeferNativePreparation(presentationTransitionInFlight, now, revision))
+        return;
       BeginNative(now, revision, evidence);
       return;
     }
@@ -485,7 +505,10 @@ private:
     m_verifyDeadline = {};
     m_verifyReadEvidence.reset();
     if (!began)
+    {
+      CLog::Log(LOGDEBUG, "MUTTER-DISPLAY transaction begin rejected restore={}", restore);
       m_routing.FinishBeforeSubmission(Kind::FAILED_BEFORE_SUBMISSION);
+    }
   }
 
   void ProgressNative(Time now, std::optional<DisplayAdaptationPolicyRevision> revision,
@@ -506,6 +529,16 @@ private:
       m_routing.Submitted();
     if (transaction->State() == State::PENDING)
       return;
+    if (const auto& failure = transaction->Failure();
+        failure && failure->ticket != m_lastReportedFailureTicket)
+    {
+      m_lastReportedFailureTicket = failure->ticket;
+      CLog::Log(LOGDEBUG,
+                "MUTTER-DISPLAY transaction failure ticket={} phase={} reason={} detail={} "
+                "result={} mutationOutstanding={}",
+                failure->ticket, static_cast<int>(failure->phase), failure->reason, failure->detail,
+                static_cast<int>(transaction->Result()), transaction->MayHaveUnverifiedMutation());
+    }
     if (transaction->Result() == Result::APPLY_DENIED)
     {
       // The server rejected before mutation. Do not manufacture an unchanged
@@ -553,11 +586,30 @@ private:
     {
       if (m_verifyDeadline == Time{})
         m_verifyDeadline = now + std::chrono::seconds(5);
-      if (!evidence || !m_admissionEvidence || !SameAssociation(*evidence, *m_admissionEvidence) ||
-          !transaction->CompletedSnapshot() || m_discovery.Invalid() || now >= m_verifyDeadline)
-      {
-        m_routing.Unresolved();
+      const auto finishUnverified = [&](const char* reason) {
+        CLog::Log(LOGDEBUG, "MUTTER-DISPLAY independent verification failed reason={}", reason);
+        // Only a conclusive correlated native completion can use this terminal
+        // outcome. An uncertain possible send still retains ownership.
+        if (!m_routing.ResolveAcknowledgedUnverified(*transaction))
+          m_routing.Unresolved();
+        m_association.DiscardSuspended();
+        m_publisher.Invalidate();
         m_routing.InvalidateObservation();
+        m_verifyReadEvidence.reset();
+        m_nextRead = now;
+      };
+      if (!transaction->CompletedSnapshot() || m_discovery.Invalid() || now >= m_verifyDeadline)
+      {
+        finishUnverified("NATIVE_VERIFICATION_UNAVAILABLE_OR_DEADLINE");
+        return;
+      }
+      // The output can temporarily leave the surface during a modeset. While
+      // absent no evidence is exposed and no new native write is authorized.
+      if (!evidence)
+        return;
+      if (!m_admissionEvidence || !SameAssociation(*evidence, *m_admissionEvidence))
+      {
+        finishUnverified("OUTPUT_ASSOCIATION_REPLACED");
         return;
       }
       // The native owner's correlated post-apply read proves its own mutation.
@@ -567,14 +619,14 @@ private:
       if (auto observation = m_discovery.TakeObservation())
       {
         const bool exact = observation->owner == transaction->Identity() &&
-                           observation->state == *transaction->CompletedSnapshot();
+                           MUTTER::SameSnapshotExceptPreferredScale(
+                               *transaction->CompletedSnapshot(), observation->state);
         if (!exact)
         {
-          m_routing.Unresolved();
-          m_routing.InvalidateObservation();
+          finishUnverified("NATIVE_STATE_CHANGED_AFTER_COMPLETION");
           return;
         }
-        if (m_verifyReadEvidence == evidence &&
+        if (m_verifyReadEvidence == evidence && observation->observedAt > transaction->CompletedAt() &&
             PublishObservation(observation->owner, observation->state, *evidence,
                                observation->observedAt, false) &&
             m_routing.Verified(*m_publisher.Current()->currentObservation))
@@ -606,6 +658,7 @@ private:
     m_nextRead = now;
   }
 
+  std::uint64_t m_lastReportedFailureTicket{};
   const std::uint64_t m_lifetime;
   MUTTER::MutterPlaybackRouting& m_routing;
   const bool m_enabled;
@@ -4129,7 +4182,7 @@ void CWinSystemWayland::UpdateDisplayOutputAuthority()
     m_displayOutputSnapshot.reset();
 #if defined(TARGET_LINUX) && defined(HAS_DBUS)
     if (m_mutterObservation)
-      m_mutterObservation->ObserveOutput(0, {}, std::nullopt);
+      m_mutterObservation->ObserveOutput(0, {}, std::nullopt, enteredOutputCount == 0);
 #endif
     {
       std::scoped_lock mirrorLock(m_gamescopeOutputMirrorMutex);
@@ -5341,6 +5394,18 @@ void CWinSystemWayland::OnClose()
   CServiceBroker::GetAppMessenger()->PostMsg(TMSG_QUIT);
 }
 
+bool CWinSystemWayland::MutterNativeMutationInProgress() const
+{
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  if (m_mutterRouting.requested.load(std::memory_order_acquire))
+  {
+    std::lock_guard lock{m_mutterRouting.mutex};
+    return m_mutterRouting.BlocksRuntimeActivation();
+  }
+#endif
+  return false;
+}
+
 bool CWinSystemWayland::MessagePump()
 {
   const bool result = m_winEvents ? m_winEvents->MessagePump() : true;
@@ -5376,7 +5441,8 @@ bool CWinSystemWayland::MessagePump()
   if (m_mutterObservation)
     m_mutterObservation->Pump(
         m_connection ? reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr()) : nullptr,
-        m_kwinNativeConfigurationOwner != nullptr);
+        m_kwinNativeConfigurationOwner != nullptr,
+        RuntimePresentationTransitionInFlight());
 #endif
 
   // Consume completed KWin evidence against the exact current surface/output

@@ -260,6 +260,7 @@ public:
   [[nodiscard]] KODI::VIDEO::PresentationTargetCoordinatorSnapshot
   ObservePresentationTargets() const override;
   void ProgressRuntimeStateBeforeRender() noexcept override;
+  [[nodiscard]] bool NativeDisplayMutationInProgress() const noexcept override;
   void OnOutputPreparationReady() noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanNativeRuntimeBuilderResult BuildCandidate(
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,
@@ -622,6 +623,7 @@ private:
   void SetContextSize(CSizeInt size) override { m_contextSize = size; }
 
 protected:
+  [[nodiscard]] bool RuntimePresentationTransitionInFlight() const noexcept override;
   void OnOutputEnvironmentMayHaveChanged() override;
 
 private:
