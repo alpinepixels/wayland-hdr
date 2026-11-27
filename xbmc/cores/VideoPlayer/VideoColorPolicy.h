@@ -115,6 +115,9 @@ struct OutputEnvironmentSnapshot
   // Generation of effective settings-derived output-environment facts, not
   // the broader video-policy settings generation.
   uint64_t settingsGeneration{0};
+  // Effective HDR route selected by the canonical policy publisher. The raw display
+  // query can advertise PQ on an SDR output, so capability equivalence alone is insufficient.
+  bool hdrPolicyEnabled{false};
 
   [[nodiscard]] OutputEnvironmentIdentity Identity() const noexcept
   {

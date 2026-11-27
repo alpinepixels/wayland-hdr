@@ -375,6 +375,44 @@ TEST(TestVideoColorPolicySnapshots, DisplayOnlyChangeAdvancesOnlyDisplayEnvironm
   EXPECT_NE(published.outputEnvironment.Identity(), initial.outputEnvironment.Identity());
 }
 
+TEST(TestVideoColorPolicySnapshots, EffectiveHdrRouteChangeIsNotEquivalentRepublication)
+{
+  VideoColorPolicySnapshotOwner owner;
+  auto candidate = CandidateWithEnvironment();
+  candidate.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  candidate.outputEnvironment.displayQuery.capabilities.SetHDR10();
+  candidate.display = MakeConservativeDisplayColorCapabilities(
+      candidate.outputEnvironment.displayQuery, false);
+  const auto sdr = owner.Publish(candidate);
+  candidate.display = MakeConservativeDisplayColorCapabilities(
+      candidate.outputEnvironment.displayQuery, true);
+  const auto hdr = owner.Publish(candidate);
+
+  EXPECT_EQ(hdr.display.generation, sdr.display.generation + 1U);
+  EXPECT_EQ(hdr.outputEnvironment.settingsGeneration, sdr.outputEnvironment.settingsGeneration);
+  EXPECT_FALSE(HasSameOutputEnvironmentDisplayFacts(sdr.outputEnvironment, hdr.outputEnvironment));
+  EXPECT_FALSE(HasSameOutputEnvironmentSnapshot(sdr.outputEnvironment, hdr.outputEnvironment));
+  EXPECT_TRUE(HasSameOutputEnvironmentPolicyFacts(sdr.outputEnvironment, hdr.outputEnvironment));
+
+  const auto repeated = owner.Publish(candidate);
+  EXPECT_EQ(repeated.outputEnvironment.Identity(), hdr.outputEnvironment.Identity());
+  EXPECT_TRUE(HasSameOutputEnvironmentSnapshot(repeated.outputEnvironment, hdr.outputEnvironment));
+
+  ASSERT_EQ(owner.Revoke(Request(VideoAuthorityRevocationEvent::COLOR_POLICY_CHANGE),
+                         GetAuthorityTuple(repeated)).outcome,
+            VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
+  const auto republished = owner.Publish(candidate);
+  EXPECT_NE(republished.outputEnvironment.Identity(), hdr.outputEnvironment.Identity());
+  EXPECT_TRUE(HasSameOutputEnvironmentSnapshot(republished.outputEnvironment, hdr.outputEnvironment));
+
+  candidate.display = MakeConservativeDisplayColorCapabilities(
+      candidate.outputEnvironment.displayQuery, false);
+  const auto restored = owner.Publish(candidate);
+  EXPECT_FALSE(HasSameOutputEnvironmentSnapshot(republished.outputEnvironment,
+                                                restored.outputEnvironment));
+  EXPECT_TRUE(HasSameOutputEnvironmentSnapshot(sdr.outputEnvironment, restored.outputEnvironment));
+}
+
 TEST(TestVideoColorPolicySnapshots, IdenticalEffectiveEnvironmentDoesNotAdvanceItsGeneration)
 {
   VideoColorPolicySnapshotOwner owner;

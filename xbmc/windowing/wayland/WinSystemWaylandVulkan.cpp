@@ -2190,16 +2190,8 @@ void CWinSystemWaylandVulkan::RefreshOutputEnvironmentOnOwnerThread() noexcept
               recipeIdentity != identity, m_runtimeRecipeUpdatePending);
     m_lastOutputEnvironmentDiagnosticIdentity = identity;
   }
-  // A republication with unchanged facts (playback start bumps the generations) is not an
-  // output change. The active runtime keeps executing it; replacing it would build a
-  // successor on the same target that takes the video producer while the active one still
-  // owns a pending submission. The recipe keeps naming the active environment.
-  if (!m_runtimeRecipeUpdatePending && activeEnvironment &&
-      m_runtimeRecipe.outputEnvironment.Identity() == activeEnvironment->Identity() &&
-      activeEnvironment->Identity() != identity &&
-      KODI::VIDEO::HasSameOutputEnvironmentSnapshot(*activeEnvironment,
-                                                    published->outputEnvironment))
-    return;
+  // Equivalent realization facts do not preserve revoked policy generations. Publish the
+  // latest recipe even when the physical predecessor can be retained during requalification.
 
   // Runs on every owner boundary, not only on an environment change: the environment may
   // advance before the first GUI runtime is active. A GUI-only runtime realized for an older environment needs its own PREPARING target, the
@@ -11178,15 +11170,12 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   // switch for interlaced content) publishes a new environment that the active SDR runtime
   // cannot execute; that case takes the same successor route as a PQ predecessor.
   const auto activeOutputEnvironment = active ? active->OutputEnvironment() : std::nullopt;
-  // Playback start republishes the environment under new generations with unchanged facts
-  // (display capability, luminance, range, GUI reference white). That runtime still executes
-  // it; the pending-environment requalification adopts the new identity in place. Nominating
-  // a successor as well would give the same frames two output owners.
+  // Persistent surface and GUI facts may be requalified without changing their physical
+  // owners. The runtime environment itself is immutable: a new identity still needs an
+  // exact successor target before a current-environment video preparation can execute.
   const bool activeOutputEnvironmentCurrent =
       activeOutputEnvironment && policySnapshots->hasOutputEnvironment &&
-      (activeOutputEnvironment->Identity() == policySnapshots->outputEnvironment.Identity() ||
-       KODI::VIDEO::HasSameOutputEnvironmentSnapshot(*activeOutputEnvironment,
-                                                     policySnapshots->outputEnvironment));
+      activeOutputEnvironment->Identity() == policySnapshots->outputEnvironment.Identity();
   const auto targetNomination = ClassifyVideoGuiTargetNomination(
       *domain, *runtimeOutputRequest, activeOutputPolicy->encoding,
       activeOutputPolicy->outputPrimaries, activeOutputEnvironmentCurrent);
@@ -13859,6 +13848,13 @@ CWinSystemWaylandVulkan::EvaluateCandidateBuildReadiness(
     }
     return CandidateBuildReadiness::READY;
   }
+
+  // Without a target-qualified preparation intent this is a collector-only successor.
+  // Do not construct it while the predecessor's producer owns an unresolved submission.
+  // The active runtime continues normal owner progression; a target-qualified successor
+  // instead follows its independent preparation and activation checks above.
+  if (active.VideoGraph()->HasPendingSubmission())
+    return CandidateBuildReadiness::WAITING;
 
   const auto& authority = GetVideoOutputPreparationAuthority();
   const auto componentMask =

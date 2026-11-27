@@ -163,7 +163,8 @@ bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
 bool HasSameOutputEnvironmentDisplayFacts(const OutputEnvironmentSnapshot& left,
                                           const OutputEnvironmentSnapshot& right)
 {
-  return left.displayQuery.status == right.displayQuery.status &&
+  return left.hdrPolicyEnabled == right.hdrPolicyEnabled &&
+         left.displayQuery.status == right.displayQuery.status &&
          SameCapabilities(left.displayQuery.capabilities, right.displayQuery.capabilities) &&
          SameOptionalFloat(left.displayQuery.minimumLuminanceNits,
                            right.displayQuery.minimumLuminanceNits) &&
@@ -191,6 +192,10 @@ VideoColorPolicySnapshots VideoColorPolicySnapshotOwner::Publish(
     VideoColorPolicySnapshots candidate)
 {
   candidate.settings = NormalizeVideoColorPolicySettings(candidate.settings);
+  // Bind the effective route before comparing facts or assigning generations. This also
+  // captures backend-specific policy overrides without sampling the display a second time.
+  if (candidate.hasOutputEnvironment)
+    candidate.outputEnvironment.hdrPolicyEnabled = candidate.display.hdrEnabled;
   if (m_state == VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED)
   {
     candidate.renderer.generation = 1;
