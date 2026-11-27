@@ -142,7 +142,8 @@ void CRenderer::Reset()
   std::unique_lock lock(m_section);
   m_contentState.Invalidate();
   m_subtitlePosition = 0;
-  m_subtitlePosResInfo = -1;
+  m_subtitlePositionReference.reset();
+  m_subtitlePositionSavePending = false;
 }
 
 void CRenderer::Release(int idx)
@@ -473,20 +474,46 @@ void CRenderer::SetSubtitleVerticalPosition(const int value, bool save)
 
   if (save && m_subtitleAlign == SUBTITLES::Align::MANUAL)
   {
-    m_subtitlePosResInfo = POSRESINFO_SAVE_CHANGES;
+    m_subtitlePositionSavePending = true;
     // We save the value to XML file settings when playback is stopped
     // to avoid saving to disk too many times
     m_saveSubtitlePosition = true;
   }
 }
 
-void CRenderer::ResetSubtitlePosition()
+CRenderer::SubtitlePositionReference CRenderer::GetSubtitlePositionReference(
+    const RESOLUTION_INFO& resInfo) const
+{
+  return {resInfo.iSubtitles, resInfo.iHeight, resInfo.Overscan.top, m_rv.Height()};
+}
+
+bool CRenderer::SubtitlePositionNeedsReset(const RESOLUTION_INFO& resInfo) const
+{
+  return m_subtitlePositionReference != GetSubtitlePositionReference(resInfo);
+}
+
+void CRenderer::UpdateSubtitlePosition(RESOLUTION_INFO& resInfo)
+{
+  if (m_subtitlePositionSavePending)
+  {
+    // Commit an explicit manual move before considering calibration changes.
+    resInfo.iSubtitles = m_subtitlePosition + m_subtitleVerticalMargin;
+    auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
+    context.SetResInfo(context.GetVideoResolution(), resInfo);
+    m_subtitlePositionReference = GetSubtitlePositionReference(resInfo);
+    m_subtitlePositionSavePending = false;
+  }
+  else if (SubtitlePositionNeedsReset(resInfo))
+    ResetSubtitlePosition(resInfo);
+}
+
+void CRenderer::ResetSubtitlePosition(const RESOLUTION_INFO& resInfo)
 {
   // In the 'pos' var the vertical margin has been substracted because
   // we need to know the actual text baseline position on screen
   int pos{0};
-  m_saveSubtitlePosition = false;
-  RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+  m_subtitlePositionSavePending = false;
+  m_subtitlePositionReference = GetSubtitlePositionReference(resInfo);
 
   if (m_subtitleAlign == SUBTITLES::Align::MANUAL)
   {
@@ -495,7 +522,6 @@ void CRenderer::ResetSubtitlePosition()
         static_cast<float>(resInfo.iHeight) / 100 *
         CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->GetVerticalMarginPerc());
 
-    m_subtitlePosResInfo = resInfo.iSubtitles;
     pos = resInfo.iSubtitles - m_subtitleVerticalMargin;
   }
   else
@@ -505,7 +531,6 @@ void CRenderer::ResetSubtitlePosition()
         static_cast<float>(m_rv.Height()) / 100 *
         CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->GetVerticalMarginPerc());
 
-    m_subtitlePosResInfo = static_cast<int>(m_rv.Height());
     pos = static_cast<int>(m_rv.Height()) - m_subtitleVerticalMargin + resInfo.Overscan.top;
   }
 
@@ -648,12 +673,13 @@ void CRenderer::PrepareOverlays(int idx)
     if (!ovAss.GetLibassHandler())
       continue;
 
+    RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
     bool updateStyle = !m_overlayStyle || m_isSettingsChanged;
     if (updateStyle)
     {
       m_isSettingsChanged = false;
       m_contentState.Invalidate();
-      LoadSettings();
+      LoadSettings(resInfo);
       CreateSubtitlesStyle();
     }
 
@@ -684,25 +710,9 @@ void CRenderer::PrepareOverlays(int idx)
         rOpts.sourceHeight = m_rs.Height() * 2;
     }
 
-    // Set position of subtitles based on video calibration settings
-    RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
-    // Keep track of subtitle position value change,
-    // can be changed by GUI Calibration or by window mode/resolution change or
-    // by user manual change (e.g. keyboard shortcut)
-    if (m_subtitlePosResInfo != resInfo.iSubtitles)
-    {
-      if (m_subtitlePosResInfo == POSRESINFO_SAVE_CHANGES)
-      {
-        // m_subtitlePosition has been changed
-        // and has been requested to save the value to resInfo
-        resInfo.iSubtitles = m_subtitlePosition + m_subtitleVerticalMargin;
-        CServiceBroker::GetWinSystem()->GetGfxContext().SetResInfo(
-            CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution(), resInfo);
-        m_subtitlePosResInfo = m_subtitlePosition + m_subtitleVerticalMargin;
-      }
-      else
-        ResetSubtitlePosition();
-    }
+    // Calibration, resolution and frame changes revoke the previous position
+    // reference. A stable reference must not undo a manual session move.
+    UpdateSubtitlePosition(resInfo);
 
     rOpts.m_par = resInfo.fPixelRatio;
 
@@ -917,7 +927,8 @@ void CRenderer::Notify(const Observable& obs, const ObservableMessage msg)
     {
       std::unique_lock lock(m_section);
       m_contentState.Invalidate();
-      m_subtitlePosResInfo = POSRESINFO_UNSET;
+      m_subtitlePositionReference.reset();
+      m_subtitlePositionSavePending = false;
       break;
     }
     default:
@@ -925,10 +936,10 @@ void CRenderer::Notify(const Observable& obs, const ObservableMessage msg)
   }
 }
 
-void CRenderer::LoadSettings()
+void CRenderer::LoadSettings(const RESOLUTION_INFO& resInfo)
 {
   const auto settings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
   m_subtitleHorizontalAlign = settings->GetHorizontalAlignment();
   m_subtitleAlign = settings->GetAlignment();
-  ResetSubtitlePosition();
+  ResetSubtitlePosition(resInfo);
 }

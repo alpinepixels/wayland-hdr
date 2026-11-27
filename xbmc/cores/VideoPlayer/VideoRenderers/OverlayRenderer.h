@@ -21,6 +21,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 typedef struct ass_image ASS_Image;
@@ -31,6 +32,7 @@ class CDVDOverlayImage;
 class CDVDOverlaySpu;
 class CDVDOverlaySSA;
 class CDVDOverlayText;
+struct RESOLUTION_INFO;
 
 namespace OVERLAY {
 
@@ -195,7 +197,8 @@ namespace OVERLAY {
     /*!
      * \brief Reset the subtitle position to default value
      */
-    void ResetSubtitlePosition();
+    void ResetSubtitlePosition(const RESOLUTION_INFO& resInfo);
+    void UpdateSubtitlePosition(RESOLUTION_INFO& resInfo);
 
     /*!
      * \brief Called when the screen resolution is changed
@@ -233,13 +236,20 @@ namespace OVERLAY {
     /*!
      * \brief Load and store settings locally
      */
-    void LoadSettings();
+    void LoadSettings(const RESOLUTION_INFO& resInfo);
 
-    enum PositonResInfoState
+    // Position inputs, not the resulting baseline. Manual movement changes the
+    // baseline without changing this reference.
+    struct SubtitlePositionReference
     {
-      POSRESINFO_UNSET = -1,
-      POSRESINFO_SAVE_CHANGES = -2,
+      int calibration;
+      int resolutionHeight;
+      int overscanTop;
+      float frameHeight;
+      bool operator==(const SubtitlePositionReference&) const = default;
     };
+    SubtitlePositionReference GetSubtitlePositionReference(const RESOLUTION_INFO& resInfo) const;
+    bool SubtitlePositionNeedsReset(const RESOLUTION_INFO& resInfo) const;
 
     mutable CCriticalSection m_section;
     std::vector<SElement> m_buffers[NUM_BUFFERS];
@@ -251,9 +261,8 @@ namespace OVERLAY {
     std::string m_stereomode;
     // Current subtitle position
     int m_subtitlePosition{0};
-    // Current subtitle position from resolution info,
-    // or PositonResInfoState enum values for deferred processing
-    int m_subtitlePosResInfo{POSRESINFO_UNSET};
+    std::optional<SubtitlePositionReference> m_subtitlePositionReference;
+    bool m_subtitlePositionSavePending{false};
     int m_subtitleVerticalMargin{0};
     bool m_saveSubtitlePosition{false}; // To save subtitle position permanently
     KODI::SUBTITLES::HorizontalAlign m_subtitleHorizontalAlign{

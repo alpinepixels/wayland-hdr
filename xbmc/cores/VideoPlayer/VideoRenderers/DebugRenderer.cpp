@@ -11,7 +11,6 @@
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayLibass.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
-#include "settings/SubtitlesSettings.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
@@ -176,81 +175,9 @@ void CDebugRenderer::CRenderer::Render(int idx, float depth)
           rOpts.sourceHeight = m_rs.Height() * 2;
       }
 
-      // Set position of subtitles based on video calibration settings
-      RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
-      // Keep track of subtitle position value change,
-      // can be changed by GUI Calibration or by window mode/resolution change or
-      // by user manual change (e.g. keyboard shortcut)
-      if (m_subtitlePosResInfo != resInfo.iSubtitles)
-      {
-        if (m_subtitlePosResInfo == POSRESINFO_SAVE_CHANGES)
-        {
-          // m_subtitlePosition has been changed
-          // and has been requested to save the value to resInfo
-          resInfo.iSubtitles = m_subtitlePosition + m_subtitleVerticalMargin;
-          CServiceBroker::GetWinSystem()->GetGfxContext().SetResInfo(
-              CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution(), resInfo);
-          m_subtitlePosResInfo = m_subtitlePosition + m_subtitleVerticalMargin;
-        }
-        else
-          ResetSubtitlePosition();
-      }
-
-      rOpts.m_par = resInfo.fPixelRatio;
-
-      // rOpts.position and margins (set to style) can invalidate the text
-      // positions to subtitles type that make use of margins to position text on
-      // the screen (e.g. ASS/WebVTT) then we allow to set them when position
-      // override setting is enabled only
-      if (ovAss->IsForcedMargins())
-      {
-        rOpts.marginsMode = KODI::SUBTITLES::STYLE::MarginsMode::DISABLED;
-      }
-      else if (m_subtitleAlign == KODI::SUBTITLES::Align::MANUAL)
-      {
-        // When vertical margins are used Libass apply a displacement in percentage
-        // of the height available to line position, this displacement causes
-        // problems with subtitle calibration bar on Video Calibration window,
-        // so when you moving the subtitle bar of the GUI the text will no longer
-        // match the bar, this calculation compensates for the displacement.
-        // Note also that the displacement compensation will cause a different
-        // default position of the text, different from the other alignment positions
-        double posPx = static_cast<double>(m_subtitlePosition - resInfo.Overscan.top);
-
-        int assPlayResY = ovAss->GetLibassHandler()->GetPlayResY();
-        double assVertMargin = static_cast<double>(m_debugOverlayStyle->marginVertical) *
-                               (static_cast<double>(assPlayResY) / 720);
-        double vertMarginScaled =
-            assVertMargin / assPlayResY * static_cast<double>(rOpts.frameHeight);
-
-        double pos = posPx / (static_cast<double>(rOpts.frameHeight) - vertMarginScaled);
-        rOpts.position = 100 - pos * 100;
-      }
-      else if (m_subtitleAlign == KODI::SUBTITLES::Align::BOTTOM_OUTSIDE)
-      {
-        // To keep consistent the position of text as other alignment positions
-        // we avoid apply the displacement compensation
-        double posPx = static_cast<double>(m_subtitlePosition + m_subtitleVerticalMargin -
-                                           resInfo.Overscan.top);
-        rOpts.position = 100 - posPx / static_cast<double>(rOpts.frameHeight) * 100;
-      }
-      else if (m_subtitleAlign == KODI::SUBTITLES::Align::BOTTOM_INSIDE ||
-               m_subtitleAlign == KODI::SUBTITLES::Align::TOP_INSIDE)
-      {
-        rOpts.marginsMode = KODI::SUBTITLES::STYLE::MarginsMode::INSIDE_VIDEO;
-      }
-
-      // Set the horizontal text alignment (currently used to improve readability on CC subtitles only)
-      // This setting influence style->alignment property
-      if (ovAss->IsTextAlignEnabled())
-      {
-        if (m_subtitleHorizontalAlign == KODI::SUBTITLES::HorizontalAlign::LEFT)
-          rOpts.horizontalAlignment = KODI::SUBTITLES::STYLE::HorizontalAlign::LEFT;
-        else if (m_subtitleHorizontalAlign == KODI::SUBTITLES::HorizontalAlign::RIGHT)
-          rOpts.horizontalAlignment = KODI::SUBTITLES::STYLE::HorizontalAlign::RIGHT;
-        else
-          rOpts.horizontalAlignment = KODI::SUBTITLES::STYLE::HorizontalAlign::CENTER;
-      }
+      // The debug adapter owns a fixed top-left style. Subtitle calibration and
+      // user positioning belong to the playback overlay, not this renderer.
+      rOpts.m_par = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo().fPixelRatio;
 
       int changes = 0;
       ASS_Image* images = ovAss->GetLibassHandler()->RenderImage(it->pts, rOpts, updateStyle,
@@ -273,5 +200,6 @@ void CDebugRenderer::CRenderer::CreateSubtitlesStyle()
   m_debugOverlayStyle = std::make_shared<KODI::SUBTITLES::STYLE::style>();
   m_debugOverlayStyle->fontName = KODI::SUBTITLES::FONT_DEFAULT_FAMILYNAME;
   m_debugOverlayStyle->fontSize = 20.0;
+  m_debugOverlayStyle->alignment = KODI::SUBTITLES::STYLE::FontAlign::TOP_LEFT;
   m_debugOverlayStyle->marginVertical = 12;
 }

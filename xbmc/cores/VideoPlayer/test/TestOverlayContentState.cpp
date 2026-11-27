@@ -8,6 +8,7 @@
 
 #include "cores/VideoPlayer/VideoRenderers/OverlayContentState.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
+#include "windowing/Resolution.h"
 
 #include <ass/ass.h>
 
@@ -218,4 +219,85 @@ TEST(TestOverlayContentState, EmptySlotPreparationPreservesExactObservationAcros
   EXPECT_FALSE(renderer.ObservedGuiContent(2, empty, empty, empty));
   renderer.PrepareOverlays(2);
   EXPECT_EQ(renderer.ObservedGuiContent(2, empty, empty, empty), first);
+}
+
+namespace
+{
+class CSubtitlePositionProbe : public OVERLAY::CRenderer
+{
+public:
+  void ObserveReference(const RESOLUTION_INFO& resInfo)
+  {
+    m_subtitlePositionReference = GetSubtitlePositionReference(resInfo);
+  }
+
+  void SetFrameHeight(float height) { m_rv = CRect(0, 0, 1920, height); }
+  bool NeedsReset(const RESOLUTION_INFO& resInfo) const
+  {
+    return SubtitlePositionNeedsReset(resInfo);
+  }
+  void UpdatePosition(RESOLUTION_INFO& resInfo) { UpdateSubtitlePosition(resInfo); }
+  int Position() const { return m_subtitlePosition; }
+  void SetManualAlignment() { m_subtitleAlign = KODI::SUBTITLES::Align::MANUAL; }
+  bool SavePending() const { return m_subtitlePositionSavePending; }
+};
+} // namespace
+
+TEST(TestSubtitlePositionReference, StableCalibrationDoesNotResetSessionMovement)
+{
+  CSubtitlePositionProbe renderer;
+  RESOLUTION_INFO info(1920, 1080);
+  info.iSubtitles = 1000; // Intentionally different from frame height.
+  renderer.SetFrameHeight(1080);
+  EXPECT_TRUE(renderer.NeedsReset(info));
+  renderer.ObserveReference(info);
+  EXPECT_FALSE(renderer.NeedsReset(info));
+  renderer.SetSubtitleVerticalPosition(900, false);
+  // No player or window-system service is needed on the stable path.
+  renderer.UpdatePosition(info);
+  EXPECT_EQ(renderer.Position(), 900);
+  EXPECT_EQ(info.iSubtitles, 1000);
+  EXPECT_FALSE(renderer.SavePending());
+}
+
+TEST(TestSubtitlePositionReference, CalibrationAndGeometryChangesRevokeReference)
+{
+  CSubtitlePositionProbe renderer;
+  RESOLUTION_INFO info(1920, 1080);
+  info.iSubtitles = 1000;
+  renderer.SetFrameHeight(1080);
+  renderer.ObserveReference(info);
+  auto changed = info;
+  ++changed.iSubtitles;
+  EXPECT_TRUE(renderer.NeedsReset(changed));
+  changed = info;
+  ++changed.iHeight;
+  EXPECT_TRUE(renderer.NeedsReset(changed));
+  changed = info;
+  ++changed.Overscan.top;
+  EXPECT_TRUE(renderer.NeedsReset(changed));
+  renderer.SetFrameHeight(720);
+  EXPECT_TRUE(renderer.NeedsReset(info));
+  renderer.ObserveReference(info);
+  EXPECT_FALSE(renderer.NeedsReset(info));
+  renderer.Reset();
+  EXPECT_TRUE(renderer.NeedsReset(info));
+}
+
+TEST(TestSubtitlePositionReference, ManualSaveIsIndependentOfCalibrationReference)
+{
+  CSubtitlePositionProbe renderer;
+  RESOLUTION_INFO info(1920, 1080);
+  info.iSubtitles = 1000;
+  renderer.SetFrameHeight(1080);
+  renderer.ObserveReference(info);
+  renderer.SetSubtitleVerticalPosition(900, true);
+  EXPECT_FALSE(renderer.SavePending());
+  renderer.SetManualAlignment();
+  renderer.SetSubtitleVerticalPosition(850, true);
+  EXPECT_TRUE(renderer.SavePending());
+  EXPECT_FALSE(renderer.NeedsReset(info));
+  renderer.Reset();
+  EXPECT_FALSE(renderer.SavePending());
+  EXPECT_TRUE(renderer.NeedsReset(info));
 }
