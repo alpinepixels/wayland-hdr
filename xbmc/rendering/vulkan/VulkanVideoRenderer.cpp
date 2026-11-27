@@ -2044,12 +2044,14 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
         transactionStateAfterKnown && stateAfter.facts->producerTransactionActive;
     if (!terminal || outstandingOwnershipAfter)
     {
+      // A terminal reconcile can still leave a read lease on the previous frame. That lease is
+      // released by its own completion, so this submission retries rather than failing.
+      const bool awaitingOwnershipRelease = terminal && outstandingOwnershipAfter;
+      const bool retryable =
+          cpuBusy || awaitingOwnershipRelease ||
+          completion.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING;
       KODI_VULKAN_DIAGNOSTIC_LOGF(
-          (completion.status ==
-               KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING ||
-           cpuBusy)
-              ? LOGDEBUG
-              : LOGERROR,
+          retryable ? LOGDEBUG : LOGERROR,
           "VULKAN-VIDEO-SUBMIT stage=PENDING_RECONCILE_BLOCK requested={}:{}:{} "
           "handle={}:{} ticket={}/{} pendingSource={}:{}:{} pendingTicket={}/{} "
           "result={} completed={} pending={} contained={} terminal={} "
@@ -2058,9 +2060,11 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
           picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
           handle.index, handle.generation,
           execution.contributors.presentationWorkTicket
-              ? execution.contributors.presentationWorkTicket->identity.authorityGeneration : 0,
+              ? execution.contributors.presentationWorkTicket->identity.authorityGeneration
+              : 0,
           execution.contributors.presentationWorkTicket
-              ? execution.contributors.presentationWorkTicket->identity.value : 0,
+              ? execution.contributors.presentationWorkTicket->identity.value
+              : 0,
           pendingIdentity.sourceEpoch, pendingIdentity.sourceSequence,
           pendingIdentity.timelineGeneration, pendingIdentity.ticketAuthorityGeneration,
           pendingIdentity.ticketValue,
@@ -2070,12 +2074,9 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
           producerTransactionAfter, transactionStateAfterKnown, outstandingOwnershipKnown,
           outstandingOwnershipAfter);
       discardFrameRecord();
-      return {cpuBusy
-                  ? RendererSubmissionStatus::OPERATION_BUSY
-              : completion.status ==
-                      KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING
-                  ? RendererSubmissionStatus::RETRY_LATER
-                  : RendererSubmissionStatus::BACKEND_ERROR,
+      return {cpuBusy     ? RendererSubmissionStatus::OPERATION_BUSY
+              : retryable ? RendererSubmissionStatus::RETRY_LATER
+                          : RendererSubmissionStatus::BACKEND_ERROR,
               RendererSubmissionDisposition::CALLER_RETAINED};
     }
   }
