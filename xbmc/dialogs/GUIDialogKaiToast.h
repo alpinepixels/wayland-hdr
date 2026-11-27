@@ -10,6 +10,8 @@
 
 #include "guilib/GUIDialog.h"
 
+#include <chrono>
+#include <optional>
 #include <queue>
 
 #define TOAST_DISPLAY_TIME   5000L  // default 5 seconds
@@ -40,6 +42,8 @@ public:
   static void QueueNotification(const std::string& aCaption, const std::string& aDescription);
   static void QueueNotification(const std::string& aImageFile, const std::string& aCaption, const std::string& aDescription, unsigned int displayTime = TOAST_DISPLAY_TIME, bool withSound = true, unsigned int messageTime = TOAST_MESSAGE_TIME);
   bool DoWork();
+  // A wake on enqueue does not discharge a notification that is not yet eligible.
+  static bool HasPendingNotifications();
 
   bool OnMessage(CGUIMessage& message) override;
   void FrameMove() override;
@@ -48,7 +52,9 @@ public:
 protected:
   static void AddToQueue(const std::string& aImageFile, const eMessageType eType, const std::string& aCaption, const std::string& aDescription, unsigned int displayTime, bool withSound, unsigned int messageTime);
 
-  unsigned int m_timer;
+  using Clock = std::chrono::steady_clock;
+  bool IsDelayElapsed(Clock::time_point now, unsigned int delay) const;
+  std::optional<Clock::time_point> m_timer;
 
   unsigned int m_toastDisplayTime;
   unsigned int m_toastMessageTime;

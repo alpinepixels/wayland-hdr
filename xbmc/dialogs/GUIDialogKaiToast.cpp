@@ -13,7 +13,6 @@
 #include "guilib/GUIFadeLabelControl.h"
 #include "guilib/GUIMessage.h"
 #include "peripherals/Peripherals.h"
-#include "utils/TimeUtils.h"
 #include "windowing/WinSystem.h"
 
 #include <mutex>
@@ -29,7 +28,6 @@ CGUIDialogKaiToast::CGUIDialogKaiToast(void)
   : CGUIDialog(WINDOW_DIALOG_KAI_TOAST, "DialogNotification.xml", DialogModalityType::MODELESS)
 {
   m_loadType = LOAD_ON_GUI_INIT;
-  m_timer = 0;
   m_toastDisplayTime = 0;
   m_toastMessageTime = 0;
 }
@@ -98,12 +96,24 @@ void CGUIDialogKaiToast::AddToQueue(const std::string& aImageFile, const eMessag
     port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
+bool CGUIDialogKaiToast::HasPendingNotifications()
+{
+  std::unique_lock lock(m_critical);
+  return !m_notifications.empty();
+}
+
+bool CGUIDialogKaiToast::IsDelayElapsed(Clock::time_point now, unsigned int delay) const
+{
+  // Preserve the previous strict, whole-millisecond elapsed-time comparison.
+  return !m_timer ||
+         now >= *m_timer + std::chrono::milliseconds{delay} + std::chrono::milliseconds{1};
+}
+
 bool CGUIDialogKaiToast::DoWork()
 {
   std::unique_lock lock(m_critical);
 
-  if (!m_notifications.empty() &&
-      CTimeUtils::GetFrameTime() - m_timer > m_toastMessageTime)
+  if (!m_notifications.empty() && IsDelayElapsed(Clock::now(), m_toastMessageTime))
   {
     // if we have a fade label control for the text to display, ensure the whole text was shown
     // (scrolled to the end) before we move on to the next message
@@ -159,7 +169,7 @@ bool CGUIDialogKaiToast::DoWork()
 
 void CGUIDialogKaiToast::ResetTimer()
 {
-  m_timer = CTimeUtils::GetFrameTime();
+  m_timer = Clock::now();
 }
 
 void CGUIDialogKaiToast::FrameMove()
@@ -169,7 +179,7 @@ void CGUIDialogKaiToast::FrameMove()
     ResetTimer();
 
   // now check if we should exit
-  if (CTimeUtils::GetFrameTime() - m_timer > m_toastDisplayTime)
+  if (IsDelayElapsed(Clock::now(), m_toastDisplayTime))
   {
     bool bClose = true;
 

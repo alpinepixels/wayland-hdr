@@ -1045,6 +1045,11 @@ private:
 // Preserve the shared toast queue, including notifications from other tests.
 struct WakeTestToastQueueAccess : CGUIDialogKaiToast
 {
+  using Clock = CGUIDialogKaiToast::Clock;
+  using CGUIDialogKaiToast::IsDelayElapsed;
+
+  void SetTimer(Clock::time_point now) { m_timer = now; }
+
   static void SwapQueue(TOASTQUEUE& queue)
   {
     std::unique_lock lock(m_critical);
@@ -1107,4 +1112,49 @@ TEST(TestApplicationQueuedWorkWake, ToastEnqueueNotifiesButDuplicateDoesNot)
   EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
   CGUIDialogKaiToast::QueueNotification("Wake test", "Queued notification");
   EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+}
+
+TEST(TestApplicationQueuedWorkWake, ToastQueueRetainsPendingObligationAfterWake)
+{
+  ScopedMessengerWakePort port;
+  ScopedWakeTestToastQueue queue;
+  EXPECT_FALSE(CGUIDialogKaiToast::HasPendingNotifications());
+
+  const auto before = port.current->WorkAvailable().Snapshot();
+  CGUIDialogKaiToast::QueueNotification("Wake test", "First notification");
+  CGUIDialogKaiToast::QueueNotification("Wake test", "Second notification");
+  EXPECT_TRUE(port.current->WorkAvailable().WaitForChangeFor(before, 0ms));
+  EXPECT_TRUE(CGUIDialogKaiToast::HasPendingNotifications());
+
+  CGUIDialogKaiToast::TOASTQUEUE pending;
+  WakeTestToastQueueAccess::SwapQueue(pending);
+  ASSERT_EQ(pending.size(), 2u);
+  pending.pop();
+  WakeTestToastQueueAccess::SwapQueue(pending);
+  EXPECT_TRUE(CGUIDialogKaiToast::HasPendingNotifications());
+  WakeTestToastQueueAccess::SwapQueue(pending);
+  EXPECT_FALSE(CGUIDialogKaiToast::HasPendingNotifications());
+}
+
+TEST(TestApplicationQueuedWorkWake, ToastDelayUsesElapsedMonotonicTime)
+{
+  WakeTestToastQueueAccess toast;
+  using Clock = WakeTestToastQueueAccess::Clock;
+  const auto start = Clock::time_point{} + 10s;
+  EXPECT_TRUE(toast.IsDelayElapsed(start, 1000));
+
+  toast.SetTimer(start);
+  for (auto interval : {7ms, 16ms, 100ms, 500ms})
+  {
+    for (auto elapsed = 0ms; elapsed <= 1000ms; elapsed += interval)
+      EXPECT_FALSE(toast.IsDelayElapsed(start + elapsed, 1000));
+    EXPECT_FALSE(toast.IsDelayElapsed(start + 1000ms, 1000));
+    EXPECT_TRUE(toast.IsDelayElapsed(start + 1001ms, 1000));
+  }
+  EXPECT_FALSE(toast.IsDelayElapsed(start + 5000ms, 5000));
+  EXPECT_TRUE(toast.IsDelayElapsed(start + 5001ms, 5000));
+
+  toast.SetTimer(start + 8s);
+  EXPECT_FALSE(toast.IsDelayElapsed(start + 9s, 1000));
+  EXPECT_TRUE(toast.IsDelayElapsed(start + 9s + 1ms, 1000));
 }
