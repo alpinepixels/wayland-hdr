@@ -1602,13 +1602,16 @@ CApplication::RenderPassOpportunity CApplication::ClassifyRenderPass(RenderItera
   pass.idleAwaitingRelease = result == RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
   pass.idleAwaitingVideoAdmission =
       result == RenderIterationResult::AWAITING_VIDEO_ADMISSION;
-  pass.retainedGuiFeedback =
-      result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI;
+  pass.retainedGuiWait =
+      result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI ||
+      result == RenderIterationResult::AWAITING_VIDEO_SELECTION_RETAINED_GUI;
   pass.settledGui = result == RenderIterationResult::AWAITING_SETTLED_GUI;
-  pass.idleAwaitingVideoSelection = result == RenderIterationResult::AWAITING_VIDEO_SELECTION;
+  pass.idleAwaitingVideoSelection =
+      result == RenderIterationResult::AWAITING_VIDEO_SELECTION ||
+      result == RenderIterationResult::AWAITING_VIDEO_SELECTION_RETAINED_GUI;
   pass.idlePresentPass = pass.settledGui || pass.idleAwaitingVideoSelection ||
                          pass.idleAwaitingOutput || pass.idleAwaitingRelease ||
-                         pass.idleAwaitingVideoAdmission || pass.retainedGuiFeedback ||
+                         pass.idleAwaitingVideoAdmission || pass.retainedGuiWait ||
                          result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
   if (pass.frameCallbackPending)
   {
@@ -1765,10 +1768,11 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
             ? static_cast<float>(CServiceBroker::GetWinSystem()->IdlePresentReleaseDelayNs()) /
                   1'000'000.0f
             : 0.0f;
-    // Only the current retained-GUI feedback result can bypass the historical activity hold.
-    // Keep the ordinary feedback bound when selection timing is not qualified.
+    // Carry the current retained-GUI witness through either feedback or exact
+    // selection waiting. If the longer selection wait is not qualified, the
+    // established retained-GUI refresh/step bound still applies.
     const float feedbackBoundMs =
-        pass.retainedGuiFeedback
+        pass.retainedGuiWait
             ? KODI::APPLICATION::RetainedGuiFeedbackWaitBoundMs(
                   idleFeedbackBoundMs, displayRefreshHz, IDLE_FEEDBACK_MAXIMUM_BOUND_MS,
                   CServiceBroker::GetWinSystem()->NextSelectionStepDelayNs())
@@ -2354,6 +2358,9 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   CTimeUtils::UpdateFrameTime(hasRendered);
   // Flip() ran the backend presentation pass. If it had nothing to present and nothing to
   // advance, say so; the owner loop decides whether and how long to wait.
+  const bool retainedGuiWait = retainedGui && nativeVulkanRetention && endRender && videoLayer &&
+                               !hasRendered && !guiReconstructionRequested &&
+                               !endGuiReconstructionRequested;
   switch (CServiceBroker::GetWinSystem()->ConsumeIdlePresentRender())
   {
     case IdlePresentWait::OUTPUT:
@@ -2362,8 +2369,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       return RenderIterationResult::AWAITING_VIDEO_ADMISSION;
     case IdlePresentWait::PRESENTATION_FEEDBACK:
       // Do not carry retention across passes, a reconstruction request, or a failed render.
-      return retainedGui && nativeVulkanRetention && endRender && videoLayer && !hasRendered &&
-                     !guiReconstructionRequested && !endGuiReconstructionRequested
+      return retainedGuiWait
                  ? RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI
                  : RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
     case IdlePresentWait::PRESENTATION_RELEASE:
@@ -2371,7 +2377,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     case IdlePresentWait::SETTLED_GUI:
       return RenderIterationResult::AWAITING_SETTLED_GUI;
     case IdlePresentWait::VIDEO_SELECTION:
-      return RenderIterationResult::AWAITING_VIDEO_SELECTION;
+      return retainedGuiWait ? RenderIterationResult::AWAITING_VIDEO_SELECTION_RETAINED_GUI
+                             : RenderIterationResult::AWAITING_VIDEO_SELECTION;
     case IdlePresentWait::NONE:
       break;
   }
@@ -3280,6 +3287,7 @@ int CApplication::Run()
           case RenderIterationResult::AWAITING_VIDEO_ADMISSION:
           case RenderIterationResult::AWAITING_SETTLED_GUI:
           case RenderIterationResult::AWAITING_VIDEO_SELECTION:
+          case RenderIterationResult::AWAITING_VIDEO_SELECTION_RETAINED_GUI:
             idlePassNs.Add(passNs);
             break;
           case RenderIterationResult::FRAME_CALLBACK_PENDING:

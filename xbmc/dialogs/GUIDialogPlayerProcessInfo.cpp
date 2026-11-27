@@ -512,6 +512,18 @@ CGUIDialogPlayerProcessInfo::CGUIDialogPlayerProcessInfo(void)
 
 CGUIDialogPlayerProcessInfo::~CGUIDialogPlayerProcessInfo(void) = default;
 
+void CGUIDialogPlayerProcessInfo::Open_Internal(bool /*bProcessRenderLoop*/,
+                                                const std::string& param)
+{
+  // The information dialog has no synchronous result. Keep modal input routing,
+  // but let the ordinary application owner service playback and GUI deadlines.
+  // A nested modal render loop cannot qualify the ordinary owner observation.
+  CGUIDialog::Open_Internal(false, param);
+  // Preserve the blocking open path's failed-skin cleanup.
+  if (IsDialogRunning() && !m_windowLoaded)
+    Close(true);
+}
+
 void CGUIDialogPlayerProcessInfo::OnInitWindow()
 {
   ResetPresentationBindingFingerprints();

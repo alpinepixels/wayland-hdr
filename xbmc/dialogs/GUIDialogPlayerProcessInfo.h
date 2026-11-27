@@ -38,6 +38,7 @@ public:
   bool OnAction(const CAction& action) override;
 
 protected:
+  void Open_Internal(bool bProcessRenderLoop, const std::string& param = "") override;
   void OnInitWindow() override;
   void OnDeinitWindow(int nextWindowID) override;
   void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;

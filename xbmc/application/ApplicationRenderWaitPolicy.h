@@ -39,9 +39,12 @@ inline float EarlyVideoSelectionWaitBoundMs(
   float remainingMs = static_cast<float>(selectionDelayNs) / 1'000'000.0f;
   if (!eligible || !observation || observation->requiresCadence ||
       observation->skippedOrNestedTraversal)
-    return std::min(historicalBoundMs, remainingMs);
-  remainingMs = std::min(remainingMs, 33.0f);
-  if (observation->earliestDeadline)
+    remainingMs = std::min(historicalBoundMs, remainingMs);
+  else
+    remainingMs = std::min(remainingMs, 33.0f);
+  // Even a cadence-limited wait must not overrun a known GUI deadline.
+  // A positive deadline may shorten a conservative wait, never extend it.
+  if (observation && !observation->skippedOrNestedTraversal && observation->earliestDeadline)
     remainingMs = std::min(remainingMs, std::max(0.0f,
         std::chrono::duration<float, std::milli>(*observation->earliestDeadline - now).count()));
   return remainingMs;

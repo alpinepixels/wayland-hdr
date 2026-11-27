@@ -289,6 +289,8 @@ private:
     AWAITING_VIDEO_ADMISSION,
     AWAITING_SETTLED_GUI,
     AWAITING_VIDEO_SELECTION,
+    //! Exact selection deadline and a clean native GUI publication from this pass.
+    AWAITING_VIDEO_SELECTION_RETAINED_GUI,
   };
 
   [[nodiscard]] RenderIterationResult RenderFrame();
@@ -303,7 +305,7 @@ private:
     bool idleAwaitingRelease{false};
     uint64_t pendingFrameCallbackIdentity{0};
     bool idleAwaitingVideoAdmission{false};
-    bool retainedGuiFeedback{false};
+    bool retainedGuiWait{false};
     bool settledGui{false};
     bool idleAwaitingVideoSelection{false};
   };

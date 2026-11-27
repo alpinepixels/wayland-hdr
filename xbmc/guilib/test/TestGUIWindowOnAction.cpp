@@ -11,6 +11,7 @@
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationRenderWaitPolicy.h"
+#include "dialogs/GUIDialogPlayerProcessInfo.h"
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "guilib/GUIComponent.h"
@@ -2351,4 +2352,99 @@ TEST(TestGUIProcessingObservation, EarlyVideoSelectionAllowsOnlyStableProcessInf
   observation.skippedOrNestedTraversal = true;
   EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, eligible, observation, now),
                   1.0f);
+}
+
+// Use the real Process Info open/close paths with synthetic skin loading.
+// If the blocking loop regresses, close it on its first Process call instead
+// of hanging the test.
+TEST(TestGUIWindowTransition, PlayerProcessInfoIsModalWithoutNestedRenderLoop)
+{
+  class TestDialog : public CGUIDialogPlayerProcessInfo
+  {
+  public:
+    bool loadSucceeds{true};
+    bool OnMessage(CGUIMessage& message) override
+    {
+      if (message.GetMessage() == GUI_MSG_WINDOW_INIT)
+      {
+        m_windowLoaded = loadSucceeds;
+        return true;
+      }
+      if (message.GetMessage() == GUI_MSG_WINDOW_DEINIT)
+      {
+        OnDeinitWindow(message.GetParam1());
+        return true;
+      }
+      return CGUIDialogPlayerProcessInfo::OnMessage(message);
+    }
+  };
+  class ClosingCallback : public CTestNestedRenderCallback
+  {
+  public:
+    TestDialog* dialog{};
+    void Process() override
+    {
+      CTestNestedRenderCallback::Process();
+      dialog->Close(true);
+    }
+  };
+
+  ClosingCallback callback;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+  manager.Initialize();
+  callback.manager = &manager;
+  manager.SetCallback(callback);
+  auto* dialog = new TestDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  callback.dialog = dialog;
+
+  dialog->Open();
+  EXPECT_TRUE(dialog->IsDialogRunning());
+  EXPECT_TRUE(dialog->IsModalDialog());
+  EXPECT_EQ(manager.GetTopmostModalDialog(), WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  EXPECT_FALSE(manager.IsNested());
+  EXPECT_EQ(callback.processCalls, 0);
+  EXPECT_EQ(callback.renderCalls, 0);
+  EXPECT_TRUE(dialog->OnAction(CAction(ACTION_PLAYER_PROCESS_INFO)));
+  EXPECT_FALSE(dialog->IsDialogRunning());
+  EXPECT_FALSE(manager.HasVisibleModalDialog());
+  EXPECT_TRUE(manager.HasPendingInvalidation());
+
+  dialog->loadSucceeds = false;
+  dialog->Open();
+  EXPECT_FALSE(dialog->IsDialogRunning());
+  EXPECT_FALSE(manager.HasVisibleModalDialog());
+  EXPECT_EQ(callback.processCalls, 0);
+  manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+}
+
+TEST(TestGUIProcessingObservation, RetainedSelectionFallbackHonorsRefreshAndGuiDeadline)
+{
+  using namespace std::chrono_literals;
+  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
+  using KODI::APPLICATION::RetainedGuiFeedbackWaitBoundMs;
+  using KODI::GUILIB::GUIProcessingObservation;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservation observation;
+  const float retainedBound = RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 20'000'000);
+  observation.requiresCadence = true;
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, true, observation, now),
+                  1000.0f / 144.0f);
+  observation.earliestDeadline = now + 2ms;
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, true, observation, now),
+                  2.0f);
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, true, observation, now), 1.0f);
+  observation.earliestDeadline = now - 1ms;
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, false, observation, now),
+                  0.0f);
+  observation.requiresCadence = false;
+  observation.skippedOrNestedTraversal = true;
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, true, observation, now),
+                  retainedBound);
 }
