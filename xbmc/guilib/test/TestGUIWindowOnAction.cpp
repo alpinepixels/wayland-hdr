@@ -1151,11 +1151,22 @@ TEST(TestGUIWindowTransition, DormantDialogsDoNotProcessButCloseAndPollingObliga
     void SetPreviouslyRunning() { m_wasRunning = true; }
     void SetActiveForTest(bool active) { m_active = active; }
     void SetClosingForTest(bool closing) { m_closing = closing; }
-    void InstallVisibilityCondition()
+    void InstallVisibilityCondition(const std::string& expression = "true")
     {
-      m_visibleCondition = CServiceBroker::GetGUI()->GetInfoManager().Register("true", GetID());
+      m_visibleCondition = CServiceBroker::GetGUI()->GetInfoManager().Register(expression, GetID());
       ASSERT_TRUE(m_visibleCondition);
     }
+    bool OnMessage(CGUIMessage& message) override
+    {
+      if (message.GetMessage() == GUI_MSG_WINDOW_DEINIT)
+      {
+        ++deinitCalls;
+        m_active = false;
+        return true;
+      }
+      return CGUIDialog::OnMessage(message);
+    }
+    unsigned int deinitCalls{0};
     void ClearVisibilityCondition() { m_visibleCondition.reset(); }
 
     unsigned int calls{0};
@@ -1249,6 +1260,27 @@ TEST(TestGUIWindowTransition, DormantDialogsDoNotProcessButCloseAndPollingObliga
   dormant->DoProcess(4, regions);
   EXPECT_EQ(regions.size(), 1u);
   EXPECT_FALSE(dormant->NeedsDialogProcessing());
+
+  // A false visibility condition must still close an active dialog and
+  // contribute its old render region exactly once. Inactive dialogs keep
+  // evaluating their condition but have no further close obligation.
+  dormant->InstallVisibilityCondition("false");
+  dormant->SetActiveForTest(true);
+  dormant->SetPreviouslyRunning();
+  CDirtyRegionList closingRegions;
+  {
+    std::unique_lock lock(winSystem.GetGfxContext());
+    dormant->DoProcess(5, closingRegions);
+    EXPECT_FALSE(dormant->IsDialogRunning());
+    EXPECT_EQ(dormant->deinitCalls, 1u);
+    ASSERT_EQ(closingRegions.size(), 1u);
+    EXPECT_TRUE(dormant->NeedsDialogProcessing());
+    closingRegions.clear();
+    dormant->DoProcess(6, closingRegions);
+    EXPECT_EQ(dormant->deinitCalls, 1u);
+    EXPECT_TRUE(closingRegions.empty());
+  }
+  dormant->ClearVisibilityCondition();
 }
 
 TEST(TestGUIWindowTransition, ProcessingSnapshotSurvivesDialogReplacement)

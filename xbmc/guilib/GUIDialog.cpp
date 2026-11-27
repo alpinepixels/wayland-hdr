@@ -138,8 +138,12 @@ void CGUIDialog::UpdateVisibility()
   {
     if (m_visibleCondition->Get(INFO::DEFAULT_CONTEXT))
       Open();
-    else
+    else if (m_active)
       Close();
+    // DoProcess runs on the GUI owner under the graphics context lock.
+    // Close_Internal is a no-op for an inactive dialog; avoid dispatching
+    // that transaction every time a closed dialog's condition is false.
+    // DoProcess still handles its final dirty region and auto-close state.
   }
 
   if (m_autoClosing)
