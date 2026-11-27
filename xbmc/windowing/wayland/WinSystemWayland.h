@@ -295,6 +295,7 @@ public:
 #endif
     m_kwinPhysicalDisplayAdaptation.PublishPlaybackAuthorization(std::move(authorization));
   }
+  [[nodiscard]] std::optional<bool> GetObservedOutputHdrEnabled() const override;
   [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot>
   GetQualifiedPhysicalDisplaySnapshot() const override
   {
@@ -496,6 +497,8 @@ protected:
   [[nodiscard]] bool MutterNativeMutationInProgress() const;
   //! Called on Wayland output/surface events that may change output-environment facts.
   virtual void OnOutputEnvironmentMayHaveChanged();
+  void NotifyIfObservedOutputHdrChanged();
+  std::optional<bool> m_lastObservedOutputHdr;
   //! Isolated test seam for the shared nonblocking application render gate.
   virtual bool QueryFrameCallbackForRender(uint64_t& completedCallbackGeneration)
   {

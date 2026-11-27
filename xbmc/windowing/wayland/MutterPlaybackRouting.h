@@ -31,6 +31,9 @@ struct MutterPlaybackRouting
   // Discovery and idle observation are owner-polled even before selection.
   bool observationPending{};
   std::optional<QualifiedPhysicalDisplaySnapshot> snapshot;
+  // Read-only colour witness of the associated monitor. Published by every exact
+  // observation, including the read-only probe, before and without selection.
+  std::optional<bool> observedOutputHdr;
   std::optional<PlaybackDisplayModeAuthorization> authorization;
   std::optional<PhysicalDisplayModeIntent> intent;
   std::optional<PhysicalDisplayModeObservation> admitted;
@@ -99,6 +102,7 @@ struct MutterPlaybackRouting
   {
     permitted = false;
     snapshot.reset();
+    observedOutputHdr.reset();
   }
 
   void Authorize(PlaybackDisplayModeAuthorization value)

@@ -2190,6 +2190,66 @@ void CWinSystemWaylandVulkan::RefreshOutputEnvironmentOnOwnerThread() noexcept
               recipeIdentity != identity, m_runtimeRecipeUpdatePending);
     m_lastOutputEnvironmentDiagnosticIdentity = identity;
   }
+  // A republication with unchanged facts (playback start bumps the generations) is not an
+  // output change. The active runtime keeps executing it; replacing it would build a
+  // successor on the same target that takes the video producer while the active one still
+  // owns a pending submission. The recipe keeps naming the active environment.
+  if (!m_runtimeRecipeUpdatePending && activeEnvironment &&
+      m_runtimeRecipe.outputEnvironment.Identity() == activeEnvironment->Identity() &&
+      activeEnvironment->Identity() != identity &&
+      KODI::VIDEO::HasSameOutputEnvironmentSnapshot(*activeEnvironment,
+                                                    published->outputEnvironment))
+    return;
+
+  // Runs on every owner boundary, not only on an environment change: the environment may
+  // advance before the first GUI runtime is active. A GUI-only runtime realized for an older environment needs its own PREPARING target, the
+  // same nomination the GUI-only runtime output request makes. Video successors nominate
+  // theirs through the video preparation intent. Without it the successor has no target to
+  // resolve against. The recipe stays pending until the exact nomination is accepted; the
+  // next owner boundary repeats this step only while the target slot is still owned.
+  if (!m_renderManager && !m_runtimeRecipe.videoRequest &&
+      !m_runtimeRecipe.videoOutputPreparationIntent && !m_runtimeRecipe.outputTransitionCorrelation &&
+      m_runtimeRecipe.runtimeOutputRequest && m_runtimeRecipe.runtimeOutputRequest->IsValid() &&
+      m_runtimeRecipe.runtimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      activeEnvironment && activeEnvironment->Identity() != identity)
+  {
+    const auto nativeSnapshot = GetNativeSurfaceSnapshotForRuntime();
+    const auto policy = m_outputPolicyAuthority.Current();
+    if (!nativeSnapshot || !nativeSnapshot->geometry.drawableGeneration || !policy.IsValid())
+    {
+      m_runtimeRecipeUpdatePending = true;
+      return;
+    }
+    const auto before = GetPresentationTargetAuthority().Snapshot();
+    const auto targetMatches = [&](const auto& target) {
+      return target && target->identity.surface == nativeSnapshot->surfaceIdentity &&
+             target->identity.drawable == *nativeSnapshot->geometry.drawableGeneration &&
+             target->identity.output.surfaceEncoding == policy.encoding &&
+             target->identity.output.primaries == policy.outputPrimaries &&
+             published->outputEnvironment.range &&
+             target->identity.output.range == *published->outputEnvironment.range;
+    };
+    if (!targetMatches(before.preparing))
+    {
+      const auto nomination = PublishGuiPresentationTarget(
+          nativeSnapshot->surfaceIdentity, nativeSnapshot->geometry.drawableGeneration, true);
+      const auto after = GetPresentationTargetAuthority().Snapshot();
+      if (nomination != KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED ||
+          !targetMatches(after.preparing))
+      {
+        m_runtimeRecipeUpdatePending = true;
+        return;
+      }
+      CLog::Log(LOGINFO,
+                "OUTPUT_ENVIRONMENT_LIFECYCLE state=GUI_TARGET_NOMINATED environment={}:{} "
+                "activeTarget={} preparingTarget={}",
+                identity.displayGeneration, identity.settingsGeneration,
+                after.active ? after.active->generation.value : 0,
+                after.preparing->generation.value);
+    }
+  }
+
   if (!m_runtimeRecipeUpdatePending &&
       m_runtimeRecipe.outputEnvironment.Identity() == identity)
     return;
@@ -2204,6 +2264,7 @@ void CWinSystemWaylandVulkan::RefreshOutputEnvironmentOnOwnerThread() noexcept
       static_cast<void>(RevokeGuiCompositeCandidate(*gui->ready));
     static_cast<void>(GetVideoOutputPreparationAuthority().RevokeCandidate(*scope));
   }
+
   const bool recipeAccepted = m_runtimeController->SetRecipe(desiredRecipe);
   if (recipeAccepted)
     m_runtimeRecipeUpdatePending = !CompleteAbandonedVideoPreparationCancellation();
@@ -11117,9 +11178,15 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   // switch for interlaced content) publishes a new environment that the active SDR runtime
   // cannot execute; that case takes the same successor route as a PQ predecessor.
   const auto activeOutputEnvironment = active ? active->OutputEnvironment() : std::nullopt;
+  // Playback start republishes the environment under new generations with unchanged facts
+  // (display capability, luminance, range, GUI reference white). That runtime still executes
+  // it; the pending-environment requalification adopts the new identity in place. Nominating
+  // a successor as well would give the same frames two output owners.
   const bool activeOutputEnvironmentCurrent =
       activeOutputEnvironment && policySnapshots->hasOutputEnvironment &&
-      activeOutputEnvironment->Identity() == policySnapshots->outputEnvironment.Identity();
+      (activeOutputEnvironment->Identity() == policySnapshots->outputEnvironment.Identity() ||
+       KODI::VIDEO::HasSameOutputEnvironmentSnapshot(*activeOutputEnvironment,
+                                                     policySnapshots->outputEnvironment));
   const auto targetNomination = ClassifyVideoGuiTargetNomination(
       *domain, *runtimeOutputRequest, activeOutputPolicy->encoding,
       activeOutputPolicy->outputPrimaries, activeOutputEnvironmentCurrent);
@@ -19950,6 +20017,33 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
       {
         m_lastVideoOutputArmFailureDiagnosticKey = failureKey;
         m_lastVideoOutputArmFailureDiagnosticKeyValid = true;
+        if (!candidateScopeMatches)
+        {
+          const auto& intent = staged->intent;
+          CLog::Log(LOGWARNING,
+                    "VULKAN-VIDEO-PREPARE-INTENT result=ARM_SCOPE_DETAIL scopePresent={} "
+                    "stagedRuntime={} intentGeneration={}/{} source={}:{}:{}/{}:{}:{} "
+                    "target={}/{} targetIdentityMatches={} owner={}/{} runtime={}/{} "
+                    "correlationMatches={} compositionGraph={}",
+                    candidateScope.has_value(), stagedRuntime != nullptr,
+                    candidateScope ? candidateScope->intentGeneration : 0, intent.intentGeneration,
+                    candidateScope ? candidateScope->sourceIdentity.epoch : 0,
+                    candidateScope ? candidateScope->sourceIdentity.sequence : 0,
+                    candidateScope ? candidateScope->sourceIdentity.timelineGeneration : 0,
+                    intent.sourceIdentity.epoch, intent.sourceIdentity.sequence,
+                    intent.sourceIdentity.timelineGeneration,
+                    candidateScope ? candidateScope->presentationGeneration.value : 0,
+                    intent.presentationTargetGeneration.value,
+                    candidateScope &&
+                        candidateScope->presentationIdentity == intent.presentationTargetIdentity,
+                    candidateScope ? candidateScope->runtimeCandidateOwner.value : 0,
+                    staged->candidateOwner.value,
+                    candidateScope ? candidateScope->runtimeGeneration : 0,
+                    staged->candidateRuntimeGeneration,
+                    candidateScope && GetVideoOutputPreparationAuthority().CandidateCorrelation(
+                                          *candidateScope) == request.correlation,
+                    stagedRuntime && stagedRuntime->CompositionGraph());
+        }
         CLog::Log(LOGWARNING,
                   "VULKAN-VIDEO-PREPARE-INTENT result=ARM_REJECTED candidate={} runtimeGeneration={} "
                   "correlation={}:{} outputMatchesIntent={} domain={} candidateScopeMatches={} "

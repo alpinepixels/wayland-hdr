@@ -15,6 +15,8 @@
 #include <string>
 #include <system_error>
 
+#include <libplacebo/shaders.h>
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
@@ -39,6 +41,20 @@ static_assert(KODI::VIDEO::SDR_LINEAR_OUTPUT_DOMAIN_MAXIMUM == 1.0,
 
 using ContainmentState = LibplaceboPreparedRenderParams::ContainmentState;
 using ReferenceWhiteState = LibplaceboPreparedRenderParams::ReferenceWhiteState;
+
+// OUTPUT is non-resizable: libplacebo requires the returned shader's output size to equal the
+// stage's. With same-frame peak detection the stage shader arrives without a fixed size (it was
+// rebuilt after the peak-detection indirection), so the hook fixes it to the stage rect, which is
+// what libplacebo dispatches it at anyway. A shader that already has a size keeps it.
+void SizeOutputStageShader(const pl_hook_params& params, pl_custom_shader& shader) noexcept
+{
+  int width{};
+  int height{};
+  if (pl_shader_output_size(params.sh, &width, &height))
+    return;
+  shader.output_w = static_cast<int>(std::lround(pl_rect_w(params.rect)));
+  shader.output_h = static_cast<int>(std::lround(pl_rect_h(params.rect)));
+}
 
 pl_hook_res FailedHdr10ContainmentHook() noexcept
 {
@@ -79,6 +95,7 @@ pl_hook_res ApplyPqOutputDomainContainment(void* priv, const pl_hook_params* par
   shader.body = body;
   shader.input = PL_SHADER_SIG_COLOR;
   shader.output = PL_SHADER_SIG_COLOR;
+  SizeOutputStageShader(*params, shader);
   if (!pl_shader_custom(params->sh, &shader))
     return FailedHdr10ContainmentHook();
 
@@ -124,6 +141,7 @@ pl_hook_res ApplySdrOutputDomainContainment(void* priv, const pl_hook_params* pa
   shader.body = body;
   shader.input = PL_SHADER_SIG_COLOR;
   shader.output = PL_SHADER_SIG_COLOR;
+  SizeOutputStageShader(*params, shader);
   if (!pl_shader_custom(params->sh, &shader))
     return FailedHdr10ContainmentHook();
 
@@ -166,6 +184,8 @@ pl_hook_res ApplyHdr10Containment(void* priv, const pl_hook_params* params)
   shader.body = body;
   shader.input = PL_SHADER_SIG_COLOR;
   shader.output = PL_SHADER_SIG_COLOR;
+  if (params->stage == PL_HOOK_OUTPUT)
+    SizeOutputStageShader(*params, shader);
   if (!pl_shader_custom(params->sh, &shader))
     return FailedHdr10ContainmentHook();
 

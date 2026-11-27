@@ -158,12 +158,16 @@ KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::ResolveVideoColorPolicyEn
   VideoColorPolicySnapshots candidate;
   const auto query = QueryDisplayCapabilities();
   // A qualified compositor HDR surface route and a physical HDR mode change are
-  // different operations. On modern Wayland, neither the user's automatic switching
-  // permission nor the currently active surface encoding may veto the advertised PQ
-  // route. The normal output preparation and presentation authority checks still apply.
+  // different operations. On modern Wayland the automatic switching permission and the
+  // active surface encoding do not veto the advertised PQ route. The output's own
+  // witnessed SDR state does: compositors advertise PQ on SDR outputs and would tone-map
+  // it themselves, bypassing Kodi's HDR-to-SDR route. Automatic HDR switching runs on the
+  // prospective route and republishes this once the witness reports HDR. No witness keeps
+  // the advertised route.
   const bool hdrPolicyEnabled = UsesCompositorManagedHdrOutput()
                                     ? query.status == DisplayCapabilityQueryStatus::AVAILABLE &&
-                                          query.capabilities.SupportsHDR10()
+                                          query.capabilities.SupportsHDR10() &&
+                                          GetObservedOutputHdrEnabled().value_or(true)
                                     : IsHdrPolicyOutputEnabled(
                                           query.capabilities,
                                           GetOSHDRStatus() == HDR_STATUS::HDR_ON,

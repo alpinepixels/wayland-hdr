@@ -2,6 +2,7 @@
 
 #include "VulkanLibplaceboSubmitTrace.h"
 #include "utils/FlightRecorder.h"
+#include "utils/log.h"
 
 #include <atomic>
 #include <utility>
@@ -14,6 +15,12 @@ namespace KODI::RENDERING::VULKAN
 namespace
 {
 std::atomic<uint64_t> g_nextLibplaceboExecutionId{1};
+// libplacebo explains a failed pl_render_image only through its log. Route warnings and errors;
+// without this a render failure reaches Kodi as an unexplained BACKEND_ERROR.
+void VulkanLibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* msg)
+{
+  CLog::Log(level <= PL_LOG_ERR ? LOGERROR : LOGWARNING, "vulkan-libplacebo: {}", msg);
+}
 bool ValidFeatures(const VkPhysicalDeviceFeatures2& features,
                    const VkPhysicalDeviceVulkan12Features& features12,
                    const VkPhysicalDeviceVulkan13Features& features13)
@@ -205,7 +212,10 @@ bool VulkanLibplaceboBackend::Initialize()
     return false;
   }
 
-  m_log = m_api.createLog(PL_API_VER, nullptr);
+  pl_log_params logParams{};
+  logParams.log_cb = VulkanLibplaceboLog;
+  logParams.log_level = PL_LOG_WARN;
+  m_log = m_api.createLog(PL_API_VER, &logParams);
   if (m_log == nullptr)
   {
     UnregisterLibplaceboSubmitTrace(std::exchange(m_submitTraceRegistration, 0));

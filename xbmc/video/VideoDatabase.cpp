@@ -5580,8 +5580,11 @@ bool CVideoDatabase::GetVideoSettings(int idFile, CVideoSettings &settings)
       settings.m_CenterMixLevel = m_pDS->fv("CenterMixLevel").get_asInt();
       m_pDS->close();
 
-      settings.m_PeakDetectionPreference = VS_PEAKDETECTION_AUTO;
-      settings.m_DebandPreset = VS_DEBAND_OFF;
+      // A file without a saved downstream row has never had these chosen for it, so it follows
+      // the user's defaults, like every Kodi-owned setting without a stored override.
+      const auto& defaults = CMediaSettings::GetInstance().GetDefaultVideoSettings();
+      settings.m_PeakDetectionPreference = defaults.m_PeakDetectionPreference;
+      settings.m_DebandPreset = defaults.m_DebandPreset;
       try
       {
         strSQL = PrepareSQL("SELECT peakDetection, deband FROM %s WHERE idFile=%i",

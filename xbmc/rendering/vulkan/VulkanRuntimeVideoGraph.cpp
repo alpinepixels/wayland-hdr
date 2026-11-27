@@ -1144,6 +1144,16 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
                                             ResolveCompositionColor(color),
                                             field.outputOperation};
   }
+  else if (m_producer->HasActiveTransaction())
+  {
+    // A failed render can follow GPU activity, so the producer keeps the transaction PENDING
+    // for containment. This graph is its only reconciler: without the pending record the
+    // transaction is never contained and every later submission waits behind it. The
+    // publication source is not advanced, so reconciliation contains it, never publishes it.
+    m_pendingSubmission = PendingSubmission{picture.identity, *execution.Handle(),
+                                            ResolveCompositionColor(color),
+                                            field.outputOperation};
+  }
   return result;
 }
 

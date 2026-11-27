@@ -163,6 +163,13 @@ public:
     return std::nullopt;
   }
 
+  //! Compositor-reported HDR state of the output Kodi is on (KWin output observation or
+  //! Mutter monitor observation). nullopt means no witness, which is not evidence of SDR.
+  [[nodiscard]] virtual std::optional<bool> GetObservedOutputHdrEnabled() const
+  {
+    return std::nullopt;
+  }
+
   //! Legacy backends report unsupported and retain their existing synchronous resolution path.
   //! A supported-but-unavailable backend must not be mistaken for an unsupported one.
   [[nodiscard]] virtual KODI::WINDOWING::PhysicalDisplayAdaptationBackendStatus

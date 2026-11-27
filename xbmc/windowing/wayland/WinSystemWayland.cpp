@@ -369,6 +369,8 @@ private:
       {
         m_idleObservation = std::move(observation);
         m_idleEvidence = evidence;
+        m_routing.observedOutputHdr =
+            m_publisher.Current()->currentObservation->colour.hdrEnabled;
         if (m_routing.selected)
         {
           m_routing.snapshot = m_publisher.Current();
@@ -632,6 +634,8 @@ private:
             m_routing.Verified(*m_publisher.Current()->currentObservation))
         {
           m_routing.snapshot = m_publisher.Current();
+          m_routing.observedOutputHdr =
+              m_routing.snapshot->currentObservation->colour.hdrEnabled;
           m_routing.permitted = false;
           m_nextRead = now;
           m_verifyReadEvidence.reset();
@@ -763,7 +767,10 @@ bool CWinSystemWayland::InitWindowSystem()
   const char* mutterProbe = std::getenv("KODI_MUTTER_READ_ONLY_PROBE");
   const char* mutterNative = std::getenv("KODI_MUTTER_NATIVE_ADAPTATION");
   const bool mutterEnabled = mutterNative && std::string_view(mutterNative) == "1";
-  if ((mutterEnabled || (mutterProbe && std::string_view(mutterProbe) == "1")) &&
+  // Read-only observation is the output colour witness for HDR policy on Mutter, so it runs
+  // by default. Only native mutation stays opt-in. KODI_MUTTER_READ_ONLY_PROBE=0 disables it.
+  const bool mutterObserve = !mutterProbe || std::string_view(mutterProbe) != "0";
+  if ((mutterEnabled || mutterObserve) &&
       !m_kwinNativeConfigurationOwner)
   {
     auto* display = reinterpret_cast<wl_display*>(m_connection->GetDisplay().c_ptr());
@@ -5249,6 +5256,36 @@ uint64_t CWinSystemWayland::QueueOutputAuthorityInvalidation(OutputAuthorityInva
   return identity;
 }
 
+std::optional<bool> CWinSystemWayland::GetObservedOutputHdrEnabled() const
+{
+#if defined(TARGET_LINUX) && defined(HAS_DBUS)
+  if (m_mutterObservation)
+  {
+    std::lock_guard lock{m_mutterRouting.mutex};
+    if (m_mutterRouting.observedOutputHdr)
+      return m_mutterRouting.observedOutputHdr;
+  }
+#endif
+  const auto snapshot = m_kwinPhysicalDisplayAdaptation.Snapshot();
+  if (snapshot && snapshot->currentObservation)
+    return snapshot->currentObservation->colour.hdrEnabled;
+  return std::nullopt;
+}
+
+void CWinSystemWayland::NotifyIfObservedOutputHdrChanged()
+{
+  // Owner-thread only. The witness feeds the colour policy environment, so a change
+  // (e.g. a completed automatic HDR switch) must republish it exactly once.
+  const auto observed = GetObservedOutputHdrEnabled();
+  if (observed == m_lastObservedOutputHdr)
+    return;
+  CLog::Log(LOGINFO, "OUTPUT-HDR-WITNESS previous={} current={}",
+            m_lastObservedOutputHdr ? (*m_lastObservedOutputHdr ? "HDR" : "SDR") : "UNKNOWN",
+            observed ? (*observed ? "HDR" : "SDR") : "UNKNOWN");
+  m_lastObservedOutputHdr = observed;
+  OnOutputEnvironmentMayHaveChanged();
+}
+
 void CWinSystemWayland::OnOutputEnvironmentMayHaveChanged()
 {
   if (const auto appPort = CServiceBroker::GetAppPort())
@@ -5444,6 +5481,7 @@ bool CWinSystemWayland::MessagePump()
         m_kwinNativeConfigurationOwner != nullptr,
         RuntimePresentationTransitionInFlight());
 #endif
+  NotifyIfObservedOutputHdrChanged();
 
   // Consume completed KWin evidence against the exact current surface/output
   // association. This is read-only and does not affect the existing resolution
@@ -5631,6 +5669,7 @@ bool CWinSystemWayland::MessagePump()
         m_kwinTransactionBaseline.has_value() ||
         (m_kwinNativeConfigurationOwner && m_kwinNativeConfigurationOwner->HasConfiguration());
     m_kwinPhysicalDisplayAdaptation.PublishSnapshot(std::move(sharedSnapshot), sharedAvailability);
+    NotifyIfObservedOutputHdrChanged();
     const auto playbackPolicy = CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(
         m_kwinPhysicalDisplayAdaptation.Snapshot());
     m_kwinPhysicalDisplayAdaptation.PublishPlaybackPolicyRevision(

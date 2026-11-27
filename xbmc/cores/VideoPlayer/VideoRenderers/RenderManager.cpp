@@ -12519,7 +12519,15 @@ KODI::VIDEO::VideoColorPolicySnapshots CRenderManager::BuildColorPolicySnapshotC
       candidate.settings.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::OFF;
       break;
   }
-  candidate.settings.toneMapParameter = videoSettings.m_ToneMapParam;
+  // A stored parameter belongs to the method it was saved with (1.0 is the Off/Hable value).
+  // Carried over to a method whose range excludes it, it is the method's default, not a
+  // reason to refuse the method.
+  candidate.settings.toneMapParameter =
+      KODI::VIDEO::IsVideoToneMapParameterValid(candidate.settings.toneMapMethod,
+                                                videoSettings.m_ToneMapParam)
+          ? videoSettings.m_ToneMapParam
+          : static_cast<float>(
+                KODI::VIDEO::GetDefaultVideoToneMapParameter(candidate.settings.toneMapMethod));
   candidate.settings.p81ReshapePreference = GetP81RouteOverride();
 
   switch (videoSettings.m_PeakDetectionPreference)
@@ -12866,7 +12874,14 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
     case VideoSourceClassification::DOLBY_VISION_PROFILE_8_4:
     case VideoSourceClassification::DOLBY_VISION_PROFILE_10:
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
-      requirement = RuntimeContentRequirement::HDR;
+      // An HDR source Kodi tone-maps to SDR needs no HDR output. Requiring HDR here would
+      // request an HDR VIDEO_GUI domain that no PQ preparation intent will ever satisfy.
+      // The policy chose SDR from the output's state, not from this request, so it is stable.
+      requirement = colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+                            (colorPolicy.processing.toneMap == ToneMapMode::HDR_TO_SDR ||
+                             colorPolicy.processing.toneMap == ToneMapMode::HLG_TO_SDR)
+                        ? RuntimeContentRequirement::SDR
+                        : RuntimeContentRequirement::HDR;
       break;
     case VideoSourceClassification::UNKNOWN:
     case VideoSourceClassification::CONTRADICTORY:

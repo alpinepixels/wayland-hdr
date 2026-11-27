@@ -1432,6 +1432,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   m_targetReservation = targetReservation;
   m_work = render.work;
   m_qualifiedRpuRenderInputAttached.reset();
+  m_renderFailed = render.status != LibplaceboOperationStatus::SUCCESS;
   if (render.status == LibplaceboOperationStatus::SUCCESS && render.completion)
   {
     if (render.dolbyVisionInput == LibplaceboDolbyVisionInputEvidence::ATTACHED)
@@ -2098,6 +2099,7 @@ void VulkanLibplaceboProducerBundle::ClearCompletedTransaction() noexcept
   m_qualifiedRpuRenderInputAttached.reset();
   m_targetReservation.reset();
   m_revokedCompletedWork.reset();
+  m_renderFailed = false;
   m_pendingReconcileDiagnosticPolls = 0;
   m_signalEnvelopePolicy = {};
   m_signalEnvelope = {};
@@ -2435,7 +2437,7 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInter
     if (reservation.key.kind != RendererCompletionWorkKind::RENDER || !m_completionProvider ||
         !m_work || !m_source || reservation.key.renderWork != *m_work)
       return;
-    if (!sourceLifetimeCurrent || !renderedSource)
+    if (!sourceLifetimeCurrent || !renderedSource || m_renderFailed)
       return;
     const auto token = m_completionProvider->CompletionToken(reservation);
     if (!token)
@@ -2555,7 +2557,8 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInter
   else if (result.status == RendererCompletionReconcileStatus::SUCCESS && !published &&
            !preparationRetained)
   {
-    if (!sourceLifetimeCurrent || preparationRevoked)
+    // A failed render completes like any other GPU work; its target is released, not published.
+    if (!sourceLifetimeCurrent || preparationRevoked || m_renderFailed)
     {
       const auto revokedWork = *m_work;
       if (!m_targetPool->RequestRelease(revokedWork))
