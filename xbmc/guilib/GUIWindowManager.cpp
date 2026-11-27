@@ -17,6 +17,7 @@
 #include "GUIPassword.h"
 #include "GUITexture.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "WindowIDs.h"
 #include "addons/Skin.h"
 #include "addons/gui/GUIWindowAddonBrowser.h"
@@ -2378,6 +2379,9 @@ void CGUIWindowManager::SendThreadMessage(const CGUIMessage& message, int window
 
   CGUIMessage* msg = new CGUIMessage(message);
   m_vecThreadMessages.emplace_back(msg, window);
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::MESSAGE);
 }
 
 void CGUIWindowManager::DispatchThreadMessages()

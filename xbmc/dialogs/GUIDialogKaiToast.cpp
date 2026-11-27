@@ -9,6 +9,7 @@
 #include "GUIDialogKaiToast.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "guilib/GUIFadeLabelControl.h"
 #include "guilib/GUIMessage.h"
 #include "peripherals/Peripherals.h"
@@ -92,6 +93,9 @@ void CGUIDialogKaiToast::AddToQueue(const std::string& aImageFile, const eMessag
   toast.withSound = withSound;
 
   m_notifications.push(toast);
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 bool CGUIDialogKaiToast::DoWork()

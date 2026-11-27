@@ -10,6 +10,14 @@
 #include "application/Application.h"
 #include "application/ApplicationWakeSignal.h"
 #include "ServiceBroker.h"
+#include "dialogs/GUIDialogKaiToast.h"
+#include "guilib/GUIMessage.h"
+#include "guilib/GUIWindowManager.h"
+#include "input/InputManager.h"
+#include "input/actions/Action.h"
+#include "input/actions/ActionIDs.h"
+#include "input/cec/ICecInputProvider.h"
+#include "input/keyboard/Key.h"
 #include "messaging/ApplicationMessenger.h"
 #include "threads/Event.h"
 #include "threads/IRunnable.h"
@@ -18,6 +26,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <stdio.h>
 #include <thread>
 #include <vector>
@@ -1014,4 +1023,88 @@ TEST(TestApplicationMessengerWake, RegistrationChangeNotifiesOnlyCurrentPort)
   CServiceBroker::RegisterAppPort(first.current);
   messenger.Cleanup();
   second->Close();
+}
+
+namespace
+{
+class WakeTestCecProvider : public KODI::CEC::ICecInputProvider
+{
+public:
+  std::optional<CKey> GetCecKey() override
+  {
+    if (!m_pending)
+      return std::nullopt;
+    m_pending = false;
+    return CKey{};
+  }
+
+private:
+  bool m_pending{true};
+};
+
+// Preserve the shared toast queue, including notifications from other tests.
+struct WakeTestToastQueueAccess : CGUIDialogKaiToast
+{
+  static void SwapQueue(TOASTQUEUE& queue)
+  {
+    std::unique_lock lock(m_critical);
+    m_notifications.swap(queue);
+  }
+};
+
+struct ScopedWakeTestToastQueue
+{
+  CGUIDialogKaiToast::TOASTQUEUE previous;
+  ScopedWakeTestToastQueue() { WakeTestToastQueueAccess::SwapQueue(previous); }
+  ~ScopedWakeTestToastQueue() { WakeTestToastQueueAccess::SwapQueue(previous); }
+};
+} // namespace
+
+TEST(TestApplicationQueuedWorkWake, WindowThreadMessageNotifiesAfterEnqueue)
+{
+  ScopedMessengerWakePort port;
+  CGUIWindowManager manager;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  const CGUIMessage message(GUI_MSG_REFRESH_TIMER, 0, 0);
+  std::thread producer([&] { manager.SendThreadMessage(message); });
+  const bool notified = port.current->WorkAvailable().WaitForChangeFor(before, 1s);
+  producer.join();
+  const int ids[] = {GUI_MSG_REFRESH_TIMER, 0};
+  EXPECT_EQ(manager.RemoveThreadMessageByMessageIds(ids), 1);
+  EXPECT_TRUE(notified);
+}
+
+TEST(TestApplicationQueuedWorkWake, QueuedActionNotifiesOwner)
+{
+  ScopedMessengerWakePort port;
+  CInputManager input;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  input.QueueAction(CAction(ACTION_MOVE_LEFT));
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+  EXPECT_TRUE(port.current->WorkAvailable().WaitForChangeFor(before, 0ms));
+}
+
+TEST(TestApplicationQueuedWorkWake, CecProviderNotifiesOnlyForAvailableKey)
+{
+  ScopedMessengerWakePort port;
+  WakeTestCecProvider provider;
+  CInputManager input;
+  input.RegisterCecInputProvider(&provider);
+  const auto before = port.current->WorkAvailable().Snapshot();
+  input.ProcessCec();
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+  input.ProcessCec();
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+  input.UnregisterCecInputProvider(&provider);
+}
+
+TEST(TestApplicationQueuedWorkWake, ToastEnqueueNotifiesButDuplicateDoesNot)
+{
+  ScopedMessengerWakePort port;
+  ScopedWakeTestToastQueue queue;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  CGUIDialogKaiToast::QueueNotification("Wake test", "Queued notification");
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+  CGUIDialogKaiToast::QueueNotification("Wake test", "Queued notification");
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
 }
