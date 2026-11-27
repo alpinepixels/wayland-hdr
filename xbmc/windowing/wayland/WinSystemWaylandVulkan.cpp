@@ -14009,18 +14009,13 @@ bool CWinSystemWaylandVulkan::CancelUnsubmittedPqVideoGuiGeometryCandidate(
           reservation, runtime.OwnerInstanceIdentity()))
     return false;
 
-  const auto description = runtime.ProgressCandidateImageDescriptionRetirement();
-  const bool descriptionAccepted =
-      description == VulkanRuntimeCandidateImageDescriptionRetirementStatus::NOT_REQUIRED ||
-      description == VulkanRuntimeCandidateImageDescriptionRetirementStatus::PENDING ||
-      description == VulkanRuntimeCandidateImageDescriptionRetirementStatus::COMPLETE;
-  if (!descriptionAccepted)
-    KODI_VIDEO_DIAGNOSTIC_LOG(
-        LOGERROR,
-        "VULKAN-PQ-GEOMETRY-SUPERSESSION result=WAITING reason=DESCRIPTION_RETIREMENT_STATUS "
-        "owner={} runtimeGeneration={} status={}",
-        runtime.OwnerInstanceIdentity().value, runtime.Generation(), static_cast<int>(description));
-  return descriptionAccepted;
+  // Revoke description readiness immediately, including queued attachment completions.
+  // MarkStale closes logical authority before attempting physical cleanup admission.
+  // The exact coordinator reservation has already been consumed; a cleanup admission
+  // failure cannot undo that cancellation. External-resource retirement must still
+  // progress the description and establish terminal proof before releasing the runtime.
+  static_cast<void>(runtime.ProgressCandidateImageDescriptionRetirement());
+  return true;
 }
 
 bool CWinSystemWaylandVulkan::CompletePqVideoGuiGeometrySupersession(

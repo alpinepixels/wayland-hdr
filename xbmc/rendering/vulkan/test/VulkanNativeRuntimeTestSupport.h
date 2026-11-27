@@ -2474,6 +2474,9 @@ public:
   {
     if (!task.execute || !task.reconcile)
       return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::INVALID_TASK;
+    if (m_ownerUnavailableForTesting)
+      return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::
+          OWNER_UNAVAILABLE;
     m_tasks.emplace_back(std::move(task));
     return KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED;
   }
@@ -2509,6 +2512,10 @@ public:
   [[nodiscard]] size_t PendingCount() const noexcept { return m_tasks.size(); }
   [[nodiscard]] bool IsExecuting() const noexcept { return m_executing; }
   void SetExecuting(bool executing) noexcept { m_executing = executing; }
+  void SetOwnerUnavailableForTesting(bool unavailable) noexcept
+  {
+    m_ownerUnavailableForTesting = unavailable;
+  }
   void SetDuplicateCompletionForTesting(bool duplicate) noexcept
   {
     m_duplicateCompletionForTesting = duplicate;
@@ -2517,6 +2524,7 @@ public:
 private:
   std::vector<Task> m_tasks;
   bool m_executing{};
+  bool m_ownerUnavailableForTesting{};
   bool m_duplicateCompletionForTesting{};
 };
 

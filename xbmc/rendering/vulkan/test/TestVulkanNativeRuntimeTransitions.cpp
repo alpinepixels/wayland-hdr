@@ -319,6 +319,7 @@ struct FirstPresentationScenario
   bool qualifyPqVideoGuiDrawableSuccessorReverse{false};
   bool qualifyPqVideoGuiGeometryDiscardedFeedback{false};
   bool qualifyDiscardedPqRetirementReceiptReplay{false};
+  bool qualifyDiscardedPqHostCancellationOwnerUnavailable{false};
   bool qualifyPqGeometrySuccessorWithoutPredecessorCallback{false};
   bool qualifyPqCandidateFrameRetentionDuringUnavailableSelection{false};
   bool qualifyPqGeometryAttachmentCancelledWhileQueued{false};
@@ -12611,6 +12612,54 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                                                seal.workTicket));
             EXPECT_EQ(state.presents, presentsBeforeRetirement)
                 << "retirement replay cannot submit another native presentation";
+            if (scenario.firstPresentation.qualifyDiscardedPqHostCancellationOwnerUnavailable)
+            {
+              // The exact frame and WSI attempt are terminal. Fault only the independent
+              // Wayland image-description owner, not the coordinator or its reservation.
+              using DescriptionStatus = VulkanRuntimeCandidateImageDescriptionRetirementStatus;
+              ASSERT_FALSE(pqGeometrySuccessor->IsCandidateImageDescriptionRetirementTerminal());
+              ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
+              ASSERT_EQ(transitionService.Mailbox().ActivationDeferral(),
+                        successorFirstPresentation->reservation.correlation);
+              descriptionHarness->executor->SetOwnerUnavailableForTesting(true);
+              const bool cancelled = system.CancelUnsubmittedPqVideoGuiGeometryCandidate(
+                  *pqGeometrySuccessor, activation, successorFirstPresentation->reservation);
+              const bool pendingAfter =
+                  transitionService.Observer().Coordinator().GetPending().has_value();
+              const bool deferralAfter =
+                  transitionService.Mailbox().ActivationDeferral().has_value();
+              descriptionHarness->executor->SetOwnerUnavailableForTesting(false);
+              ASSERT_FALSE(pendingAfter) << "exact coordinator cancellation must have committed";
+              ASSERT_FALSE(deferralAfter) << "exact activation deferral must have ended";
+              ASSERT_TRUE(cancelled)
+                  << "PQ_HOST_CANCELLATION_RECEIPT: independent description-owner failure "
+                     "must not rewrite a committed coordinator cancellation as a failed one";
+              const auto& cancelledDescription = pqGeometrySuccessor->CandidateImageDescription();
+              ASSERT_TRUE(cancelledDescription);
+              EXPECT_EQ(cancelledDescription->GetSnapshot().state,
+                        WaylandCandidateImageDescriptionState::STALE)
+                  << "logical description revocation must precede physical owner recovery";
+              // Native retirement remains independently fallible. It is not waived by the
+              // successful host cancellation, and no replacement has been presented.
+              descriptionHarness->executor->SetOwnerUnavailableForTesting(true);
+              const auto unavailable =
+                  pqGeometrySuccessor->ProgressCandidateImageDescriptionRetirement();
+              descriptionHarness->executor->SetOwnerUnavailableForTesting(false);
+              ASSERT_EQ(unavailable, DescriptionStatus::OWNER_UNAVAILABLE);
+              EXPECT_FALSE(pqGeometrySuccessor->IsCandidateImageDescriptionRetirementTerminal());
+              const auto retry = pqGeometrySuccessor->ProgressCandidateImageDescriptionRetirement();
+              ASSERT_TRUE(retry == DescriptionStatus::PENDING ||
+                          retry == DescriptionStatus::COMPLETE);
+              descriptionHarness->executor->Drain();
+              EXPECT_EQ(pqGeometrySuccessor->ProgressCandidateImageDescriptionRetirement(),
+                        DescriptionStatus::COMPLETE);
+              EXPECT_TRUE(pqGeometrySuccessor->IsCandidateImageDescriptionRetirementTerminal());
+              const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(targets.active);
+              EXPECT_EQ(targets.active->generation,
+                        afterDiscardedGeometryFeedback.active->generation);
+              EXPECT_EQ(state.presents, presentsBeforeRetirement);
+            }
           }
           return;
         }
@@ -27892,6 +27941,26 @@ TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqRetirementReceiptSurvivesExact
               .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
               .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
               .qualifyDiscardedPqRetirementReceiptReplay = true},
+      });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqHostCancellationSurvivesDescriptionOwnerUnavailable)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
+              .qualifyDiscardedPqRetirementReceiptReplay = true,
+              .qualifyDiscardedPqHostCancellationOwnerUnavailable = true},
       });
 }
 
