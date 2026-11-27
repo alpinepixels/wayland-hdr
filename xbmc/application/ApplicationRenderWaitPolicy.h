@@ -24,8 +24,11 @@ FullscreenGuiMaintenanceDeadline(
   if (observation.requiresCadence || observation.skippedOrNestedTraversal)
     return std::nullopt;
 
-  // Round down to keep the maintenance interval within one 60 Hz period.
-  auto deadline = traversalStart + std::chrono::milliseconds(16);
+  // Settled fullscreen video retains a bounded maintenance interval
+  // for skin dependencies without explicit scheduling observations.
+  // Real deadlines and newly admitted GUI work remain authoritative.
+  constexpr auto MAINTENANCE_INTERVAL = std::chrono::milliseconds(32);
+  auto deadline = traversalStart + MAINTENANCE_INTERVAL;
   if (observation.earliestDeadline)
     deadline = std::min(deadline, *observation.earliestDeadline);
   return deadline;
