@@ -15481,14 +15481,13 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
       !snapshot.timing.HasDiscontinuity() && !snapshot.timing.IsRecovering() &&
       decision.type == KODI::VIDEO::PresentationDecisionType::WAIT &&
       decision.reason == KODI::VIDEO::PresentationDecisionReason::EARLY &&
-      decision.selected && snapshot.current &&
+      decision.nextSelectionAfterPts && decision.selected && snapshot.current &&
       decision.selected->method == KODI::VIDEO::PresentationMethod::SINGLE &&
       snapshot.current->method == KODI::VIDEO::PresentationMethod::SINGLE &&
       !snapshot.resources.RetirementPending())
   {
     const double period = snapshot.timing.FrameDuration();
-    const double gap = decision.selected->pts - *unadjustedRenderPts -
-                       KODI::VIDEO::PresentationLatenessPolicy::NEAR_DUE_FRAME_WINDOW * period;
+    const double gap = *decision.nextSelectionAfterPts - *unadjustedRenderPts;
     if (std::isfinite(gap) && gap > 0.0 && std::isfinite(period) && period > 0.0)
       m_earlyVideoSelection = EarlyVideoSelectionObservation{
           {gap, period}, snapshot.current->handle, decision.selected->handle,

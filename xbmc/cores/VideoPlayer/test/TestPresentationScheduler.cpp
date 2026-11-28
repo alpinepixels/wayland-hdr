@@ -236,15 +236,63 @@ TEST(TestPresentationScheduler, NearDueBoundaryPreservesStrictLegacyComparison)
       EvaluatePresentation(Snapshot(boundary, {Frame(1, framePts)}));
   EXPECT_EQ(atBoundary.type, PresentationDecisionType::WAIT);
   EXPECT_EQ(atBoundary.reason, PresentationDecisionReason::EARLY);
+  ASSERT_TRUE(atBoundary.nextSelectionAfterPts);
+  EXPECT_DOUBLE_EQ(*atBoundary.nextSelectionAfterPts, boundary);
 
   const double firstInside = std::nextafter(boundary, std::numeric_limits<double>::infinity());
   const auto insideBoundary =
       EvaluatePresentation(Snapshot(firstInside, {Frame(1, framePts)}));
   EXPECT_EQ(insideBoundary.type, PresentationDecisionType::PRESENT);
   EXPECT_EQ(insideBoundary.reason, PresentationDecisionReason::NEAR_DUE);
+  EXPECT_FALSE(insideBoundary.nextSelectionAfterPts);
 
   const auto due = EvaluatePresentation(Snapshot(framePts, {Frame(1, framePts)}));
   EXPECT_EQ(due.reason, PresentationDecisionReason::DUE);
+  EXPECT_FALSE(due.nextSelectionAfterPts);
+}
+
+TEST(TestPresentationScheduler, EarlySelectionBoundaryTracksExactQueueFrontier)
+{
+  auto snapshot = Snapshot(20.0, {Frame(1, 100.0), Frame(2, 140.0, 2)});
+  const auto original = EvaluatePresentation(snapshot);
+  ASSERT_TRUE(original.nextSelectionAfterPts);
+  ASSERT_TRUE(original.selected);
+  EXPECT_DOUBLE_EQ(*original.nextSelectionAfterPts, 60.0);
+  EXPECT_EQ(original.selected->handle, snapshot.queue.front().handle);
+
+  snapshot.queue.push_back(Frame(3, 180.0, 3));
+  const auto replenished = EvaluatePresentation(snapshot);
+  EXPECT_EQ(replenished.nextSelectionAfterPts, original.nextSelectionAfterPts);
+  ASSERT_TRUE(replenished.selected);
+  EXPECT_EQ(replenished.selected->handle, original.selected->handle);
+
+  snapshot.queue.erase(snapshot.queue.begin());
+  const auto changed = EvaluatePresentation(snapshot);
+  ASSERT_TRUE(changed.nextSelectionAfterPts);
+  ASSERT_TRUE(changed.selected);
+  EXPECT_DOUBLE_EQ(*changed.nextSelectionAfterPts, 100.0);
+  EXPECT_EQ(changed.selected->handle, snapshot.queue.front().handle);
+}
+
+TEST(TestPresentationScheduler, NonTimingDependenciesDoNotAdvertiseSelectionBoundary)
+{
+  EXPECT_FALSE(EvaluatePresentation(Snapshot(20.0, {})).nextSelectionAfterPts);
+  EXPECT_FALSE(EvaluatePresentation(Snapshot(20.0, {Frame(1, 100.0)},
+                                            PresentationDirection::FORWARD, true))
+                   .nextSelectionAfterPts);
+  auto draining = Snapshot(20.0, {Frame(1, 100.0)});
+  draining.lifecycle = PresentationLifecycleState::DRAINING;
+  EXPECT_FALSE(EvaluatePresentation(draining).nextSelectionAfterPts);
+
+  auto paused = Snapshot(20.0, {Frame(1, 100.0)}, PresentationDirection::FORWARD,
+                         false, true, 0.0);
+  paused.playback.mode = PresentationPlaybackMode::PAUSED_HOLD;
+  EXPECT_FALSE(EvaluatePresentation(paused).nextSelectionAfterPts);
+
+  auto trick = Snapshot(20.0, {Frame(1, 100.0)}, PresentationDirection::FORWARD,
+                        false, false, 2.0);
+  trick.playback.mode = PresentationPlaybackMode::TRICK_PLAY_FORWARD;
+  EXPECT_FALSE(EvaluatePresentation(trick).nextSelectionAfterPts);
 }
 
 TEST(TestPresentationScheduler, NearDueRemainsEligibleWithRetainedPastOwnership)

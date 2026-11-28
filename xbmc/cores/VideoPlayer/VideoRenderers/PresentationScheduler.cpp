@@ -8,6 +8,7 @@
 
 #include "PresentationScheduler.h"
 
+#include <cmath>
 #include <cstddef>
 
 namespace KODI::VIDEO
@@ -256,10 +257,11 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
     const double presentationTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();
     // past is a renderer-retained PRESENT_PAST resource, not playback-history
     // timing evidence. Its lifetime must not change forward near-due eligibility.
+    const double nearDueBoundary =
+        first.pts - PresentationLatenessPolicy::NEAR_DUE_FRAME_WINDOW *
+                        snapshot.timing.FrameDuration();
     if (snapshot.timing.Direction() == PresentationDirection::FORWARD &&
-        presentationTime >
-            first.pts - PresentationLatenessPolicy::NEAR_DUE_FRAME_WINDOW *
-                            snapshot.timing.FrameDuration())
+        presentationTime > nearDueBoundary)
     {
       decision.state = PresentationSchedulerState::READY;
       decision.type = PresentationDecisionType::PRESENT;
@@ -274,6 +276,9 @@ PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& s
                           ? PresentationDecisionReason::REVERSE_PLAYBACK
                           : PresentationDecisionReason::EARLY;
     decision.selected = first;
+    if (mode == PresentationPlaybackMode::NORMAL_FORWARD && !snapshot.timing.IsRecovering() &&
+        std::isfinite(nearDueBoundary))
+      decision.nextSelectionAfterPts = nearDueBoundary;
     return decision;
   }
 
