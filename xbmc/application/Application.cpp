@@ -3714,6 +3714,11 @@ int CApplication::Run()
                              collectPassBudget ? &outputWaitNs : nullptr, ownerObservation,
                              ownerMaintenanceDeadline);
 
+    // The exact due media frontier can be evaluated without entering a fresh
+    // application or GUI pass. The next ordinary pass still services every
+    // other compatibility obligation, including the selected frame's flip.
+    DispatchOwnerVideoSelection(pass, wakeGeneration, ownerMaintenanceDeadline);
+
     if (collectPassBudget && pass.idlePresentPass)
     {
       const auto summaryNow = std::chrono::steady_clock::now();
@@ -4721,6 +4726,46 @@ void CApplication::DispatchOwnerExecutionWork()
         if (!m_bStop && !work.IsClosed())
           static_cast<void>(winSystem->ProgressOwnerExecutionCompletion());
       });
+}
+
+void CApplication::DispatchOwnerVideoSelection(
+    const RenderPassOpportunity& pass,
+    uint64_t wakeGeneration,
+    std::optional<std::chrono::steady_clock::time_point> ownerMaintenanceDeadline)
+{
+  if (m_bStop || !pass.idleAwaitingVideoSelection || !m_pMsgHandling ||
+      !ownerMaintenanceDeadline || ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
+      m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
+      !GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
+    return;
+
+  auto& work = m_pMsgHandling->WorkAvailable();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || work.IsClosed() || work.Snapshot() != wakeGeneration)
+    return;
+
+  const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* const eventServer = CEventServer::GetInstance();
+  const auto appPlayer = GetComponent<CApplicationPlayer>();
+  if ((eventServer && eventServer->Running() && eventServer->HasPendingInput()) ||
+      windowManager.HasUnrenderedGuiChanges() || windowManager.HasPendingGuiPublication() ||
+      !CanMaintainFullscreenGuiProcessing(*appPlayer))
+    return;
+
+  const auto deadlines = winSystem->GetOwnerPresentationDeadlines();
+  const auto now = std::chrono::steady_clock::now();
+  if (m_bStop ||
+      !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+          ownerMaintenanceDeadline, now, true, m_fullscreenGuiWorkGeneration,
+          work.SnapshotGuiWork()) ||
+      !KODI::APPLICATION::CanDispatchOwnerVideoSelection(
+          pass, deadlines, GetApplicationMaintenanceDeadline(), ownerMaintenanceDeadline,
+          now, wakeGeneration, work.Snapshot(), work.IsClosed()))
+    return;
+
+  // No new wait, rendering attempt or notification consumption. The backend
+  // and registered player revalidate the runtime and media identities.
+  static_cast<void>(winSystem->ProgressOwnerVideoSelection());
 }
 
 std::optional<std::chrono::steady_clock::time_point> CApplication::GetApplicationMaintenanceDeadline() const

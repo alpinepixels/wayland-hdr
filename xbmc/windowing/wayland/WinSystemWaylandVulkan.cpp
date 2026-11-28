@@ -2609,22 +2609,39 @@ int64_t CWinSystemWaylandVulkan::SelectionLatchLeadNs(int64_t refreshNs) const n
                            : std::min(SELECTION_DEFAULT_LATCH_LEAD_NS, refreshNs * 3 / 4);
 }
 
+bool CWinSystemWaylandVulkan::IsOwnerVideoSelectionRuntimeCurrent() const noexcept
+{
+  const auto* runtime = RuntimeBundle();
+  return m_ownerVideoSelectionDeadline && m_renderManager && runtime &&
+         m_ownerVideoSelectionDeadline->manager == m_renderManager &&
+         runtime->IsActive() &&
+         runtime->OwnerInstanceIdentity() == m_ownerVideoSelectionDeadline->runtimeOwner &&
+         runtime->Generation() == m_ownerVideoSelectionDeadline->runtimeGeneration;
+}
+
 OwnerPresentationDeadlines CWinSystemWaylandVulkan::GetOwnerPresentationDeadlines() const noexcept
 {
   auto deadlines = m_ownerPresentationDeadlines;
   deadlines.videoSelection.reset();
   // Keep presentation release independent of an invalidated media frontier.
-  const auto* runtime = RuntimeBundle();
-  if (m_ownerVideoSelectionDeadline && m_renderManager && runtime &&
-      m_ownerVideoSelectionDeadline->manager == m_renderManager &&
-      runtime->IsActive() &&
-      runtime->OwnerInstanceIdentity() == m_ownerVideoSelectionDeadline->runtimeOwner &&
-      runtime->Generation() == m_ownerVideoSelectionDeadline->runtimeGeneration)
-  {
+  if (IsOwnerVideoSelectionRuntimeCurrent())
     deadlines.videoSelection = m_renderManager->GetCurrentEarlyVideoSelectionDeadline(
         m_ownerVideoSelectionDeadline->observation);
-  }
   return deadlines;
+}
+
+bool CWinSystemWaylandVulkan::ProgressOwnerVideoSelection()
+{
+  if (!CheckRuntimeOwnerThread() || IsFrameOpen() ||
+      !IsOwnerVideoSelectionRuntimeCurrent() ||
+      std::chrono::steady_clock::now() < m_ownerVideoSelectionDeadline->observation.deadline)
+    return false;
+
+  // The runtime deadline is consumed once. The registered player independently
+  // revalidates its media frontier under the selection transaction's locks.
+  const auto due = *m_ownerVideoSelectionDeadline;
+  m_ownerVideoSelectionDeadline.reset();
+  return ProgressRegisteredVideoSelection(due.manager, due.observation);
 }
 
 std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() const noexcept

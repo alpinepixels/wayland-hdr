@@ -6856,6 +6856,12 @@ void CVideoPlayer::FrameMove()
   m_renderManager.FrameMove();
 }
 
+bool CVideoPlayer::ProgressOwnerVideoSelection(
+    const CRenderManager* manager, const KODI::VIDEO::VideoSelectionDeadline& observation)
+{
+  return manager == &m_renderManager && m_renderManager.ProgressOwnerVideoSelection(observation);
+}
+
 void CVideoPlayer::Render(bool clear, uint32_t alpha, bool gui)
 {
   m_renderManager.Render(clear, 0, alpha, gui);

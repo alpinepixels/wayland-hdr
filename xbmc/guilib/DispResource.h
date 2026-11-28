@@ -21,6 +21,12 @@ public:
   virtual void OnAppFocusChange(bool focus) {}
 };
 
+class CRenderManager;
+namespace KODI::VIDEO
+{
+struct VideoSelectionDeadline;
+}
+
 // interface used by clients to register into render loop
 // interface only, does not control lifetime of the object
 class IRenderLoop
@@ -29,4 +35,12 @@ public:
   virtual ~IRenderLoop() = default;
 
   virtual void FrameMove() = 0;
+
+  // Only the registered client owning this exact media frontier may evaluate it.
+  // Unsupported clients retain their ordinary FrameMove cadence.
+  virtual bool ProgressOwnerVideoSelection(const CRenderManager*,
+                                           const KODI::VIDEO::VideoSelectionDeadline&)
+  {
+    return false;
+  }
 };

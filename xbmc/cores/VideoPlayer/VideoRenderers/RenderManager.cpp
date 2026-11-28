@@ -6565,12 +6565,18 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrent(
 {
   // This is an owner-local witness. Neither reading it nor rejecting it
   // changes the scheduler, the queue or any presentation permission.
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  return IsEarlyVideoSelectionWindowCurrentLocked(observed);
+}
+
+bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
+    const EarlyVideoSelectionWindow& observed) const
+{
   if (observed.observationGeneration == 0 ||
       observed.observationGeneration != m_earlyVideoSelectionGeneration)
     return false;
 
-  std::unique_lock stateLock(m_statelock);
-  std::unique_lock presentationLock(m_presentlock);
   if (m_renderState != STATE_CONFIGURED || !m_pRenderer || !m_showVideo ||
       !m_acceptingPresentations || m_ownershipInvariantFailed ||
       m_admissionClosurePendingRevocation || m_forceNext || m_clockSync.m_enabled ||
@@ -6602,6 +6608,42 @@ CRenderManager::GetCurrentEarlyVideoSelectionDeadline(
   if (!IsEarlyVideoSelectionWindowCurrent(observed.witness))
     return std::nullopt;
   return observed.deadline;
+}
+
+bool CRenderManager::ProgressOwnerVideoSelection(
+    const KODI::VIDEO::VideoSelectionDeadline& observed)
+{
+  if (std::chrono::steady_clock::now() < observed.deadline)
+    return false;
+
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  if (!IsEarlyVideoSelectionWindowCurrentLocked(observed.witness) ||
+      m_bTriggerUpdateResolution || !m_playerPort)
+    return false;
+
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->IsFrameLatencyAdjustmentRefreshAnchored())
+    return false;
+
+  // Refresh timing policy with the same state-lock scope as FrameMove.
+  // Configuration and resolution changes remain ordinary media obligations.
+  presentationLock.unlock();
+  CheckEnableClockSync();
+  presentationLock.lock();
+  if (m_bTriggerUpdateResolution ||
+      !IsEarlyVideoSelectionWindowCurrentLocked(observed.witness))
+    return false;
+
+  // Consume the exact observation before re-evaluating. The scheduler samples
+  // current media time and applies its existing generation-checked decision.
+  // As in FrameMove, keep the presentation lock, not the state lock, across
+  // the selection transaction. Flip and all other media duties remain separate.
+  ++m_earlyVideoSelectionGeneration;
+  m_earlyVideoSelection.reset();
+  stateLock.unlock();
+  PrepareNextRender();
+  return true;
 }
 
 bool CRenderManager::IsConfigured() const
@@ -6638,6 +6680,46 @@ bool CRenderManager::IsPresenting()
     return true;
   else
     return false;
+}
+
+void CRenderManager::ServiceFrameMoveSelectionLocked()
+{
+  // An independent selection can leave the last queued frame in PRESENT_FLIP.
+  // Do not erase that committed selection before consuming its flip.
+  if (m_queued.empty() && m_presentstep != PRESENT_FLIP)
+  {
+    m_presentstep = PRESENT_IDLE;
+  }
+  else
+  {
+    m_presentTimer.Set(1000ms);
+  }
+
+  if (m_presentstep == PRESENT_READY)
+  {
+    PrepareNextRender();
+  }
+
+  if (m_presentstep == PRESENT_FLIP)
+  {
+    const PresentationFrame flipFrame = GetCurrentPresentation();
+
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER,
+        KODI::UTILS::FlightEvent::SELECT, 1, 0,
+        {flipFrame.identity.epoch, flipFrame.identity.sequence,
+         flipFrame.identity.timelineGeneration,
+         static_cast<uint64_t>(flipFrame.handle.index),
+         flipFrame.handle.generation, 0, 0, 0});
+
+    CLog::LogF(LOGDEBUG,
+               "VIDEOPRESENT flip-consumed frame={} past={} queued={} retiring={} free={}",
+               flipFrame.ToString(), m_past.ToString(), m_queued.size(),
+               CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
+
+    m_presentstep = PRESENT_FRAME;
+    m_presentevent.notifyAll();
+  }
 }
 
 void CRenderManager::FrameMove()
@@ -6738,40 +6820,7 @@ void CRenderManager::FrameMove()
     ++m_retirementReaperHeartbeatSequence;
     m_lastRetirementReaperHeartbeat = reaperNow;
 
-    if (m_queued.empty())
-    {
-      m_presentstep = PRESENT_IDLE;
-    }
-    else
-    {
-      m_presentTimer.Set(1000ms);
-    }
-
-    if (m_presentstep == PRESENT_READY)
-    {
-      PrepareNextRender();
-    }
-
-    if (m_presentstep == PRESENT_FLIP)
-    {
-      const PresentationFrame flipFrame = GetCurrentPresentation();
-
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::RENDER_MANAGER,
-          KODI::UTILS::FlightEvent::SELECT, 1, 0,
-          {flipFrame.identity.epoch, flipFrame.identity.sequence,
-           flipFrame.identity.timelineGeneration,
-           static_cast<uint64_t>(flipFrame.handle.index),
-           flipFrame.handle.generation, 0, 0, 0});
-
-      CLog::LogF(LOGDEBUG,
-                 "VIDEOPRESENT flip-consumed frame={} past={} queued={} retiring={} free={}",
-                 flipFrame.ToString(), m_past.ToString(), m_queued.size(),
-                 CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
-
-      m_presentstep = PRESENT_FRAME;
-      m_presentevent.notifyAll();
-    }
+    ServiceFrameMoveSelectionLocked();
 
     if (m_presentstep == PRESENT_IDLE && m_past.index >= 0 &&
         !UsesQualifiedPresentationDrawContract(m_pRenderer))

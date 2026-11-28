@@ -424,3 +424,33 @@ TEST(TestApplicationPresentationPolicy, NonRenderingOwnerRetainsCadenceButHonour
   EXPECT_EQ(RemainingOwnerDeadlineNs(NonRenderingOwnerDeadline(start, start + 4ms),
                                      start + 4ms), 0u);
 }
+
+
+TEST(TestApplicationPresentationPolicy, DueOwnerSelectionDoesNotConsumeCompetingObligations)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
+  OwnerPresentationReadiness ready;
+  ready.steadyStateIdle = true;
+  ready.earlyVideoSelection = true;
+  const auto pass = DescribeOwnerRenderPass(ready, true);
+  const auto app = now + 5ms;
+  const auto gui = now + 10ms;
+  OwnerPresentationDeadlines deadlines{now, std::nullopt};
+  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
+  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now + 1ms, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now - 1ms, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 8, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, true));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, now, now, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, std::nullopt, now, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, now, gui, now, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection({}, deadlines, app, gui, now, 7, 7, false));
+  deadlines.presentationRelease = now;
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
+  deadlines.presentationRelease = now + 1ms;
+  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
+  deadlines.videoSelection.reset();
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
+}

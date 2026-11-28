@@ -237,6 +237,10 @@ public:
   //! and lifecycle remain independently authoritative.
   [[nodiscard]] virtual bool ProgressOwnerExecutionCompletion() noexcept { return false; }
 
+  //! Evaluate a due, still-current media selection using its existing scheduler.
+  //! No flip, rendering, retirement or native presentation permission is granted.
+  [[nodiscard]] virtual bool ProgressOwnerVideoSelection() { return false; }
+
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
   //! bound expires. Use only after a pass qualified an output wait: every step that
   //! publishes the next output ends in GPU completion, which no thread reports to the
@@ -983,6 +987,10 @@ protected:
   bool m_bBlankOtherDisplay = false;
   float m_fRefreshRate = 0.0f;
   std::unique_ptr<KODI::WINDOWING::COSScreenSaverManager> m_screenSaverManager;
+  // Keep the registered player's lifetime protected by the existing registry
+  // lock. The manager pointer is an identity, not a borrowed execution target.
+  bool ProgressRegisteredVideoSelection(const CRenderManager* manager,
+                                        const KODI::VIDEO::VideoSelectionDeadline& observation);
   CCriticalSection m_renderLoopSection;
   std::vector<IRenderLoop*> m_renderLoopClients;
 

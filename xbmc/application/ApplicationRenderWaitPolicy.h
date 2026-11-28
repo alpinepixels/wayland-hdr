@@ -130,6 +130,26 @@ inline bool OwnerMaintenanceDue(std::optional<std::chrono::steady_clock::time_po
   return deadline && now >= *deadline;
 }
 
+//! A due selection may be evaluated separately only within the existing
+//! settled-fullscreen scope and before any competing owner obligation is due.
+inline bool CanDispatchOwnerVideoSelection(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& deadlines,
+    std::optional<std::chrono::steady_clock::time_point> applicationMaintenance,
+    std::optional<std::chrono::steady_clock::time_point> guiMaintenance,
+    std::chrono::steady_clock::time_point now,
+    uint64_t observedGeneration,
+    uint64_t currentGeneration,
+    bool closed) noexcept
+{
+  return pass.idleAwaitingVideoSelection && !pass.frameCallbackPending &&
+         !closed && observedGeneration == currentGeneration &&
+         deadlines.videoSelection && now >= *deadlines.videoSelection &&
+         !OwnerMaintenanceDue(deadlines.presentationRelease, now) &&
+         !OwnerMaintenanceDue(applicationMaintenance, now) &&
+         guiMaintenance && now < *guiMaintenance;
+}
+
 //! Retain the legacy cadence for unnotified non-rendering input sources, but never
 //! defer application maintenance past its own deadline. Notifications may end this wait.
 inline std::chrono::steady_clock::time_point NonRenderingOwnerDeadline(

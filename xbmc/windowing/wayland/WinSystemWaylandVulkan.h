@@ -166,6 +166,7 @@ public:
   }
   void ArmOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
+  [[nodiscard]] bool ProgressOwnerVideoSelection() override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds,
       IdlePresentProgressObservation* observation = nullptr,
@@ -660,6 +661,7 @@ private:
     KODI::VIDEO::VideoSelectionDeadline observation;
   };
   std::optional<OwnerVideoSelectionDeadline> m_ownerVideoSelectionDeadline;
+  [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};
   KODI::RENDERING::VULKAN::VulkanExactCompletionWakeState m_idleExactCompletionWake;
   //! Whether the owner's latest pass is waiting for presentation feedback before it may submit

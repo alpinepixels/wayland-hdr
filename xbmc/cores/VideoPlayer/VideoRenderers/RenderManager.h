@@ -407,6 +407,9 @@ public:
       const EarlyVideoSelectionWindow& observed) const;
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
   GetCurrentEarlyVideoSelectionDeadline(const KODI::VIDEO::VideoSelectionDeadline& observed) const;
+  // Selection only, on the registered application owner. A successful call
+  // means the scheduler evaluated the exact due frontier, not that it selected.
+  [[nodiscard]] bool ProgressOwnerVideoSelection(const KODI::VIDEO::VideoSelectionDeadline& observed);
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>
@@ -830,6 +833,9 @@ protected:
   [[nodiscard]] bool ValidatePresentationTargetUse(
       const RendererPresentationAuthorization& authorization) const;
 
+  [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrentLocked(
+      const EarlyVideoSelectionWindow& observed) const;
+  void ServiceFrameMoveSelectionLocked();
   void PrepareNextRender();
   std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> BuildPresentationSchedulerSnapshot(
       const DVDClockTimingSnapshot& clock,

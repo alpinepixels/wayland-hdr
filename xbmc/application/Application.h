@@ -295,6 +295,10 @@ private:
 
   using RenderPassOpportunity = KODI::APPLICATION::OwnerRenderPassOpportunity;
   [[nodiscard]] RenderPassOpportunity RenderFrame();
+  void DispatchOwnerVideoSelection(
+      const RenderPassOpportunity& pass,
+      uint64_t wakeGeneration,
+      std::optional<std::chrono::steady_clock::time_point> ownerMaintenanceDeadline);
 
   //! Idle-wait counters reported by the owner loop's periodic summary.
   struct RenderPassIdleCounters

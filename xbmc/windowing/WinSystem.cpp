@@ -468,6 +468,21 @@ void CWinSystemBase::DriveRenderLoop()
   }
 }
 
+bool CWinSystemBase::ProgressRegisteredVideoSelection(
+    const CRenderManager* manager,
+    const KODI::VIDEO::VideoSelectionDeadline& observation)
+{
+  if (!manager)
+    return false;
+  std::unique_lock lock(m_renderLoopSection);
+  for (auto* client : m_renderLoopClients)
+  {
+    if (client->ProgressOwnerVideoSelection(manager, observation))
+      return true;
+  }
+  return false;
+}
+
 CGraphicContext& CWinSystemBase::GetGfxContext() const
 {
   return *m_gfxContext;

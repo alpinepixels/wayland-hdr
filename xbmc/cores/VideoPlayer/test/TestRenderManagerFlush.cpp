@@ -88,6 +88,12 @@ class CRecordingOutputCommandWinSystem final : public CWinSystemBase
 public:
   CRenderSystemBase* GetRenderSystem() override { return renderSystem; }
   const std::string GetName() override { return windowSystemName; }
+  bool IsFrameLatencyAdjustmentRefreshAnchored() const override { return selectionAnchored; }
+  float GetDisplayLatency() override
+  {
+    return selectionAnchored ? 0.0f : CWinSystemBase::GetDisplayLatency();
+  }
+  bool selectionAnchored{false};
   bool CreateNewWindow(const std::string&, bool, RESOLUTION_INFO&) override { return true; }
   bool ResizeWindow(int, int, int, int) override { return true; }
   bool SetFullScreen(bool, RESOLUTION_INFO&, bool) override { return true; }
@@ -2797,6 +2803,12 @@ public:
         snapshot, &proposal, snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency()));
   }
 
+  static void ServiceFrameMoveSelection(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.ServiceFrameMoveSelectionLocked();
+  }
+
   static uint64_t SchedulerEvaluationCount(const CRenderManager& manager)
   {
     return manager.m_schedulerEvaluationCount;
@@ -3426,6 +3438,16 @@ public:
   static int PresentReadyStep()
   {
     return static_cast<int>(CRenderManager::PRESENT_READY);
+  }
+
+  static int PresentFlipStep()
+  {
+    return static_cast<int>(CRenderManager::PRESENT_FLIP);
+  }
+
+  static int PresentFrameStep()
+  {
+    return static_cast<int>(CRenderManager::PRESENT_FRAME);
   }
 
   static void SetNoRetirementReason(CRenderManager& manager, int index)
@@ -18355,6 +18377,12 @@ TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAn
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
   const KODI::VIDEO::VideoSelectionDeadline obligation{*observation, deadline};
   EXPECT_EQ(manager.GetCurrentEarlyVideoSelectionDeadline(obligation), deadline);
+  const auto evaluations = CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager);
+  const KODI::VIDEO::VideoSelectionDeadline notDue{
+      *observation, std::chrono::steady_clock::time_point::max()};
+  EXPECT_FALSE(manager.ProgressOwnerVideoSelection(notDue));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), evaluations);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
   auto wrongSource = *observation;
@@ -18368,6 +18396,10 @@ TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAn
             CTestRenderManagerFlushAccess::NoAction());
   EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
   EXPECT_FALSE(manager.GetCurrentEarlyVideoSelectionDeadline(obligation));
+  const KODI::VIDEO::VideoSelectionDeadline stale{
+      *observation, std::chrono::steady_clock::time_point::min()};
+  EXPECT_FALSE(manager.ProgressOwnerVideoSelection(stale));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), evaluations + 1);
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(next.identity));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
 
@@ -18381,7 +18413,79 @@ TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAn
   clock.SetTimelineGeneration(2);
   EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*latest));
   EXPECT_FALSE(manager.GetCurrentEarlyVideoSelectionDeadline(successor));
+  const KODI::VIDEO::VideoSelectionDeadline wrongTimeline{
+      *latest, std::chrono::steady_clock::time_point::min()};
+  EXPECT_FALSE(manager.ProgressOwnerVideoSelection(wrongTimeline));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), evaluations + 2);
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
+}
+
+TEST(TestRenderManagerSchedulerBoundary, DueOwnerSelectionEvaluatesOnceWithoutFrameMove)
+{
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.selectionAnchored = true;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                    RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset()
+    {
+      static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+    }
+  } rendererReset{manager};
+  using Access = CTestRenderManagerFlushAccess;
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  const double now = clock.GetTimingSnapshot().mediaTime;
+  const auto current = Access::MakeFrame(1, 201, now - 10'000.0);
+  const auto next = Access::MakeFrame(2, 202, now + 100'000'000.0);
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, next);
+  const auto snapshot = Access::SchedulerSnapshot(manager, 6944.0);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(KODI::VIDEO::EvaluatePresentation(*snapshot).reason,
+            KODI::VIDEO::PresentationDecisionReason::EARLY);
+  ASSERT_EQ(Access::ObserveEarlySelection(manager, *snapshot), Access::NoAction());
+  const auto observation = manager.ConsumeEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  const KODI::VIDEO::VideoSelectionDeadline due{
+      *observation, std::chrono::steady_clock::time_point::min()};
+  const auto evaluations = Access::SchedulerEvaluationCount(manager);
+  ASSERT_TRUE(manager.ProgressOwnerVideoSelection(due));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+  EXPECT_FALSE(manager.ProgressOwnerVideoSelection(due));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+  EXPECT_TRUE(Access::IsQueued(manager, next.handle));
+  EXPECT_EQ(Access::PresentStep(manager), Access::PresentReadyStep());
+}
+
+TEST(TestRenderManagerSchedulerBoundary, IndependentlySelectedLastFrameRetainsItsFlip)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+  const auto frame = Access::MakeFrame(1, 211);
+  Access::SetQueued(manager, frame);
+  const auto snapshot = Access::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(Access::EvaluateAndApplySchedulerSnapshot(manager, *snapshot), Access::Applied());
+  ASSERT_EQ(Access::QueuedCount(manager), 0U);
+  ASSERT_EQ(Access::PresentStep(manager), Access::PresentFlipStep());
+  const auto evaluations = Access::SchedulerEvaluationCount(manager);
+
+  Access::ServiceFrameMoveSelection(manager);
+  EXPECT_EQ(Access::PresentStep(manager), Access::PresentFrameStep());
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations);
+  EXPECT_TRUE(Access::Current(manager, frame.handle));
 }
 
 TEST(TestRenderManagerSchedulerBoundary, StructuredDiagnosticIsCompleteAndReadOnly)
