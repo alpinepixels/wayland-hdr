@@ -44,6 +44,31 @@ inline bool CanDeferFullscreenGuiTraversal(
   return eligible && deadline && now < *deadline && processedGuiWork == currentGuiWork;
 }
 
+//! A deferred traversal is not itself a certificate for extended presentation
+//! waiting. Distinguish stale processing authority from a denied wait extension.
+enum class DeferredGuiWaitAction
+{
+  REPROCESS,
+  CONSERVATIVE,
+  EXTENDED,
+};
+
+inline DeferredGuiWaitAction ClassifyDeferredGuiWait(
+    const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& deadline,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
+    bool processingEligible,
+    bool extendedWaitEligible,
+    uint64_t processedGuiWork,
+    uint64_t currentGuiWork)
+{
+  if (!CanDeferFullscreenGuiTraversal(deadline, now, processingEligible, processedGuiWork,
+                                     currentGuiWork))
+    return DeferredGuiWaitAction::REPROCESS;
+
+  return extendedWaitEligible ? DeferredGuiWaitAction::EXTENDED
+                              : DeferredGuiWaitAction::CONSERVATIVE;
+}
+
 //! A qualified, stable built-in Process Info dialog can share the already
 //! certified video-selection wait. Other dialogs and recent ordinary GUI
 //! activity keep the historical path. The caller must independently verify

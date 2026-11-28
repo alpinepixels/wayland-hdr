@@ -1861,15 +1861,21 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       const bool guiContextEligible = KODI::APPLICATION::EarlyVideoSelectionGuiEligible(
           guiActive, visibleModal, processInfoActive, processInfoContext);
       const bool baseEligible = (ownerObservation || ownerMaintenanceDeadline) &&
-          guiContextEligible && skin && skin->ID() == "skin.estuary" &&
+          skin && skin->ID() == "skin.estuary" &&
           m_lastProcessedActiveWindow == WINDOW_FULLSCREEN_VIDEO &&
           windowManager.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
-          !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingGuiPublication() &&
-          !osdActive &&
+          !windowManager.HasUnrenderedGuiChanges() && !osdActive &&
           appPlayer->IsPlayingVideo() && !appPlayer->IsPausedPlayback() && !appPlayer->IsInMenu() &&
           !m_pInertialScrollingHandler->IsScrolling() &&
           !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0 &&
           !(eventServer && eventServer->Running() && eventServer->HasPendingInput());
+      // A stale processing witness must not be reused on the next owner pass.
+      // Do not discard a different witness established by intervening work.
+      const auto discardDeferredWitness = [this, &ownerMaintenanceDeadline]()
+      {
+        if (ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline)
+          m_fullscreenGuiProcessDeadline.reset();
+      };
       // Reject invalid deferred witnesses before inspecting player publication state.
       if (ownerMaintenanceDeadline &&
           (!baseEligible || ownerObservation ||
@@ -1879,7 +1885,10 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                ownerMaintenanceDeadline, std::chrono::steady_clock::now(), true,
                m_fullscreenGuiWorkGeneration, appWakePort->WorkAvailable().SnapshotGuiWork()) ||
            !GetComponent<CApplicationPowerHandling>()->GetRenderGUI()))
+      {
+        discardDeferredWitness();
         return;
+      }
 
       // Processing authority alone does not certify presentation waiting.
       // Observe exact subtitle publication after rendering, never carry it
@@ -1888,20 +1897,36 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       const bool needsProcessingQualification = ownerMaintenanceDeadline || subtitleVisible;
       // A current processing qualification requiring Process Info also proves
       // its stable dialog lifecycle. Do not walk the same dialogs twice.
-      const bool eligible = baseEligible &&
+      const bool processingEligible = baseEligible &&
+          (ownerMaintenanceDeadline || guiContextEligible) &&
           (needsProcessingQualification
-               ? (CanMaintainFullscreenGuiProcessing(*appPlayer, processInfoActive) &&
-                  (!subtitleVisible || appPlayer->CanSkipPlayerGuiPassForRetainedVideo()))
+               ? CanMaintainFullscreenGuiProcessing(*appPlayer, processInfoActive)
                : (!processInfoActive || windowManager.HasStableVideoOsd()));
+      // Publication demand can deny an extension without invalidating the
+      // independently qualified control traversal.
+      const bool eligible = processingEligible && guiContextEligible &&
+          !windowManager.HasPendingGuiPublication() &&
+          (!subtitleVisible || appPlayer->CanSkipPlayerGuiPassForRetainedVideo());
       const auto now = std::chrono::steady_clock::now();
-      // Revalidate the exact non-sliding deadline and GUI work generation
-      // after the current publication observation.
-      if (ownerMaintenanceDeadline &&
-          (!eligible || !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
-                            ownerMaintenanceDeadline, now, eligible,
-                            m_fullscreenGuiWorkGeneration,
-                            appWakePort->WorkAvailable().SnapshotGuiWork())))
-        return;
+      // Revalidate after the current publication observation. A rejected
+      // extension (e.g. recent GUI rendering) is not new control work.
+      using KODI::APPLICATION::DeferredGuiWaitAction;
+      auto deferredWait = DeferredGuiWaitAction::EXTENDED;
+      if (ownerMaintenanceDeadline)
+      {
+        deferredWait = KODI::APPLICATION::ClassifyDeferredGuiWait(
+            ownerMaintenanceDeadline, now,
+            processingEligible && ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline &&
+                m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
+                GetComponent<CApplicationPowerHandling>()->GetRenderGUI(),
+            eligible, m_fullscreenGuiWorkGeneration,
+            appWakePort->WorkAvailable().SnapshotGuiWork());
+        if (deferredWait == DeferredGuiWaitAction::REPROCESS)
+        {
+          discardDeferredWitness();
+          return;
+        }
+      }
 
       if (pass.postPresentationCallback)
       {
@@ -1919,10 +1944,18 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           return;
       }
       else
+      {
+        // The backend certified a selection delay. If only the extension was
+        // denied, use the historical short, interruptible wait instead of
+        // repeatedly running the owner with the same deferred traversal.
+        const float selectionPollBoundMs = deferredWait == DeferredGuiWaitAction::CONSERVATIVE
+                                               ? std::min(feedbackBoundMs, IDLE_FEEDBACK_BOUND_MS)
+                                               : feedbackBoundMs;
         videoSelectionBoundMs = KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs(
-            feedbackBoundMs, CServiceBroker::GetWinSystem()->IdleVideoSelectionDelayNs(),
+            selectionPollBoundMs, CServiceBroker::GetWinSystem()->IdleVideoSelectionDelayNs(),
             eligible, ownerObservation, std::chrono::steady_clock::now(),
             ownerMaintenanceDeadline);
+      }
     }
     float remainingMs =
         frameCallbackPending

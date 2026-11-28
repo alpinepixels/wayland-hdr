@@ -157,3 +157,45 @@ TEST(TestFullscreenGuiMaintenance, EarlierGuiDeadlineStillBoundsPresentationWait
                                      std::nullopt, now + 6ms, deadline),
       0.0f);
 }
+
+TEST(TestFullscreenGuiMaintenance, DeferredWaitDistinguishesExtensionDenialFromNewWork)
+{
+  using KODI::APPLICATION::ClassifyDeferredGuiWait;
+  using KODI::APPLICATION::DeferredGuiWaitAction;
+  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
+  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  const auto deadline = FullscreenGuiMaintenanceDeadline({}, now);
+  ASSERT_TRUE(deadline);
+
+  EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now, true, true, 4, 4),
+            DeferredGuiWaitAction::EXTENDED);
+  EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now, true, false, 4, 4),
+            DeferredGuiWaitAction::CONSERVATIVE);
+  // A denied extension may use a short selection wait, but must not grant
+  // post-presentation callback waiting or overrun either deadline.
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 20'000'000, false, std::nullopt,
+                                                now, deadline),
+                  1.0f);
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 500'000, false, std::nullopt,
+                                                now, deadline),
+                  0.5f);
+  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 20'000'000, false, std::nullopt,
+                                                now + 31ms + 500us, deadline),
+                  0.5f);
+  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, false, std::nullopt,
+                                                       now, deadline),
+                  0.0f);
+
+  for (const bool extended : {false, true})
+  {
+    EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now, false, extended, 4, 4),
+              DeferredGuiWaitAction::REPROCESS);
+    EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now, true, extended, 4, 5),
+              DeferredGuiWaitAction::REPROCESS);
+    EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now + 32ms, true, extended, 4, 4),
+              DeferredGuiWaitAction::REPROCESS);
+    EXPECT_EQ(ClassifyDeferredGuiWait(std::nullopt, now, true, extended, 4, 4),
+              DeferredGuiWaitAction::REPROCESS);
+  }
+}
