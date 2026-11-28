@@ -1633,6 +1633,13 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
     int GetBufferAge() override { return 0; }
   };
 
+  class CActiveInfoDialog : public CGUIDialog
+  {
+  public:
+    CActiveInfoDialog() : CGUIDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO, "") {}
+    void SetRunning(bool running) { m_active = running; }
+  };
+
   CZeroAgeWinSystem winSystem;
   CScopedWinSystemRegistration winRegistration(winSystem);
   CScopedGUIRegistration guiRegistration;
@@ -1644,6 +1651,8 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
   ASSERT_TRUE(manager.Add(fullscreen));
   ASSERT_TRUE(manager.Add(osd));
+  auto* info = new CActiveInfoDialog();
+  ASSERT_TRUE(manager.Add(info));
   manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
 
@@ -1669,6 +1678,36 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  settle();
+
+  // Opening Process Info does not grant immediate maintenance authority.
+  info->SetRunning(true);
+  manager.RegisterDialog(info);
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+
+  // A processed and clean built-in information dialog may share maintenance.
+  settle();
+
+  // New dialog work must invalidate that authority.
+  info->SetInvalid();
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  settle();
+
+  // The ordinary interactive OSD remains outside this contract.
+  osd->SetRunning(true);
+  manager.RegisterDialog(osd);
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  osd->SetRunning(false);
+  manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
+  settle();
+
+  // Closing the information dialog retains the independent invalidation.
+  info->SetRunning(false);
+  manager.RemoveDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  settle();
+
+  manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
   settle();
 
   // A registry change invalidates the processing snapshot independently of

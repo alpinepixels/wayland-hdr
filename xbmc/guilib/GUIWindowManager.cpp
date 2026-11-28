@@ -1642,14 +1642,35 @@ bool CGUIWindowManager::CanDeferFullscreenVideoProcessing() const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || IsNested() || m_waitingForWindowClose ||
-      !m_pendingWindowTransitions.empty() || !m_activeDialogs.empty() ||
+      !m_pendingWindowTransitions.empty() ||
       !m_processWindowSnapshot || CGUIControlProfiler::IsRunning() ||
       m_unrenderedGuiChanges.load(std::memory_order_acquire) || HasDirtyRegions())
     return false;
 
   const auto* fullscreen = GetWindow(WINDOW_FULLSCREEN_VIDEO);
-  return fullscreen && !fullscreen->IsCustom() && fullscreen->HasProcessed() &&
-         !fullscreen->IsControlDirty() && fullscreen->CanRetainGuiOnlyControl();
+  if (!fullscreen || fullscreen->IsCustom() || !fullscreen->HasProcessed() ||
+      fullscreen->IsControlDirty() || !fullscreen->CanRetainGuiOnlyControl())
+    return false;
+
+  if (m_activeDialogs.empty())
+    return true;
+
+  // Only the built-in Process Info dialog and its qualified companions may
+  // share bounded fullscreen maintenance. Ordinary OSD navigation remains eager.
+  if (!HasStableVideoOsd())
+    return false;
+
+  bool foundProcessInfo = false;
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (!dialog->IsDialogRunning() || dialog->GetID() == WINDOW_DIALOG_VIDEO_OSD ||
+        dialog->IsControlDirty() || !dialog->CanRetainGuiOnlyControl())
+      return false;
+
+    foundProcessInfo |= dialog->GetID() == WINDOW_DIALOG_PLAYER_PROCESS_INFO;
+  }
+
+  return foundProcessInfo;
 }
 
 bool CGUIWindowManager::CanDeferRenderDepth(const CGUIWindow* window) const
