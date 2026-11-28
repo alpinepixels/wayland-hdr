@@ -668,6 +668,21 @@ std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObservePendingSdrFrame
   return composition->timelineValue <= output->timelineValue ? composition : output;
 }
 
+std::optional<VulkanGpuCompletionDependency>
+VulkanRuntimeBundle::ObservePendingSdrFrameCompletionDependency() const noexcept
+{
+  const auto token = ObservePendingSdrFrameCompletion();
+  if (!token)
+    return std::nullopt;
+  const auto& composition = m_native.composition->Executor().CompletionDependency();
+  const auto& output = m_native.output->Executor().CompletionDependency();
+  if (composition.IsValid() && composition.Token() == *token)
+    return composition;
+  if (output.IsValid() && output.Token() == *token)
+    return output;
+  return std::nullopt;
+}
+
 std::optional<VulkanRuntimeFrameCoordinatorStatus>
 VulkanRuntimeBundle::ReconcileCompletedSdrVideoForOwnerWait(
     const VulkanCompletionToken& completion,

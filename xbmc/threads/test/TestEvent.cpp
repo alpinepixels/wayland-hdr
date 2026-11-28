@@ -1301,3 +1301,21 @@ TEST(TestApplicationQueuedWorkWake, ToastDelayUsesElapsedMonotonicTime)
   EXPECT_FALSE(toast.IsDelayElapsed(start + 9s, 1000));
   EXPECT_TRUE(toast.IsDelayElapsed(start + 9s + 1ms, 1000));
 }
+
+TEST(TestApplicationWakeSignal, GpuCompletionDoesNotInvalidateGuiOrHideInput)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  constexpr auto gpu = CApplicationWakeSignal::ReasonBit(Reason::GPU_COMPLETION);
+  const auto initial = signal.Snapshot();
+  signal.Notify(Reason::GPU_COMPLETION, 42);
+  EXPECT_EQ(signal.SnapshotGuiWork(), initial);
+  EXPECT_EQ(signal.SnapshotFor(~gpu), initial);
+  EXPECT_TRUE(signal.WaitForReasonsUntil(initial, gpu, std::chrono::steady_clock::now()).notified);
+  EXPECT_FALSE(signal.WaitForReasonsUntil(initial, ~gpu, std::chrono::steady_clock::now()).notified);
+  signal.Notify(Reason::APP_INPUT);
+  signal.Notify(Reason::GPU_COMPLETION, 43);
+  EXPECT_EQ(signal.SnapshotFor(~gpu), initial + 2);
+  EXPECT_EQ(signal.SnapshotGuiWork(), initial + 2);
+  EXPECT_TRUE(signal.WaitForReasonsUntil(initial, ~gpu, std::chrono::steady_clock::now()).notified);
+}

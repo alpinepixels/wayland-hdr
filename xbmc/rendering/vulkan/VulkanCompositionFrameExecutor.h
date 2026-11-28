@@ -229,6 +229,10 @@ public:
   {
     return HasPendingCompletionToken() ? std::optional{m_token} : std::nullopt;
   }
+  [[nodiscard]] const VulkanGpuCompletionDependency& CompletionDependency() const noexcept
+  {
+    return m_completionDependency;
+  }
   [[nodiscard]] uint64_t PendingCompletionValue() const noexcept
   {
     return HasPendingCompletionToken() ? m_token.timelineValue : 0;

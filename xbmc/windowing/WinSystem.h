@@ -135,6 +135,8 @@ enum class IdlePresentProgressWait
   PROGRESSED,
   //! The bound expired with no GPU progress.
   TIMED_OUT,
+  //! Unrelated owner work interrupted the exact completion wait.
+  INTERRUPTED,
 };
 
 //! Exact runtime/timeline witness for an existing idle GPU progress wait.
@@ -214,7 +216,8 @@ public:
   //! application port. This grants no rendering permission.
   [[nodiscard]] virtual IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t /*boundNanoseconds*/,
-      IdlePresentProgressObservation* /*observation*/ = nullptr) noexcept
+      IdlePresentProgressObservation* /*observation*/ = nullptr,
+      uint64_t /*observedWorkGeneration*/ = 0) noexcept
   {
     return IdlePresentProgressWait::UNAVAILABLE;
   }

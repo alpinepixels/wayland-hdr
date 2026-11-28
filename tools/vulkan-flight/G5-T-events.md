@@ -115,3 +115,5 @@ behind an existing successor with matching ticket lineage. The notification adva
 normal generation and is never discarded. Only a qualified presentation-release wait may
 defer returning for this reason; bit 6 of reason 75 records that policy. A timeout can therefore
 report a changed generation with notified=false. Other reasons still interrupt the wait.
+
+Wake notification reason 12 (`GPU_COMPLETION`) identifies an exact timeline observer notification. It is not GUI invalidation or presentation evidence. Application output wait result 3 (`INTERRUPTED`) identifies unrelated owner work interrupting an exact completion wait.

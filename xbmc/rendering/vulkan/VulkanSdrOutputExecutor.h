@@ -97,6 +97,10 @@ public:
     return m_completed ? m_completed->view.handle : VulkanOutputTargetHandle{};
   }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
+  [[nodiscard]] const VulkanGpuCompletionDependency& CompletionDependency() const noexcept
+  {
+    return m_completionDependency;
+  }
 
 private:
   void ReleasePreIssue() noexcept;

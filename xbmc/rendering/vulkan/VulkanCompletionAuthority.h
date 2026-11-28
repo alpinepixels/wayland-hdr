@@ -3,7 +3,11 @@
 #include "rendering/GraphicsExecutionContext.h"
 #include "rendering/vulkan/VulkanQueueAuthority.h"
 
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <optional>
 
 #include <vulkan/vulkan.h>
@@ -117,6 +121,53 @@ struct VulkanCompletionApi
   PFN_vkQueueSubmit queueSubmit{vkQueueSubmit};
   PFN_vkGetSemaphoreCounterValue getSemaphoreCounterValue{vkGetSemaphoreCounterValue};
   PFN_vkWaitSemaphores waitSemaphores{vkWaitSemaphores};
+};
+
+//! Notification transport only. The owner supplies a token from an accepted
+//! transaction; the observer never grants execution or retirement authority.
+//! One instance per foundation timeline. Stop must succeed before destruction.
+class VulkanCompletionObserver final
+{
+public:
+  using Notify = std::function<void(const VulkanCompletionToken&)>;
+  struct Api
+  {
+    PFN_vkCreateSemaphore create{vkCreateSemaphore};
+    PFN_vkDestroySemaphore destroy{vkDestroySemaphore};
+    PFN_vkWaitSemaphores wait{vkWaitSemaphores};
+    PFN_vkGetSemaphoreCounterValue counter{vkGetSemaphoreCounterValue};
+    PFN_vkSignalSemaphore signal{vkSignalSemaphore};
+  };
+
+  VulkanCompletionObserver(VkDevice device, Api api) : m_device(device), m_api(api) {}
+  ~VulkanCompletionObserver();
+  VulkanCompletionObserver(const VulkanCompletionObserver&) = delete;
+  VulkanCompletionObserver& operator=(const VulkanCompletionObserver&) = delete;
+  [[nodiscard]] bool Start() noexcept;
+  [[nodiscard]] bool Register(const VulkanCompletionToken& token, Notify notify) noexcept;
+  [[nodiscard]] bool Cancel() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletionPollStatus> Result(
+      const VulkanCompletionToken& token) const noexcept;
+  //! False means native wait references may remain. Retain this object and device.
+  [[nodiscard]] bool Stop(bool executionDrained = false) noexcept;
+
+private:
+  [[nodiscard]] bool InterruptLocked() noexcept;
+  void Run() noexcept;
+  VkDevice m_device{};
+  Api m_api;
+  VkSemaphore m_control{};
+  mutable std::mutex m_mutex;
+  std::condition_variable m_changed;
+  std::thread m_thread;
+  std::optional<VulkanCompletionToken> m_requested;
+  std::optional<VulkanCompletionPollStatus> m_result;
+  Notify m_notify;
+  uint64_t m_controlValue{};
+  uint64_t m_revision{};
+  bool m_waiting{};
+  bool m_stopping{};
+  bool m_failed{};
 };
 
 class VulkanCompletionAuthority

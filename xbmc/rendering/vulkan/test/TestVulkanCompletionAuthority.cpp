@@ -1,6 +1,7 @@
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
 #include "rendering/vulkan/VulkanDeferredRetirement.h"
 
+#include <chrono>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -803,4 +804,233 @@ TEST_F(VulkanCompletionAuthorityTest, NoSurfaceSwapchainPresentation)
   auto completion = Make();
   EXPECT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
   EXPECT_EQ(state.submitCalls, 0);
+}
+
+namespace
+{
+// Event-injected fake: no sleeps, no periodic polling. The test timeout is a
+// watchdog only; it never confers completion or ownership.
+struct ObserverTransport
+{
+  const VkSemaphore control = reinterpret_cast<VkSemaphore>(0x61);
+  std::mutex mutex;
+  std::condition_variable changed;
+  uint64_t execution{};
+  uint64_t controlValue{};
+  unsigned waits{};
+  unsigned destroys{};
+  bool lost{};
+  bool failSignal{};
+  bool failQuery{};
+  bool validWait{true};
+  std::vector<VulkanCompletionToken> notifications;
+
+  bool AwaitWaits(unsigned count)
+  {
+    std::unique_lock lock(mutex);
+    return changed.wait_for(lock, std::chrono::seconds(5), [&] { return waits >= count; });
+  }
+  bool AwaitNotifications(unsigned count)
+  {
+    std::unique_lock lock(mutex);
+    return changed.wait_for(lock, std::chrono::seconds(5), [&] { return notifications.size() >= count; });
+  }
+  void Complete(uint64_t value)
+  {
+    std::lock_guard lock(mutex);
+    execution = value;
+    changed.notify_all();
+  }
+  void LoseDevice()
+  {
+    std::lock_guard lock(mutex);
+    lost = true;
+    changed.notify_all();
+  }
+};
+ObserverTransport* g_observerTransport{};
+
+VKAPI_ATTR VkResult VKAPI_CALL ObserverCreate(VkDevice, const VkSemaphoreCreateInfo*,
+                                             const VkAllocationCallbacks*, VkSemaphore* semaphore)
+{
+  *semaphore = g_observerTransport->control;
+  return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL ObserverDestroy(VkDevice, VkSemaphore, const VkAllocationCallbacks*)
+{
+  auto& state = *g_observerTransport;
+  std::lock_guard lock(state.mutex);
+  ++state.destroys;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ObserverWait(VkDevice, const VkSemaphoreWaitInfo* info, uint64_t timeout)
+{
+  auto& state = *g_observerTransport;
+  std::unique_lock lock(state.mutex);
+  ++state.waits;
+  state.validWait &= info->flags == VK_SEMAPHORE_WAIT_ANY_BIT && info->semaphoreCount == 2 &&
+                     info->pSemaphores[0] == Semaphore && info->pSemaphores[1] == state.control &&
+                     timeout == UINT64_MAX;
+  state.changed.notify_all();
+  state.changed.wait(lock, [&] {
+    return state.lost || state.execution >= info->pValues[0] ||
+           state.controlValue >= info->pValues[1];
+  });
+  return state.lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ObserverCounter(VkDevice, VkSemaphore semaphore, uint64_t* value)
+{
+  auto& state = *g_observerTransport;
+  std::lock_guard lock(state.mutex);
+  if (state.lost)
+    return VK_ERROR_DEVICE_LOST;
+  if (state.failQuery)
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  if (semaphore != Semaphore)
+    return VK_ERROR_UNKNOWN;
+  *value = state.execution;
+  return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ObserverSignal(VkDevice, const VkSemaphoreSignalInfo* info)
+{
+  auto& state = *g_observerTransport;
+  std::lock_guard lock(state.mutex);
+  if (state.failSignal)
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  if (info->semaphore != state.control || info->value <= state.controlValue)
+    return VK_ERROR_UNKNOWN;
+  state.controlValue = info->value;
+  state.changed.notify_all();
+  return VK_SUCCESS;
+}
+
+class VulkanCompletionObserverTest : public testing::Test
+{
+protected:
+  ObserverTransport transport;
+  std::unique_ptr<VulkanCompletionObserver> observer;
+
+  void SetUp() override
+  {
+    g_observerTransport = &transport;
+    observer = std::make_unique<VulkanCompletionObserver>(Device, VulkanCompletionObserver::Api{
+        ObserverCreate, ObserverDestroy, ObserverWait, ObserverCounter, ObserverSignal});
+    ASSERT_TRUE(observer->Start());
+  }
+  void TearDown() override
+  {
+    // Ensure even a failed assertion cannot leave a fake native wait stranded.
+    {
+      std::lock_guard lock(transport.mutex);
+      transport.failSignal = false;
+    }
+    EXPECT_TRUE(observer->Stop());
+    EXPECT_EQ(transport.destroys, 1U);
+    EXPECT_TRUE(transport.validWait);
+    observer.reset();
+    g_observerTransport = nullptr;
+  }
+  static VulkanCompletionToken Token(uint64_t value, uint64_t generation = 1)
+  {
+    return {Identity(), {3, 0}, Semaphore, value, generation};
+  }
+  bool Register(const VulkanCompletionToken& token)
+  {
+    return observer->Register(token, [this](const auto& completed) {
+      std::lock_guard lock(transport.mutex);
+      transport.notifications.push_back(completed);
+      transport.changed.notify_all();
+    });
+  }
+};
+} // namespace
+
+TEST_F(VulkanCompletionObserverTest, ExactCompletionNotifiesOnce)
+{
+  const auto token = Token(2);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  ASSERT_TRUE(Register(token));
+  transport.Complete(2);
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::COMPLETE);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_EQ(transport.waits, 1U);
+  EXPECT_EQ(transport.notifications, std::vector<VulkanCompletionToken>{token});
+}
+
+TEST_F(VulkanCompletionObserverTest, CompletionBeforeRegistrationIsDelivered)
+{
+  const auto token = Token(2);
+  transport.Complete(2);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::COMPLETE);
+}
+
+TEST_F(VulkanCompletionObserverTest, ReplacementInterruptsOldWaitWithoutCompletingIt)
+{
+  const auto old = Token(9), replacement = Token(3, 2);
+  ASSERT_TRUE(Register(old));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  ASSERT_TRUE(Register(replacement));
+  ASSERT_TRUE(transport.AwaitWaits(2));
+  EXPECT_FALSE(observer->Result(old));
+  transport.Complete(3);
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(replacement), VulkanCompletionPollStatus::COMPLETE);
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_EQ(transport.notifications, std::vector<VulkanCompletionToken>{replacement});
+}
+
+TEST_F(VulkanCompletionObserverTest, CancelAndStopDoNotFabricateCompletion)
+{
+  const auto token = Token(9);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  ASSERT_TRUE(observer->Cancel());
+  EXPECT_FALSE(observer->Result(token));
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_TRUE(transport.notifications.empty());
+  EXPECT_EQ(transport.execution, 0U);
+}
+
+TEST_F(VulkanCompletionObserverTest, DeviceLossIsNotCompletion)
+{
+  const auto token = Token(9);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  transport.LoseDevice();
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::DEVICE_LOST);
+}
+
+TEST_F(VulkanCompletionObserverTest, CounterFailureIsNotCompletion)
+{
+  const auto token = Token(9);
+  transport.failQuery = true;
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  transport.Complete(9);
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::QUERY_FAILED);
+}
+
+TEST_F(VulkanCompletionObserverTest, FailedControlSignalRetainsNativeWaitReferences)
+{
+  ASSERT_TRUE(Register(Token(9)));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  {
+    std::lock_guard lock(transport.mutex);
+    transport.failSignal = true;
+  }
+  EXPECT_FALSE(observer->Stop());
+  EXPECT_EQ(transport.destroys, 0U);
+  EXPECT_FALSE(Register(Token(10)));
+  {
+    std::lock_guard lock(transport.mutex);
+    transport.failSignal = false;
+  }
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_TRUE(transport.notifications.empty());
 }

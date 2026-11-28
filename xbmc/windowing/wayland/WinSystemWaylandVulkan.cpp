@@ -2754,7 +2754,8 @@ CWinSystemWaylandVulkan::GetPresentationRefreshPhase() const noexcept
 
 IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
     uint64_t boundNanoseconds,
-    IdlePresentProgressObservation* observation) noexcept
+    IdlePresentProgressObservation* observation,
+    uint64_t observedWorkGeneration) noexcept
 {
   if (observation)
     *observation = {};
@@ -2765,8 +2766,8 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
   // Video production, GUI, composition and the PQ output pass all complete on the execution
   // runtime's single foundation timeline, so progress there is the event that can publish the
   // next output.
-  const auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
-  const auto* const foundation = runtime ? runtime->Foundation() : nullptr;
+  auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
+  auto* const foundation = runtime ? runtime->Foundation() : nullptr;
   const auto* const completion = foundation ? foundation->CompletionIfPresent() : nullptr;
   if (!completion)
     return IdlePresentProgressWait::UNAVAILABLE;
@@ -2780,15 +2781,75 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
       m_runtimeController->LatestRequestedGeneration() <= m_runtimeController->AdmittedGeneration() &&
       !m_runtimeController->ActivationPhase() && !m_runtimeController->IsFirstPresentationPending() &&
       !m_runtimeController->StagedExecutionRuntime() && !m_pqSurfaceActivation.HasTransition();
-  const auto exact = exactProgressEligible ? runtime->ObservePendingSdrFrameCompletion()
-                                           : std::nullopt;
+  const auto dependency = exactProgressEligible
+                              ? runtime->ObservePendingSdrFrameCompletionDependency()
+                              : std::nullopt;
+  const auto exact = dependency ? std::optional{dependency->Token()} : std::nullopt;
   const bool exactWake = m_idleExactCompletionWake.ShouldWaitForExact(exact);
-  const auto status = exactWake
-                          ? completion->WaitForExactProgress(
-                                *exact, boundNanoseconds,
-                                observation ? &completionObservation : nullptr)
-                          : completion->WaitForProgress(
-                                boundNanoseconds, observation ? &completionObservation : nullptr);
+  auto status = VulkanCompletionPollStatus::PENDING;
+  bool interrupted = false;
+  if (exactWake)
+  {
+    // The token comes from a PENDING executor after successful submission, never ReserveMarker.
+    // Snapshot before polling/registering so completion during registration cannot be lost.
+    const auto port = CServiceBroker::GetAppPort();
+    if (!port)
+      return IdlePresentProgressWait::UNAVAILABLE;
+    auto& wake = port->WorkAvailable();
+    const auto generation = wake.Snapshot();
+    constexpr auto otherWork =
+        ~CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::GPU_COMPLETION);
+    const bool competingWork =
+        wake.IsClosed() || wake.SnapshotFor(otherWork) > observedWorkGeneration;
+    completionObservation.awaitedCounter = exact->timelineValue;
+    status = completion->Poll(*exact, completionObservation.counterAtEntry);
+    completionObservation.counterObserved = status == VulkanCompletionPollStatus::PENDING ||
+                                            status == VulkanCompletionPollStatus::COMPLETE;
+    if (status == VulkanCompletionPollStatus::COMPLETE)
+      foundation->CancelCompletionObservation();
+    else if (status == VulkanCompletionPollStatus::PENDING)
+    {
+      VulkanCompletionObserver* observer{};
+      try
+      {
+        observer = foundation->ObserveAcceptedCompletion(*dependency,
+            [weak = std::weak_ptr<CAppInboundProtocol>{port}](const auto& token)
+            {
+              if (const auto target = weak.lock())
+                target->NotifyWorkAvailable(ApplicationWakeReason::GPU_COMPLETION,
+                                            token.timelineValue);
+            });
+      }
+      catch (...)
+      {
+        return IdlePresentProgressWait::UNAVAILABLE;
+      }
+      if (!observer)
+        return IdlePresentProgressWait::UNAVAILABLE;
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::nanoseconds(boundNanoseconds);
+      auto result = observer->Result(*exact);
+      if (!result && competingWork)
+        interrupted = true;
+      else if (!result)
+      {
+        completionObservation.waitIssued = true;
+        const auto waited = wake.WaitForReasonsUntil(
+            generation, ~CApplicationWakeSignal::ReasonMask{0}, deadline);
+        interrupted = waited.notified;
+        result = observer->Result(*exact);
+      }
+      if (result)
+        status = *result == VulkanCompletionPollStatus::COMPLETE ? completion->Poll(*exact)
+                                                                 : *result;
+    }
+  }
+  else
+  {
+    foundation->CancelCompletionObservation();
+    status = completion->WaitForProgress(boundNanoseconds,
+                                         observation ? &completionObservation : nullptr);
+  }
   if (exactWake && status == VulkanCompletionPollStatus::COMPLETE)
     m_idleExactCompletionWake.MarkCompleted(*exact);
   if (observation)
@@ -2813,7 +2874,7 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
     case VulkanCompletionPollStatus::COMPLETE:
       return IdlePresentProgressWait::PROGRESSED;
     case VulkanCompletionPollStatus::PENDING:
-      return IdlePresentProgressWait::TIMED_OUT;
+      return interrupted ? IdlePresentProgressWait::INTERRUPTED : IdlePresentProgressWait::TIMED_OUT;
     default:
       return IdlePresentProgressWait::UNAVAILABLE;
   }

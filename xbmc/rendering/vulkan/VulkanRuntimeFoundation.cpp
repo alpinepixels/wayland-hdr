@@ -12,8 +12,17 @@ VulkanRuntimeFoundation::~VulkanRuntimeFoundation()
   const bool safeNormalDestruction =
       (!m_commands || m_commands->IsQuiescent()) &&
       (!m_retirement || m_retirement->PendingCount() == 0);
-  if (m_terminalTeardownAuthorized || safeNormalDestruction)
+  const bool observerStopped = !m_completionObserver ||
+      m_completionObserver->Stop(m_terminalTeardownAuthorized || safeNormalDestruction);
+  if (observerStopped && (m_terminalTeardownAuthorized || safeNormalDestruction))
     return;
+  if (!observerStopped)
+  {
+    CLog::Log(LOGERROR,
+              "VulkanRuntimeFoundation: completion observer cancellation failed; "
+              "retaining native wait references");
+    static_cast<void>(m_completionObserver.release());
+  }
 
   CLog::Log(LOGERROR,
             "VulkanRuntimeFoundation: refusing destruction without exact completion or "
@@ -23,6 +32,41 @@ VulkanRuntimeFoundation::~VulkanRuntimeFoundation()
   static_cast<void>(m_completion.release());
   static_cast<void>(m_device.release());
   static_cast<void>(m_instance.release());
+}
+
+VulkanCompletionObserver* VulkanRuntimeFoundation::ObserveAcceptedCompletion(
+    const VulkanGpuCompletionDependency& dependency, VulkanCompletionObserver::Notify notify) noexcept
+{
+  const auto& token = dependency.Token();
+  if (!m_completion || !dependency.IsValid() || token.semaphore != m_completion->Semaphore() ||
+      token.executionContext != m_completion->ExecutionContext() ||
+      token.queue != m_completion->QueueCoordinate())
+    return nullptr;
+  if (!m_completionObserver)
+  {
+    try
+    {
+      m_completionObserver = std::make_unique<VulkanCompletionObserver>(
+          m_completion->Device(), VulkanCompletionObserver::Api{});
+    }
+    catch (...)
+    {
+      return nullptr;
+    }
+    if (!m_completionObserver->Start())
+    {
+      m_completionObserver.reset();
+      return nullptr;
+    }
+  }
+  return m_completionObserver->Register(token, std::move(notify)) ? m_completionObserver.get()
+                                                                : nullptr;
+}
+
+void VulkanRuntimeFoundation::CancelCompletionObservation() noexcept
+{
+  if (m_completionObserver)
+    static_cast<void>(m_completionObserver->Cancel());
 }
 
 std::pair<VulkanRuntimeFoundationStatus, std::unique_ptr<VulkanRuntimeFoundation>>

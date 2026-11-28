@@ -2457,7 +2457,7 @@ def build_gui_application_causality(events, outdir=None, timeline_iterations=Non
         reasons = {0: "UNSPECIFIED", 1: "APP_INPUT", 2: "GUI_STATE", 3: "MESSAGE",
                    4: "WAYLAND_INPUT", 5: "FRAME_CALLBACK", 6: "CALLBACK_INVALIDATED",
                    7: "OUTPUT_ENVIRONMENT", 8: "CLOSE", 9: "PRESENTATION_FEEDBACK",
-                   10: "VIDEO_ADMISSION", 11: "VIDEO_QUEUE_REPLENISHMENT"}
+                   10: "VIDEO_ADMISSION", 11: "VIDEO_QUEUE_REPLENISHMENT", 12: "GPU_COMPLETION"}
         flags = f[7]
         wake_rows.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
                           "application_iteration": f[0],
@@ -2544,7 +2544,7 @@ def build_gui_application_causality(events, outdir=None, timeline_iterations=Non
                                 "requested_wait_ns": f[2], "actual_wait_ns": f[3],
                                 "backend_wait_ns": f[4],
                                 "outcome": {0: "UNAVAILABLE", 1: "PROGRESSED",
-                                            2: "TIMED_OUT"}.get(event["result"],
+                                            2: "TIMED_OUT", 3: "INTERRUPTED"}.get(event["result"],
                                                                f"UNKNOWN_{event['result']}"),
                                 "wait_flags": flags, "runtime_owner": f[5],
                                 "runtime_generation": f[6],

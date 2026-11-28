@@ -29,6 +29,7 @@ enum class ApplicationWakeReason : std::uint16_t
   PRESENTATION_FEEDBACK = 9,
   VIDEO_ADMISSION = 10,
   VIDEO_QUEUE_REPLENISHMENT = 11,
+  GPU_COMPLETION = 12,
   COUNT,
 };
 
@@ -215,7 +216,8 @@ private:
     return ~(ReasonBit(ApplicationWakeReason::FRAME_CALLBACK) |
              ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK) |
              ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
-             ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT));
+             ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT) |
+             ReasonBit(ApplicationWakeReason::GPU_COMPLETION));
   }
 
   Generation LatestGenerationLocked(ReasonMask reasons) const noexcept

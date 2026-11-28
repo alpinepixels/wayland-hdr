@@ -166,7 +166,8 @@ public:
   [[nodiscard]] uint64_t IdleVideoSelectionDelayNs() const noexcept override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds,
-      IdlePresentProgressObservation* observation = nullptr) noexcept override;
+      IdlePresentProgressObservation* observation = nullptr,
+      uint64_t observedWorkGeneration = 0) noexcept override;
   [[nodiscard]] bool ContinueIdlePresentProgress(
       const IdlePresentProgressObservation& observation) noexcept override;
   [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept override

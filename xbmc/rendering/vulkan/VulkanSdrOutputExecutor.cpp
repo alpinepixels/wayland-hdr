@@ -355,7 +355,8 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
   const auto submitStatus = pendingReadValid
       ? m_commandPool->Submit(m_recording, m_executionContext, *m_completion, synchronization,
                               m_token, m_completionDependency)
-      : m_commandPool->Submit(m_recording, m_executionContext, *m_completion, m_token);
+      : m_commandPool->Submit(m_recording, m_executionContext, *m_completion, m_token,
+                              m_completionDependency);
   if (submitStatus != VulkanCommandSubmitStatus::SUCCESS)
   {
     ContainIssued();

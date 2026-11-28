@@ -1730,6 +1730,12 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                     std::chrono::duration<float, std::milli>{slowRemaining}));
       }
     }
+    const auto continuationWorkGeneration = [&]()
+    {
+      constexpr auto otherWork =
+          ~CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::GPU_COMPLETION);
+      return std::max(wakeGeneration, appWakePort->WorkAvailable().SnapshotFor(otherWork));
+    };
     const auto remainingContinuation = [&]() -> uint64_t
     {
       if (!appWakePort || m_bStop || appWakePort->WorkAvailable().IsClosed() ||
@@ -1738,7 +1744,7 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           !GetComponent<CApplicationPowerHandling>()->GetRenderGUI() ||
           KODI::APPLICATION::RemainingOwnerContinuationNs(
               std::chrono::steady_clock::now(), continuationDeadline, ownerMaintenanceDeadline,
-              true, wakeGeneration, appWakePort->WorkAvailable().Snapshot()) == 0)
+              true, wakeGeneration, continuationWorkGeneration()) == 0)
         return 0;
 
       const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
@@ -1752,7 +1758,7 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       return KODI::APPLICATION::RemainingOwnerContinuationNs(
           std::chrono::steady_clock::now(), continuationDeadline, ownerMaintenanceDeadline,
           ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline,
-          wakeGeneration, appWakePort->WorkAvailable().Snapshot());
+          wakeGeneration, continuationWorkGeneration());
     };
     const bool traceOutputWait = KODI::UTILS::FlightRecorderIsEnabled();
     const auto waitForOutput = [&](uint64_t boundNs, IdlePresentProgressObservation* observation,
@@ -1776,10 +1782,10 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                        ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
       const auto progress = admittingScriptThreads(
-          [boundNs, observation]
+          [boundNs, observation, wakeGeneration]
           {
             return CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(
-                boundNs, observation);
+                boundNs, observation, wakeGeneration);
           });
       if (traceOutputWait)
       {
