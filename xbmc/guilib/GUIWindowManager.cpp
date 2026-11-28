@@ -1638,7 +1638,7 @@ bool CGUIWindowManager::HasStableVideoOsd() const
   return foundOsd || foundMediaInfo;
 }
 
-bool CGUIWindowManager::CanDeferFullscreenVideoProcessing() const
+bool CGUIWindowManager::CanDeferFullscreenVideoProcessing(bool recentGuiRender) const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || IsNested() || m_waitingForWindowClose ||
@@ -1653,10 +1653,11 @@ bool CGUIWindowManager::CanDeferFullscreenVideoProcessing() const
     return false;
 
   if (m_activeDialogs.empty())
-    return true;
+    return !recentGuiRender;
 
   // Only the built-in Process Info dialog and its qualified companions may
-  // share bounded fullscreen maintenance. Ordinary OSD navigation remains eager.
+  // share bounded fullscreen maintenance, even after a recent GUI render.
+  // Ordinary OSD navigation remains eager.
   if (!HasStableVideoOsd())
     return false;
 

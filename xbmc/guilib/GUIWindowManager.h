@@ -118,7 +118,8 @@ public:
   static bool IsRetainedVideoOsdEnabled();
   bool HasStableVideoOsd() const;
   //! Current clean fullscreen lifecycle gate for bounded processing deferral.
-  bool CanDeferFullscreenVideoProcessing() const;
+  //! Recent rendering blocks ordinary fullscreen maintenance, but not qualified Process Info.
+  bool CanDeferFullscreenVideoProcessing(bool recentGuiRender) const;
   //! Owner-thread eligibility for retaining a settled, qualified GUI-only publication.
   //! Does not establish backend publication or presentation authority.
   bool CanRetainGuiOnlyWindow() const;

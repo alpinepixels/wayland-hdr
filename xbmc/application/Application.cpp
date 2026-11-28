@@ -3057,14 +3057,14 @@ bool CApplication::CanMaintainFullscreenGui(CApplicationPlayer& appPlayer)
       winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
       winSystem->IsVideoOutputPresentationBlocked() || settings->m_guiSmartRedraw ||
       settings->m_guiVisualizeDirtyRegions ||
-      std::chrono::steady_clock::now() - m_lastGuiRenderExecutionTime < 250ms ||
       !appPlayer.IsPlayingVideo() || appPlayer.IsPausedPlayback() ||
       appPlayer.GetPlaySpeed() != 1.0f || !appPlayer.IsRenderingVideoLayer() ||
       appPlayer.IsCaching() || appPlayer.IsInMenu() ||
       appPlayer.GetSeekHandler().InProgress() || appPlayer.GetSubtitleVisible() ||
       m_pInertialScrollingHandler->IsScrolling() || m_WaitingExternalCalls != 0 ||
       CGUIDialogKaiToast::HasPendingNotifications() ||
-      !windowManager.CanDeferFullscreenVideoProcessing())
+      !windowManager.CanDeferFullscreenVideoProcessing(
+          std::chrono::steady_clock::now() - m_lastGuiRenderExecutionTime < 250ms))
     return false;
 
   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
