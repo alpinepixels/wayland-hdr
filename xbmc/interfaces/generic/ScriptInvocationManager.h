@@ -24,6 +24,7 @@ class CScriptInvocationManager
 public:
   static CScriptInvocationManager& GetInstance();
 
+  [[nodiscard]] bool HasPendingOwnerWork() const;
   void Process();
   void Uninitialize();
 
@@ -129,6 +130,7 @@ public:
 
 protected:
   friend class CLanguageInvokerThread;
+  friend class CTestScriptInvocationManagerAccess;
 
   void OnExecutionDone(int scriptId);
 

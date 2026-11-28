@@ -30,6 +30,7 @@ enum class ApplicationWakeReason : std::uint16_t
   VIDEO_ADMISSION = 10,
   VIDEO_QUEUE_REPLENISHMENT = 11,
   GPU_COMPLETION = 12,
+  SCRIPT_WORK = 13,
   COUNT,
 };
 

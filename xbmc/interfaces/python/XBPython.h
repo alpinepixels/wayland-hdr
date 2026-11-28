@@ -92,6 +92,7 @@ public:
                       const std::string& method,
                       const std::string& data);
 
+  bool HasPendingOwnerWork() override;
   void Process() override;
   void PulseGlobalEvent() override;
   void Uninitialize() override;

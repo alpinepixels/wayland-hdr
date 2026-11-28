@@ -3265,6 +3265,8 @@ void CApplication::OnApplicationMessage(ThreadMessage* pMsg)
 void CApplication::LockFrameMoveGuard()
 {
   ++m_WaitingExternalCalls;
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::SCRIPT_WORK);
   m_frameMoveGuard.lock();
   ++m_ProcessedExternalCalls;
   CServiceBroker::GetWinSystem()->GetGfxContext().lock();
@@ -4627,8 +4629,10 @@ void CApplication::ProcessImmediateOwnerWork()
     CServiceBroker::GetAppMessenger()->ProcessWindowMessages();
   }
 
-  // handle any active scripts
-
+  // Only a pending script cleanup or a waiting external caller needs this
+  // handoff. Unknown language handlers retain their compatibility cadence.
+  auto& scriptManager = CScriptInvocationManager::GetInstance();
+  if (scriptManager.HasPendingOwnerWork() || m_WaitingExternalCalls != 0)
   {
     ApplicationProcessTrace contextHandoff(ProcessOperation::SCRIPT_PROCESS_CONTEXT_HANDOFF);
     // Allow processing of script threads to let them shut down properly.
@@ -4636,7 +4640,7 @@ void CApplication::ProcessImmediateOwnerWork()
     m_frameMoveGuard.unlock();
     {
       ApplicationProcessTrace scripts(ProcessOperation::SCRIPT_INVOCATION_PROCESS);
-      CScriptInvocationManager::GetInstance().Process();
+      scriptManager.Process();
     }
     {
       ApplicationProcessTrace guardReacquire(ProcessOperation::FRAME_MOVE_GUARD_REACQUIRE);

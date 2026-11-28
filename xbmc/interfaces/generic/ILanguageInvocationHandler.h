@@ -19,6 +19,10 @@ public:
   virtual ~ILanguageInvocationHandler() = default;
 
   virtual bool Initialize() { return true; }
+  // Unknown handlers retain their existing owner servicing cadence. A handler
+  // returning false must publish a wake whenever its pending work becomes ready.
+  // Observation runs with owner guards held and must not block on producer locks.
+  virtual bool HasPendingOwnerWork() { return true; }
   virtual void Process() { }
   virtual void PulseGlobalEvent() { }
   virtual void Uninitialize() { }

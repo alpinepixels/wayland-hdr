@@ -8,6 +8,8 @@
 
 #include "ScriptInvocationManager.h"
 
+#include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationProcessTrace.h"
 #include "interfaces/generic/ILanguageInvocationHandler.h"
 #include "interfaces/generic/ILanguageInvoker.h"
@@ -35,6 +37,18 @@ CScriptInvocationManager& CScriptInvocationManager::GetInstance()
 {
   static CScriptInvocationManager s_instance;
   return s_instance;
+}
+
+bool CScriptInvocationManager::HasPendingOwnerWork() const
+{
+  // The owner still holds GUI guards at this observation boundary. Never wait
+  // on a producer lock here; contention conservatively requires a handoff.
+  std::unique_lock lock(m_critSection, std::try_to_lock);
+  if (!lock.owns_lock())
+    return true;
+  return std::ranges::any_of(m_scripts, [](const auto& entry) { return entry.second.done; }) ||
+         std::ranges::any_of(m_invocationHandlers,
+                             [](const auto& entry) { return entry.second->HasPendingOwnerWork(); });
 }
 
 void CScriptInvocationManager::Process()
@@ -406,8 +420,13 @@ void CScriptInvocationManager::OnExecutionDone(int scriptId)
 
   std::unique_lock lock(m_critSection);
   const auto script = m_scripts.find(scriptId);
-  if (script != m_scripts.end())
-    script->second.done = true;
+  if (script == m_scripts.end() || script->second.done)
+    return;
+
+  script->second.done = true;
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::SCRIPT_WORK);
 }
 
 CScriptInvocationManager::LanguageInvokerThread CScriptInvocationManager::getInvokerThread(

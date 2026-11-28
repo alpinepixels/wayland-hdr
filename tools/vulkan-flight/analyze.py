@@ -2457,7 +2457,8 @@ def build_gui_application_causality(events, outdir=None, timeline_iterations=Non
         reasons = {0: "UNSPECIFIED", 1: "APP_INPUT", 2: "GUI_STATE", 3: "MESSAGE",
                    4: "WAYLAND_INPUT", 5: "FRAME_CALLBACK", 6: "CALLBACK_INVALIDATED",
                    7: "OUTPUT_ENVIRONMENT", 8: "CLOSE", 9: "PRESENTATION_FEEDBACK",
-                   10: "VIDEO_ADMISSION", 11: "VIDEO_QUEUE_REPLENISHMENT", 12: "GPU_COMPLETION"}
+                   10: "VIDEO_ADMISSION", 11: "VIDEO_QUEUE_REPLENISHMENT", 12: "GPU_COMPLETION",
+                   13: "SCRIPT_WORK"}
         flags = f[7]
         wake_rows.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
                           "application_iteration": f[0],

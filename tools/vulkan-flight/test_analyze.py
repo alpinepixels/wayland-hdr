@@ -99,6 +99,12 @@ class FlightAnalyzerTest(unittest.TestCase):
         ])["application_wake_attribution"][0]
         self.assertEqual("PRESENTATION_RELEASE", deferred["wait_mode"])
         self.assertEqual("VIDEO_QUEUE_REPLENISHMENT", deferred["joined_wake_causes"])
+        script = build_gui_application_causality([
+            event(11, 21, 12, 40, 13, [6, 7, 0, 10000, 77]),
+            event(12, 21, 12, 75, 1, [33, 6, 7, 1, 0, 500, 2000, 1, 0, 77]),
+        ])["application_wake_attribution"][0]
+        self.assertEqual("SCRIPT_WORK", script["joined_wake_causes"])
+        self.assertTrue(script["notified"])
         self.assertFalse(deferred["notified"])
         self.assertEqual(6, deferred["wake_generation_after"])
         self.assertEqual("RUNTIME_REJECTED", reports["producer_wait_decisions"][0]["classification"])

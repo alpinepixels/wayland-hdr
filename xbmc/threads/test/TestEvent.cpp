@@ -18,6 +18,8 @@
 #include "input/actions/ActionIDs.h"
 #include "input/cec/ICecInputProvider.h"
 #include "input/keyboard/Key.h"
+#include "interfaces/generic/ILanguageInvocationHandler.h"
+#include "interfaces/generic/ScriptInvocationManager.h"
 #include "messaging/ApplicationMessenger.h"
 #include "threads/Event.h"
 #include "threads/IRunnable.h"
@@ -1318,4 +1320,93 @@ TEST(TestApplicationWakeSignal, GpuCompletionDoesNotInvalidateGuiOrHideInput)
   EXPECT_EQ(signal.SnapshotFor(~gpu), initial + 2);
   EXPECT_EQ(signal.SnapshotGuiWork(), initial + 2);
   EXPECT_TRUE(signal.WaitForReasonsUntil(initial, ~gpu, std::chrono::steady_clock::now()).notified);
+}
+
+
+namespace
+{
+class CompatibilityScriptHandler : public ILanguageInvocationHandler
+{
+public:
+  std::shared_ptr<ILanguageInvoker> CreateInvoker() override { return {}; }
+};
+
+class ObservedScriptHandler : public CompatibilityScriptHandler
+{
+public:
+  bool HasPendingOwnerWork() override { return pending; }
+  void Process() override { pending = false; }
+  bool pending{false};
+};
+} // namespace
+
+// Use a separate manager, not the process-global Python handler registry. The
+// completion record models manager bookkeeping only, not a running thread.
+class CTestScriptInvocationManagerAccess
+{
+public:
+  static void QualifyHandlerDemand()
+  {
+    ObservedScriptHandler observed;
+    CompatibilityScriptHandler compatibility;
+    CScriptInvocationManager manager;
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    CEvent locked, release;
+    std::thread producer([&] {
+      std::unique_lock lock(manager.m_critSection);
+      locked.Set();
+      release.Wait();
+    });
+    locked.Wait();
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    release.Set();
+    producer.join();
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    manager.RegisterLanguageInvocationHandler(&observed, ".owner-observed");
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    observed.pending = true;
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    manager.Process();
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    manager.RegisterLanguageInvocationHandler(&compatibility, ".owner-compatibility");
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    manager.UnregisterLanguageInvocationHandler(&compatibility);
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+  }
+
+  static void QualifyExactCompletion()
+  {
+    ScopedMessengerWakePort port;
+    CScriptInvocationManager manager;
+    manager.m_scripts.emplace(42, CScriptInvocationManager::LanguageInvokerThread{
+                                     nullptr, "owner-test-script", false});
+    manager.m_scriptPaths.emplace("owner-test-script", 42);
+    auto& signal = port.current->WorkAvailable();
+    const auto before = signal.Snapshot();
+    constexpr auto script = CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::SCRIPT_WORK);
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    manager.OnExecutionDone(41);
+    EXPECT_EQ(signal.Snapshot(), before);
+    manager.OnExecutionDone(42);
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    const auto completed = signal.SnapshotFor(script);
+    EXPECT_GT(completed, before);
+    manager.OnExecutionDone(42);
+    EXPECT_EQ(signal.Snapshot(), completed);
+    manager.Process();
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    EXPECT_TRUE(manager.m_scriptPaths.empty());
+    manager.OnExecutionDone(42);
+    EXPECT_EQ(signal.Snapshot(), completed);
+  }
+};
+
+TEST(TestApplicationScriptWork, UnknownHandlersKeepCompatibilityAndObservedHandlersQuiesce)
+{
+  CTestScriptInvocationManagerAccess::QualifyHandlerDemand();
+}
+
+TEST(TestApplicationScriptWork, ExactCompletionPublishesOnceUntilReconciled)
+{
+  CTestScriptInvocationManagerAccess::QualifyExactCompletion();
 }
