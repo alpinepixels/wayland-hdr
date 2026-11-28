@@ -1266,6 +1266,11 @@ public:
   [[nodiscard]] bool CanCancelPreparingPresentationTarget(
       KODI::VIDEO::PresentationTargetGeneration generation,
       const KODI::VIDEO::PresentationTargetIdentity& identity) const noexcept;
+  //! An exact PREPARING target is still owned by a revoked, never-presented
+  //! candidate whose independent retirement may terminalize that target.
+  [[nodiscard]] bool IsUnpresentedTargetRetiring(
+      KODI::VIDEO::PresentationTargetGeneration generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity) const noexcept;
   void ResetShutdownForNewWindowSystem() noexcept
   {
     if (!m_currentRuntime && m_state.CurrentState() == VulkanRuntimeGenerationState::State::NO_RUNTIME)
@@ -1550,6 +1555,7 @@ private:
   [[nodiscard]] bool RetireActive() noexcept;
   void RevokeStagedSuccessor(const char* reason = "CONTROLLER_INVALIDATION") noexcept;
   [[nodiscard]] bool ProgressStagedSuccessorRetirement() noexcept;
+  [[nodiscard]] bool DesiredPreparationTargetWasTerminalized() const noexcept;
   void ReportStagedSuccessorRetirement(
       const StagedSuccessor& staged,
       const char* reason,

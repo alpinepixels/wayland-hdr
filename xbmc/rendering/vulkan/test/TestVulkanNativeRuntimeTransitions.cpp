@@ -228,6 +228,7 @@ struct StartupScenario
   bool initialTargetGenerationAhead{false};
   bool qualifyNativeVideoAdmissionAtStartup{false};
   bool qualifyHdr10IntentAfterStartupAdmission{false};
+  bool qualifyOverlappingHdrPreparationRetirement{false};
   bool continueAfterInitialPqStartupForGeometry{false};
   bool qualifyOwnPendingVideoTransitionAdmission{false};
   bool qualifyEarlyVideoGraphAttachmentExit{false};
@@ -369,6 +370,7 @@ struct JoinedScenarioConfiguration
 struct JoinedScenarioObservations
 {
   bool ownPendingVideoTransitionAdmissionConsumed{false};
+  bool overlappingHdrPreparationRetirementCompleted{false};
   bool pqNoDescriptionSdrConsumeReached{false};
   bool pqNoDescriptionSdrPreparationPublished{false};
   unsigned int guiSnapshotQueriesDuringSystemTeardown{};
@@ -923,7 +925,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   // no separate GUI_COMPOSITE binding. Both snapshot and terminal observations must use the same
   // coordinator state, as they do through ColorManager in production.
   std::shared_ptr<CWaylandActiveOutputTransactionCoordinator> guiRetirementCoordinator;
-  if (initialFpaSupersession == InitialFpaSupersessionCase::DRAWABLE_REFRESH)
+  if (initialFpaSupersession == InitialFpaSupersessionCase::DRAWABLE_REFRESH ||
+      scenario.startup.qualifyOverlappingHdrPreparationRetirement)
   {
     guiRetirementCoordinator =
         std::make_shared<KODI::WINDOWING::WAYLAND::CWaylandActiveOutputTransactionCoordinator>();
@@ -8113,6 +8116,246 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(hdrComponents);
       EXPECT_EQ(static_cast<uint8_t>(*hdrComponents), 0x0bU)
           << "S/I/G are candidate-owned; frame-local T is not yet published";
+      if (scenario.startup.qualifyOverlappingHdrPreparationRetirement)
+      {
+        ASSERT_EQ(stagedHdrCandidate->State(), VulkanRuntimeState::PREPARING);
+        ASSERT_TRUE(stagedHdrCandidate->OutputEnvironment());
+
+        const auto oldEnvironment = stagedHdrCandidate->OutputEnvironment()->Identity();
+        const auto oldOwner = stagedHdrCandidate->OwnerInstanceIdentity();
+        const GuiCompositeResourceIdentity obsoleteGuiResource{
+            stagedHdrCandidate->Generation(), oldOwner};
+        ASSERT_TRUE(guiRetirementCoordinator);
+        const auto oldTarget = *preparingPta.preparing;
+        const auto physicalPredecessor = *preparingPta.active;
+        const auto presentsBefore = state.presents;
+
+        auto changedDisplayQuery = displayQuery;
+        changedDisplayQuery.peakLuminanceNits = 1200.0F;
+        WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(
+            system, changedDisplayQuery);
+        WaylandVulkanOutputRealizationTestAccess::RequestOutputEnvironmentRefresh(system);
+        WaylandVulkanOutputRealizationTestAccess::RefreshOutputEnvironmentForTesting(system);
+
+        const auto published = system.GetVideoColorPolicyAuthority().GetPublished();
+        ASSERT_TRUE(published && published->hasOutputEnvironment);
+        const auto latestEnvironment = published->outputEnvironment.Identity();
+        ASSERT_NE(latestEnvironment, oldEnvironment);
+
+        // No controller progression or candidate retirement is performed
+        // between environment invalidation and the newer preparation request.
+        const auto overlappingTargets = system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(overlappingTargets.preparing);
+        ASSERT_EQ(overlappingTargets.preparing->generation, oldTarget.generation)
+            << "OVERLAP_MUST_PRECEDE_TARGET_RETIREMENT";
+        ASSERT_EQ(overlappingTargets.preparing->identity, oldTarget.identity);
+
+        VideoPicture replacementPicture;
+        replacementPicture.SetParams(hdrPicture);
+        ++replacementPicture.identity.sequence;
+        replacementPicture.sourcePacketSequence = replacementPicture.identity.sequence;
+        replacementPicture.sourceContributorIdentity = {
+            replacementPicture.identity.sequence,
+            replacementPicture.identity.timelineGeneration};
+        replacementPicture.pts = 0.0;
+
+        const auto replacementPolicy = renderManager.ResolveColorPolicy(replacementPicture);
+        ASSERT_EQ(replacementPolicy.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+        ASSERT_EQ(replacementPolicy.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+
+        renderManager.PublishQualifiedRuntimeContentRequirement(
+            replacementPicture, replacementPolicy);
+        WaylandVulkanOutputRealizationTestAccess::ConsumeRuntimeContentRequirementForTesting(
+            system);
+
+        CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
+            renderManager, replacementPicture, 59.94F);
+        const auto replacementReservation =
+            renderManager.ReservePresentation(replacementPicture.identity);
+        ASSERT_TRUE(replacementReservation);
+
+        const auto replacementSubmission = renderManager.AddVideoPicture(
+            replacementPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+            CRenderManager::PresentationRequestType::NORMAL,
+            *replacementReservation, replacementPolicy);
+        EXPECT_FALSE(replacementSubmission.Accepted());
+
+        const auto replacementRequest =
+            WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+        ASSERT_TRUE(replacementRequest) << "OVERLAP_NEW_PREPARATION_REQUEST";
+        ASSERT_EQ(replacementRequest->sourceIdentity, replacementPicture.identity);
+        ASSERT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(*replacementRequest));
+
+        GTEST_LOG_(INFO)
+            << "OVERLAP_REQUEST_QUEUED oldOwner=" << oldOwner.value
+            << " oldTarget=" << oldTarget.generation.value
+            << " newIntent=" << replacementRequest->intentGeneration;
+
+        const auto observeOverlap = [&](unsigned int pass, const char* phase)
+        {
+          const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+          const auto pending =
+              WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+          const auto recipe =
+              WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+          const auto staged =
+              WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system);
+          const auto* candidate =
+              WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+          const auto* active =
+              WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+          const auto* retiringCandidate =
+              WaylandVulkanOutputRealizationTestAccess::
+                  StagedSuccessorCandidateIncludingStale(system);
+          const auto controllerRecipe =
+              WaylandVulkanOutputRealizationTestAccess::RuntimeControllerRecipeIdentity(system);
+          const auto scope =
+              system.GetVideoOutputPreparationAuthority().CandidateScope();
+          const auto native =
+              WaylandVulkanOutputRealizationTestAccess::RuntimeControllerNativeSnapshot(system);
+          const auto* reason =
+              WaylandVulkanOutputRealizationTestAccess::
+                  RuntimeControllerLastProgressFailureReason(system);
+
+          GTEST_LOG_(INFO)
+              << "OVERLAP_OWNER pass=" << pass
+              << " phase=" << phase
+              << " requestCurrent="
+              << renderManager.IsVideoOutputPreparationRequestCurrent(*replacementRequest)
+              << " pendingIntent=" << (pending ? pending->intentGeneration : 0)
+              << " pendingSource=" << (pending ? pending->sourceIdentity.sequence : 0)
+              << " recipeIntent="
+              << (recipe.videoOutputPreparationIntent
+                      ? recipe.videoOutputPreparationIntent->intentGeneration : 0)
+              << " recipeSource="
+              << (recipe.videoOutputPreparationIntent
+                      ? recipe.videoOutputPreparationIntent->sourceIdentity.sequence : 0)
+              << " recipeTarget="
+              << (recipe.videoOutputPreparationIntent
+                      ? recipe.videoOutputPreparationIntent->presentationTargetGeneration.value : 0)
+              << " activeTarget="
+              << (targets.active ? targets.active->generation.value : 0)
+              << " preparingTarget="
+              << (targets.preparing ? targets.preparing->generation.value : 0)
+              << " terminalTarget="
+              << (targets.terminal ? targets.terminal->generation.value : 0)
+              << " activeOwner=" << (active ? active->OwnerInstanceIdentity().value : 0)
+              << " activeState=" << (active ? static_cast<int>(active->State()) : -1)
+              << " candidateOwner="
+              << (candidate ? candidate->OwnerInstanceIdentity().value : 0)
+              << " candidateState="
+              << (candidate ? static_cast<int>(candidate->State()) : -1)
+              << " candidateRetirementAuthorized="
+              << (candidate && candidate->UnpresentedCandidateRetirementAuthorized())
+              << " stagedOwner=" << (staged ? staged->candidateOwner.value : 0)
+              << " stagedIntent=" << (staged ? staged->intent.intentGeneration : 0)
+              << " stagedSource=" << (staged ? staged->intent.sourceIdentity.sequence : 0)
+              << " scopeOwner=" << (scope ? scope->runtimeCandidateOwner.value : 0)
+              << " recipeEnvironment="
+              << recipe.outputEnvironment.Identity().displayGeneration << ":"
+              << recipe.outputEnvironment.Identity().settingsGeneration
+              << " nativeEnvironment="
+              << (native ? native->outputEnvironmentIdentity.displayGeneration : 0) << ":"
+              << (native ? native->outputEnvironmentIdentity.settingsGeneration : 0)
+              << " successorGate="
+              << WaylandVulkanOutputRealizationTestAccess::LastSuccessorGateReason(system)
+              << " retainedCandidateOwner="
+              << (retiringCandidate ? retiringCandidate->OwnerInstanceIdentity().value : 0)
+              << " retainedCandidateState="
+              << (retiringCandidate ? static_cast<int>(retiringCandidate->State()) : -1)
+              << " retainedCandidateQuiescent="
+              << (retiringCandidate && retiringCandidate->IsLocallyQuiescent())
+              << " obsoleteGuiTerminal="
+              << guiRetirementCoordinator->IsGuiResourceTerminal(obsoleteGuiResource)
+              << " controllerIntent=" << controllerRecipe.intentGeneration
+              << " recipePending="
+              << WaylandVulkanOutputRealizationTestAccess::RecipeUpdatePending(system)
+              << " controllerReason=" << (reason ? reason : "NONE")
+              << " presents=" << state.presents;
+        };
+
+        std::optional<VulkanRuntimeStagedPreparationObservation> replacementStage;
+
+        for (unsigned int pass = 0; pass < 96 && !replacementStage; ++pass)
+        {
+          CompleteTimeline(state);
+          state.presentFenceStatus = VK_SUCCESS;
+          descriptionHarness->executor->Drain();
+          renderManager.FrameMove();
+
+          observeOverlap(pass, "BEFORE_OWNER");
+          system.ProgressRuntimeStateBeforeRender();
+          observeOverlap(pass, "AFTER_OWNER");
+          const auto progress =
+              WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+          observeOverlap(pass, "AFTER_CONTROLLER");
+
+          const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(targets.active);
+          ASSERT_EQ(targets.active->generation, physicalPredecessor.generation);
+          ASSERT_EQ(targets.active->identity, physicalPredecessor.identity);
+          ASSERT_EQ(state.presents, presentsBefore);
+          ASSERT_NE(progress, VulkanRuntimeGenerationProgress::UNAVAILABLE)
+              << "OVERLAP_CONTROLLER_UNAVAILABLE";
+
+          const auto staged =
+              WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system);
+          if (staged && staged->candidateOwner != oldOwner &&
+              staged->intent.sourceIdentity == replacementRequest->sourceIdentity &&
+              staged->intent.intentGeneration == replacementRequest->intentGeneration)
+            replacementStage = staged;
+        }
+
+        ASSERT_TRUE(replacementStage) << "OVERLAP_REPLACEMENT_NOT_STAGED";
+        EXPECT_TRUE(guiRetirementCoordinator->IsGuiResourceTerminal(obsoleteGuiResource));
+        const auto* remainingCandidate =
+            WaylandVulkanOutputRealizationTestAccess::
+                StagedSuccessorCandidateIncludingStale(system);
+        ASSERT_NE(remainingCandidate, nullptr);
+        EXPECT_NE(remainingCandidate->OwnerInstanceIdentity(), oldOwner);
+        EXPECT_EQ(remainingCandidate->OwnerInstanceIdentity(), replacementStage->candidateOwner);
+
+        const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(targets.terminal);
+        EXPECT_EQ(targets.terminal->generation, oldTarget.generation);
+        EXPECT_EQ(targets.terminal->identity, oldTarget.identity);
+        ASSERT_TRUE(targets.preparing);
+        EXPECT_GT(targets.preparing->generation.value, oldTarget.generation.value);
+        EXPECT_EQ(replacementStage->intent.presentationTargetGeneration,
+                  targets.preparing->generation);
+        EXPECT_EQ(replacementStage->intent.presentationTargetIdentity,
+                  targets.preparing->identity);
+
+        const auto replacementRecipe =
+            WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+        ASSERT_TRUE(replacementRecipe.videoOutputPreparationIntent);
+        EXPECT_EQ(*replacementRecipe.videoOutputPreparationIntent, replacementStage->intent);
+        EXPECT_EQ(replacementRecipe.outputEnvironment.Identity(), latestEnvironment);
+
+        const auto* replacementRuntime =
+            WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
+        ASSERT_NE(replacementRuntime, nullptr);
+        ASSERT_TRUE(replacementRuntime->OutputEnvironment());
+        EXPECT_EQ(replacementRuntime->OutputEnvironment()->Identity(), latestEnvironment);
+        EXPECT_EQ(replacementRuntime->OwnerInstanceIdentity(), replacementStage->candidateOwner);
+
+        EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                         PendingFirstPresentationAuthority(system));
+        EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral());
+        EXPECT_EQ(state.presents, presentsBefore);
+
+        ASSERT_NE(observations, nullptr);
+        observations->overlappingHdrPreparationRetirementCompleted = true;
+
+        GTEST_LOG_(INFO)
+            << "OVERLAP_RECOVERY_COMPLETE oldOwner=" << oldOwner.value
+            << " oldTarget=" << oldTarget.generation.value
+            << " newOwner=" << replacementStage->candidateOwner.value
+            << " newTarget=" << targets.preparing->generation.value;
+
+        return;
+      }
+
       ASSERT_NE(stagedHdrCandidate->VideoGraph(), nullptr);
       auto* const mutableHdrCandidate = const_cast<VulkanRuntimeBundle*>(stagedHdrCandidate);
       KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::SetSoftwareImporter(
@@ -28578,6 +28821,26 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+       NewHdrPreparationSurvivesRetirementOfItsNominatedTarget)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+              .qualifyOverlappingHdrPreparationRetirement = true,
+              .qualifyOwnPendingVideoTransitionAdmission = true,
+          },
+      },
+      &observations);
+  EXPECT_TRUE(observations.overlappingHdrPreparationRetirementCompleted)
+      << "the joined fixture must reach and complete overlapping HDR preparation recovery";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      CurrentRenderManagerTicketAdmitsItsOwnCorrelatedReadyTransitionSuccessor)
 {
   // The candidate's execution passes progress through BeginRender()'s native-frame entry point,
@@ -31196,6 +31459,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "startup.qualifyNativeVideoAdmissionAtStartup");
   expectDisabled(defaults.startup.qualifyHdr10IntentAfterStartupAdmission,
                  "startup.qualifyHdr10IntentAfterStartupAdmission");
+  expectDisabled(defaults.startup.qualifyOverlappingHdrPreparationRetirement,
+                 "startup.qualifyOverlappingHdrPreparationRetirement");
   expectDisabled(defaults.startup.qualifyOwnPendingVideoTransitionAdmission,
                  "startup.qualifyOwnPendingVideoTransitionAdmission");
   expectDisabled(defaults.startup.qualifyEarlyVideoGraphAttachmentExit,

@@ -11025,6 +11025,17 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
         *m_pendingVideoOutputPreparation == *request)
       m_pendingVideoOutputPreparation.reset();
   };
+  const auto retainExactPendingRequest = [this, &request]()
+  {
+    if (!request || !m_renderManager ||
+        !m_renderManager->IsVideoOutputPreparationRequestCurrent(*request))
+      return;
+
+    std::lock_guard lock(m_videoOutputPreparationMutex);
+    if (!m_pendingVideoOutputPreparation)
+      m_pendingVideoOutputPreparation = *request;
+  };
+
   if (!request->IsValid())
   {
     consumeExactPendingRequest();
@@ -11103,6 +11114,14 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
       pendingFirst->hostTicket.presentation &&
       GetPresentationTargetAuthority().IsActivationTicketCurrent(
           *pendingFirst->hostTicket.presentation))
+    return;
+
+  // The obsolete candidate must complete its exact target retirement.
+  // Do not consume a newer preparation against that target in the meantime.
+  const auto retiringPreparationTarget = GetPresentationTargetAuthority().Snapshot().preparing;
+  if (retiringPreparationTarget &&
+      m_runtimeController->IsUnpresentedTargetRetiring(
+          retiringPreparationTarget->generation, retiringPreparationTarget->identity))
     return;
 
   // This request is no longer deferred behind the armed transaction. Claim only the exact
@@ -11231,12 +11250,7 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   {
     // The claim above removed only this exact request. Restore it only if it is still
     // current and no newer publication has occupied the bounded mailbox in the meantime.
-    if (m_renderManager && m_renderManager->IsVideoOutputPreparationRequestCurrent(*request))
-    {
-      std::lock_guard lock(m_videoOutputPreparationMutex);
-      if (!m_pendingVideoOutputPreparation)
-        m_pendingVideoOutputPreparation = *request;
-    }
+    retainExactPendingRequest();
     return;
   }
   if (nomination != PresentationTargetCoordinatorResult::ACCEPTED ||
@@ -11412,6 +11426,20 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   }
   m_runtimeRecipe = std::move(desiredRecipe);
   m_runtimeRecipeUpdatePending = !published;
+
+  // Publishing the new recipe can itself revoke the candidate which
+  // owns its nominated target. Preserve the exact request before that
+  // candidate independently terminalizes the PREPARING slot.
+  if (m_runtimeController->IsUnpresentedTargetRetiring(
+          intent.presentationTargetGeneration, intent.presentationTargetIdentity))
+  {
+    retainExactPendingRequest();
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-VIDEO-PREPARE-INTENT result=DEFERRED "
+        "reason=TARGET_RETIREMENT_REQUIRES_RENOMINATION intent={} target={}",
+        intent.intentGeneration, intent.presentationTargetGeneration.value);
+  }
   if (published)
   {
     const auto refreshed = m_runtimeController->StagedPreparationObservation();

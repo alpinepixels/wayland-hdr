@@ -1489,6 +1489,34 @@ bool VulkanRuntimeGenerationController::CanCancelPreparingPresentationTarget(
          m_activationTransaction->phase != ActivationTransactionPhase::IRREVERSIBLE_FAILED;
 }
 
+bool VulkanRuntimeGenerationController::IsUnpresentedTargetRetiring(
+    KODI::VIDEO::PresentationTargetGeneration generation,
+    const KODI::VIDEO::PresentationTargetIdentity& identity) const noexcept
+{
+  if (!generation.IsValid() || !identity.IsValid() || !m_stagedSuccessor ||
+      !m_stagedSuccessor->stale || !m_stagedSuccessor->candidate)
+    return false;
+
+  const auto& candidate = *m_stagedSuccessor->candidate;
+  return candidate.UnpresentedCandidateRetirementAuthorized() &&
+         !candidate.PresentationCommitEntered() &&
+         candidate.OutputPresentationTargetGeneration() == generation.value &&
+         candidate.OutputPresentationTargetIdentity() == identity;
+}
+
+bool VulkanRuntimeGenerationController::DesiredPreparationTargetWasTerminalized()
+    const noexcept
+{
+  if (!m_recipe.videoOutputPreparationIntent)
+    return false;
+
+  const auto& intent = *m_recipe.videoOutputPreparationIntent;
+  const auto targets = m_host.ObservePresentationTargets();
+  return intent.IsValid() && targets.terminal &&
+         targets.terminal->generation == intent.presentationTargetGeneration &&
+         targets.terminal->identity == intent.presentationTargetIdentity;
+}
+
 std::optional<VulkanRuntimeStagedPreparationObservation>
 VulkanRuntimeGenerationController::StagedPreparationObservation() const noexcept
 {
@@ -4528,6 +4556,15 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
   {
     if (!ProgressStagedSuccessorRetirement())
       return VulkanRuntimeGenerationProgress::CURRENT;
+
+    // Retirement may have terminalized the target still named by the
+    // desired preparation. Let the host consume its retained request
+    // before testing successor admission or quiescing the predecessor.
+    if (DesiredPreparationTargetWasTerminalized())
+    {
+      m_lastProgressFailureReason = "PREPARATION_TARGET_RENOMINATION_REQUIRED";
+      return VulkanRuntimeGenerationProgress::WAITING;
+    }
   }
 
   const bool hasArmedGuiOutputSuccessor =
@@ -5718,13 +5755,18 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::PromoteStaged
   // A cancelled activation can retain its candidate in the staged slot solely
   // to drain outstanding execution and resource ownership. That record is
   // retirement-only and must never re-enter activation or presentation.
-  // Once it has drained, build the replacement in this same pass, as the recipe-change path below
-  // does: the retirement is the event that unblocks it, and no later pass is owed.
+  // Once it has drained, build the replacement in this same pass unless its
+  // exact preparation target was terminalized and requires host renomination.
   if (m_stagedSuccessor->stale)
   {
     if (!ProgressStagedSuccessorRetirement())
     {
       m_lastProgressFailureReason = "STALE_STAGED_SUCCESSOR_RETIREMENT_PENDING";
+      return VulkanRuntimeGenerationProgress::WAITING;
+    }
+    if (DesiredPreparationTargetWasTerminalized())
+    {
+      m_lastProgressFailureReason = "PREPARATION_TARGET_RENOMINATION_REQUIRED";
       return VulkanRuntimeGenerationProgress::WAITING;
     }
     return BuildAndPublishReplacement();
