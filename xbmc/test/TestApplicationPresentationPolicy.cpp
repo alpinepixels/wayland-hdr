@@ -6,6 +6,7 @@
 #include "application/ApplicationPresentationPolicy.h"
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "windowing/WinSystem.h"
 
 #include <memory>
 #include <vector>
@@ -293,4 +294,60 @@ TEST(TestApplicationPresentationPolicy, OwnerDeadlineDoesNotRestartAfterNotifica
   EXPECT_EQ(RemainingOwnerDeadlineNs(first, start + 6ms), 0u);
   EXPECT_EQ(RemainingOwnerDeadlineNs(std::nullopt, start), 0u);
   EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, start - 1ms, std::nullopt), start - 1ms);
+}
+
+
+TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessRetainsConcurrentObservations)
+{
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  readiness.releaseHeld = true;
+  readiness.sdrExecutionOutstanding = true;
+  readiness.feedbackRequested = true;
+  readiness.ordinaryGuiFeedbackPending = true;
+  EXPECT_EQ(readiness.LegacyWait(), IdlePresentWait::PRESENTATION_RELEASE);
+  EXPECT_TRUE(readiness.QualifiedReleaseHold());
+  EXPECT_TRUE(readiness.sdrExecutionOutstanding);
+  EXPECT_TRUE(readiness.feedbackRequested);
+  EXPECT_TRUE(readiness.ordinaryGuiFeedbackPending);
+  readiness.releaseHeld = false;
+  EXPECT_EQ(readiness.LegacyWait(), IdlePresentWait::OUTPUT);
+  EXPECT_TRUE(readiness.feedbackRequested);
+  readiness.sdrExecutionOutstanding = false;
+  EXPECT_EQ(readiness.LegacyWait(), IdlePresentWait::PRESENTATION_FEEDBACK);
+  readiness = {};
+  EXPECT_EQ(readiness.LegacyWait(), IdlePresentWait::NONE);
+  EXPECT_FALSE(readiness.QualifiedReleaseHold());
+  EXPECT_FALSE(readiness.feedbackRequested);
+}
+
+TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessPreservesCompatibilityPriority)
+{
+  // Exhaustively compare the projection against the previous pass classification.
+  for (unsigned mask = 0; mask < 512; ++mask)
+  {
+    const auto bit = [mask](unsigned n) { return (mask & (1u << n)) != 0; };
+    OwnerPresentationReadiness r;
+    r.steadyStateIdle = bit(0);
+    r.outputRetry = bit(1);
+    r.releaseHeld = bit(2);
+    r.sdrExecutionOutstanding = bit(3);
+    r.videoAdmissionIdle = bit(4);
+    r.settledGui = bit(5);
+    r.earlyVideoSelection = bit(6);
+    r.feedbackRequested = bit(7);
+    r.postPresentationCallback = bit(8);
+    const auto previous = r.postPresentationCallback ? IdlePresentWait::POST_PRESENTATION_CALLBACK
+        : r.outputRetry ? IdlePresentWait::OUTPUT
+        : !r.steadyStateIdle ? IdlePresentWait::NONE
+        : r.releaseHeld ? IdlePresentWait::PRESENTATION_RELEASE
+        : r.sdrExecutionOutstanding ? IdlePresentWait::OUTPUT
+        : r.videoAdmissionIdle ? IdlePresentWait::VIDEO_ADMISSION
+        : r.settledGui ? IdlePresentWait::SETTLED_GUI
+        : r.earlyVideoSelection ? IdlePresentWait::VIDEO_SELECTION
+        : r.feedbackRequested ? IdlePresentWait::PRESENTATION_FEEDBACK : IdlePresentWait::OUTPUT;
+    EXPECT_EQ(r.LegacyWait(), previous) << mask;
+    EXPECT_EQ(r.QualifiedReleaseHold(),
+              r.steadyStateIdle && !r.outputRetry && r.releaseHeld) << mask;
+  }
 }

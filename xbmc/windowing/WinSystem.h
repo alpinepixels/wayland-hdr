@@ -135,6 +135,51 @@ enum class IdlePresentWait
   POST_PRESENTATION_CALLBACK,
 };
 
+//! Independent observations from one backend pass. They describe scheduling facts, not
+//! authorization to admit, publish, present or retire resources. A feedback request ID
+//! does not establish physical presentation or even a committed native submission.
+struct OwnerPresentationReadiness
+{
+  bool steadyStateIdle{};
+  bool outputRetry{};
+  bool releaseHeld{};
+  bool sdrExecutionOutstanding{};
+  bool videoAdmissionIdle{};
+  bool settledGui{};
+  bool earlyVideoSelection{};
+  bool feedbackRequested{};
+  bool ordinaryGuiFeedbackPending{};
+  bool postPresentationCallback{};
+
+  //! Temporary compatibility projection for the inherited application pass policy.
+  //! Do not discard the independent facts when selecting a legacy wait.
+  [[nodiscard]] constexpr IdlePresentWait LegacyWait() const noexcept
+  {
+    if (postPresentationCallback)
+      return IdlePresentWait::POST_PRESENTATION_CALLBACK;
+    if (outputRetry)
+      return IdlePresentWait::OUTPUT;
+    if (!steadyStateIdle)
+      return IdlePresentWait::NONE;
+    if (releaseHeld)
+      return IdlePresentWait::PRESENTATION_RELEASE;
+    if (sdrExecutionOutstanding)
+      return IdlePresentWait::OUTPUT;
+    if (videoAdmissionIdle)
+      return IdlePresentWait::VIDEO_ADMISSION;
+    if (settledGui)
+      return IdlePresentWait::SETTLED_GUI;
+    if (earlyVideoSelection)
+      return IdlePresentWait::VIDEO_SELECTION;
+    return feedbackRequested ? IdlePresentWait::PRESENTATION_FEEDBACK : IdlePresentWait::OUTPUT;
+  }
+
+  [[nodiscard]] constexpr bool QualifiedReleaseHold() const noexcept
+  {
+    return steadyStateIdle && !outputRetry && releaseHeld;
+  }
+};
+
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
 enum class IdlePresentProgressWait
 {
@@ -201,12 +246,17 @@ public:
   //! subject to its independent output and ownership authorities.
   [[nodiscard]] virtual bool PrepareRenderFrame() { return true; }
 
-  //! What the most recent presentation pass was left waiting for, if it submitted nothing while
-  //! the backend was in steady state. Reading consumes the report. This is a statement about
-  //! the pass that just ran, not rendering permission; PrepareRenderFrame remains the only gate.
-  [[nodiscard]] virtual IdlePresentWait ConsumeIdlePresentRender() noexcept
+  //! Independent scheduling observations for the most recent backend pass. Reading consumes
+  //! the report. PrepareRenderFrame remains the rendering permission gate.
+  [[nodiscard]] virtual OwnerPresentationReadiness ConsumeOwnerPresentationReadiness() noexcept
   {
-    return IdlePresentWait::NONE;
+    return {};
+  }
+
+  //! Transitional projection retained for legacy callers; no backend stores this classification.
+  [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept
+  {
+    return ConsumeOwnerPresentationReadiness().LegacyWait();
   }
 
   //! Owner-thread snapshot of independently qualified deadlines from the current render pass.

@@ -2504,7 +2504,7 @@ bool CWinSystemWaylandVulkan::BeginRender()
        0, 0, 0, 0, 0});
   // A refused begin is a pass of its own: PresentRender() does not run for it, so this report
   // is the pass's only statement of what it was left waiting for.
-  m_idlePresentRender = IdlePresentWait::NONE;
+  m_ownerPresentationReadiness = {};
   m_ownerPresentationDeadlines = {};
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
@@ -2532,7 +2532,7 @@ bool CWinSystemWaylandVulkan::BeginRender()
       m_runtimeController->StagedExecutionRuntime() == nullptr;
   if (steadyStateRefusal)
   {
-    m_idlePresentRender = IdlePresentWait::OUTPUT;
+    m_ownerPresentationReadiness.outputRetry = true;
     m_ownerAwaitingPresentationFeedback.store(false, std::memory_order_release);
   }
   return false;
@@ -4560,7 +4560,7 @@ bool CWinSystemWaylandVulkan::ShouldDeferSdrNonSubmissionCommit(
 void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 {
   // Every exit that does not reach the steady-state report below leaves the pass non-idle.
-  m_idlePresentRender = IdlePresentWait::NONE;
+  m_ownerPresentationReadiness = {};
   m_ownerPresentationDeadlines = {};
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   const bool genericSdrDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
@@ -7463,20 +7463,19 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   if (steadyStateIdlePass && latchWindowHeld && !retryFirstCandidateAfterFrameCallback)
     m_ownerPresentationDeadlines.presentationRelease = m_latchWindowReleaseDeadline;
 
-  // The first candidate's retry waits for its GPU output, the same event as an output wait.
-  m_idlePresentRender = retryFirstCandidateAfterFrameCallback ? IdlePresentWait::OUTPUT
-                        : !steadyStateIdlePass ? IdlePresentWait::NONE
-                        : latchWindowHeld    ? IdlePresentWait::PRESENTATION_RELEASE
-                        : (sdrOutputInFlight || sdrCompositionInFlight) ? IdlePresentWait::OUTPUT
-                        : videoAdmissionIdle ? IdlePresentWait::VIDEO_ADMISSION
-                        : settledOrdinaryGui ? IdlePresentWait::SETTLED_GUI
-                        : earlyVideoSelectionIdle ? IdlePresentWait::VIDEO_SELECTION
-                        : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
-                                                      : IdlePresentWait::OUTPUT;
+  // Keep simultaneous observations instead of collapsing them into a single wait reason.
+  m_ownerPresentationReadiness.steadyStateIdle = steadyStateIdlePass;
+  m_ownerPresentationReadiness.outputRetry = retryFirstCandidateAfterFrameCallback;
+  m_ownerPresentationReadiness.releaseHeld = latchWindowHeld;
+  m_ownerPresentationReadiness.sdrExecutionOutstanding = sdrOutputInFlight || sdrCompositionInFlight;
+  m_ownerPresentationReadiness.videoAdmissionIdle = videoAdmissionIdle;
+  m_ownerPresentationReadiness.settledGui = settledOrdinaryGui;
+  m_ownerPresentationReadiness.earlyVideoSelection = earlyVideoSelectionIdle;
+  m_ownerPresentationReadiness.feedbackRequested = presentationFeedbackId != 0;
   // Only an exact, completed ordinary SDR output may defer queue replenishment.
   // Release timing alone does not qualify a PQ or transitioning runtime.
   m_idlePresentReleaseMayDeferQueueReplenishment =
-      m_idlePresentRender == IdlePresentWait::PRESENTATION_RELEASE &&
+      m_ownerPresentationReadiness.QualifiedReleaseHold() &&
       pqReadiness == PqFrameReadiness::NOT_PQ && videoLayer && runtime &&
       steadyStateNormalVideoGuiRuntime() == runtime && !m_runtimeRecipeUpdatePending &&
       !presentation.preparing && !presentation.retiring &&
@@ -7488,13 +7487,16 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       runtime->OutputGraph()->Publication().Current() &&
       runtime->OutputGraph()->Publication().Current()->videoSourceIdentity ==
           std::optional{videoPresentation.identity};
-  const bool ordinaryGuiFeedbackPending = steadyStateIdlePass && runtime &&
+  m_ownerPresentationReadiness.ordinaryGuiFeedbackPending = steadyStateIdlePass && runtime &&
       runtime->FrameCoordinator() &&
       runtime->FrameCoordinator()->GuiPresentationDemand().CurrentState() ==
           VulkanGuiPresentationDemand::State::AWAITING_FEEDBACK;
+  // Keep the existing feedback wake policy until independent feedback dispatch is qualified.
+  const auto legacyWait = m_ownerPresentationReadiness.LegacyWait();
   SetOwnerAwaitingPresentationFeedback(
-      m_idlePresentRender == IdlePresentWait::PRESENTATION_FEEDBACK ||
-      m_idlePresentRender == IdlePresentWait::VIDEO_SELECTION || ordinaryGuiFeedbackPending);
+      legacyWait == IdlePresentWait::PRESENTATION_FEEDBACK ||
+      legacyWait == IdlePresentWait::VIDEO_SELECTION ||
+      m_ownerPresentationReadiness.ordinaryGuiFeedbackPending);
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.
@@ -7573,7 +7575,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         *geometry->drawableGeneration == postTargets.active->identity.drawable &&
         *surface == postTargets.active->identity.surface &&
         !HasOpenVulkanSdrReservation(*surface))
-      m_idlePresentRender = IdlePresentWait::POST_PRESENTATION_CALLBACK;
+      m_ownerPresentationReadiness.postPresentationCallback = true;
   }
   if (genericSdrDiagnostics)
   {

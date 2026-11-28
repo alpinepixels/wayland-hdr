@@ -2376,7 +2376,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   {
     // A refused begin ran no GUI, video or presentation pass. Only the backend knows whether it
     // is waiting in steady state; without that report, retry at once as before.
-    return CServiceBroker::GetWinSystem()->ConsumeIdlePresentRender() == IdlePresentWait::OUTPUT
+    return CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness().LegacyWait() ==
+                   IdlePresentWait::OUTPUT
                ? RenderIterationResult::AWAITING_RENDER_ADMISSION
                : RenderIterationResult::PROGRESSED;
   }
@@ -2697,7 +2698,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   const bool retainedGuiWait = retainedGui && nativeVulkanRetention && endRender && videoLayer &&
                                !hasRendered && !guiReconstructionRequested &&
                                !endGuiReconstructionRequested;
-  switch (CServiceBroker::GetWinSystem()->ConsumeIdlePresentRender())
+  const auto readiness = CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness();
+  switch (readiness.LegacyWait())
   {
     case IdlePresentWait::OUTPUT:
       return RenderIterationResult::AWAITING_OUTPUT;

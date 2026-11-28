@@ -174,11 +174,11 @@ public:
       uint64_t observedWorkGeneration = 0) noexcept override;
   [[nodiscard]] bool ContinueIdlePresentProgress(
       const IdlePresentProgressObservation& observation) noexcept override;
-  [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept override
+  [[nodiscard]] OwnerPresentationReadiness ConsumeOwnerPresentationReadiness() noexcept override
   {
-    const IdlePresentWait idle = m_idlePresentRender;
-    m_idlePresentRender = IdlePresentWait::NONE;
-    return idle;
+    const auto readiness = m_ownerPresentationReadiness;
+    m_ownerPresentationReadiness = {};
+    return readiness;
   }
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
   InitialVideoPlaybackReadiness GetInitialVideoPlaybackReadiness() const override;
@@ -650,8 +650,8 @@ private:
   //! time is never chosen. 0 until measured.
   std::atomic<int64_t> m_selectionPreparationNs{0};
   [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs) const noexcept;
-  //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
-  IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
+  //! Owner-thread observations of the latest backend pass, consumed together.
+  OwnerPresentationReadiness m_ownerPresentationReadiness;
   //! Current pass only; independent of consumption of the legacy classification.
   OwnerPresentationDeadlines m_ownerPresentationDeadlines;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};
