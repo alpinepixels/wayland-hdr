@@ -386,3 +386,41 @@ TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessPreservesCompa
     EXPECT_FALSE(gated.retainedGuiWait) << mask;
   }
 }
+
+
+TEST(TestApplicationPresentationPolicy, ApplicationMaintenanceIsAnIndependentAbsoluteObligation)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto start = std::chrono::steady_clock::time_point{} + 100ms;
+  const auto maintenance = start + 5ms;
+  const auto gui = start + 9ms;
+  EXPECT_FALSE(OwnerMaintenanceDue(std::nullopt, start));
+  EXPECT_FALSE(OwnerMaintenanceDue(maintenance, start + 4ms));
+  EXPECT_TRUE(OwnerMaintenanceDue(maintenance, start + 5ms));
+  EXPECT_TRUE(OwnerMaintenanceDue(maintenance, start + 7ms));
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, start + 8ms, start + 10ms,
+                                  maintenance, gui), maintenance);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 25ms, start + 8ms, start + 10ms,
+                                  maintenance, gui), maintenance);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, std::nullopt, std::nullopt,
+                                  maintenance, start + 2ms), start + 2ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, start + 1ms, start + 2ms,
+                                  maintenance, gui), start + 1ms);
+}
+
+TEST(TestApplicationPresentationPolicy, NonRenderingOwnerRetainsCadenceButHonoursMaintenance)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto start = std::chrono::steady_clock::time_point{} + 100ms;
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, std::nullopt), start + 15ms);
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, start + 25ms), start + 15ms);
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, start + 4ms), start + 4ms);
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, start), start);
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, start - 1ms), start - 1ms);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(NonRenderingOwnerDeadline(start, start + 4ms),
+                                     start + 3ms), 1'000'000u);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(NonRenderingOwnerDeadline(start, start + 4ms),
+                                     start + 4ms), 0u);
+}

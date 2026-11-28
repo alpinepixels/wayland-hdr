@@ -1614,10 +1614,12 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
   const auto deadlines = (frameCallbackPending || idlePresentPass)
                              ? CServiceBroker::GetWinSystem()->GetOwnerPresentationDeadlines()
                              : OwnerPresentationDeadlines{};
-  const auto boundDeadline = [&deadlines](auto deadline)
+  const auto maintenanceDeadline = GetApplicationMaintenanceDeadline();
+  const auto boundDeadline = [this, &deadlines, maintenanceDeadline](auto deadline)
   {
     return KODI::APPLICATION::BoundOwnerWaitDeadline(
-        deadline, deadlines.videoSelection, deadlines.presentationRelease);
+        deadline, deadlines.videoSelection, deadlines.presentationRelease, maintenanceDeadline,
+        m_fullscreenGuiProcessDeadline);
   };
   // Presentation feedback wakes the port once per refresh, so while nothing else can change, a
   // feedback wait needs no shorter bound than one refresh: it only limits the cost of a lost
@@ -1700,11 +1702,7 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       {
         continuationDeadline += std::chrono::nanoseconds(
             std::min({outputBoundNs, IDLE_OUTPUT_PROGRESS_BOUND_NS, *selection}));
-        const auto slowRemaining = std::max(0.0f, 500.0f - m_slowTimer.GetElapsedMilliseconds());
-        continuationDeadline = std::min(
-            continuationDeadline,
-            continuationStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                    std::chrono::duration<float, std::milli>{slowRemaining}));
+        continuationDeadline = boundDeadline(continuationDeadline);
       }
     }
     const auto continuationWorkGeneration = [&]()
@@ -1850,16 +1848,18 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
   if ((frameCallbackPending || (idlePresentPass && !idleOutputProgressWaited)) && !m_bStop &&
       appWakePort)
   {
-    // The only timed wake is the existing ProcessSlow maintenance deadline
-    // (which runs after 500 ms). Input, application messages, callback
-    // completion, and callback invalidation wake this wait immediately.
-    constexpr float PROCESS_SLOW_DEADLINE_MS = 501.0f;
+    // Application maintenance has its own absolute deadline. Input, messages,
+    // callback completion and invalidation can wake this wait earlier.
+    // Keep a bounded compatibility wait if the maintenance timer is not yet armed
+    // (for example during a nested startup loop).
     // Presentation feedback wakes this wait, so its bound only limits the cost of a missing
     // wake. An output wait reaches here only when the backend cannot wait on its GPU progress;
     // it is then a poll, kept short because every interval is latency added to the next
     // submission.
-    const float deadlineMs =
-        std::max(0.0f, PROCESS_SLOW_DEADLINE_MS - m_slowTimer.GetElapsedMilliseconds());
+    const float deadlineMs = maintenanceDeadline
+        ? static_cast<float>(KODI::APPLICATION::RemainingOwnerDeadlineNs(
+              maintenanceDeadline, std::chrono::steady_clock::now())) / 1'000'000.0f
+        : 501.0f;
     // A held output is released at a known time and nothing wakes the port for it, so the wait
     // ends exactly then.
     const float releaseMs =
@@ -3533,9 +3533,6 @@ int CApplication::Run()
 {
   CLog::Log(LOGINFO, "Running the application...");
 
-  std::chrono::time_point<std::chrono::steady_clock> lastFrameTime;
-  std::chrono::milliseconds frameTime;
-  const unsigned int noRenderFrameTime = 15; // Simulates ~66fps
   // Borrow, do not share: m_pMsgHandling lives for the whole application, and
   // Stop() (reached from a message handled inside this loop) waits until it is
   // the port's only owner. A shared copy here made that wait always run to its
@@ -3610,15 +3607,15 @@ int CApplication::Run()
         {appIteration, m_bStop, 0, 0, 0, 0, 0, 0, 0});
     // Animate and render a frame
 
-    lastFrameTime = std::chrono::steady_clock::now();
-    const auto passStartTime = lastFrameTime;
+    const auto passStartTime = std::chrono::steady_clock::now();
     {
       KODI::UTILS::FlightDiagnosticSpan processSpan(
           KODI::UTILS::FlightGuiPathReason::APPLICATION_PROCESS,
           {m_bStop, 0, 0, 0, 0, 0, 0, 0, 0});
       KODI::APPLICATION::ApplicationProcessIdentityScope processIdentityScope(
           processSpan.Identity());
-      Process();
+      ProcessImmediateOwnerWork();
+      ServiceApplicationMaintenance();
       processSpan.SetResult(m_bStop ? 0 : 1);
     }
 
@@ -3667,13 +3664,8 @@ int CApplication::Run()
         }
       }
     }
-    else if (!renderGUI)
-    {
-      auto now = std::chrono::steady_clock::now();
-      frameTime = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFrameTime);
-      if (frameTime.count() < noRenderFrameTime)
-        KODI::TIME::Sleep(std::chrono::milliseconds(noRenderFrameTime - frameTime.count()));
-    }
+    else if (!renderGUI && !m_bStop)
+      WaitForNonRenderingWork(passStartTime, wakeGeneration);
 
     // Held output waits on backend GPU progress, including exact pending completion when
     // qualified. Other waits use the application work signal and presentation deadlines.
@@ -4612,6 +4604,13 @@ void CApplication::StartDeferredStartupVideoPlaybackIfReady()
 
 void CApplication::Process()
 {
+  // Nested render loops keep the same owner-service order as Run().
+  ProcessImmediateOwnerWork();
+  ServiceApplicationMaintenance();
+}
+
+void CApplication::ProcessImmediateOwnerWork()
+{
   using KODI::APPLICATION::ApplicationProcessTrace;
   using KODI::APPLICATION::ProcessOperation;
 
@@ -4659,13 +4658,49 @@ void CApplication::Process()
     ApplicationProcessTrace operation(ProcessOperation::SKIN_PENDING_RELOAD);
     GetComponent<CApplicationSkinHandling>()->ProcessPendingSkinReload();
   }
+}
 
-  // do any processing that isn't needed on each run
-  if (m_slowTimer.GetElapsedMilliseconds() > 500)
+std::optional<std::chrono::steady_clock::time_point> CApplication::GetApplicationMaintenanceDeadline() const
+{
+  return m_slowTimer.GetRunningDeadline(500ms);
+}
+
+void CApplication::ServiceApplicationMaintenance()
+{
+  if (m_bStop || !KODI::APPLICATION::OwnerMaintenanceDue(
+                     GetApplicationMaintenanceDeadline(), std::chrono::steady_clock::now()))
+    return;
+
+  // Consume before calling services: a service may enter a nested owner loop.
+  // Preserve the existing restart-on-service cadence, not a catch-up burst.
+  m_slowTimer.Reset();
+  KODI::APPLICATION::ApplicationProcessTrace operation(
+      KODI::APPLICATION::ProcessOperation::PROCESS_SLOW);
+  ProcessSlow();
+}
+
+void CApplication::WaitForNonRenderingWork(std::chrono::steady_clock::time_point passStart,
+                                           uint64_t wakeGeneration)
+{
+  const auto deadline = KODI::APPLICATION::NonRenderingOwnerDeadline(
+      passStart, GetApplicationMaintenanceDeadline());
+  const auto now = std::chrono::steady_clock::now();
+  if (m_bStop || now >= deadline)
+    return;
+
+  if (auto* const port = m_pMsgHandling.get())
   {
-    m_slowTimer.Reset();
-    ApplicationProcessTrace operation(ProcessOperation::PROCESS_SLOW);
-    ProcessSlow();
+    // Like presentation waits, this boundary touches no GUI state. Release the
+    // owner guards while waiting and reacquire before servicing the next obligation.
+    CSingleExit exitGfx(CServiceBroker::GetWinSystem()->GetGfxContext());
+    CSingleExit exitFrameMove(m_frameMoveGuard);
+    port->WorkAvailable().WaitForReasonsUntil(
+        wakeGeneration, ~CApplicationWakeSignal::ReasonMask{0}, deadline);
+  }
+  else
+  {
+    // Startup/teardown compatibility when there is no live work port.
+    KODI::TIME::Sleep(std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
   }
 }
 

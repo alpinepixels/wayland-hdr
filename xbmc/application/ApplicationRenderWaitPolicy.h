@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 
 namespace KODI::APPLICATION
@@ -110,13 +111,33 @@ inline constexpr OwnerRenderPassOpportunity DescribeOwnerRenderPass(
 inline std::chrono::steady_clock::time_point BoundOwnerWaitDeadline(
     std::chrono::steady_clock::time_point existing,
     std::optional<std::chrono::steady_clock::time_point> selection,
-    std::optional<std::chrono::steady_clock::time_point> release) noexcept
+    std::optional<std::chrono::steady_clock::time_point> release,
+    std::optional<std::chrono::steady_clock::time_point> applicationMaintenance = std::nullopt,
+    std::optional<std::chrono::steady_clock::time_point> guiMaintenance = std::nullopt) noexcept
 {
-  if (selection)
-    existing = std::min(existing, *selection);
-  if (release)
-    existing = std::min(existing, *release);
+  for (const auto& deadline : {selection, release, applicationMaintenance, guiMaintenance})
+  {
+    if (deadline)
+      existing = std::min(existing, *deadline);
+  }
   return existing;
+}
+
+//! An unarmed service has no obligation. An expired deadline remains due until serviced.
+inline bool OwnerMaintenanceDue(std::optional<std::chrono::steady_clock::time_point> deadline,
+                                std::chrono::steady_clock::time_point now) noexcept
+{
+  return deadline && now >= *deadline;
+}
+
+//! Retain the legacy cadence for unnotified non-rendering input sources, but never
+//! defer application maintenance past its own deadline. Notifications may end this wait.
+inline std::chrono::steady_clock::time_point NonRenderingOwnerDeadline(
+    std::chrono::steady_clock::time_point passStart,
+    std::optional<std::chrono::steady_clock::time_point> applicationMaintenance) noexcept
+{
+  return BoundOwnerWaitDeadline(passStart + std::chrono::milliseconds(15), std::nullopt,
+                                std::nullopt, applicationMaintenance);
 }
 
 inline uint64_t RemainingOwnerDeadlineNs(

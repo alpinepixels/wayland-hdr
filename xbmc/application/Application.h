@@ -277,6 +277,12 @@ public:
 
 private:
   void StartDeferredStartupVideoPlaybackIfReady();
+  void ProcessImmediateOwnerWork();
+  void ServiceApplicationMaintenance();
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+  GetApplicationMaintenanceDeadline() const;
+  void WaitForNonRenderingWork(std::chrono::steady_clock::time_point passStart,
+                               uint64_t wakeGeneration);
 
   using RenderPassOpportunity = KODI::APPLICATION::OwnerRenderPassOpportunity;
   [[nodiscard]] RenderPassOpportunity RenderFrame();
