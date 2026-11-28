@@ -665,6 +665,12 @@ private:
     bool pq;
     std::chrono::steady_clock::time_point deadline;
   };
+  // Synchronous native-attempt transaction shared by prepared-output presentation routes.
+  struct NativePresentationAttemptInput;
+  struct NativePresentationAttemptResult;
+  [[nodiscard]] NativePresentationAttemptResult AttemptNativePresentation(
+      const NativePresentationAttemptInput& input);
+
   std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
   [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
   struct OwnerVideoSelectionDeadline
