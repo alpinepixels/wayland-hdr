@@ -520,6 +520,28 @@ class FlightAnalyzerTest(unittest.TestCase):
                          ["TIMEOUT", "SIGNAL_CLOSED_AT_RETURN",
                           "SIGNAL_IDENTITY_MISSING_OR_MISMATCHED", "STOP_OBSERVED"])
 
+    def test_owner_wait_joins_multiple_waits_in_one_iteration(self):
+        def event(kind, reason, result, time, facts):
+            return {"component": 21, "event": kind, "reason": reason,
+                    "result": result, "mono_ns": time, "seq": time,
+                    "facts": facts + [0] * (12-len(facts))}
+        events = [
+            event(13, 39, 0, 10, [7, 3, 20, 10, 0, 0, 1, 70]),
+            event(12, 40, 12, 14, [3, 4, 1, 13, 70]),
+            event(14, 39, 1, 15, [7, 3, 4, 10, 15, 1, 0, 20, 70, 0]),
+            event(13, 39, 0, 18, [7, 4, 12, 18, 0, 0, 1, 70]),
+            event(12, 40, 3, 21, [4, 5, 0, 20, 70]),
+            event(14, 39, 1, 22, [7, 4, 5, 18, 22, 1, 0, 12, 70, 0]),
+            event(13, 39, 0, 25, [7, 5, 5, 25, 0, 0, 1, 70]),
+        ]
+        rows = build_owner_wait_observations(events, True)
+        self.assertEqual([row["iteration"] for row in rows], [7, 7, 7])
+        self.assertEqual([row["entry_ns"] for row in rows], [10, 18, 25])
+        self.assertEqual([row["wake_attribution"] for row in rows],
+                         ["MATCHING_NOTIFICATION", "MATCHING_NOTIFICATION",
+                          "MISSING_WAIT_RETURN"])
+        self.assertEqual([row["wake_sources"] for row in rows[:2]], ["12", "3"])
+
     def test_owner_timeout_and_exact_resource_blocker_remain_distinct(self):
         owner_events = [
             {"component": 21, "event": 13, "reason": 39, "result": 0,

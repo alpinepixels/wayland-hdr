@@ -2815,6 +2815,50 @@ void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion() noexcept
                                                      CServiceBroker::GetAppPort()));
 }
 
+bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
+{
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController || IsFrameOpen())
+    return false;
+  auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
+  auto* const foundation = runtime ? runtime->Foundation() : nullptr;
+  const auto* const authority = foundation ? foundation->CompletionIfPresent() : nullptr;
+  const auto* const coordinator = runtime ? runtime->FrameCoordinator() : nullptr;
+  if (!authority || !coordinator)
+    return false;
+
+  // A reason generation is only a wake hint. Revalidate the earliest accepted
+  // runtime dependency and its exact frame transaction, not a bare counter or
+  // a completion from an obsolete runtime. Other command kinds retain their
+  // own ordinary progression until their independent consumers are integrated.
+  const auto dependency = PendingOwnerExecutionCompletion(*runtime);
+  const auto pending = coordinator->ObservePendingFrameExecutionCompletion();
+  if (!dependency || !pending || dependency->Token() != *pending ||
+      !m_idleExactCompletionWake.ShouldWaitForExact(pending) ||
+      authority->Poll(*pending) != VulkanCompletionPollStatus::COMPLETE)
+    return false;
+
+  IdlePresentProgressObservation observation;
+  observation.runtimeOwner = runtime->OwnerInstanceIdentity().value;
+  observation.runtimeGeneration = runtime->Generation();
+  observation.executionContextGeneration = pending->executionContext.contextGeneration;
+  observation.queueFamily = pending->queue.family;
+  observation.queueIndex = pending->queue.index;
+  observation.awaitedCompletionCounter = pending->timelineValue;
+  observation.exactCompletion = true;
+  m_idleExactCompletionWake.MarkCompleted(*pending);
+  if (!ContinueIdlePresentProgress(observation))
+    return false;
+
+  // Do not suppress an application pass unless the exact downstream marker can
+  // actually notify the owner. A failed registration, or an intervening command
+  // from another execution stage, retains ordinary progression.
+  const auto next = PendingOwnerExecutionCompletion(*runtime);
+  const auto nextFrame = coordinator->ObservePendingFrameExecutionCompletion();
+  return next && nextFrame && next->Token() == *nextFrame && *nextFrame != *pending &&
+         m_idleExactCompletionWake.ShouldWaitForExact(nextFrame) &&
+         RegisterOwnerExecutionCompletion(*foundation, *next, CServiceBroker::GetAppPort());
+}
+
 IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
     uint64_t boundNanoseconds,
     IdlePresentProgressObservation* observation,

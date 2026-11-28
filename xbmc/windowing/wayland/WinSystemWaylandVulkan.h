@@ -165,6 +165,7 @@ public:
   }
   [[nodiscard]] uint64_t IdleVideoSelectionDelayNs() const noexcept override;
   void ArmOwnerExecutionCompletion() noexcept override;
+  [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds,
       IdlePresentProgressObservation* observation = nullptr,

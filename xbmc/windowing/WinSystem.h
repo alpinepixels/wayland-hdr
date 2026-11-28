@@ -214,6 +214,12 @@ public:
   //! last presentation wait classification. No admission or presentation authority is granted.
   virtual void ArmOwnerExecutionCompletion() noexcept {}
 
+  //! Owner-side, nonblocking reconciliation after a completion notification. True only
+  //! when the backend proves and arms a distinct downstream execution dependency;
+  //! false requires ordinary progression (including when publication became ready).
+  //! Does not grant new source admission or presentation authority.
+  [[nodiscard]] virtual bool ProgressOwnerExecutionCompletion() noexcept { return false; }
+
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
   //! bound expires. Use only after a pass reported IdlePresentWait::OUTPUT: every step that
   //! publishes the next output ends in GPU completion, which no thread reports to the

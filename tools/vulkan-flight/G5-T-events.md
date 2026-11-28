@@ -51,7 +51,7 @@ observation has already been acquired, so absent detail is not an empty producer
 |---|---|---|
 | 74 `APPLICATION_SCHEDULER_ELIGIBILITY` | `ADMIT` or `REJECT`; result 1/0 | diagnostic ID, application iteration, runtime owner identity, runtime generation, evaluated predicate mask, passed predicate mask, first failed predicate (255 if none), presentation feedback identity, progression calls this opportunity, producer observation status (0 if not obtained), producer work generation (0 if not observed), source sequence (0 if not observed) |
 | 74 producer detail | `STATE`; result is producer observation status | application iteration, runtime owner identity, runtime generation, source epoch, source sequence, timeline generation, pending ticket authority generation, pending ticket value, work generation, producer state flags (bits 0–7: producer transaction, preparation resource, submission, bob, prepared read, read ownership, pending work ticket, prepared candidate ticket), execution-context generation, target generation |
-| 75 `APPLICATION_WAKE_ATTRIBUTION` | `STATE`; result 1 if signalled | application iteration, wake generation snapshot, generation at return, notified, closed at return, elapsed ns, requested wait ns, wait flags (VIDEO_ADMISSION, OUTPUT, PRESENTATION_RELEASE, FRAME_CALLBACK, idle pass in bits 0–4; selection in bit 5; qualified queue-replenishment deferral in bit 6), pending frame callback identity, wake-port instance identity, zero, zero |
+| 75 `APPLICATION_WAKE_ATTRIBUTION` | `STATE`; result 1 if signalled | application iteration, wake generation snapshot, generation at return, notified, closed at return, elapsed ns, requested wait ns, wait flags (VIDEO_ADMISSION, OUTPUT, PRESENTATION_RELEASE, FRAME_CALLBACK, idle pass in bits 0–4; selection in bit 5; qualified queue-replenishment deferral in bit 6; execution-notification continuation in bit 7), pending frame callback identity, wake-port instance identity, zero, zero |
 | 76 `APPLICATION_OUTPUT_WAIT` | `SPAN_BEGIN`; result 0 | span identity, application iteration, requested bound ns, wait flags (OUTPUT, PRESENTATION_FEEDBACK, VIDEO_ADMISSION, PRESENTATION_RELEASE, FRAME_CALLBACK in bits 0–4; bounded downstream SDR continuation in bit 5), pending frame callback identity, then zeroes |
 | 76 `APPLICATION_OUTPUT_WAIT` | `SPAN_END`; result is `IdlePresentProgressWait` (0 unavailable, 1 progressed, 2 timed out) | span identity, application iteration, requested bound ns, actual elapsed ns, backend wait duration ns, runtime owner identity, runtime generation, execution-context generation, packed queue family/index, completion counter at entry (zero if not observed), awaited counter, wait-issued flag |
 
@@ -61,7 +61,10 @@ Reason 81 records exact-completion decisions only. A backend `ADMIT` means the d
 GPU dependency was established. Backend result 19 records an ordinary reconciliation attempt,
 not proof of a new dependency or publication. No outcome grants native
 presentation authority. Application result 4 records a returned downstream wait, not its success;
-join reason 76 for the actual wait outcome.
+join reason 76 for the actual wait outcome. Independent execution notification continuation
+uses reason 75 bit 7 for the subsequent work-signal wait rather than reason 76. The same
+application iteration can contain multiple owner wait boundaries (reason 39); the analyzer
+correlates them by iteration and the exact recorded wait-start timestamp.
 
 Wake causes are joined against existing wake-notification records by wake-port instance and
 generation range. Multiple matching causes are reported together; a single cause is not inferred.

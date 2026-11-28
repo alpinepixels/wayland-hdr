@@ -4,6 +4,7 @@
  */
 
 #include "application/ApplicationRenderWaitPolicy.h"
+#include "application/ApplicationWakeSignal.h"
 
 #include <gtest/gtest.h>
 
@@ -214,4 +215,51 @@ TEST(TestFullscreenGuiMaintenance, OwnerContinuationNeverRenewsWaitOrIgnoresWork
   EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, std::nullopt, true, 7, 7), 0u);
   EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, now + 32ms, false, 7, 7), 0u);
   EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, now + 32ms, true, 7, 8), 0u);
+}
+
+TEST(TestFullscreenGuiMaintenance, IndependentExecutionNotificationPreservesOtherWork)
+{
+  using KODI::APPLICATION::CanProgressOwnerExecutionNotification;
+  EXPECT_TRUE(CanProgressOwnerExecutionNotification(10, 10, 11, 11, 10, true, false));
+  EXPECT_TRUE(CanProgressOwnerExecutionNotification(10, 11, 12, 12, 10, true, false));
+  // Work preceding or concurrent with either wait is not acknowledged by GPU progress.
+  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 11, 12, 12, 11, true, false));
+  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 10, 12, 11, 12, true, false));
+  // A newer notification must not be mistaken for the returned wake.
+  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 10, 11, 12, 10, true, false));
+  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 11, 11, 11, 10, true, false));
+  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 10, 11, 11, 10, false, false));
+  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 10, 11, 11, 11, true, true));
+}
+
+TEST(TestFullscreenGuiMaintenance, ExecutionContinuationDoesNotAcknowledgeLaterNotifications)
+{
+  using KODI::APPLICATION::CanProgressOwnerExecutionNotification;
+  using Reason = ApplicationWakeReason;
+  constexpr auto execution = CApplicationWakeSignal::ReasonBit(Reason::GPU_COMPLETION);
+  constexpr auto others = ~execution;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  CApplicationWakeSignal wake;
+  const auto initial = wake.Snapshot();
+  wake.Notify(Reason::GPU_COMPLETION, 1);
+  const auto first = wake.WaitForReasonsUntil(initial, execution, now);
+  ASSERT_TRUE(CanProgressOwnerExecutionNotification(
+      initial, initial, first.generationAtReturn, wake.SnapshotFor(execution),
+      wake.SnapshotFor(others), first.notified, first.closedAtReturn));
+
+  // Both notifications arrive while the owner reconciles the first marker. The
+  // earlier returned generation must remain the next wait's observation.
+  wake.Notify(Reason::GPU_COMPLETION, 2);
+  wake.Notify(Reason::MESSAGE);
+  const auto second = wake.WaitForReasonsUntil(first.generationAtReturn, ~uint32_t{0}, now);
+  EXPECT_TRUE(second.notified);
+  EXPECT_FALSE(CanProgressOwnerExecutionNotification(
+      initial, first.generationAtReturn, second.generationAtReturn, wake.SnapshotFor(execution),
+      wake.SnapshotFor(others), second.notified, second.closedAtReturn));
+  wake.Close();
+  const auto closed = wake.WaitForReasonsUntil(wake.Snapshot(), execution, now);
+  EXPECT_TRUE(closed.closedAtReturn);
+  EXPECT_FALSE(CanProgressOwnerExecutionNotification(
+      initial, second.generationAtReturn, closed.generationAtReturn, wake.SnapshotFor(execution),
+      wake.SnapshotFor(others), closed.notified, closed.closedAtReturn));
 }

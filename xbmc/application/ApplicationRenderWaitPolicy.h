@@ -99,6 +99,21 @@ inline uint64_t RemainingOwnerContinuationNs(
       std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
 }
 
+//! A notification-only continuation must not consume competing work or a notification
+//! newer than the actual wait return. The original pass snapshot remains the authority
+//! for all non-execution domains, including routine queue replenishment and closure.
+inline bool CanProgressOwnerExecutionNotification(uint64_t passGeneration,
+                                                  uint64_t waitGeneration,
+                                                  uint64_t returnedGeneration,
+                                                  uint64_t executionGeneration,
+                                                  uint64_t otherGeneration,
+                                                  bool notified,
+                                                  bool closed) noexcept
+{
+  return notified && !closed && returnedGeneration > waitGeneration &&
+         executionGeneration == returnedGeneration && otherGeneration <= passGeneration;
+}
+
 //! A fresh observation takes precedence over a deferred maintenance witness.
 inline bool HasQuietGuiWaitObservation(
     const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,

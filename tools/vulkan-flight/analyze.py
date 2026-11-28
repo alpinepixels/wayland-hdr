@@ -5420,7 +5420,7 @@ def build_owner_wait_observations(events, trace_complete):
         f = event["facts"]
         if event["component"] == 21 and event["reason"] == 39:
             if event["event"] == 13:
-                entries[f[0]] = event
+                entries[(f[0], f[3])] = event
         elif event["component"] == 21 and event["reason"] == 40:
             wakes.append(event)
         elif event["component"] == 1 and event["reason"] == 300 and f[0]:
@@ -5439,10 +5439,11 @@ def build_owner_wait_observations(events, trace_complete):
         if event["component"] != 21 or event["reason"] != 39 or event["event"] != 14:
             continue
         f = event["facts"]
-        entry = entries.get(f[0])
+        key = (f[0], f[3])
+        entry = entries.get(key)
         if entry is None or entry["mono_ns"] > event["mono_ns"]:
             entry = None
-        completed.add(f[0])
+        completed.add(key)
         signal_identity = entry["facts"][7] if entry and len(entry["facts"]) > 7 else 0
         callback_identity = entry["facts"][8] if entry and len(entry["facts"]) > 8 else 0
         return_signal_identity = f[8] if len(f) > 8 else 0
@@ -5558,9 +5559,9 @@ def build_owner_wait_observations(events, trace_complete):
             "scheduler_decision_count_for_iteration": len(decisions),
             "evidence": ("COMPLETE_BOUNDARIES" if trace_complete and entry else
                          "INCOMPLETE_OR_MISSING_ENTRY")})
-    for identity, entry in entries.items():
-        if identity not in completed:
-            rows.append({"iteration": identity, "entry_ns": entry["facts"][3],
+    for key, entry in entries.items():
+        if key not in completed:
+            rows.append({"iteration": key[0], "entry_ns": entry["facts"][3],
                          "evidence": "MISSING_RETURN",
                          "readiness_during_wait": "UNKNOWN_NOT_RESAMPLED",
                          "wake_attribution": "MISSING_WAIT_RETURN"})
