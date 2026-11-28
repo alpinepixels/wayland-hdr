@@ -125,7 +125,8 @@ public:
   bool HasStableVideoOsd() const;
   //! Current clean fullscreen lifecycle gate for bounded processing deferral.
   //! Publication demand and render history are not control-processing obligations.
-  bool CanDeferFullscreenVideoProcessing() const;
+  //! When Process Info is required, an empty dialog set cannot qualify.
+  bool CanDeferFullscreenVideoProcessing(bool requireProcessInfo = false) const;
   //! Owner-thread eligibility for retaining a settled, qualified GUI-only publication.
   //! Does not establish backend publication or presentation authority.
   bool CanRetainGuiOnlyWindow() const;
@@ -285,6 +286,7 @@ public:
   void DumpTextureUse();
 #endif
 private:
+  bool HasQualifiedVideoDialogs(bool forProcessing) const;
   bool CanDeferRenderDepth(const CGUIWindow* window) const;
   void AssignRenderDepth(CGUIWindow* window);
   void RenderPass() const;

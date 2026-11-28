@@ -1852,15 +1852,16 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           windowManager.IsWindowActive(WINDOW_DIALOG_PLAYER_PROCESS_INFO, false);
       const bool visibleModal = windowManager.HasVisibleModalDialog();
       const bool osdActive = windowManager.IsWindowActive(WINDOW_DIALOG_VIDEO_OSD, false);
-      const bool stableProcessInfo = processInfoActive && !osdActive &&
+      // Establish the cheap dialog context first. Current lifecycle and control
+      // authority are qualified once below, only for an otherwise eligible wait.
+      const bool processInfoContext = processInfoActive && !osdActive &&
           CGUIWindowManager::IsRetainedVideoOsdEnabled() && !windowManager.IsNested() &&
           (!visibleModal ||
-           windowManager.GetTopmostModalDialog() == WINDOW_DIALOG_PLAYER_PROCESS_INFO) &&
-          windowManager.HasStableVideoOsd();
-      const bool guiEligible = KODI::APPLICATION::EarlyVideoSelectionGuiEligible(
-          guiActive, visibleModal, processInfoActive, stableProcessInfo);
-      const bool baseEligible = (ownerObservation || ownerMaintenanceDeadline) && guiEligible &&
-          skin && skin->ID() == "skin.estuary" &&
+           windowManager.GetTopmostModalDialog() == WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+      const bool guiContextEligible = KODI::APPLICATION::EarlyVideoSelectionGuiEligible(
+          guiActive, visibleModal, processInfoActive, processInfoContext);
+      const bool baseEligible = (ownerObservation || ownerMaintenanceDeadline) &&
+          guiContextEligible && skin && skin->ID() == "skin.estuary" &&
           m_lastProcessedActiveWindow == WINDOW_FULLSCREEN_VIDEO &&
           windowManager.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
           !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingGuiPublication() &&
@@ -1884,10 +1885,14 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       // Observe exact subtitle publication after rendering, never carry it
       // across a render or wait boundary.
       const bool subtitleVisible = baseEligible && appPlayer->GetSubtitleVisible();
+      const bool needsProcessingQualification = ownerMaintenanceDeadline || subtitleVisible;
+      // A current processing qualification requiring Process Info also proves
+      // its stable dialog lifecycle. Do not walk the same dialogs twice.
       const bool eligible = baseEligible &&
-          ((!ownerMaintenanceDeadline && !subtitleVisible) ||
-           (CanMaintainFullscreenGuiProcessing(*appPlayer) &&
-            (!subtitleVisible || appPlayer->CanSkipPlayerGuiPassForRetainedVideo())));
+          (needsProcessingQualification
+               ? (CanMaintainFullscreenGuiProcessing(*appPlayer, processInfoActive) &&
+                  (!subtitleVisible || appPlayer->CanSkipPlayerGuiPassForRetainedVideo()))
+               : (!processInfoActive || windowManager.HasStableVideoOsd()));
       const auto now = std::chrono::steady_clock::now();
       // Revalidate the exact non-sliding deadline and GUI work generation
       // after the current publication observation.
@@ -3058,7 +3063,8 @@ void CApplication::UnlockFrameMoveGuard()
   m_frameMoveGuard.unlock();
 }
 
-bool CApplication::CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer)
+bool CApplication::CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer,
+                                                      bool requireProcessInfo)
 {
   const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
   auto* const winSystem = CServiceBroker::GetWinSystem();
@@ -3077,12 +3083,12 @@ bool CApplication::CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPla
       appPlayer.IsCaching() || appPlayer.IsInMenu() ||
       appPlayer.GetSeekHandler().InProgress() ||
       m_pInertialScrollingHandler->IsScrolling() || m_WaitingExternalCalls != 0 ||
-      CGUIDialogKaiToast::HasPendingNotifications() ||
-      !windowManager.CanDeferFullscreenVideoProcessing())
+      CGUIDialogKaiToast::HasPendingNotifications())
     return false;
 
   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
-  if (!skin || skin->ID() != "skin.estuary")
+  if (!skin || skin->ID() != "skin.estuary" ||
+      !windowManager.CanDeferFullscreenVideoProcessing(requireProcessInfo))
     return false;
 
   // Control processing does not own subtitle publication. DriveRenderLoop

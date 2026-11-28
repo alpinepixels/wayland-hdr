@@ -1583,19 +1583,27 @@ bool CGUIWindowManager::HasStableVideoOsd() const
       fullscreen->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
     return false;
 
-  // Estuary's ordinary playback OSD includes companion dialogs.
-  // Qualify the ordinary playback OSD and built-in Media Information.
-  // Arbitrary skin dialogs and debug overlays remain outside this retention contract.
+  return HasQualifiedVideoDialogs(false);
+}
+
+bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing) const
+{
+  // The caller holds the graphics lock and has qualified the fullscreen window.
+  // Publication retention accepts the ordinary OSD; processing deferral only
+  // accepts the built-in Process Info dialog and its qualified companions.
   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
   const bool estuary = skin && skin->ID() == "skin.estuary";
   constexpr int ESTUARY_TOP_BAR_OVERLAY = 11109;
-
   bool foundOsd = false;
   bool foundMediaInfo = false;
   for (const auto& dialog : m_activeDialogs)
   {
     if (!dialog->IsDialogRunning())
+    {
+      if (forProcessing)
+        return false;
       continue;
+    }
 
     if (!dialog->HasProcessed() ||
         dialog->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
@@ -1603,43 +1611,40 @@ bool CGUIWindowManager::HasStableVideoOsd() const
       return false;
 
     const int id = dialog->GetID();
-
     if (id == WINDOW_DIALOG_VIDEO_OSD)
     {
-      if (foundOsd)
+      if (forProcessing || foundOsd)
         return false;
-
       foundOsd = true;
-      continue;
     }
-
-    if (id == WINDOW_DIALOG_PLAYER_PROCESS_INFO && !dialog->IsCustom())
+    else if (id == WINDOW_DIALOG_PLAYER_PROCESS_INFO && !dialog->IsCustom())
     {
       if (foundMediaInfo)
         return false;
-
       foundMediaInfo = true;
-      continue;
+    }
+    else
+    {
+      const bool companion = estuary && !dialog->IsModalDialog() &&
+          (id == WINDOW_DIALOG_SEEK_BAR ||
+           (id == ESTUARY_TOP_BAR_OVERLAY && dialog->IsCustom() &&
+            StringUtils::EqualsNoCase(
+                URIUtils::GetFileName(dialog->GetProperty("xmlfile").asString()),
+                "Custom_1109_TopBarOverlay.xml")));
+      if (!companion)
+        return false;
     }
 
-    if (estuary && id == WINDOW_DIALOG_SEEK_BAR &&
-        !dialog->IsModalDialog())
-      continue;
-
-    if (estuary && id == ESTUARY_TOP_BAR_OVERLAY &&
-        dialog->IsCustom() && !dialog->IsModalDialog() &&
-        StringUtils::EqualsNoCase(
-            URIUtils::GetFileName(dialog->GetProperty("xmlfile").asString()),
-            "Custom_1109_TopBarOverlay.xml"))
-      continue;
-
-    return false;
+    // Retention has its own unrendered-content gate. Processing additionally
+    // requires the current control hierarchy to qualify for deferral.
+    if (forProcessing && (dialog->IsControlDirty() || !dialog->CanRetainGuiOnlyControl()))
+      return false;
   }
 
-  return foundOsd || foundMediaInfo;
+  return foundMediaInfo || (!forProcessing && foundOsd);
 }
 
-bool CGUIWindowManager::CanDeferFullscreenVideoProcessing() const
+bool CGUIWindowManager::CanDeferFullscreenVideoProcessing(bool requireProcessInfo) const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || IsNested() || m_waitingForWindowClose ||
@@ -1657,24 +1662,9 @@ bool CGUIWindowManager::CanDeferFullscreenVideoProcessing() const
   // Rendering a completed publication does not itself create control work.
   // The owner still requires a complete, quiet traversal and a live deadline.
   if (m_activeDialogs.empty())
-    return true;
+    return !requireProcessInfo;
 
-  // Only the built-in Process Info dialog and its qualified companions may
-  // share bounded fullscreen maintenance. Ordinary OSD navigation remains eager.
-  if (!HasStableVideoOsd())
-    return false;
-
-  bool foundProcessInfo = false;
-  for (const auto& dialog : m_activeDialogs)
-  {
-    if (!dialog->IsDialogRunning() || dialog->GetID() == WINDOW_DIALOG_VIDEO_OSD ||
-        dialog->IsControlDirty() || !dialog->CanRetainGuiOnlyControl())
-      return false;
-
-    foundProcessInfo |= dialog->GetID() == WINDOW_DIALOG_PLAYER_PROCESS_INFO;
-  }
-
-  return foundProcessInfo;
+  return HasQualifiedVideoDialogs(true);
 }
 
 bool CGUIWindowManager::CanDeferRenderDepth(const CGUIWindow* window) const

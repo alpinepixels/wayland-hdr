@@ -1674,6 +1674,8 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
     ASSERT_TRUE(manager.CanDeferFullscreenVideoProcessing());
   };
   settle();
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.HasStableVideoOsd());
 
   // Ordinary fullscreen controls remain settled across a publication-only
   // request and actual zero-age reconstruction, just as Process Info does.
@@ -1705,6 +1707,8 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   // A clean, processed information dialog shares the same processing
   // contract as ordinary fullscreen, independently of rendering history.
   settle();
+  ASSERT_TRUE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_TRUE(manager.HasStableVideoOsd());
 
   // A forced zero-age reconstruction of already processed content needs no
   // global invalidation (for example, a new subtitle publication).
@@ -1739,8 +1743,12 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
 
   // New dialog work must invalidate that authority.
   info->SetInvalid();
+  // Lifecycle stability alone is not current processing authority.
+  EXPECT_TRUE(manager.HasStableVideoOsd());
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
   settle();
+  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing(true));
   manager.MarkDirty();
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   settle();
@@ -1758,6 +1766,7 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   manager.RemoveDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   settle();
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
 
   manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
   settle();
