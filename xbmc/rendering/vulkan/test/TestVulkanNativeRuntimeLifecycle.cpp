@@ -1326,6 +1326,95 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, CompletedSubtitleObservationSurvivesRenderFrameClosure)
+{
+  TEST::NativeGraphState state;
+  TEST::ScopedVulkanGuiTextureTestServices guiServices;
+  auto recipe = TEST::GuiOnlyRecipe();
+  recipe.guiDrawApi.clearAttachments =
+      +[](VkCommandBuffer, uint32_t, const VkClearAttachment*,
+          uint32_t, const VkClearRect*) {};
+  auto result = TEST::BuildGuiOnlyRuntime(state, 1, recipe);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  auto& bundle = *result.bundle;
+
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+  struct DetachHost
+  {
+    CRenderSystemVulkan& host;
+    ~DetachHost() { host.DetachRuntimeBundle(); }
+  } detach{renderSystem};
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(bundle.GuiGraph());
+  auto& bridge = bundle.GuiGraph()->Frame();
+  auto& pool = bundle.GuiGraph()->Targets();
+  constexpr uint64_t subtitleEpoch = 17;
+  constexpr uint64_t subtitleRevision = 3;
+  const VulkanGuiSubtitleContentStamp stamp{subtitleEpoch, subtitleRevision};
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
+  EXPECT_FALSE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+  EXPECT_FALSE(renderSystem.RecordGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+
+  // Seed defined content, but not a subtitle witness.
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  ASSERT_FALSE(pool.CurrentSubtitlePublication());
+  static_cast<void>(bridge.ConsumeFullReconstructionRequest());
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+  static_cast<void>(renderSystem.ConsumeGuiReconstructionRequest());
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  // Match the application: acknowledge acquisition-driven reconstruction
+  // before fully materializing the new GUI publication.
+  static_cast<void>(renderSystem.ConsumeGuiReconstructionRequest());
+  ASSERT_TRUE(renderSystem.ClearBuffers(0));
+  ASSERT_TRUE(renderSystem.RecordGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+  EXPECT_FALSE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+  state.autoComplete = false;
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.EndRender());
+  ASSERT_FALSE(renderSystem.IsFrameOpen());
+  EXPECT_FALSE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+  EXPECT_FALSE(renderSystem.RecordGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+
+  CompleteTimeline(state);
+  ASSERT_EQ(bridge.Poll(), VulkanGuiConsumerStatus::RECORDED);
+  const auto publication = pool.CurrentSubtitlePublication();
+  ASSERT_TRUE(publication);
+  ASSERT_EQ(publication->subtitle, stamp);
+  const auto identity = pool.CurrentContentIdentity();
+  ASSERT_TRUE(identity);
+  const auto signal = state.lastTimelineSignalValue;
+
+  // EndRender resets deferred admission. Re-arm it for this observer-only frame.
+  renderSystem.SetGuiAdmissionDeferred(true);
+  ASSERT_TRUE(renderSystem.BeginRender());
+  ASSERT_TRUE(renderSystem.CanReuseCurrentGuiPublication());
+  ASSERT_TRUE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+  ASSERT_TRUE(renderSystem.EndRender());
+  ASSERT_FALSE(renderSystem.IsFrameOpen());
+  ASSERT_TRUE(pool.HasCurrentSubtitleContent(stamp));
+  ASSERT_EQ(pool.CurrentContentIdentity(), identity);
+  ASSERT_EQ(state.lastTimelineSignalValue, signal);
+  EXPECT_TRUE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision))
+      << "Completed subtitle observation must survive frame closure";
+  EXPECT_FALSE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision + 1));
+  EXPECT_FALSE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch + 1, subtitleRevision));
+  EXPECT_FALSE(renderSystem.RecordGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+  EXPECT_FALSE(renderSystem.CanReuseCurrentGuiPublication());
+  EXPECT_EQ(pool.CurrentContentIdentity(), identity);
+  EXPECT_EQ(state.lastTimelineSignalValue, signal);
+
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(false, std::nullopt));
+  EXPECT_FALSE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, std::nullopt));
+  ASSERT_TRUE(renderSystem.ClearBuffers(0));
+  EXPECT_FALSE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+  renderSystem.DetachRuntimeBundle();
+  EXPECT_FALSE(renderSystem.HasCurrentGuiSubtitleContent(subtitleEpoch, subtitleRevision));
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
        G5B2bGuiOnlyRetentionRequiresCompletedQualifiedClear)
 {

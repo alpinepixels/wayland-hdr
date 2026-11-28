@@ -412,8 +412,16 @@ bool CRenderSystemVulkan::HasCurrentGuiSubtitleContent(uint64_t epoch,
 {
   if (!m_bRenderCreated || !m_bundle || !m_bundle->IsActive() ||
       !m_bundle->HasNativeGraph() || !m_bundle->IsVideoFrameExpected() ||
-      !m_state.frameOpen || m_state.runtimeGeneration != m_bundle->Generation() ||
+      m_state.runtimeGeneration != m_bundle->Generation() ||
       m_preparedHostActivation || ShouldSuppressGuiRendering())
+    return false;
+
+  // Owner-side maintenance observes completed content between render frames.
+  // Unlike recording or reuse admission, this query neither acquires a target
+  // nor authorizes a submission. Pending host reconstruction still vetoes
+  // maintenance; the open-frame caller handles those requests separately.
+  if (!m_state.frameOpen &&
+      (m_state.clearRequested || m_guiReconstructionRequested.load(std::memory_order_acquire)))
     return false;
 
   auto* gui = m_bundle->GuiGraph();
