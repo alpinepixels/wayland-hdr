@@ -221,6 +221,29 @@ TEST(TestOverlayContentState, EmptySlotPreparationPreservesExactObservationAcros
   EXPECT_EQ(renderer.ObservedGuiContent(2, empty, empty, empty), first);
 }
 
+TEST(TestOverlayContentState, PreparationReportsPublicationDemandWithoutDirtyingGui)
+{
+  COverlayPreparationProbe renderer;
+  const CRect empty;
+  EXPECT_FALSE(renderer.PrepareOverlays(1));
+  auto bitmap = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+  renderer.AddOverlay(bitmap, 0.0, 1);
+  EXPECT_TRUE(renderer.PrepareOverlays(1));
+  const auto visible = renderer.ObservedGuiContent(1, empty, empty, empty);
+  ASSERT_TRUE(visible);
+  // Unconverted bitmap work must continue to request a publication.
+  EXPECT_TRUE(renderer.PrepareOverlays(1));
+  bitmap->m_textureid = 17;
+  EXPECT_FALSE(renderer.PrepareOverlays(1));
+  EXPECT_EQ(renderer.ObservedGuiContent(1, empty, empty, empty), visible);
+  EXPECT_TRUE(renderer.PrepareOverlays(2));
+  const auto disappeared = renderer.ObservedGuiContent(2, empty, empty, empty);
+  ASSERT_TRUE(disappeared);
+  EXPECT_GT(disappeared->revision, visible->revision);
+  EXPECT_FALSE(renderer.PrepareOverlays(2));
+  EXPECT_FALSE(renderer.PrepareOverlays(-1));
+}
+
 namespace
 {
 class CSubtitlePositionProbe : public OVERLAY::CRenderer

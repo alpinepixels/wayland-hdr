@@ -1863,7 +1863,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           skin && skin->ID() == "skin.estuary" &&
           m_lastProcessedActiveWindow == WINDOW_FULLSCREEN_VIDEO &&
           windowManager.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
-          !windowManager.HasUnrenderedGuiChanges() && !osdActive &&
+          !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingGuiPublication() &&
+          !osdActive &&
           appPlayer->IsPlayingVideo() && !appPlayer->IsPausedPlayback() && !appPlayer->IsInMenu() &&
           !m_pInertialScrollingHandler->IsScrolling() &&
           !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0 &&
@@ -2127,12 +2128,15 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
               appPlayer->IsPlayingVideo() && activeWindow != WINDOW_FULLSCREEN_VIDEO && guiEnabled,
               guiEnabled);
   }
-  const bool forceGuiReconstruction = guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  const bool backendReconstruction = guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
+  if (backendReconstruction)
+    windowManager.RequestGuiPublication();
+  const bool forceGuiReconstruction =
+      guiEnabled && (backendReconstruction || windowManager.HasPendingGuiPublication());
   if (forceGuiReconstruction)
-  {
-    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
     m_skipGuiRender = false;
-  }
 
   // render gui layer
   // A window activated after this iteration's GUI processing (input and messages are handled
@@ -2144,8 +2148,6 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() != m_lastProcessedActiveWindow;
   bool guiWillRender = guiEnabled && !activeWindowUnprocessed &&
                        (forceGuiReconstruction || !m_skipGuiRender);
-  auto* winSystem = CServiceBroker::GetWinSystem();
-  auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
   const bool retainedOsdEnabled = CGUIWindowManager::IsRetainedVideoOsdEnabled();
   const bool nativeVulkanRetention =
       renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
@@ -2197,7 +2199,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     guiWillRender = true;
     m_skipGuiRender = false;
     if (!windowManager.HasPendingInvalidation())
-      windowManager.MarkDirty();
+      windowManager.RequestGuiPublication();
   }
   bool retainedGui = false;
   GuiCompositeRenderDisposition guiCompositeDisposition = GuiCompositeRenderDisposition::DIRECT;
@@ -2216,8 +2218,10 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
                   RetentionPredicate::VIDEO_RENDERING) &&
       probe.Check(!appPlayer->IsInMenu(), "player-menu", RetentionPredicate::NOT_PLAYER_MENU) &&
       probe.Check(!videoGuiWork, videoGuiWorkReason, RetentionPredicate::NO_PLAYER_GUI_WORK) &&
-      probe.Check(!m_lastGuiRenderHadVideoGuiWork, "previous-video-gui-work",
-                  RetentionPredicate::NO_PREVIOUS_PLAYER_GUI_WORK) &&
+      // Native current publication authority supersedes the previous-pass
+      // heuristic. The backend still validates reuse admission below.
+      probe.Check(nativeVulkanRetention || !m_lastGuiRenderHadVideoGuiWork,
+                  "previous-video-gui-work", RetentionPredicate::NO_PREVIOUS_PLAYER_GUI_WORK) &&
       probe.Check(!winSystem->IsVideoOutputPresentationBlocked(), "output-blocked",
                   RetentionPredicate::OUTPUT_NOT_BLOCKED) &&
       probe.Check(!windowManager.HasUnrenderedGuiChanges(), "unrendered-gui-changes",
@@ -2295,16 +2299,13 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
          m_skipGuiRender, CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions(), beginRender,
          appPlayer->IsRenderingVideoLayer(), appPlayer->IsPlayingVideo(),
          static_cast<uint64_t>(guiCompositeDisposition), 0, 0});
-  // A Vulkan successor target may require a full retained-image reconstruction.
-  // BeginGuiComposite acquires that target, so consume this request here—before
-  // GUIWindowManager::Render computes/uses its dirty-region list.
-  // With buffer age 0 that Render already redraws the whole target, so the request needs nothing
-  // more. MarkDirty would also mark every window dirty for the next Process; since every pooled
-  // target acquisition requests reconstruction, each GUI render would then force the next one.
+  // Target acquisition may raise a reconstruction obligation. Route it through
+  // the same publication request before Render consumes the admitted target.
+  // Keep the existing zero-age handling on other backends.
   const bool guiReconstructionRequested =
       guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
-  if (guiReconstructionRequested && CServiceBroker::GetWinSystem()->GetBufferAge() != 0)
-    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+  if (guiReconstructionRequested && (nativeVulkanRetention || winSystem->GetBufferAge() != 0))
+    windowManager.RequestGuiPublication();
   KODI_VULKAN_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-FRAME-DISPATCH APP_RENDER_GUI_DECISION enabled={} force={} willRender={} "
@@ -2404,7 +2405,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
                               endRender, hasRendered);
   const bool endGuiReconstructionRequested = renderSystem->ConsumeGuiReconstructionRequest();
   if (endGuiReconstructionRequested)
-    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+    windowManager.RequestGuiPublication();
 
   // reset our info cache - we do this at the end of Render so that it is
   // fresh for the next process(), or after a windowclose animation (where process()

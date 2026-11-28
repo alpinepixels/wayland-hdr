@@ -148,10 +148,10 @@ namespace OVERLAY {
      *  Called once per frame on the GUI/main thread before the GUI walk-skip
      *  decision. Caches the ASS_Image* and detect_change flag on each
      *  SElement so ConvertLibass can consume them during the walk without
-     *  re-entering libass. Calls MarkDirty internally when libass reports
-     *  a visible or changed subtitle.
+     *  re-entering libass. Returns whether changed content or pending bitmap
+     *  conversion requires a GUI publication. The caller owns notification policy.
      */
-    void PrepareOverlays(int idx);
+    bool PrepareOverlays(int idx);
 
     /*!
      * \brief Release resources

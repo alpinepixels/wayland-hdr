@@ -100,6 +100,12 @@ public:
    */
   void MarkDirty();
 
+  // Owner-thread publication demand: reconstruct the target without invalidating
+  // already processed controls when the native backend redraws the whole target.
+  // Other backends retain their existing dirty-region contract.
+  void RequestGuiPublication();
+  bool HasPendingGuiPublication() const { return m_guiPublicationRequested; }
+
   /*! \brief Mark a region as dirty, forcing a redraw at the next Render()
    */
   void MarkDirty(const CRect& rect);
@@ -368,6 +374,9 @@ private:
   // Owner-thread state: the last Process pass deferred depth preparation.
   // A render-only pass must also prepare fresh depth when this is set.
   bool m_renderDepthDeferred{false};
+  // Separate from control dirtiness. Survives processing and refused admission.
+  // Consumed by Render; the backend owns completion and failed-publication retry.
+  bool m_guiPublicationRequested{false};
   CDirtyRegionList m_dirtyregions;
   std::atomic_bool m_unrenderedGuiChanges{true};
   CDirtyRegionTracker m_tracker;

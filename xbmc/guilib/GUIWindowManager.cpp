@@ -77,6 +77,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 // Dialog includes
 #include "music/dialogs/GUIDialogMusicOSD.h"
@@ -1547,7 +1548,7 @@ bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
       CGUIControlProfiler::IsRunning())
     return false;
 
-  if (m_unrenderedGuiChanges.load(std::memory_order_acquire) ||
+  if (HasPendingGuiPublication() || m_unrenderedGuiChanges.load(std::memory_order_acquire) ||
       !m_dirtyregions.empty() || HasPendingInvalidation())
     return false;
 
@@ -1864,6 +1865,19 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
   return processingObservation.GetObservation();
 }
 
+void CGUIWindowManager::RequestGuiPublication()
+{
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto* renderSystem = winSystem->GetRenderSystem();
+  if (renderSystem && renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
+      winSystem->GetName() == "wayland-vulkan" && winSystem->GetBufferAge() == 0)
+  {
+    m_guiPublicationRequested = true;
+    return;
+  }
+  MarkDirty();
+}
+
 void CGUIWindowManager::MarkDirty()
 {
   MarkDirty(CRect(0, 0, float(CServiceBroker::GetWinSystem()->GetGfxContext().GetWidth()), float(CServiceBroker::GetWinSystem()->GetGfxContext().GetHeight())));
@@ -2050,6 +2064,9 @@ bool CGUIWindowManager::Render()
     m_tracker.CleanMarkedRegions(10);
 
   CDirtyRegionList dirtyRegions = m_tracker.GetDirtyRegions();
+  // Consume only after a render pass has actually been admitted. A request
+  // raised during rendering is left pending for the next pass.
+  const bool publicationRequested = std::exchange(m_guiPublicationRequested, false);
   const bool hadPendingInvalidation = m_pendingInvalidation.exchange(false, std::memory_order_acq_rel);
   if (hadPendingInvalidation && KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
@@ -2089,7 +2106,7 @@ bool CGUIWindowManager::Render()
   };
   // If we visualize the regions we will always render the entire viewport
   // If the buffer age is zero, the current content is undefined and has to be rendered
-  if (visualizeDirtyRegions || bufferAge == 0 ||
+  if (publicationRequested || visualizeDirtyRegions || bufferAge == 0 ||
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions ==
           DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS)
   {

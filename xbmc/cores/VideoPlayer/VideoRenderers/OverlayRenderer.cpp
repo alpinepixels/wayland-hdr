@@ -607,7 +607,7 @@ void CRenderer::CreateSubtitlesStyle()
   m_overlayStyle->lineSpacing = settings->GetLineSpacing();
 }
 
-void CRenderer::PrepareOverlays(int idx)
+bool CRenderer::PrepareOverlays(int idx)
 {
   std::unique_lock lock(m_section);
   const bool validSlot = idx >= 0 && idx < NUM_BUFFERS;
@@ -621,7 +621,7 @@ void CRenderer::PrepareOverlays(int idx)
           KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE))
   {
     m_preparedIdx = idx;
-    return;
+    return false;
   }
 
   m_contentState.BeginObservation();
@@ -636,14 +636,12 @@ void CRenderer::PrepareOverlays(int idx)
   if (!validSlot)
   {
     m_preparedIdx = -1;
-    if (m_contentState.FinishObservation())
-      MarkDirty();
-    return;
+    return m_contentState.FinishObservation();
   }
 
   m_preparedIdx = idx;
 
-  bool doMarkDirty = false;
+  bool publicationRequired = false;
   bool pixelsChanged = false;
   bool hasImageSpu = false;
   for (auto& e : m_buffers[idx])
@@ -662,7 +660,7 @@ void CRenderer::PrepareOverlays(int idx)
       hasImageSpu = true;
       m_contentState.ObserveVisible(e.overlay_dvd);
       if (o.m_textureid == 0)
-        doMarkDirty = true;
+        publicationRequired = true;
       continue;
     }
 
@@ -791,7 +789,7 @@ void CRenderer::PrepareOverlays(int idx)
   // Compare the complete ordered visible set, including replacements and
   // disappearance of individual cues or the whole libass container.
   if (m_contentState.FinishObservation(pixelsChanged))
-    doMarkDirty = true;
+    publicationRequired = true;
 
   // Subtitle diagnostic category: log each change in what the renderer holds for the slot.
   if (::KODI::UTILS::VulkanDiagnosticControl::IsEnabled(
@@ -816,14 +814,13 @@ void CRenderer::PrepareOverlays(int idx)
       s_lastImageSpu = hasImageSpu;
       KODI_VULKAN_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VulkanDiagnosticCategory::SUBTITLE, LOGDEBUG,
                 "SUBTITLE-DIAG prepare idx={} elements={} libassImages={} libassPts={:.3f} "
-                "imageSpu={} markDirty={} videoRect={}x{}",
+                "imageSpu={} publicationRequired={} videoRect={}x{}",
                 idx, m_buffers[idx].size(), libassImages, libassPts / 1000000.0, hasImageSpu,
-                doMarkDirty, m_rd.Width(), m_rd.Height());
+                publicationRequired, m_rd.Width(), m_rd.Height());
     }
   }
 
-  if (doMarkDirty)
-    MarkDirty();
+  return publicationRequired;
 }
 
 CRenderer::SElement& CRenderer::PreparedLibassElement(SElement& e)

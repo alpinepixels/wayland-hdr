@@ -1630,7 +1630,13 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   class CZeroAgeWinSystem : public CTestWinSystem
   {
   public:
-    int GetBufferAge() override { return 0; }
+    CZeroAgeWinSystem()
+    {
+      static_cast<CTestRenderSystem*>(GetRenderSystem())->backend = RenderBackend::VULKAN;
+    }
+    const std::string GetName() override { return "wayland-vulkan"; }
+    int GetBufferAge() override { return bufferAge; }
+    int bufferAge{0};
   };
 
   class CActiveInfoDialog : public CGUIDialog
@@ -1694,6 +1700,37 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
 
   // A clean, processed information dialog may share maintenance immediately
   // after rendering, without waiting for the historical activity hold.
+  settle(true);
+
+  // A forced zero-age reconstruction of already processed content needs no
+  // global invalidation (for example, a new subtitle publication).
+  ASSERT_FALSE(manager.HasPendingInvalidation());
+  ASSERT_FALSE(fullscreen->IsControlDirty());
+  ASSERT_FALSE(info->IsControlDirty());
+  manager.RequestGuiPublication();
+  manager.RequestGuiPublication();
+  ASSERT_TRUE(manager.HasPendingGuiPublication());
+  EXPECT_FALSE(manager.HasPendingInvalidation());
+  EXPECT_FALSE(fullscreen->IsControlDirty());
+  EXPECT_FALSE(info->IsControlDirty());
+  // Processing is not publication admission and cannot consume this request.
+  manager.Process(currentTime++);
+  EXPECT_TRUE(manager.HasPendingGuiPublication());
+  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing(true));
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  EXPECT_FALSE(manager.HasPendingGuiPublication());
+  EXPECT_FALSE(manager.HasPendingInvalidation());
+  EXPECT_FALSE(fullscreen->IsControlDirty());
+  EXPECT_FALSE(info->IsControlDirty());
+  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing(true));
+
+  // A partial redraw backend must retain the old dirty-region notification.
+  winSystem.bufferAge = 1;
+  manager.RequestGuiPublication();
+  EXPECT_FALSE(manager.HasPendingGuiPublication());
+  EXPECT_TRUE(manager.HasPendingInvalidation());
+  winSystem.bufferAge = 0;
   settle(true);
 
   // New dialog work must invalidate that authority.

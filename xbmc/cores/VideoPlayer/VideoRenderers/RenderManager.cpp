@@ -6960,22 +6960,40 @@ void CRenderManager::FrameMove()
                                 firstFrame);
 
   // Run libass for the current PTS and cache the output for ConvertLibass
-  // to use during the render pass. PrepareOverlays MarkDirty's on libass
-  // changes and on PGS/DVB/SPU arrival/disappearance.
+  // to use during the render pass. Overlay preparation reports publication
+  // demand; the owner chooses how to request reconstruction.
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
   // Native subtitle observation must use the current geometry, not the geometry
   // from the last GUI reconstruction (which may now be retained indefinitely).
-  if (auto* winSystem = CServiceBroker::GetWinSystem();
-      winSystem && winSystem->GetName() == "wayland-vulkan" &&
-      m_pRenderer->SupportsIndependentPlayerGuiReuse())
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  const bool independentGui = winSystem && winSystem->GetName() == "wayland-vulkan" &&
+                              m_pRenderer->SupportsIndependentPlayerGuiReuse();
+  CRect src, dst, view;
+  if (independentGui)
   {
-    CRect src, dst, view;
     m_pRenderer->GetVideoRect(src, dst, view);
     m_overlays.SetVideoRect(src, dst, view);
   }
-  m_overlays.PrepareOverlays(snapshot.current.handle.QueueIndexValid(m_QueueSize)
-                                 ? snapshot.current.handle.index
-                                 : -1);
+  const int overlayIndex = snapshot.current.handle.QueueIndexValid(m_QueueSize)
+                               ? snapshot.current.handle.index
+                               : -1;
+  if (m_overlays.PrepareOverlays(overlayIndex))
+  {
+    auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+    // Keep the legacy notification for unsupported content, missing pictures,
+    // and other rendering paths. Complete native observations have an
+    // independent publication obligation, including an empty subtitle image.
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+    if (independentGui && m_pRenderer->HasVideoPlane() && !m_pRenderer->IsGuiLayer() &&
+        winSystem->GetGfxContext().IsFullScreenVideo() &&
+        winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+        CGUIWindowManager::IsRetainedVideoOsdEnabled() &&
+        !settings->m_guiSmartRedraw && !settings->m_guiVisualizeDirtyRegions &&
+        m_overlays.ObservedGuiContent(overlayIndex, src, dst, view))
+      windowManager.RequestGuiPublication();
+    else
+      windowManager.MarkDirty();
+  }
 
   ManageCaptures();
   ApplyPresentationTargetRetirementProgress();
