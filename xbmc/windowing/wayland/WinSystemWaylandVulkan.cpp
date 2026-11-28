@@ -11071,6 +11071,8 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   // preparation request must not consume its mailbox slot or change output policy while that
   // ticket still owns PREPARING. In particular, a discarded presentation does not release it.
   const auto pendingFirst = m_runtimeController->PendingFirstPresentationAuthority();
+  if (m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
+    return;
   if (pendingFirst && pendingFirst->videoOutputActivationAuthority &&
       pendingFirst->hostTicket.presentation &&
       GetPresentationTargetAuthority().IsActivationTicketCurrent(
@@ -14175,6 +14177,38 @@ bool CWinSystemWaylandVulkan::CompletePqVideoGuiGeometrySupersession(
       "VULKAN-PQ-GEOMETRY-SUPERSESSION phase=PREPARING_TARGET_REPLACED oldTarget={} "
       "newTarget={} activePredecessorPreserved=true freshCorrelationRequired=true",
       oldCandidate.generation.value, after.preparing ? after.preparing->generation.value : 0);
+  return true;
+}
+
+bool CWinSystemWaylandVulkan::ReleaseRetiredPqVideoGuiActivation(
+    const KODI::VIDEO::PresentationTargetActivationTicket& ticket,
+    KODI::VIDEO::OutputTransitionCorrelation cancelledCorrelation,
+    bool shutdown) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!CheckRuntimeOwnerThread() || !ticket.IsValid() || !ticket.expectedActive ||
+      !cancelledCorrelation.IsValid() || !m_runtimeController)
+    return false;
+  auto& authority = GetPresentationTargetAuthority();
+  if (authority.AbandonActivation(ticket) != PresentationTargetCoordinatorResult::ACCEPTED)
+    return false;
+
+  // Withdraw only the cancelled correlation and its exact obsolete target intent. The
+  // latest mailbox request and independently published output policy are not retirement facts.
+  if (!shutdown)
+  {
+    auto desired = m_runtimeRecipe;
+    if (desired.outputTransitionCorrelation == cancelledCorrelation)
+      desired.outputTransitionCorrelation.reset();
+    if (desired.videoOutputPreparationIntent &&
+        desired.videoOutputPreparationIntent->presentationTargetGeneration == ticket.generation &&
+        desired.videoOutputPreparationIntent->presentationTargetIdentity == ticket.identity)
+      desired.videoOutputPreparationIntent.reset();
+    // The target is terminal regardless of whether the desired recipe can be accepted now.
+    // The ordinary owner refresh retries a deferred recipe; it cannot undo this release.
+    m_runtimeRecipeUpdatePending = !m_runtimeController->SetRecipe(desired);
+    m_runtimeRecipe = std::move(desired);
+  }
   return true;
 }
 

@@ -295,6 +295,10 @@ public:
       const KODI::VIDEO::PresentationTargetIdentity& successorIdentity,
       const std::optional<KODI::VIDEO::OutputTransitionCorrelation>& cancelledCorrelation,
       const char** rejectionReason = nullptr) noexcept override;
+  [[nodiscard]] bool ReleaseRetiredPqVideoGuiActivation(
+      const KODI::VIDEO::PresentationTargetActivationTicket& ticket,
+      KODI::VIDEO::OutputTransitionCorrelation cancelledCorrelation,
+      bool shutdown) noexcept override;
   void WakeApplicationOwnerForPqVideoGuiGeometrySupersession(
       KODI::VIDEO::PhysicalActivationRuntimeIdentity candidate,
       KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;

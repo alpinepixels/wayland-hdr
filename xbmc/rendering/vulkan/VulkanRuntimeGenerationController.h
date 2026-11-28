@@ -614,6 +614,14 @@ public:
   {
     return false;
   }
+  //! Release only the terminal, exact activation. No successor identity is required.
+  [[nodiscard]] virtual bool ReleaseRetiredPqVideoGuiActivation(
+      const KODI::VIDEO::PresentationTargetActivationTicket&,
+      KODI::VIDEO::OutputTransitionCorrelation,
+      bool /*shutdown*/) noexcept
+  {
+    return false;
+  }
   //! Wake the application owner after exact candidate cancellation has been queued. This is a
   //! notification only; progression remains on the owner thread and revalidates current state.
   virtual void WakeApplicationOwnerForPqVideoGuiGeometrySupersession(
@@ -1418,13 +1426,15 @@ public:
   [[nodiscard]] bool BeginUnsubmittedPqVideoGuiGeometrySupersession(
       const KODI::VIDEO::PresentationTargetActivationTicket& ticket,
       const KODI::VIDEO::PresentationTargetIdentity& successorIdentity,
-      bool exactDiscardedPresentationTerminal = false) noexcept;
+      bool exactDiscardedPresentationTerminal = false,
+      bool releaseForFreshPreparation = false) noexcept;
   [[nodiscard]] bool UpdatePendingPqVideoGuiGeometrySupersession(
       const KODI::VIDEO::PresentationTargetIdentity& successorIdentity) noexcept;
   [[nodiscard]] bool HasPendingPqVideoGuiGeometrySupersession() const noexcept
   {
     return m_discardedGeometrySuccessorRetirement &&
-           m_discardedGeometrySuccessorRetirement->pqVideoGui;
+           m_discardedGeometrySuccessorRetirement->pqVideoGui &&
+           m_discardedGeometrySuccessorRetirement->activationTicket.has_value();
   }
   [[nodiscard]] bool IsPendingFirstPresentationAuthorityCurrent(
       const FirstPresentationAuthority& authority) const noexcept;
@@ -1495,6 +1505,9 @@ private:
     bool pqVideoGui{};
     std::optional<KODI::VIDEO::PresentationTargetActivationTicket> activationTicket;
     bool executionRuntimeRetired{};
+    // Unlike a geometry-only continuation, environment recovery releases the obsolete
+    // activation without nominating a successor from its sealed output requirements.
+    bool releaseForFreshPreparation{};
   };
 
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishInitial(

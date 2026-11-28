@@ -319,6 +319,7 @@ struct FirstPresentationScenario
   bool qualifyPqVideoGuiDrawableSuccessorReverse{false};
   bool qualifyPqVideoGuiGeometryDiscardedFeedback{false};
   bool qualifyDiscardedPqRetirementReceiptReplay{false};
+  bool qualifyDiscardedPqSameDrawableEnvironmentRecovery{false};
   bool qualifyDiscardedPqHostCancellationOwnerUnavailable{false};
   bool qualifyDiscardedPqOccupiedTargetRetainsPreparation{false};
   bool qualifyPqGeometrySuccessorWithoutPredecessorCallback{false};
@@ -12652,6 +12653,116 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
                     pqGeometrySuccessor)
               << "discarded candidate feedback retains execution readiness but not physical authority";
+          if (scenario.firstPresentation.qualifyDiscardedPqSameDrawableEnvironmentRecovery)
+          {
+            // Drive the production environment-publication path without changing the
+            // drawable or forging a new presentation target. This is the critical
+            // refresh/HDR adaptation case, not another geometry replacement.
+            const auto originalSnapshot =
+                WaylandVulkanOutputRealizationTestAccess::RuntimeControllerNativeSnapshot(system);
+            ASSERT_TRUE(originalSnapshot);
+            ASSERT_TRUE(pqGeometrySuccessor->OutputEnvironment());
+            const auto originalEnvironment = pqGeometrySuccessor->OutputEnvironment()->Identity();
+            ASSERT_EQ(originalSnapshot->outputEnvironmentIdentity, originalEnvironment);
+            ASSERT_EQ(originalSnapshot->drawableGeneration,
+                      successorFirstPresentation->candidateTarget.identity.drawable);
+
+            auto changedDisplayQuery = displayQuery;
+            changedDisplayQuery.peakLuminanceNits = 1200.0F;
+            WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(
+                system, changedDisplayQuery);
+            WaylandVulkanOutputRealizationTestAccess::RequestOutputEnvironmentRefresh(system);
+            WaylandVulkanOutputRealizationTestAccess::RefreshOutputEnvironmentForTesting(system);
+            const auto published = system.GetVideoColorPolicyAuthority().GetPublished();
+            ASSERT_TRUE(published);
+            ASSERT_TRUE(published->hasOutputEnvironment);
+            ASSERT_NE(published->outputEnvironment.Identity(), originalEnvironment);
+            const auto latestSnapshot =
+                WaylandVulkanOutputRealizationTestAccess::RuntimeControllerNativeSnapshot(system);
+            ASSERT_TRUE(latestSnapshot);
+            ASSERT_EQ(latestSnapshot->surfaceIdentity, originalSnapshot->surfaceIdentity);
+            ASSERT_EQ(latestSnapshot->drawableGeneration, originalSnapshot->drawableGeneration);
+            ASSERT_EQ(latestSnapshot->outputEnvironmentIdentity,
+                      published->outputEnvironment.Identity());
+            const auto pendingBeforeProgress =
+                WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
+            ASSERT_TRUE(pendingBeforeProgress);
+            ASSERT_EQ(pendingBeforeProgress->candidateTarget.generation,
+                      successorFirstPresentation->candidateTarget.generation);
+            ASSERT_EQ(pendingBeforeProgress->feedbackProvenanceIdentity,
+                      successorFirstPresentation->feedbackProvenanceIdentity);
+
+            ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system),
+                      pqGeometrySuccessor);
+            ASSERT_TRUE(pendingBeforeProgress->videoOutputActivationAuthority);
+            ASSERT_EQ(pendingBeforeProgress->videoOutputActivationAuthority->intent.desiredMode,
+                      VideoOutputMode::HDR_PQ);
+            ASSERT_TRUE(pendingBeforeProgress->preservedPredecessorBacking);
+            SCOPED_TRACE(::testing::Message()
+                         << "published=" << latestSnapshot->outputEnvironmentIdentity.displayGeneration
+                         << ":" << latestSnapshot->outputEnvironmentIdentity.settingsGeneration
+                         << " recipePending="
+                         << WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeUpdatePending(system));
+
+            // Complete the native/GPU facts independently. A progression call is not a
+            // render or presentation submission. The old physical target must remain
+            // authoritative until a separately qualified successor actually presents.
+            CompleteTimeline(state);
+            state.presentFenceStatus = VK_SUCCESS;
+            const auto presentsBeforeProgress = state.presents;
+            const auto progress =
+                WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+            const auto targetsAfterProgress = system.GetPresentationTargetAuthority().Snapshot();
+            ASSERT_TRUE(targetsAfterProgress.active);
+            EXPECT_EQ(targetsAfterProgress.active->generation,
+                      afterDiscardedGeometryFeedback.active->generation);
+            EXPECT_EQ(targetsAfterProgress.active->identity,
+                      afterDiscardedGeometryFeedback.active->identity);
+            EXPECT_EQ(state.presents, presentsBeforeProgress);
+            ASSERT_NE(progress, VulkanRuntimeGenerationProgress::CURRENT)
+                << "DISCARDED_SAME_DRAWABLE_ENVIRONMENT_CURRENT: an invalidated first "
+                   "presentation must not report settled current against a newer environment";
+            ASSERT_EQ(progress, VulkanRuntimeGenerationProgress::WAITING)
+                << "an exact recovery route must remain progressable, not unavailable";
+
+            // Terminality, not a WAITING status, is the recovery witness. The old
+            // physical target remains ACTIVE/CLOSED and the cancelled target must
+            // disappear from PREPARING without another native presentation.
+            bool released = false;
+            for (unsigned int pass = 0; pass < 96; ++pass)
+            {
+              CompleteTimeline(state);
+              state.presentFenceStatus = VK_SUCCESS;
+              renderManager.FrameMove();
+              descriptionHarness->executor->Drain();
+              const auto result =
+                  WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+              ASSERT_EQ(result, VulkanRuntimeGenerationProgress::WAITING);
+              const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(targets.active);
+              EXPECT_EQ(targets.active->generation, afterDiscardedGeometryFeedback.active->generation);
+              EXPECT_EQ(targets.active->identity, afterDiscardedGeometryFeedback.active->identity);
+              EXPECT_EQ(state.presents, presentsBeforeProgress);
+              if (!targets.preparing && targets.terminal &&
+                  targets.terminal->generation == successorFirstPresentation->candidateTarget.generation)
+              {
+                EXPECT_EQ(targets.terminal->identity,
+                          successorFirstPresentation->candidateTarget.identity);
+                EXPECT_EQ(targets.active->useAdmission, PresentationTargetUseAdmission::CLOSED);
+                released = true;
+                break;
+              }
+            }
+            ASSERT_TRUE(released) << "obsolete exact activation must release its preparing target";
+            EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::
+                          DiscardedGeometryRetirementOutstandingLeases(system), 0U);
+            EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral());
+            EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+            EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system));
+            EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), nullptr);
+            EXPECT_NE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).outputTransitionCorrelation,
+                      std::optional{successorFirstPresentation->reservation.correlation});
+          }
           if (scenario.firstPresentation.qualifyDiscardedPqOccupiedTargetRetainsPreparation)
           {
             // Exercise the production preparation consumer against a real sealed
@@ -28176,6 +28287,25 @@ TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqOccupiedTargetRetainsLatestPre
       });
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentRequiresRecovery)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
+              .qualifyDiscardedPqSameDrawableEnvironmentRecovery = true},
+      });
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqRetirementReceiptSurvivesExactRetry)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
@@ -29825,6 +29955,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor");
   expectDisabled(defaults.firstPresentation.qualifyDiscardedPqRetirementReceiptReplay,
                  "firstPresentation.qualifyDiscardedPqRetirementReceiptReplay");
+  expectDisabled(defaults.firstPresentation.qualifyDiscardedPqSameDrawableEnvironmentRecovery,
+                 "firstPresentation.qualifyDiscardedPqSameDrawableEnvironmentRecovery");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback,
                  "firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometryAttachmentCancelledWhileQueued,
