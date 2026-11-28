@@ -3485,6 +3485,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
     EXPECT_EQ(state.presents, 0U);
     // The common observation alone cannot progress execution or present a frame.
     EXPECT_EQ(bundle.ObservePendingExecutionCompletion(), pending);
+    EXPECT_EQ(bundle.FrameCoordinator()->ObservePendingFrameExecutionCompletion(),
+              std::optional{pending->Token()});
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(pending->Token()));
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(gui->Token()));
     EXPECT_EQ(state.presents, 0U);
     // Both GUI-only paths can submit output with a GPU-side dependency on composition.
     // Complete only the earlier marker: CompleteTimeline would complete both stages.
@@ -3498,8 +3502,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
     ASSERT_LT(state.completedValue, pending->Token().timelineValue);
     const auto submitted = state.submissions.size();
     state.completedValue = pending->Token().timelineValue;
-    ASSERT_EQ(bundle.FrameCoordinator()->Reconcile(),
+    auto foreign = pending->Token();
+    ++foreign.presentationGeneration;
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(foreign));
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(outputToken));
+    ASSERT_EQ(bundle.ReconcileCompletedFrameExecution(pending->Token()),
               VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(pending->Token()));
     const auto output = bundle.ObservePendingExecutionCompletion();
     ASSERT_TRUE(output);
     EXPECT_EQ(output->Token(), outputToken);
@@ -3511,7 +3520,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
     state.completedValue = outputToken.timelineValue;
     // Reconcile the accepted transaction, not the broad renderer entry point, which
     // may admit new GUI work. This test owns admission through Advance above.
-    ASSERT_EQ(bundle.FrameCoordinator()->Reconcile(),
+    ASSERT_EQ(bundle.ReconcileCompletedFrameExecution(outputToken),
               VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
     EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
     EXPECT_EQ(state.submissions.size(), submitted);
@@ -3528,6 +3537,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
       ASSERT_TRUE(publication);
       EXPECT_EQ(publication->completion, outputToken);
     }
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(outputToken));
+    EXPECT_FALSE(bundle.FrameCoordinator()->ObservePendingFrameExecutionCompletion());
     EXPECT_EQ(bundle.FrameCoordinator()->Reconcile(),
               VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
     EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());

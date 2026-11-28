@@ -469,6 +469,12 @@ public:
   //! Observe accepted commands across the runtime's execution stages, independent of encoding.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency>
   ObservePendingExecutionCompletion() const noexcept;
+  //! Reconcile accepted ordinary frame execution after its exact completion. Owner only.
+  //! No new frame admission, WSI acquisition or native presentation. Lifecycle and queued
+  //! preparation remain separately qualified; publication can still await other dependencies.
+  [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
+  ReconcileCompletedFrameExecution(const VulkanCompletionToken& completion,
+                                   uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   //! Reconcile one already accepted ordinary SDR video transaction after exact GPU completion.
   //! Owner thread only; callers must separately qualify the active controller and application
   //! work/deadline authority. No new source selection, graph admission or native presentation.

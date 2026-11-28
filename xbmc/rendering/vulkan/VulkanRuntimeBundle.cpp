@@ -678,6 +678,27 @@ VulkanRuntimeBundle::ObservePendingExecutionCompletion() const noexcept
 }
 
 std::optional<VulkanRuntimeFrameCoordinatorStatus>
+VulkanRuntimeBundle::ReconcileCompletedFrameExecution(
+    const VulkanCompletionToken& completion, uint64_t diagnosticOpportunityIdentity) noexcept
+{
+  if (!IsActive() || !m_nativeReady || m_videoGraphDetachPending ||
+      m_unsubmittedPresentationRevoked || !m_frameCoordinator ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL)
+    return std::nullopt;
+
+  const auto pending = m_frameCoordinator->ObservePendingFrameExecutionCompletion();
+  const auto* foundation = Foundation();
+  const auto* authority = foundation ? foundation->CompletionIfPresent() : nullptr;
+  if (!pending || *pending != completion || !authority ||
+      authority->Poll(completion) != VulkanCompletionPollStatus::COMPLETE)
+    return std::nullopt;
+
+  // Reconcile the existing coordinator transaction only. In particular, a later GUI
+  // or video demand does not authorize Advance or ProgressAccepted here.
+  return m_frameCoordinator->Reconcile(diagnosticOpportunityIdentity);
+}
+
+std::optional<VulkanRuntimeFrameCoordinatorStatus>
 VulkanRuntimeBundle::ReconcileCompletedSdrVideoForOwnerWait(
     const VulkanCompletionToken& completion,
     uint64_t diagnosticOpportunityIdentity) noexcept
@@ -689,18 +710,7 @@ VulkanRuntimeBundle::ReconcileCompletedSdrVideoForOwnerWait(
       !m_frameCoordinator || !m_frameCoordinator->CanReconcileAcceptedSdrVideo(m_generation))
     return std::nullopt;
 
-  // Reobserve the exact outstanding token after the caller's wait. A completed marker from
-  // a previous transaction, another queue or another runtime cannot authorize this one.
-  const auto pending = ObservePendingSdrFrameCompletion();
-  const auto* foundation = Foundation();
-  const auto* authority = foundation ? foundation->CompletionIfPresent() : nullptr;
-  if (!pending || *pending != completion || !authority ||
-      authority->Poll(completion) != VulkanCompletionPollStatus::COMPLETE)
-    return std::nullopt;
-
-  // Reconcile may issue the SDR output stage of the already accepted composition. It does
-  // not select new input or call Advance/ProgressAccepted, and cannot issue native WSI work.
-  return m_frameCoordinator->Reconcile(diagnosticOpportunityIdentity);
+  return ReconcileCompletedFrameExecution(completion, diagnosticOpportunityIdentity);
 }
 
 bool VulkanRuntimeBundle::ContinueCompletedSdrCompositionForOwnerWait(

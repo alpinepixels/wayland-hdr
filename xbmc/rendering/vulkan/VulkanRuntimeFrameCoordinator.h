@@ -315,6 +315,10 @@ public:
   }
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile(
       uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Earliest exact accepted composition/output dependency of the ordinary frame transaction.
+  //! Queued preparation, first-candidate and graph attachment have separate authority.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingFrameExecutionCompletion()
+      const noexcept;
   //! Qualification for ordinary source-bearing SDR reconciliation only. Does not grant
   //! new input admission, completion, or native presentation authority.
   [[nodiscard]] bool CanReconcileAcceptedSdrVideo(uint64_t runtimeGeneration) const noexcept;

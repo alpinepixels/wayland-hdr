@@ -1550,6 +1550,49 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Reconcile(
   return result;
 }
 
+std::optional<VulkanCompletionToken>
+VulkanRuntimeFrameCoordinator::ObservePendingFrameExecutionCompletion() const noexcept
+{
+  if (!m_composition || m_pendingVideo || m_heldFirstCandidateSdr ||
+      m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
+      m_firstCandidateSdrCancellationRequested ||
+      (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING &&
+       !(m_state == VulkanRuntimeFrameCoordinatorStatus::COMPLETE && m_sdrOutputFlight)))
+    return std::nullopt;
+
+  // Executor PENDING states carry issued completion tokens for accepted work. Do not
+  // observe the separate preparation executor or derive a hypothetical timeline value.
+  const auto composition = m_composition->Executor().PendingCompletionToken();
+  std::optional<VulkanCompletionToken> output;
+  if (m_output && (m_sdrOutputFlight || m_pendingSdrSubmitted || m_outputDescriptor))
+  {
+    const auto& executor = m_output->Executor();
+    if (executor.State() == VulkanSdrOutputExecutorStatus::PENDING &&
+        executor.HasOutputLease() && executor.CompletionToken().IsValid())
+      output = executor.CompletionToken();
+  }
+  if (m_pqOutput && (m_pendingPqSubmitted || m_pendingGuiOnlyPqSubmitted))
+  {
+    const auto& executor = m_pqOutput->Executor();
+    if (executor.State() == VulkanPqOutputExecutorStatus::PENDING &&
+        executor.HasOutputLease() && executor.CompletionToken().IsValid())
+    {
+      // Simultaneous different output encodings are not an ordinary frame transaction.
+      if (output)
+        return std::nullopt;
+      output = executor.CompletionToken();
+    }
+  }
+  if (!composition)
+    return output;
+  if (!output)
+    return composition;
+  if (composition->executionContext != output->executionContext ||
+      composition->queue != output->queue || composition->semaphore != output->semaphore)
+    return std::nullopt;
+  return composition->timelineValue <= output->timelineValue ? composition : output;
+}
+
 bool VulkanRuntimeFrameCoordinator::CanReconcileAcceptedSdrVideo(
     uint64_t runtimeGeneration) const noexcept
 {
