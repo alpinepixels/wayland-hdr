@@ -158,12 +158,14 @@ public:
   [[nodiscard]] std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase()
       const noexcept override;
   [[nodiscard]] std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept override;
-  [[nodiscard]] uint64_t IdlePresentReleaseDelayNs() const noexcept override;
+  [[nodiscard]] OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept override
+  {
+    return m_ownerPresentationDeadlines;
+  }
   [[nodiscard]] bool CanDeferVideoQueueReplenishmentForRelease() const noexcept override
   {
     return m_idlePresentReleaseMayDeferQueueReplenishment;
   }
-  [[nodiscard]] uint64_t IdleVideoSelectionDelayNs() const noexcept override;
   void ArmOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
@@ -650,10 +652,9 @@ private:
   [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs) const noexcept;
   //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
   IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
-  //! With IdlePresentWait::PRESENTATION_RELEASE: absolute owner-clock release deadline.
-  std::chrono::steady_clock::time_point m_idlePresentReleaseDeadline{};
+  //! Current pass only; independent of consumption of the legacy classification.
+  OwnerPresentationDeadlines m_ownerPresentationDeadlines;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};
-  std::chrono::steady_clock::time_point m_idleVideoSelectionDeadline{};
   KODI::RENDERING::VULKAN::VulkanExactCompletionWakeState m_idleExactCompletionWake;
   //! Whether the owner's latest pass is waiting for presentation feedback before it may submit
   //! again. The true transition and inbox recheck share the callback's inbox mutex;

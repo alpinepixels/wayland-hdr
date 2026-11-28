@@ -2505,6 +2505,8 @@ bool CWinSystemWaylandVulkan::BeginRender()
   // A refused begin is a pass of its own: PresentRender() does not run for it, so this report
   // is the pass's only statement of what it was left waiting for.
   m_idlePresentRender = IdlePresentWait::NONE;
+  m_ownerPresentationDeadlines = {};
+  m_idlePresentReleaseMayDeferQueueReplenishment = false;
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return false;
   PublishCurrentVideoFrame();
@@ -2538,6 +2540,9 @@ bool CWinSystemWaylandVulkan::BeginRender()
 
 bool CWinSystemWaylandVulkan::PrepareRenderFrame()
 {
+  // A callback refusal does not enter BeginRender or PresentRender.
+  m_ownerPresentationDeadlines = {};
+  m_idlePresentReleaseMayDeferQueueReplenishment = false;
   uint64_t completedCallbackGeneration{};
   const bool ready = m_prepareFrameCallbackForTesting
                          ? m_prepareFrameCallbackForTesting(completedCallbackGeneration)
@@ -2619,24 +2624,6 @@ std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() cons
   if (!stepNs || *stepNs <= nowNs)
     return std::nullopt;
   return static_cast<uint64_t>(*stepNs - nowNs);
-}
-
-uint64_t CWinSystemWaylandVulkan::IdlePresentReleaseDelayNs() const noexcept
-{
-  const auto remaining = m_idlePresentReleaseDeadline - std::chrono::steady_clock::now();
-  return remaining > std::chrono::steady_clock::duration::zero()
-             ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         remaining).count())
-             : 0;
-}
-
-uint64_t CWinSystemWaylandVulkan::IdleVideoSelectionDelayNs() const noexcept
-{
-  const auto remaining = m_idleVideoSelectionDeadline - std::chrono::steady_clock::now();
-  return remaining > std::chrono::steady_clock::duration::zero()
-             ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         remaining).count())
-             : 0;
 }
 
 float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
@@ -4574,6 +4561,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 {
   // Every exit that does not reach the steady-state report below leaves the pass non-idle.
   m_idlePresentRender = IdlePresentWait::NONE;
+  m_ownerPresentationDeadlines = {};
+  m_idlePresentReleaseMayDeferQueueReplenishment = false;
   const bool genericSdrDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   const uint64_t presentOpportunityIdentity = genericSdrDiagnostics
       ? ++m_genericSdrPresentOpportunityIdentity : 0;
@@ -7447,7 +7436,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         &selectionDeadlineFailure);
     if (!delay)
       return false;
-    m_idleVideoSelectionDeadline = monotonicBeforeSample + std::chrono::nanoseconds(*delay);
+    m_ownerPresentationDeadlines.videoSelection =
+        monotonicBeforeSample + std::chrono::nanoseconds(*delay);
     selectionQualification = SelectionQualification::QUALIFIED;
     return true;
   }();
@@ -7460,8 +7450,18 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         {KODI::UTILS::CurrentFlightApplicationIteration(), presentOpportunityIdentity,
          presentationFeedbackId, OutstandingNativePresentationFeedbackCount(),
          static_cast<uint64_t>(sdrCompositionInFlight), static_cast<uint64_t>(sdrOutputInFlight),
-         earlyVideoSelectionIdle ? IdleVideoSelectionDelayNs() : 0,
+         earlyVideoSelectionIdle
+             ? static_cast<uint64_t>(std::max<int64_t>(
+                   0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          *m_ownerPresentationDeadlines.videoSelection -
+                          std::chrono::steady_clock::now()).count()))
+             : 0,
          static_cast<uint64_t>(selectionDeadlineFailure)});
+
+  // Publish the exact release independently of which legacy wait is selected.
+  // Keep the established steady-state and first-candidate qualification.
+  if (steadyStateIdlePass && latchWindowHeld && !retryFirstCandidateAfterFrameCallback)
+    m_ownerPresentationDeadlines.presentationRelease = m_latchWindowReleaseDeadline;
 
   // The first candidate's retry waits for its GPU output, the same event as an output wait.
   m_idlePresentRender = retryFirstCandidateAfterFrameCallback ? IdlePresentWait::OUTPUT
@@ -7473,10 +7473,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                         : earlyVideoSelectionIdle ? IdlePresentWait::VIDEO_SELECTION
                         : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
                                                       : IdlePresentWait::OUTPUT;
-  m_idlePresentReleaseDeadline =
-      m_idlePresentRender == IdlePresentWait::PRESENTATION_RELEASE
-          ? m_latchWindowReleaseDeadline
-          : std::chrono::steady_clock::time_point{};
   // Only an exact, completed ordinary SDR output may defer queue replenishment.
   // Release timing alone does not qualify a PQ or transitioning runtime.
   m_idlePresentReleaseMayDeferQueueReplenishment =

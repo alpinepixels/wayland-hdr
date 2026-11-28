@@ -32,6 +32,7 @@
 #include "utils/DisplayInfo.h"
 #include "utils/HDRCapabilities.h"
 
+#include <chrono>
 #include <functional>
 #include <cstdint>
 #include <memory>
@@ -100,7 +101,15 @@ enum class GuiCompositeRenderDisposition
   BLOCKED,
 };
 
-//! What a presentation pass left for the application owner to wait for.
+//! Qualified monotonic deadlines for the current owner pass; neither grants execution authority.
+struct OwnerPresentationDeadlines
+{
+  using Clock = std::chrono::steady_clock;
+  std::optional<Clock::time_point> videoSelection;
+  std::optional<Clock::time_point> presentationRelease;
+};
+
+//! Legacy presentation pass classification (not a complete set of owner obligations).
 enum class IdlePresentWait
 {
   //! The pass made progress, or the backend does not report idle passes.
@@ -112,7 +121,7 @@ enum class IdlePresentWait
   PRESENTATION_FEEDBACK,
   //! An output is ready but is held until a known time, so that it is shown on the vblank it was
   //! selected for. Nothing notifies the application port at that time: wait for at most
-  //! IdlePresentReleaseDelayNs().
+  //! the exact owner presentation release deadline.
   PRESENTATION_RELEASE,
   //! No actionable video input or outstanding runtime work was observed.
   //! Producer publication notifies the application work signal.
@@ -200,15 +209,16 @@ public:
     return IdlePresentWait::NONE;
   }
 
-  //! After a pass reported IdlePresentWait::PRESENTATION_RELEASE: nanoseconds from the end of
-  //! that pass until its held output may be submitted. Grants no rendering permission.
-  [[nodiscard]] virtual uint64_t IdlePresentReleaseDelayNs() const noexcept { return 0; }
+  //! Owner-thread snapshot of independently qualified deadlines from the current render pass.
+  //! Empty means no qualified deadline, not an expired deadline. Grants no rendering permission.
+  [[nodiscard]] virtual OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept
+  {
+    return {};
+  }
   [[nodiscard]] virtual bool CanDeferVideoQueueReplenishmentForRelease() const noexcept
   {
     return false;
   }
-  //! Remaining monotonic time to a qualified video selection wake (zero if expired).
-  [[nodiscard]] virtual uint64_t IdleVideoSelectionDelayNs() const noexcept { return 0; }
 
   //! Register accepted GPU execution for asynchronous notification independently of the
   //! last presentation wait classification. No admission or presentation authority is granted.

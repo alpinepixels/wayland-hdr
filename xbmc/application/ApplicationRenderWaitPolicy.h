@@ -8,12 +8,37 @@
 #include "guilib/GUIProcessingObservation.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <optional>
 
 namespace KODI::APPLICATION
 {
+//! Absolute owner deadlines remain distinct from absent obligations and may only shorten
+//! an existing wait. Reusing an observation must not restart its time budget.
+inline std::chrono::steady_clock::time_point BoundOwnerWaitDeadline(
+    std::chrono::steady_clock::time_point existing,
+    std::optional<std::chrono::steady_clock::time_point> selection,
+    std::optional<std::chrono::steady_clock::time_point> release) noexcept
+{
+  if (selection)
+    existing = std::min(existing, *selection);
+  if (release)
+    existing = std::min(existing, *release);
+  return existing;
+}
+
+inline uint64_t RemainingOwnerDeadlineNs(
+    std::optional<std::chrono::steady_clock::time_point> deadline,
+    std::chrono::steady_clock::time_point now) noexcept
+{
+  if (!deadline || *deadline <= now)
+    return 0;
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - now).count());
+}
+
 //! A bounded maintenance deadline, not a certificate that all skin dependencies
 //! are known. The caller must recheck current GUI and playback eligibility.
 inline std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>

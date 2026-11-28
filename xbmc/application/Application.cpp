@@ -1642,6 +1642,16 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
   const bool idleAwaitingRelease = pass.idleAwaitingRelease;
   const bool idleAwaitingVideoAdmission = pass.idleAwaitingVideoAdmission;
   const uint64_t pendingFrameCallbackIdentity = pass.pendingFrameCallbackIdentity;
+  // Only current-pass observations may constrain waiting. A completed pass with no wait
+  // does not inherit a preceding presentation deadline.
+  const auto deadlines = (frameCallbackPending || idlePresentPass)
+                             ? CServiceBroker::GetWinSystem()->GetOwnerPresentationDeadlines()
+                             : OwnerPresentationDeadlines{};
+  const auto boundDeadline = [&deadlines](auto deadline)
+  {
+    return KODI::APPLICATION::BoundOwnerWaitDeadline(
+        deadline, deadlines.videoSelection, deadlines.presentationRelease);
+  };
   // Presentation feedback wakes the port once per refresh, so while nothing else can change, a
   // feedback wait needs no shorter bound than one refresh: it only limits the cost of a lost
   // wake. The GUI is the exception. Its animations advance in FrameMove() and its next frame
@@ -1772,6 +1782,11 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                        (static_cast<uint64_t>(idleAwaitingRelease) << 3) |
                                        (static_cast<uint64_t>(frameCallbackPending) << 4) |
                                        (static_cast<uint64_t>(continuation) << 5);
+      const auto now = std::chrono::steady_clock::now();
+      boundNs = KODI::APPLICATION::RemainingOwnerDeadlineNs(
+          boundDeadline(now + std::chrono::nanoseconds(boundNs)), now);
+      if (boundNs == 0)
+        return IdlePresentProgressWait::UNAVAILABLE;
       if (traceOutputWait)
         KODI::UTILS::RecordFlightEvent(
             KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_BEGIN,
@@ -1882,8 +1897,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
     // ends exactly then.
     const float releaseMs =
         idleAwaitingRelease
-            ? static_cast<float>(CServiceBroker::GetWinSystem()->IdlePresentReleaseDelayNs()) /
-                  1'000'000.0f
+            ? static_cast<float>(KODI::APPLICATION::RemainingOwnerDeadlineNs(
+                  deadlines.presentationRelease, std::chrono::steady_clock::now())) / 1'000'000.0f
             : 0.0f;
     // Carry the current retained-GUI witness through either feedback or exact
     // selection waiting. If the longer selection wait is not qualified, the
@@ -2041,10 +2056,11 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         const float selectionPollBoundMs = deferredWait == DeferredGuiWaitAction::CONSERVATIVE
                                                ? std::min(feedbackBoundMs, IDLE_FEEDBACK_BOUND_MS)
                                                : feedbackBoundMs;
+        const auto now = std::chrono::steady_clock::now();
         videoSelectionBoundMs = KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs(
-            selectionPollBoundMs, CServiceBroker::GetWinSystem()->IdleVideoSelectionDelayNs(),
-            eligible, ownerObservation, std::chrono::steady_clock::now(),
-            ownerMaintenanceDeadline);
+            selectionPollBoundMs,
+            KODI::APPLICATION::RemainingOwnerDeadlineNs(deadlines.videoSelection, now),
+            eligible, ownerObservation, now, ownerMaintenanceDeadline);
       }
     }
     float remainingMs =
@@ -2071,8 +2087,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
     // next selection step. Never apply this policy to an empty-queue wait.
     bool deferReplenishment = false;
     auto releaseWaitDeadline = std::chrono::steady_clock::time_point{};
-    if (idleAwaitingRelease && !frameCallbackPending && !idleAwaitingOutput &&
-        !idleAwaitingVideoAdmission &&
+    if (idleAwaitingRelease && deadlines.presentationRelease && !frameCallbackPending &&
+        !idleAwaitingOutput && !idleAwaitingVideoAdmission &&
         CServiceBroker::GetWinSystem()->CanDeferVideoQueueReplenishmentForRelease() &&
         ownerMaintenanceDeadline && !ownerObservation &&
         ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline &&
@@ -2094,12 +2110,11 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         const auto selectionSample = std::chrono::steady_clock::now();
         if (const auto selection = CServiceBroker::GetWinSystem()->NextSelectionStepDelayNs())
         {
-          const auto releaseSample = std::chrono::steady_clock::now();
-          const auto release = CServiceBroker::GetWinSystem()->IdlePresentReleaseDelayNs();
+          // The release must be the original qualified absolute deadline.
           releaseWaitDeadline = std::min(
               {initialDeadline, *ownerMaintenanceDeadline,
                selectionSample + std::chrono::nanoseconds(*selection),
-               releaseSample + std::chrono::nanoseconds(release)});
+               *deadlines.presentationRelease});
           const auto now = std::chrono::steady_clock::now();
           remainingMs = std::max(0.0f, std::chrono::duration<float, std::milli>(
                                           releaseWaitDeadline - now).count());
@@ -2108,11 +2123,13 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       }
     }
     const auto waitStart = std::chrono::steady_clock::now();
-    const auto waitDeadline = deferReplenishment
-                                  ? releaseWaitDeadline
-                                  : waitStart + std::chrono::duration_cast<
-                                                    std::chrono::steady_clock::duration>(
-                                                    std::chrono::duration<float, std::milli>{remainingMs});
+    const auto waitDeadline = boundDeadline(
+        deferReplenishment
+            ? releaseWaitDeadline
+            : waitStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<float, std::milli>{remainingMs}));
+    remainingMs = std::max(0.0f, std::chrono::duration<float, std::milli>(
+                                    waitDeadline - waitStart).count());
     // A continuation may only consume the remainder of the current wait and the
     // current selection step. Unknown selection timing retains the ordinary pass.
     auto executionDeadline = waitStart;

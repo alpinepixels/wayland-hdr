@@ -263,3 +263,34 @@ TEST(TestApplicationPresentationPolicy, RetainedFeedbackWaitFallsBackWithoutQual
   EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 0.0f, 50.0f, 5'000'000), 1.0f);
   EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, -1.0f, 50.0f, 5'000'000), 1.0f);
 }
+
+TEST(TestApplicationPresentationPolicy, IndependentOwnerDeadlinesNeverExtendWait)
+{
+  using namespace std::chrono_literals;
+  using KODI::APPLICATION::BoundOwnerWaitDeadline;
+  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, std::nullopt, std::nullopt), now + 20ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, now + 4ms, std::nullopt), now + 4ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, std::nullopt, now + 6ms), now + 6ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, now + 4ms, now + 6ms), now + 4ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, now + 6ms, now + 4ms), now + 4ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 1ms, now + 6ms, now + 4ms), now + 1ms);
+}
+
+TEST(TestApplicationPresentationPolicy, OwnerDeadlineDoesNotRestartAfterNotification)
+{
+  using namespace std::chrono_literals;
+  using KODI::APPLICATION::BoundOwnerWaitDeadline;
+  using KODI::APPLICATION::RemainingOwnerDeadlineNs;
+  const auto start = std::chrono::steady_clock::time_point{} + 100ms;
+  const auto release = start + 8ms;
+  const auto selection = start + 5ms;
+  const auto first = BoundOwnerWaitDeadline(start + 20ms, selection, release);
+  EXPECT_EQ(first, selection);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(first, start + 3ms), 2'000'000u);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 23ms, selection, release), first);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(first, start + 5ms), 0u);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(first, start + 6ms), 0u);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(std::nullopt, start), 0u);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, start - 1ms, std::nullopt), start - 1ms);
+}
