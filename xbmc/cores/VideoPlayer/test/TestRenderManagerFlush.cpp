@@ -2286,6 +2286,13 @@ public:
         CRenderManager::RenderSlotTransitionReason::SUBMISSION_ACCEPTED));
   }
 
+  static bool IsRoutineSdrPreparationSuccessor(
+      const KODI::VIDEO::VideoOutputPreparationRequest& previous,
+      const KODI::VIDEO::VideoOutputPreparationRequest& next)
+  {
+    return CRenderManager::IsRoutineSdrPreparationSuccessor(previous, next);
+  }
+
   static bool ObserveQueueReplenishment(CRenderManager& manager, const RenderFrameHandle& admitted)
   {
     std::unique_lock lock(manager.m_presentlock);
@@ -9545,6 +9552,36 @@ TEST(TestRenderManagerColorTransport,
   EXPECT_TRUE(advancingNativeSdrPreparation->SameIntent(*nativeSdrPreparation));
   EXPECT_EQ(advancingNativeSdrPreparation->sourceIdentity, picture.identity);
   EXPECT_TRUE(advancingNativeSdrPreparation->IsValid());
+
+  using Access = CTestRenderManagerFlushAccess;
+  EXPECT_TRUE(Access::IsRoutineSdrPreparationSuccessor(
+      *nativeSdrPreparation, *advancingNativeSdrPreparation));
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(
+      *nativeSdrPreparation, *nativeSdrPreparation));
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(
+      *advancingNativeSdrPreparation, *nativeSdrPreparation));
+
+  auto changed = *advancingNativeSdrPreparation;
+  ++changed.intentGeneration;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.sourceIdentity.epoch;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.sourceIdentity.timelineGeneration;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.rendererExecutionGeneration;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.displayPolicyGeneration;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.applicationOutputRequest->generation;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  changed.outputImageDescription.reset();
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
 
   auto wrongApplicationDomain = *nativeSdrPreparation;
   wrongApplicationDomain.applicationOutputRequest->domain =

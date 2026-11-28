@@ -12338,6 +12338,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   bool runtimeTransitionPending{false};
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest> queuedPreparationRequest;
   bool preparationRequestAccepted{false};
+  bool preparationRequiresImmediateOwner{false};
 
   const auto logVd5Admission = [&](const char* result, const char* reason,
                                    bool outputQualified, bool executionQualified)
@@ -12926,6 +12927,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           if (currentApplicationRequest && currentApplicationRequest->IsValid())
             preparation.applicationOutputRequest = currentApplicationRequest;
 
+          // A changed or unqualified preparation request is urgent. A source-only
+          // successor can be deferred only after the exact mailbox accepts it.
+          preparationRequiresImmediateOwner = true;
+          bool routinePreparationSuccessor = false;
           if (!m_lastVideoOutputPreparationRequest ||
               !preparation.SameIntent(*m_lastVideoOutputPreparationRequest))
           {
@@ -12940,8 +12945,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             }
           }
           else
+          {
             preparation.intentGeneration =
                 m_lastVideoOutputPreparationRequest->intentGeneration;
+            routinePreparationSuccessor = IsRoutineSdrPreparationSuccessor(
+                *m_lastVideoOutputPreparationRequest, preparation);
+          }
 
           // SameIntent identifies the reusable output-preparation environment, not the exact
           // source tuple that is eligible to consume it. Keep the authoritative request bound
@@ -12955,7 +12964,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             preparationRequestAccepted =
                 winSystem->OnVideoOutputPreparationRequested(preparation);
             if (preparationRequestAccepted)
+            {
               queuedPreparationRequest = preparation;
+              preparationRequiresImmediateOwner = !routinePreparationSuccessor;
+            }
           }
         }
       }
@@ -13771,15 +13783,30 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   // successor can use the replenishment reason; all other consumers still wake for it.
   const PictureSubmissionOutcome outcome{PictureSubmissionResult::ACCEPTED,
                                          GetResourceSnapshotLocked()};
-  const bool replenishment = previouslyReady && !queuedPreparationRequest &&
-                             !preparationRequestAccepted &&
-                             IsVideoQueueReplenishmentLocked(handle);
+  const bool replenishment =
+      previouslyReady && !preparationRequiresImmediateOwner &&
+      (!queuedPreparationRequest ||
+       signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED) &&
+      IsVideoQueueReplenishmentLocked(handle);
   lock.unlock();
   if (const auto port = CServiceBroker::GetAppPort())
     port->NotifyWorkAvailable(replenishment ? ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT
                                            : ApplicationWakeReason::VIDEO_ADMISSION,
                               picture.identity.sequence);
   return outcome;
+}
+
+bool CRenderManager::IsRoutineSdrPreparationSuccessor(
+    const KODI::VIDEO::VideoOutputPreparationRequest& previous,
+    const KODI::VIDEO::VideoOutputPreparationRequest& next)
+{
+  using namespace KODI::VIDEO;
+  return previous.IsValid() && next.IsValid() &&
+         next.desiredEncoding == OutputEncoding::SDR_BT709 &&
+         next.desiredMode == VideoOutputMode::SDR &&
+         next.intentGeneration == previous.intentGeneration &&
+         next.sourceIdentity.sequence > previous.sourceIdentity.sequence &&
+         next.SameIntent(previous);
 }
 
 bool CRenderManager::IsVideoQueueReplenishmentLocked(const RenderFrameHandle& admitted) const

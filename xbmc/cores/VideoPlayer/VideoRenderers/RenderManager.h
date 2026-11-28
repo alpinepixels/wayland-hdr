@@ -1556,6 +1556,9 @@ protected:
                                   const PhysicalOwnershipCensus& census) const;
   [[nodiscard]] ShutdownPhysicalOwnershipScan ScanShutdownPhysicalOwnershipLocked() const;
 
+  [[nodiscard]] static bool IsRoutineSdrPreparationSuccessor(
+      const KODI::VIDEO::VideoOutputPreparationRequest& previous,
+      const KODI::VIDEO::VideoOutputPreparationRequest& next);
   [[nodiscard]] bool IsVideoQueueReplenishmentLocked(const RenderFrameHandle& admitted) const;
   PresentationFrame GetCurrentPresentation() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationOutputDisposition
