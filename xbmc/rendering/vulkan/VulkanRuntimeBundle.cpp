@@ -718,6 +718,79 @@ bool VulkanRuntimeBundle::CanRevokeUnsubmittedPresentationForSupersededTarget(
          !m_unsubmittedPresentationRevoked;
 }
 
+bool VulkanRuntimeBundle::ProgressTerminalSdrVideoPresentationRetirement(
+    const KODI::VIDEO::PresentationTargetGeneration& generation,
+    const KODI::VIDEO::PresentationTargetIdentity& identity,
+    const VulkanOutputTargetHandle& output) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (m_state != VulkanRuntimeState::ACTIVE ||
+      !generation.IsValid() || !identity.IsValid() || !output.IsValid() ||
+      identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      m_presentationTargetIdentity != identity ||
+      OutputPresentationTargetGeneration() != generation.value ||
+      !m_native.presentation || !m_native.wayland ||
+      !m_native.wayland->Target().IsReady() ||
+      m_native.wayland->Target().Identity().presentationGeneration != generation.value ||
+      m_native.wayland->Target().Identity().surface != identity.surface ||
+      m_native.wayland->Target().Identity().drawable != identity.drawable ||
+      (m_lastPresentedOutput && *m_lastPresentedOutput != output))
+    return false;
+
+  // A discarded compositor callback is neither GPU completion nor
+  // native image release. Observe the existing owners independently.
+  auto& presentation = m_native.presentation->Coordinator();
+  if (presentation.IsPending())
+    static_cast<void>(presentation.Reconcile(0));
+
+  if (presentation.IsPending())
+    return false;
+
+  const auto release = m_native.wayland->ProgressPresentedReleasesForQuiesce();
+  return release == VulkanWaylandFrameStatus::SUCCESS &&
+         !m_native.wayland->HasOutstandingPresentationOwnership();
+}
+
+bool VulkanRuntimeBundle::RevokeTerminalSdrVideoPresentation(
+    const KODI::VIDEO::PresentationTargetGeneration& generation,
+    const KODI::VIDEO::PresentationTargetIdentity& identity,
+    const VulkanOutputTargetHandle& output,
+    bool commit) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (m_state != VulkanRuntimeState::ACTIVE ||
+      !generation.IsValid() || !identity.IsValid() || !output.IsValid() ||
+      identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      m_presentationTargetIdentity != identity ||
+      OutputPresentationTargetGeneration() != generation.value ||
+      !m_native.output || !m_native.presentation || !m_native.wayland ||
+      !m_native.wayland->Target().IsReady() ||
+      m_native.wayland->Target().Identity().presentationGeneration != generation.value ||
+      m_native.wayland->Target().Identity().surface != identity.surface ||
+      m_native.wayland->Target().Identity().drawable != identity.drawable ||
+      m_native.presentation->Coordinator().IsPending() ||
+      m_native.wayland->HasOutstandingPresentationOwnership() ||
+      (m_lastPresentedOutput && *m_lastPresentedOutput != output) ||
+      m_unsubmittedPresentationRevoked)
+    return false;
+
+  if (!commit)
+    return true;
+
+  // Ordinary quiescence drains this exact video's publications and
+  // retained input leases. Do not invoke GUI-only SDR cancellation.
+  m_unsubmittedPresentationRevoked = true;
+  m_physicalSuccessorGuiHandoffAuthorized = false;
+  m_supersededTargetGeneration = generation;
+  m_supersededTargetIdentity = identity;
+  m_supersededGuiPoolGeneration =
+      m_native.gui ? m_native.gui->Targets().PoolGeneration() : 0;
+
+  ReleaseCandidateFirstVideoSdrOutputPin();
+  m_lastPresentedOutput.reset();
+  return true;
+}
+
 VulkanPqDiscardedPresentationRetirementStatus
 VulkanRuntimeBundle::ProgressDiscardedPqPresentationForGeometrySupersession(
     const KODI::VIDEO::PresentationTargetGeneration& generation,

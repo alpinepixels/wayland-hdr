@@ -918,9 +918,10 @@ public:
   [[nodiscard]] OutputOwnerBindingStatus CancelRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
       OutputOwnerInstanceIdentity ownerIdentity) noexcept;
-  [[nodiscard]] OutputOwnerBindingStatus CancelUnsubmittedPqVideoGuiCandidate(
+  [[nodiscard]] OutputOwnerBindingStatus CancelUnsubmittedVideoGuiCandidate(
       const OutputCoordinatorActivationReservation& reservation,
-      OutputOwnerInstanceIdentity ownerIdentity) noexcept;
+      OutputOwnerInstanceIdentity ownerIdentity,
+      OutputSurfaceEncoding expectedEncoding = OutputSurfaceEncoding::PQ) noexcept;
   [[nodiscard]] const OutputOwnerResourceBinding* MetadataOwnerBinding() const
   {
     return FindOwnerBinding(OutputResourceKind::METADATA);

@@ -810,19 +810,24 @@ OutputOwnerBindingStatus VideoOutputShadowObserver::CancelRuntimeOutputOwnersCan
   return OutputOwnerBindingStatus::BOUND;
 }
 
-OutputOwnerBindingStatus VideoOutputShadowObserver::CancelUnsubmittedPqVideoGuiCandidate(
+OutputOwnerBindingStatus VideoOutputShadowObserver::CancelUnsubmittedVideoGuiCandidate(
     const OutputCoordinatorActivationReservation& reservation,
-    OutputOwnerInstanceIdentity ownerIdentity) noexcept
+    OutputOwnerInstanceIdentity ownerIdentity,
+    OutputSurfaceEncoding expectedEncoding) noexcept
 {
-  if (!reservation.IsValid() || !ownerIdentity.IsValid())
+  const bool terminalSdr = expectedEncoding == OutputSurfaceEncoding::SDR;
+  if (!reservation.IsValid() || !ownerIdentity.IsValid() ||
+      (!terminalSdr && expectedEncoding != OutputSurfaceEncoding::PQ) ||
+      (terminalSdr && !reservation.physicalPlan.destructiveActivationRequired))
     return OutputOwnerBindingStatus::INVALID;
   const auto& pending = m_coordinator.GetPending();
   const auto correlation = pending ? m_coordinator.Correlate(pending->transitionGeneration)
                                    : std::nullopt;
   if (!pending || correlation != reservation.correlation ||
-      pending->state != PendingOutputState::READY ||
+      pending->state != (terminalSdr ? PendingOutputState::PREVIOUS_SURFACE_DESTROYED
+                                     : PendingOutputState::READY) ||
       pending->contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
-      pending->contracts.surface.encoding != OutputSurfaceEncoding::PQ ||
+      pending->contracts.surface.encoding != expectedEncoding ||
       !IsCoordinatorActivationCurrent(reservation.coordinator) ||
       !IsOwnerBindingPromotionCurrent(reservation.ownerBindings))
     return OutputOwnerBindingStatus::STALE_TRANSITION;

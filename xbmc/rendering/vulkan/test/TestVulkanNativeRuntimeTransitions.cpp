@@ -314,6 +314,7 @@ struct FirstPresentationScenario
   bool qualifyDiscardedGeometryShutdown{false};
   bool qualifySdrVideoGuiGeometryReplacementPresentation{false};
   bool qualifySdrVideoGuiGeometryDiscardedPresentation{false};
+  bool qualifyStopDuringDiscardedSdrActivation{false};
   bool qualifySdrVideoGuiRetainedIntentDrawableSuccessor{false};
   bool qualifyPqVideoGuiRetainedIntentDrawableSuccessor{false};
   bool qualifyPqVideoGuiSuccessorWithPlatformCoordinator{false};
@@ -385,6 +386,7 @@ struct JoinedScenarioObservations
   std::size_t nativeGraphShutdownEventsAfterSystemTeardown{};
   bool nativeSdrPreparationBranchEntered{false};
   bool nativeSdrPromotionBranchEntered{false};
+  bool discardedSdrTerminalWithdrawalCompleted{false};
   bool drawableGeometryBranchEntered{false};
   bool initialPqStartupSectionCompleted{false};
   bool callbackPacingSectionCompleted{false};
@@ -7029,6 +7031,208 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       .surfaceEncoding,
                   OutputSurfaceEncoding::PQ)
             << "native submission is not physical promotion";
+
+        if (scenario.firstPresentation.qualifyStopDuringDiscardedSdrActivation)
+        {
+          // The exact native presentation has already been submitted.
+          // Only now supply the independent GUI retirement participant
+          // used by the terminal withdrawal scenario.
+          ASSERT_FALSE(guiRetirementCoordinator);
+          guiRetirementCoordinator =
+              std::make_shared<
+                  KODI::WINDOWING::WAYLAND::CWaylandActiveOutputTransactionCoordinator>();
+          WaylandVulkanOutputRealizationTestAccess::
+              SetGuiCompositeRetirementCoordinatorForTesting(
+                  system, guiRetirementCoordinator);
+
+          const auto beforeDiscard =
+              system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(beforeDiscard.active);
+          ASSERT_TRUE(beforeDiscard.preparing);
+          ASSERT_TRUE(firstPresentation->videoOutputActivationAuthority);
+          ASSERT_EQ(firstPresentation->videoOutputActivationAuthority->intent.desiredMode,
+                    VideoOutputMode::SDR);
+
+          ASSERT_EQ(beforeDiscard.preparing->generation,
+                    firstPresentation->candidateTarget.generation);
+          ASSERT_EQ(beforeDiscard.preparing->identity,
+                    firstPresentation->candidateTarget.identity);
+
+          const auto discarded = *firstPresentation;
+          const auto predecessor = *beforeDiscard.active;
+          const auto presentsBeforeStop = state.presents;
+
+          ASSERT_TRUE(discarded.reservation.IsValid());
+          ASSERT_EQ(transitionService.Mailbox().ActivationDeferral(),
+                    discarded.reservation.correlation);
+
+          GTEST_LOG_(INFO)
+              << "SDR_TERMINAL_SUBMITTED"
+              << " owner=" << discarded.candidateRuntime.owner.value
+              << " target=" << discarded.candidateTarget.generation.value
+              << " predecessor=" << predecessor.generation.value
+              << " preservedBacking="
+              << discarded.preservedPredecessorBacking.has_value();
+
+          WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+              system, {sdrVideoFeedbackId, discarded.feedbackProvenanceIdentity,
+                       CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {},
+                       16666667, 1});
+          WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+
+          ASSERT_TRUE(system.BeginRender());
+          ASSERT_TRUE(system.EndRender());
+
+          ASSERT_EQ(
+              WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
+              VulkanRuntimeGenerationController::FirstPresentationAttemptState::DISCARDED)
+              << "SDR_TERMINAL_DISCARD_NOT_CONSUMED";
+
+          ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                          PendingFirstPresentationAuthority(system));
+          ASSERT_EQ(transitionService.Mailbox().ActivationDeferral(),
+                    discarded.reservation.correlation);
+          ASSERT_EQ(state.presents, presentsBeforeStop);
+
+          const auto afterDiscard =
+              system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(afterDiscard.active);
+          ASSERT_EQ(afterDiscard.active->generation, predecessor.generation);
+          ASSERT_EQ(afterDiscard.active->identity, predecessor.identity);
+
+          CScopedVulkanTestProcessThread processThread;
+          ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+          ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                          RenderManagerAttached(system));
+
+          WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+              system, [](uint64_t& completedGeneration) {
+                completedGeneration = 0;
+                return false;
+              });
+
+          stop.store(true);
+
+          // Match the existing terminal PQ recovery fixture's ownership
+          // convention: UnInit can delete the renderer before output detach
+          // has completed. Do not retain a second owning pointer.
+          auto* const ownedRenderer = renderer.release();
+
+          bool detached = false;
+          bool obsoleteTargetTerminal = false;
+          bool detachedBeforeTargetTerminal = false;
+          bool predecessorPreserved = true;
+          bool unexpectedPresentation = false;
+
+          for (unsigned int pass = 0; pass < 96; ++pass)
+          {
+            CompleteTimeline(state);
+            state.presentFenceStatus = VK_SUCCESS;
+            descriptionHarness->executor->Drain();
+
+            detached = CTestVulkanNativeTransportAccess::UnInit(renderManager);
+
+            if (!detached)
+            {
+              system.PrepareRenderFrame();
+
+              if (WaylandVulkanOutputRealizationTestAccess::
+                      RenderManagerAttached(system))
+                renderManager.FrameMove();
+
+              descriptionHarness->executor->Drain();
+            }
+
+            const auto targets =
+                system.GetPresentationTargetAuthority().Snapshot();
+
+            const auto* reason =
+                WaylandVulkanOutputRealizationTestAccess::
+                    RuntimeControllerLastProgressFailureReason(system);
+
+            obsoleteTargetTerminal =
+                targets.terminal &&
+                targets.terminal->generation == discarded.candidateTarget.generation &&
+                targets.terminal->identity == discarded.candidateTarget.identity;
+
+            predecessorPreserved =
+                predecessorPreserved && targets.active &&
+                targets.active->generation == predecessor.generation &&
+                targets.active->identity == predecessor.identity;
+
+            unexpectedPresentation =
+                unexpectedPresentation || state.presents != presentsBeforeStop;
+
+            if (detached && !obsoleteTargetTerminal)
+              detachedBeforeTargetTerminal = true;
+
+            GTEST_LOG_(INFO)
+                << "SDR_TERMINAL_OWNER"
+                << " pass=" << pass
+                << " detached=" << detached
+                << " active=" << (targets.active ? targets.active->generation.value : 0)
+                << " preparing="
+                << (targets.preparing ? targets.preparing->generation.value : 0)
+                << " terminal="
+                << (targets.terminal ? targets.terminal->generation.value : 0)
+                << " deferral=" << transitionService.Mailbox().ActivationDeferred()
+                << " fpa="
+                << WaylandVulkanOutputRealizationTestAccess::
+                       PendingFirstPresentationAuthority(system).has_value()
+                << " attached="
+                << WaylandVulkanOutputRealizationTestAccess::
+                       RenderManagerAttached(system)
+                << " reason=" << (reason ? reason : "NONE")
+                << " presents=" << state.presents;
+
+            if (detached)
+              break;
+          }
+
+          // Restore fixture ownership and callback state before asserting
+          // the terminal results, including on a failed regression.
+          if (CTestVulkanNativeTransportAccess::IsBoundRenderer(
+                  renderManager, ownedRenderer))
+            renderer.reset(ownedRenderer);
+
+          WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+              system, [](uint64_t& completedGeneration) {
+                completedGeneration = 203;
+                return true;
+              });
+
+          EXPECT_TRUE(predecessorPreserved)
+              << "SDR_TERMINAL_PHYSICAL_PREDECESSOR_LOST";
+          EXPECT_FALSE(unexpectedPresentation)
+              << "SDR_TERMINAL_UNEXPECTED_NATIVE_PRESENTATION";
+          EXPECT_TRUE(detached)
+              << "SDR_TERMINAL_DETACH_INCOMPLETE";
+          EXPECT_FALSE(detachedBeforeTargetTerminal)
+              << "SDR_TERMINAL_PREMATURE_DETACH";
+          EXPECT_TRUE(obsoleteTargetTerminal)
+              << "SDR_TERMINAL_OBSOLETE_TARGET_NOT_TERMINAL";
+
+          EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral())
+              << "SDR_TERMINAL_RESERVATION_RETAINED";
+          EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                           PendingFirstPresentationAuthority(system))
+              << "SDR_TERMINAL_ACTIVATION_RETAINED";
+          EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                           RenderManagerAttached(system));
+
+          ASSERT_TRUE(detached);
+          ASSERT_TRUE(obsoleteTargetTerminal);
+          ASSERT_FALSE(detachedBeforeTargetTerminal);
+
+          ASSERT_NE(observations, nullptr);
+          observations->discardedSdrTerminalWithdrawalCompleted = true;
+
+          GTEST_LOG_(INFO)
+              << "SDR_TERMINAL_WITHDRAWAL_COMPLETE target="
+              << discarded.candidateTarget.generation.value;
+
+          return;
+        }
 
         WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
             system, {sdrVideoFeedbackId, firstPresentation->feedbackProvenanceIdentity,
@@ -29983,6 +30187,45 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
           .qualifyPromotion = true,
       },
   });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       StopWithdrawsDiscardedNativeSdrActivationWithoutFrameCallback)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = true,
+              .initialTargetGenerationAhead = true,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+              .continueAfterInitialPqStartupForGeometry = true,
+              .qualifyOwnPendingVideoTransitionAdmission = true,
+          },
+          .nativeSdrSuccessor = {
+              .qualifyPreparationBesidePq = true,
+              .qualifyPromotion = true,
+          },
+          .firstPresentation = {
+              .qualifyStopDuringDiscardedSdrActivation = true,
+              .qualifySdrVideoGuiRetainedIntentDrawableSuccessor = true,
+          },
+      },
+      &observations);
+
+  EXPECT_TRUE(observations.initialPqStartupSectionCompleted)
+      << "the physical PQ startup must complete";
+  EXPECT_TRUE(observations.callbackPacingSectionCompleted);
+  EXPECT_TRUE(observations.nativeSdrPreparationBranchEntered)
+      << "the joined fixture must enter native SDR preparation";
+  EXPECT_TRUE(observations.nativeSdrPromotionBranchEntered)
+      << "the joined fixture must enter native SDR presentation";
+  EXPECT_TRUE(observations.discardedSdrTerminalWithdrawalCompleted)
+      << "the joined fixture must complete exact terminal SDR withdrawal";
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,

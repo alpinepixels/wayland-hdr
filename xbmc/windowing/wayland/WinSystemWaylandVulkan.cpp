@@ -14145,17 +14145,27 @@ bool CWinSystemWaylandVulkan::CancelUnsubmittedPqVideoGuiGeometryCandidate(
     const VulkanVideoOutputActivationAuthority& authority,
     const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
 {
+  const bool pq = authority.intent.desiredEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+                  authority.intent.desiredMode == KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  const bool terminalSdr =
+      authority.intent.desiredEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+      authority.intent.desiredMode == KODI::VIDEO::VideoOutputMode::SDR &&
+      reservation.physicalPlan.destructiveActivationRequired &&
+      m_renderManager &&
+      m_renderManager->IsTerminalVideoActivationWithdrawal(reservation.correlation);
+
   if (!CheckRuntimeOwnerThread() || !m_renderManager || !authority.IsValid() ||
-      authority.intent.desiredEncoding != KODI::VIDEO::OutputEncoding::PQ_BT2020 ||
-      authority.intent.desiredMode != KODI::VIDEO::VideoOutputMode::HDR_PQ ||
+      (!pq && !terminalSdr) ||
       !runtime.OutputTransitionProvenance() ||
       *runtime.OutputTransitionProvenance() != authority.candidatePreparation.correlation ||
       !reservation.IsValid() ||
       reservation.correlation != authority.candidatePreparation.correlation)
     return false;
 
-  if (!m_renderManager->CancelUnsubmittedPqVideoGuiCandidate(
-          reservation, runtime.OwnerInstanceIdentity()))
+  if (!m_renderManager->CancelUnsubmittedVideoGuiCandidate(
+          reservation, runtime.OwnerInstanceIdentity(),
+          terminalSdr ? KODI::VIDEO::OutputSurfaceEncoding::SDR
+                      : KODI::VIDEO::OutputSurfaceEncoding::PQ))
     return false;
 
   // Revoke description readiness immediately, including queued attachment completions.
@@ -14250,6 +14260,12 @@ bool CWinSystemWaylandVulkan::ReleaseRetiredPqVideoGuiActivation(
   if (!CheckRuntimeOwnerThread() || !ticket.IsValid() || !ticket.expectedActive ||
       !cancelledCorrelation.IsValid() || !m_runtimeController)
     return false;
+  // Runtime retirement must not erase a native surface mutation
+  // that still requires settlement or exact surface termination.
+  if (ticket.identity.output.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+      HasOpenVulkanSdrReservation(ticket.identity.surface))
+    return false;
+
   auto& authority = GetPresentationTargetAuthority();
   if (authority.AbandonActivation(ticket) != PresentationTargetCoordinatorResult::ACCEPTED)
     return false;
@@ -19588,7 +19604,7 @@ bool CWinSystemWaylandVulkan::IsTerminalVideoOutputDetachReady(
   if (m_runtimeOwnerThread != std::this_thread::get_id())
     return false;
   return m_renderManager != &renderManager || !m_runtimeController ||
-         !m_runtimeController->HasUnreleasedPqVideoActivation();
+         !m_runtimeController->HasUnreleasedVideoActivation();
 }
 
 void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderManager)

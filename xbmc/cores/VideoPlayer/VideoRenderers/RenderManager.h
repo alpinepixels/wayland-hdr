@@ -573,9 +573,11 @@ public:
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus CancelVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
-  [[nodiscard]] bool CancelUnsubmittedPqVideoGuiCandidate(
+  [[nodiscard]] bool CancelUnsubmittedVideoGuiCandidate(
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
-      KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity) noexcept;
+      KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity,
+      KODI::VIDEO::OutputSurfaceEncoding expectedEncoding =
+          KODI::VIDEO::OutputSurfaceEncoding::PQ) noexcept;
   [[nodiscard]] std::vector<KODI::VIDEO::OutputOwnerResourceBinding>
   GetVulkanOutputOwnerBindings(KODI::VIDEO::OutputTransitionCorrelation correlation) const;
   [[nodiscard]] std::vector<KODI::VIDEO::OutputOwnerResourceBinding>

@@ -4111,12 +4111,16 @@ KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::CancelVulkanRuntimeOutputO
                                                                        ownerIdentity);
 }
 
-bool CRenderManager::CancelUnsubmittedPqVideoGuiCandidate(
+bool CRenderManager::CancelUnsubmittedVideoGuiCandidate(
     const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
-    KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity) noexcept
+    KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity,
+    KODI::VIDEO::OutputSurfaceEncoding expectedEncoding) noexcept
 {
   using namespace KODI::VIDEO;
-  if (!reservation.IsValid() || !ownerIdentity.IsValid())
+  const bool terminalSdr = expectedEncoding == OutputSurfaceEncoding::SDR;
+  if (!reservation.IsValid() || !ownerIdentity.IsValid() ||
+      (!terminalSdr && expectedEncoding != OutputSurfaceEncoding::PQ) ||
+      (terminalSdr && !IsTerminalVideoActivationWithdrawal(reservation.correlation)))
     return false;
 
   bool endedDeferral{false};
@@ -4132,9 +4136,10 @@ bool CRenderManager::CancelUnsubmittedPqVideoGuiCandidate(
     const auto pendingCorrelation =
         pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
     if (!pending || pendingCorrelation != reservation.correlation ||
-        pending->state != PendingOutputState::READY ||
+        pending->state != (terminalSdr ? PendingOutputState::PREVIOUS_SURFACE_DESTROYED
+                                       : PendingOutputState::READY) ||
         pending->contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
-        pending->contracts.surface.encoding != OutputSurfaceEncoding::PQ ||
+        pending->contracts.surface.encoding != expectedEncoding ||
         m_outputAuthorizationMailbox.ActivationDeferral() != reservation.correlation)
       return false;
 
@@ -4219,7 +4224,7 @@ bool CRenderManager::CancelUnsubmittedPqVideoGuiCandidate(
     else if (m_backendHandles[authorization.handle.index] == authorization.handle)
       return false;
 
-    const auto status = observer.CancelUnsubmittedPqVideoGuiCandidate(reservation, ownerIdentity);
+    const auto status = observer.CancelUnsubmittedVideoGuiCandidate(reservation, ownerIdentity, expectedEncoding);
     if (status != OutputOwnerBindingStatus::BOUND)
       return false;
 

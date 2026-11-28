@@ -2432,22 +2432,33 @@ bool VulkanRuntimeGenerationController::HasPresentationTransitionInFlight() cons
                                 m_stagedSuccessor->outputReservation.IsValid()));
 }
 
-bool VulkanRuntimeGenerationController::HasUnreleasedPqVideoActivation() const noexcept
+bool VulkanRuntimeGenerationController::HasUnreleasedVideoActivation() const noexcept
 {
   if (m_discardedGeometrySuccessorRetirement &&
       m_discardedGeometrySuccessorRetirement->releaseForFreshPreparation &&
       m_discardedGeometrySuccessorRetirement->activationTicket)
     return true;
   const auto& pending = m_pendingFirstPresentationAuthority;
-  return pending && pending->videoOutputActivationAuthority &&
-         pending->videoOutputActivationAuthority->intent.desiredMode ==
-             KODI::VIDEO::VideoOutputMode::HDR_PQ &&
-         pending->preservedPredecessorBacking && pending->reservation.IsValid();
+  if (!pending || !pending->videoOutputActivationAuthority ||
+      !pending->reservation.IsValid())
+    return false;
+
+  const auto& intent = pending->videoOutputActivationAuthority->intent;
+  const bool preservedPq =
+      intent.desiredMode == KODI::VIDEO::VideoOutputMode::HDR_PQ &&
+      pending->preservedPredecessorBacking.has_value();
+  const bool destructiveNativeSdr =
+      intent.desiredMode == KODI::VIDEO::VideoOutputMode::SDR &&
+      intent.desiredEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+      pending->predecessorBacking ==
+          PredecessorBackingDisposition::DESTRUCTIVELY_RETIRED &&
+      pending->predecessorTarget && pending->plan.predecessorRuntimeIdentity;
+  return preservedPq || destructiveNativeSdr;
 }
 
 bool VulkanRuntimeGenerationController::NeedsTerminalVideoActivationProgress() noexcept
 {
-  return m_pendingFirstPresentationAuthority && HasUnreleasedPqVideoActivation() &&
+  return m_pendingFirstPresentationAuthority && HasUnreleasedVideoActivation() &&
          m_host.IsTerminalVideoActivationWithdrawal(
              m_pendingFirstPresentationAuthority->reservation.correlation);
 }
@@ -2644,6 +2655,30 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
         const auto* const outputIdentity = activation
                                                ? &activation->candidatePreparation.outputIdentity
                                                : nullptr;
+        const bool terminalNativeSdr =
+            terminalVideoWithdrawal && activation && activation->IsValid() &&
+            activation->intent.desiredMode == KODI::VIDEO::VideoOutputMode::SDR &&
+            activation->intent.desiredEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+            pending.predecessorBacking ==
+                PredecessorBackingDisposition::DESTRUCTIVELY_RETIRED;
+
+        if (terminalNativeSdr)
+        {
+          if (!m_currentRuntime || !pending.hostTicket.presentation ||
+              !m_currentRuntime->ProgressTerminalSdrVideoPresentationRetirement(
+                  pending.candidateTarget.generation,
+                  pending.candidateTarget.identity,
+                  activation->candidatePreparation.outputIdentity.target))
+          {
+            m_lastProgressFailureReason = "TERMINAL_SDR_NATIVE_RETIREMENT_PENDING";
+            return VulkanRuntimeGenerationProgress::WAITING;
+          }
+
+          static_cast<void>(BeginUnsubmittedPqVideoGuiGeometrySupersession(
+              *pending.hostTicket.presentation, successorIdentity, true, true));
+          return VulkanRuntimeGenerationProgress::WAITING;
+        }
+
         if (!activation || !activation->IsValid() || !output || !outputIdentity ||
             !outputIdentity->retentionLeaseIdentity ||
             !outputIdentity->retentionLeaseIdentity->IsValid() ||
@@ -2955,7 +2990,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
   }
 
   if (m_discardedGeometrySuccessorRetirement &&
-      m_discardedGeometrySuccessorRetirement->pqVideoGui &&
+      m_discardedGeometrySuccessorRetirement->videoGui &&
       m_discardedGeometrySuccessorRetirement->executionRuntimeRetired)
   {
     const auto& retirement = *m_discardedGeometrySuccessorRetirement;
@@ -3987,7 +4022,7 @@ bool VulkanRuntimeGenerationController::IsDiscardedGeometrySuccessorRetirementCu
   using namespace KODI::WINDOWING;
   using State = VulkanRuntimeGenerationState::State;
   const auto& retirement = m_discardedGeometrySuccessorRetirement;
-  if (retirement && retirement->pqVideoGui)
+  if (retirement && retirement->videoGui)
   {
     // The exact cancelled candidate and its retained predecessor are the authority
     // for retirement. The desired recipe may already have withdrawn VIDEO_GUI or
@@ -4026,7 +4061,12 @@ bool VulkanRuntimeGenerationController::IsDiscardedGeometrySuccessorRetirementCu
         targets.preparing->identity != retirement->executionTargetIdentity ||
         targets.preparing->lifecycle != PresentationTargetLifecycle::PREPARING ||
         !retirement->activationTicket ||
-        m_currentRuntime->OutputTransform().surfaceEncoding != OutputSurfaceEncoding::PQ)
+        (m_currentRuntime->OutputTransform().surfaceEncoding != OutputSurfaceEncoding::PQ &&
+          !(retirement->releaseForFreshPreparation &&
+            retirement->executionTargetIdentity.output.surfaceEncoding ==
+                OutputSurfaceEncoding::SDR &&
+            m_currentRuntime->OutputTransform().surfaceEncoding ==
+                OutputSurfaceEncoding::SDR)))
       return false;
 
     if (retirement->releaseForFreshPreparation)
@@ -4219,7 +4259,7 @@ VulkanRuntimeGenerationController::ProgressDiscardedGeometrySuccessorRetirement(
   }
 
   const auto discardedIdentity = m_discardedGeometrySuccessorRetirement->executionRuntime;
-  const auto pqVideoGui = m_discardedGeometrySuccessorRetirement->pqVideoGui;
+  const auto videoGui = m_discardedGeometrySuccessorRetirement->videoGui;
   const auto predecessorIdentity =
       m_discardedGeometrySuccessorRetirement->physicalPredecessorRuntime;
   KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -4261,7 +4301,7 @@ VulkanRuntimeGenerationController::ProgressDiscardedGeometrySuccessorRetirement(
     return Progress::UNAVAILABLE;
   }
 
-  if (pqVideoGui)
+  if (videoGui)
   {
     m_discardedGeometrySuccessorRetirement->executionRuntimeRetired = true;
     if (m_discardedGeometrySuccessorRetirement->releaseForFreshPreparation)
@@ -8103,6 +8143,21 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
       pending->videoOutputActivationAuthority->intent.desiredMode == VideoOutputMode::HDR_PQ &&
       pending->reservation.correlation ==
           pending->videoOutputActivationAuthority->candidatePreparation.correlation;
+  const bool terminalNativeSdr =
+      pending && releaseForFreshPreparation &&
+      pending->provenance == FirstPresentationProvenance::TRANSITION &&
+      pending->videoOutputActivationAuthority &&
+      pending->videoOutputActivationAuthority->IsValid() &&
+      pending->reservation.IsValid() &&
+      pending->videoOutputActivationAuthority->candidatePreparation.correlation ==
+          pending->reservation.correlation &&
+      pending->videoOutputActivationAuthority->intent.desiredEncoding ==
+          OutputEncoding::SDR_BT709 &&
+      pending->videoOutputActivationAuthority->intent.desiredMode == VideoOutputMode::SDR &&
+      pending->predecessorBacking == PredecessorBackingDisposition::DESTRUCTIVELY_RETIRED &&
+      pending->plan.predecessorRuntimeIdentity &&
+      m_host.IsTerminalVideoActivationWithdrawal(pending->reservation.correlation);
+
   const char* rejectReason = nullptr;
   if (!ticket.IsValid() || !ticket.expectedActive)
     rejectReason = "ACTIVATION_TICKET_INVALID";
@@ -8111,7 +8166,7 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
     rejectReason = "GENERATION_STATE_NOT_CANCELLABLE";
   else if (!successorIdentity.IsValid())
     rejectReason = "SUCCESSOR_IDENTITY_INVALID";
-  else if (!exactPqTransition)
+  else if (!exactPqTransition && !terminalNativeSdr)
     rejectReason = "NOT_EXACT_PQ_VIDEO_GUI_TRANSITION";
   else if (pending->hostTicket.presentation != std::optional{ticket})
     rejectReason = "ACTIVATION_TICKET_MISMATCH";
@@ -8131,8 +8186,12 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
     rejectReason = "RUNTIME_OR_EXECUTION_RECORD_ABSENT";
   else if (!pending->predecessorTarget)
     rejectReason = "PHYSICAL_PREDECESSOR_TARGET_ABSENT";
-  else if (!pending->preservedPredecessorBacking ||
-           !pending->preservedPredecessorBacking->predecessorRuntime.IsValid())
+  else if (terminalNativeSdr &&
+           !IsExactRetiredPredecessorProvenanceCurrent(*pending))
+    rejectReason = "TERMINAL_SDR_PREDECESSOR_DISPOSITION_STALE";
+  else if (!terminalNativeSdr &&
+           (!pending->preservedPredecessorBacking ||
+            !pending->preservedPredecessorBacking->predecessorRuntime.IsValid()))
     rejectReason = "PHYSICAL_PREDECESSOR_BACKING_ABSENT";
   else if (pending->candidateTarget.generation != ticket.generation ||
            pending->candidateTarget.identity != ticket.identity)
@@ -8158,7 +8217,8 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
   // cannot confer execution authority or revoke the obligation to cancel the old candidate.
   else if (!m_currentRuntime->RuntimeOutputRequestProvenance() ||
            !m_currentRuntime->RuntimeOutputRequestProvenance()->IsValid() ||
-           m_currentRuntime->RuntimeOutputRequestProvenance()->domain != RuntimeOutputDomain::HDR ||
+           m_currentRuntime->RuntimeOutputRequestProvenance()->domain !=
+               (terminalNativeSdr ? RuntimeOutputDomain::SDR : RuntimeOutputDomain::HDR) ||
            m_currentRuntime->RuntimeOutputRequestProvenance()->participants !=
                RuntimeOutputParticipants::VIDEO_GUI)
     rejectReason = "ADMITTED_RUNTIME_NOT_PQ_VIDEO_GUI";
@@ -8183,8 +8243,13 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
   else if (!releaseForFreshPreparation &&
            targets.active->identity.drawable == successorIdentity.drawable)
     rejectReason = "SUCCESSOR_DRAWABLE_NOT_NEW";
-  else if (!m_currentRuntime->CanRevokeUnsubmittedPresentationForSupersededTarget(
-               pending->candidateTarget.generation, pending->candidateTarget.identity))
+  else if (terminalNativeSdr
+               ? !m_currentRuntime->RevokeTerminalSdrVideoPresentation(
+                     pending->candidateTarget.generation, pending->candidateTarget.identity,
+                     pending->videoOutputActivationAuthority->candidatePreparation.outputIdentity.target,
+                     false)
+               : !m_currentRuntime->CanRevokeUnsubmittedPresentationForSupersededTarget(
+                     pending->candidateTarget.generation, pending->candidateTarget.identity))
     rejectReason = "CANDIDATE_HAS_SUBMISSION_OR_UNRETIRED_OUTPUT";
 
   if (rejectReason)
@@ -8230,8 +8295,13 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
     m_lastProgressFailureReason = "PQ_GEOMETRY_HOST_CANCELLATION_PENDING";
     return false;
   }
-  if (!m_currentRuntime->RevokeUnsubmittedPresentationForSupersededTarget(
-          pending->candidateTarget.generation, pending->candidateTarget.identity))
+  const bool revoked = terminalNativeSdr
+      ? m_currentRuntime->RevokeTerminalSdrVideoPresentation(
+            pending->candidateTarget.generation, pending->candidateTarget.identity,
+            authority.candidatePreparation.outputIdentity.target, true)
+      : m_currentRuntime->RevokeUnsubmittedPresentationForSupersededTarget(
+            pending->candidateTarget.generation, pending->candidateTarget.identity);
+  if (!revoked)
   {
     m_lastProgressFailureReason = "PQ_GEOMETRY_RUNTIME_REVOCATION_FAILED_AFTER_HOST_CANCEL";
     m_state.Fail();
@@ -8254,9 +8324,11 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
     return false;
   }
 
-  const auto predecessorRuntime = pending->preservedPredecessorBacking
-                                      ? pending->preservedPredecessorBacking->predecessorRuntime
-                                      : PhysicalActivationRuntimeIdentity{};
+  const auto predecessorRuntime = terminalNativeSdr
+      ? pending->plan.predecessorRuntimeIdentity.value_or(PhysicalActivationRuntimeIdentity{})
+      : pending->preservedPredecessorBacking
+            ? pending->preservedPredecessorBacking->predecessorRuntime
+            : PhysicalActivationRuntimeIdentity{};
   if (!predecessorRuntime.IsValid())
   {
     m_lastProgressFailureReason = "PQ_GEOMETRY_PREDECESSOR_IDENTITY_ABSENT";
@@ -8311,7 +8383,7 @@ bool VulkanRuntimeGenerationController::UpdatePendingPqVideoGuiGeometrySupersess
 {
   using namespace KODI::VIDEO;
   if (!m_discardedGeometrySuccessorRetirement ||
-      !m_discardedGeometrySuccessorRetirement->pqVideoGui ||
+      !m_discardedGeometrySuccessorRetirement->videoGui ||
       m_discardedGeometrySuccessorRetirement->releaseForFreshPreparation ||
       !successorIdentity.IsValid())
     return false;

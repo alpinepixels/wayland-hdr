@@ -1289,7 +1289,7 @@ public:
   [[nodiscard]] bool HasPresentationTransitionInFlight() const noexcept;
   //! A preserved-predecessor video activation or independent retirement still owns its ticket.
   //! Logical mailbox cancellation is not a physical retirement receipt.
-  [[nodiscard]] bool HasUnreleasedPqVideoActivation() const noexcept;
+  [[nodiscard]] bool HasUnreleasedVideoActivation() const noexcept;
   //! Owner-sequence retirement observation. Physical authority can release
   //! a predecessor before its independent resource retirement completes.
   [[nodiscard]] bool HasRetainedPredecessorAwaitingRetirement() const noexcept
@@ -1456,7 +1456,7 @@ public:
   [[nodiscard]] bool HasPendingPqVideoGuiGeometrySupersession() const noexcept
   {
     return m_discardedGeometrySuccessorRetirement &&
-           m_discardedGeometrySuccessorRetirement->pqVideoGui &&
+           m_discardedGeometrySuccessorRetirement->videoGui &&
            m_discardedGeometrySuccessorRetirement->activationTicket.has_value();
   }
   [[nodiscard]] bool IsPendingFirstPresentationAuthorityCurrent(
@@ -1525,7 +1525,7 @@ private:
     KODI::VIDEO::PresentationTargetInstance physicalPredecessorTarget;
     KODI::VIDEO::PresentationTargetIdentity initiallyRequestedSuccessor;
     KODI::VIDEO::OutputTransitionCorrelation cancelledCorrelation;
-    bool pqVideoGui{};
+    bool videoGui{};
     std::optional<KODI::VIDEO::PresentationTargetActivationTicket> activationTicket;
     bool executionRuntimeRetired{};
     // Unlike a geometry-only continuation, environment recovery releases the obsolete

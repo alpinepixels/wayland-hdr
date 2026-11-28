@@ -437,6 +437,16 @@ public:
   [[nodiscard]] bool CanRevokeUnsubmittedPresentationForSupersededTarget(
       const KODI::VIDEO::PresentationTargetGeneration& generation,
       const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept;
+  [[nodiscard]] bool ProgressTerminalSdrVideoPresentationRetirement(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity,
+      const VulkanOutputTargetHandle& output) noexcept;
+  [[nodiscard]] bool RevokeTerminalSdrVideoPresentation(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity,
+      const VulkanOutputTargetHandle& output,
+      bool commit) noexcept;
+
   [[nodiscard]] VulkanPqDiscardedPresentationRetirementStatus
   ProgressDiscardedPqPresentationForGeometrySupersession(
       const KODI::VIDEO::PresentationTargetGeneration& generation,
