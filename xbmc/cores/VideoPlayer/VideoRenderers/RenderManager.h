@@ -397,15 +397,25 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
-  // Owner-local observation from an accepted EARLY decision, consumed once by
-  // the platform presenter. Timing only; never grants selection authority.
+  // Owner-local scheduling witness from an accepted EARLY decision. Initial
+  // delivery is single-use; a delivered witness can be revalidated without
+  // advancing selection or granting resource authority.
   struct EarlyVideoSelectionWindow
   {
     double distanceToNearDueUs{};
     double displayPeriodUs{};
+    VideoPictureIdentity presentedSource;
+    RenderFrameHandle current;
+    RenderFrameHandle next;
+    uint64_t lifecycleGeneration{};
+    uint64_t timelineGeneration{};
+    uint64_t playbackGeneration{};
+    uint64_t observationGeneration{};
   };
   [[nodiscard]] std::optional<EarlyVideoSelectionWindow> ConsumeEarlyVideoSelectionWindow(
       const VideoPictureIdentity& presentedSource);
+  [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrent(
+      const EarlyVideoSelectionWindow& observed) const;
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>
@@ -1517,17 +1527,10 @@ protected:
   double m_lastNextFramePts{DVD_NOPTS_VALUE};
   CadenceHoldDiagnostic m_cadenceHoldDiagnostic;
   EPRESENTSTEP m_presentstep = PRESENT_IDLE; // m_presentlock
-  struct EarlyVideoSelectionObservation
-  {
-    EarlyVideoSelectionWindow timing;
-    RenderFrameHandle current;
-    RenderFrameHandle next;
-    uint64_t lifecycleGeneration{};
-    uint64_t timelineGeneration{};
-    uint64_t playbackGeneration{};
-  };
-  // Written and consumed by the render owner; reset even on early FrameMove exits.
-  std::optional<EarlyVideoSelectionObservation> m_earlyVideoSelection;
+  // Owner-local. A new frame move invalidates a delivered scheduling witness
+  // even if no subsequent EARLY decision is produced.
+  uint64_t m_earlyVideoSelectionGeneration{};
+  std::optional<EarlyVideoSelectionWindow> m_earlyVideoSelection;
   uint64_t m_frameMoveCount{0};
   uint64_t m_prepareNextRenderCount{0};
   uint64_t m_schedulerEvaluationCount{0};

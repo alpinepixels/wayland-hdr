@@ -6554,8 +6554,20 @@ CRenderManager::ConsumeEarlyVideoSelectionWindow(const VideoPictureIdentity& pre
 {
   const auto observed = m_earlyVideoSelection;
   m_earlyVideoSelection.reset();
-  if (!observed)
+  if (!observed || observed->presentedSource != presentedSource ||
+      !IsEarlyVideoSelectionWindowCurrent(*observed))
     return std::nullopt;
+  return observed;
+}
+
+bool CRenderManager::IsEarlyVideoSelectionWindowCurrent(
+    const EarlyVideoSelectionWindow& observed) const
+{
+  // This is an owner-local witness. Neither reading it nor rejecting it
+  // changes the scheduler, the queue or any presentation permission.
+  if (observed.observationGeneration == 0 ||
+      observed.observationGeneration != m_earlyVideoSelectionGeneration)
+    return false;
 
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
@@ -6563,24 +6575,24 @@ CRenderManager::ConsumeEarlyVideoSelectionWindow(const VideoPictureIdentity& pre
       !m_acceptingPresentations || m_ownershipInvariantFailed ||
       m_admissionClosurePendingRevocation || m_forceNext || m_clockSync.m_enabled ||
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
-      m_schedulerLifecycleGeneration != observed->lifecycleGeneration ||
+      m_schedulerLifecycleGeneration != observed.lifecycleGeneration ||
       m_presentstep != PRESENT_READY || m_queued.empty() ||
-      m_queued.front() != observed->next || m_current != observed->current ||
+      m_queued.front() != observed.next || m_current != observed.current ||
       m_past.HasGeneration() || CountSlots(RenderSlotState::RETIRING) != 0 ||
       CountSlots(RenderSlotState::SUBMITTING) != 0)
-    return std::nullopt;
+    return false;
 
   const auto current = GetCurrentPresentation();
-  if (current.identity != presentedSource || current.handle != observed->current ||
+  if (current.identity != observed.presentedSource || current.handle != observed.current ||
       current.presentMethod != PRESENT_METHOD_SINGLE)
-    return std::nullopt;
+    return false;
 
   const auto clock = m_dvdClock.GetTimingSnapshot();
-  if (clock.timelineGeneration != observed->timelineGeneration ||
-      clock.playbackStateGeneration != observed->playbackGeneration ||
+  if (clock.timelineGeneration != observed.timelineGeneration ||
+      clock.playbackStateGeneration != observed.playbackGeneration ||
       GetPlaybackModeLocked(clock) != KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD)
-    return std::nullopt;
-  return observed->timing;
+    return false;
+  return true;
 }
 
 bool CRenderManager::IsConfigured() const
@@ -6621,6 +6633,7 @@ bool CRenderManager::IsPresenting()
 
 void CRenderManager::FrameMove()
 {
+  ++m_earlyVideoSelectionGeneration;
   m_earlyVideoSelection.reset();
   const uint64_t frameMoveStartNs = KODI::UTILS::FlightRecorderIsEnabled()
                                         ? KODI::UTILS::FlightRecorderMonotonicNowNs()
@@ -15489,10 +15502,11 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
     const double period = snapshot.timing.FrameDuration();
     const double gap = *decision.nextSelectionAfterPts - *unadjustedRenderPts;
     if (std::isfinite(gap) && gap > 0.0 && std::isfinite(period) && period > 0.0)
-      m_earlyVideoSelection = EarlyVideoSelectionObservation{
-          {gap, period}, snapshot.current->handle, decision.selected->handle,
-          snapshot.observedLifecycleGeneration, snapshot.timing.TimelineGeneration(),
-          snapshot.timing.PlaybackStateGeneration()};
+      m_earlyVideoSelection = EarlyVideoSelectionWindow{
+          gap, period, snapshot.current->identity, snapshot.current->handle,
+          decision.selected->handle, snapshot.observedLifecycleGeneration,
+          snapshot.timing.TimelineGeneration(), snapshot.timing.PlaybackStateGeneration(),
+          ++m_earlyVideoSelectionGeneration};
   }
   // Keep the normal frame path free of diagnostic formatting. Failures retain
   // a complete, read-only snapshot without becoming timing input.

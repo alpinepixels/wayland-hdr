@@ -18350,16 +18350,30 @@ TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAn
   ASSERT_TRUE(observation);
   EXPECT_GT(observation->distanceToNearDueUs, 0.0);
   EXPECT_DOUBLE_EQ(observation->displayPeriodUs, 6944.0);
+  EXPECT_EQ(observation->presentedSource, current.identity);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  auto wrongSource = *observation;
+  wrongSource.presentedSource = next.identity;
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(wrongSource));
+  auto wrongFrontier = *observation;
+  wrongFrontier.next = observation->current;
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(wrongFrontier));
 
   ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
             CTestRenderManagerFlushAccess::NoAction());
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(next.identity));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
 
   ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
             CTestRenderManagerFlushAccess::NoAction());
+  const auto latest = manager.ConsumeEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(latest);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*latest));
   clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*latest));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
 }
 

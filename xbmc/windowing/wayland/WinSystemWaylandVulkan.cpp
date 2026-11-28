@@ -7436,6 +7436,13 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         &selectionDeadlineFailure);
     if (!delay)
       return false;
+    // The exact queue frontier may have changed while the runtime and timing
+    // predicates were evaluated. Do not publish a deadline for that old witness.
+    if (!m_renderManager->IsEarlyVideoSelectionWindowCurrent(*timing))
+    {
+      selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
+      return false;
+    }
     m_ownerPresentationDeadlines.videoSelection =
         monotonicBeforeSample + std::chrono::nanoseconds(*delay);
     selectionQualification = SelectionQualification::QUALIFIED;
