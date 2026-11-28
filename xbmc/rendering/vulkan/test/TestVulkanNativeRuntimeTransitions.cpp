@@ -670,9 +670,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   using namespace KODI::WINDOWING;
   using namespace KODI::WINDOWING::WAYLAND;
   using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
-  std::optional<CScopedRuntimeProgressGuiRegistration> runtimeProgressGuiRegistration;
-  if (qualifyNativeVideoAdmission)
-    runtimeProgressGuiRegistration.emplace();
+  // Joined scenarios exercise production RenderManager and renderer progression without
+  // application startup. Keep their minimal GUI service registered through system teardown.
+  CScopedRuntimeProgressGuiRegistration runtimeProgressGuiRegistration;
   bool futureTCompletedWhileACurrent{};
   bool futureTPublishedAfterBSelection{};
   bool preparedVideoGuiAdoptedByOwner{};
@@ -20732,7 +20732,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      RendererReconfigureRetainsExactBobPictureWhileEnvironmentSuccessorAwaitsOwnerProgress)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .outputEnvironment = {
@@ -20893,7 +20892,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionUsesQualifiedFakeProducerFixture)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -21097,7 +21095,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActiveSdrGuiBaseline)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -21111,7 +21108,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActiveSdrGui
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActivePqGuiBaseline)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .startup = {
@@ -21127,7 +21123,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest, NativeVideoAdmissionPreservesActivePqGuiB
 TEST_F(VulkanNativeRuntimeBuilderTest,
      NativeSdrVideoIntentNominatesAndStagesSuccessorBesideActivePqRuntime)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .startup = {
@@ -21163,10 +21158,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      NativeSdrVideoGuiSuccessorPromotesOnlyAfterExactPresentedAndRetiresPq)
 {
-  // BeginRender() progresses the runtime through the same native-frame entry point as
-  // production, which reads the current Kodi window. This fixture has no application startup,
-  // so provide the minimal registered GUI component required by that path.
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .startup = {
@@ -21185,7 +21176,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
        PqPredecessorWithoutImageDescriptionPublishesPreparationWithoutPromotion)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
   JoinedScenarioObservations observations;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
@@ -21290,7 +21280,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest, ActiveSdrGuiAdmitsQualifiedHdr10SourceInt
 TEST_F(VulkanNativeRuntimeBuilderTest,
      VideoGuiCompositionSubmitsPqWithExactPendingCompositionTimelineWait)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
   JoinedScenarioObservations observations;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
@@ -21325,7 +21314,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ActiveHdrVideoProducesBWhileAFeedbackOutstanding)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -21339,7 +21327,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NearDueAsyncVideoOutputRemainsEligibleAfterSchedulerAdvances)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission =
@@ -21538,7 +21525,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      SchedulerDroppedVideoOutputRetiresAndAllowsBToReachNativeSubmission)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
@@ -21626,7 +21612,6 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ContinuousSchedulerPqPlaybackRecoversAfterRepeatedExactLateCompletionDrops)
 {
-  CScopedRuntimeProgressGuiRegistration guiRegistration;
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
       .mode = JoinedScenarioMode::NORMAL,
       .videoAdmission = {
