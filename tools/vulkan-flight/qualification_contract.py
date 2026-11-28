@@ -3,7 +3,49 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
+
+
+# Current startup emits a committed renderer identity, not candidate acceptance.
+# Retain the exact legacy form for validation of historical captures.
+_ACTIVE_RENDERER = re.compile(
+    r"\bRENDERER-SELECTION requested=\S+ source=\S+ result=ACTIVE "
+    r"backend=(VULKAN|OPENGL) windowing=\S+ windowSystemName=\S+ "
+    r"identitySource=GetRenderSystem-after-full-initialization(?:\s|$)"
+)
+_LEGACY_RENDERER = re.compile(
+    r"\bRENDERER-SELECTION [^\r\n]*?\bselected=(VULKAN|OPENGL) "
+    r"result=ACCEPTED(?:\s|$)"
+)
+_CURRENT_DECODER = re.compile(
+    r"\bVIDEO-DECODE [^\r\n]*?\bformatSelected=(VULKAN_VIDEO|VAAPI|SOFTWARE)(?:\s|$)"
+)
+_LEGACY_DECODER = re.compile(
+    r"\bVIDEO-DECODE [^\r\n]*?\bselected=([A-Za-z0-9_-]+)(?:\s|$)"
+)
+
+
+def renderer_selection_present(text: str, requested: str = "auto") -> bool:
+    """Require a committed backend; a provisional candidate is not selection evidence."""
+    active = _ACTIVE_RENDERER.findall(text)
+    # Do not let a historical marker override a current committed identity.
+    backends = active or _LEGACY_RENDERER.findall(text)
+    if not isinstance(requested, str):
+        return False
+    requested = requested.lower()
+    if requested not in {"auto", "vulkan", "gl", "opengl"}:
+        return False
+    expected = {"vulkan": "VULKAN", "gl": "OPENGL", "opengl": "OPENGL"}.get(requested)
+    return bool(backends) and len(set(backends)) == 1 and (
+        expected is None or backends[0] == expected)
+
+
+def decoder_selection_present(text: str) -> bool:
+    """Recognize negotiated formats, never a rejected or unavailable candidate."""
+    return bool(_CURRENT_DECODER.search(text)) or any(
+        value.upper() not in {"UNAVAILABLE", "UNKNOWN", "NONE"}
+        for value in _LEGACY_DECODER.findall(text))
 
 
 VIDEO_FAMILIES = {

@@ -953,7 +953,7 @@ fi
   printf 'Requested command: '
   cat "$OUT/kodi/command.txt"
   printf '\nSelected runtime evidence (verbatim Kodi log lines; not inferred):\n'
-  rg -n -i 'Starting Kodi \(|RENDERER-SELECTION .*selected=.*result=ACCEPTED|VIDEO-DECODE .*selected=|GUI-OUTPUT .*resolved=|WAYLAND-VULKAN render-system active|AV_PIX_FMT_(VULKAN|.*)' \
+  rg -n -i 'Starting Kodi \(|RENDERER-SELECTION .*(result=ACTIVE|selected=.*result=ACCEPTED)|VIDEO-DECODE .*(formatSelected|selected)=|GUI-OUTPUT .*resolved=|WAYLAND-VULKAN render-system active|AV_PIX_FMT_(VULKAN|.*)' \
     "$OUT/kodi/kodi.log" "$OUT/kodi/console.log" 2>/dev/null || true
 } > "$OUT/kodi/runtime-selection-evidence.txt"
 SINCE="@$(cat "$OUT/kodi/launch-epoch.txt")"
@@ -983,8 +983,14 @@ if (( KODI_STATUS != 0 )); then
   STARTUP_EVIDENCE_STATUS=1
 elif [[ ! -s "$OUT/kodi/kodi.log" ]] ||
    ! rg -q 'Starting Kodi \(' "$OUT/kodi/runtime-selection-evidence.txt" ||
-   ! rg -q 'RENDERER-SELECTION .*result=ACCEPTED' "$OUT/kodi/runtime-selection-evidence.txt" ||
-   ! rg -q 'VIDEO-DECODE .*selected=' "$OUT/kodi/runtime-selection-evidence.txt" ||
+   ! PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+import sys
+from pathlib import Path
+from qualification_contract import renderer_selection_present, decoder_selection_present
+text = Path(sys.argv[1]).read_text(errors="replace")
+raise SystemExit(0 if renderer_selection_present(text, sys.argv[2]) and
+                 decoder_selection_present(text) else 1)
+' "$OUT/kodi/runtime-selection-evidence.txt" "$requested_renderer" ||
    ! rg -q 'GUI-OUTPUT .*result=ACCEPTED' "$OUT/kodi/runtime-selection-evidence.txt"; then
   printf 'Flight lacks current-run Kodi startup and renderer/decode/GUI selection evidence.\n' >&2
   printf 'capture_qualification=FAILED reason=STARTUP_SELECTION_EVIDENCE\n' \

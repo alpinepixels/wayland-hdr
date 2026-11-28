@@ -3,10 +3,37 @@ import unittest
 
 from qualification_contract import (AV_FAMILIES, AV_REQUIRED_FAMILIES,
                                     AV_REQUIRED_WHEN_EXERCISED, VIDEO_FAMILIES,
-                                    barrier_status, count_families)
+                                    barrier_status, count_families, decoder_selection_present,
+                                    renderer_selection_present)
 
 
 class QualificationContractTest(unittest.TestCase):
+    def test_committed_renderer_evidence_checks_backend_and_identity(self):
+        vulkan = ("RENDERER-SELECTION requested=VULKAN source=COMMAND_LINE "
+                  "result=ACTIVE backend=VULKAN windowing=wayland-vulkan "
+                  "windowSystemName=wayland-vulkan "
+                  "identitySource=GetRenderSystem-after-full-initialization")
+        gl = vulkan.replace("VULKAN", "OPENGL").replace("wayland-vulkan", "wayland")
+        self.assertTrue(renderer_selection_present(vulkan, "vulkan"))
+        self.assertTrue(renderer_selection_present(gl, "gl"))
+        self.assertFalse(renderer_selection_present(gl, "vulkan"))
+        self.assertFalse(renderer_selection_present(vulkan + "\n" + gl))
+        self.assertFalse(renderer_selection_present(vulkan.replace(
+            "identitySource=GetRenderSystem-after-full-initialization", "")))
+        self.assertTrue(renderer_selection_present(
+            "RENDERER-SELECTION selected=VULKAN result=ACCEPTED"))
+        self.assertFalse(renderer_selection_present(vulkan, "invalid"))
+
+    def test_decoder_evidence_requires_selected_format(self):
+        for name in ("VULKAN_VIDEO", "VAAPI", "SOFTWARE"):
+            self.assertTrue(decoder_selection_present(
+                f"VIDEO-DECODE requested=AUTO formatSelected={name} codec=172"))
+        self.assertTrue(decoder_selection_present("VIDEO-DECODE selected=vaapi"))
+        self.assertFalse(decoder_selection_present("VIDEO-DECODE selected=UNAVAILABLE"))
+        self.assertFalse(decoder_selection_present(
+            "VIDEO-DECODE candidate=VAAPI result=REJECTED"))
+        self.assertFalse(decoder_selection_present("VIDEO-DECODE formatSelected=UNKNOWN"))
+
     def test_manifest_and_family_count_share_barrier_contract(self):
         self.assertIn("AUDIO_SYNC_BARRIER", AV_REQUIRED_FAMILIES)
         self.assertIn("AUDIO_SYNC_BARRIER", AV_REQUIRED_WHEN_EXERCISED)

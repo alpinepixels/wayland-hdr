@@ -36,7 +36,7 @@ class CaptureValidationTest(unittest.TestCase):
         )
 
     def make_archive(self, root, summary=None, binary_sha=EXECUTABLE_SHA,
-                     barrier_event=None):
+                     barrier_event=None, renderer_record=None, decoder_record=None):
         root = Path(root)
         tar_path = root / "capture.tar"
         archive = root / "capture.tar.zst"
@@ -161,8 +161,11 @@ class CaptureValidationTest(unittest.TestCase):
             ).encode(),
             "flight/kodi/runtime-selection-evidence.txt": (
                 "Starting Kodi (22.0) Git:fixture-git\n"
-                "RENDERER-SELECTION selected=VULKAN result=ACCEPTED\n"
-                "VIDEO-DECODE selected=VULKAN\nGUI-OUTPUT resolved=SDR result=ACCEPTED\n"
+                + (renderer_record if renderer_record is not None else
+                   "RENDERER-SELECTION selected=VULKAN result=ACCEPTED") + "\n"
+                + (decoder_record if decoder_record is not None else
+                   "VIDEO-DECODE selected=VULKAN") + "\n"
+                + "GUI-OUTPUT resolved=SDR result=ACCEPTED\n"
             ).encode(),
             "flight/kodi/kodi-log-status.txt": b"CURRENT_RUN copied=profile.log\n",
             "flight/kodi/kodi.log": b"Starting Kodi (22.0) Git:fixture-git\n",
@@ -200,6 +203,29 @@ class CaptureValidationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             archive = self.make_archive(directory)
             self.assertEqual(validate_archive(archive, EXECUTABLE_SHA, HEAD), [])
+
+    def test_current_committed_selection_archive_qualifies(self):
+        renderer = ("RENDERER-SELECTION requested=VULKAN source=COMMAND_LINE "
+                    "result=ACTIVE backend=VULKAN windowing=wayland-vulkan "
+                    "windowSystemName=wayland-vulkan "
+                    "identitySource=GetRenderSystem-after-full-initialization")
+        decoder = ("VIDEO-DECODE requested=AUTO effective=AUTO preferenceSource=0 "
+                   "renderer=VULKAN formatSelected=VULKAN_VIDEO codec=172 profile=2")
+        with tempfile.TemporaryDirectory() as directory:
+            archive = self.make_archive(directory, renderer_record=renderer,
+                                        decoder_record=decoder)
+            self.assertEqual(validate_archive(archive, EXECUTABLE_SHA, HEAD), [])
+
+    def test_provisional_renderer_and_unavailable_decoder_do_not_qualify(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = self.make_archive(
+                directory,
+                renderer_record="RENDERER-SELECTION candidate=wayland-vulkan "
+                                "backend=VULKAN qualification=PROVISIONAL",
+                decoder_record="VIDEO-DECODE requested=SOFTWARE selected=UNAVAILABLE")
+            errors = validate_archive(archive, EXECUTABLE_SHA, HEAD)
+            self.assertIn("accepted current-run renderer selection is absent", errors)
+            self.assertIn("current-run decoder selection is absent", errors)
 
     def test_slot_admission_profile_is_a_supported_complete_capture(self):
         summary = complete_summary()

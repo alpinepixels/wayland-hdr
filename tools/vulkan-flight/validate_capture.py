@@ -8,7 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from qualification_contract import AV_FAMILIES, AV_REQUIRED_WHEN_EXERCISED, VIDEO_FAMILIES, barrier_status
+from qualification_contract import (AV_FAMILIES, AV_REQUIRED_WHEN_EXERCISED, VIDEO_FAMILIES,
+                                    barrier_status, decoder_selection_present,
+                                    renderer_selection_present)
 
 
 PROFILES = {"FULL", "CLOCK_CADENCE", "VULKAN_PRESENTATION", "SHUTDOWN_OWNERSHIP",
@@ -259,9 +261,9 @@ def validate_archive(archive, expected_sha, expected_head, capture_mode="strict"
         errors.append("profile kodi.log is stale or missing and cannot prove this run")
     if "Starting Kodi (" not in runtime_text or "Starting Kodi (" not in current_log:
         errors.append("current-run Kodi startup marker is absent")
-    if not re.search(r"RENDERER-SELECTION .*result=ACCEPTED", runtime_text):
+    if not renderer_selection_present(runtime_text, summary.get("requested_renderer") or "auto"):
         errors.append("accepted current-run renderer selection is absent")
-    if not re.search(r"VIDEO-DECODE .*selected=", runtime_text):
+    if not decoder_selection_present(runtime_text):
         errors.append("current-run decoder selection is absent")
     if not re.search(r"GUI-OUTPUT .*result=ACCEPTED", runtime_text):
         errors.append("accepted current-run GUI output selection is absent")
