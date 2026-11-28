@@ -693,6 +693,9 @@ public:
       double continuityToleranceMs)
   {
     if (m_tainted ||
+        !std::isfinite(inputPhysicalDurationMs) ||
+        !std::isfinite(outputPhysicalScale) ||
+        !std::isfinite(continuityToleranceMs) ||
         inputPhysicalDurationMs <= 0.0 ||
         outputPhysicalScale <= 0.0 ||
         continuityToleranceMs < 0.0 ||
@@ -706,7 +709,8 @@ public:
         inputPhysicalDurationMs *
         outputPhysicalScale;
 
-    if (expectedOutputPhysicalMs <= 0.0)
+    if (!std::isfinite(expectedOutputPhysicalMs) ||
+        expectedOutputPhysicalMs <= 0.0)
     {
       Taint();
       return false;
@@ -790,14 +794,12 @@ public:
               ? -ptsDelta
               : ptsDelta;
 
-      // Direct decoded PCM has a stronger local continuity proof than its
-      // timestamp alone: the source authority, stream, generation, ordinal,
-      // completeness, frame count, and sample rate are all exact. In that
-      // case, allow the existing timestamp-domain quantum to absorb the
-      // source-duration fractional remainder and one sample period. This is
-      // derived from the source/sample geometry, not a second fixed timestamp
-      // tolerance. The canonical MEDIA interval advances only by the exact
-      // decoded frame duration above.
+      // Complete consecutive decoded PCM operations have independent
+      // source-lineage and physical sample geometry evidence. Their observed
+      // start timestamps can contain rounding at both interval boundaries.
+      // Admit a bounded two-quantum timestamp discrepancy plus one source
+      // sample period, without extending the canonical MEDIA duration.
+      // Transformed PCM retains the original continuity tolerance.
       double temporalContinuityToleranceMs =
           continuityToleranceMs;
       if (exactDirectSourceGeometry && continuityToleranceMs > 0.0)
@@ -805,12 +807,8 @@ public:
         const double sourceSamplePeriodMs =
             1000.0 /
             static_cast<double>(input.pkt->config.sample_rate);
-        const double sourceDurationRemainderMs =
-            std::fmod(inputPhysicalDurationMs,
-                      continuityToleranceMs);
         temporalContinuityToleranceMs =
-            continuityToleranceMs +
-            sourceDurationRemainderMs +
+            2.0 * continuityToleranceMs +
             sourceSamplePeriodMs;
       }
 
@@ -843,8 +841,10 @@ public:
 
       canonicalEndPtsMs =
           canonicalStartPtsMs +
-          (input.pcmPresentationEndPtsMs -
-           input.pcmPresentationStartPtsMs);
+          (exactDirectSourceGeometry
+               ? inputPhysicalDurationMs
+               : input.pcmPresentationEndPtsMs -
+                     input.pcmPresentationStartPtsMs);
 
       if (canonicalEndPtsMs <= canonicalStartPtsMs)
       {
