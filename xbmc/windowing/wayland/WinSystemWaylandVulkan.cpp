@@ -9525,7 +9525,7 @@ CWinSystemWaylandVulkan::RequalifyPqVideoPreparationForDrawableSuccessor(
       !outputEnvironment.HasAuthoritativeGuiFacts() ||
       outputEnvironment.Identity() != policySnapshots.outputEnvironment.Identity() ||
       outputEnvironment.displayGeneration != intent.displayPolicyGeneration ||
-      outputEnvironment.settingsGeneration != intent.settingsPolicyGeneration ||
+      !HasSameOutputEnvironmentSnapshot(outputEnvironment, policySnapshots.outputEnvironment) ||
       !applicationRequest.IsValid() || applicationRequest.domain !=
           KODI::WINDOWING::RuntimeOutputDomain::HDR ||
       applicationRequest.participants != KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI ||
@@ -9861,7 +9861,8 @@ const char* CWinSystemWaylandVulkan::RequalifyPqVideoPreparationForDrawableSucce
   if (!policySnapshots->outputEnvironment.HasAuthoritativeGuiFacts() ||
       policySnapshots->outputEnvironment.Identity() != m_runtimeRecipe.outputEnvironment.Identity() ||
       policySnapshots->outputEnvironment.displayGeneration != currentIntent.displayPolicyGeneration ||
-      policySnapshots->outputEnvironment.settingsGeneration != currentIntent.settingsPolicyGeneration)
+      !HasSameOutputEnvironmentSnapshot(policySnapshots->outputEnvironment,
+                                        m_runtimeRecipe.outputEnvironment))
     return "OUTPUT_ENVIRONMENT_NOT_CURRENT";
 
   const auto& activePolicy = m_runtimeRecipe.outputPolicy;
@@ -12282,8 +12283,13 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
       return fail("native_sdr_video_candidate_environment_reference_white_absent");
     if (environment->displayGeneration != intent.displayPolicyGeneration)
       return fail("native_sdr_video_candidate_display_generation_mismatch");
-    if (environment->settingsGeneration != intent.settingsPolicyGeneration)
-      return fail("native_sdr_video_candidate_settings_generation_mismatch");
+    if (!snapshots ||
+        !MatchesPolicyAndOutputEnvironment(
+            *snapshots,
+            {intent.rendererPolicyGeneration, intent.displayPolicyGeneration,
+             intent.settingsPolicyGeneration},
+            *environment))
+      return fail("native_sdr_video_candidate_policy_or_environment_stale");
     if (!surfaceOwner)
       return fail("native_sdr_video_candidate_surface_owner_absent");
     if (surfaceOwner->SurfaceIdentity() != snapshot.surfaceIdentity)
@@ -13898,6 +13904,7 @@ CWinSystemWaylandVulkan::EvaluateCandidateBuildReadiness(
     {
       const auto presentation = GetPresentationTargetAuthority().Snapshot();
       const auto& target = presentation.preparing;
+      const auto published = GetVideoColorPolicyAuthority().GetPublished();
       const bool exactPreparingTarget =
           target && target->lifecycle == PresentationTargetLifecycle::PREPARING &&
           target->useAdmission == PresentationTargetUseAdmission::CLOSED &&
@@ -13919,7 +13926,12 @@ CWinSystemWaylandVulkan::EvaluateCandidateBuildReadiness(
           desired.outputEnvironment.Identity().IsValid() &&
           desired.outputEnvironment.HasAuthoritativeGuiFacts() &&
           desired.outputEnvironment.displayGeneration == intent.displayPolicyGeneration &&
-          desired.outputEnvironment.settingsGeneration == intent.settingsPolicyGeneration;
+          published &&
+          MatchesPolicyAndOutputEnvironment(
+              *published,
+              {intent.rendererPolicyGeneration, intent.displayPolicyGeneration,
+               intent.settingsPolicyGeneration},
+              desired.outputEnvironment);
       if (!exactPreparingTarget)
         return CandidateBuildReadiness::WAITING;
     }
@@ -18495,6 +18507,7 @@ bool CWinSystemWaylandVulkan::IsExactPqGeometryCandidateFrameCurrent(
   const auto& authorization = *presentation.candidateFrameExecutionAuthorization;
   const auto& binding = authorization.executionBinding;
   const auto environment = candidate.OutputEnvironment();
+  const auto published = GetVideoColorPolicyAuthority().GetPublished();
   const auto* const composition = candidate.CompositionGraph();
   // The preparation intent may advance ahead of scheduler CURRENT.
   // Preserve the frame's immutable candidate-admission frontier while
@@ -18536,7 +18549,12 @@ bool CWinSystemWaylandVulkan::IsExactPqGeometryCandidateFrameCurrent(
       binding.outputPolicy.generation == intent.outputPolicyGeneration &&
       environment && binding.outputEnvironment == environment->Identity() &&
       environment->Identity().displayGeneration == intent.displayPolicyGeneration &&
-      environment->Identity().settingsGeneration == intent.settingsPolicyGeneration &&
+      published &&
+       MatchesPolicyAndOutputEnvironment(
+           *published,
+           {intent.rendererPolicyGeneration, intent.displayPolicyGeneration,
+            intent.settingsPolicyGeneration},
+           *environment) &&
       composition && binding.executionContextGeneration ==
                          composition->ExecutionContext().contextGeneration &&
       authorization.processingIntent.has_value() == intent.outputProcessingIntent.has_value() &&

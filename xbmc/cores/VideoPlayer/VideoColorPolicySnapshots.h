@@ -89,6 +89,19 @@ enum class VideoColorPolicySnapshotAuthorityState
                                                       const VideoColorPolicySettings& right);
 [[nodiscard]] bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
                                                      const OutputEnvironmentSnapshot& right);
+//! Validate independent policy and environment identities against one publication.
+[[nodiscard]] inline bool MatchesPolicyAndOutputEnvironment(
+    const VideoColorPolicySnapshots& published,
+    const VideoColorPolicySnapshotAuthorityTuple& policy,
+    const OutputEnvironmentSnapshot& environment)
+{
+  return published.HasValidGenerations() && published.hasOutputEnvironment &&
+         policy.IsValid() && GetAuthorityTuple(published) == policy &&
+         environment.Identity().IsValid() &&
+         published.outputEnvironment.Identity() == environment.Identity() &&
+         HasSameOutputEnvironmentSnapshot(published.outputEnvironment, environment);
+}
+
 [[nodiscard]] bool HasSameOutputEnvironmentDisplayFacts(const OutputEnvironmentSnapshot& left,
                                                          const OutputEnvironmentSnapshot& right);
 [[nodiscard]] bool HasSameOutputEnvironmentPolicyFacts(const OutputEnvironmentSnapshot& left,

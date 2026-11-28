@@ -2002,6 +2002,171 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+       NativeSdrSuccessorUsesIndependentPolicyAndEnvironmentGenerations)
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  using KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  TEST::NativeGraphState state;
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+
+  struct ResetAttachState
+  {
+    ~ResetAttachState() { g_videoGraphAttachState = nullptr; }
+  } resetAttachState;
+
+  CWinSystemWaylandVulkan system;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
+
+  auto recipe = TEST::GuiOnlyRecipe();
+  VideoColorPolicySnapshots facts;
+  facts.hasOutputEnvironment = true;
+  facts.outputEnvironment = recipe.outputEnvironment;
+  facts.display.hdrEnabled = false;
+
+  const auto initial = system.GetVideoColorPolicyAuthority().Publish(facts);
+  ASSERT_TRUE(initial.HasValidGenerations());
+  recipe.outputEnvironment = initial.outputEnvironment;
+
+  auto built = TEST::BuildGuiOnlyRuntime(state, 1, recipe);
+  ASSERT_TRUE(built.Succeeded());
+  ASSERT_TRUE(built.bundle);
+
+  auto& active = *built.bundle;
+
+  ASSERT_TRUE(active.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(active.Activate());
+
+  const auto attach = active.AttachVideoGraph(VideoGraphAttachRequest());
+  ASSERT_EQ(attach.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  ASSERT_NE(active.VideoGraph(), nullptr);
+  ASSERT_TRUE(active.OutputEnvironment());
+  ASSERT_TRUE(active.OutputPolicy());
+
+  auto& authority = system.GetPresentationTargetAuthority();
+  const auto target = active.OutputPresentationTargetIdentity();
+  const auto activeGeneration = authority.BeginPreparing(target);
+  ASSERT_TRUE(activeGeneration);
+
+  const PresentationTargetActivationEvidence evidence{
+      *activeGeneration, target,
+      PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY,
+      PresentationTargetReadiness::READY};
+
+  const auto activation = authority.PrepareActivation(evidence, std::nullopt);
+  ASSERT_TRUE(activation);
+  ASSERT_EQ(authority.CommitActivation(*activation),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  // A new video policy changes processing without changing the physical
+  // SDR output environment's settings facts.
+  facts.settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  facts.settings.toneMapParameter = 0.5F;
+
+  const auto policyChanged =
+      system.GetVideoColorPolicyAuthority().Publish(facts);
+
+  ASSERT_NE(policyChanged.settings.generation, initial.settings.generation);
+  ASSERT_EQ(policyChanged.outputEnvironment.Identity(),
+            initial.outputEnvironment.Identity());
+
+  // Concurrent display observation advances the display generation.
+  // Range/reference-white facts and the environment settings identity
+  // remain unchanged.
+  facts.display.peakLuminanceNits = 999.0F;
+
+  const auto current =
+      system.GetVideoColorPolicyAuthority().Publish(facts);
+
+  ASSERT_NE(current.display.generation, initial.display.generation);
+  ASSERT_NE(current.settings.generation,
+            current.outputEnvironment.settingsGeneration);
+  ASSERT_FALSE(current.display.hdrEnabled);
+
+  auto desired = recipe;
+  desired.outputPolicy = *active.OutputPolicy();
+  desired.outputEnvironment = current.outputEnvironment;
+  desired.videoRequest = VideoGraphAttachRequest();
+  desired.outputTransitionCorrelation.reset();
+
+  desired.runtimeOutputRequest = RuntimeOutputRequest{
+      21, RuntimeOutputDomain::SDR, RuntimeOutputParticipants::VIDEO_GUI};
+
+  const auto successorGeneration = authority.BeginPreparing(target);
+  ASSERT_TRUE(successorGeneration);
+
+  auto& intent = desired.videoOutputPreparationIntent.emplace();
+  intent.sourceIdentity = {9, 41, 3};
+  intent.intentGeneration = 7;
+  intent.rendererLifecycleGeneration = 11;
+  intent.rendererExecutionGeneration = 12;
+  intent.rendererPolicyGeneration = current.renderer.generation;
+  intent.displayPolicyGeneration = current.display.generation;
+  intent.settingsPolicyGeneration = current.settings.generation;
+  intent.outputPolicyAuthorityIdentity = desired.outputPolicy.authorityIdentity;
+  intent.outputPolicyGeneration = desired.outputPolicy.generation;
+  intent.presentationTargetGeneration = *successorGeneration;
+  intent.presentationTargetIdentity = target;
+  intent.desiredEncoding = OutputEncoding::SDR_BT709;
+  intent.desiredMode = VideoOutputMode::SDR;
+  intent.desiredOutputState.encoding = intent.desiredEncoding;
+  intent.desiredOutputState.mode = intent.desiredMode;
+  intent.outputImageDescription = OutputImageDescriptionContract{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+      OutputColorTransfer::SDR, target.output.range, {}};
+
+  ASSERT_TRUE(intent.IsValid());
+
+  const auto snapshot = TEST::GuiOnlySnapshot(desired, target.drawable.value);
+
+  const auto readiness = [&](const VulkanNativeRuntimeRecipe& candidate)
+  {
+    return WaylandVulkanOutputRealizationTestAccess::EvaluateCandidateBuildReadiness(
+        system, active, candidate,
+        TEST::GuiOnlySnapshot(candidate, target.drawable.value));
+  };
+
+  GTEST_LOG_(INFO)
+      << "SDR_GENERATION_DOMAINS"
+      << " policy=" << current.settings.generation
+      << " environment=" << current.outputEnvironment.settingsGeneration;
+
+  EXPECT_EQ(readiness(desired), CandidateBuildReadiness::READY)
+      << "SDR_INDEPENDENT_GENERATIONS_MUST_BUILD";
+
+  auto stalePolicy = desired;
+  stalePolicy.videoOutputPreparationIntent->settingsPolicyGeneration += 100;
+  EXPECT_EQ(readiness(stalePolicy), CandidateBuildReadiness::WAITING);
+
+  auto staleEnvironment = desired;
+  staleEnvironment.outputEnvironment.settingsGeneration += 100;
+  EXPECT_EQ(readiness(staleEnvironment), CandidateBuildReadiness::WAITING);
+
+  auto wrongTarget = desired;
+  ++wrongTarget.videoOutputPreparationIntent->presentationTargetGeneration.value;
+  EXPECT_EQ(readiness(wrongTarget), CandidateBuildReadiness::WAITING);
+
+  const auto targets = authority.Snapshot();
+  ASSERT_TRUE(targets.active);
+  ASSERT_TRUE(targets.preparing);
+  EXPECT_EQ(targets.active->generation, *activeGeneration);
+  EXPECT_EQ(targets.preparing->generation, *successorGeneration);
+
+  ASSERT_TRUE(active.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(active, state));
+  ASSERT_TRUE(active.DetachVideoGraph());
+  ASSERT_TRUE(active.BeginRetire());
+  ASSERT_TRUE(active.FinishRetire());
+
+  GTEST_LOG_(INFO) << "SDR_GENERATION_DOMAIN_GATE_EXERCISED";
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      WaylandHostStagesEnvironmentOnlySdrVideoSuccessorBesideActiveRuntime)
 {
   using namespace KODI::VIDEO;
@@ -2518,6 +2683,19 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       21, RuntimeOutputDomain::SDR, RuntimeOutputParticipants::VIDEO_GUI};
   recipe.videoRequest = VideoGraphAttachRequest();
   ASSERT_TRUE(PublishOutputEnvironment(system, recipe));
+  const auto initialPolicy = system.GetVideoColorPolicyAuthority().GetPublished();
+  ASSERT_TRUE(initialPolicy);
+  auto changedPolicy = *initialPolicy;
+  changedPolicy.settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  changedPolicy.settings.toneMapParameter = 0.5F;
+  const auto publishedPolicy = system.GetVideoColorPolicyAuthority().Publish(changedPolicy);
+  ASSERT_TRUE(publishedPolicy.HasValidGenerations());
+  ASSERT_NE(publishedPolicy.settings.generation, initialPolicy->settings.generation);
+  ASSERT_EQ(publishedPolicy.outputEnvironment.Identity(),
+            initialPolicy->outputEnvironment.Identity());
+  ASSERT_NE(publishedPolicy.settings.generation,
+            publishedPolicy.outputEnvironment.settingsGeneration);
+  recipe.outputEnvironment = publishedPolicy.outputEnvironment;
 
   const auto surface = PresentationSurfaceIdentity{1};
   ASSERT_EQ(system.PublishGuiPresentationTarget(surface, PresentationDrawableGeneration{1}),
@@ -2565,9 +2743,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   intent.intentGeneration = 7;
   intent.rendererLifecycleGeneration = 11;
   intent.rendererExecutionGeneration = 12;
-  intent.rendererPolicyGeneration = 13;
-  intent.displayPolicyGeneration = recipe.outputEnvironment.displayGeneration;
-  intent.settingsPolicyGeneration = recipe.outputEnvironment.settingsGeneration;
+  intent.rendererPolicyGeneration = publishedPolicy.renderer.generation;
+  intent.displayPolicyGeneration = publishedPolicy.display.generation;
+  intent.settingsPolicyGeneration = publishedPolicy.settings.generation;
   intent.outputPolicyAuthorityIdentity = recipe.outputPolicy.authorityIdentity;
   intent.outputPolicyGeneration = recipe.outputPolicy.generation;
   intent.presentationTargetGeneration = targets.active->generation;
@@ -2650,6 +2828,18 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(staleCandidate.Succeeded());
   EXPECT_STREQ(WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system),
                "native_sdr_video_candidate_target_generation_mismatch");
+
+  auto stalePolicyIntent = *rebound;
+  stalePolicyIntent.settingsPolicyGeneration = initialPolicy->settings.generation;
+  EXPECT_FALSE(buildSuccessor(stalePolicyIntent).Succeeded());
+  EXPECT_STREQ(WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system),
+               "native_sdr_video_candidate_policy_or_environment_stale");
+
+  auto foreignRendererIntent = *rebound;
+  foreignRendererIntent.rendererPolicyGeneration += 100;
+  EXPECT_FALSE(buildSuccessor(foreignRendererIntent).Succeeded());
+  EXPECT_STREQ(WaylandVulkanOutputRealizationTestAccess::LastOutputResolveFailureReason(system),
+               "native_sdr_video_candidate_policy_or_environment_stale");
 
   const auto successorCandidate = buildSuccessor(*rebound);
   ASSERT_TRUE(successorCandidate.Succeeded())

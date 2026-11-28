@@ -1683,8 +1683,10 @@ bool VulkanRuntimeGenerationController::ArmStagedCandidateForPresentation(
         !candidate->OutputEnvironment() ||
         candidate->OutputEnvironment()->Identity().displayGeneration !=
             intent.displayPolicyGeneration ||
-        candidate->OutputEnvironment()->Identity().settingsGeneration !=
-            intent.settingsPolicyGeneration ||
+        candidate->OutputEnvironment()->Identity() != m_recipe.outputEnvironment.Identity() ||
+        (intent.outputProcessingIntent &&
+         intent.outputProcessingIntent->outputEnvironment !=
+             candidate->OutputEnvironment()->Identity()) ||
         !RuntimeMatchesDesiredRecipe(*candidate, m_recipe) ||
         m_recipeRevision == std::numeric_limits<uint64_t>::max())
       return false;
@@ -2271,7 +2273,9 @@ bool VulkanRuntimeGenerationController::CanBeginUncorrelatedPqGeometryVideoFrame
       candidatePolicy->outputPrimaries == OutputColorPrimaries::BT2020 &&
       candidateEnvironment && candidateEnvironment->Identity().displayGeneration ==
                                   intent.displayPolicyGeneration &&
-      candidateEnvironment->Identity().settingsGeneration == intent.settingsPolicyGeneration &&
+      candidateEnvironment->Identity() == m_recipe.outputEnvironment.Identity() &&
+      (!intent.outputProcessingIntent ||
+       intent.outputProcessingIntent->outputEnvironment == candidateEnvironment->Identity()) &&
       candidate.OutputPresentationTargetGeneration() == intent.presentationTargetGeneration.value &&
       candidate.OutputPresentationTargetIdentity() == intent.presentationTargetIdentity;
   const bool recipeAndSnapshotCurrent = RuntimeMatchesDesiredRecipe(candidate, m_recipe) && latest &&
@@ -2872,7 +2876,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
           intent->presentationTargetGeneration == targets.preparing->generation &&
           intent->presentationTargetIdentity == targets.preparing->identity &&
           intent->displayPolicyGeneration == snapshot->outputEnvironmentIdentity.displayGeneration &&
-          intent->settingsPolicyGeneration == snapshot->outputEnvironmentIdentity.settingsGeneration;
+          (!intent->outputProcessingIntent ||
+           intent->outputProcessingIntent->outputEnvironment ==
+               snapshot->outputEnvironmentIdentity);
       const bool freshGui = freshTarget && request && request->IsValid() &&
           request->participants == KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
           !m_recipe.videoRequest && !intent;
@@ -6228,8 +6234,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       candidateTarget.output.targetEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
       candidateEnvironment && candidateEnvironment->Identity().displayGeneration ==
                                   candidateIntent->displayPolicyGeneration &&
-      candidateEnvironment->Identity().settingsGeneration ==
-          candidateIntent->settingsPolicyGeneration &&
+      candidateEnvironment->Identity().IsValid() &&
+      (!candidateIntent->outputProcessingIntent ||
+       candidateIntent->outputProcessingIntent->outputEnvironment ==
+           candidateEnvironment->Identity()) &&
       transaction.candidate->IsPreparedWithoutPresentation() &&
       transaction.candidate->RequiresCandidateVideoExecution() &&
       transaction.candidate->PqOutputContract() &&

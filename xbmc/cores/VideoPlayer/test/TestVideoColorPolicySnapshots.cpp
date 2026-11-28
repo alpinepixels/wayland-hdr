@@ -429,6 +429,48 @@ TEST(TestVideoColorPolicySnapshots, IdenticalEffectiveEnvironmentDoesNotAdvanceI
   EXPECT_EQ(repeated.outputEnvironment.Identity(), changedVideoPolicy.outputEnvironment.Identity());
 }
 
+TEST(TestVideoColorPolicySnapshots, IndependentGenerationDomainsRequireTheirOwnAuthority)
+{
+  VideoColorPolicySnapshotOwner owner;
+  const auto initial = owner.Publish(CandidateWithEnvironment());
+
+  auto changed = CandidateWithEnvironment();
+  changed.settings.toneMapMethod = VideoToneMapMethod::REINHARD;
+  changed.settings.toneMapParameter = 0.5F;
+
+  const auto current = owner.Publish(changed);
+
+  ASSERT_NE(current.settings.generation, initial.settings.generation);
+  ASSERT_EQ(current.outputEnvironment.Identity(),
+            initial.outputEnvironment.Identity());
+  ASSERT_NE(current.settings.generation,
+            current.outputEnvironment.settingsGeneration);
+
+  EXPECT_TRUE(MatchesPolicyAndOutputEnvironment(
+      current, GetAuthorityTuple(current), current.outputEnvironment));
+
+  EXPECT_FALSE(MatchesPolicyAndOutputEnvironment(
+      current, GetAuthorityTuple(initial), current.outputEnvironment));
+
+  auto wrongEnvironment = current.outputEnvironment;
+  ++wrongEnvironment.settingsGeneration;
+
+  EXPECT_FALSE(MatchesPolicyAndOutputEnvironment(
+      current, GetAuthorityTuple(current), wrongEnvironment));
+
+  auto forgedPolicy = GetAuthorityTuple(current);
+  forgedPolicy.settingsGeneration = current.outputEnvironment.settingsGeneration;
+
+  EXPECT_FALSE(MatchesPolicyAndOutputEnvironment(
+      current, forgedPolicy, current.outputEnvironment));
+
+  auto forgedFacts = current.outputEnvironment;
+  forgedFacts.guiReferenceWhiteNits = 999.0F;
+
+  EXPECT_FALSE(MatchesPolicyAndOutputEnvironment(
+      current, GetAuthorityTuple(current), forgedFacts));
+}
+
 TEST(TestVideoColorPolicySnapshots, MixedChangesAdvanceBothSettingsDomainsIndependently)
 {
   VideoColorPolicySnapshotOwner owner;

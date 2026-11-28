@@ -1536,6 +1536,15 @@ public:
         sourcePreparationCurrent, contentRequirementCurrent, allowClosedActiveUseAdmission);
   }
 
+  static KODI::RENDERING::VULKAN::CandidateBuildReadiness EvaluateCandidateBuildReadiness(
+      CWinSystemWaylandVulkan& system,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept
+  {
+    return system.EvaluateCandidateBuildReadiness(active, desired, snapshot);
+  }
+
   static bool CanPrepareSuccessorWhileActive(
       CWinSystemWaylandVulkan& system,
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
