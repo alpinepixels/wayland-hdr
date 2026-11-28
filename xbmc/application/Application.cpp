@@ -1874,15 +1874,20 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           (!baseEligible || ownerObservation ||
            ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
            m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
+           !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+               ownerMaintenanceDeadline, std::chrono::steady_clock::now(), true,
+               m_fullscreenGuiWorkGeneration, appWakePort->WorkAvailable().SnapshotGuiWork()) ||
            !GetComponent<CApplicationPowerHandling>()->GetRenderGUI()))
         return;
 
-      // A deferred traversal and subtitle-enabled playback share the same
-      // current maintenance qualification. Observe it once after rendering;
-      // never carry an earlier qualification across rendering or a wait.
+      // Processing authority alone does not certify presentation waiting.
+      // Observe exact subtitle publication after rendering, never carry it
+      // across a render or wait boundary.
+      const bool subtitleVisible = baseEligible && appPlayer->GetSubtitleVisible();
       const bool eligible = baseEligible &&
-          ((!ownerMaintenanceDeadline && !appPlayer->GetSubtitleVisible()) ||
-           CanMaintainFullscreenGui(*appPlayer));
+          ((!ownerMaintenanceDeadline && !subtitleVisible) ||
+           (CanMaintainFullscreenGuiProcessing(*appPlayer) &&
+            (!subtitleVisible || appPlayer->CanSkipPlayerGuiPassForRetainedVideo())));
       const auto now = std::chrono::steady_clock::now();
       // Revalidate the exact non-sliding deadline and GUI work generation
       // after the current publication observation.
@@ -3053,7 +3058,7 @@ void CApplication::UnlockFrameMoveGuard()
   m_frameMoveGuard.unlock();
 }
 
-bool CApplication::CanMaintainFullscreenGui(CApplicationPlayer& appPlayer)
+bool CApplication::CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer)
 {
   const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
   auto* const winSystem = CServiceBroker::GetWinSystem();
@@ -3073,19 +3078,18 @@ bool CApplication::CanMaintainFullscreenGui(CApplicationPlayer& appPlayer)
       appPlayer.GetSeekHandler().InProgress() ||
       m_pInertialScrollingHandler->IsScrolling() || m_WaitingExternalCalls != 0 ||
       CGUIDialogKaiToast::HasPendingNotifications() ||
-      !windowManager.CanDeferFullscreenVideoProcessing(
-          std::chrono::steady_clock::now() - m_lastGuiRenderExecutionTime < 250ms))
+      !windowManager.CanDeferFullscreenVideoProcessing())
     return false;
 
   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
   if (!skin || skin->ID() != "skin.estuary")
     return false;
 
-  // DriveRenderLoop prepares the current subtitle content even when GUI
-  // traversal is deferred. Enabled subtitles may share maintenance only
-  // while the native player's exact GUI publication remains reusable.
-  return !appPlayer.GetSubtitleVisible() ||
-         appPlayer.CanSkipPlayerGuiPassForRetainedVideo();
+  // Control processing does not own subtitle publication. DriveRenderLoop
+  // prepares overlays independently and requests publication or legacy
+  // invalidation. Rendering and presentation waiting still qualify the
+  // current publication separately.
+  return true;
 }
 
 void CApplication::FrameMove(bool processEvents, bool processGUI)
@@ -3203,18 +3207,23 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
       auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
       const auto eligibleForMaintenance = [&]()
       {
-        return processEvents && CanMaintainFullscreenGui(*appPlayer);
+        return processEvents && CanMaintainFullscreenGuiProcessing(*appPlayer);
       };
-      const bool eligible = eligibleForMaintenance();
+      const bool observeWork = processEvents && m_pMsgHandling;
       const auto guiWorkGeneration =
-          eligible ? m_pMsgHandling->WorkAvailable().SnapshotGuiWork() : 0;
+          observeWork ? m_pMsgHandling->WorkAvailable().SnapshotGuiWork() : 0;
       const auto traversalStart = std::chrono::steady_clock::now();
-      // A skipped traversal is not a fresh observation. The owner can later
-      // revalidate its existing maintenance deadline for presentation waits.
-      // Dirty and render authority, FrameMove and video progression are unchanged.
-      const bool deferTraversal = KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
-          m_fullscreenGuiProcessDeadline, traversalStart, eligible,
-          m_fullscreenGuiWorkGeneration, guiWorkGeneration);
+      // A live deadline and unchanged work are cheap prerequisites. Inspect
+      // the current control tree only when there is a traversal to defer.
+      // A skipped traversal never becomes a fresh observation.
+      const bool deferTraversal = observeWork &&
+          KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+              m_fullscreenGuiProcessDeadline, traversalStart, true,
+              m_fullscreenGuiWorkGeneration, guiWorkGeneration) &&
+          eligibleForMaintenance() &&
+          KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+              m_fullscreenGuiProcessDeadline, std::chrono::steady_clock::now(), true,
+              m_fullscreenGuiWorkGeneration, m_pMsgHandling->WorkAvailable().SnapshotGuiWork());
       frameMoveSpan.SetFact(4, deferTraversal);
       if (!deferTraversal)
       {
@@ -3224,20 +3233,29 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
             {CTimeUtils::GetFrameTime(), static_cast<uint64_t>(windowManager.GetActiveWindow()),
              0, 0, 0, 0, 0, 0, 0});
         const int processedWindow = windowManager.GetActiveWindow();
+        const bool previouslyProcessedWindow = processedWindow == m_lastProcessedActiveWindow;
         auto observation = windowManager.Process(CTimeUtils::GetFrameTime());
         m_lastProcessedActiveWindow = windowManager.GetActiveWindow();
         if (processEvents && processedWindow == m_lastProcessedActiveWindow)
         {
           m_guiProcessingObservation = observation;
-          // Only work observed before Process() is known to have had a chance
-          // to run. A notification raised during the pass must force another
-          // traversal, even if it arrived before FrameMove sampled the port.
-          if (eligible && guiWorkGeneration == m_guiWorkAtPassStart &&
-              eligibleForMaintenance())
+          // Arm a new witness from the completed traversal, not from an
+          // earlier eligibility result. Work raised during this owner pass
+          // must still force another traversal.
+          const auto deadline =
+              KODI::APPLICATION::FullscreenGuiMaintenanceDeadline(observation, traversalStart);
+          if (observeWork && previouslyProcessedWindow &&
+              guiWorkGeneration == m_guiWorkAtPassStart &&
+              KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+                  deadline, std::chrono::steady_clock::now(), true, guiWorkGeneration,
+                  m_pMsgHandling->WorkAvailable().SnapshotGuiWork()) &&
+              eligibleForMaintenance() &&
+              KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+                  deadline, std::chrono::steady_clock::now(), true, guiWorkGeneration,
+                  m_pMsgHandling->WorkAvailable().SnapshotGuiWork()))
           {
-            m_fullscreenGuiProcessDeadline =
-                KODI::APPLICATION::FullscreenGuiMaintenanceDeadline(observation, traversalStart);
-            m_fullscreenGuiWorkGeneration = m_guiWorkAtPassStart;
+            m_fullscreenGuiProcessDeadline = deadline;
+            m_fullscreenGuiWorkGeneration = guiWorkGeneration;
           }
         }
       }

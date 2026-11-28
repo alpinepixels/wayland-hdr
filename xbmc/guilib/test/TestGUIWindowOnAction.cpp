@@ -1660,11 +1660,10 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   auto* info = new CActiveInfoDialog();
   ASSERT_TRUE(manager.Add(info));
   manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
 
   unsigned int currentTime = 1;
-  const auto settle = [&](bool qualifiedInfo = false)
+  const auto settle = [&]()
   {
     for (unsigned int i = 0; i < 4; ++i)
     {
@@ -1672,35 +1671,40 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
       ASSERT_TRUE(manager.Render());
     }
     manager.Process(currentTime++);
-    ASSERT_TRUE(manager.CanDeferFullscreenVideoProcessing(false));
-    EXPECT_EQ(manager.CanDeferFullscreenVideoProcessing(true), qualifiedInfo);
+    ASSERT_TRUE(manager.CanDeferFullscreenVideoProcessing());
   };
   settle();
+
+  // Ordinary fullscreen controls remain settled across a publication-only
+  // request and actual zero-age reconstruction, just as Process Info does.
+  manager.RequestGuiPublication();
+  ASSERT_TRUE(manager.HasPendingGuiPublication());
+  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing());
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  EXPECT_FALSE(manager.HasPendingGuiPublication());
+  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing());
+
   fullscreen->SetInvalid();
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   settle();
   manager.MarkDirty();
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   settle();
   manager.RegisterDialog(osd);
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   settle();
 
   // Opening Process Info does not grant immediate maintenance authority.
   info->SetRunning(true);
   manager.RegisterDialog(info);
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
 
-  // A clean, processed information dialog may share maintenance immediately
-  // after rendering, without waiting for the historical activity hold.
-  settle(true);
+  // A clean, processed information dialog shares the same processing
+  // contract as ordinary fullscreen, independently of rendering history.
+  settle();
 
   // A forced zero-age reconstruction of already processed content needs no
   // global invalidation (for example, a new subtitle publication).
@@ -1716,14 +1720,14 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   // Processing is not publication admission and cannot consume this request.
   manager.Process(currentTime++);
   EXPECT_TRUE(manager.HasPendingGuiPublication());
-  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing());
   ASSERT_TRUE(manager.Render());
   manager.AfterRender();
   EXPECT_FALSE(manager.HasPendingGuiPublication());
   EXPECT_FALSE(manager.HasPendingInvalidation());
   EXPECT_FALSE(fullscreen->IsControlDirty());
   EXPECT_FALSE(info->IsControlDirty());
-  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing());
 
   // A partial redraw backend must retain the old dirty-region notification.
   winSystem.bufferAge = 1;
@@ -1731,32 +1735,28 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   EXPECT_FALSE(manager.HasPendingGuiPublication());
   EXPECT_TRUE(manager.HasPendingInvalidation());
   winSystem.bufferAge = 0;
-  settle(true);
+  settle();
 
   // New dialog work must invalidate that authority.
   info->SetInvalid();
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
-  settle(true);
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  settle();
   manager.MarkDirty();
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
-  settle(true);
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  settle();
 
   // The ordinary interactive OSD remains outside this contract.
   osd->SetRunning(true);
   manager.RegisterDialog(osd);
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   osd->SetRunning(false);
   manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
-  settle(true);
+  settle();
 
   // Closing the information dialog retains the independent invalidation.
   info->SetRunning(false);
   manager.RemoveDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   settle();
 
   manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
@@ -1765,8 +1765,7 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   // A registry change invalidates the processing snapshot independently of
   // whether the newly registered window is visible.
   ASSERT_TRUE(manager.Add(new CTestAnimatedWindow(5496)));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(false));
-  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   manager.Remove(5496);
   manager.Remove(WINDOW_DIALOG_VIDEO_OSD);
   manager.Remove(WINDOW_FULLSCREEN_VIDEO);

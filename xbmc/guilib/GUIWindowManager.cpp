@@ -1639,7 +1639,7 @@ bool CGUIWindowManager::HasStableVideoOsd() const
   return foundOsd || foundMediaInfo;
 }
 
-bool CGUIWindowManager::CanDeferFullscreenVideoProcessing(bool recentGuiRender) const
+bool CGUIWindowManager::CanDeferFullscreenVideoProcessing() const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || IsNested() || m_waitingForWindowClose ||
@@ -1648,17 +1648,19 @@ bool CGUIWindowManager::CanDeferFullscreenVideoProcessing(bool recentGuiRender) 
       m_unrenderedGuiChanges.load(std::memory_order_acquire) || HasDirtyRegions())
     return false;
 
-  const auto* fullscreen = GetWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* const fullscreen = GetWindow(WINDOW_FULLSCREEN_VIDEO);
   if (!fullscreen || fullscreen->IsCustom() || !fullscreen->HasProcessed() ||
-      fullscreen->IsControlDirty() || !fullscreen->CanRetainGuiOnlyControl())
+      fullscreen->IsControlDirty() || fullscreen->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+      fullscreen->IsAnimating(ANIM_TYPE_WINDOW_CLOSE) || !fullscreen->CanRetainGuiOnlyControl())
     return false;
 
+  // Rendering a completed publication does not itself create control work.
+  // The owner still requires a complete, quiet traversal and a live deadline.
   if (m_activeDialogs.empty())
-    return !recentGuiRender;
+    return true;
 
   // Only the built-in Process Info dialog and its qualified companions may
-  // share bounded fullscreen maintenance, even after a recent GUI render.
-  // Ordinary OSD navigation remains eager.
+  // share bounded fullscreen maintenance. Ordinary OSD navigation remains eager.
   if (!HasStableVideoOsd())
     return false;
 

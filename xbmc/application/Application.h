@@ -349,7 +349,7 @@ private:
                                     ownerObservation = std::nullopt,
                                 std::optional<std::chrono::steady_clock::time_point>
                                     ownerMaintenanceDeadline = std::nullopt);
-  bool CanMaintainFullscreenGui(CApplicationPlayer& appPlayer);
+  bool CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer);
   void RetireGraphicsSessionAuthority();
   void PrintStartupLog();
   void ResetCurrentItem();
