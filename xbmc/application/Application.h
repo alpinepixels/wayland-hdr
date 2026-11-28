@@ -50,6 +50,7 @@ struct OwnerRenderPassOpportunity;
 namespace KODI::UTILS
 {
 class CRefreshPassBudgetSamples;
+class FlightDiagnosticSpan;
 }
 namespace KODI::VIDEO
 {
@@ -282,6 +283,11 @@ private:
   void ProcessImmediateOwnerWork();
   void ServiceApplicationMaintenance();
   void DispatchOwnerExecutionWork();
+  void ResetOwnerFrameMoveObservation(bool processEvents, bool processGUI);
+  void FrameMoveGuiAndInput(bool processEvents,
+                            bool processGUI,
+                            KODI::UTILS::FlightDiagnosticSpan& frameMoveSpan);
+  void DispatchOwnerMediaWork();
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
   GetApplicationMaintenanceDeadline() const;
   void WaitForNonRenderingWork(std::chrono::steady_clock::time_point passStart,

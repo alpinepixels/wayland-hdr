@@ -3319,12 +3319,26 @@ bool CApplication::CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPla
 
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
-  m_guiProcessingObservation.reset();
-  if (!processEvents || !processGUI)
-    m_fullscreenGuiProcessDeadline.reset();
+  // Modal and render-only callers retain the complete historical FrameMove scope.
+  ResetOwnerFrameMoveObservation(processEvents, processGUI);
   KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
       KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
       {processEvents, processGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
+  FrameMoveGuiAndInput(processEvents, processGUI, frameMoveSpan);
+  DispatchOwnerMediaWork();
+}
+
+void CApplication::ResetOwnerFrameMoveObservation(bool processEvents, bool processGUI)
+{
+  m_guiProcessingObservation.reset();
+  if (!processEvents || !processGUI)
+    m_fullscreenGuiProcessDeadline.reset();
+}
+
+void CApplication::FrameMoveGuiAndInput(bool processEvents,
+                                        bool processGUI,
+                                        KODI::UTILS::FlightDiagnosticSpan& frameMoveSpan)
+{
   // Deliver window-system events before consuming the application input queue.
   // Wayland input is transferred to that queue by MessagePump; pumping only
   // after FrameMove made each event wait for the next application iteration.
@@ -3521,9 +3535,15 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     }
   }
 
+  // Player state-change delivery is a GUI notification, not media selection.
   appPlayer->FrameMove();
+}
 
-  // this will go away when render systems gets its own thread
+void CApplication::DispatchOwnerMediaWork()
+{
+  // VideoPlayer and RetroPlayer register their owner callbacks here. Preserve
+  // the registry's lifetime lock and the players' own selection authorities.
+  // This boundary does not run the application GUI/input pass or RenderFrame().
   CServiceBroker::GetWinSystem()->DriveRenderLoop();
 }
 
@@ -3627,7 +3647,14 @@ int CApplication::Run()
     bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
     if (!m_bStop)
     {
-      FrameMove(true, renderGUI);
+      ResetOwnerFrameMoveObservation(true, renderGUI);
+      KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
+          KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
+          {true, renderGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
+      FrameMoveGuiAndInput(true, renderGUI, frameMoveSpan);
+      // Separate owner dispatch boundary; all registered clients still receive
+      // their existing compatibility cadence until their obligations are qualified.
+      DispatchOwnerMediaWork();
     }
 
     const auto ownerObservation = m_guiProcessingObservation;
