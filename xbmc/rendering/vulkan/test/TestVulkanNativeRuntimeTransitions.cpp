@@ -24944,8 +24944,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                               ? futureBPreparationSnapshot->workTicket.identity.value
                                               : 0)
                            << " BState="
-                           << static_cast<int>(renderManager.GetVideoPresentationWorkTicketState(
-                                  futureBPreparationSnapshot->workTicket));
+                           << (futureBPreparationSnapshot
+                                   ? static_cast<int>(
+                                         renderManager.GetVideoPresentationWorkTicketState(
+                                             futureBPreparationSnapshot->workTicket))
+                                   : -1);
           renderManager.FrameMove();
           const auto currentB = renderManager.GetVideoPresentationInfo();
           ASSERT_TRUE(currentB.valid);
@@ -24975,7 +24978,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                         : 0)
                 << " BState="
                 << static_cast<int>(
-                       renderManager.GetVideoPresentationWorkTicketState(*preadmittedBWorkTicket))
+                       renderManager.GetVideoPresentationWorkTicketState(*currentB.workTicket))
                 << " retirement="
                 << (bFrameMoveRetirement ? bFrameMoveRetirement->frame.identity.sequence : 0)
                 << " retirementHandle="
