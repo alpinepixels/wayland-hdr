@@ -55,11 +55,11 @@ observation has already been acquired, so absent detail is not an empty producer
 | 76 `APPLICATION_OUTPUT_WAIT` | `SPAN_BEGIN`; result 0 | span identity, application iteration, requested bound ns, wait flags (OUTPUT, PRESENTATION_FEEDBACK, VIDEO_ADMISSION, PRESENTATION_RELEASE, FRAME_CALLBACK in bits 0–4; bounded downstream SDR continuation in bit 5), pending frame callback identity, then zeroes |
 | 76 `APPLICATION_OUTPUT_WAIT` | `SPAN_END`; result is `IdlePresentProgressWait` (0 unavailable, 1 progressed, 2 timed out) | span identity, application iteration, requested bound ns, actual elapsed ns, backend wait duration ns, runtime owner identity, runtime generation, execution-context generation, packed queue family/index, completion counter at entry (zero if not observed), awaited counter, wait-issued flag |
 
-| 81 `APPLICATION_OWNER_CONTINUATION` | `STATE` application result: 1 no initial budget, 2 current budget/authority denied, 3 backend advanced but downstream wait no longer allowed, 4 downstream wait returned; `REJECT` backend result: 10 runtime/callback guard, 11 target lifecycle, 12 geometry/surface/reservation, 13 runtime/graph identity, 14 exact completion, 15 latch source mismatch, 16 accepted composition/output guard or progression; `ADMIT` backend result: 17 no unsubmitted latch, 18 exact unsubmitted latch | application iteration, runtime owner identity, runtime generation, awaited completion counter, then zeroes |
+| 81 `APPLICATION_OWNER_CONTINUATION` | `STATE` application result: 1 no initial budget, 2 current budget/authority denied, 3 backend advanced but downstream wait no longer allowed, 4 downstream wait returned; `REJECT` backend result: 10 runtime/callback guard, 11 target lifecycle, 12 geometry/surface/reservation, 13 runtime/graph identity, 14 exact completion, 15 latch source mismatch, 16 accepted composition/output guard or progression; `ADMIT` backend result: 17 no unsubmitted latch, 18 exact unsubmitted latch; `STATE` backend result: 19 ordinary exact reconciliation attempted without downstream wait authority | application iteration, runtime owner identity, runtime generation, awaited completion counter, then zeroes |
 
 Reason 81 records exact-completion decisions only. A backend `ADMIT` means the downstream
-GPU dependency was established; a rejected continuation can still have partially progressed
-accepted work through the existing reconciliation contract. Neither outcome grants native
+GPU dependency was established. Backend result 19 records an ordinary reconciliation attempt,
+not proof of a new dependency or publication. No outcome grants native
 presentation authority. Application result 4 records a returned downstream wait, not its success;
 join reason 76 for the actual wait outcome.
 

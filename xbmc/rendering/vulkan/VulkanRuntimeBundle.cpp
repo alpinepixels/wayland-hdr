@@ -713,29 +713,39 @@ VulkanRuntimeBundle::ReconcileCompletedSdrVideoForOwnerWait(
   return ReconcileCompletedFrameExecution(completion, diagnosticOpportunityIdentity);
 }
 
-bool VulkanRuntimeBundle::ContinueCompletedSdrCompositionForOwnerWait(
+VulkanOwnerFrameProgress VulkanRuntimeBundle::ProgressCompletedFrameForOwner(
     const VulkanCompletionToken& completion,
     std::optional<::VideoPictureIdentity> requiredSource) noexcept
 {
-  if (!m_frameCoordinator || !m_native.composition || !m_native.output ||
-      !m_presentedVideoFrame ||
-      (requiredSource && m_presentedVideoFrame->source != *requiredSource) ||
-      !m_frameCoordinator->CanContinueAcceptedSdrComposition(*m_presentedVideoFrame) ||
-      m_native.output->Publication().Current() ||
-      m_native.composition->Executor().PendingCompletionToken() != std::optional{completion})
-    return false;
+  if (requiredSource && PresentedVideoSourceIdentity() != requiredSource)
+    return VulkanOwnerFrameProgress::REJECTED;
 
-  const auto result = ReconcileCompletedSdrVideoForOwnerWait(completion);
-  if (result != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+  // The legacy bounded downstream wait retains its narrower source and mailbox authority.
+  // Ordinary reconciliation is independent of that policy, including PQ and GUI-only output.
+  const bool downstreamEligible =
+      m_videoFrameExpected && m_native.video && !m_pqOutputContract &&
+      m_outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      m_frameCoordinator && m_native.composition && m_native.output && m_presentedVideoFrame &&
+      m_frameCoordinator->CanReconcileAcceptedSdrVideo(m_generation) &&
+      m_frameCoordinator->CanContinueAcceptedSdrComposition(*m_presentedVideoFrame) &&
+      !m_native.output->Publication().Current() &&
+      m_native.composition->Executor().PendingCompletionToken() == std::optional{completion};
+
+  const auto result = ReconcileCompletedFrameExecution(completion);
+  if (!result)
+    return VulkanOwnerFrameProgress::REJECTED;
+  if (!downstreamEligible || result != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       !m_frameCoordinator->HasPendingSdrOutputFlight() ||
       m_native.output->Publication().Current() ||
       m_native.output->Executor().State() != VulkanSdrOutputExecutorStatus::PENDING)
-    return false;
+    return VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED;
 
-  const auto next = ObservePendingSdrFrameCompletion();
-  return next && *next == m_native.output->Executor().CompletionToken() &&
-         next->executionContext == completion.executionContext && next->queue == completion.queue &&
-         next->semaphore == completion.semaphore && next->timelineValue > completion.timelineValue;
+  const auto next = m_frameCoordinator->ObservePendingFrameExecutionCompletion();
+  if (next && *next == m_native.output->Executor().CompletionToken() &&
+      next->executionContext == completion.executionContext && next->queue == completion.queue &&
+      next->semaphore == completion.semaphore && next->timelineValue > completion.timelineValue)
+    return VulkanOwnerFrameProgress::DOWNSTREAM_PENDING;
+  return VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED;
 }
 
 bool VulkanRuntimeBundle::ReleaseRetainedGuiContentAfterPresentedSuccessor() noexcept

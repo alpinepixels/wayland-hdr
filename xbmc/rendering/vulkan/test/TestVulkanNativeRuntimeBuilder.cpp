@@ -628,10 +628,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   const auto beforeA = state.lastTimelineSignalValue;
   EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(foreignCompletion));
   // A is not the selected B: do not defer application progression on A's behalf.
-  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*compositionA));
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*compositionA, sourceA),
+            VulkanOwnerFrameProgress::REJECTED);
   EXPECT_EQ(state.lastTimelineSignalValue, beforeA);
-  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionA),
-            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(*compositionA),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionA));
   ASSERT_TRUE(coordinator->HasPendingSdrOutputFlight());
   ASSERT_EQ(bundle.CompositionGraph()->Executor().State(), VulkanCompositionFrameStatus::SUCCESS);
@@ -688,9 +690,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       << "Output B requires an independent target while A is held";
   CompleteTimeline(state);
   // A is ready/held for native presentation. Do not wait behind B's output.
-  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*compositionB));
-  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionB),
-            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(*compositionB),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_TRUE(coordinator->HasPendingSdrOutputFlight());
   ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
   const uint64_t outputBCompletion = state.lastTimelineSignalValue;
@@ -767,32 +769,34 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   ASSERT_TRUE(pending);
   ASSERT_TRUE(coordinator->CanReconcileAcceptedSdrVideo(bundle.Generation()));
   const auto before = state.lastTimelineSignalValue;
-  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending), VulkanOwnerFrameProgress::REJECTED);
   EXPECT_EQ(state.lastTimelineSignalValue, before);
   CompleteTimeline(state);
   for (const auto wrong : {VideoPictureIdentity{16, 202, 15},
                            VideoPictureIdentity{15, 203, 15},
                            VideoPictureIdentity{15, 202, 16}})
   {
-    EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending, wrong));
+    EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending, wrong),
+              VulkanOwnerFrameProgress::REJECTED);
     EXPECT_EQ(state.lastTimelineSignalValue, before);
     EXPECT_EQ(bundle.ObservePendingSdrFrameCompletion(), pending);
     EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
     EXPECT_EQ(state.presents, 0U);
   }
-  ASSERT_TRUE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending, source));
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(*pending, source),
+            VulkanOwnerFrameProgress::DOWNSTREAM_PENDING);
   const auto output = bundle.ObservePendingSdrFrameCompletion();
   ASSERT_TRUE(output);
   EXPECT_EQ(*output, bundle.OutputGraph()->Executor().CompletionToken());
   EXPECT_GT(output->timelineValue, pending->timelineValue);
   EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
   EXPECT_EQ(state.presents, 0U);
-  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending), VulkanOwnerFrameProgress::REJECTED);
   CompleteTimeline(state);
-  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*output));
-  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
-  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*output),
-            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(*output),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*output), VulkanOwnerFrameProgress::REJECTED);
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
   EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->videoSourceIdentity,
             std::optional{source});
@@ -835,7 +839,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrContinuationRejectsQuiescingRunti
   CompleteTimeline(state);
   ASSERT_TRUE(bundle.BeginQuiesce());
   const auto before = state.lastTimelineSignalValue;
-  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending), VulkanOwnerFrameProgress::REJECTED);
   EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*pending));
   EXPECT_EQ(state.lastTimelineSignalValue, before);
   EXPECT_EQ(state.presents, 0U);
@@ -3487,8 +3491,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
     EXPECT_EQ(bundle.ObservePendingExecutionCompletion(), pending);
     EXPECT_EQ(bundle.FrameCoordinator()->ObservePendingFrameExecutionCompletion(),
               std::optional{pending->Token()});
-    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(pending->Token()));
-    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(gui->Token()));
+    EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(pending->Token()),
+              VulkanOwnerFrameProgress::REJECTED);
+    EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(gui->Token()),
+              VulkanOwnerFrameProgress::REJECTED);
     EXPECT_EQ(state.presents, 0U);
     // Both GUI-only paths can submit output with a GPU-side dependency on composition.
     // Complete only the earlier marker: CompleteTimeline would complete both stages.
@@ -3506,8 +3512,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
     ++foreign.presentationGeneration;
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(foreign));
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(outputToken));
-    ASSERT_EQ(bundle.ReconcileCompletedFrameExecution(pending->Token()),
-              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(pending->Token()),
+              VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+    EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(pending->Token()));
     const auto output = bundle.ObservePendingExecutionCompletion();
     ASSERT_TRUE(output);
@@ -3520,8 +3527,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
     state.completedValue = outputToken.timelineValue;
     // Reconcile the accepted transaction, not the broad renderer entry point, which
     // may admit new GUI work. This test owns admission through Advance above.
-    ASSERT_EQ(bundle.ReconcileCompletedFrameExecution(outputToken),
-              VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+    ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(outputToken),
+              VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+    EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
     EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
     EXPECT_EQ(state.submissions.size(), submitted);
     EXPECT_EQ(state.presents, 0U);

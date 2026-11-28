@@ -2928,7 +2928,9 @@ bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
       runtime->PresentationGraph()->Coordinator().IsPending())
     return finish(Outcome::RUNTIME_OR_GRAPH_IDENTITY);
 
-  const auto pending = runtime->ObservePendingSdrFrameCompletion();
+  const auto* coordinator = runtime->FrameCoordinator();
+  const auto pending = coordinator ? coordinator->ObservePendingFrameExecutionCompletion()
+                                   : std::nullopt;
   if (!pending || !m_idleExactCompletionWake.WasCompleted(*pending) ||
       pending->executionContext.contextGeneration != observation.executionContextGeneration ||
       pending->queue.family != observation.queueFamily || pending->queue.index != observation.queueIndex ||
@@ -2942,10 +2944,20 @@ bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
                                   : std::nullopt;
   if (requiredSource && runtime->PresentedVideoSourceIdentity() != requiredSource)
     return finish(Outcome::LATCH_SOURCE_MISMATCH);
-  if (!runtime->ContinueCompletedSdrCompositionForOwnerWait(*pending, requiredSource))
+  const auto progress = runtime->ProgressCompletedFrameForOwner(*pending, requiredSource);
+  if (progress == VulkanOwnerFrameProgress::REJECTED)
     return finish(Outcome::COMPOSITION_OR_OUTPUT);
-  return finish(requiredSource ? Outcome::CONTINUED_WITH_EXACT_LATCH
-                               : Outcome::CONTINUED_WITHOUT_LATCH, true);
+  if (progress == VulkanOwnerFrameProgress::DOWNSTREAM_PENDING)
+    return finish(requiredSource ? Outcome::CONTINUED_WITH_EXACT_LATCH
+                                 : Outcome::CONTINUED_WITHOUT_LATCH, true);
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(Outcome::RECONCILIATION_ATTEMPTED),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OWNER_CONTINUATION),
+        {KODI::UTILS::CurrentFlightApplicationIteration(), observation.runtimeOwner,
+         observation.runtimeGeneration, observation.awaitedCompletionCounter});
+  return false; // Reconciliation grants no additional wait or native presentation authority.
 }
 
 void CWinSystemWaylandVulkan::ProgressPresentationTargetRetirement() noexcept

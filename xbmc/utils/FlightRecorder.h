@@ -163,6 +163,7 @@ enum class FlightOwnerContinuationOutcome : uint16_t
   COMPOSITION_OR_OUTPUT = 16,
   CONTINUED_WITHOUT_LATCH = 17,
   CONTINUED_WITH_EXACT_LATCH = 18,
+  RECONCILIATION_ATTEMPTED = 19,
 };
 
 //! First unqualified boundary of the experimental owner-local video selection wait.

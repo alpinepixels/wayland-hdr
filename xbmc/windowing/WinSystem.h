@@ -222,8 +222,9 @@ public:
     return IdlePresentProgressWait::UNAVAILABLE;
   }
 
-  //! Owner thread, after reacquiring the application guards. Progress only the exact composition
-  //! witnessed by the preceding wait. True permits another bounded GPU wait, not presentation.
+  //! Owner thread, after reacquiring the application guards. Reconcile exact accepted frame
+  //! execution witnessed by the preceding wait. True permits another bounded GPU wait only.
+  //! False may include reconciliation; neither result grants presentation authority.
   [[nodiscard]] virtual bool ContinueIdlePresentProgress(
       const IdlePresentProgressObservation& /*observation*/) noexcept
   {
