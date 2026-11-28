@@ -158,9 +158,10 @@ public:
   [[nodiscard]] std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase()
       const noexcept override;
   [[nodiscard]] std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept override;
-  [[nodiscard]] uint64_t IdlePresentReleaseDelayNs() const noexcept override
+  [[nodiscard]] uint64_t IdlePresentReleaseDelayNs() const noexcept override;
+  [[nodiscard]] bool CanDeferVideoQueueReplenishmentForRelease() const noexcept override
   {
-    return m_idlePresentReleaseDelayNs;
+    return m_idlePresentReleaseMayDeferQueueReplenishment;
   }
   [[nodiscard]] uint64_t IdleVideoSelectionDelayNs() const noexcept override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
@@ -642,8 +643,9 @@ private:
   [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs) const noexcept;
   //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
   IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
-  //! With IdlePresentWait::PRESENTATION_RELEASE: time from the end of that pass to the release.
-  uint64_t m_idlePresentReleaseDelayNs{0};
+  //! With IdlePresentWait::PRESENTATION_RELEASE: absolute owner-clock release deadline.
+  std::chrono::steady_clock::time_point m_idlePresentReleaseDeadline{};
+  bool m_idlePresentReleaseMayDeferQueueReplenishment{false};
   std::chrono::steady_clock::time_point m_idleVideoSelectionDeadline{};
   KODI::RENDERING::VULKAN::VulkanExactCompletionWakeState m_idleExactCompletionWake;
   //! Whether the owner's latest pass is waiting for presentation feedback before it may submit
@@ -651,8 +653,8 @@ private:
   //! false transitions need no inbox inspection. Read by the Wayland event thread to
   //! decide whether a feedback handoff must wake the owner.
   std::atomic<bool> m_ownerAwaitingPresentationFeedback{false};
-  //! Owner thread: the release delay computed by the latest latch-window hold.
-  int64_t m_latchWindowReleaseDelayNs{0};
+  //! Owner thread: deadline from the latest latch-window clock observation.
+  std::chrono::steady_clock::time_point m_latchWindowReleaseDeadline{};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
   // Owner-thread-only evidence; not a second output or presentation owner.
   // The owner writes on its presentation thread; Media Info may read on another.

@@ -13746,6 +13746,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
                                     CountSlots(RenderSlotState::FREE));
 
+  // Only an existing ready queue can be replenished without changing its head.
+  const bool previouslyReady = m_presentstep == PRESENT_READY;
   // signal to any waiters to check state
   if (m_presentstep == PRESENT_IDLE)
   {
@@ -13765,14 +13767,88 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
        std::bit_cast<uint64_t>(m_dvdClock.GetClock()),
        std::bit_cast<uint64_t>(m_dvdClock.GetClockSpeed())});
 
-  // Preserve the accepted outcome under the presentation lock. Every successful queue
-  // insertion can change the owner's next selection, even when PRESENT_READY was already set.
+  // Publish every accepted insertion. Only a qualified append behind an existing
+  // successor can use the replenishment reason; all other consumers still wake for it.
   const PictureSubmissionOutcome outcome{PictureSubmissionResult::ACCEPTED,
                                          GetResourceSnapshotLocked()};
+  const bool replenishment = previouslyReady && !queuedPreparationRequest &&
+                             !preparationRequestAccepted &&
+                             IsVideoQueueReplenishmentLocked(handle);
   lock.unlock();
   if (const auto port = CServiceBroker::GetAppPort())
-    port->NotifyWorkAvailable(ApplicationWakeReason::VIDEO_ADMISSION, picture.identity.sequence);
+    port->NotifyWorkAvailable(replenishment ? ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT
+                                           : ApplicationWakeReason::VIDEO_ADMISSION,
+                              picture.identity.sequence);
   return outcome;
+}
+
+bool CRenderManager::IsVideoQueueReplenishmentLocked(const RenderFrameHandle& admitted) const
+{
+  using namespace KODI::VIDEO;
+  if (!m_acceptingPresentations || m_ownershipInvariantFailed ||
+      m_admissionClosurePendingRevocation || m_forceNext || !m_showVideo ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
+      m_presentstep != PRESENT_READY || m_queued.size() != 2 || m_queued.back() != admitted ||
+      CountSlots(RenderSlotState::RETIRING) != 0)
+    return false;
+
+  const auto clock = m_dvdClock.GetTimingSnapshot();
+  if (clock.paused || clock.playbackSpeed != 1.0)
+    return false;
+
+  const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  const auto* head = FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED);
+  const auto* tail = FindSlotPresentationLocked(admitted, RenderSlotState::QUEUED);
+  if (!current || !head || !tail)
+    return false;
+
+  const auto ordinary = [&](const PresentationFrame& frame) {
+    return frame.request == PresentationRequestType::NORMAL &&
+           frame.presentMethod == PRESENT_METHOD_SINGLE && !frame.workTicketRevoked &&
+           !frame.candidateFrameExecutionAuthorization && frame.workTicket &&
+           frame.workTicket->IsValid() && frame.workTicket->source == frame.identity &&
+           frame.workTicket->handle == frame.handle &&
+           frame.workTicket->identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration &&
+           frame.workTicket->identity.value <= m_nextVideoWorkTicketIdentity &&
+           frame.workTicket->schedulerLifecycleGeneration == m_schedulerLifecycleGeneration &&
+           frame.identity.timelineGeneration == clock.timelineGeneration &&
+           frame.sourceColorState.classification == VideoSourceClassification::SDR &&
+           frame.colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
+           frame.colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+           std::isfinite(frame.pts) && frame.pts != DVD_NOPTS_VALUE;
+  };
+  if (!ordinary(*current) || !ordinary(*head) || !ordinary(*tail))
+    return false;
+
+  const auto sameLineage = [&](const PresentationFrame& successor) {
+    auto ticket = *successor.workTicket;
+    // Compare the complete existing authority contract, excluding only the
+    // fields which necessarily identify a different accepted picture.
+    ticket.identity.value = current->workTicket->identity.value;
+    ticket.source = current->identity;
+    ticket.handle = current->handle;
+    const auto& a = current->sourceDisplayGeometry;
+    const auto& b = successor.sourceDisplayGeometry;
+    return ticket == *current->workTicket &&
+           successor.identity.epoch == current->identity.epoch &&
+           HasSameSemanticSourceState(current->sourceColorState, successor.sourceColorState) &&
+           HasSameQualifiedPhysicalOutput(current->colorPolicy.desiredOutput,
+                                          successor.colorPolicy.desiredOutput) &&
+           current->sourceScanState == successor.sourceScanState &&
+           current->executionScanState == successor.executionScanState &&
+           current->sourceTemporalState == successor.sourceTemporalState &&
+           current->stereoMode == successor.stereoMode &&
+           a.sampleAspectRatio.numerator == b.sampleAspectRatio.numerator &&
+           a.sampleAspectRatio.denominator == b.sampleAspectRatio.denominator &&
+           a.sampleAspectRatio.origin == b.sampleAspectRatio.origin &&
+           a.streamDisplayAspect == b.streamDisplayAspect &&
+           a.streamDisplayAspectOrigin == b.streamDisplayAspectOrigin &&
+           a.forcedDisplayAspect == b.forcedDisplayAspect &&
+           a.orientationDegrees == b.orientationDegrees && a.orientationOrigin == b.orientationOrigin;
+  };
+  return current->pts < head->pts && head->pts < tail->pts &&
+         current->identity.sequence < head->identity.sequence &&
+         head->identity.sequence < tail->identity.sequence && sameLineage(*head) && sameLineage(*tail);
 }
 
 void CRenderManager::AddOverlay(std::shared_ptr<CDVDOverlay> o,

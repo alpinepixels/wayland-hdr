@@ -201,6 +201,10 @@ public:
   //! After a pass reported IdlePresentWait::PRESENTATION_RELEASE: nanoseconds from the end of
   //! that pass until its held output may be submitted. Grants no rendering permission.
   [[nodiscard]] virtual uint64_t IdlePresentReleaseDelayNs() const noexcept { return 0; }
+  [[nodiscard]] virtual bool CanDeferVideoQueueReplenishmentForRelease() const noexcept
+  {
+    return false;
+  }
   //! Remaining monotonic time to a qualified video selection wake (zero if expired).
   [[nodiscard]] virtual uint64_t IdleVideoSelectionDelayNs() const noexcept { return 0; }
 

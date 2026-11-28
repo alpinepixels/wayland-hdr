@@ -2060,6 +2060,47 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         return;
       remainingMs = std::min(remainingMs, static_cast<float>(*remaining) / 1'000'000.0f);
     }
+    // A completed output held for its release can ignore an ordinary queue-tail
+    // replenishment, but only with a current processing witness and a known
+    // next selection step. Never apply this policy to an empty-queue wait.
+    bool deferReplenishment = false;
+    auto releaseWaitDeadline = std::chrono::steady_clock::time_point{};
+    if (idleAwaitingRelease && !frameCallbackPending && !idleAwaitingOutput &&
+        !idleAwaitingVideoAdmission &&
+        CServiceBroker::GetWinSystem()->CanDeferVideoQueueReplenishmentForRelease() &&
+        ownerMaintenanceDeadline && !ownerObservation &&
+        ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline &&
+        m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
+        KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+            ownerMaintenanceDeadline, std::chrono::steady_clock::now(), true,
+            m_fullscreenGuiWorkGeneration, appWakePort->WorkAvailable().SnapshotGuiWork()) &&
+        !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingGuiPublication() &&
+        GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
+    {
+      const auto initialDeadline = std::chrono::steady_clock::now() +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<float, std::milli>{remainingMs});
+      const auto appPlayer = GetComponent<CApplicationPlayer>();
+      auto* const eventServer = CEventServer::GetInstance();
+      if (!(eventServer && eventServer->Running() && eventServer->HasPendingInput()) &&
+          CanMaintainFullscreenGuiProcessing(*appPlayer))
+      {
+        const auto selectionSample = std::chrono::steady_clock::now();
+        if (const auto selection = CServiceBroker::GetWinSystem()->NextSelectionStepDelayNs())
+        {
+          const auto releaseSample = std::chrono::steady_clock::now();
+          const auto release = CServiceBroker::GetWinSystem()->IdlePresentReleaseDelayNs();
+          releaseWaitDeadline = std::min(
+              {initialDeadline, *ownerMaintenanceDeadline,
+               selectionSample + std::chrono::nanoseconds(*selection),
+               releaseSample + std::chrono::nanoseconds(release)});
+          const auto now = std::chrono::steady_clock::now();
+          remainingMs = std::max(0.0f, std::chrono::duration<float, std::milli>(
+                                          releaseWaitDeadline - now).count());
+          deferReplenishment = remainingMs > 0.0f;
+        }
+      }
+    }
     const uint64_t waitStartNs =
         KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     if (waitStartNs != 0)
@@ -2078,6 +2119,9 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
     const auto wakeResult = admittingScriptThreads(
         [&]
         {
+          if (deferReplenishment)
+            return appWakePort->WorkAvailable().WaitForPresentationReleaseUntil(
+                wakeGeneration, releaseWaitDeadline);
           return appWakePort->WorkAvailable().WaitForChangeForDetailed(
               wakeGeneration, std::chrono::duration<float, std::milli>{remainingMs});
         });
@@ -2123,7 +2167,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                  (static_cast<uint64_t>(idleAwaitingRelease) << 2) |
                                  (static_cast<uint64_t>(frameCallbackPending) << 3) |
                                  (static_cast<uint64_t>(idlePresentPass) << 4) |
-                                 (static_cast<uint64_t>(pass.idleAwaitingVideoSelection) << 5);
+                                 (static_cast<uint64_t>(pass.idleAwaitingVideoSelection) << 5) |
+                                 (static_cast<uint64_t>(deferReplenishment) << 6);
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::GUI_APPLICATION,
           KODI::UTILS::FlightEvent::STATE, static_cast<uint16_t>(workNotified),

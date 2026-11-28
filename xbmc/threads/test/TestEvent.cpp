@@ -882,6 +882,54 @@ TEST(TestApplicationWakeSignal, PresentationWakesDoNotConsumeGuiWorkGeneration)
   EXPECT_EQ(signal.SnapshotGuiWork(), signal.Snapshot());
 }
 
+TEST(TestApplicationWakeSignal, ReleaseWaitDefersOnlyQueueReplenishment)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto observed = signal.Snapshot();
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT, 2);
+  const auto deferred = signal.WaitForPresentationReleaseUntil(
+      observed, std::chrono::steady_clock::now());
+  EXPECT_FALSE(deferred.notified);
+  EXPECT_EQ(deferred.generationAtReturn, observed + 1);
+  EXPECT_EQ(signal.SnapshotGuiWork(), observed);
+  EXPECT_TRUE(signal.WaitForChangeFor(observed, 0ms));
+
+  for (const auto reason : {Reason::VIDEO_ADMISSION, Reason::APP_INPUT, Reason::GUI_STATE,
+                            Reason::MESSAGE, Reason::WAYLAND_INPUT, Reason::FRAME_CALLBACK,
+                            Reason::CALLBACK_INVALIDATED, Reason::OUTPUT_ENVIRONMENT,
+                            Reason::PRESENTATION_FEEDBACK, Reason::UNSPECIFIED})
+  {
+    const auto before = signal.Snapshot();
+    signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+    signal.Notify(reason);
+    signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+    const auto result = signal.WaitForPresentationReleaseUntil(
+        before, std::chrono::steady_clock::now());
+    EXPECT_TRUE(result.notified);
+    EXPECT_EQ(result.generationAtReturn, before + 3);
+  }
+  const auto beforeInput = signal.Snapshot();
+  CApplicationWakeSignal::WaitResult inputResult;
+  std::thread waiter([&] {
+    inputResult = signal.WaitForPresentationReleaseUntil(
+        beforeInput, std::chrono::steady_clock::now() + 5s);
+  });
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  signal.Notify(Reason::APP_INPUT);
+  waiter.join();
+  EXPECT_TRUE(inputResult.notified);
+  EXPECT_EQ(inputResult.generationAtReturn, beforeInput + 2);
+
+  const auto beforeClose = signal.Snapshot();
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  signal.Close();
+  const auto closed = signal.WaitForPresentationReleaseUntil(
+      beforeClose, std::chrono::steady_clock::now());
+  EXPECT_TRUE(closed.notified);
+  EXPECT_TRUE(closed.closedAtReturn);
+}
+
 TEST(TestApplicationWakeSignal, ClosedPortCannotAccumulateNewNotifications)
 {
   CApplicationWakeSignal signal;

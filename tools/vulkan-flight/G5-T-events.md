@@ -51,7 +51,7 @@ observation has already been acquired, so absent detail is not an empty producer
 |---|---|---|
 | 74 `APPLICATION_SCHEDULER_ELIGIBILITY` | `ADMIT` or `REJECT`; result 1/0 | diagnostic ID, application iteration, runtime owner identity, runtime generation, evaluated predicate mask, passed predicate mask, first failed predicate (255 if none), presentation feedback identity, progression calls this opportunity, producer observation status (0 if not obtained), producer work generation (0 if not observed), source sequence (0 if not observed) |
 | 74 producer detail | `STATE`; result is producer observation status | application iteration, runtime owner identity, runtime generation, source epoch, source sequence, timeline generation, pending ticket authority generation, pending ticket value, work generation, producer state flags (bits 0–7: producer transaction, preparation resource, submission, bob, prepared read, read ownership, pending work ticket, prepared candidate ticket), execution-context generation, target generation |
-| 75 `APPLICATION_WAKE_ATTRIBUTION` | `STATE`; result 1 if signalled | application iteration, wake generation snapshot, generation at return, notified, closed at return, elapsed ns, requested wait ns, wait flags (VIDEO_ADMISSION, OUTPUT, PRESENTATION_RELEASE, FRAME_CALLBACK, idle pass in bits 0–4), pending frame callback identity, wake-port instance identity, zero, zero |
+| 75 `APPLICATION_WAKE_ATTRIBUTION` | `STATE`; result 1 if signalled | application iteration, wake generation snapshot, generation at return, notified, closed at return, elapsed ns, requested wait ns, wait flags (VIDEO_ADMISSION, OUTPUT, PRESENTATION_RELEASE, FRAME_CALLBACK, idle pass in bits 0–4; selection in bit 5; qualified queue-replenishment deferral in bit 6), pending frame callback identity, wake-port instance identity, zero, zero |
 | 76 `APPLICATION_OUTPUT_WAIT` | `SPAN_BEGIN`; result 0 | span identity, application iteration, requested bound ns, wait flags (OUTPUT, PRESENTATION_FEEDBACK, VIDEO_ADMISSION, PRESENTATION_RELEASE, FRAME_CALLBACK in bits 0–4; bounded downstream SDR continuation in bit 5), pending frame callback identity, then zeroes |
 | 76 `APPLICATION_OUTPUT_WAIT` | `SPAN_END`; result is `IdlePresentProgressWait` (0 unavailable, 1 progressed, 2 timed out) | span identity, application iteration, requested bound ns, actual elapsed ns, backend wait duration ns, runtime owner identity, runtime generation, execution-context generation, packed queue family/index, completion counter at entry (zero if not observed), awaited counter, wait-issued flag |
 
@@ -109,3 +109,9 @@ iterations. Rejection-reason selection has no 20-iteration cap.
 instrumented archive with zero origins or rejections. Predicate tables count true, false and
 unevaluated separately. Older schema 1–4 archives remain readable; absent G5-T event families
 are reported as missing instrumentation rather than zero activity.
+
+Wake notification reason 11 (`VIDEO_QUEUE_REPLENISHMENT`) identifies an ordinary SDR append
+behind an existing successor with matching ticket lineage. The notification advances the
+normal generation and is never discarded. Only a qualified presentation-release wait may
+defer returning for this reason; bit 6 of reason 75 records that policy. A timeout can therefore
+report a changed generation with notified=false. Other reasons still interrupt the wait.

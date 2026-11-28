@@ -2621,6 +2621,15 @@ std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() cons
   return static_cast<uint64_t>(*stepNs - nowNs);
 }
 
+uint64_t CWinSystemWaylandVulkan::IdlePresentReleaseDelayNs() const noexcept
+{
+  const auto remaining = m_idlePresentReleaseDeadline - std::chrono::steady_clock::now();
+  return remaining > std::chrono::steady_clock::duration::zero()
+             ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         remaining).count())
+             : 0;
+}
+
 uint64_t CWinSystemWaylandVulkan::IdleVideoSelectionDelayNs() const noexcept
 {
   const auto remaining = m_idleVideoSelectionDeadline - std::chrono::steady_clock::now();
@@ -2684,6 +2693,7 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
   const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
   const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
   const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto monotonicBeforeSample = std::chrono::steady_clock::now();
   timespec now{};
   if (refreshNs <= 0 || presentedNs <= 0 || clock_gettime(clockId, &now) != 0)
     return false;
@@ -2713,7 +2723,7 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
   if (nowNs >= releaseNs || releaseNs - nowNs > SelectionSubmitMarginNs(refreshNs) + 2 * refreshNs)
     return false;
   ++m_latchWindowTarget->holds;
-  m_latchWindowReleaseDelayNs = releaseNs - nowNs;
+  m_latchWindowReleaseDeadline = monotonicBeforeSample + std::chrono::nanoseconds(releaseNs - nowNs);
   KODI_VULKAN_DIAGNOSTIC_LOG(
       LOGDEBUG,
       "PRESENTATION-LATCH-HOLD source={}:{}:{} targetInMs={:.3f} releaseInMs={:.3f} holds={}",
@@ -7307,10 +7317,25 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                         : earlyVideoSelectionIdle ? IdlePresentWait::VIDEO_SELECTION
                         : presentationFeedbackId != 0 ? IdlePresentWait::PRESENTATION_FEEDBACK
                                                       : IdlePresentWait::OUTPUT;
-  m_idlePresentReleaseDelayNs =
+  m_idlePresentReleaseDeadline =
       m_idlePresentRender == IdlePresentWait::PRESENTATION_RELEASE
-          ? static_cast<uint64_t>(std::max<int64_t>(m_latchWindowReleaseDelayNs, 0))
-          : 0;
+          ? m_latchWindowReleaseDeadline
+          : std::chrono::steady_clock::time_point{};
+  // Only an exact, completed ordinary SDR output may defer queue replenishment.
+  // Release timing alone does not qualify a PQ or transitioning runtime.
+  m_idlePresentReleaseMayDeferQueueReplenishment =
+      m_idlePresentRender == IdlePresentWait::PRESENTATION_RELEASE &&
+      pqReadiness == PqFrameReadiness::NOT_PQ && videoLayer && runtime &&
+      steadyStateNormalVideoGuiRuntime() == runtime && !m_runtimeRecipeUpdatePending &&
+      !presentation.preparing && !presentation.retiring &&
+      !sdrCompositionInFlight && !sdrOutputInFlight &&
+      runtime->HasCompletedVideoSdrOutputForPresentation() &&
+      m_latchWindowTarget && !m_latchWindowTarget->submitted &&
+      videoPresentation.IsCurrent() &&
+      videoPresentation.identity == m_latchWindowTarget->source &&
+      runtime->OutputGraph()->Publication().Current() &&
+      runtime->OutputGraph()->Publication().Current()->videoSourceIdentity ==
+          std::optional{videoPresentation.identity};
   const bool ordinaryGuiFeedbackPending = steadyStateIdlePass && runtime &&
       runtime->FrameCoordinator() &&
       runtime->FrameCoordinator()->GuiPresentationDemand().CurrentState() ==

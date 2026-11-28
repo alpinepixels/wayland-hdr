@@ -26,6 +26,7 @@ enum class ApplicationWakeReason : std::uint16_t
   CLOSE = 8,
   PRESENTATION_FEEDBACK = 9,
   VIDEO_ADMISSION = 10,
+  VIDEO_QUEUE_REPLENISHMENT = 11,
 };
 
 /**
@@ -84,9 +85,12 @@ public:
       before = m_generation;
       ++m_generation;
       after = m_generation;
+      if (reason != ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT)
+        m_lastImmediateGeneration = after;
       if (reason != ApplicationWakeReason::FRAME_CALLBACK &&
           reason != ApplicationWakeReason::PRESENTATION_FEEDBACK &&
-          reason != ApplicationWakeReason::VIDEO_ADMISSION)
+          reason != ApplicationWakeReason::VIDEO_ADMISSION &&
+          reason != ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT)
         m_guiWorkGeneration = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
@@ -114,6 +118,7 @@ public:
       ++m_generation;
       after = m_generation;
       m_guiWorkGeneration = after;
+      m_lastImmediateGeneration = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
                               ? KODI::UTILS::FlightRecorderMonotonicNowNs()
@@ -157,6 +162,19 @@ public:
     return {notified, m_closed, m_generation};
   }
 
+  // Only the owner of a qualified presentation-release obligation may use
+  // this narrower predicate. The absolute bound cannot be renewed by a
+  // replenishment, a spurious wake or contention while acquiring the mutex.
+  WaitResult WaitForPresentationReleaseUntil(Generation observed,
+                                             std::chrono::steady_clock::time_point deadline)
+  {
+    std::unique_lock lock(m_mutex);
+    const bool notified = m_changed.wait_until(lock, deadline, [&] {
+      return m_closed || m_lastImmediateGeneration > observed;
+    });
+    return {notified, m_closed, m_generation};
+  }
+
 private:
   inline static std::atomic<std::uint64_t> s_nextDiagnosticInstanceIdentity{1};
   const std::uint64_t m_diagnosticInstanceIdentity{
@@ -165,5 +183,8 @@ private:
   std::condition_variable m_changed;
   Generation m_generation{0};
   Generation m_guiWorkGeneration{0};
+  // Watermark, not a consumed event or another owner. A later replenishment
+  // cannot hide an earlier immediate notification from the same snapshot.
+  Generation m_lastImmediateGeneration{0};
   bool m_closed{false};
 };

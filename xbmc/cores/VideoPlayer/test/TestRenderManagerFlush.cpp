@@ -2286,6 +2286,14 @@ public:
         CRenderManager::RenderSlotTransitionReason::SUBMISSION_ACCEPTED));
   }
 
+  static bool ObserveQueueReplenishment(CRenderManager& manager, const RenderFrameHandle& admitted)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.m_presentstep = CRenderManager::PRESENT_READY;
+    manager.m_showVideo = true;
+    return manager.IsVideoQueueReplenishmentLocked(admitted);
+  }
+
   static std::vector<RenderFrameHandle> QueuedHandles(const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
@@ -13691,6 +13699,59 @@ TEST(TestRenderManagerQueueAdmission, G5A3AProducerWaitRequiresEmptyRunningSched
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
   EXPECT_FALSE(manager.CanWaitForVideoProducer());
+}
+
+TEST(TestRenderManagerQueueAdmission, QueueReplenishmentRequiresExactOrdinarySuccessorLineage)
+{
+  using Access = CTestRenderManagerFlushAccess;
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+  const auto make = [&](int index, uint64_t identity, double pts) {
+    auto frame = Access::MakeFrame(index, identity, pts, FS_NONE, Access::SingleMethod(),
+                                  CRenderManager::PresentationRequestType::NORMAL,
+                                  Access::SourceState(VideoSourceClassification::SDR),
+                                  Access::OutputPolicy(OutputEncoding::SDR_BT709));
+    Access::AttachIssueTicket(manager, frame, identity);
+    return frame;
+  };
+  auto current = make(1, 1, 1000.0);
+  auto head = make(2, 2, 2000.0);
+  auto tail = make(3, 3, 3000.0);
+  ASSERT_TRUE(current.workTicket && current.workTicket->IsValid());
+  ASSERT_TRUE(head.workTicket && head.workTicket->IsValid());
+  ASSERT_TRUE(tail.workTicket && tail.workTicket->IsValid());
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, head);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, head.handle));
+  Access::SetQueued(manager, tail);
+  EXPECT_TRUE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, head.handle));
+  Access::SetForceNext(manager, true);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  Access::SetForceNext(manager, false);
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL * 2);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
+  EXPECT_TRUE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  auto changedCurrent = current;
+  changedCurrent.workTicket->runtimeGeneration++;
+  Access::SetCurrent(manager, changedCurrent);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  changedCurrent = current;
+  changedCurrent.pts = head.pts;
+  Access::SetCurrent(manager, changedCurrent);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  changedCurrent = current;
+  changedCurrent.request = CRenderManager::PresentationRequestType::RECOVERY;
+  Access::SetCurrent(manager, changedCurrent);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  Access::SetCurrent(manager, current);
+  EXPECT_TRUE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
 }
 
 TEST(TestRenderManagerQueueAdmission, ReorderedDecoderOutputIsQueuedByPresentationTime)

@@ -93,6 +93,14 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual("VIDEO_ADMISSION", reports["application_wake_attribution"][0]["wait_mode"])
         self.assertEqual("VIDEO_ADMISSION",
                          reports["application_wake_attribution"][0]["joined_wake_causes"])
+        deferred = build_gui_application_causality([
+            event(9, 21, 12, 40, 11, [5, 6, 101, 9000, 77]),
+            event(10, 21, 12, 75, 0, [32, 5, 6, 0, 0, 2000, 2000, 20 | 64, 0, 77]),
+        ])["application_wake_attribution"][0]
+        self.assertEqual("PRESENTATION_RELEASE", deferred["wait_mode"])
+        self.assertEqual("VIDEO_QUEUE_REPLENISHMENT", deferred["joined_wake_causes"])
+        self.assertFalse(deferred["notified"])
+        self.assertEqual(6, deferred["wake_generation_after"])
         self.assertEqual("RUNTIME_REJECTED", reports["producer_wait_decisions"][0]["classification"])
         self.assertEqual("SCHEDULER_REJECTED", reports["producer_wait_decisions"][1]["classification"])
         self.assertEqual("NOT_EVALUATED",
