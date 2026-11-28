@@ -477,7 +477,8 @@ public:
   //! exact GPU dependency exists and no output is ready for native presentation. False always
   //! returns scheduling authority to the application, including after a failed or partial step.
   [[nodiscard]] bool ContinueCompletedSdrCompositionForOwnerWait(
-      const VulkanCompletionToken& completion) noexcept;
+      const VulkanCompletionToken& completion,
+      std::optional<::VideoPictureIdentity> requiredSource = std::nullopt) noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
   [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept

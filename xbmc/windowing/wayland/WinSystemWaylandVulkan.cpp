@@ -2812,6 +2812,19 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
 bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
     const IdlePresentProgressObservation& observation) noexcept
 {
+  using Outcome = KODI::UTILS::FlightOwnerContinuationOutcome;
+  const auto finish = [&observation](Outcome outcome, bool continued = false)
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION,
+          continued ? KODI::UTILS::FlightEvent::ADMIT : KODI::UTILS::FlightEvent::REJECT,
+          static_cast<uint16_t>(outcome),
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OWNER_CONTINUATION),
+          {KODI::UTILS::CurrentFlightApplicationIteration(), observation.runtimeOwner,
+           observation.runtimeGeneration, observation.awaitedCompletionCounter});
+    return continued;
+  };
   if (!observation.exactCompletion || !CheckRuntimeOwnerThread() || IsFrameOpen() ||
       !m_runtimeController ||
       m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
@@ -2822,19 +2835,19 @@ bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
       m_runtimeController->StagedExecutionRuntime() ||
       m_runtimeController->LatestRequestedGeneration() != m_runtimeController->AdmittedGeneration() ||
       m_pqSurfaceActivation.HasTransition() || m_runtimeRecipeUpdatePending ||
-      HasFrameCallbackTraceRequest() || (m_latchWindowTarget && !m_latchWindowTarget->submitted))
-    return false;
+      HasFrameCallbackTraceRequest())
+    return finish(Outcome::RUNTIME_OR_CALLBACK_GUARD);
 
   const auto targets = GetPresentationTargetAuthority().Snapshot();
   if (!targets.active || targets.preparing || targets.retiring ||
       targets.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE)
-    return false;
+    return finish(Outcome::TARGET_LIFECYCLE);
   const auto geometry = GetPresentationGeometry();
   const auto surface = GetPresentationSurfaceIdentity();
   if (!geometry || !geometry->drawableGeneration || !surface ||
       *geometry->drawableGeneration != targets.active->identity.drawable ||
       *surface != targets.active->identity.surface || HasOpenVulkanSdrReservation(*surface))
-    return false;
+    return finish(Outcome::SURFACE_OR_RESERVATION);
 
   auto* const runtime = m_runtimeController->FindCommittedRuntimeForPresentationTarget(
       targets.active->generation, targets.active->identity);
@@ -2844,16 +2857,26 @@ bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
       runtime->OwnerInstanceIdentity().value != observation.runtimeOwner ||
       runtime->Generation() != observation.runtimeGeneration || !runtime->PresentationGraph() ||
       runtime->PresentationGraph()->Coordinator().IsPending())
-    return false;
+    return finish(Outcome::RUNTIME_OR_GRAPH_IDENTITY);
 
   const auto pending = runtime->ObservePendingSdrFrameCompletion();
   if (!pending || !m_idleExactCompletionWake.WasCompleted(*pending) ||
       pending->executionContext.contextGeneration != observation.executionContextGeneration ||
       pending->queue.family != observation.queueFamily || pending->queue.index != observation.queueIndex ||
       pending->timelineValue != observation.awaitedCompletionCounter)
-    return false;
+    return finish(Outcome::EXACT_COMPLETION);
 
-  return runtime->ContinueCompletedSdrCompositionForOwnerWait(*pending);
+  // The latch controls native presentation release, not execution of an accepted composition.
+  // An unsubmitted latch may coexist with GPU work only for its exact selected source.
+  const auto requiredSource = m_latchWindowTarget && !m_latchWindowTarget->submitted
+                                  ? std::optional{m_latchWindowTarget->source}
+                                  : std::nullopt;
+  if (requiredSource && runtime->PresentedVideoSourceIdentity() != requiredSource)
+    return finish(Outcome::LATCH_SOURCE_MISMATCH);
+  if (!runtime->ContinueCompletedSdrCompositionForOwnerWait(*pending, requiredSource))
+    return finish(Outcome::COMPOSITION_OR_OUTPUT);
+  return finish(requiredSource ? Outcome::CONTINUED_WITH_EXACT_LATCH
+                               : Outcome::CONTINUED_WITHOUT_LATCH, true);
 }
 
 void CWinSystemWaylandVulkan::ProgressPresentationTargetRetirement() noexcept

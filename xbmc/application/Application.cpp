@@ -1827,14 +1827,34 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                            ? &firstObservation : nullptr, false);
     // WaitForIdlePresentProgress opens the script-thread door. Reconciliation must run only
     // after the original guards have been reacquired and current application work rechecked.
-    if (progress == IdlePresentProgressWait::PROGRESSED && firstObservation.exactCompletion &&
-        remainingContinuation() != 0 && winSystem->ContinueIdlePresentProgress(firstObservation))
+    if (progress == IdlePresentProgressWait::PROGRESSED && firstObservation.exactCompletion)
     {
-      if (const auto remaining = remainingContinuation(); remaining != 0)
+      using Outcome = KODI::UTILS::FlightOwnerContinuationOutcome;
+      const auto traceContinuation = [&](Outcome outcome)
       {
-        IdlePresentProgressObservation downstreamObservation;
-        static_cast<void>(waitForOutput(remaining, traceOutputWait ? &downstreamObservation : nullptr,
-                                        true));
+        if (traceOutputWait)
+          KODI::UTILS::RecordFlightEvent(
+              KODI::UTILS::FlightComponent::GUI_APPLICATION,
+              KODI::UTILS::FlightEvent::STATE, static_cast<uint16_t>(outcome),
+              static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OWNER_CONTINUATION),
+              {appIteration, firstObservation.runtimeOwner, firstObservation.runtimeGeneration,
+               firstObservation.awaitedCompletionCounter});
+      };
+      if (continuationDeadline == continuationStart)
+        traceContinuation(Outcome::NO_INITIAL_BUDGET);
+      else if (remainingContinuation() == 0)
+        traceContinuation(Outcome::CURRENT_AUTHORITY_DENIED);
+      else if (winSystem->ContinueIdlePresentProgress(firstObservation))
+      {
+        if (const auto remaining = remainingContinuation(); remaining != 0)
+        {
+          IdlePresentProgressObservation downstreamObservation;
+          static_cast<void>(waitForOutput(remaining, traceOutputWait ? &downstreamObservation : nullptr,
+                                          true));
+          traceContinuation(Outcome::DOWNSTREAM_WAIT_RETURNED);
+        }
+        else
+          traceContinuation(Outcome::DOWNSTREAM_WAIT_DENIED);
       }
     }
   }

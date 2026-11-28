@@ -770,7 +770,17 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
   EXPECT_EQ(state.lastTimelineSignalValue, before);
   CompleteTimeline(state);
-  ASSERT_TRUE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
+  for (const auto wrong : {VideoPictureIdentity{16, 202, 15},
+                           VideoPictureIdentity{15, 203, 15},
+                           VideoPictureIdentity{15, 202, 16}})
+  {
+    EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending, wrong));
+    EXPECT_EQ(state.lastTimelineSignalValue, before);
+    EXPECT_EQ(bundle.ObservePendingSdrFrameCompletion(), pending);
+    EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+    EXPECT_EQ(state.presents, 0U);
+  }
+  ASSERT_TRUE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending, source));
   const auto output = bundle.ObservePendingSdrFrameCompletion();
   ASSERT_TRUE(output);
   EXPECT_EQ(*output, bundle.OutputGraph()->Executor().CompletionToken());

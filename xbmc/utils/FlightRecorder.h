@@ -144,6 +144,25 @@ enum class FlightGuiPathReason : uint16_t
   GUI_UNRENDERED_CHECK = 78,
   GUI_INACTIVE_DIALOG_PROCESS_SUMMARY = 79,
   APPLICATION_VIDEO_SELECTION_WAIT = 80,
+  APPLICATION_OWNER_CONTINUATION = 81,
+};
+
+//! Diagnostic-only outcomes for exact GPU completion continuation. They grant no authority.
+enum class FlightOwnerContinuationOutcome : uint16_t
+{
+  NO_INITIAL_BUDGET = 1,
+  CURRENT_AUTHORITY_DENIED = 2,
+  DOWNSTREAM_WAIT_DENIED = 3,
+  DOWNSTREAM_WAIT_RETURNED = 4,
+  RUNTIME_OR_CALLBACK_GUARD = 10,
+  TARGET_LIFECYCLE = 11,
+  SURFACE_OR_RESERVATION = 12,
+  RUNTIME_OR_GRAPH_IDENTITY = 13,
+  EXACT_COMPLETION = 14,
+  LATCH_SOURCE_MISMATCH = 15,
+  COMPOSITION_OR_OUTPUT = 16,
+  CONTINUED_WITHOUT_LATCH = 17,
+  CONTINUED_WITH_EXACT_LATCH = 18,
 };
 
 //! First unqualified boundary of the experimental owner-local video selection wait.

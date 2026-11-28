@@ -695,10 +695,12 @@ VulkanRuntimeBundle::ReconcileCompletedSdrVideoForOwnerWait(
 }
 
 bool VulkanRuntimeBundle::ContinueCompletedSdrCompositionForOwnerWait(
-    const VulkanCompletionToken& completion) noexcept
+    const VulkanCompletionToken& completion,
+    std::optional<::VideoPictureIdentity> requiredSource) noexcept
 {
   if (!m_frameCoordinator || !m_native.composition || !m_native.output ||
       !m_presentedVideoFrame ||
+      (requiredSource && m_presentedVideoFrame->source != *requiredSource) ||
       !m_frameCoordinator->CanContinueAcceptedSdrComposition(*m_presentedVideoFrame) ||
       m_native.output->Publication().Current() ||
       m_native.composition->Executor().PendingCompletionToken() != std::optional{completion})
