@@ -825,6 +825,62 @@ TEST(TestWaylandImageDescriptionPreparation,
 }
 
 TEST(TestWaylandImageDescriptionPreparation,
+     VulkanOwnedDiscardedSdrMutationCanSettleOnLaterRuntime)
+{
+  CConnection connection;
+  auto manager = CColorManagerTestAccess::Create(connection);
+  const auto desired = SdrQualification();
+  const auto command = SdrCommand(desired.authorization, 211, 71);
+  const WaylandSdrTransitionPredecessor predecessor{
+      WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt};
+
+  const auto previous = SdrPresentationBinding(desired, 3101, 4101);
+  const auto ticket = CColorManagerTestAccess::InstallIssuedReservation(
+      *manager, command, desired, predecessor, previous);
+
+  ASSERT_NE(ticket, 0U);
+  ASSERT_TRUE(manager->HasPendingVulkanOwnedSdrPresentation(desired.surfaceIdentity));
+
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(previous, false));
+
+  EXPECT_TRUE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+  EXPECT_FALSE(manager->HasPendingVulkanOwnedSdrPresentation(desired.surfaceIdentity));
+  EXPECT_FALSE(manager->GetActiveOutputSnapshot());
+
+  auto successor = previous;
+  ++successor.runtimeOwner.value;
+  ++successor.runtimeGeneration;
+  ++successor.targetGeneration.value;
+  ++successor.swapchainGeneration;
+  ++successor.feedbackId;
+  ++successor.imageGeneration;
+
+  ASSERT_TRUE(manager->IssueVulkanOwnedSdrUnset(successor));
+
+  EXPECT_FALSE(manager->ReconcileVulkanOwnedSdrPresentation(previous, true));
+  EXPECT_TRUE(manager->HasPendingVulkanOwnedSdrPresentation(desired.surfaceIdentity));
+
+  const auto pending = CColorManagerTestAccess::Ticket(*manager, ticket);
+  ASSERT_TRUE(pending);
+  EXPECT_EQ(pending->state, WaylandActivationMutationTicketState::MUTATION_BEGUN);
+
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(successor, true));
+
+  EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+
+  const auto active = manager->GetActiveOutputSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_TRUE(active->identity.IsSdrUnset());
+
+  const auto completed = CColorManagerTestAccess::Ticket(*manager, ticket);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->terminalOutcome,
+            WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
+
+  EXPECT_FALSE(manager->ReconcileVulkanOwnedSdrPresentation(successor, true));
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
      VulkanOwnedSdrPendingFeedbackIdentityCannotBeReplacedByLaterFrame)
 {
   CConnection connection;

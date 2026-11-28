@@ -6940,7 +6940,16 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                   const bool carriesDescription =
                                       m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(
                                           surface);
-                                  if (carriesDescription &&
+                                  const auto prior =
+                                      m_pqSurfaceActivation.SdrDescriptionSettlement();
+                                  const auto retired =
+                                      GetPresentationTargetAuthority().Snapshot().terminal;
+                                  const bool retiredSettlement =
+                                      prior && retired &&
+                                      m_pqSurfaceActivation.CanRebindRetiredDescriptionUnsetFeedback(
+                                          settlement, *retired);
+
+                                  if (carriesDescription && !retiredSettlement &&
                                       !m_pqSurfaceActivation.CanRecordDescriptionUnsetIssued(
                                           settlement))
                                   {
@@ -6954,8 +6963,10 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                         presentationFeedbackId, binding));
                                     return failUnissuedReservation("ISSUE_REJECTED");
                                   }
-                                  const auto prior = m_pqSurfaceActivation.SdrDescriptionSettlement();
-                                  const bool recorded = !carriesDescription && !prior
+                                  const bool recorded = retiredSettlement
+                                      ? m_pqSurfaceActivation.RebindRetiredDescriptionUnsetFeedback(
+                                            settlement, *retired)
+                                      : !carriesDescription && !prior
                                       ? true
                                       : prior
                                       ? m_pqSurfaceActivation.RebindDescriptionUnsetFeedback(settlement)
@@ -14260,10 +14271,11 @@ bool CWinSystemWaylandVulkan::ReleaseRetiredPqVideoGuiActivation(
   if (!CheckRuntimeOwnerThread() || !ticket.IsValid() || !ticket.expectedActive ||
       !cancelledCorrelation.IsValid() || !m_runtimeController)
     return false;
-  // Runtime retirement must not erase a native surface mutation
-  // that still requires settlement or exact surface termination.
+  // An outstanding submitted witness still needs its terminal feedback.
+  // An unbound reservation, however, belongs to the native surface rather
+  // than the retiring runtime. Preserve it for subsequent settlement.
   if (ticket.identity.output.surfaceEncoding == OutputSurfaceEncoding::SDR &&
-      HasOpenVulkanSdrReservation(ticket.identity.surface))
+      HasPendingVulkanOwnedSdrPresentation(ticket.identity.surface))
     return false;
 
   auto& authority = GetPresentationTargetAuthority();

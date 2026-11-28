@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanWaylandPresentationTarget.h"
+#include "cores/VideoPlayer/PresentationTargetCoordinator.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "utils/FlightRecorder.h"
 
@@ -321,6 +322,45 @@ public:
         m_sdrDescriptionSettlement->swapchainGeneration != identity.swapchainGeneration ||
         IsPoisonedSurface(identity.surface))
       return false;
+    m_sdrDescriptionSettlement = identity;
+    return true;
+  }
+
+  //! Transfer a discarded settlement witness to an exact later SDR
+  //! target after independent retirement of the original target.
+  //! The caller must first bind the new witness in ColorManager.
+  [[nodiscard]] bool CanRebindRetiredDescriptionUnsetFeedback(
+      const VulkanSdrDescriptionSettlementIdentity& identity,
+      const KODI::VIDEO::PresentationTargetInstance& retired) const noexcept
+  {
+    using namespace KODI::VIDEO;
+
+    if (!identity.IsValid() || !m_sdrDescriptionSettlement ||
+        !retired.IsStructurallyValid() || m_transition ||
+        IsPoisonedSurface(identity.surface))
+      return false;
+
+    const auto& previous = *m_sdrDescriptionSettlement;
+
+    return retired.lifecycle == PresentationTargetLifecycle::TERMINAL &&
+           retired.useAdmission == PresentationTargetUseAdmission::CLOSED &&
+           retired.generation.value == previous.targetGeneration &&
+           retired.identity.surface == previous.surface &&
+           retired.identity.drawable == previous.drawable &&
+           retired.identity.output.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+           identity.surface == previous.surface &&
+           identity.drawable == previous.drawable &&
+           identity.targetGeneration > previous.targetGeneration &&
+           identity.feedbackId != previous.feedbackId;
+  }
+
+  [[nodiscard]] bool RebindRetiredDescriptionUnsetFeedback(
+      const VulkanSdrDescriptionSettlementIdentity& identity,
+      const KODI::VIDEO::PresentationTargetInstance& retired) noexcept
+  {
+    if (!CanRebindRetiredDescriptionUnsetFeedback(identity, retired))
+      return false;
+
     m_sdrDescriptionSettlement = identity;
     return true;
   }

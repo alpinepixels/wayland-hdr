@@ -79,6 +79,94 @@ TEST_F(VulkanPqSurfaceActivationTest, SdrSuccessorUnsetsCommittedPqDescriptionEx
   EXPECT_TRUE(activation.CanArm(identity, true, true));
 }
 
+TEST_F(VulkanPqSurfaceActivationTest,
+       RetiredSdrTargetTransfersOnlyExactSurfaceSettlement)
+{
+  using namespace KODI::VIDEO;
+
+  VulkanPqSurfaceActivation activation;
+  const auto pq = MakePqSurfaceActivationIdentity();
+
+  ASSERT_TRUE(activation.Arm(pq));
+  ASSERT_TRUE(activation.MarkDescriptionMarshalled(pq));
+  ASSERT_TRUE(activation.MarkFirstPresentationSubmitted(pq));
+
+  const VulkanSdrDescriptionSettlementIdentity previous{
+      pq.description.runtimeCandidate, pq.description.runtimeGeneration,
+      pq.target.surface, pq.target.drawable,
+      pq.target.presentationGeneration + 1,
+      pq.target.swapchainGeneration + 1, 44, 55};
+
+  ASSERT_TRUE(activation.RecordDescriptionUnsetIssued(previous));
+
+  const PresentationTargetIdentity target{
+      previous.surface,
+      previous.drawable,
+      {OutputSurfaceEncoding::SDR,
+       OutputColorPrimaries::BT709,
+       OutputColorTransfer::SDR,
+       OutputColorRange::FULL,
+       OutputEncoding::SDR_BT709},
+      {PresentationTargetComponentModel::RGB,
+       PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN}};
+
+  const PresentationTargetInstance retired{
+      target,
+      {previous.targetGeneration},
+      PresentationTargetLifecycle::TERMINAL,
+      PresentationTargetUseAdmission::CLOSED};
+
+  ASSERT_TRUE(retired.IsStructurallyValid());
+
+  auto successor = previous;
+  ++successor.runtimeOwner.value;
+  ++successor.runtimeGeneration;
+  ++successor.targetGeneration;
+  ++successor.swapchainGeneration;
+  ++successor.feedbackId;
+  ++successor.imageGeneration;
+
+  // The ordinary same-runtime rebind must still reject this successor.
+  EXPECT_FALSE(activation.CanRecordDescriptionUnsetIssued(successor));
+  EXPECT_FALSE(activation.RebindDescriptionUnsetFeedback(successor));
+
+  auto wrong = retired;
+  wrong.lifecycle = PresentationTargetLifecycle::PREPARING;
+  EXPECT_FALSE(activation.RebindRetiredDescriptionUnsetFeedback(successor, wrong));
+
+  wrong = retired;
+  wrong.useAdmission = PresentationTargetUseAdmission::OPEN;
+  EXPECT_FALSE(activation.RebindRetiredDescriptionUnsetFeedback(successor, wrong));
+
+  wrong = retired;
+  ++wrong.generation.value;
+  EXPECT_FALSE(activation.RebindRetiredDescriptionUnsetFeedback(successor, wrong));
+
+  auto foreign = successor;
+  ++foreign.surface.generation;
+  EXPECT_FALSE(activation.RebindRetiredDescriptionUnsetFeedback(foreign, retired));
+
+  foreign = successor;
+  ++foreign.drawable.value;
+  EXPECT_FALSE(activation.RebindRetiredDescriptionUnsetFeedback(foreign, retired));
+
+  EXPECT_EQ(activation.SdrDescriptionSettlement(), previous);
+  EXPECT_TRUE(activation.SurfaceCarriesCommittedDescription(previous.surface));
+
+  ASSERT_TRUE(activation.RebindRetiredDescriptionUnsetFeedback(successor, retired));
+
+  EXPECT_EQ(activation.SdrDescriptionSettlement(), successor);
+  EXPECT_FALSE(activation.MarkDescriptionUnset(previous));
+  EXPECT_TRUE(activation.SurfaceCarriesCommittedDescription(previous.surface));
+
+  ASSERT_TRUE(activation.MarkDescriptionUnset(successor));
+
+  EXPECT_FALSE(activation.HasOpenSdrDescriptionSettlement(previous.surface));
+  EXPECT_FALSE(activation.SurfaceCarriesCommittedDescription(previous.surface));
+  EXPECT_FALSE(activation.MarkDescriptionUnset(successor));
+}
+
 TEST_F(VulkanPqSurfaceActivationTest, PoisonedSurfaceIsNeverUnsetBySdrSuccessor)
 {
   VulkanPqSurfaceActivation activation;
