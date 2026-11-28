@@ -6,6 +6,7 @@
 
 #include "rendering/vulkan/CRenderSystemVulkan.h"
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
+#include "rendering/vulkan/VulkanCompletedSdrOutput.h"
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
 #include "rendering/vulkan/VulkanPqSurfaceActivation.h"
@@ -162,7 +163,7 @@ public:
   [[nodiscard]] OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept override;
   [[nodiscard]] bool CanDeferVideoQueueReplenishmentForRelease() const noexcept override
   {
-    return m_idlePresentReleaseMayDeferQueueReplenishment;
+    return m_idlePresentReleaseMayDeferQueueReplenishment && IsOwnerPresentationReleaseCurrent();
   }
   void ArmOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
@@ -651,8 +652,21 @@ private:
   [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs) const noexcept;
   //! Owner-thread observations of the latest backend pass, consumed together.
   OwnerPresentationReadiness m_ownerPresentationReadiness;
-  //! Current pass only; independent of consumption of the legacy classification.
-  OwnerPresentationDeadlines m_ownerPresentationDeadlines;
+  //! Exact held output observation, not a second presentation authority.
+  struct OwnerPresentationRelease
+  {
+    const CRenderManager* manager;
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
+    uint64_t runtimeGeneration;
+    KODI::VIDEO::PresentationTargetGeneration presentationGeneration;
+    KODI::VIDEO::PresentationTargetIdentity presentationTarget;
+    KODI::RENDERING::VULKAN::VulkanHeldVideoOutputIdentity output;
+    int64_t targetVblankNs;
+    bool pq;
+    std::chrono::steady_clock::time_point deadline;
+  };
+  std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
+  [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
   struct OwnerVideoSelectionDeadline
   {
     const CRenderManager* manager;
