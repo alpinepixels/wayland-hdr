@@ -9102,6 +9102,35 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         const auto readyCorrelation = transitionService.Observer().Coordinator().Correlate(
             readyPending->transitionGeneration);
         ASSERT_EQ(readyCorrelation, exactCandidateCorrelation);
+
+        // Before the candidate arm binds its correlation, the exact current preparation intent
+        // must still qualify for its presentation-owned VIDEO_GUI transition.
+        auto pendingIntentRecipe = liveRecipe;
+        pendingIntentRecipe.outputTransitionCorrelation.reset();
+        ASSERT_TRUE(pendingIntentRecipe.videoOutputPreparationIntent);
+
+        const auto pendingIntentSnapshot = VTEST::GuiOnlySnapshot(
+            pendingIntentRecipe, nativeSnapshot.drawableGeneration.value);
+
+        EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+            system, *admittedOwner, pendingIntentRecipe, pendingIntentSnapshot))
+            << "the exact current preparation intent must remain a qualified successor route "
+               "while its presentation-owned VIDEO_GUI transition is READY and candidate "
+               "correlation has not yet been bound";
+
+        // The exception must not admit a foreign source or stale target.
+        auto foreignPendingIntent = pendingIntentRecipe;
+        ++foreignPendingIntent.videoOutputPreparationIntent->sourceIdentity.epoch;
+
+        EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+            system, *admittedOwner, foreignPendingIntent, pendingIntentSnapshot));
+
+        auto stalePendingIntent = pendingIntentRecipe;
+        ++stalePendingIntent.videoOutputPreparationIntent->presentationTargetGeneration.value;
+
+        EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
+            system, *admittedOwner, stalePendingIntent, pendingIntentSnapshot));
+
         EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
             system, *admittedOwner, liveRecipe, liveSnapshot))
             << "the exact own READY transition must remain eligible while its predecessor is ACTIVE";

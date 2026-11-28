@@ -13760,9 +13760,12 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
                existingNonVideoSuccessor);
     return false;
   }
+  // This route is intentionally pre-correlation: the candidate cannot bind its
+  // coordinator correlation until construction. Its exact stream, authority and target
+  // checks above qualify staging without granting presentation authority.
   if (!pqVideoSuccessor && !pqVideoPreparationSuccessor && !videoGuiParticipantSuccessor &&
       !sdrEnvironmentVideoSuccessor && !existingNonVideoSuccessor &&
-      !ownsPendingVideoTransition)
+      !ownsPendingVideoTransition && !pendingTransitionAwaitsCandidate)
   {
     reportGate("BLOCKED", "NO_QUALIFIED_SUCCESSOR_ROUTE", true, pqVideoSuccessor,
                pqVideoPreparationSuccessor, videoGuiParticipantSuccessor,
