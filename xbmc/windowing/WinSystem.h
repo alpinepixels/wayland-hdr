@@ -771,6 +771,14 @@ public:
    */
   virtual bool SetVideoOutput(const VideoPicture* videoPicture) { return false; }
 
+  //! Owner-thread handoff readiness. A platform activation can retain physical
+  //! retirement authority after logical video authorization has been drained.
+  //! This query must not progress rendering or grant execution authority.
+  [[nodiscard]] virtual bool IsTerminalVideoOutputDetachReady(const CRenderManager&) noexcept
+  {
+    return true;
+  }
+
   //! Revoke an exact non-owning RenderManager publication at its terminal
   //! ownership boundary. Window systems that do not retain RenderManager
   //! state need no special handling.

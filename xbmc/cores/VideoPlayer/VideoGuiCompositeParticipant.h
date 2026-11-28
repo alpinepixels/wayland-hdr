@@ -737,6 +737,45 @@ public:
     return GuiCompositeParticipantStatus::COMMITTED;
   }
 
+  // A presented native successor may require no separate GUI participant.
+  // The caller establishes the exact physical predecessor and PRESENTED
+  // successor. Qualification must not revoke the predecessor's ownership.
+  [[nodiscard]] GuiCompositeParticipantStatus WithdrawPresentedNativePredecessor(
+      const GuiCompositeResourceIdentity& predecessor,
+      const PresentationTargetUseCorrelation& predecessorTarget,
+      const PresentationTargetUseCorrelation& successorTarget,
+      bool publish)
+  {
+    if (!predecessor.IsValid() ||
+        !predecessor.ownerInstanceIdentity.IsValid() ||
+        !predecessorTarget.IsValid() || !successorTarget.IsValid() ||
+        predecessorTarget.targetGeneration == successorTarget.targetGeneration ||
+        predecessorTarget.targetIdentity.surface !=
+            successorTarget.targetIdentity.surface ||
+        predecessorTarget.targetIdentity.output.surfaceEncoding !=
+            OutputSurfaceEncoding::PQ ||
+        successorTarget.targetIdentity.output.surfaceEncoding !=
+            OutputSurfaceEncoding::SDR)
+      return GuiCompositeParticipantStatus::INVALID;
+
+    // The exact resource identity names the physical owner independently of
+    // logical frame authorization. Never discard a pending preparation,
+    // qualified promotion, or outstanding consumer-use obligation.
+    if (!m_active || m_active->resource != predecessor ||
+        m_preparing || m_ready || m_requalifying || m_lease || m_consumerUse)
+      return GuiCompositeParticipantStatus::STALE;
+
+    if (!publish)
+      return GuiCompositeParticipantStatus::QUALIFIED;
+
+    RememberCandidateCleanup(*m_active);
+    m_active.reset();
+    m_activePhysicalResourceAvailable = false;
+    m_state = StateAfterPendingRemoval();
+
+    return GuiCompositeParticipantStatus::COMMITTED;
+  }
+
   [[nodiscard]] GuiCompositeParticipantStatus CommitActiveRequalification(
       const OutputPresentationAuthorization& exactOutputAuthorization)
   {

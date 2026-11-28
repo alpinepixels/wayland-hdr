@@ -795,6 +795,20 @@ public:
                      successor, predecessor, predecessorTarget, publish);
   }
 
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus
+  WithdrawPresentedNativeGuiPredecessor(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& successorTarget,
+      bool publish)
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_closed
+               ? KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED
+               : m_guiParticipant.WithdrawPresentedNativePredecessor(
+                     predecessor, predecessorTarget, successorTarget, publish);
+  }
+
   [[nodiscard]] std::optional<KODI::VIDEO::GuiCompositeParticipantSnapshot>
   GetGuiParticipantSnapshot() const
   {

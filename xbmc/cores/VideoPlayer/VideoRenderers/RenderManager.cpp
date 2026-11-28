@@ -4090,6 +4090,19 @@ std::optional<uint64_t> CRenderManager::TerminalVideoProducerHandoffQualificatio
   return qualification != 0 ? std::optional{qualification} : std::nullopt;
 }
 
+bool CRenderManager::IsTerminalVideoActivationWithdrawal(
+    KODI::VIDEO::OutputTransitionCorrelation correlation) const
+{
+  if (!correlation.IsValid())
+    return false;
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  std::unique_lock shadowLock(m_outputShadowMutex);
+  return m_terminalShutdownPending && !m_acceptingPresentations &&
+         m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::SHUTDOWN &&
+         m_outputAuthorizationMailbox.ActivationDeferral() == correlation;
+}
+
 KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::CancelVulkanRuntimeOutputOwnersCandidate(
     KODI::VIDEO::OutputTransitionCorrelation correlation,
     KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity)
@@ -8314,7 +8327,7 @@ bool CRenderManager::UnInit(ProducersQuiesced /*prerequisite*/)
 bool CRenderManager::FinishTerminalOutputDetach()
 {
   using namespace KODI::VIDEO;
-  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
   // The transition shadow now outlives this video participant. Revoke its
   // exact video authorization explicitly before returning instead of relying
   // on CRenderManager destruction to erase the mailbox and observer. A
@@ -8348,6 +8361,15 @@ bool CRenderManager::FinishTerminalOutputDetach()
     }
   }
   DrainOutputShadowMailbox();
+  // The mailbox deferral can end at logical cancellation, before the exact
+  // platform activation ticket is released. Keep this terminal participant
+  // attached until that independent retirement obligation completes. Do not
+  // call into the platform while holding manager locks or wait inside UnInit.
+  if (winSystem && !winSystem->IsTerminalVideoOutputDetachReady(*this))
+  {
+    m_initEvent.Set();
+    return false;
+  }
   {
     std::lock_guard shadowLock(m_outputShadowMutex);
     if (m_outputAuthorizationMailbox.ActivationDeferred() ||

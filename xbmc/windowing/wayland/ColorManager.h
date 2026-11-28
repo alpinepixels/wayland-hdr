@@ -498,6 +498,20 @@ public:
                : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
   }
 
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus
+  WithdrawPresentedNativeGuiPredecessor(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& successorTarget,
+      bool publish)
+  {
+    return m_activeOutputTransactionCoordinator
+               ? m_activeOutputTransactionCoordinator
+                     ->WithdrawPresentedNativeGuiPredecessor(
+                         predecessor, predecessorTarget, successorTarget, publish)
+               : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+  }
+
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus BeginGuiConsumerUse(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       const KODI::VIDEO::PresentationTargetUseCorrelation& target);

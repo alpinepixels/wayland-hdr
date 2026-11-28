@@ -2404,6 +2404,26 @@ bool VulkanRuntimeGenerationController::HasPresentationTransitionInFlight() cons
                                 m_stagedSuccessor->outputReservation.IsValid()));
 }
 
+bool VulkanRuntimeGenerationController::HasUnreleasedPqVideoActivation() const noexcept
+{
+  if (m_discardedGeometrySuccessorRetirement &&
+      m_discardedGeometrySuccessorRetirement->releaseForFreshPreparation &&
+      m_discardedGeometrySuccessorRetirement->activationTicket)
+    return true;
+  const auto& pending = m_pendingFirstPresentationAuthority;
+  return pending && pending->videoOutputActivationAuthority &&
+         pending->videoOutputActivationAuthority->intent.desiredMode ==
+             KODI::VIDEO::VideoOutputMode::HDR_PQ &&
+         pending->preservedPredecessorBacking && pending->reservation.IsValid();
+}
+
+bool VulkanRuntimeGenerationController::NeedsTerminalVideoActivationProgress() noexcept
+{
+  return m_pendingFirstPresentationAuthority && HasUnreleasedPqVideoActivation() &&
+         m_host.IsTerminalVideoActivationWithdrawal(
+             m_pendingFirstPresentationAuthority->reservation.correlation);
+}
+
 VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() noexcept
 {
   const ScopeExit refreshPendingEnvironmentTransition{[this] {
@@ -2527,10 +2547,18 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
             snapshot->drawableGeneration && activeEnvironment &&
         snapshot->outputEnvironmentIdentity.IsValid() &&
         activeEnvironment->Identity() != snapshot->outputEnvironmentIdentity;
-    if (!m_state.ShutdownRequested() && snapshot && snapshot->drawableGeneration.IsValid() &&
-        (sameDrawableEnvironmentRecovery ||
-         m_pendingFirstPresentationAuthority->candidateTarget.identity.drawable !=
-             snapshot->drawableGeneration))
+    // Stop can revoke the entire colour-policy publication before the terminal
+    // RenderManager handoff. The sealed activation and exact withdrawal evidence,
+    // not a prospective native realization, authorize its cancellation.
+    const bool terminalVideoWithdrawal = NeedsTerminalVideoActivationProgress();
+    const bool releaseForFreshPreparation =
+        terminalVideoWithdrawal || sameDrawableEnvironmentRecovery;
+    if (!m_state.ShutdownRequested() &&
+        (terminalVideoWithdrawal ||
+         (snapshot && snapshot->drawableGeneration.IsValid() &&
+          (sameDrawableEnvironmentRecovery ||
+           m_pendingFirstPresentationAuthority->candidateTarget.identity.drawable !=
+               snapshot->drawableGeneration))))
     {
       const auto targets = m_host.ObservePresentationTargets();
       if (!targets.active)
@@ -2538,16 +2566,20 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
         m_lastProgressFailureReason = "FIRST_PRESENTATION_GEOMETRY_ACTIVE_TARGET_UNAVAILABLE";
         return VulkanRuntimeGenerationProgress::WAITING;
       }
-      if (targets.active->identity.surface != snapshot->surfaceIdentity ||
-          (!sameDrawableEnvironmentRecovery &&
-           targets.active->identity.drawable == snapshot->drawableGeneration))
+      if (!terminalVideoWithdrawal &&
+          (targets.active->identity.surface != snapshot->surfaceIdentity ||
+           (!sameDrawableEnvironmentRecovery &&
+            targets.active->identity.drawable == snapshot->drawableGeneration)))
       {
         m_lastProgressFailureReason = "FIRST_PRESENTATION_GEOMETRY_TARGET_IDENTITY_MISMATCH";
         return VulkanRuntimeGenerationProgress::UNAVAILABLE;
       }
 
+      // A terminal withdrawal does not nominate a successor. The exact physical
+      // predecessor identity is only the retained retirement record's anchor.
       auto successorIdentity = targets.active->identity;
-      successorIdentity.drawable = snapshot->drawableGeneration;
+      if (!terminalVideoWithdrawal)
+        successorIdentity.drawable = snapshot->drawableGeneration;
       if (!successorIdentity.IsValid())
       {
         m_lastProgressFailureReason = "FIRST_PRESENTATION_GEOMETRY_SUCCESSOR_IDENTITY_INVALID";
@@ -2564,7 +2596,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       {
         static_cast<void>(BeginUnsubmittedPqVideoGuiGeometrySupersession(
             *m_pendingFirstPresentationAuthority->hostTicket.presentation, successorIdentity,
-            false, sameDrawableEnvironmentRecovery));
+            false, releaseForFreshPreparation));
         // Cancellation may wait on ordinary RenderManager/GPU retirement. The detached
         // retirement record and its owner notifications provide the next progression edges.
         return VulkanRuntimeGenerationProgress::WAITING;
@@ -2624,7 +2656,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
           case VulkanPqDiscardedPresentationRetirementStatus::TERMINAL:
             static_cast<void>(BeginUnsubmittedPqVideoGuiGeometrySupersession(
                 *pending.hostTicket.presentation, successorIdentity, true,
-                sameDrawableEnvironmentRecovery));
+                releaseForFreshPreparation));
             return VulkanRuntimeGenerationProgress::WAITING;
         }
       }
@@ -3487,6 +3519,52 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
     m_state.CandidateBecameStale(latest->drawableGeneration.value);
     return VulkanRuntimeGenerationProgress::WAITING;
   }
+  // A new GUI-only request after predecessor quiescence still requires the
+  // ordinary GUI-only coordinator correlation. A matching realization alone
+  // cannot turn this replacement into an uncorrelated geometry activation.
+  const auto targets = m_host.ObservePresentationTargets();
+  const auto& request = m_recipe.runtimeOutputRequest;
+  const bool newGuiOnlyRequestWithClosedPredecessor =
+      m_host.DefersPhysicalActivationPromotion() && m_currentRuntime &&
+      targets.active &&
+      targets.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+      targets.active->useAdmission == KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
+      m_currentRuntime->OutputPresentationTargetGeneration() == targets.active->generation.value &&
+      m_currentRuntime->OutputPresentationTargetIdentity() == targets.active->identity &&
+      m_host.RuntimeRequiredByPresentationAuthority(*m_currentRuntime) &&
+      request && request->IsValid() &&
+      request->participants == KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      m_currentRuntime->RuntimeOutputRequestProvenance() != request &&
+      !m_recipe.videoRequest && !m_recipe.videoOutputPreparationIntent &&
+      !m_recipe.outputTransitionCorrelation;
+  if (newGuiOnlyRequestWithClosedPredecessor)
+  {
+    if (!targets.preparing || targets.retiring ||
+        targets.preparing->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::PREPARING ||
+        targets.preparing->useAdmission != KODI::VIDEO::PresentationTargetUseAdmission::CLOSED ||
+        targets.preparing->generation.value <= targets.active->generation.value ||
+        candidate->OutputPresentationTargetGeneration() != targets.preparing->generation.value ||
+        candidate->OutputPresentationTargetIdentity() != targets.preparing->identity ||
+        candidate->RuntimeOutputRequestProvenance() != request ||
+        candidate->OutputTransitionProvenance() || !candidate->IsPreparedWithoutPresentation())
+    {
+      m_lastProgressFailureReason = "REALIZING_GUI_ONLY_CANDIDATE_NOT_EXACT";
+      return VulkanRuntimeGenerationProgress::WAITING;
+    }
+
+    StagedSuccessor staged;
+    staged.realizationKey = candidate->RealizationKey();
+    staged.recipeRevision = m_recipeRevision;
+    staged.candidate = std::move(candidate);
+    staged.executionRecord = std::move(executionRecord);
+    staged.outputRequest = request;
+    staged.presentationArm = VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION;
+    m_stagedSuccessor.emplace(std::move(staged));
+    m_stagedPreparationFailure.reset();
+    m_lastProgressFailureReason = "REALIZING_GUI_ONLY_WAITING_FOR_CORRELATION";
+    return VulkanRuntimeGenerationProgress::WAITING;
+  }
+
   ActivationTransaction transaction;
   transaction.candidate = std::move(candidate);
   transaction.executionRecord = std::move(executionRecord);
@@ -8106,7 +8184,10 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
   const auto correlation = pending->reservation.correlation;
   if (!m_host.CancelUnsubmittedPqVideoGuiGeometryCandidate(
           *m_currentRuntime, authority, pending->reservation))
+  {
+    m_lastProgressFailureReason = "PQ_GEOMETRY_HOST_CANCELLATION_PENDING";
     return false;
+  }
   if (!m_currentRuntime->RevokeUnsubmittedPresentationForSupersededTarget(
           pending->candidateTarget.generation, pending->candidateTarget.identity))
   {

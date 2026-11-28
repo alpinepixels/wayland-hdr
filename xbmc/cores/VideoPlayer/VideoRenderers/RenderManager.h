@@ -566,6 +566,10 @@ public:
   //! authority has been drained. This is evidence for a surviving physical-baseline handoff; it
   //! grants no video submission or presentation authority.
   [[nodiscard]] std::optional<uint64_t> TerminalVideoProducerHandoffQualification() const;
+  //! Exact outstanding activation of a permanently withdrawing video participant.
+  //! This is cancellation evidence only; it grants no output or execution authority.
+  [[nodiscard]] bool IsTerminalVideoActivationWithdrawal(
+      KODI::VIDEO::OutputTransitionCorrelation correlation) const;
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus CancelVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);

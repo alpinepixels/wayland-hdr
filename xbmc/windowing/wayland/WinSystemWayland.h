@@ -612,6 +612,13 @@ protected:
       const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
       bool publish);
 
+  [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus
+  WithdrawPresentedNativeGuiPredecessor(
+      const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& successorTarget,
+      bool publish);
+
   [[nodiscard]] KODI::VIDEO::GuiCompositeParticipantStatus BeginGuiConsumerUse(
       const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
       const KODI::VIDEO::PresentationTargetUseCorrelation& target);

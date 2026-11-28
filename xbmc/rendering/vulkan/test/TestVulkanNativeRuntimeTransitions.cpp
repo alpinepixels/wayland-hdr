@@ -322,6 +322,7 @@ struct FirstPresentationScenario
   bool qualifyDiscardedPqSameDrawableEnvironmentRecovery{false};
   bool qualifyFreshPqAfterEnvironmentRetirement{false};
   bool qualifyFreshPqPresentationAfterEnvironmentRetirement{false};
+  bool qualifyStopDuringDiscardedEnvironmentRecovery{false};
   bool qualifyDiscardedPqHostCancellationOwnerUnavailable{false};
   bool qualifyDiscardedPqOccupiedTargetRetainsPreparation{false};
   bool qualifyPqGeometrySuccessorWithoutPredecessorCallback{false};
@@ -12712,6 +12713,365 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             CompleteTimeline(state);
             state.presentFenceStatus = VK_SUCCESS;
             const auto presentsBeforeProgress = state.presents;
+            if (scenario.firstPresentation.qualifyStopDuringDiscardedEnvironmentRecovery)
+            {
+              // Stop before the owner has admitted environment recovery. Producers in this
+              // fixture are synchronous and quiesced; use the real terminal renderer boundary.
+              ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+              ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
+              ASSERT_EQ(transitionService.Mailbox().ActivationDeferral(),
+                        successorFirstPresentation->reservation.correlation);
+              const auto discarded = *successorFirstPresentation;
+              const auto predecessor = *afterDiscardedGeometryFeedback.active;
+              const auto guiMode = applicationPolicy.GetGuiOutputMode();
+              ASSERT_EQ(guiMode, GuiOutputMode::SDR);
+              stop.store(true);
+
+              // UnInit owns and deletes the bound renderer, even if its subsequent terminal
+              // output detach is deferred. Restore fixture ownership only if still bound.
+              auto* const ownedRenderer = renderer.release();
+              bool detached = false;
+              bool sawPhysicalHandoffDeferred = false;
+              std::string stopProgressTrace;
+              WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+                  system, [](uint64_t& completedGeneration) {
+                    completedGeneration = 0;
+                    return false;
+                  });
+              for (unsigned int pass = 0; pass < 96; ++pass)
+              {
+                CompleteTimeline(state);
+                state.presentFenceStatus = VK_SUCCESS;
+                descriptionHarness->executor->Drain();
+                detached = CTestVulkanNativeTransportAccess::UnInit(renderManager);
+                if (detached)
+                  break;
+                if (transitionService.Mailbox().ActivationDeferral() ==
+                    discarded.reservation.correlation)
+                  EXPECT_TRUE(renderManager.IsTerminalVideoActivationWithdrawal(
+                      discarded.reservation.correlation));
+                const auto beforeOwner = system.GetPresentationTargetAuthority().Snapshot();
+                if (!transitionService.Mailbox().ActivationDeferral() && beforeOwner.preparing &&
+                    beforeOwner.preparing->generation == discarded.candidateTarget.generation)
+                {
+                  sawPhysicalHandoffDeferred = true;
+                  EXPECT_FALSE(system.IsTerminalVideoOutputDetachReady(renderManager));
+                  EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
+                }
+                // Run the production callback-independent owner path. No video or GUI frame is
+                // allowed to be admitted solely to retire a terminal video participant.
+                EXPECT_FALSE(system.PrepareRenderFrame());
+                const auto afterOwner = system.GetPresentationTargetAuthority().Snapshot();
+                const char* reason = WaylandVulkanOutputRealizationTestAccess::
+                    RuntimeControllerLastProgressFailureReason(system);
+                stopProgressTrace += (::testing::Message()
+                    << "\npass=" << pass
+                    << " preparing=" << (afterOwner.preparing ? afterOwner.preparing->generation.value : 0)
+                    << " deferral=" << transitionService.Mailbox().ActivationDeferral().has_value()
+                    << " retirement=" << WaylandVulkanOutputRealizationTestAccess::HasDiscardedGeometryRetirement(system)
+                    << " readyToDetach=" << system.IsTerminalVideoOutputDetachReady(renderManager)
+                    << " reason=" << (reason ? reason : "NONE")).GetString();
+                if (WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system))
+                  renderManager.FrameMove();
+                descriptionHarness->executor->Drain();
+              }
+              WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+                  system, [](uint64_t& completedGeneration) {
+                    completedGeneration = 203;
+                    return true;
+                  });
+              if (CTestVulkanNativeTransportAccess::IsBoundRenderer(renderManager, ownedRenderer))
+                renderer.reset(ownedRenderer);
+              detachHdrIntentManager.detached =
+                  !WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system);
+              const auto stoppedTargets = system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(detached) << "STOP_RECOVERY_TERMINAL_DETACH: preparing="
+                  << (stoppedTargets.preparing ? stoppedTargets.preparing->generation.value : 0)
+                  << " deferral=" << transitionService.Mailbox().ActivationDeferral().has_value()
+                  << " attached=" << !detachHdrIntentManager.detached
+                  << " controllerReason="
+                  << (WaylandVulkanOutputRealizationTestAccess::
+                              RuntimeControllerLastProgressFailureReason(system)
+                          ? WaylandVulkanOutputRealizationTestAccess::
+                                RuntimeControllerLastProgressFailureReason(system)
+                          : "NONE") << stopProgressTrace;
+              EXPECT_TRUE(sawPhysicalHandoffDeferred) << stopProgressTrace;
+              ASSERT_TRUE(detachHdrIntentManager.detached);
+              ASSERT_TRUE(renderManager.TerminalVideoProducerHandoffQualification());
+              EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral());
+              EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system));
+              EXPECT_EQ(state.presents, presentsBeforeProgress);
+              ASSERT_TRUE(stoppedTargets.active);
+              EXPECT_EQ(stoppedTargets.active->generation, predecessor.generation);
+              EXPECT_EQ(stoppedTargets.active->identity, predecessor.identity);
+              ASSERT_TRUE(stoppedTargets.terminal);
+              EXPECT_EQ(stoppedTargets.terminal->generation, discarded.candidateTarget.generation);
+              EXPECT_EQ(stoppedTargets.terminal->identity, discarded.candidateTarget.identity);
+              if (stoppedTargets.preparing)
+                ASSERT_NE(stoppedTargets.preparing->generation, discarded.candidateTarget.generation);
+              EXPECT_EQ(applicationPolicy.GetContentRequirement(), RuntimeContentRequirement::NONE);
+              EXPECT_EQ(applicationPolicy.GetGuiOutputMode(), guiMode);
+              const auto idleRequest = applicationPolicy.CurrentRequest();
+              ASSERT_TRUE(idleRequest && idleRequest->IsValid());
+              ASSERT_EQ(idleRequest->participants, RuntimeOutputParticipants::GUI_ONLY);
+              ASSERT_EQ(idleRequest->domain, RuntimeOutputDomain::SDR);
+
+              // Only the native callback boundary is simulated. The surviving application
+              // owner must produce, submit and promote its own source-less GUI frame.
+              constexpr uint64_t idleFeedbackId = 9843;
+              auto associatedAuthority = std::make_shared<uint64_t>(0);
+              WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
+                  system,
+                  [](bool requestFeedback, bool) { return requestFeedback ? idleFeedbackId : uint64_t{0}; },
+                  [associatedAuthority](uint64_t id, uint64_t authority) {
+                    if (id != idleFeedbackId || authority == 0)
+                      return false;
+                    *associatedAuthority = authority;
+                    return true;
+                  },
+                  [](uint64_t id, uint64_t authority) { return id != 0 && authority != 0; },
+                  {}, {});
+              std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> idleAuthority;
+              for (unsigned int pass = 0; pass < 96 && state.presents == presentsBeforeProgress; ++pass)
+              {
+                CompleteTimeline(state);
+                descriptionHarness->executor->Drain();
+                system.ProgressRuntimeStateBeforeRender();
+                if (!system.PrepareRenderFrame() || !system.BeginRender())
+                  continue;
+                auto* const runtime =
+                    WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+                if (runtime && runtime->GuiGraph() && !runtime->GuiGraph()->Frame().HasDefinedContent())
+                {
+                  const auto begin = runtime->GuiGraph()->Frame().BeginFrame();
+                  if (begin == VulkanGuiFrameStatus::SUCCESS)
+                    EXPECT_EQ(runtime->GuiGraph()->Frame().EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+                  else
+                    EXPECT_EQ(begin, VulkanGuiFrameStatus::TARGET_NOT_READY);
+                }
+                if (const auto pending = WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system))
+                  idleAuthority = pending;
+                system.PresentRender(true, false);
+                ASSERT_TRUE(system.EndRender());
+                if (const auto pending = WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system))
+                  idleAuthority = pending;
+              }
+              const auto guiTargets = system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(idleAuthority) << "STOP_RECOVERY_GUI_AUTHORITY: "
+                  << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(system)
+                  << " active=" << (guiTargets.active ? guiTargets.active->generation.value : 0)
+                  << " preparing=" << (guiTargets.preparing ? guiTargets.preparing->generation.value : 0)
+                  << " predecessor=" << predecessor.generation.value
+                  << " presents=" << state.presents << "/" << presentsBeforeProgress;
+              ASSERT_TRUE(idleAuthority->IsValid());
+              ASSERT_TRUE(idleAuthority->runtimeOutputCandidateScope);
+              EXPECT_EQ(idleAuthority->runtimeOutputCandidateScope->request, *idleRequest);
+              EXPECT_NE(idleAuthority->candidateTarget.generation, discarded.candidateTarget.generation);
+              EXPECT_NE(idleAuthority->candidateTarget.generation, predecessor.generation);
+              EXPECT_EQ(idleAuthority->candidateTarget.identity.drawable, originalSnapshot->drawableGeneration);
+              EXPECT_NE(idleAuthority->feedbackProvenanceIdentity, discarded.feedbackProvenanceIdentity);
+              ASSERT_EQ(state.presents, presentsBeforeProgress + 1) << "STOP_RECOVERY_GUI_SUBMISSION";
+              ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system));
+              ASSERT_EQ(*associatedAuthority, idleAuthority->feedbackProvenanceIdentity);
+              const auto beforeIdleFeedback = system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(beforeIdleFeedback.active);
+              EXPECT_EQ(beforeIdleFeedback.active->generation, predecessor.generation);
+
+              const auto* const previousGuiRuntime =
+                  WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+              ASSERT_NE(previousGuiRuntime, nullptr);
+              const GuiCompositeResourceIdentity previousGuiResource{
+                  previousGuiRuntime->Generation(), previousGuiRuntime->OwnerInstanceIdentity()};
+              const PresentationTargetUseCorrelation previousGuiTarget{
+                  predecessor.generation, predecessor.identity};
+              const PresentationTargetUseCorrelation nextGuiTarget{
+                  idleAuthority->candidateTarget.generation,
+                  idleAuthority->candidateTarget.identity};
+
+              const auto previousGui =
+                  WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(system);
+              ASSERT_TRUE(previousGui && previousGui->active);
+              ASSERT_EQ(previousGui->active->resource, previousGuiResource);
+
+              // Exercise rejection and qualification on an independent participant
+              // using the exact valid preparation observed from the production path.
+              // None of these checks may mutate the live platform participant.
+              {
+                GuiCompositeParticipant model;
+                const auto& active = *previousGui->active;
+                ASSERT_EQ(model.Request(active.request),
+                          GuiCompositeParticipantStatus::ACCEPTED);
+                ASSERT_EQ(model.ReportPreparation(
+                              active.request, GuiCompositeBackendPreparationResult::READY,
+                              active.resource),
+                          GuiCompositeParticipantStatus::READY);
+
+                GuiCompositePromotionLease lease;
+                ASSERT_EQ(model.QualifyPromotion(
+                              active, active.request.authorization, lease),
+                          GuiCompositeParticipantStatus::QUALIFIED);
+                ASSERT_EQ(model.Commit(lease, active.request.authorization),
+                          GuiCompositeParticipantStatus::COMMITTED);
+
+                const GuiCompositeResourceIdentity foreignResource{
+                    previousGuiResource.generation, idleAuthority->candidateRuntime.owner};
+
+                ASSERT_NE(foreignResource, previousGuiResource);
+                EXPECT_EQ(model.WithdrawPresentedNativePredecessor(
+                              foreignResource, previousGuiTarget, nextGuiTarget, true),
+                          GuiCompositeParticipantStatus::STALE);
+
+                EXPECT_EQ(model.WithdrawPresentedNativePredecessor(
+                              previousGuiResource, previousGuiTarget, previousGuiTarget, true),
+                          GuiCompositeParticipantStatus::INVALID);
+
+                ASSERT_EQ(model.BeginConsumerUse(previousGuiResource, previousGuiTarget),
+                          GuiCompositeParticipantStatus::ACCEPTED);
+                EXPECT_EQ(model.WithdrawPresentedNativePredecessor(
+                              previousGuiResource, previousGuiTarget, nextGuiTarget, true),
+                          GuiCompositeParticipantStatus::STALE);
+                EXPECT_FALSE(model.IsResourceTerminal(previousGuiResource));
+
+                ASSERT_EQ(model.EndConsumerUse(previousGuiResource, previousGuiTarget),
+                          GuiCompositeParticipantStatus::COMPLETE);
+
+                EXPECT_EQ(model.WithdrawPresentedNativePredecessor(
+                              previousGuiResource, previousGuiTarget, nextGuiTarget, false),
+                          GuiCompositeParticipantStatus::QUALIFIED);
+
+                const auto qualified = model.GetSnapshot();
+                ASSERT_TRUE(qualified.active);
+                EXPECT_EQ(qualified.active->resource, previousGuiResource);
+                EXPECT_TRUE(qualified.retiring.empty());
+
+                ASSERT_EQ(model.WithdrawPresentedNativePredecessor(
+                              previousGuiResource, previousGuiTarget, nextGuiTarget, true),
+                          GuiCompositeParticipantStatus::COMMITTED);
+
+                const auto withdrawn = model.GetSnapshot();
+                EXPECT_FALSE(withdrawn.active);
+                ASSERT_EQ(withdrawn.retiring.size(), 1u);
+                EXPECT_EQ(withdrawn.retiring.front().candidate.resource, previousGuiResource);
+                EXPECT_FALSE(model.IsResourceTerminal(previousGuiResource));
+
+                EXPECT_EQ(model.WithdrawPresentedNativePredecessor(
+                              previousGuiResource, previousGuiTarget, nextGuiTarget, true),
+                          GuiCompositeParticipantStatus::STALE);
+                EXPECT_EQ(model.GetSnapshot().retiring.size(), 1u);
+
+                ASSERT_EQ(model.CompleteRetirement(
+                              previousGuiResource, GuiCompositeRetirementCompletion::COMPLETE),
+                          GuiCompositeParticipantStatus::COMPLETE);
+                EXPECT_TRUE(model.IsResourceTerminal(previousGuiResource));
+              }
+              WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+                  system, {pqGeometryFeedbackId, discarded.feedbackProvenanceIdentity,
+                           CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 16666667, 1});
+              WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+              EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->generation, predecessor.generation);
+              const auto guiAfterDiscardedFeedback =
+                  WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(system);
+              ASSERT_TRUE(guiAfterDiscardedFeedback && guiAfterDiscardedFeedback->active);
+              EXPECT_EQ(guiAfterDiscardedFeedback->active->resource, previousGuiResource);
+
+              WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+                  system, {idleFeedbackId, idleAuthority->feedbackProvenanceIdentity,
+                           CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 16666667, 1});
+              WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+              for (unsigned int pass = 0; pass < 24; ++pass)
+              {
+                const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+                if (targets.active && targets.active->generation == idleAuthority->candidateTarget.generation)
+                  break;
+                CompleteTimeline(state);
+                descriptionHarness->executor->Drain();
+                if (system.BeginRender())
+                  ASSERT_TRUE(system.EndRender());
+              }
+              const auto restored = system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(restored.active);
+              ASSERT_EQ(restored.active->generation, idleAuthority->candidateTarget.generation)
+                  << "STOP_RECOVERY_GUI_PROMOTION";
+              EXPECT_EQ(restored.active->identity, idleAuthority->candidateTarget.identity);
+              EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system));
+
+              const auto guiAfterPromotion =
+                  WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(system);
+              if (guiAfterPromotion)
+              {
+                EXPECT_FALSE(guiAfterPromotion->active);
+                EXPECT_FALSE(guiAfterPromotion->ready);
+                EXPECT_FALSE(guiAfterPromotion->consumerUse);
+              }
+              const auto* const idleRuntime =
+                  WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+              ASSERT_NE(idleRuntime, nullptr);
+              ASSERT_TRUE(idleRuntime->OutputEnvironment());
+              const auto idleEnvironment = system.GetVideoColorPolicyAuthority().GetPublished();
+              ASSERT_TRUE(idleEnvironment && idleEnvironment->hasOutputEnvironment);
+              EXPECT_EQ(idleRuntime->OutputEnvironment()->Identity(), idleEnvironment->outputEnvironment.Identity());
+              EXPECT_FALSE(idleRuntime->IsVideoFrameExpected());
+              EXPECT_FALSE(idleRuntime->PresentedVideoSourceIdentity());
+              const auto activeOutput = transitionService.Observer().Coordinator().GetActive();
+              ASSERT_TRUE(activeOutput && activeOutput->targetUse);
+              EXPECT_EQ(activeOutput->contracts.participants, OutputParticipantComposition::GUI_ONLY);
+              EXPECT_EQ(activeOutput->targetUse->targetGeneration, restored.active->generation);
+              EXPECT_EQ(activeOutput->targetUse->targetIdentity, restored.active->identity);
+              for (unsigned int pass = 0; pass < 48; ++pass)
+              {
+                if (!system.GetPresentationTargetAuthority().Snapshot().retiring &&
+                    !WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system))
+                  break;
+                CompleteTimeline(state);
+                state.presentFenceStatus = VK_SUCCESS;
+                descriptionHarness->executor->Drain();
+                WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
+                static_cast<void>(WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system));
+              }
+              EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().retiring);
+              const auto presentsAfterGuiPromotion = state.presents;
+
+              for (unsigned int pass = 0; pass < 48; ++pass)
+              {
+                if (!WaylandVulkanOutputRealizationTestAccess::
+                         RetainedPredecessorRuntime(system))
+                  break;
+
+                CompleteTimeline(state);
+                state.presentFenceStatus = VK_SUCCESS;
+                descriptionHarness->executor->Drain();
+
+                system.ProgressRuntimeStateBeforeRender();
+                if (system.BeginRender())
+                  ASSERT_TRUE(system.EndRender());
+
+                WaylandVulkanOutputRealizationTestAccess::
+                    ProgressPresentationTargetRetirement(system);
+
+                static_cast<void>(
+                    WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system));
+              }
+
+              EXPECT_EQ(state.presents, presentsAfterGuiPromotion);
+              EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().retiring);
+              EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system), nullptr);
+
+              const auto finalGui =
+                  WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(system);
+              if (finalGui)
+              {
+                EXPECT_FALSE(finalGui->active);
+                EXPECT_FALSE(finalGui->ready);
+                EXPECT_FALSE(finalGui->consumerUse);
+                EXPECT_TRUE(std::none_of(
+                    finalGui->retiring.begin(), finalGui->retiring.end(),
+                    [&](const auto& record)
+                    { return record.candidate.resource == previousGuiResource; }));
+              }
+              EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
+              EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral());
+              return;
+            }
             const auto progress =
                 WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
             const auto targetsAfterProgress = system.GetPresentationTargetAuthority().Snapshot();
@@ -28724,6 +29084,26 @@ TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentPresent
       });
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentStopRestoresGui)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
+              .qualifyDiscardedPqSameDrawableEnvironmentRecovery = true,
+              .qualifyStopDuringDiscardedEnvironmentRecovery = true},
+      });
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqRetirementReceiptSurvivesExactRetry)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
@@ -30379,6 +30759,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "firstPresentation.qualifyFreshPqAfterEnvironmentRetirement");
   expectDisabled(defaults.firstPresentation.qualifyFreshPqPresentationAfterEnvironmentRetirement,
                  "firstPresentation.qualifyFreshPqPresentationAfterEnvironmentRetirement");
+  expectDisabled(defaults.firstPresentation.qualifyStopDuringDiscardedEnvironmentRecovery,
+                 "firstPresentation.qualifyStopDuringDiscardedEnvironmentRecovery");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback,
                  "firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometryAttachmentCancelledWhileQueued,

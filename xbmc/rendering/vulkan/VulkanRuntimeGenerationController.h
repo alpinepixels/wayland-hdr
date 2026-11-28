@@ -497,6 +497,12 @@ public:
   //! Owner-sequence observation of an admitted compositor-native display mutation.
   //! No new activation may start while that mutation is being reconciled.
   [[nodiscard]] virtual bool NativeDisplayMutationInProgress() const noexcept { return false; }
+  //! Terminal video withdrawal is independent of the published colour environment.
+  [[nodiscard]] virtual bool IsTerminalVideoActivationWithdrawal(
+      KODI::VIDEO::OutputTransitionCorrelation) noexcept
+  {
+    return false;
+  }
   //! The native Wayland owner must re-probe this exact PREPARING candidate
   //! at irreversible commit. The earlier SDR PRESENTED receipt may establish
   //! surface/output association, but can never authorize successor frames.
@@ -1276,6 +1282,11 @@ public:
   //! Owner-sequence observation only; native admission cannot take precedence
   //! over an already sealed/committing or unpresented activation.
   [[nodiscard]] bool HasPresentationTransitionInFlight() const noexcept;
+  //! A preserved-predecessor video activation or independent retirement still owns its ticket.
+  //! Logical mailbox cancellation is not a physical retirement receipt.
+  [[nodiscard]] bool HasUnreleasedPqVideoActivation() const noexcept;
+  //! A terminal withdrawal needs owner progression even without a frame callback.
+  [[nodiscard]] bool NeedsTerminalVideoActivationProgress() noexcept;
   [[nodiscard]] bool CanBeginRender(uint64_t currentGeneration) const noexcept
   {
     return m_state.CanBeginRender(currentGeneration);

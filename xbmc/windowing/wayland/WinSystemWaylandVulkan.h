@@ -173,6 +173,8 @@ public:
   }
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
   InitialVideoPlaybackReadiness GetInitialVideoPlaybackReadiness() const override;
+  [[nodiscard]] bool IsTerminalVideoOutputDetachReady(
+      const CRenderManager& renderManager) noexcept override;
   void DetachVideoRenderManager(CRenderManager& renderManager) override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimePresentationEligibility
@@ -261,6 +263,8 @@ public:
   ObservePresentationTargets() const override;
   void ProgressRuntimeStateBeforeRender() noexcept override;
   [[nodiscard]] bool NativeDisplayMutationInProgress() const noexcept override;
+  [[nodiscard]] bool IsTerminalVideoActivationWithdrawal(
+      KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;
   void OnOutputPreparationReady() noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanNativeRuntimeBuilderResult BuildCandidate(
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,

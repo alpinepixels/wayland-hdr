@@ -1394,6 +1394,19 @@ CWinSystemWayland::AdoptPresentedNativeGuiReplacement(
              : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
 }
 
+KODI::VIDEO::GuiCompositeParticipantStatus
+CWinSystemWayland::WithdrawPresentedNativeGuiPredecessor(
+    const KODI::VIDEO::GuiCompositeResourceIdentity& predecessor,
+    const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget,
+    const KODI::VIDEO::PresentationTargetUseCorrelation& successorTarget,
+    bool publish)
+{
+  return m_colorManager
+             ? m_colorManager->WithdrawPresentedNativeGuiPredecessor(
+                   predecessor, predecessorTarget, successorTarget, publish)
+             : KODI::VIDEO::GuiCompositeParticipantStatus::CLOSED;
+}
+
 KODI::VIDEO::GuiCompositeParticipantStatus CWinSystemWayland::BeginGuiConsumerUse(
     const KODI::VIDEO::GuiCompositeResourceIdentity& resource,
     const KODI::VIDEO::PresentationTargetUseCorrelation& target)

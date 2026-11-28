@@ -2754,6 +2754,11 @@ bool CWinSystemWaylandVulkan::BeginRender()
   CRenderSystemVulkan::SetGuiAdmissionDeferred(false);
   beginRenderSpan.SetResult(0);
 
+  // A quiescent physical predecessor cannot grant a base render pass merely
+  // to qualify its GUI-only successor. Admit preparation on the owner instead.
+  if (m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::REALIZING)
+    AdmitStagedRuntimeOutputCandidate();
+
   // A completed candidate may be waiting for its correlation even
   // though the bootstrap render gate has now closed. Reconcile
   // preparation without granting another render opportunity.
@@ -3004,6 +3009,15 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
     // These predicates authorize owner progression only. The controller,
     // exact presentation authority and one-shot permit continue to govern
     // execution admission and native submission.
+    // An outstanding terminal video withdrawal may be same-drawable and still
+    // ACTIVE until its cancellation is admitted. Its retirement does not need
+    // a compositor frame callback or a new video picture.
+    if (m_runtimeController->NeedsTerminalVideoActivationProgress())
+    {
+      ProgressRuntimeStateBeforeRender();
+      static_cast<void>(m_runtimeController->Progress());
+      return false;
+    }
     const bool replacementPending =
         admittedDrawableSuperseded || activeTargetSuperseded ||
         m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::QUIESCING ||
@@ -3028,6 +3042,8 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
       const auto pendingBeforeKey = firstPresentationKey(pendingBefore);
       ProgressRuntimeStateBeforeRender();
       const auto progress = m_runtimeController->Progress();
+      if (m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::REALIZING)
+        AdmitStagedRuntimeOutputCandidate();
       const auto staged = m_pendingArmedCandidateOwnerWake;
       const auto first = m_runtimeController->PendingFirstPresentationAuthority();
       const auto afterTargets = GetPresentationTargetAuthority().Snapshot();
@@ -12767,6 +12783,13 @@ bool CWinSystemWaylandVulkan::ConsumeFinalShutdownAuthorities() noexcept
   return true;
 }
 
+bool CWinSystemWaylandVulkan::IsTerminalVideoActivationWithdrawal(
+    KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept
+{
+  return CheckRuntimeOwnerThread() && m_renderManager &&
+         m_renderManager->IsTerminalVideoActivationWithdrawal(correlation);
+}
+
 std::optional<VulkanNativeRuntimeSnapshot> CWinSystemWaylandVulkan::AcquireSnapshot() noexcept
 {
   const auto snapshot = GetNativeSurfaceSnapshotForRuntime();
@@ -16014,6 +16037,7 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
   std::optional<GuiCompositeParticipantCandidate> nativeGuiSuccessor;
   std::optional<GuiCompositeResourceIdentity> nativeGuiPredecessor;
   std::optional<PresentationTargetUseCorrelation> nativeGuiPredecessorTarget;
+  bool nativeGuiWithdrawal{false};
 
   if (hdr && videoGuiActivation && predecessor && targets.active &&
       targets.active->identity.output.surfaceEncoding ==
@@ -16072,6 +16096,51 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
     if (qualified != GuiCompositeParticipantStatus::QUALIFIED)
       return reject("NATIVE_GUI_REPLACEMENT_QUALIFICATION_FAILED");
   }
+  else if (sdr && guiOnlyActivation && predecessor && targets.active &&
+           targets.active->identity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+           targets.active->identity.surface == targetIdentity.surface &&
+           pending->contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT)
+  {
+    // SDR_DIRECT is composed by its native runtime without a separately
+    // prepared GUI participant. An exact presented replacement must still
+    // retire the predecessor's independent GUI resource authority.
+    const auto beforeGui = GetGuiCompositeParticipantSnapshot();
+    const GuiCompositeResourceIdentity predecessorResource{
+        predecessor->Generation(), predecessor->OwnerInstanceIdentity()};
+
+    if (beforeGui && beforeGui->active)
+    {
+      nativeGuiPredecessor = predecessorResource;
+      nativeGuiPredecessorTarget = PresentationTargetUseCorrelation{
+          targets.active->generation, targets.active->identity};
+
+      const auto qualified = WithdrawPresentedNativeGuiPredecessor(
+          *nativeGuiPredecessor, *nativeGuiPredecessorTarget,
+          PresentationTargetUseCorrelation{targetGeneration, targetIdentity}, false);
+
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-NATIVE-GUI-WITHDRAWAL phase=QUALIFY status={} "
+          "predecessor={} activeOwner={} predecessorPta={} successorPta={} "
+          "preparing={} ready={} requalifying={} consumerUse={}",
+          static_cast<int>(qualified),
+          predecessorResource.ownerInstanceIdentity.value,
+          beforeGui->active->resource.ownerInstanceIdentity.value,
+          targets.active->generation.value, targetGeneration.value,
+          beforeGui->preparing.has_value(), beforeGui->ready.has_value(),
+          beforeGui->requalifying.has_value(), beforeGui->consumerUse.has_value());
+
+      if (qualified != GuiCompositeParticipantStatus::QUALIFIED)
+        return reject("NATIVE_GUI_WITHDRAWAL_QUALIFICATION_FAILED");
+
+      nativeGuiWithdrawal = true;
+    }
+    else if (beforeGui && beforeGui->ready &&
+             beforeGui->ready->resource == predecessorResource)
+    {
+      return reject("NATIVE_GUI_WITHDRAWAL_PREDECESSOR_STILL_READY");
+    }
+  }
 
   struct CommitContext
   {
@@ -16127,6 +16196,28 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
       // that physical promotion can be rolled back.
       CLog::Log(LOGFATAL,
                 "VULKAN-NATIVE-GUI-HANDOVER ownership publication failed after "
+                "physical promotion; requesting fail-closed shutdown");
+      m_runtimeController->RequestShutdown();
+    }
+  }
+  else if (nativeGuiWithdrawal)
+  {
+    const auto committed = WithdrawPresentedNativeGuiPredecessor(
+        *nativeGuiPredecessor, *nativeGuiPredecessorTarget,
+        PresentationTargetUseCorrelation{targetGeneration, targetIdentity}, true);
+
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-NATIVE-GUI-WITHDRAWAL phase=COMMIT status={} "
+        "predecessor={} predecessorPta={} successorPta={}",
+        static_cast<int>(committed),
+        nativeGuiPredecessor->ownerInstanceIdentity.value,
+        nativeGuiPredecessorTarget->targetGeneration.value, targetGeneration.value);
+
+    if (committed != GuiCompositeParticipantStatus::COMMITTED)
+    {
+      CLog::Log(LOGFATAL,
+                "VULKAN-NATIVE-GUI-WITHDRAWAL ownership publication failed after "
                 "physical promotion; requesting fail-closed shutdown");
       m_runtimeController->RequestShutdown();
     }
@@ -19441,6 +19532,19 @@ bool CWinSystemWaylandVulkan::RequestSystemNeutralOutputPolicy(
   if (!CheckRuntimeOwnerThread() || m_runtimeController)
     return false;
   return m_outputPolicyAuthority.RequestSystemNeutral(encoding, outputPrimaries).Succeeded();
+}
+
+bool CWinSystemWaylandVulkan::IsTerminalVideoOutputDetachReady(
+    const CRenderManager& renderManager) noexcept
+{
+  // UnInit can be called from a non-owner after posting its owner request.
+  // Only the owner may inspect the controller or revoke the borrowed participant.
+  if (m_runtimeOwnerThread == std::thread::id{})
+    return true; // No runtime owner has been initialized.
+  if (m_runtimeOwnerThread != std::this_thread::get_id())
+    return false;
+  return m_renderManager != &renderManager || !m_runtimeController ||
+         !m_runtimeController->HasUnreleasedPqVideoActivation();
 }
 
 void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderManager)
