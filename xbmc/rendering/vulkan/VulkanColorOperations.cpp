@@ -24,6 +24,7 @@ KODI::VIDEO::QualifiedColorOperationSet VulkanAdmittedColorOperations(
   if (facts.hdr10Plus == Hdr10PlusCapability::PROCESS)
     operations.Add(Kind::HDR10_PLUS_TO_PQ);
   operations.Add(Kind::HLG_TO_PQ);
+  operations.Add(Kind::HLG_TO_SDR);
   operations.Add(Kind::SDR_TO_PQ_REFERENCE_WHITE);
   if (facts.dolbyVision != DolbyVisionProcessingCapability::NONE)
     operations.Add(Kind::DOLBY_VISION_RESHAPE_TO_PQ);
@@ -65,14 +66,15 @@ KODI::VIDEO::RendererColorCapabilities DescribeVulkanGraphColorCapabilities(
       graph.SupportsSoftwareImport(), graph.SupportsHardwareImport(),
       graph.SupportsFieldAwareExecution());
   capabilities.renderTargetMode = graph.RenderTargetMode();
-  // HLG-to-PQ needs the imported linear-composition execution that PQ output
-  // processing uses. HLG-to-SDR is not an operation of this executor yet.
+  // Both HLG conversion routes use imported linear-composition execution.
+  // SDR conversion uses the shared libplacebo tone-map and output containment
+  // contract; PQ conversion uses the qualified HDR output route.
   capabilities.hlg =
       (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
        capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
               capabilities.renderTargetMode ==
                   KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT
-          ? KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ
+          ? KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR
           : KODI::VIDEO::HlgProcessingCapability::NONE;
   capabilities.pqToneMapping =
       (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
@@ -103,14 +105,16 @@ VulkanColorOperationAdmission AdmitVulkanColorOperation(
   using namespace KODI::VIDEO;
   const auto operation = LIBPLACEBO::ClassifyQualifiedColorOperation(request);
   const bool admitted = operation && VulkanAdmittedColorOperations(facts).Contains(*operation);
-  // Only HLG-to-PQ proves its qualified safe fallback (a Dolby Vision HLG-compatible base) through
-  // the shared contract; every other fallback stays unauthorised on this executor.
+  // HLG conversion proves its qualified safe fallback (a Dolby Vision HLG-compatible base)
+  // through the shared contract. Other fallback operations remain unauthorised.
   const bool qualifiedFallback =
       request.disposition == PolicyDisposition::SAFE_FALLBACK &&
       request.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
       request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING;
   if (qualifiedFallback &&
-      !(admitted && operation->kind == QualifiedColorOperationKind::HLG_TO_PQ))
+      !(admitted &&
+        (operation->kind == QualifiedColorOperationKind::HLG_TO_PQ ||
+         operation->kind == QualifiedColorOperationKind::HLG_TO_SDR)))
     return VulkanColorOperationAdmission::FALLBACK_NOT_AUTHORIZED;
   return admitted ? VulkanColorOperationAdmission::ADMITTED
                   : VulkanColorOperationAdmission::NOT_ADMITTED;

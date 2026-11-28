@@ -168,10 +168,12 @@ TEST(TestVulkanColorOperations, CatalogueLookupMatchesTheReplacedArms)
                                << " dv=" << static_cast<int>(dv)
                                << " hdr10Plus=" << static_cast<int>(hdr10Plus);
                       };
-                      // HDR10 tone mapped to SDR was added after the arms were replaced; it is
-                      // compared against its own contract in DeclaredSetAdmitsSdrToneMap.
+                      // HDR10 and HLG SDR conversion were added after the arms were replaced.
+                      // Their admission is checked against the current operation contracts.
                       const auto operation = ClassifyQualifiedColorOperation(request);
-                      if (operation && operation->kind == Kind::HDR10_TO_SDR)
+                      if (operation &&
+                          (operation->kind == Kind::HDR10_TO_SDR ||
+                           operation->kind == Kind::HLG_TO_SDR))
                         continue;
                       // The catalogue never admits what the arms refused.
                       if (catalogue)
@@ -194,6 +196,9 @@ TEST(TestVulkanColorOperations, DeclaredSetAdmitsSdrToneMapAndPeakDetectionOnlyT
   EXPECT_TRUE(operations.Contains({Kind::HDR10_TO_PQ, false}));
   EXPECT_TRUE(operations.Contains({Kind::HDR10_PLUS_TO_PQ, false}));
   EXPECT_TRUE(operations.Contains({Kind::HLG_TO_PQ, false}));
+  EXPECT_TRUE(operations.Contains({Kind::HLG_TO_SDR, false}));
+  EXPECT_FALSE(operations.Contains({Kind::HLG_TO_SDR, true}))
+      << "HLG SDR conversion does not authorize temporal peak detection";
   EXPECT_TRUE(operations.Contains({Kind::SDR_TO_PQ_REFERENCE_WHITE, false}));
   EXPECT_TRUE(operations.Contains({Kind::DOLBY_VISION_RESHAPE_TO_PQ, false}));
   EXPECT_TRUE(operations.Contains({Kind::DOLBY_VISION_FEL_TO_PQ, false}));
@@ -203,7 +208,7 @@ TEST(TestVulkanColorOperations, DeclaredSetAdmitsSdrToneMapAndPeakDetectionOnlyT
   EXPECT_FALSE(operations.Contains({Kind::HDR10_TO_PQ, true}))
       << "HDR10 display adaptation runs under pre-PQ containment, without peak detection";
   for (const auto kind : {Kind::HDR10_COMPATIBLE_BASE_TO_SDR, Kind::HDR10_PLUS_TO_SDR,
-                          Kind::HLG_TO_SDR, Kind::DOLBY_VISION_RESHAPE_TO_SDR,
+                          Kind::DOLBY_VISION_RESHAPE_TO_SDR,
                           Kind::DOLBY_VISION_FEL_TO_SDR, Kind::SDR_PROCESSED})
     EXPECT_FALSE(operations.ContainsKind(kind)) << static_cast<int>(kind);
 
@@ -234,4 +239,36 @@ TEST(TestVulkanColorOperations, CapabilitiesDeriveFromTheDeclaredSet)
   ApplyVulkanColorOperationCapabilities(capabilities, {true, DolbyVisionProcessingCapability::NONE,
                                                        Hdr10PlusCapability::NONE, false});
   EXPECT_FALSE(capabilities.peakDetection);
+}
+
+
+TEST(TestVulkanColorOperations, HlgToSdrAdmissionUsesSharedContract)
+{
+  auto request = BaseRequest();
+  request.source.classification = VideoSourceClassification::HLG;
+  SetOutput(request, false);
+  request.processing.toneMap = ToneMapMode::HLG_TO_SDR;
+  request.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  request.processing.colorMap.toneMapMethod = VideoToneMapMethod::BT2390;
+  request.processing.colorMap.toneMapParameter = 1.0;
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::DISABLED;
+
+  const VulkanColorOperationFacts facts{
+      true, DolbyVisionProcessingCapability::RESIDUAL_FEL,
+      Hdr10PlusCapability::PROCESS, true};
+
+  const auto operation = ClassifyQualifiedColorOperation(request);
+  ASSERT_TRUE(operation.has_value());
+  EXPECT_EQ(operation->kind, Kind::HLG_TO_SDR);
+  EXPECT_EQ(AdmitVulkanColorOperation(request, facts),
+            VulkanColorOperationAdmission::ADMITTED);
+
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::ENABLED;
+  EXPECT_NE(AdmitVulkanColorOperation(request, facts),
+            VulkanColorOperationAdmission::ADMITTED);
+
+  request.processing.colorMap.peakDetection = VideoPeakDetectionMode::DISABLED;
+  SetOutput(request, true);
+  EXPECT_NE(AdmitVulkanColorOperation(request, facts),
+            VulkanColorOperationAdmission::ADMITTED);
 }

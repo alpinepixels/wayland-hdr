@@ -29,7 +29,7 @@ struct VulkanColorOperationFacts
 /*!
  * \brief The catalogue operations the Vulkan executor admits: the single owner of what it runs.
  *
- * The PQ operations, and HDR10 tone mapped to SDR. The SDR tone map's output is contained to
+ * The PQ operations, and HDR10 and HLG tone mapped to SDR. The SDR tone map's output is contained to
  * [0, SDR white] by the producer's OUTPUT-stage containment, which holds for every curve and with
  * peak detection, so peak detection is admitted there when the GPU runs it. HDR10 display
  * adaptation to PQ runs under the graph's own HDR10 signal containment, without peak detection.
@@ -55,7 +55,7 @@ void ApplyVulkanColorOperationCapabilities(KODI::VIDEO::RendererColorCapabilitie
 enum class VulkanColorOperationAdmission
 {
   ADMITTED,
-  //! A qualified safe fallback the executor does not authorise (only HLG-to-PQ has one).
+  //! A qualified safe fallback the executor does not authorise (HLG conversion supports one).
   FALLBACK_NOT_AUTHORIZED,
   //! Not a catalogue operation, or a catalogue operation this executor does not run.
   NOT_ADMITTED,
