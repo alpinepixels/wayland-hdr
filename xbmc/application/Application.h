@@ -259,6 +259,8 @@ protected:
   std::optional<std::chrono::steady_clock::time_point> m_fullscreenGuiProcessDeadline;
   uint64_t m_fullscreenGuiWorkGeneration{0};
   uint64_t m_guiWorkAtPassStart{0};
+  // Owner-local cursor for execution hints, independent of the all-work wait snapshot.
+  uint64_t m_lastOwnerExecutionNotification{0};
   //! GUI frame time of the last executed GUI render; see the same-frame-time skip in FrameMove.
   std::optional<unsigned int> m_lastGuiRenderedFrameTime;
   bool m_skipGuiRender = false;
@@ -279,6 +281,7 @@ private:
   void StartDeferredStartupVideoPlaybackIfReady();
   void ProcessImmediateOwnerWork();
   void ServiceApplicationMaintenance();
+  void DispatchOwnerExecutionWork();
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
   GetApplicationMaintenanceDeadline() const;
   void WaitForNonRenderingWork(std::chrono::steady_clock::time_point passStart,

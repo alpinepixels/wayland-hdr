@@ -2206,10 +2206,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       return wakeResult;
     };
 
-    // Arm the accepted dependency before releasing owner guards. A successful
-    // continuation below arms its exact downstream dependency itself.
-    if (!idleAwaitingOutput)
-      winSystem->ArmOwnerExecutionCompletion();
+    // Accepted execution is armed at the owner boundary before entering this wait.
+    // The compatibility continuation still arms an exact downstream dependency itself.
     auto observedGeneration = wakeGeneration;
     auto wakeResult = waitForWork(observedGeneration, waitDeadline, remainingMs, deferReplenishment);
     auto& work = appWakePort->WorkAvailable();
@@ -2286,6 +2284,11 @@ void CApplication::RenderLoopPassRender(uint64_t pass)
   const auto result = RenderFrame();
   if (m_bStop)
     return;
+  // Nested and render-only loops retain their previous admission scope. They do
+  // not run the general owner execution dispatcher.
+  if (m_pMsgHandling && !result.idleAwaitingOutput &&
+      (result.frameCallbackPending || result.idlePresentPass))
+    CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
   WaitForRenderOpportunity(result,
                            KODI::UTILS::CurrentFlightApplicationIteration(), pass, nullptr,
                            nullptr);
@@ -3634,7 +3637,14 @@ int CApplication::Run()
     RenderPassOpportunity pass;
     if (renderGUI && !m_bStop)
     {
+      // Service accepted execution before asking for fresh rendering permission.
+      // Input, messages, maintenance and player FrameMove have already run. A
+      // callback gate, active GUI or competing notification must not hide execution
+      // hints. Backend authority still validates the exact runtime and token.
+      DispatchOwnerExecutionWork();
       pass = RenderFrame();
+      if (!m_bStop && appWakePort)
+        CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
 
       const auto* const budgetWinSystem =
           collectPassBudget ? CServiceBroker::GetWinSystem() : nullptr;
@@ -4662,6 +4672,28 @@ void CApplication::ProcessImmediateOwnerWork()
     ApplicationProcessTrace operation(ProcessOperation::SKIN_PENDING_RELOAD);
     GetComponent<CApplicationSkinHandling>()->ProcessPendingSkinReload();
   }
+}
+
+void CApplication::DispatchOwnerExecutionWork()
+{
+  if (m_bStop || !m_pMsgHandling)
+    return;
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem)
+    return;
+
+  // A reason is only a scheduling hint. The existing backend progression
+  // reconciles accepted work and revalidates its exact dependency; its bool
+  // indicates downstream wait eligibility, not whether work was reconciled.
+  // Preserve the ordinary pass for publication, selection, lifecycle and other
+  // work regardless of the result. No wait budget is granted by this dispatch.
+  auto& work = m_pMsgHandling->WorkAvailable();
+  work.DispatchExactReasonSince(
+      ApplicationWakeReason::GPU_COMPLETION, m_lastOwnerExecutionNotification,
+      [&] {
+        if (!m_bStop && !work.IsClosed())
+          static_cast<void>(winSystem->ProgressOwnerExecutionCompletion());
+      });
 }
 
 std::optional<std::chrono::steady_clock::time_point> CApplication::GetApplicationMaintenanceDeadline() const

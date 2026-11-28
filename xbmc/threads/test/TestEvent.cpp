@@ -1410,3 +1410,63 @@ TEST(TestApplicationScriptWork, ExactCompletionPublishesOnceUntilReconciled)
 {
   CTestScriptInvocationManagerAccess::QualifyExactCompletion();
 }
+
+
+TEST(TestApplicationWakeSignal, ExactExecutionDispatchRetainsCompetingWork)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  uint64_t observed{};
+  unsigned calls{};
+  const auto dispatch = [&] { ++calls; };
+  signal.Notify(Reason::UNSPECIFIED);
+  signal.Notify(Reason::APP_INPUT);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, dispatch));
+  EXPECT_EQ(observed, 0u);
+  signal.Notify(Reason::GPU_COMPLETION, 42);
+  const auto exact = signal.Snapshot();
+  signal.Notify(Reason::PRESENTATION_FEEDBACK);
+  signal.Notify(Reason::UNSPECIFIED);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, dispatch));
+  EXPECT_EQ(observed, exact);
+  EXPECT_EQ(calls, 1u);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, dispatch));
+  EXPECT_GT(signal.SnapshotFor(~CApplicationWakeSignal::ReasonBit(Reason::GPU_COMPLETION)),
+            observed);
+  EXPECT_EQ(calls, 1u);
+  signal.Close();
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, dispatch));
+  EXPECT_TRUE(signal.ObserveExactReason(Reason::GPU_COMPLETION).closed);
+}
+
+TEST(TestApplicationWakeSignal, ExactExecutionDispatchDoesNotConsumeLaterNotification)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  uint64_t observed{};
+  unsigned calls{};
+  signal.Notify(Reason::GPU_COMPLETION, 42);
+  const auto first = signal.Snapshot();
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, [&] {
+    ++calls;
+    EXPECT_EQ(observed, first);
+    EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed,
+                                                 [&] { ++calls; }));
+    signal.Notify(Reason::GPU_COMPLETION, 43);
+    signal.Notify(Reason::MESSAGE);
+  }));
+  EXPECT_EQ(observed, first);
+  EXPECT_EQ(calls, 1u);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed,
+                                             [&] { ++calls; }));
+  EXPECT_EQ(observed, first + 1);
+  EXPECT_EQ(calls, 2u);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed,
+                                              [&] { ++calls; }));
+  signal.Notify(Reason::GPU_COMPLETION, 44);
+  signal.Close();
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed,
+                                              [&] { ++calls; }));
+  EXPECT_EQ(observed, first + 1);
+  EXPECT_EQ(calls, 2u);
+}

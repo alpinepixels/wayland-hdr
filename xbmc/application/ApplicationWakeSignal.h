@@ -95,6 +95,39 @@ public:
     return LatestGenerationLocked(reasons);
   }
 
+  struct ExactReasonObservation
+  {
+    Generation generation{};
+    bool closed{};
+  };
+
+  //! Observe a notification domain without the unknown-work fallback used by waits.
+  //! Closure is sampled under the same mutex. Neither the observation nor its
+  //! generation establishes that an underlying resource has completed.
+  [[nodiscard]] ExactReasonObservation ObserveExactReason(ApplicationWakeReason reason) const
+  {
+    std::lock_guard lock(m_mutex);
+    const auto index = static_cast<std::size_t>(reason);
+    return {index < REASON_COUNT ? m_reasonGenerations[index] : Generation{}, m_closed};
+  }
+
+  //! Dispatch a newly observed hint once, without holding the notification mutex.
+  //! Only the domain owner can reconcile actual work. Record the captured generation
+  //! before invoking it, so reentrant servicing cannot consume the same hint and a
+  //! notification published during reconciliation remains visible.
+  template<typename Dispatch>
+  bool DispatchExactReasonSince(ApplicationWakeReason reason,
+                                Generation& lastObserved,
+                                Dispatch&& dispatch) const
+  {
+    const auto observation = ObserveExactReason(reason);
+    if (observation.closed || observation.generation <= lastObserved)
+      return false;
+    lastObserved = observation.generation;
+    dispatch();
+    return true;
+  }
+
   void Notify(ApplicationWakeReason reason = ApplicationWakeReason::UNSPECIFIED,
               std::uint64_t relatedIdentity = 0)
   {

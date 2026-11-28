@@ -229,10 +229,12 @@ public:
   //! last presentation wait classification. No admission or presentation authority is granted.
   virtual void ArmOwnerExecutionCompletion() noexcept {}
 
-  //! Owner-side, nonblocking reconciliation after a completion notification. True only
-  //! when the backend proves and arms a distinct downstream execution dependency;
-  //! false requires ordinary progression (including when publication became ready).
-  //! Does not grant new source admission or presentation authority.
+  //! Owner-side, nonblocking reconciliation of accepted execution after a notification.
+  //! May be dispatched before a new render attempt, independently of the wait class.
+  //! True only when the backend proves and arms a distinct downstream dependency;
+  //! false does not mean no work occurred. The compatibility wait may use true to
+  //! continue its existing bounded wait. Ordinary selection, publication, presentation
+  //! and lifecycle remain independently authoritative.
   [[nodiscard]] virtual bool ProgressOwnerExecutionCompletion() noexcept { return false; }
 
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
