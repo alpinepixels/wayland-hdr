@@ -1859,28 +1859,37 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           windowManager.HasStableVideoOsd();
       const bool guiEligible = KODI::APPLICATION::EarlyVideoSelectionGuiEligible(
           guiActive, visibleModal, processInfoActive, stableProcessInfo);
-      const bool eligible = (ownerObservation || ownerMaintenanceDeadline) && guiEligible &&
+      const bool baseEligible = (ownerObservation || ownerMaintenanceDeadline) && guiEligible &&
           skin && skin->ID() == "skin.estuary" &&
           m_lastProcessedActiveWindow == WINDOW_FULLSCREEN_VIDEO &&
           windowManager.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
           !windowManager.HasUnrenderedGuiChanges() && !osdActive &&
           appPlayer->IsPlayingVideo() && !appPlayer->IsPausedPlayback() && !appPlayer->IsInMenu() &&
-          !appPlayer->GetSubtitleVisible() && !m_pInertialScrollingHandler->IsScrolling() &&
+          !m_pInertialScrollingHandler->IsScrolling() &&
           !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0 &&
           !(eventServer && eventServer->Running() && eventServer->HasPendingInput());
-      const auto now = std::chrono::steady_clock::now();
-      // The owner may have intentionally skipped traversal, not failed to
-      // observe it. Revalidate that exact non-sliding maintenance deadline
-      // after FrameMove and rendering, including GUI work raised during this
-      // pass. Nested render loops never supply this owner-pass deadline.
+      // Reject invalid deferred witnesses before inspecting player publication state.
       if (ownerMaintenanceDeadline &&
-          (!eligible || ownerObservation ||
+          (!baseEligible || ownerObservation ||
            ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
            m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
-           !GetComponent<CApplicationPowerHandling>()->GetRenderGUI() ||
-           !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
-               ownerMaintenanceDeadline, now, CanMaintainFullscreenGui(*appPlayer),
-               m_fullscreenGuiWorkGeneration, appWakePort->WorkAvailable().SnapshotGuiWork())))
+           !GetComponent<CApplicationPowerHandling>()->GetRenderGUI()))
+        return;
+
+      // A deferred traversal and subtitle-enabled playback share the same
+      // current maintenance qualification. Observe it once after rendering;
+      // never carry an earlier qualification across rendering or a wait.
+      const bool eligible = baseEligible &&
+          ((!ownerMaintenanceDeadline && !appPlayer->GetSubtitleVisible()) ||
+           CanMaintainFullscreenGui(*appPlayer));
+      const auto now = std::chrono::steady_clock::now();
+      // Revalidate the exact non-sliding deadline and GUI work generation
+      // after the current publication observation.
+      if (ownerMaintenanceDeadline &&
+          (!eligible || !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+                            ownerMaintenanceDeadline, now, eligible,
+                            m_fullscreenGuiWorkGeneration,
+                            appWakePort->WorkAvailable().SnapshotGuiWork())))
         return;
 
       if (pass.postPresentationCallback)
@@ -3060,7 +3069,7 @@ bool CApplication::CanMaintainFullscreenGui(CApplicationPlayer& appPlayer)
       !appPlayer.IsPlayingVideo() || appPlayer.IsPausedPlayback() ||
       appPlayer.GetPlaySpeed() != 1.0f || !appPlayer.IsRenderingVideoLayer() ||
       appPlayer.IsCaching() || appPlayer.IsInMenu() ||
-      appPlayer.GetSeekHandler().InProgress() || appPlayer.GetSubtitleVisible() ||
+      appPlayer.GetSeekHandler().InProgress() ||
       m_pInertialScrollingHandler->IsScrolling() || m_WaitingExternalCalls != 0 ||
       CGUIDialogKaiToast::HasPendingNotifications() ||
       !windowManager.CanDeferFullscreenVideoProcessing(
@@ -3068,7 +3077,14 @@ bool CApplication::CanMaintainFullscreenGui(CApplicationPlayer& appPlayer)
     return false;
 
   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
-  return skin && skin->ID() == "skin.estuary";
+  if (!skin || skin->ID() != "skin.estuary")
+    return false;
+
+  // DriveRenderLoop prepares the current subtitle content even when GUI
+  // traversal is deferred. Enabled subtitles may share maintenance only
+  // while the native player's exact GUI publication remains reusable.
+  return !appPlayer.GetSubtitleVisible() ||
+         appPlayer.CanSkipPlayerGuiPassForRetainedVideo();
 }
 
 void CApplication::FrameMove(bool processEvents, bool processGUI)
