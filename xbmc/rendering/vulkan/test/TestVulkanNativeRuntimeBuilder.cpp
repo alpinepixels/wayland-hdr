@@ -599,7 +599,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   // Model the actual runtime-selected source, not just a synthetic coordinator input.
   ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, frameA.videoFrame));
   ASSERT_EQ(bundle.PresentedVideoSourceIdentity(), std::optional{sourceA});
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait({}));
   ASSERT_EQ(coordinator->Advance(frameA), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto compositionA = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(compositionA);
 
   // Prepare B before submitting SDR output A. On the fixture's single timeline,
   // B's GUI completion must precede A's output command if B is to be ready
@@ -619,7 +622,15 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_EQ(bundle.PresentedVideoSourceIdentity(), std::optional{sourceB});
   ASSERT_GE(state.completedValue, compositionACompletion);
   state.autoComplete = false; // Keep subsequent SDR output A genuinely pending.
-  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(coordinator->CanReconcileAcceptedSdrVideo(bundle.Generation() + 1));
+  auto foreignCompletion = *compositionA;
+  ++foreignCompletion.presentationGeneration;
+  const auto beforeA = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(foreignCompletion));
+  EXPECT_EQ(state.lastTimelineSignalValue, beforeA);
+  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionA),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionA));
   ASSERT_TRUE(coordinator->HasPendingSdrOutputFlight());
   ASSERT_EQ(bundle.CompositionGraph()->Executor().State(), VulkanCompositionFrameStatus::SUCCESS);
   ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
@@ -641,9 +652,23 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_LT(earliestCompletion->timelineValue,
             bundle.CompositionGraph()->Executor().PendingCompletionValue());
 
+  // The pending token cannot authorize progress before actual completion, and a later
+  // token cannot bypass A's earlier outstanding marker.
+  const auto compositionB = bundle.CompositionGraph()->Executor().PendingCompletionToken();
+  ASSERT_TRUE(compositionB);
+  const auto beforeWait = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*earliestCompletion));
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionB));
+  EXPECT_EQ(state.lastTimelineSignalValue, beforeWait);
+  EXPECT_EQ(bundle.OutputGraph()->Executor().OutputLeaseHandle(), outputA);
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+
   // Output A must retain its own exact source despite B now being coordinator current.
   state.completedValue = outputACompletion;
-  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*earliestCompletion),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*earliestCompletion));
+  EXPECT_EQ(state.lastTimelineSignalValue, beforeWait);
   ASSERT_FALSE(coordinator->HasPendingSdrOutputFlight());
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Current().has_value());
   EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->videoSourceIdentity,
@@ -660,7 +685,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(bundle.OutputGraph()->Targets().HasFreeTarget())
       << "Output B requires an independent target while A is held";
   CompleteTimeline(state);
-  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionB),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_TRUE(coordinator->HasPendingSdrOutputFlight());
   ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
   const uint64_t outputBCompletion = state.lastTimelineSignalValue;
@@ -669,8 +695,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(outputBHandle.IsValid());
   EXPECT_NE(outputBHandle, publishedA);
 
+  const auto outputB = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(outputB);
   state.completedValue = outputBCompletion;
-  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*outputB),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*outputB));
+  EXPECT_EQ(state.lastTimelineSignalValue, outputBCompletion);
   EXPECT_TRUE(coordinator->HasPendingSdrOutputFlight());
   EXPECT_TRUE(bundle.OutputGraph()->Executor().HasCompletedResult());
   EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->videoSourceIdentity,
@@ -696,7 +727,50 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(bundle.PresentedVideoSourceIdentity(), std::optional{sourceB});
   EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->view.handle, outputBHandle);
   EXPECT_FALSE(bundle.OutputGraph()->Executor().HasCompletedResult());
+  EXPECT_FALSE(bundle.ObservePendingSdrFrameCompletion());
+  EXPECT_EQ(state.presents, 0U);
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrContinuationRejectsQuiescingRuntime)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  const VideoPictureIdentity source{15, 202, 15};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 22, 0));
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, input.videoFrame));
+  state.autoComplete = false;
+  ASSERT_EQ(coordinator->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto pending = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(pending);
+  ASSERT_TRUE(coordinator->CanReconcileAcceptedSdrVideo(bundle.Generation()));
+  CompleteTimeline(state);
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  const auto before = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*pending));
+  EXPECT_EQ(state.lastTimelineSignalValue, before);
+  EXPECT_EQ(state.presents, 0U);
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_EQ(state.presents, 0U);
   result.bundle.reset();
   g_videoGraphAttachState = nullptr;
 }
@@ -840,6 +914,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest, SdrFrameCompletionObservationTracksIssued
   EXPECT_EQ(bundle.ObservePendingSdrFrameCompletion(), composition);
 
   state.completedValue = composition->timelineValue;
+  // Exact completion is not sufficient for the source-bearing continuation route.
+  const auto before = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*composition));
+  EXPECT_EQ(state.lastTimelineSignalValue, before);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
   ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
   ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
   const auto output = bundle.ObservePendingSdrFrameCompletion();

@@ -466,6 +466,13 @@ public:
   //! Owner-local scheduling observation of an accepted SDR composition/output operation.
   //! It never advances either executor or transfers ownership.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingSdrFrameCompletion() const noexcept;
+  //! Reconcile one already accepted ordinary SDR video transaction after exact GPU completion.
+  //! Owner thread only; callers must separately qualify the active controller and application
+  //! work/deadline authority. No new source selection, graph admission or native presentation.
+  //! A returned coordinator state is not permission to skip the next application pass.
+  [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
+  ReconcileCompletedSdrVideoForOwnerWait(const VulkanCompletionToken& completion,
+                                        uint64_t diagnosticOpportunityIdentity = 0) noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
   [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept

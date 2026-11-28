@@ -1550,6 +1550,35 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Reconcile(
   return result;
 }
 
+bool VulkanRuntimeFrameCoordinator::CanReconcileAcceptedSdrVideo(
+    uint64_t runtimeGeneration) const noexcept
+{
+  if (!runtimeGeneration || !m_video || !m_composition || !m_output || m_pendingVideo ||
+      m_pendingCompositionTarget || m_retainedGuiOnlySdr || m_heldFirstCandidateSdr ||
+      m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
+      m_firstCandidateSdrCancellationRequested || m_pendingPqSubmitted ||
+      m_pendingGuiOnlyPqSubmitted || m_pendingSdrSubmitted)
+    return false;
+
+  const auto sourceBearingSdr = [runtimeGeneration](const VulkanRuntimeFrameInput& input)
+  {
+    return input.videoExpected && IsVideoCompositionMode(input.compositionMode) &&
+           input.videoFrame && input.videoFrame->IsValid() &&
+           input.videoFrame->runtimeGeneration == runtimeGeneration &&
+           input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  };
+
+  // An earlier output flight and the current composition can own different inputs.
+  // Qualify both independently; never retarget the earlier flight to CURRENT.
+  if (m_sdrOutputFlight &&
+      (!sourceBearingSdr(m_sdrOutputFlight->input) ||
+       m_sdrOutputFlight->videoSource != std::optional{m_sdrOutputFlight->input.videoFrame->source}))
+    return false;
+  if (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
+    return sourceBearingSdr(m_input);
+  return m_state == VulkanRuntimeFrameCoordinatorStatus::COMPLETE && m_sdrOutputFlight.has_value();
+}
+
 bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlySdr() const noexcept
 {
   return m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING &&
