@@ -1285,6 +1285,13 @@ public:
   //! A preserved-predecessor video activation or independent retirement still owns its ticket.
   //! Logical mailbox cancellation is not a physical retirement receipt.
   [[nodiscard]] bool HasUnreleasedPqVideoActivation() const noexcept;
+  //! Owner-sequence retirement observation. Physical authority can release
+  //! a predecessor before its independent resource retirement completes.
+  [[nodiscard]] bool HasRetainedPredecessorAwaitingRetirement() const noexcept
+  {
+    return m_retainedPredecessor &&
+           !m_host.RuntimeRequiredByPresentationAuthority(*m_retainedPredecessor);
+  }
   //! A terminal withdrawal needs owner progression even without a frame callback.
   [[nodiscard]] bool NeedsTerminalVideoActivationProgress() noexcept;
   [[nodiscard]] bool CanBeginRender(uint64_t currentGeneration) const noexcept

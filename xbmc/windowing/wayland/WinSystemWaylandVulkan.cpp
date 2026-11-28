@@ -2988,6 +2988,11 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
 
   if (!ready && runtimeOwnerThread && m_runtimeController)
   {
+    // A compositor draw hint gates rendering, not retirement. Preserve the
+    // ordinary target-before-runtime retirement order used by BeginRender().
+    if (targets.retiring)
+      ProgressPresentationTargetRetirement();
+
     // AdmittedGeneration() is the controller's admitted drawable generation,
     // not the runtime bundle generation or the PTA target generation.
     // Initial drawable supersession has no ACTIVE physical target after
@@ -3024,7 +3029,12 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
         m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::REALIZING ||
         m_runtimeController->LatestRequestedGeneration() >
             m_runtimeController->AdmittedGeneration() || m_pendingArmedCandidateOwnerWake;
-    if (replacementPending)
+    // The physical target can become terminal before its retained runtime
+    // finishes resource retirement. Continue ordinary controller progression
+    // while either exact retirement obligation remains.
+    const bool retirementPending =
+        targets.retiring || m_runtimeController->HasRetainedPredecessorAwaitingRetirement();
+    if (replacementPending || retirementPending)
     {
       const auto stateBefore = m_runtimeController->CurrentState();
       const auto admittedBefore = m_runtimeController->AdmittedGeneration();

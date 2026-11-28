@@ -13017,44 +13017,45 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(activeOutput->contracts.participants, OutputParticipantComposition::GUI_ONLY);
               EXPECT_EQ(activeOutput->targetUse->targetGeneration, restored.active->generation);
               EXPECT_EQ(activeOutput->targetUse->targetIdentity, restored.active->identity);
-              for (unsigned int pass = 0; pass < 48; ++pass)
+
+              // Retirement belongs to the surviving application owner. Neither
+              // another video picture nor a compositor frame callback may be
+              // required to complete the superseded runtime's lifetime.
+              const auto presentsAfterGuiPromotion = state.presents;
+              WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+                  system, [](uint64_t& completedGeneration) {
+                    completedGeneration = 0;
+                    return false;
+                  });
+
+              for (unsigned int pass = 0; pass < 96; ++pass)
               {
                 if (!system.GetPresentationTargetAuthority().Snapshot().retiring &&
                     !WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system))
                   break;
-                CompleteTimeline(state);
-                state.presentFenceStatus = VK_SUCCESS;
-                descriptionHarness->executor->Drain();
-                WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
-                static_cast<void>(WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system));
-              }
-              EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().retiring);
-              const auto presentsAfterGuiPromotion = state.presents;
 
-              for (unsigned int pass = 0; pass < 48; ++pass)
-              {
-                if (!WaylandVulkanOutputRealizationTestAccess::
-                         RetainedPredecessorRuntime(system))
-                  break;
-
+                // Supply only the native completion evidence. Progress
+                // ownership through production owner entry points, without
+                // directly invoking either retirement implementation.
                 CompleteTimeline(state);
                 state.presentFenceStatus = VK_SUCCESS;
                 descriptionHarness->executor->Drain();
 
                 system.ProgressRuntimeStateBeforeRender();
-                if (system.BeginRender())
-                  ASSERT_TRUE(system.EndRender());
-
-                WaylandVulkanOutputRealizationTestAccess::
-                    ProgressPresentationTargetRetirement(system);
-
-                static_cast<void>(
-                    WaylandVulkanOutputRealizationTestAccess::ReapRetainedPredecessor(system));
+                static_cast<void>(system.PrepareRenderFrame());
               }
 
+              WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+                  system, [](uint64_t& completedGeneration) {
+                    completedGeneration = 203;
+                    return true;
+                  });
+
               EXPECT_EQ(state.presents, presentsAfterGuiPromotion);
-              EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().retiring);
-              EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system), nullptr);
+              EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().retiring)
+                  << "STOP_RECOVERY_OWNER_TARGET_RETIREMENT";
+              EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system), nullptr)
+                  << "STOP_RECOVERY_OWNER_RUNTIME_RETIREMENT";
 
               const auto finalGui =
                   WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(system);
