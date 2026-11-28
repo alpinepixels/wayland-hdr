@@ -27,7 +27,6 @@ namespace
 // A6.6_R1C_STREAM_PROCESS_DIAG
 // Diagnostic-only boundary logs are capped independently so one busy boundary
 // cannot consume the budget needed to inspect another boundary.
-constexpr std::uint64_t A66_PROCESS_DIAG_CARRIER_LIMIT = 100;
 std::atomic<std::uint64_t> g_a66ProcessDiagResampleIn{0};
 std::atomic<std::uint64_t> g_a66ProcessDiagResampleOut{0};
 std::atomic<std::uint64_t> g_a66ProcessDiagAtempoOut{0};
@@ -41,8 +40,6 @@ void LogA66ProcessBoundary(const char* boundary,
 
   const std::uint64_t carrier =
       carrierOrdinal.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (carrier > A66_PROCESS_DIAG_CARRIER_LIMIT)
-    return;
 
   CLog::Log(
       LOGDEBUG,

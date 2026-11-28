@@ -8,6 +8,9 @@
 
 #pragma once
 
+#include "AudioDiagnostics.h"
+#include <source_location>
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -256,8 +259,30 @@ public:
   double pcmPresentationStartPtsMs = 0.0;
   double pcmPresentationEndPtsMs = 0.0;
 
-  void ClearPcmPresentationInterval()
+  void ClearPcmPresentationInterval(
+      const std::source_location& location =
+          std::source_location::current())
   {
+    if (HasExactPcmPresentationInterval())
+    {
+      LogAudioForensic(
+          "PCMTRACE clear file={} line={} function={} "
+          "buffer={} state={} stream={} generation={} "
+          "firstOrdinal={} lastOrdinal={} "
+          "startMs={:.6f} endMs={:.6f}",
+          location.file_name(),
+          location.line(),
+          location.function_name(),
+          static_cast<const void*>(this),
+          static_cast<unsigned int>(pcmPresentationIntervalState),
+          pcmPresentationStreamId,
+          pcmPresentationGeneration,
+          pcmPresentationFirstSourceOrdinal,
+          pcmPresentationLastSourceOrdinal,
+          pcmPresentationStartPtsMs,
+          pcmPresentationEndPtsMs);
+    }
+
     pcmPresentationIntervalState = 0;
 
     pcmPresentationAuthority.reset();
@@ -455,9 +480,11 @@ public:
     audioPresentationSourceComplete = false;
   }
 
-  void ClearAudioSubmissionProvenance()
+  void ClearAudioSubmissionProvenance(
+      const std::source_location& location =
+          std::source_location::current())
   {
-    ClearPcmPresentationInterval();
+    ClearPcmPresentationInterval(location);
     ClearAudioTransportSubmissionIdentity();
   }
 

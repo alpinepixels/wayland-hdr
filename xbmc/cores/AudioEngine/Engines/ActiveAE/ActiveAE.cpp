@@ -55,7 +55,6 @@ std::atomic<std::uint64_t> g_a66FrontierProjectionDiagCallOrdinal{0};
 
 // A6.6_R1C_SYNC_BOUNDARY_DIAG
 // Diagnostic-only call association. These counters have no production semantic role.
-constexpr std::uint64_t A66_SYNC_DIAG_CALL_LIMIT = 80;
 std::atomic<std::uint64_t> g_a66SyncDiagCallOrdinal{0};
 constexpr std::uint64_t AUDIO_SYNC_CORRECTION_DIAG_LIMIT = 512;
 std::atomic<std::uint64_t> g_audioSyncCorrectionDiagCount{0};
@@ -5178,7 +5177,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
           ? g_a66SyncDiagCallOrdinal.fetch_add(1, std::memory_order_relaxed) + 1
           : 0;
   const bool syncDiagEnabled =
-      forensicTraceEnabled && syncDiagCall <= A66_SYNC_DIAG_CALL_LIMIT;
+      forensicTraceEnabled;
   g_a66SyncDiagLastCallOrdinal = syncDiagCall;
   g_a66SyncDiagLastCallEnabled = syncDiagEnabled;
 

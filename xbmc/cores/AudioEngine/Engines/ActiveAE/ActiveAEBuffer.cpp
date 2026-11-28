@@ -26,7 +26,6 @@ namespace
 {
 // A6.6_R1C_STREAM_PROCESS_DIAG
 // Failure diagnostics are bounded independently from the stream-boundary logs.
-constexpr std::uint64_t A66_PROCESS_DIAG_FAILURE_LIMIT = 100;
 std::atomic<std::uint64_t> g_a66ProcessDiagIngestFail{0};
 std::atomic<std::uint64_t> g_a66ProcessDiagAppendFail{0};
 
@@ -48,10 +47,11 @@ void LogA66ProcessIngestFailure(
     std::uint64_t actualFirstSourceOrdinal,
     double ptsDeltaMs)
 {
+  if (!IsAudioForensicTraceEnabled())
+    return;
+
   const std::uint64_t carrier =
       g_a66ProcessDiagIngestFail.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (carrier > A66_PROCESS_DIAG_FAILURE_LIMIT)
-    return;
 
   CLog::Log(
       LOGDEBUG,
@@ -74,10 +74,11 @@ void LogA66ProcessAppendFailure(const char* stage,
                                 unsigned int realisedRate,
                                 const CSampleBuffer& output)
 {
+  if (!IsAudioForensicTraceEnabled())
+    return;
+
   const std::uint64_t carrier =
       g_a66ProcessDiagAppendFail.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (carrier > A66_PROCESS_DIAG_FAILURE_LIMIT)
-    return;
 
   CLog::Log(
       LOGDEBUG,
@@ -850,6 +851,22 @@ bool CActiveAEBufferPoolAtempo::ProcessBuffers()
                 outputPhysicalScale,
                 kPcmPresentationTimestampQuantizationToleranceMs))
         {
+          LogAudioForensic(
+              "PCMTRACE atempo-ingest-rejected "
+              "inputExact={} inputState={} stream={} "
+              "generation={} firstOrdinal={} lastOrdinal={} "
+              "startMs={:.6f} endMs={:.6f} "
+              "physicalDurationMs={:.6f} scale={:.9f}",
+              in->HasExactPcmPresentationInterval(),
+              static_cast<unsigned int>(in->pcmPresentationIntervalState),
+              in->pcmPresentationStreamId,
+              in->pcmPresentationGeneration,
+              in->pcmPresentationFirstSourceOrdinal,
+              in->pcmPresentationLastSourceOrdinal,
+              in->pcmPresentationStartPtsMs,
+              in->pcmPresentationEndPtsMs,
+              inputPhysicalDurationMs,
+              outputPhysicalScale);
           m_procSample->ClearAudioSubmissionProvenance();
         }
       }
