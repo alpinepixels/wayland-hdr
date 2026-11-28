@@ -3769,12 +3769,6 @@ bool VulkanRuntimeGenerationController::ProgressStagedSuccessorRetirement() noex
 
   m_executionAuthority->ClearCandidate(staged.executionRecord,
                                        "STAGED_SUCCESSOR_RETIREMENT_BEGAN");
-  if (staged.executionRecord && staged.executionRecord->OutstandingLeases() != 0)
-  {
-    ReportStagedSuccessorRetirement(staged, "EXECUTION_LEASES");
-    return false;
-  }
-
   auto& candidate = *staged.candidate;
   if (candidate.State() != VulkanRuntimeState::QUIESCING &&
       candidate.State() != VulkanRuntimeState::QUIESCENT && !candidate.BeginQuiesce())
@@ -3784,6 +3778,14 @@ bool VulkanRuntimeGenerationController::ProgressStagedSuccessorRetirement() noex
   }
   if (candidate.State() == VulkanRuntimeState::QUIESCING)
     static_cast<void>(candidate.ProgressQuiesce());
+  // Accepted work may retain an execution lease until owner-side reconciliation.
+  // Progress the revoked candidate before testing the lifetime barrier. No host
+  // resource retirement or runtime destruction may cross that barrier.
+  if (staged.executionRecord && staged.executionRecord->OutstandingLeases() != 0)
+  {
+    ReportStagedSuccessorRetirement(staged, "EXECUTION_LEASES");
+    return false;
+  }
   if (!candidate.IsLocallyQuiescent())
   {
     const auto ownership = candidate.ObserveOutstandingOwnership();

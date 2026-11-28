@@ -1894,6 +1894,87 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
+       RevokedHeldVideoCandidateDrainsAcceptedWorkWhileExecutionLeaseHeld)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  auto* const candidate = StageHeldPqVideoCandidate();
+  ASSERT_NE(candidate, nullptr);
+  ASSERT_NE(candidate, predecessor);
+  const auto candidateStateBeforeRevoke = candidate->State();
+  ASSERT_EQ(candidateStateBeforeRevoke, VulkanRuntimeState::PREPARING);
+  const auto candidateOwner = candidate->OwnerInstanceIdentity();
+  const auto candidateLifetime =
+      TEST::VulkanRuntimeGenerationControllerTestAccess::StagedCandidate(controller);
+  auto& candidateState = *host.states.back();
+
+  // Candidate construction defines GUI content but does not itself submit a GUI command. Create
+  // the exact unpresented lease this test is about, with fake Vulkan callbacks bound to this
+  // candidate rather than the still-active predecessor.
+  {
+    TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{candidateState};
+    ASSERT_TRUE(AcceptGuiFrame(*candidate));
+    candidateState.completedValue =
+        std::max(candidateState.completedValue, candidateState.lastTimelineSignalValue);
+    ASSERT_EQ(candidate->GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+  }
+  ASSERT_GT(candidateState.lastTimelineSignalValue, 0u);
+  ASSERT_TRUE(candidate->GuiGraph()->Targets().HasOutstandingOwnership());
+  ASSERT_EQ(controller.StagedPreparationObservation()->armState,
+            VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+
+  const auto executionAuthority =
+      TEST::VulkanRuntimeGenerationControllerTestAccess::ExecutionAuthority(controller);
+  ASSERT_TRUE(executionAuthority);
+  auto externalLease = executionAuthority->AcquireCandidate();
+  ASSERT_TRUE(externalLease);
+  ASSERT_EQ(externalLease.Runtime(), candidate);
+
+  auto replacement = host.recipe;
+  replacement.outputEnvironment = TEST::OutputEnvironment(1, 2, 250.0F);
+  host.recipe = replacement;
+  ASSERT_TRUE(controller.SetRecipe(replacement));
+  ASSERT_EQ(candidate->State(), VulkanRuntimeState::QUIESCING);
+  ASSERT_TRUE(TEST::VulkanRuntimeGenerationControllerTestAccess::
+                  UnpresentedCandidateRetirementAuthorized(*candidate));
+
+  EXPECT_FALSE(executionAuthority->AcquireCandidate());
+  ASSERT_TRUE(candidate->GuiGraph()->Targets().HasOutstandingOwnership());
+  host.descriptionOwnerExecutor->nextEnqueueResult.reset();
+
+  // Owner progression must drain candidate-local work even while an independently
+  // held execution lease prevents destruction of the runtime.
+  for (unsigned int pass = 0; pass < 2; ++pass)
+  {
+    TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{candidateState};
+    static_cast<void>(controller.Progress());
+  }
+  EXPECT_FALSE(candidate->GuiGraph()->HasOutstandingOwnership())
+      << "REVOKED_CANDIDATE_MUST_DRAIN_WITH_EXECUTION_LEASE";
+  EXPECT_FALSE(candidateLifetime.expired());
+  EXPECT_EQ(std::count(host.retired.begin(), host.retired.end(), candidate), 0);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->IsActive());
+
+  externalLease = {};
+  for (unsigned int pass = 0; pass < 4 && !candidateLifetime.expired(); ++pass)
+  {
+    TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{candidateState};
+    static_cast<void>(controller.Progress());
+  }
+
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->IsActive());
+  auto* const remainingCandidate = controller.StagedExecutionRuntime();
+  // Progress may immediately stage the replacement in storage reused by the retired bundle.
+  // Verify the original owner is gone by lifetime/identity, not by comparing a raw address.
+  EXPECT_TRUE(candidateLifetime.expired());
+  if (remainingCandidate)
+  {
+    EXPECT_NE(remainingCandidate->OwnerInstanceIdentity(), candidateOwner);
+  }
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
        RevokedHeldVideoCandidateWaitsForExactGuiGpuCompletion)
 {
   auto* const predecessor = controller.CurrentExecutionRuntime();
