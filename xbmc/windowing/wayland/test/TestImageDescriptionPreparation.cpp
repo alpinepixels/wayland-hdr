@@ -613,6 +613,17 @@ public:
     return true;
   }
 
+  static CWaylandActiveOutputTransactionCoordinator& Coordinator(
+      CColorManager& manager)
+  {
+    return *manager.m_activeOutputTransactionCoordinator;
+  }
+
+  static void RevokeMutationAuthority(CColorManager& manager)
+  {
+    manager.m_activationMutationTicketTracker->Revoke();
+  }
+
   static void TerminateForSurface(CColorManager& manager, PresentationSurfaceIdentity surface)
   {
     manager.UnsetSurfaceForIdentity(surface);
@@ -692,6 +703,125 @@ TEST(TestWaylandImageDescriptionPreparation,
   ASSERT_TRUE(CColorManagerTestAccess::Ticket(*manager, ticket));
   EXPECT_EQ(CColorManagerTestAccess::Ticket(*manager, ticket)->terminalOutcome,
             WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
+}
+
+TEST(TestWaylandImageDescriptionPreparation,
+     VulkanOwnedSupersededSdrDiscardedMutationSettlesWithoutLogicalPromotion)
+{
+  for (const bool revokeTicket : {false, true})
+  {
+    SCOPED_TRACE(revokeTicket ? "revoked ticket" : "superseded command");
+
+    CConnection connection;
+    auto manager = CColorManagerTestAccess::Create(connection);
+    auto& coordinator = CColorManagerTestAccess::Coordinator(*manager);
+
+    const auto desired = SdrQualification();
+    const auto command = SdrCommand(desired.authorization, 201, 61);
+    const WaylandSdrTransitionPredecessor predecessor{
+        WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt};
+
+    const auto discarded = SdrPresentationBinding(desired, 3001, 4001);
+    const auto ticket = CColorManagerTestAccess::InstallIssuedReservation(
+        *manager, command, desired, predecessor, discarded);
+    ASSERT_NE(ticket, 0U);
+
+    ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(discarded, false));
+    ASSERT_FALSE(coordinator.GetSdrTransitionPresentationBinding());
+
+    auto newer = command;
+    ++newer.mailboxGeneration;
+    ++newer.qualificationGeneration;
+    ++newer.authorization.identity.sequence;
+    ++newer.authorization.handle.generation;
+
+    ASSERT_EQ(coordinator.SubmitPendingOutputSuccessor(newer),
+              WaylandPendingOutputSuccessorStatus::ACCEPTED);
+
+    if (revokeTicket)
+      CColorManagerTestAccess::RevokeMutationAuthority(*manager);
+
+    const auto lease = coordinator.GetSdrTransitionLease();
+    ASSERT_TRUE(lease);
+
+    EXPECT_FALSE(coordinator.ValidateSdrTransitionLease(
+        *lease, lease->qualification))
+        << "obsolete logical authority must remain invalid";
+
+    ASSERT_TRUE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+    EXPECT_FALSE(manager->GetActiveOutputSnapshot());
+    EXPECT_FALSE(coordinator.GetSupersessionDivergence());
+
+    auto foreignDrawable = desired;
+    ++foreignDrawable.drawable.value;
+
+    EXPECT_FALSE(manager->IssueVulkanOwnedSdrUnset(
+        SdrPresentationBinding(foreignDrawable, 3002, 4002)))
+        << "settlement must not cross drawable authority";
+
+    const auto retry = SdrPresentationBinding(desired, 3003, 4003);
+
+    ASSERT_TRUE(manager->IssueVulkanOwnedSdrUnset(retry))
+        << "SUPERSEDED_SDR_SETTLEMENT_REBIND";
+
+    EXPECT_FALSE(coordinator.ValidateSdrTransitionLease(
+        *lease, lease->qualification));
+
+    ASSERT_TRUE(coordinator.GetSdrTransitionPresentationBinding());
+    EXPECT_EQ(*coordinator.GetSdrTransitionPresentationBinding(), retry);
+
+    const auto pendingTicket =
+        CColorManagerTestAccess::Ticket(*manager, ticket);
+    ASSERT_TRUE(pendingTicket);
+    EXPECT_EQ(pendingTicket->state,
+              WaylandActivationMutationTicketState::MUTATION_BEGUN);
+
+    // The old discarded witness cannot settle the newly bound mutation.
+    EXPECT_FALSE(manager->ReconcileVulkanOwnedSdrPresentation(discarded, true));
+    EXPECT_TRUE(manager->HasPendingVulkanOwnedSdrPresentation(
+        desired.surfaceIdentity));
+
+    // Nor may another frame replace the outstanding exact witness.
+    EXPECT_FALSE(manager->IssueVulkanOwnedSdrUnset(
+        SdrPresentationBinding(desired, 3004, 4004)));
+
+    ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(retry, true))
+        << "SUPERSEDED_SDR_PHYSICAL_SETTLEMENT";
+
+    EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+    EXPECT_FALSE(coordinator.GetSdrTransitionLease());
+    EXPECT_FALSE(coordinator.GetSdrTransitionPresentationBinding());
+    EXPECT_FALSE(manager->GetActiveOutputSnapshot());
+
+    const auto divergence = coordinator.GetSupersessionDivergence();
+    ASSERT_TRUE(divergence);
+    ASSERT_TRUE(divergence->physicalCompletion);
+    EXPECT_EQ(divergence->physicalCompletion->ticketId, ticket);
+    ASSERT_TRUE(divergence->transitionPredecessor);
+    EXPECT_EQ(divergence->transitionPredecessor->kind,
+              WaylandSdrTransitionPredecessorKind::ABSENT);
+
+    const auto successor = coordinator.GetConvergenceSuccessor();
+    ASSERT_TRUE(successor);
+    EXPECT_EQ(successor->command.mailboxGeneration, newer.mailboxGeneration);
+    EXPECT_EQ(successor->command.qualificationGeneration,
+              newer.qualificationGeneration);
+
+    const auto completed = CColorManagerTestAccess::Ticket(*manager, ticket);
+    ASSERT_TRUE(completed);
+    EXPECT_EQ(completed->state, WaylandActivationMutationTicketState::COMPLETE);
+    EXPECT_EQ(completed->terminalOutcome,
+              revokeTicket
+                  ? WaylandActivationMutationOutcome::PHYSICALLY_COMPLETED_NON_AUTHORITATIVE
+                  : WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
+
+    EXPECT_FALSE(manager->ReconcileVulkanOwnedSdrPresentation(retry, true));
+
+    GTEST_LOG_(INFO)
+        << "SUPERSEDED_SDR_SETTLEMENT_COMPLETE ticket=" << ticket
+        << " revoked=" << revokeTicket
+        << " successor=" << newer.mailboxGeneration;
+  }
 }
 
 TEST(TestWaylandImageDescriptionPreparation,

@@ -3689,7 +3689,23 @@ bool CColorManager::IssueVulkanOwnedSdrUnset(const WaylandSdrPresentationBinding
   }
   if (!m_activeOutputTransactionCoordinator->BindSdrTransitionPresentation(
           pending.lease, pending.lease.qualification, binding))
-    return false;
+  {
+    // Only an already-issued mutation may use the physical settlement
+    // path after command supersession. Never issue another unset or
+    // restore logical authority to its obsolete command.
+    if (!pending.unsetIssued || pending.unsetInProgress)
+      return false;
+
+    const auto ticket =
+        m_activationMutationTicketTracker->GetSnapshot(pending.ticketId);
+    if (!ticket ||
+        ticket->state != WaylandActivationMutationTicketState::MUTATION_BEGUN ||
+        ticket->operation != WaylandActivationMutationOperation::SDR_UNSET_TRANSITION ||
+        !m_activeOutputTransactionCoordinator->BindSupersededSdrSettlementPresentation(
+            pending.lease, pending.ticketId, binding))
+      return false;
+
+  }
 
   if (pending.unsetIssued)
   {

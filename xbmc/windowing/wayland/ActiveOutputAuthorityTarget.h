@@ -1066,6 +1066,41 @@ public:
     return true;
   }
 
+  // An issued mutation remains a physical obligation after its logical
+  // command is superseded. This binds only its settlement witness; it
+  // neither requalifies the old command nor admits a new native mutation.
+  // The caller must establish that the exact mutation ticket has begun.
+  [[nodiscard]] bool BindSupersededSdrSettlementPresentation(
+      const WaylandSdrTransitionLease& lease,
+      uint64_t ticketId,
+      const WaylandSdrPresentationBinding& binding)
+  {
+    if (!lease.IsValid() || ticketId == 0 || !binding.IsValid() ||
+        binding.surface != lease.qualification.desired.surfaceIdentity ||
+        binding.targetIdentity.drawable != lease.qualification.desired.drawable ||
+        binding.targetIdentity.output.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
+      return false;
+
+    std::scoped_lock lock(m_mutex);
+
+    if (m_closed || !m_sdrTransition || !m_sdrTransitionTicketId ||
+        *m_sdrTransitionTicketId != ticketId ||
+        !SameWaylandSdrTransitionQualification(m_sdrTransition->qualification,
+                                               lease.qualification) ||
+        !m_pendingOutputSuccessor ||
+        MatchesPendingOutputSuccessorLocked(lease.qualification.command) ||
+        !MatchesSdrTransitionPredecessorLocked(lease.qualification.predecessor) ||
+        m_supersessionDivergence || m_promotionLease || m_provisional ||
+        m_restorationObligation || HasUnresolvedRetirementLocked())
+      return false;
+
+    if (m_sdrPresentationBinding)
+      return *m_sdrPresentationBinding == binding;
+
+    m_sdrPresentationBinding = binding;
+    return true;
+  }
+
   [[nodiscard]] std::optional<WaylandSdrPresentationBinding>
   GetSdrTransitionPresentationBinding() const
   {
