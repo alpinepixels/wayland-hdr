@@ -2763,9 +2763,8 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
   // completion authority and its timeline semaphore cannot be destroyed during this wait.
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return IdlePresentProgressWait::UNAVAILABLE;
-  // Video production, GUI, composition and the PQ output pass all complete on the execution
-  // runtime's single foundation timeline, so progress there is the event that can publish the
-  // next output.
+  // Accepted runtime commands share the foundation timeline. A runtime-qualified command
+  // dependency can wake the owner regardless of GUI/video content or output encoding.
   auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
   auto* const foundation = runtime ? runtime->Foundation() : nullptr;
   const auto* const completion = foundation ? foundation->CompletionIfPresent() : nullptr;
@@ -2775,14 +2774,13 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
   const auto waitStart = observation ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
   const bool exactProgressEligible =
-      runtime->IsVideoFrameExpected() &&
       GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
       m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
       m_runtimeController->LatestRequestedGeneration() <= m_runtimeController->AdmittedGeneration() &&
       !m_runtimeController->ActivationPhase() && !m_runtimeController->IsFirstPresentationPending() &&
       !m_runtimeController->StagedExecutionRuntime() && !m_pqSurfaceActivation.HasTransition();
   const auto dependency = exactProgressEligible
-                              ? runtime->ObservePendingSdrFrameCompletionDependency()
+                              ? runtime->ObservePendingExecutionCompletion()
                               : std::nullopt;
   const auto exact = dependency ? std::optional{dependency->Token()} : std::nullopt;
   const bool exactWake = m_idleExactCompletionWake.ShouldWaitForExact(exact);
@@ -2790,7 +2788,7 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
   bool interrupted = false;
   if (exactWake)
   {
-    // The token comes from a PENDING executor after successful submission, never ReserveMarker.
+    // The token comes from an exact SUBMITTED_PENDING runtime command, never ReserveMarker.
     // Snapshot before polling/registering so completion during registration cannot be lost.
     const auto port = CServiceBroker::GetAppPort();
     if (!port)

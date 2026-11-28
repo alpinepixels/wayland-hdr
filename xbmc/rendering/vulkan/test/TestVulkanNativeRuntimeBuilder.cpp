@@ -3447,3 +3447,91 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   wrong.feedbackProvenanceIdentity = 0;
   EXPECT_FALSE(wrong.IsValid()) << "no presentation without independent feedback authority";
 }
+
+TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecution)
+{
+  for (const bool pq : {false, true})
+  {
+    SCOPED_TRACE(pq ? "PQ" : "SDR");
+    TEST::NativeGraphState state;
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+    auto result = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                     : TEST::BuildGuiOnlyRuntime(state);
+    ASSERT_TRUE(result.Succeeded());
+    auto& bundle = *result.bundle;
+    ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+    ASSERT_TRUE(bundle.Activate());
+    state.autoComplete = false;
+    ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+    const auto gui = bundle.ObservePendingExecutionCompletion();
+    ASSERT_TRUE(gui);
+    EXPECT_EQ(gui->Token().timelineValue, state.lastTimelineSignalValue);
+    EXPECT_EQ(bundle.GuiGraph()->Frame().State(), VulkanGuiFrameExecutorState::FRAME_PENDING);
+    CompleteTimeline(state);
+    ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+    EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
+
+    auto input = GuiOnlyFrameInput(bundle);
+    if (pq)
+    {
+      input.outputTransform = bundle.OutputTransform();
+      input.outputTransformGeneration = bundle.OutputTransformGeneration();
+      input.ordinaryGuiDemandTarget = bundle.WaylandTarget()->Target().Identity();
+    }
+    ASSERT_EQ(bundle.FrameCoordinator()->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    const auto pending = bundle.ObservePendingExecutionCompletion();
+    ASSERT_TRUE(pending);
+    EXPECT_GT(pending->Token().timelineValue, gui->Token().timelineValue);
+    EXPECT_EQ(state.presents, 0U);
+    // The common observation alone cannot progress execution or present a frame.
+    EXPECT_EQ(bundle.ObservePendingExecutionCompletion(), pending);
+    EXPECT_EQ(state.presents, 0U);
+    // Both GUI-only paths can submit output with a GPU-side dependency on composition.
+    // Complete only the earlier marker: CompleteTimeline would complete both stages.
+    const auto outputToken = pq ? bundle.PqOutputGraph()->Executor().CompletionToken()
+                                : bundle.OutputGraph()->Executor().CompletionToken();
+    ASSERT_TRUE(outputToken.IsValid());
+    ASSERT_EQ(pending->Token().timelineValue,
+              bundle.CompositionGraph()->Executor().PendingCompletionValue());
+    ASSERT_GT(outputToken.timelineValue, pending->Token().timelineValue);
+    ASSERT_EQ(outputToken.timelineValue, state.lastTimelineSignalValue);
+    ASSERT_LT(state.completedValue, pending->Token().timelineValue);
+    const auto submitted = state.submissions.size();
+    state.completedValue = pending->Token().timelineValue;
+    ASSERT_EQ(bundle.FrameCoordinator()->Reconcile(),
+              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    const auto output = bundle.ObservePendingExecutionCompletion();
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->Token(), outputToken);
+    EXPECT_EQ(state.submissions.size(), submitted);
+    EXPECT_FALSE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                    : bundle.OutputGraph()->Publication().Current().has_value());
+    EXPECT_EQ(state.presents, 0U);
+
+    state.completedValue = outputToken.timelineValue;
+    // Reconcile the accepted transaction, not the broad renderer entry point, which
+    // may admit new GUI work. This test owns admission through Advance above.
+    ASSERT_EQ(bundle.FrameCoordinator()->Reconcile(),
+              VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+    EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
+    EXPECT_EQ(state.submissions.size(), submitted);
+    EXPECT_EQ(state.presents, 0U);
+    if (pq)
+    {
+      const auto& publication = bundle.PqOutputGraph()->Publication().Current();
+      ASSERT_TRUE(publication);
+      EXPECT_EQ(publication->completion, outputToken);
+    }
+    else
+    {
+      const auto& publication = bundle.OutputGraph()->Publication().Current();
+      ASSERT_TRUE(publication);
+      EXPECT_EQ(publication->completion, outputToken);
+    }
+    EXPECT_EQ(bundle.FrameCoordinator()->Reconcile(),
+              VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+    EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
+    EXPECT_EQ(state.submissions.size(), submitted);
+    EXPECT_EQ(state.presents, 0U);
+  }
+}

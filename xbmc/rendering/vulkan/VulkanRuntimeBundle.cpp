@@ -669,18 +669,12 @@ std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObservePendingSdrFrame
 }
 
 std::optional<VulkanGpuCompletionDependency>
-VulkanRuntimeBundle::ObservePendingSdrFrameCompletionDependency() const noexcept
+VulkanRuntimeBundle::ObservePendingExecutionCompletion() const noexcept
 {
-  const auto token = ObservePendingSdrFrameCompletion();
-  if (!token)
+  const auto* foundation = Foundation();
+  if (!IsActive() || !m_nativeReady || !foundation)
     return std::nullopt;
-  const auto& composition = m_native.composition->Executor().CompletionDependency();
-  const auto& output = m_native.output->Executor().CompletionDependency();
-  if (composition.IsValid() && composition.Token() == *token)
-    return composition;
-  if (output.IsValid() && output.Token() == *token)
-    return output;
-  return std::nullopt;
+  return foundation->Commands().ObservePendingRuntimeCompletion(CommandOrigin());
 }
 
 std::optional<VulkanRuntimeFrameCoordinatorStatus>

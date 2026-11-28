@@ -466,8 +466,9 @@ public:
   //! Owner-local scheduling observation of an accepted SDR composition/output operation.
   //! It never advances either executor or transfers ownership.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingSdrFrameCompletion() const noexcept;
+  //! Observe accepted commands across the runtime's execution stages, independent of encoding.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency>
-  ObservePendingSdrFrameCompletionDependency() const noexcept;
+  ObservePendingExecutionCompletion() const noexcept;
   //! Reconcile one already accepted ordinary SDR video transaction after exact GPU completion.
   //! Owner thread only; callers must separately qualify the active controller and application
   //! work/deadline authority. No new source selection, graph admission or native presentation.

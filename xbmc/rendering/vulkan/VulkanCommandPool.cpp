@@ -833,6 +833,28 @@ VulkanRuntimeCommandObservation VulkanCommandPool::ObserveRuntime(
   return observation;
 }
 
+std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingRuntimeCompletion(
+    const VulkanCommandOrigin& origin) const noexcept
+{
+  if (!origin.IsValid() || !origin.runtimeLocalDependenciesQualified ||
+      origin.executionContext != m_identity || !m_completionAuthority)
+    return std::nullopt;
+
+  const Slot* earliest = nullptr;
+  for (const auto& slot : m_slots)
+  {
+    // SUBMITTED_PENDING is established only after accepted submission and marker issue.
+    // Unknown, foreign and evidence-unavailable commands retain their own obligations.
+    if (slot.state != VulkanCommandSlotState::SUBMITTED_PENDING || slot.origin != origin ||
+        !slot.completion.IsValid())
+      continue;
+    if (!earliest || slot.completion.timelineValue < earliest->completion.timelineValue)
+      earliest = &slot;
+  }
+  return earliest ? m_completionAuthority->AcceptedSubmissionDependency(earliest->completion)
+                  : std::nullopt;
+}
+
 VulkanCommandShutdownResolveStatus VulkanCommandPool::ResolveShutdownObligation(
     const VulkanCommandShutdownObligation& obligation, uint64_t timeoutNanoseconds) noexcept
 {
