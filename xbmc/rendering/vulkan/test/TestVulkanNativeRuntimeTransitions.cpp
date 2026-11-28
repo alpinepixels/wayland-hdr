@@ -323,6 +323,8 @@ struct FirstPresentationScenario
   bool qualifyFreshPqAfterEnvironmentRetirement{false};
   bool qualifyFreshPqPresentationAfterEnvironmentRetirement{false};
   bool qualifyStopDuringDiscardedEnvironmentRecovery{false};
+  bool qualifyPersistentHdrGuiAfterDiscardedRecovery{false};
+  bool qualifyRepeatedEnvironmentInvalidationDuringRetirement{false};
   bool qualifyDiscardedPqHostCancellationOwnerUnavailable{false};
   bool qualifyDiscardedPqOccupiedTargetRetainsPreparation{false};
   bool qualifyPqGeometrySuccessorWithoutPredecessorCallback{false};
@@ -12670,6 +12672,27 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_EQ(originalSnapshot->drawableGeneration,
                       successorFirstPresentation->candidateTarget.identity.drawable);
 
+            const bool restoreHdrGui =
+                scenario.firstPresentation.qualifyPersistentHdrGuiAfterDiscardedRecovery;
+
+            // Change the persistent GUI preference while the interrupted video
+            // activation still owns its sealed physical transaction. This is
+            // a preference update, not permission to replace that transaction.
+            if (restoreHdrGui)
+            {
+              const auto guiUpdate = applicationPolicy.SetGuiOutputMode(
+                  GuiOutputMode::HDR, system.GetHDRGuiOutputCapability());
+              ASSERT_EQ(applicationPolicy.GetGuiOutputMode(), GuiOutputMode::HDR);
+              ASSERT_TRUE(guiUpdate.request.IsValid());
+              ASSERT_EQ(guiUpdate.request.domain, RuntimeOutputDomain::HDR);
+              ASSERT_EQ(guiUpdate.request.participants, RuntimeOutputParticipants::VIDEO_GUI);
+              if (guiUpdate.changed)
+                system.OnRuntimeOutputRequestChanged(guiUpdate.request);
+
+              EXPECT_EQ(transitionService.Mailbox().ActivationDeferral(),
+                        successorFirstPresentation->reservation.correlation);
+            }
+
             auto changedDisplayQuery = displayQuery;
             changedDisplayQuery.peakLuminanceNits = 1200.0F;
             WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(
@@ -12687,6 +12710,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_EQ(latestSnapshot->drawableGeneration, originalSnapshot->drawableGeneration);
             ASSERT_EQ(latestSnapshot->outputEnvironmentIdentity,
                       published->outputEnvironment.Identity());
+            auto expectedRecoveryEnvironment = latestSnapshot->outputEnvironmentIdentity;
             const auto pendingBeforeProgress =
                 WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
             ASSERT_TRUE(pendingBeforeProgress);
@@ -12724,7 +12748,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto discarded = *successorFirstPresentation;
               const auto predecessor = *afterDiscardedGeometryFeedback.active;
               const auto guiMode = applicationPolicy.GetGuiOutputMode();
-              ASSERT_EQ(guiMode, GuiOutputMode::SDR);
+              ASSERT_EQ(guiMode,
+                        restoreHdrGui ? GuiOutputMode::HDR : GuiOutputMode::SDR);
               stop.store(true);
 
               // UnInit owns and deletes the bound renderer, even if its subsequent terminal
@@ -12814,12 +12839,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto idleRequest = applicationPolicy.CurrentRequest();
               ASSERT_TRUE(idleRequest && idleRequest->IsValid());
               ASSERT_EQ(idleRequest->participants, RuntimeOutputParticipants::GUI_ONLY);
-              ASSERT_EQ(idleRequest->domain, RuntimeOutputDomain::SDR);
+              ASSERT_EQ(idleRequest->domain,
+                        restoreHdrGui ? RuntimeOutputDomain::HDR : RuntimeOutputDomain::SDR)
+                  << "STOP_RECOVERY_PERSISTENT_GUI_DOMAIN";
 
               // Only the native callback boundary is simulated. The surviving application
               // owner must produce, submit and promote its own source-less GUI frame.
               constexpr uint64_t idleFeedbackId = 9843;
               auto associatedAuthority = std::make_shared<uint64_t>(0);
+              auto idleAttachmentAuthority =
+                  std::make_shared<std::optional<WaylandCandidateImageDescriptionIdentity>>();
               WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
                   system,
                   [](bool requestFeedback, bool) { return requestFeedback ? idleFeedbackId : uint64_t{0}; },
@@ -12830,7 +12859,44 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     return true;
                   },
                   [](uint64_t id, uint64_t authority) { return id != 0 && authority != 0; },
-                  {}, {});
+                  [&system, restoreHdrGui, idleAttachmentAuthority](const auto& identity) {
+                    const auto pending =
+                        WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
+                            system);
+                    const auto* runtime =
+                        WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+                    const bool exact =
+                        restoreHdrGui && pending && pending->IsValid() &&
+                        pending->runtimeOutputCandidateScope &&
+                        pending->runtimeOutputCandidateScope->request.participants ==
+                            RuntimeOutputParticipants::GUI_ONLY &&
+                        runtime && runtime->IsActive() &&
+                        !runtime->IsVideoFrameExpected() &&
+                        pending->candidateRuntime.owner == runtime->OwnerInstanceIdentity() &&
+                        pending->candidateRuntime.runtimeGeneration == runtime->Generation() &&
+                        runtime->CandidateImageDescription() &&
+                        runtime->CandidateImageDescription()->GetSnapshot().identity == identity &&
+                        (!*idleAttachmentAuthority || **idleAttachmentAuthority == identity);
+
+                    if (exact)
+                      *idleAttachmentAuthority = identity;
+
+                    GTEST_LOG_(INFO)
+                        << "STOP_RECOVERY_HDR_ATTACHMENT_SET exact=" << exact
+                        << " runtimeOwner=" << identity.runtimeCandidate.value
+                        << " runtimeGeneration=" << identity.runtimeGeneration;
+                    return exact;
+                  },
+                  [idleAttachmentAuthority](const auto& identity) {
+                    const bool exact =
+                        *idleAttachmentAuthority && **idleAttachmentAuthority == identity;
+                    if (exact)
+                      idleAttachmentAuthority->reset();
+
+                    GTEST_LOG_(INFO)
+                        << "STOP_RECOVERY_HDR_ATTACHMENT_CLEAR exact=" << exact;
+                    return exact;
+                  });
               std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> idleAuthority;
               for (unsigned int pass = 0; pass < 96 && state.presents == presentsBeforeProgress; ++pass)
               {
@@ -12866,10 +12932,52 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(idleAuthority->IsValid());
               ASSERT_TRUE(idleAuthority->runtimeOutputCandidateScope);
               EXPECT_EQ(idleAuthority->runtimeOutputCandidateScope->request, *idleRequest);
+              EXPECT_EQ(idleAuthority->candidateTarget.identity.output.surfaceEncoding,
+                        restoreHdrGui ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR)
+                  << "STOP_RECOVERY_PERSISTENT_GUI_TARGET_ENCODING";
               EXPECT_NE(idleAuthority->candidateTarget.generation, discarded.candidateTarget.generation);
               EXPECT_NE(idleAuthority->candidateTarget.generation, predecessor.generation);
               EXPECT_EQ(idleAuthority->candidateTarget.identity.drawable, originalSnapshot->drawableGeneration);
               EXPECT_NE(idleAuthority->feedbackProvenanceIdentity, discarded.feedbackProvenanceIdentity);
+              if (restoreHdrGui)
+              {
+                const auto* runtime =
+                    WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+                if (runtime)
+                {
+                  const auto* output = runtime->PqOutputGraph();
+                  const auto* presentation = runtime->PqPresentationGraph();
+                  const auto description = runtime->CandidateImageDescription();
+
+                  GTEST_LOG_(INFO)
+                      << "STOP_RECOVERY_HDR_READINESS"
+                      << " owner=" << runtime->OwnerInstanceIdentity().value
+                      << " generation=" << runtime->Generation()
+                      << " videoExpected=" << runtime->IsVideoFrameExpected()
+                      << " guiDefined="
+                      << (runtime->GuiGraph() &&
+                          runtime->GuiGraph()->Frame().HasDefinedContent())
+                      << " pqPublication="
+                      << (output && output->Publication().HasCurrent())
+                      << " pqExecutor="
+                      << (output ? static_cast<int>(output->Executor().State()) : -1)
+                      << " pqReady=" << (presentation && presentation->ReadyOutput())
+                      << " pqPending=" << (presentation && presentation->IsPending())
+                      << " pqCanPresent=" << (presentation && presentation->CanPresent())
+                      << " descriptionState="
+                      << (description ? static_cast<int>(description->GetSnapshot().state) : -1)
+                      << " attachmentState="
+                      << (description
+                              ? static_cast<int>(description->GetSnapshot().attachmentState)
+                              : -1)
+                      << " activationPhase="
+                      << static_cast<int>(
+                             WaylandVulkanOutputRealizationTestAccess::PqSurfaceActivation(system)
+                                 .Phase())
+                      << " associatedAuthority=" << *associatedAuthority
+                      << " presents=" << state.presents;
+                }
+              }
               ASSERT_EQ(state.presents, presentsBeforeProgress + 1) << "STOP_RECOVERY_GUI_SUBMISSION";
               ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system));
               ASSERT_EQ(*associatedAuthority, idleAuthority->feedbackProvenanceIdentity);
@@ -12896,6 +13004,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               // Exercise rejection and qualification on an independent participant
               // using the exact valid preparation observed from the production path.
               // None of these checks may mutate the live platform participant.
+              // Exercise the same exact withdrawal contract for SDR and PQ.
               {
                 GuiCompositeParticipant model;
                 const auto& active = *previousGui->active;
@@ -12999,7 +13108,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(system);
               if (guiAfterPromotion)
               {
-                EXPECT_FALSE(guiAfterPromotion->active);
+                EXPECT_FALSE(guiAfterPromotion->active)
+                    << "STOP_RECOVERY_NATIVE_GUI_PREDECESSOR_WITHDRAWAL";
                 EXPECT_FALSE(guiAfterPromotion->ready);
                 EXPECT_FALSE(guiAfterPromotion->consumerUse);
               }
@@ -13015,6 +13125,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto activeOutput = transitionService.Observer().Coordinator().GetActive();
               ASSERT_TRUE(activeOutput && activeOutput->targetUse);
               EXPECT_EQ(activeOutput->contracts.participants, OutputParticipantComposition::GUI_ONLY);
+              EXPECT_FALSE(activeOutput->contracts.videoRenderTargetRequired);
+              EXPECT_EQ(restored.active->identity.output.surfaceEncoding,
+                        restoreHdrGui ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR);
+              EXPECT_EQ(applicationPolicy.GetGuiOutputMode(), guiMode);
               EXPECT_EQ(activeOutput->targetUse->targetGeneration, restored.active->generation);
               EXPECT_EQ(activeOutput->targetUse->targetIdentity, restored.active->identity);
 
@@ -13061,7 +13175,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   WaylandVulkanOutputRealizationTestAccess::PlatformGuiCompositeParticipant(system);
               if (finalGui)
               {
-                EXPECT_FALSE(finalGui->active);
+                EXPECT_FALSE(finalGui->active)
+                    << "STOP_RECOVERY_NATIVE_GUI_NO_INDEPENDENT_PARTICIPANT";
                 EXPECT_FALSE(finalGui->ready);
                 EXPECT_FALSE(finalGui->consumerUse);
                 EXPECT_TRUE(std::none_of(
@@ -13087,6 +13202,82 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    "presentation must not report settled current against a newer environment";
             ASSERT_EQ(progress, VulkanRuntimeGenerationProgress::WAITING)
                 << "an exact recovery route must remain progressable, not unavailable";
+
+            if (scenario.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement)
+            {
+              // Enter the independent retirement transaction before changing
+              // the environment again. Do not fabricate its resource state
+              // or supply a replacement picture to make cancellation succeed.
+              for (unsigned int pass = 0;
+                   pass < 24 &&
+                       !WaylandVulkanOutputRealizationTestAccess::HasDiscardedGeometryRetirement(system);
+                   ++pass)
+              {
+                CompleteTimeline(state);
+                state.presentFenceStatus = VK_SUCCESS;
+                descriptionHarness->executor->Drain();
+                const auto result =
+                    WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+                ASSERT_EQ(result, VulkanRuntimeGenerationProgress::WAITING);
+                ASSERT_EQ(state.presents, presentsBeforeProgress);
+              }
+
+              ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasDiscardedGeometryRetirement(system))
+                  << "REPEATED_ENVIRONMENT_RETIREMENT_NOT_ENTERED";
+
+              const auto beforeSecondChange =
+                  system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(beforeSecondChange.active);
+              ASSERT_TRUE(beforeSecondChange.preparing);
+              ASSERT_EQ(beforeSecondChange.preparing->generation,
+                        successorFirstPresentation->candidateTarget.generation);
+
+              changedDisplayQuery.peakLuminanceNits = 1500.0F;
+              WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(
+                  system, changedDisplayQuery);
+              WaylandVulkanOutputRealizationTestAccess::RequestOutputEnvironmentRefresh(system);
+              WaylandVulkanOutputRealizationTestAccess::RefreshOutputEnvironmentForTesting(system);
+
+              const auto secondPublication = system.GetVideoColorPolicyAuthority().GetPublished();
+              ASSERT_TRUE(secondPublication && secondPublication->hasOutputEnvironment);
+              const auto secondEnvironment = secondPublication->outputEnvironment.Identity();
+
+              ASSERT_NE(secondEnvironment, originalEnvironment);
+              ASSERT_NE(secondEnvironment, expectedRecoveryEnvironment)
+                  << "REPEATED_ENVIRONMENT_DISTINCT_PUBLICATION";
+
+              expectedRecoveryEnvironment = secondEnvironment;
+
+              const auto secondSnapshot =
+                  WaylandVulkanOutputRealizationTestAccess::RuntimeControllerNativeSnapshot(system);
+              ASSERT_TRUE(secondSnapshot);
+              EXPECT_EQ(secondSnapshot->surfaceIdentity, originalSnapshot->surfaceIdentity);
+              EXPECT_EQ(secondSnapshot->drawableGeneration, originalSnapshot->drawableGeneration);
+              EXPECT_EQ(secondSnapshot->outputEnvironmentIdentity, secondEnvironment);
+
+              const auto afterSecondChange =
+                  system.GetPresentationTargetAuthority().Snapshot();
+              ASSERT_TRUE(afterSecondChange.active);
+              ASSERT_TRUE(afterSecondChange.preparing);
+              EXPECT_EQ(afterSecondChange.active->generation,
+                        beforeSecondChange.active->generation);
+              EXPECT_EQ(afterSecondChange.active->identity,
+                        beforeSecondChange.active->identity);
+              EXPECT_EQ(afterSecondChange.preparing->generation,
+                        beforeSecondChange.preparing->generation);
+              EXPECT_EQ(afterSecondChange.preparing->identity,
+                        beforeSecondChange.preparing->identity);
+              EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasDiscardedGeometryRetirement(system));
+              EXPECT_FALSE(candidateExecutionAuthority->AcquireExecutable());
+              EXPECT_EQ(state.presents, presentsBeforeProgress);
+
+              GTEST_LOG_(INFO)
+                  << "REPEATED_ENVIRONMENT_INVALIDATION latestDisplayGeneration="
+                  << secondEnvironment.displayGeneration
+                  << " latestSettingsGeneration=" << secondEnvironment.settingsGeneration
+                  << " obsoleteTarget="
+                  << successorFirstPresentation->candidateTarget.generation.value;
+            }
 
             // Terminality, not a WAITING status, is the recovery witness. The old
             // physical target remains ACTIVE/CLOSED and the cancelled target must
@@ -13205,6 +13396,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(freshPublished->hasOutputEnvironment);
               const auto freshEnvironment = freshPublished->outputEnvironment.Identity();
               ASSERT_NE(freshEnvironment, originalEnvironment);
+              if (scenario.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement)
+                EXPECT_EQ(freshEnvironment, expectedRecoveryEnvironment)
+                    << "REPEATED_ENVIRONMENT_FRESH_PREPARATION_USES_LATEST";
               EXPECT_EQ(freshRequest->displayPolicyGeneration, freshEnvironment.displayGeneration);
               EXPECT_EQ(freshRequest->settingsPolicyGeneration, freshEnvironment.settingsGeneration);
 
@@ -13473,6 +13667,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 ASSERT_TRUE(promoted.active);
                 ASSERT_EQ(promoted.active->generation, freshTargets.preparing->generation) << "FRESH_RECOVERY_PROMOTION";
                 EXPECT_EQ(promoted.active->identity, freshTargets.preparing->identity);
+                if (scenario.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement)
+                {
+                  ASSERT_TRUE(pqGeometrySuccessor->OutputEnvironment());
+                  EXPECT_EQ(pqGeometrySuccessor->OutputEnvironment()->Identity(),
+                            expectedRecoveryEnvironment)
+                      << "REPEATED_ENVIRONMENT_PRESENTED_RUNTIME_USES_LATEST";
+                }
                 EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system));
                 EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), pqGeometrySuccessor);
                 EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
@@ -29088,6 +29289,28 @@ TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentPresent
       });
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentRepeatedInvalidationPresentsLatest)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
+              .qualifyDiscardedPqSameDrawableEnvironmentRecovery = true,
+              .qualifyFreshPqAfterEnvironmentRetirement = true,
+              .qualifyFreshPqPresentationAfterEnvironmentRetirement = true,
+              .qualifyRepeatedEnvironmentInvalidationDuringRetirement = true},
+      });
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentStopRestoresGui)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
@@ -29105,6 +29328,27 @@ TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentStopRes
               .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
               .qualifyDiscardedPqSameDrawableEnvironmentRecovery = true,
               .qualifyStopDuringDiscardedEnvironmentRecovery = true},
+      });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentStopRestoresPersistentHdrGui)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
+              .qualifyDiscardedPqSameDrawableEnvironmentRecovery = true,
+              .qualifyStopDuringDiscardedEnvironmentRecovery = true,
+              .qualifyPersistentHdrGuiAfterDiscardedRecovery = true},
       });
 }
 
@@ -30765,6 +31009,10 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "firstPresentation.qualifyFreshPqPresentationAfterEnvironmentRetirement");
   expectDisabled(defaults.firstPresentation.qualifyStopDuringDiscardedEnvironmentRecovery,
                  "firstPresentation.qualifyStopDuringDiscardedEnvironmentRecovery");
+  expectDisabled(defaults.firstPresentation.qualifyPersistentHdrGuiAfterDiscardedRecovery,
+                 "firstPresentation.qualifyPersistentHdrGuiAfterDiscardedRecovery");
+  expectDisabled(defaults.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement,
+                 "firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback,
                  "firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometryAttachmentCancelledWhileQueued,

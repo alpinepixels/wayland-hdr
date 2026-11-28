@@ -737,7 +737,8 @@ public:
     return GuiCompositeParticipantStatus::COMMITTED;
   }
 
-  // A presented native successor may require no separate GUI participant.
+  // A presented native GUI-only successor may require no separate GUI
+  // participant, independently of its SDR or PQ output encoding.
   // The caller establishes the exact physical predecessor and PRESENTED
   // successor. Qualification must not revoke the predecessor's ownership.
   [[nodiscard]] GuiCompositeParticipantStatus WithdrawPresentedNativePredecessor(
@@ -754,8 +755,10 @@ public:
             successorTarget.targetIdentity.surface ||
         predecessorTarget.targetIdentity.output.surfaceEncoding !=
             OutputSurfaceEncoding::PQ ||
-        successorTarget.targetIdentity.output.surfaceEncoding !=
-            OutputSurfaceEncoding::SDR)
+        (successorTarget.targetIdentity.output.surfaceEncoding !=
+             OutputSurfaceEncoding::SDR &&
+         successorTarget.targetIdentity.output.surfaceEncoding !=
+             OutputSurfaceEncoding::PQ))
       return GuiCompositeParticipantStatus::INVALID;
 
     // The exact resource identity names the physical owner independently of

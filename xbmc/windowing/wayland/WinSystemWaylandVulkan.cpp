@@ -16106,14 +16106,20 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
     if (qualified != GuiCompositeParticipantStatus::QUALIFIED)
       return reject("NATIVE_GUI_REPLACEMENT_QUALIFICATION_FAILED");
   }
-  else if (sdr && guiOnlyActivation && predecessor && targets.active &&
+  else if (guiOnlyActivation && predecessor && targets.active &&
            targets.active->identity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
            targets.active->identity.surface == targetIdentity.surface &&
-           pending->contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT)
+           ((sdr && pending->contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT) ||
+            (hdr && pending->contracts.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ)))
   {
-    // SDR_DIRECT is composed by its native runtime without a separately
-    // prepared GUI participant. An exact presented replacement must still
-    // retire the predecessor's independent GUI resource authority.
+    // A native GUI-only request qualifies its own composition graph.
+    // Its output encoding does not require a separately prepared video
+    // GUI participant. Retire the predecessor's independent GUI authority
+    // only through the exact presented replacement transaction.
+    if (candidate.IsVideoFrameExpected() ||
+        runtimeOutputScope->guiResourceGeneration != composition->poolGeneration)
+      return reject("NATIVE_GUI_WITHDRAWAL_SUCCESSOR_RESOURCE_MISMATCH");
+
     const auto beforeGui = GetGuiCompositeParticipantSnapshot();
     const GuiCompositeResourceIdentity predecessorResource{
         predecessor->Generation(), predecessor->OwnerInstanceIdentity()};
