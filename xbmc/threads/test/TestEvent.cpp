@@ -941,6 +941,71 @@ TEST(TestApplicationWakeSignal, ClosedPortCannotAccumulateNewNotifications)
 }
 
 
+TEST(TestApplicationWakeSignal, IndependentReasonSetsPreserveEarlierWork)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto input = CApplicationWakeSignal::ReasonBit(Reason::APP_INPUT) |
+                     CApplicationWakeSignal::ReasonBit(Reason::WAYLAND_INPUT);
+  const auto feedback = CApplicationWakeSignal::ReasonBit(Reason::PRESENTATION_FEEDBACK);
+  const auto observed = signal.Snapshot();
+  signal.Notify(Reason::APP_INPUT);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK);
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_EQ(signal.SnapshotFor(input), observed + 1);
+  EXPECT_EQ(signal.SnapshotFor(feedback), observed + 2);
+  const auto deadline = std::chrono::steady_clock::now();
+  EXPECT_TRUE(signal.WaitForReasonsUntil(observed, input, deadline).notified);
+  EXPECT_TRUE(signal.WaitForReasonsUntil(observed, feedback, deadline).notified);
+  EXPECT_FALSE(signal.WaitForReasonsUntil(observed + 1, input, deadline).notified);
+  EXPECT_FALSE(signal.WaitForReasonsUntil(observed + 2, feedback, deadline).notified);
+  signal.Notify(Reason::WAYLAND_INPUT);
+  EXPECT_EQ(signal.SnapshotFor(input), observed + 4);
+  EXPECT_EQ(signal.SnapshotFor(feedback), observed + 2);
+}
+
+TEST(TestApplicationWakeSignal, UnknownWorkInvalidatesAllReasonSets)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto feedback = CApplicationWakeSignal::ReasonBit(Reason::PRESENTATION_FEEDBACK);
+  auto observed = signal.SnapshotFor(feedback);
+  for (const auto reason : {Reason::UNSPECIFIED, static_cast<Reason>(65535)})
+  {
+    signal.Notify(reason);
+    EXPECT_TRUE(signal.WaitForReasonsUntil(observed, feedback,
+                                           std::chrono::steady_clock::now()).notified);
+    observed = signal.SnapshotFor(feedback);
+    EXPECT_EQ(observed, signal.Snapshot());
+  }
+}
+
+TEST(TestApplicationWakeSignal, SelectedWaitObservesConcurrentWorkAndTerminalClosure)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto feedback = CApplicationWakeSignal::ReasonBit(Reason::PRESENTATION_FEEDBACK);
+  const auto observed = signal.SnapshotFor(feedback);
+  CApplicationWakeSignal::WaitResult result;
+  std::thread waiter([&] {
+    result = signal.WaitForReasonsUntil(observed, feedback,
+                                        std::chrono::steady_clock::now() + 5s);
+  });
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK);
+  waiter.join();
+  EXPECT_TRUE(result.notified);
+  EXPECT_FALSE(result.closedAtReturn);
+  EXPECT_EQ(result.generationAtReturn, observed + 2);
+  signal.Close();
+  const auto closed = signal.WaitForReasonsUntil(signal.SnapshotFor(feedback), feedback,
+                                                 std::chrono::steady_clock::now());
+  EXPECT_TRUE(closed.notified);
+  EXPECT_TRUE(closed.closedAtReturn);
+  // An indefinite waiter registered after closure must not strand shutdown.
+  signal.WaitForChange(signal.Snapshot());
+}
+
 // S3b.2: exercise the real S3a producer path, not just the notification primitive.
 // These tests do not introduce any application-loop suspension.
 TEST(TestApplicationWakePort, InputEnqueueNotifiesOwner)

@@ -5,8 +5,10 @@
 
 #pragma once
 
-#include <chrono>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -27,6 +29,7 @@ enum class ApplicationWakeReason : std::uint16_t
   PRESENTATION_FEEDBACK = 9,
   VIDEO_ADMISSION = 10,
   VIDEO_QUEUE_REPLENISHMENT = 11,
+  COUNT,
 };
 
 /**
@@ -42,6 +45,13 @@ class CApplicationWakeSignal
 {
 public:
   using Generation = std::uint64_t;
+  using ReasonMask = std::uint32_t;
+
+  static constexpr ReasonMask ReasonBit(ApplicationWakeReason reason) noexcept
+  {
+    const auto index = static_cast<std::uint16_t>(reason);
+    return ReasonMask{1} << (index < REASON_COUNT ? index : 0);
+  }
 
   struct WaitResult
   {
@@ -61,7 +71,7 @@ public:
   {
     std::lock_guard lock(m_mutex);
     if (guiWork)
-      *guiWork = m_guiWorkGeneration;
+      *guiWork = LatestGenerationLocked(GuiWorkReasons());
     return m_generation;
   }
 
@@ -69,8 +79,18 @@ public:
   // Unknown reasons are conservatively treated as GUI work. This does not change waiting.
   Generation SnapshotGuiWork() const
   {
+    return SnapshotFor(GuiWorkReasons());
+  }
+
+  // A reason set observes the latest global sequence published for any member.
+  // Unknown work and closure invalidate every reason set conservatively. A snapshot
+  // is not an acknowledgement: the caller must reconcile authoritative work before
+  // replacing the observed generation. Use the same reason set (or an earlier global
+  // snapshot) when comparing generations or registering a wait.
+  Generation SnapshotFor(ReasonMask reasons) const
+  {
     std::lock_guard lock(m_mutex);
-    return m_guiWorkGeneration;
+    return LatestGenerationLocked(reasons);
   }
 
   void Notify(ApplicationWakeReason reason = ApplicationWakeReason::UNSPECIFIED,
@@ -85,13 +105,7 @@ public:
       before = m_generation;
       ++m_generation;
       after = m_generation;
-      if (reason != ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT)
-        m_lastImmediateGeneration = after;
-      if (reason != ApplicationWakeReason::FRAME_CALLBACK &&
-          reason != ApplicationWakeReason::PRESENTATION_FEEDBACK &&
-          reason != ApplicationWakeReason::VIDEO_ADMISSION &&
-          reason != ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT)
-        m_guiWorkGeneration = after;
+      m_reasonGenerations[ReasonIndex(reason)] = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
                               ? KODI::UTILS::FlightRecorderMonotonicNowNs()
@@ -104,7 +118,7 @@ public:
         {before, after, relatedIdentity, issuedNs, DiagnosticInstanceIdentity()});
   }
 
-  // A closed application port must never strand a future waiter.
+  // A closed application port must never strand an indefinite future waiter.
   void Close()
   {
     Generation before;
@@ -117,8 +131,7 @@ public:
       before = m_generation;
       ++m_generation;
       after = m_generation;
-      m_guiWorkGeneration = after;
-      m_lastImmediateGeneration = after;
+      m_reasonGenerations[ReasonIndex(ApplicationWakeReason::CLOSE)] = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
                               ? KODI::UTILS::FlightRecorderMonotonicNowNs()
@@ -140,7 +153,7 @@ public:
   void WaitForChange(Generation observed)
   {
     std::unique_lock lock(m_mutex);
-    m_changed.wait(lock, [&] { return m_generation != observed; });
+    m_changed.wait(lock, [&] { return m_closed || m_generation != observed; });
   }
 
   // A bounded wait primitive; its caller owns the deadline and wake policy.
@@ -168,23 +181,63 @@ public:
   WaitResult WaitForPresentationReleaseUntil(Generation observed,
                                              std::chrono::steady_clock::time_point deadline)
   {
+    return WaitForReasonsUntil(observed,
+                               ~ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT),
+                               deadline);
+  }
+
+  // Register against the same mutex used to publish work. Unlike the legacy
+  // global notification result, a closed port is terminal even for a fresh snapshot.
+  WaitResult WaitForReasonsUntil(Generation observed,
+                                 ReasonMask reasons,
+                                 std::chrono::steady_clock::time_point deadline)
+  {
     std::unique_lock lock(m_mutex);
     const bool notified = m_changed.wait_until(lock, deadline, [&] {
-      return m_closed || m_lastImmediateGeneration > observed;
+      return m_closed || LatestGenerationLocked(reasons) > observed;
     });
     return {notified, m_closed, m_generation};
   }
 
 private:
+  static constexpr std::size_t REASON_COUNT =
+      static_cast<std::size_t>(ApplicationWakeReason::COUNT);
+  static_assert(REASON_COUNT <= sizeof(ReasonMask) * 8);
+
+  static constexpr std::size_t ReasonIndex(ApplicationWakeReason reason) noexcept
+  {
+    const auto index = static_cast<std::size_t>(reason);
+    return index < REASON_COUNT ? index : 0;
+  }
+
+  static constexpr ReasonMask GuiWorkReasons() noexcept
+  {
+    return ~(ReasonBit(ApplicationWakeReason::FRAME_CALLBACK) |
+             ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK) |
+             ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
+             ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT));
+  }
+
+  Generation LatestGenerationLocked(ReasonMask reasons) const noexcept
+  {
+    reasons |= ReasonBit(ApplicationWakeReason::UNSPECIFIED) |
+               ReasonBit(ApplicationWakeReason::CLOSE);
+    Generation latest{};
+    for (std::size_t index = 0; index < m_reasonGenerations.size(); ++index)
+    {
+      if (reasons & (ReasonMask{1} << index))
+        latest = std::max(latest, m_reasonGenerations[index]);
+    }
+    return latest;
+  }
+
   inline static std::atomic<std::uint64_t> s_nextDiagnosticInstanceIdentity{1};
   const std::uint64_t m_diagnosticInstanceIdentity{
       s_nextDiagnosticInstanceIdentity.fetch_add(1, std::memory_order_relaxed)};
   mutable std::mutex m_mutex;
   std::condition_variable m_changed;
   Generation m_generation{0};
-  Generation m_guiWorkGeneration{0};
-  // Watermark, not a consumed event or another owner. A later replenishment
-  // cannot hide an earlier immediate notification from the same snapshot.
-  Generation m_lastImmediateGeneration{0};
+  // Latest global sequence per reason, not a consumed event or another owner.
+  std::array<Generation, REASON_COUNT> m_reasonGenerations{};
   bool m_closed{false};
 };
