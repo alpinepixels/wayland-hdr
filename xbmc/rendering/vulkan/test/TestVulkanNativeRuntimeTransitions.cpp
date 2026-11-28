@@ -325,6 +325,7 @@ struct FirstPresentationScenario
   bool qualifyStopDuringDiscardedEnvironmentRecovery{false};
   bool qualifyPersistentHdrGuiAfterDiscardedRecovery{false};
   bool qualifyRepeatedEnvironmentInvalidationDuringRetirement{false};
+  bool qualifyEnvironmentInvalidationAfterFreshStaging{false};
   bool qualifyDiscardedPqHostCancellationOwnerUnavailable{false};
   bool qualifyDiscardedPqOccupiedTargetRetainsPreparation{false};
   bool qualifyPqGeometrySuccessorWithoutPredecessorCallback{false};
@@ -13317,46 +13318,60 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             EXPECT_NE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).outputTransitionCorrelation,
                       std::optional{successorFirstPresentation->reservation.correlation});
 
-            if (scenario.firstPresentation.qualifyFreshPqAfterEnvironmentRetirement)
+            const bool invalidateFreshStaging =
+                scenario.firstPresentation.qualifyEnvironmentInvalidationAfterFreshStaging;
+            std::optional<VulkanRuntimeStagedPreparationObservation> supersededStaging;
+
+            // Existing scenarios execute exactly one preparation attempt.
+            // The adversarial variant invalidates the first staged candidate
+            // and exercises the same preparation/presentation path again.
+            for (unsigned int recoveryAttempt = 0;
+                 scenario.firstPresentation.qualifyFreshPqAfterEnvironmentRetirement &&
+                     recoveryAttempt < (invalidateFreshStaging ? 2U : 1U);
+                 ++recoveryAttempt)
             {
               // A new decoded picture must obtain current policy and preparation from the
               // ordinary renderer admission path, never by rewriting the old sealed intent.
               VideoPicture freshPicture;
               freshPicture.SetParams(pqGeometrySuccessorPicture);
-              ++freshPicture.identity.sequence;
+              freshPicture.identity.sequence += recoveryAttempt + 1;
               freshPicture.sourcePacketSequence = freshPicture.identity.sequence;
               freshPicture.sourceContributorIdentity = {freshPicture.identity.sequence,
                                                          freshPicture.identity.timelineGeneration};
-              freshPicture.pts = std::max(pqGeometrySuccessorPicture.pts + 1.0 / 59.94,
+              freshPicture.pts = std::max(
+                  pqGeometrySuccessorPicture.pts + (recoveryAttempt + 1.0) / 59.94,
                                           clock.GetTimingSnapshot(false).mediaTime);
-              const auto prospective = candidateExecutionAuthority->ProspectiveColorCapabilities();
-              ASSERT_TRUE(prospective) << "FRESH_RECOVERY_PLANNING_EVIDENCE";
-              EXPECT_NE(prospective->sourceImport, SourceImportCapability::UNSUPPORTED);
-              EXPECT_FALSE(candidateExecutionAuthority->AcquireExecutable());
-              const auto* physicalRuntime =
-                  WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
-              ASSERT_NE(physicalRuntime, nullptr);
-              ASSERT_TRUE(physicalRuntime->FoundationDomain());
-              // Exercise the same evidence owner separately; do not alter the live recovery.
-              VulkanRuntimeExecutionAuthority isolatedPlanningAuthority;
-              isolatedPlanningAuthority.PublishProspectiveColorCapabilities(
-                  physicalRuntime->FoundationDomain(), *prospective);
-              EXPECT_TRUE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
-              EXPECT_FALSE(isolatedPlanningAuthority.AcquireExecutable());
-              const auto device = physicalRuntime->Foundation()->Device().ExecutionContext().physicalDevice;
-              isolatedPlanningAuthority.ValidateProspectiveColorCapabilities(device);
-              EXPECT_TRUE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
-              const auto otherDevice = KODI::RENDERING::GraphicsPhysicalDeviceIdentity{
-                  device.value == 1 ? 2U : 1U};
-              isolatedPlanningAuthority.ValidateProspectiveColorCapabilities(otherDevice);
-              EXPECT_FALSE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
-              isolatedPlanningAuthority.PublishProspectiveColorCapabilities(
-                  physicalRuntime->FoundationDomain(), *prospective, otherDevice);
-              EXPECT_FALSE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
-              isolatedPlanningAuthority.PublishProspectiveColorCapabilities(
-                  physicalRuntime->FoundationDomain(), *prospective);
-              isolatedPlanningAuthority.ClearAll();
-              EXPECT_FALSE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
+              if (recoveryAttempt == 0)
+              {
+                const auto prospective = candidateExecutionAuthority->ProspectiveColorCapabilities();
+                ASSERT_TRUE(prospective) << "FRESH_RECOVERY_PLANNING_EVIDENCE";
+                EXPECT_NE(prospective->sourceImport, SourceImportCapability::UNSUPPORTED);
+                EXPECT_FALSE(candidateExecutionAuthority->AcquireExecutable());
+                const auto* physicalRuntime =
+                    WaylandVulkanOutputRealizationTestAccess::ControllerCurrentRuntime(system);
+                ASSERT_NE(physicalRuntime, nullptr);
+                ASSERT_TRUE(physicalRuntime->FoundationDomain());
+                // Exercise the same evidence owner separately; do not alter the live recovery.
+                VulkanRuntimeExecutionAuthority isolatedPlanningAuthority;
+                isolatedPlanningAuthority.PublishProspectiveColorCapabilities(
+                    physicalRuntime->FoundationDomain(), *prospective);
+                EXPECT_TRUE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
+                EXPECT_FALSE(isolatedPlanningAuthority.AcquireExecutable());
+                const auto device = physicalRuntime->Foundation()->Device().ExecutionContext().physicalDevice;
+                isolatedPlanningAuthority.ValidateProspectiveColorCapabilities(device);
+                EXPECT_TRUE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
+                const auto otherDevice = KODI::RENDERING::GraphicsPhysicalDeviceIdentity{
+                    device.value == 1 ? 2U : 1U};
+                isolatedPlanningAuthority.ValidateProspectiveColorCapabilities(otherDevice);
+                EXPECT_FALSE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
+                isolatedPlanningAuthority.PublishProspectiveColorCapabilities(
+                    physicalRuntime->FoundationDomain(), *prospective, otherDevice);
+                EXPECT_FALSE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
+                isolatedPlanningAuthority.PublishProspectiveColorCapabilities(
+                    physicalRuntime->FoundationDomain(), *prospective);
+                isolatedPlanningAuthority.ClearAll();
+                EXPECT_FALSE(isolatedPlanningAuthority.ProspectiveColorCapabilities());
+              }
               const auto freshPolicy = renderManager.ResolveColorPolicy(freshPicture);
               ASSERT_EQ(freshPolicy.desiredOutput.encoding, OutputEncoding::PQ_BT2020)
                   << "FRESH_POLICY_REJECTION"
@@ -13396,7 +13411,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(freshPublished->hasOutputEnvironment);
               const auto freshEnvironment = freshPublished->outputEnvironment.Identity();
               ASSERT_NE(freshEnvironment, originalEnvironment);
-              if (scenario.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement)
+              if (scenario.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement ||
+                  invalidateFreshStaging)
                 EXPECT_EQ(freshEnvironment, expectedRecoveryEnvironment)
                     << "REPEATED_ENVIRONMENT_FRESH_PREPARATION_USES_LATEST";
               EXPECT_EQ(freshRequest->displayPolicyGeneration, freshEnvironment.displayGeneration);
@@ -13455,6 +13471,115 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(afterStaging.active);
               EXPECT_EQ(afterStaging.active->generation, freshTargets.active->generation);
               EXPECT_EQ(state.presents, presentsBeforeProgress);
+
+              if (invalidateFreshStaging && recoveryAttempt == 0)
+              {
+                supersededStaging = *freshStaged;
+                ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                                 PendingFirstPresentationAuthority(system))
+                    << "STAGED_INVALIDATION_MUST_PRECEDE_SEALED_ACTIVATION";
+
+                // Capture identities by value: the obsolete runtime may be
+                // destroyed by the following owner progression.
+                const auto obsoleteOwner = freshStaged->candidateOwner;
+                const auto obsoleteTarget = *freshTargets.preparing;
+                const auto physicalPredecessor = *freshTargets.active;
+
+                changedDisplayQuery.peakLuminanceNits = 1500.0F;
+                WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(
+                    system, changedDisplayQuery);
+                WaylandVulkanOutputRealizationTestAccess::RequestOutputEnvironmentRefresh(system);
+                WaylandVulkanOutputRealizationTestAccess::RefreshOutputEnvironmentForTesting(system);
+
+                const auto latest = system.GetVideoColorPolicyAuthority().GetPublished();
+                ASSERT_TRUE(latest && latest->hasOutputEnvironment);
+                expectedRecoveryEnvironment = latest->outputEnvironment.Identity();
+                ASSERT_NE(expectedRecoveryEnvironment, freshEnvironment);
+                ASSERT_NE(expectedRecoveryEnvironment, originalEnvironment);
+
+                const auto snapshot =
+                    WaylandVulkanOutputRealizationTestAccess::RuntimeControllerNativeSnapshot(system);
+                ASSERT_TRUE(snapshot);
+                EXPECT_EQ(snapshot->surfaceIdentity, latestSnapshot->surfaceIdentity);
+                EXPECT_EQ(snapshot->drawableGeneration, latestSnapshot->drawableGeneration);
+                EXPECT_EQ(snapshot->outputEnvironmentIdentity, expectedRecoveryEnvironment);
+
+                bool obsoleteStageReleased = false;
+
+                for (unsigned int pass = 0; pass < 96; ++pass)
+                {
+                  CompleteTimeline(state);
+                  state.presentFenceStatus = VK_SUCCESS;
+                  descriptionHarness->executor->Drain();
+                  renderManager.FrameMove();
+                  system.ProgressRuntimeStateBeforeRender();
+
+                  const auto progress =
+                      WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+                  ASSERT_NE(progress, VulkanRuntimeGenerationProgress::UNAVAILABLE)
+                      << "STAGED_INVALIDATION_OWNER_PROGRESS "
+                      << WaylandVulkanOutputRealizationTestAccess::
+                             RuntimeControllerLastProgressFailureReason(system);
+
+                  const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+                  ASSERT_TRUE(targets.active);
+                  EXPECT_EQ(targets.active->generation, physicalPredecessor.generation);
+                  EXPECT_EQ(targets.active->identity, physicalPredecessor.identity);
+                  EXPECT_EQ(targets.active->useAdmission,
+                            PresentationTargetUseAdmission::CLOSED);
+                  ASSERT_EQ(state.presents, presentsBeforeProgress);
+
+                  const auto staged =
+                      WaylandVulkanOutputRealizationTestAccess::StagedPreparationObservation(system);
+                  const auto routes =
+                      candidateExecutionAuthority->ObserveExecutionForOutput(freshPolicy.desiredOutput);
+                  const auto scope = system.GetVideoOutputPreparationAuthority().CandidateScope();
+
+                  const bool oldExecution =
+                      routes.candidate.published && routes.candidate.executable &&
+                      routes.candidate.owner == obsoleteOwner;
+                  const bool oldStage =
+                      staged && staged->candidateOwner == obsoleteOwner;
+                  const bool oldScope =
+                      scope && scope->runtimeCandidateOwner == obsoleteOwner;
+
+                  if (!oldExecution && !oldStage && !oldScope)
+                  {
+                    obsoleteStageReleased = true;
+                    break;
+                  }
+                }
+
+                ASSERT_TRUE(obsoleteStageReleased)
+                    << "STAGED_INVALIDATION_OBSOLETE_AUTHORITY_RELEASE";
+                EXPECT_FALSE(renderManager.IsVideoOutputPreparationRequestCurrent(*freshRequest))
+                    << "STAGED_INVALIDATION_OLD_PREPARATION_REVOKED";
+                EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral());
+                EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                                 PendingFirstPresentationAuthority(system));
+
+                GTEST_LOG_(INFO)
+                    << "STAGED_INVALIDATION_RELEASED owner=" << obsoleteOwner.value
+                    << " target=" << obsoleteTarget.generation.value
+                    << " latestDisplay=" << expectedRecoveryEnvironment.displayGeneration
+                    << " latestSettings=" << expectedRecoveryEnvironment.settingsGeneration;
+
+                // Never dereference freshRuntime after invalidation.
+                // The next iteration obtains a new exact preparation.
+                continue;
+              }
+
+              if (invalidateFreshStaging)
+              {
+                ASSERT_TRUE(supersededStaging);
+                EXPECT_NE(freshStaged->candidateOwner, supersededStaging->candidateOwner)
+                    << "STAGED_INVALIDATION_DISTINCT_RUNTIME";
+                EXPECT_NE(freshStaged->intent, supersededStaging->intent)
+                    << "STAGED_INVALIDATION_DISTINCT_INTENT";
+                EXPECT_EQ(freshRuntime->OutputEnvironment()->Identity(),
+                          expectedRecoveryEnvironment);
+              }
+
               if (scenario.firstPresentation.qualifyFreshPqPresentationAfterEnvironmentRetirement)
               {
                 const auto discardedAuthority = *successorFirstPresentation;
@@ -13667,7 +13792,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 ASSERT_TRUE(promoted.active);
                 ASSERT_EQ(promoted.active->generation, freshTargets.preparing->generation) << "FRESH_RECOVERY_PROMOTION";
                 EXPECT_EQ(promoted.active->identity, freshTargets.preparing->identity);
-                if (scenario.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement)
+                if (scenario.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement ||
+                    invalidateFreshStaging)
                 {
                   ASSERT_TRUE(pqGeometrySuccessor->OutputEnvironment());
                   EXPECT_EQ(pqGeometrySuccessor->OutputEnvironment()->Identity(),
@@ -29311,6 +29437,28 @@ TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentRepeate
       });
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentInvalidationAfterStagingPresentsLatest)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true,
+              .qualifyPqVideoGuiGeometryDiscardedFeedback = true,
+              .qualifyDiscardedPqSameDrawableEnvironmentRecovery = true,
+              .qualifyFreshPqAfterEnvironmentRetirement = true,
+              .qualifyFreshPqPresentationAfterEnvironmentRetirement = true,
+              .qualifyEnvironmentInvalidationAfterFreshStaging = true},
+      });
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, DiscardedPqSameDrawableEnvironmentStopRestoresGui)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
@@ -31013,6 +31161,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "firstPresentation.qualifyPersistentHdrGuiAfterDiscardedRecovery");
   expectDisabled(defaults.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement,
                  "firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement");
+  expectDisabled(defaults.firstPresentation.qualifyEnvironmentInvalidationAfterFreshStaging,
+                 "firstPresentation.qualifyEnvironmentInvalidationAfterFreshStaging");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback,
                  "firstPresentation.qualifyPqGeometrySuccessorWithoutPredecessorCallback");
   expectDisabled(defaults.firstPresentation.qualifyPqGeometryAttachmentCancelledWhileQueued,
