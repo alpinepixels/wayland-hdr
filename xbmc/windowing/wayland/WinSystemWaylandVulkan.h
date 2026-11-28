@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
 #include "cores/VideoPlayer/PresentationTargetUseCorrelation.h"
 
 #include "rendering/vulkan/CRenderSystemVulkan.h"
@@ -158,10 +159,7 @@ public:
   [[nodiscard]] std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase()
       const noexcept override;
   [[nodiscard]] std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept override;
-  [[nodiscard]] OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept override
-  {
-    return m_ownerPresentationDeadlines;
-  }
+  [[nodiscard]] OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept override;
   [[nodiscard]] bool CanDeferVideoQueueReplenishmentForRelease() const noexcept override
   {
     return m_idlePresentReleaseMayDeferQueueReplenishment;
@@ -654,6 +652,14 @@ private:
   OwnerPresentationReadiness m_ownerPresentationReadiness;
   //! Current pass only; independent of consumption of the legacy classification.
   OwnerPresentationDeadlines m_ownerPresentationDeadlines;
+  struct OwnerVideoSelectionDeadline
+  {
+    const CRenderManager* manager;
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
+    uint64_t runtimeGeneration;
+    KODI::VIDEO::VideoSelectionDeadline observation;
+  };
+  std::optional<OwnerVideoSelectionDeadline> m_ownerVideoSelectionDeadline;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};
   KODI::RENDERING::VULKAN::VulkanExactCompletionWakeState m_idleExactCompletionWake;
   //! Whether the owner's latest pass is waiting for presentation feedback before it may submit

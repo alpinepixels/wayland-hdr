@@ -6595,6 +6595,15 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrent(
   return true;
 }
 
+std::optional<std::chrono::steady_clock::time_point>
+CRenderManager::GetCurrentEarlyVideoSelectionDeadline(
+    const KODI::VIDEO::VideoSelectionDeadline& observed) const
+{
+  if (!IsEarlyVideoSelectionWindowCurrent(observed.witness))
+    return std::nullopt;
+  return observed.deadline;
+}
+
 bool CRenderManager::IsConfigured() const
 {
   std::unique_lock lock(m_statelock);

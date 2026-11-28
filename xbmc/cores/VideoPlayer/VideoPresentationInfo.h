@@ -28,6 +28,7 @@
 
 #include <array>
 #include <bitset>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -120,6 +121,27 @@ struct RendererPresentationCapabilities
   {
     return Supports(method);
   }
+};
+
+struct EarlyVideoSelectionWindow
+{
+  double distanceToNearDueUs{};
+  double displayPeriodUs{};
+  VideoPictureIdentity presentedSource;
+  RenderFrameHandle current;
+  RenderFrameHandle next;
+  uint64_t lifecycleGeneration{};
+  uint64_t timelineGeneration{};
+  uint64_t playbackGeneration{};
+  uint64_t observationGeneration{};
+};
+
+// An absolute owner deadline is meaningful only with the exact delivered media
+// witness that established it. Observing this value never grants selection.
+struct VideoSelectionDeadline
+{
+  EarlyVideoSelectionWindow witness;
+  std::chrono::steady_clock::time_point deadline;
 };
 
 struct VideoPresentationInfo

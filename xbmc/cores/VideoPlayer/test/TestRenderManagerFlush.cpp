@@ -18352,6 +18352,9 @@ TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAn
   EXPECT_DOUBLE_EQ(observation->displayPeriodUs, 6944.0);
   EXPECT_EQ(observation->presentedSource, current.identity);
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+  const KODI::VIDEO::VideoSelectionDeadline obligation{*observation, deadline};
+  EXPECT_EQ(manager.GetCurrentEarlyVideoSelectionDeadline(obligation), deadline);
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
   auto wrongSource = *observation;
@@ -18364,6 +18367,7 @@ TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAn
   ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
             CTestRenderManagerFlushAccess::NoAction());
   EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  EXPECT_FALSE(manager.GetCurrentEarlyVideoSelectionDeadline(obligation));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(next.identity));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
 
@@ -18372,8 +18376,11 @@ TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAn
   const auto latest = manager.ConsumeEarlyVideoSelectionWindow(current.identity);
   ASSERT_TRUE(latest);
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*latest));
+  const KODI::VIDEO::VideoSelectionDeadline successor{*latest, deadline};
+  EXPECT_EQ(manager.GetCurrentEarlyVideoSelectionDeadline(successor), deadline);
   clock.SetTimelineGeneration(2);
   EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*latest));
+  EXPECT_FALSE(manager.GetCurrentEarlyVideoSelectionDeadline(successor));
   EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
 }
 

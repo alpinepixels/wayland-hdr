@@ -400,22 +400,13 @@ public:
   // Owner-local scheduling witness from an accepted EARLY decision. Initial
   // delivery is single-use; a delivered witness can be revalidated without
   // advancing selection or granting resource authority.
-  struct EarlyVideoSelectionWindow
-  {
-    double distanceToNearDueUs{};
-    double displayPeriodUs{};
-    VideoPictureIdentity presentedSource;
-    RenderFrameHandle current;
-    RenderFrameHandle next;
-    uint64_t lifecycleGeneration{};
-    uint64_t timelineGeneration{};
-    uint64_t playbackGeneration{};
-    uint64_t observationGeneration{};
-  };
+  using EarlyVideoSelectionWindow = KODI::VIDEO::EarlyVideoSelectionWindow;
   [[nodiscard]] std::optional<EarlyVideoSelectionWindow> ConsumeEarlyVideoSelectionWindow(
       const VideoPictureIdentity& presentedSource);
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrent(
       const EarlyVideoSelectionWindow& observed) const;
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+  GetCurrentEarlyVideoSelectionDeadline(const KODI::VIDEO::VideoSelectionDeadline& observed) const;
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>
