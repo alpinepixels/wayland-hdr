@@ -2122,6 +2122,11 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         (pass.idleAwaitingVideoSelection && remainingMs > feedbackBoundMs);
     const auto extendedWaitStart = extendedGuiWait ? std::chrono::steady_clock::now()
                                                     : std::chrono::steady_clock::time_point{};
+    // GPU execution and presentation release/feedback may be outstanding simultaneously.
+    // Arm the accepted dependency before releasing owner guards, without changing the
+    // presentation deadline or acknowledging the earlier application work snapshot.
+    if (!idleAwaitingOutput)
+      CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
     const auto wakeResult = admittingScriptThreads(
         [&]
         {

@@ -164,6 +164,7 @@ public:
     return m_idlePresentReleaseMayDeferQueueReplenishment;
   }
   [[nodiscard]] uint64_t IdleVideoSelectionDelayNs() const noexcept override;
+  void ArmOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds,
       IdlePresentProgressObservation* observation = nullptr,
@@ -414,6 +415,10 @@ public:
 
 private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+  PendingOwnerExecutionCompletion(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
 
   bool TryBeginRetainedGuiCompositeForMode(bool videoExpected);
 

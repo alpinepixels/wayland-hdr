@@ -1,3 +1,4 @@
+#include "application/ApplicationWakeSignal.h"
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
 #include "rendering/vulkan/VulkanDeferredRetirement.h"
 
@@ -1033,4 +1034,31 @@ TEST_F(VulkanCompletionObserverTest, FailedControlSignalRetainsNativeWaitReferen
   }
   ASSERT_TRUE(observer->Stop());
   EXPECT_TRUE(transport.notifications.empty());
+}
+
+TEST_F(VulkanCompletionObserverTest, CompletionWakesIndependentPresentationReleaseWait)
+{
+  auto signal = std::make_shared<CApplicationWakeSignal>();
+  const auto observed = signal->Snapshot();
+  const auto token = Token(2);
+  const auto notify = [signal](const auto& completed)
+  {
+    signal->Notify(ApplicationWakeReason::GPU_COMPLETION, completed.timelineValue);
+  };
+  ASSERT_TRUE(observer->Register(token, notify));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  signal->Notify(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_EQ(signal->SnapshotGuiWork(), observed);
+  transport.Complete(2);
+  const auto wake = signal->WaitForPresentationReleaseUntil(
+      observed, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+  ASSERT_TRUE(wake.notified);
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(signal->SnapshotGuiWork(), observed);
+  EXPECT_EQ(wake.generationAtReturn, observed + 2);
+  // A changed presentation wait category must not reissue the same completed wake.
+  ASSERT_TRUE(observer->Register(token, notify));
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_EQ(signal->Snapshot(), wake.generationAtReturn);
+  EXPECT_EQ(transport.waits, 1U);
 }

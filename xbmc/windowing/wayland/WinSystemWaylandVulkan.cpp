@@ -2752,6 +2752,69 @@ CWinSystemWaylandVulkan::GetPresentationRefreshPhase() const noexcept
   return PresentationRefreshPhase{*phase, refreshNs};
 }
 
+std::optional<VulkanGpuCompletionDependency>
+CWinSystemWaylandVulkan::PendingOwnerExecutionCompletion(const VulkanRuntimeBundle& runtime) noexcept
+{
+  // Preserve the current steady-state qualification. Lifecycle obligations will acquire
+  // their own registration contract rather than being admitted through ordinary frame work.
+  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      m_runtimeController->LatestRequestedGeneration() > m_runtimeController->AdmittedGeneration() ||
+      m_runtimeController->ActivationPhase() || m_runtimeController->IsFirstPresentationPending() ||
+      m_runtimeController->StagedExecutionRuntime() || m_pqSurfaceActivation.HasTransition())
+    return std::nullopt;
+  return runtime.ObservePendingExecutionCompletion();
+}
+
+namespace
+{
+VulkanCompletionObserver* RegisterOwnerExecutionCompletion(
+    VulkanRuntimeFoundation& foundation,
+    const VulkanGpuCompletionDependency& dependency,
+    const std::shared_ptr<CAppInboundProtocol>& port) noexcept
+{
+  if (!port)
+    return nullptr;
+  try
+  {
+    return foundation.ObserveAcceptedCompletion(
+        dependency, [weak = std::weak_ptr<CAppInboundProtocol>{port}](const auto& token)
+        {
+          if (const auto target = weak.lock())
+            target->NotifyWorkAvailable(ApplicationWakeReason::GPU_COMPLETION, token.timelineValue);
+        });
+  }
+  catch (...)
+  {
+    return nullptr;
+  }
+}
+} // namespace
+
+void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion() noexcept
+{
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController)
+    return;
+  auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
+  auto* const foundation = runtime ? runtime->Foundation() : nullptr;
+  if (!foundation)
+    return;
+
+  const auto dependency = PendingOwnerExecutionCompletion(*runtime);
+  const auto exact = dependency ? std::optional{dependency->Token()} : std::nullopt;
+  if (!m_idleExactCompletionWake.ShouldWaitForExact(exact))
+  {
+    foundation->CancelCompletionObservation();
+    return;
+  }
+
+  // Registration is idempotent for an unchanged token, including one that has already
+  // notified. Do not poll, acknowledge or cancel it merely because the presentation wait
+  // category changes. The application wait uses its earlier work-generation snapshot.
+  static_cast<void>(RegisterOwnerExecutionCompletion(*foundation, *dependency,
+                                                     CServiceBroker::GetAppPort()));
+}
+
 IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
     uint64_t boundNanoseconds,
     IdlePresentProgressObservation* observation,
@@ -2773,15 +2836,7 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
   KODI::RENDERING::VULKAN::VulkanCompletionProgressObservation completionObservation;
   const auto waitStart = observation ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
-  const bool exactProgressEligible =
-      GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
-      m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
-      m_runtimeController->LatestRequestedGeneration() <= m_runtimeController->AdmittedGeneration() &&
-      !m_runtimeController->ActivationPhase() && !m_runtimeController->IsFirstPresentationPending() &&
-      !m_runtimeController->StagedExecutionRuntime() && !m_pqSurfaceActivation.HasTransition();
-  const auto dependency = exactProgressEligible
-                              ? runtime->ObservePendingExecutionCompletion()
-                              : std::nullopt;
+  const auto dependency = PendingOwnerExecutionCompletion(*runtime);
   const auto exact = dependency ? std::optional{dependency->Token()} : std::nullopt;
   const bool exactWake = m_idleExactCompletionWake.ShouldWaitForExact(exact);
   auto status = VulkanCompletionPollStatus::PENDING;
@@ -2807,21 +2862,7 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
       foundation->CancelCompletionObservation();
     else if (status == VulkanCompletionPollStatus::PENDING)
     {
-      VulkanCompletionObserver* observer{};
-      try
-      {
-        observer = foundation->ObserveAcceptedCompletion(*dependency,
-            [weak = std::weak_ptr<CAppInboundProtocol>{port}](const auto& token)
-            {
-              if (const auto target = weak.lock())
-                target->NotifyWorkAvailable(ApplicationWakeReason::GPU_COMPLETION,
-                                            token.timelineValue);
-            });
-      }
-      catch (...)
-      {
-        return IdlePresentProgressWait::UNAVAILABLE;
-      }
+      auto* const observer = RegisterOwnerExecutionCompletion(*foundation, *dependency, port);
       if (!observer)
         return IdlePresentProgressWait::UNAVAILABLE;
       const auto deadline = std::chrono::steady_clock::now() +

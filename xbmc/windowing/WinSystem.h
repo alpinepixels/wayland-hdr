@@ -210,6 +210,10 @@ public:
   //! Remaining monotonic time to a qualified video selection wake (zero if expired).
   [[nodiscard]] virtual uint64_t IdleVideoSelectionDelayNs() const noexcept { return 0; }
 
+  //! Register accepted GPU execution for asynchronous notification independently of the
+  //! last presentation wait classification. No admission or presentation authority is granted.
+  virtual void ArmOwnerExecutionCompletion() noexcept {}
+
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
   //! bound expires. Use only after a pass reported IdlePresentWait::OUTPUT: every step that
   //! publishes the next output ends in GPU completion, which no thread reports to the
