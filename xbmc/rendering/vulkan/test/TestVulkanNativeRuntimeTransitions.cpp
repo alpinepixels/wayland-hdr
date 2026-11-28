@@ -1,5 +1,5 @@
 #include "VulkanNativeRuntimeTestSupport.h"
-
+#include "application/ApplicationRenderWaitPolicy.h"
 #include <array>
 
 namespace
@@ -2272,7 +2272,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     // composition is still GPU-pending. The retry waits for that GPU output, never for a
     // compositor callback: the surface has shown no buffer yet, so a callback requested by a
     // buffer-less commit may never be delivered, and the render gate would then refuse every
-    // later pass. The owner instead waits on GPU progress (IdlePresentWait::OUTPUT).
+    // later pass. The owner instead waits on GPU progress (an output wait).
     bool callbackReady = true;
     uint64_t callbackGeneration = 120;
     WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
@@ -2339,7 +2339,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << "a callback for the never-shown surface may never arrive";
     EXPECT_EQ(callbackCancels, 0U);
     EXPECT_EQ(callbackOnlyCommits, 0U) << "nothing is committed before the candidate output";
-    EXPECT_EQ(system.ConsumeIdlePresentRender(), IdlePresentWait::OUTPUT)
+    EXPECT_TRUE(KODI::APPLICATION::DescribeOwnerRenderPass(system.ConsumeOwnerPresentationReadiness()).idleAwaitingOutput)
         << "the owner waits on GPU progress for the candidate output";
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
               VulkanRuntimeGenerationController::FirstPresentationAttemptState::READY);
@@ -2375,7 +2375,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(callbackArms, 0U);
       EXPECT_EQ(callbackOnlyCommits, 0U);
       EXPECT_EQ(callbackCancels, 0U);
-      EXPECT_EQ(system.ConsumeIdlePresentRender(), IdlePresentWait::OUTPUT);
+      EXPECT_TRUE(KODI::APPLICATION::DescribeOwnerRenderPass(system.ConsumeOwnerPresentationReadiness()).idleAwaitingOutput);
       EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
                 VulkanRuntimeGenerationController::FirstPresentationAttemptState::READY);
     }

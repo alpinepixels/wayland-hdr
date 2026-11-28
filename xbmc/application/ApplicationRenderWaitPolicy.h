@@ -6,6 +6,7 @@
 #pragma once
 
 #include "guilib/GUIProcessingObservation.h"
+#include "windowing/WinSystem.h"
 
 #include <algorithm>
 #include <chrono>
@@ -15,6 +16,95 @@
 
 namespace KODI::APPLICATION
 {
+//! Facts remain available to the owner even while the compatibility wait policy
+//! chooses a single pacing path. No field grants resource or presentation authority.
+struct OwnerRenderPassOpportunity
+{
+  OwnerPresentationReadiness readiness;
+  bool frameCallbackPending{false};
+  bool idlePresentPass{false};
+  bool idleAwaitingOutput{false};
+  bool idleAwaitingAdmission{false};
+  bool idleAwaitingRelease{false};
+  uint64_t pendingFrameCallbackIdentity{0};
+  bool idleAwaitingVideoAdmission{false};
+  bool retainedGuiWait{false};
+  bool settledGui{false};
+  bool idleAwaitingVideoSelection{false};
+  bool postPresentationCallback{false};
+  bool idleAwaitingFeedback{false};
+};
+
+enum class OwnerRenderBoundary
+{
+  PRESENTATION_PASS,
+  BEGIN_REFUSED,
+  CALLBACK_GATE,
+};
+
+//! The sole compatibility pacing projection. Keep the full backend observation
+//! in the result; a refused begin or closed callback gate cannot qualify retention.
+inline constexpr OwnerRenderPassOpportunity DescribeOwnerRenderPass(
+    OwnerPresentationReadiness readiness,
+    bool retainedGui = false,
+    OwnerRenderBoundary boundary = OwnerRenderBoundary::PRESENTATION_PASS) noexcept
+{
+  OwnerRenderPassOpportunity pass;
+  pass.readiness = readiness;
+  if (boundary == OwnerRenderBoundary::CALLBACK_GATE)
+  {
+    pass.frameCallbackPending = true;
+    return pass;
+  }
+
+  if (readiness.postPresentationCallback)
+  {
+    if (boundary == OwnerRenderBoundary::PRESENTATION_PASS)
+    {
+      pass.frameCallbackPending = true;
+      pass.postPresentationCallback = true;
+    }
+    return pass;
+  }
+
+  if (readiness.outputRetry)
+    pass.idleAwaitingOutput = true;
+  else if (readiness.steadyStateIdle)
+  {
+    if (readiness.releaseHeld)
+      pass.idleAwaitingRelease = true;
+    else if (readiness.sdrExecutionOutstanding)
+      pass.idleAwaitingOutput = true;
+    else if (readiness.videoAdmissionIdle)
+      pass.idleAwaitingVideoAdmission = true;
+    else if (readiness.settledGui)
+      pass.settledGui = true;
+    else if (readiness.earlyVideoSelection)
+      pass.idleAwaitingVideoSelection = true;
+    else if (readiness.feedbackRequested)
+      pass.idleAwaitingFeedback = true;
+    else
+      pass.idleAwaitingOutput = true;
+  }
+
+  if (boundary == OwnerRenderBoundary::BEGIN_REFUSED)
+  {
+    const bool outputWait = pass.idleAwaitingOutput;
+    pass = {};
+    pass.readiness = readiness;
+    pass.idleAwaitingAdmission = outputWait;
+    pass.idleAwaitingOutput = outputWait;
+  }
+  else
+    pass.retainedGuiWait = retainedGui &&
+                           (pass.idleAwaitingFeedback || pass.idleAwaitingVideoSelection);
+
+  pass.idlePresentPass = pass.idleAwaitingOutput || pass.idleAwaitingRelease ||
+                         pass.idleAwaitingVideoAdmission || pass.settledGui ||
+                         pass.idleAwaitingVideoSelection || pass.idleAwaitingFeedback;
+  return pass;
+}
+
 //! Absolute owner deadlines remain distinct from absent obligations and may only shorten
 //! an existing wait. Reusing an observation must not restart its time budget.
 inline std::chrono::steady_clock::time_point BoundOwnerWaitDeadline(

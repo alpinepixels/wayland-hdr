@@ -109,32 +109,6 @@ struct OwnerPresentationDeadlines
   std::optional<Clock::time_point> presentationRelease;
 };
 
-//! Legacy presentation pass classification (not a complete set of owner obligations).
-enum class IdlePresentWait
-{
-  //! The pass made progress, or the backend does not report idle passes.
-  NONE,
-  //! The next output is not published yet. Nothing notifies the application port for this.
-  OUTPUT,
-  //! An output is ready but may not be submitted until the previous submission's presentation
-  //! feedback arrives. The feedback handoff notifies the application port.
-  PRESENTATION_FEEDBACK,
-  //! An output is ready but is held until a known time, so that it is shown on the vblank it was
-  //! selected for. Nothing notifies the application port at that time: wait for at most
-  //! the exact owner presentation release deadline.
-  PRESENTATION_RELEASE,
-  //! No actionable video input or outstanding runtime work was observed.
-  //! Producer publication notifies the application work signal.
-  VIDEO_ADMISSION,
-  //! Exact ordinary GUI content is settled; no output or feedback work was admitted.
-  SETTLED_GUI,
-  //! A verified early video selection with no independently progressing work.
-  VIDEO_SELECTION,
-  //! A committed native submission armed a callback which still closes the
-  //! render gate. The owner may wait briefly without a redundant probe pass.
-  POST_PRESENTATION_CALLBACK,
-};
-
 //! Independent observations from one backend pass. They describe scheduling facts, not
 //! authorization to admit, publish, present or retire resources. A feedback request ID
 //! does not establish physical presentation or even a committed native submission.
@@ -151,32 +125,19 @@ struct OwnerPresentationReadiness
   bool ordinaryGuiFeedbackPending{};
   bool postPresentationCallback{};
 
-  //! Temporary compatibility projection for the inherited application pass policy.
-  //! Do not discard the independent facts when selecting a legacy wait.
-  [[nodiscard]] constexpr IdlePresentWait LegacyWait() const noexcept
-  {
-    if (postPresentationCallback)
-      return IdlePresentWait::POST_PRESENTATION_CALLBACK;
-    if (outputRetry)
-      return IdlePresentWait::OUTPUT;
-    if (!steadyStateIdle)
-      return IdlePresentWait::NONE;
-    if (releaseHeld)
-      return IdlePresentWait::PRESENTATION_RELEASE;
-    if (sdrExecutionOutstanding)
-      return IdlePresentWait::OUTPUT;
-    if (videoAdmissionIdle)
-      return IdlePresentWait::VIDEO_ADMISSION;
-    if (settledGui)
-      return IdlePresentWait::SETTLED_GUI;
-    if (earlyVideoSelection)
-      return IdlePresentWait::VIDEO_SELECTION;
-    return feedbackRequested ? IdlePresentWait::PRESENTATION_FEEDBACK : IdlePresentWait::OUTPUT;
-  }
-
   [[nodiscard]] constexpr bool QualifiedReleaseHold() const noexcept
   {
     return steadyStateIdle && !outputRetry && releaseHeld;
+  }
+
+  //! Transitional feedback delivery qualification. Feedback requests alone do not
+  //! authorize a wait or prove presentation; preserve the prior wake policy.
+  [[nodiscard]] constexpr bool QualifiedFeedbackWake() const noexcept
+  {
+    return ordinaryGuiFeedbackPending ||
+           (!postPresentationCallback && !outputRetry && steadyStateIdle && !releaseHeld &&
+            !sdrExecutionOutstanding && !videoAdmissionIdle && !settledGui &&
+            (earlyVideoSelection || feedbackRequested));
   }
 };
 
@@ -253,12 +214,6 @@ public:
     return {};
   }
 
-  //! Transitional projection retained for legacy callers; no backend stores this classification.
-  [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept
-  {
-    return ConsumeOwnerPresentationReadiness().LegacyWait();
-  }
-
   //! Owner-thread snapshot of independently qualified deadlines from the current render pass.
   //! Empty means no qualified deadline, not an expired deadline. Grants no rendering permission.
   [[nodiscard]] virtual OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept
@@ -281,7 +236,7 @@ public:
   [[nodiscard]] virtual bool ProgressOwnerExecutionCompletion() noexcept { return false; }
 
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
-  //! bound expires. Use only after a pass reported IdlePresentWait::OUTPUT: every step that
+  //! bound expires. Use only after a pass qualified an output wait: every step that
   //! publishes the next output ends in GPU completion, which no thread reports to the
   //! application port. This grants no rendering permission.
   [[nodiscard]] virtual IdlePresentProgressWait WaitForIdlePresentProgress(

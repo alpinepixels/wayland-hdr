@@ -6,7 +6,6 @@
 #include "application/ApplicationPresentationPolicy.h"
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
-#include "windowing/WinSystem.h"
 
 #include <memory>
 #include <vector>
@@ -299,32 +298,39 @@ TEST(TestApplicationPresentationPolicy, OwnerDeadlineDoesNotRestartAfterNotifica
 
 TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessRetainsConcurrentObservations)
 {
+  using KODI::APPLICATION::DescribeOwnerRenderPass;
   OwnerPresentationReadiness readiness;
   readiness.steadyStateIdle = true;
   readiness.releaseHeld = true;
   readiness.sdrExecutionOutstanding = true;
   readiness.feedbackRequested = true;
   readiness.ordinaryGuiFeedbackPending = true;
-  EXPECT_EQ(readiness.LegacyWait(), IdlePresentWait::PRESENTATION_RELEASE);
-  EXPECT_TRUE(readiness.QualifiedReleaseHold());
-  EXPECT_TRUE(readiness.sdrExecutionOutstanding);
-  EXPECT_TRUE(readiness.feedbackRequested);
-  EXPECT_TRUE(readiness.ordinaryGuiFeedbackPending);
+  const auto held = DescribeOwnerRenderPass(readiness, true);
+  EXPECT_TRUE(held.idleAwaitingRelease);
+  EXPECT_TRUE(held.readiness.QualifiedReleaseHold());
+  EXPECT_TRUE(held.readiness.sdrExecutionOutstanding);
+  EXPECT_TRUE(held.readiness.feedbackRequested);
+  EXPECT_TRUE(held.readiness.ordinaryGuiFeedbackPending);
+  EXPECT_FALSE(held.retainedGuiWait);
   readiness.releaseHeld = false;
-  EXPECT_EQ(readiness.LegacyWait(), IdlePresentWait::OUTPUT);
-  EXPECT_TRUE(readiness.feedbackRequested);
+  const auto output = DescribeOwnerRenderPass(readiness, true);
+  EXPECT_TRUE(output.idleAwaitingOutput);
+  EXPECT_TRUE(output.readiness.feedbackRequested);
   readiness.sdrExecutionOutstanding = false;
-  EXPECT_EQ(readiness.LegacyWait(), IdlePresentWait::PRESENTATION_FEEDBACK);
-  readiness = {};
-  EXPECT_EQ(readiness.LegacyWait(), IdlePresentWait::NONE);
-  EXPECT_FALSE(readiness.QualifiedReleaseHold());
-  EXPECT_FALSE(readiness.feedbackRequested);
+  const auto feedback = DescribeOwnerRenderPass(readiness, true);
+  EXPECT_TRUE(feedback.idleAwaitingFeedback);
+  EXPECT_TRUE(feedback.retainedGuiWait);
+  const auto empty = DescribeOwnerRenderPass({});
+  EXPECT_FALSE(empty.idlePresentPass);
+  EXPECT_FALSE(empty.readiness.QualifiedReleaseHold());
+  EXPECT_FALSE(empty.readiness.feedbackRequested);
 }
 
 TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessPreservesCompatibilityPriority)
 {
-  // Exhaustively compare the projection against the previous pass classification.
-  for (unsigned mask = 0; mask < 512; ++mask)
+  using namespace KODI::APPLICATION;
+  enum class Previous { NONE, OUTPUT, RELEASE, ADMISSION, GUI, SELECTION, FEEDBACK, CALLBACK };
+  for (unsigned mask = 0; mask < 1024; ++mask)
   {
     const auto bit = [mask](unsigned n) { return (mask & (1u << n)) != 0; };
     OwnerPresentationReadiness r;
@@ -337,17 +343,46 @@ TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessPreservesCompa
     r.earlyVideoSelection = bit(6);
     r.feedbackRequested = bit(7);
     r.postPresentationCallback = bit(8);
-    const auto previous = r.postPresentationCallback ? IdlePresentWait::POST_PRESENTATION_CALLBACK
-        : r.outputRetry ? IdlePresentWait::OUTPUT
-        : !r.steadyStateIdle ? IdlePresentWait::NONE
-        : r.releaseHeld ? IdlePresentWait::PRESENTATION_RELEASE
-        : r.sdrExecutionOutstanding ? IdlePresentWait::OUTPUT
-        : r.videoAdmissionIdle ? IdlePresentWait::VIDEO_ADMISSION
-        : r.settledGui ? IdlePresentWait::SETTLED_GUI
-        : r.earlyVideoSelection ? IdlePresentWait::VIDEO_SELECTION
-        : r.feedbackRequested ? IdlePresentWait::PRESENTATION_FEEDBACK : IdlePresentWait::OUTPUT;
-    EXPECT_EQ(r.LegacyWait(), previous) << mask;
+    r.ordinaryGuiFeedbackPending = bit(9);
+    const auto previous = r.postPresentationCallback ? Previous::CALLBACK
+        : r.outputRetry ? Previous::OUTPUT
+        : !r.steadyStateIdle ? Previous::NONE
+        : r.releaseHeld ? Previous::RELEASE
+        : r.sdrExecutionOutstanding ? Previous::OUTPUT
+        : r.videoAdmissionIdle ? Previous::ADMISSION
+        : r.settledGui ? Previous::GUI
+        : r.earlyVideoSelection ? Previous::SELECTION
+        : r.feedbackRequested ? Previous::FEEDBACK : Previous::OUTPUT;
+    const auto pass = DescribeOwnerRenderPass(r, true);
+    EXPECT_EQ(pass.frameCallbackPending, previous == Previous::CALLBACK) << mask;
+    EXPECT_EQ(pass.postPresentationCallback, previous == Previous::CALLBACK) << mask;
+    EXPECT_EQ(pass.idleAwaitingOutput, previous == Previous::OUTPUT) << mask;
+    EXPECT_EQ(pass.idleAwaitingRelease, previous == Previous::RELEASE) << mask;
+    EXPECT_EQ(pass.idleAwaitingVideoAdmission, previous == Previous::ADMISSION) << mask;
+    EXPECT_EQ(pass.settledGui, previous == Previous::GUI) << mask;
+    EXPECT_EQ(pass.idleAwaitingVideoSelection, previous == Previous::SELECTION) << mask;
+    EXPECT_EQ(pass.idleAwaitingFeedback, previous == Previous::FEEDBACK) << mask;
+    EXPECT_EQ(pass.retainedGuiWait,
+              previous == Previous::FEEDBACK || previous == Previous::SELECTION) << mask;
+    EXPECT_EQ(pass.idlePresentPass,
+              previous != Previous::NONE && previous != Previous::CALLBACK) << mask;
     EXPECT_EQ(r.QualifiedReleaseHold(),
               r.steadyStateIdle && !r.outputRetry && r.releaseHeld) << mask;
+    EXPECT_EQ(r.QualifiedFeedbackWake(), r.ordinaryGuiFeedbackPending ||
+              previous == Previous::FEEDBACK || previous == Previous::SELECTION) << mask;
+    EXPECT_EQ(pass.readiness.sdrExecutionOutstanding, r.sdrExecutionOutstanding) << mask;
+    EXPECT_EQ(pass.readiness.feedbackRequested, r.feedbackRequested) << mask;
+    EXPECT_EQ(pass.readiness.releaseHeld, r.releaseHeld) << mask;
+    const auto refused = DescribeOwnerRenderPass(r, true, OwnerRenderBoundary::BEGIN_REFUSED);
+    EXPECT_EQ(refused.idleAwaitingAdmission, previous == Previous::OUTPUT) << mask;
+    EXPECT_EQ(refused.idleAwaitingOutput, previous == Previous::OUTPUT) << mask;
+    EXPECT_EQ(refused.idlePresentPass, previous == Previous::OUTPUT) << mask;
+    EXPECT_FALSE(refused.retainedGuiWait) << mask;
+    EXPECT_FALSE(refused.frameCallbackPending) << mask;
+    const auto gated = DescribeOwnerRenderPass(r, true, OwnerRenderBoundary::CALLBACK_GATE);
+    EXPECT_TRUE(gated.frameCallbackPending) << mask;
+    EXPECT_FALSE(gated.postPresentationCallback) << mask;
+    EXPECT_FALSE(gated.idlePresentPass) << mask;
+    EXPECT_FALSE(gated.retainedGuiWait) << mask;
   }
 }

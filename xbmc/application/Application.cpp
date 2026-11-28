@@ -1591,39 +1591,6 @@ constexpr float IDLE_FEEDBACK_BOUND_MS = 1.0f;
 constexpr float IDLE_OUTPUT_POLL_MS = 0.25f;
 } // namespace
 
-CApplication::RenderPassOpportunity CApplication::ClassifyRenderPass(RenderIterationResult result)
-{
-  RenderPassOpportunity pass;
-  pass.postPresentationCallback =
-      result == RenderIterationResult::AWAITING_POST_PRESENTATION_CALLBACK;
-  pass.frameCallbackPending = result == RenderIterationResult::FRAME_CALLBACK_PENDING ||
-                              pass.postPresentationCallback;
-  pass.idleAwaitingAdmission = result == RenderIterationResult::AWAITING_RENDER_ADMISSION;
-  // A refused begin waits for the same GPU progress as an output wait.
-  pass.idleAwaitingOutput =
-      result == RenderIterationResult::AWAITING_OUTPUT || pass.idleAwaitingAdmission;
-  pass.idleAwaitingRelease = result == RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
-  pass.idleAwaitingVideoAdmission =
-      result == RenderIterationResult::AWAITING_VIDEO_ADMISSION;
-  pass.retainedGuiWait =
-      result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI ||
-      result == RenderIterationResult::AWAITING_VIDEO_SELECTION_RETAINED_GUI;
-  pass.settledGui = result == RenderIterationResult::AWAITING_SETTLED_GUI;
-  pass.idleAwaitingVideoSelection =
-      result == RenderIterationResult::AWAITING_VIDEO_SELECTION ||
-      result == RenderIterationResult::AWAITING_VIDEO_SELECTION_RETAINED_GUI;
-  pass.idlePresentPass = pass.settledGui || pass.idleAwaitingVideoSelection ||
-                         pass.idleAwaitingOutput || pass.idleAwaitingRelease ||
-                         pass.idleAwaitingVideoAdmission || pass.retainedGuiWait ||
-                         result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
-  if (pass.frameCallbackPending)
-  {
-    if (const auto* const winSystem = CServiceBroker::GetWinSystem())
-      pass.pendingFrameCallbackIdentity = winSystem->PendingFrameCallbackDiagnosticIdentity();
-  }
-  return pass;
-}
-
 void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                             uint64_t appIteration,
                                             uint64_t wakeGeneration,
@@ -2316,21 +2283,33 @@ void CApplication::RenderLoopPassRender(uint64_t pass)
     Render();
     return;
   }
-  const RenderIterationResult result = RenderFrame();
+  const auto result = RenderFrame();
   if (m_bStop)
     return;
-  WaitForRenderOpportunity(ClassifyRenderPass(result),
+  WaitForRenderOpportunity(result,
                            KODI::UTILS::CurrentFlightApplicationIteration(), pass, nullptr,
                            nullptr);
 }
 
-CApplication::RenderIterationResult CApplication::RenderFrame()
+CApplication::RenderPassOpportunity CApplication::RenderFrame()
 {
   KODI::UTILS::FlightDiagnosticSpan renderSpan(KODI::UTILS::FlightGuiPathReason::APPLICATION_RENDER,
                                                {m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0, 0, 0});
   // do not render if we are stopped or in background
   if (m_bStop)
-    return RenderIterationResult::PROGRESSED;
+    return {};
+
+  const auto describe = [](OwnerPresentationReadiness readiness, bool retainedGui,
+                           KODI::APPLICATION::OwnerRenderBoundary boundary)
+  {
+    auto pass = KODI::APPLICATION::DescribeOwnerRenderPass(readiness, retainedGui, boundary);
+    if (pass.frameCallbackPending)
+    {
+      if (const auto* winSystem = CServiceBroker::GetWinSystem())
+        pass.pendingFrameCallbackIdentity = winSystem->PendingFrameCallbackDiagnosticIdentity();
+    }
+    return pass;
+  };
 
   // Wayland frame callbacks pace rendering, not the application owner. Keep Process()/FrameMove()
   // active while this nonblocking gate is closed, but do not repeatedly execute the full GUI and
@@ -2338,7 +2317,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   if (!CServiceBroker::GetWinSystem()->PrepareRenderFrame())
   {
     renderSpan.SetResult(0);
-    return RenderIterationResult::FRAME_CALLBACK_PENDING;
+    return describe({}, false, KODI::APPLICATION::OwnerRenderBoundary::CALLBACK_GATE);
   }
 
   // Opt-in only. This reserves the render-pass/swap correlation before GUI
@@ -2376,10 +2355,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   {
     // A refused begin ran no GUI, video or presentation pass. Only the backend knows whether it
     // is waiting in steady state; without that report, retry at once as before.
-    return CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness().LegacyWait() ==
-                   IdlePresentWait::OUTPUT
-               ? RenderIterationResult::AWAITING_RENDER_ADMISSION
-               : RenderIterationResult::PROGRESSED;
+    return describe(CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness(), false,
+                    KODI::APPLICATION::OwnerRenderBoundary::BEGIN_REFUSED);
   }
 
   const bool guiEnabled = appPower->GetRenderGUI();
@@ -2698,31 +2675,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   const bool retainedGuiWait = retainedGui && nativeVulkanRetention && endRender && videoLayer &&
                                !hasRendered && !guiReconstructionRequested &&
                                !endGuiReconstructionRequested;
-  const auto readiness = CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness();
-  switch (readiness.LegacyWait())
-  {
-    case IdlePresentWait::OUTPUT:
-      return RenderIterationResult::AWAITING_OUTPUT;
-    case IdlePresentWait::VIDEO_ADMISSION:
-      return RenderIterationResult::AWAITING_VIDEO_ADMISSION;
-    case IdlePresentWait::PRESENTATION_FEEDBACK:
-      // Do not carry retention across passes, a reconstruction request, or a failed render.
-      return retainedGuiWait
-                 ? RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI
-                 : RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
-    case IdlePresentWait::PRESENTATION_RELEASE:
-      return RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
-    case IdlePresentWait::SETTLED_GUI:
-      return RenderIterationResult::AWAITING_SETTLED_GUI;
-    case IdlePresentWait::VIDEO_SELECTION:
-      return retainedGuiWait ? RenderIterationResult::AWAITING_VIDEO_SELECTION_RETAINED_GUI
-                             : RenderIterationResult::AWAITING_VIDEO_SELECTION;
-    case IdlePresentWait::POST_PRESENTATION_CALLBACK:
-      return RenderIterationResult::AWAITING_POST_PRESENTATION_CALLBACK;
-    case IdlePresentWait::NONE:
-      break;
-  }
-  return RenderIterationResult::PROGRESSED;
+  return describe(CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness(),
+                  retainedGuiWait, KODI::APPLICATION::OwnerRenderBoundary::PRESENTATION_PASS);
 }
 
 bool CApplication::OnAction(const CAction& action)
@@ -3681,8 +3635,7 @@ int CApplication::Run()
     RenderPassOpportunity pass;
     if (renderGUI && !m_bStop)
     {
-      const RenderIterationResult renderResult = RenderFrame();
-      pass = ClassifyRenderPass(renderResult);
+      pass = RenderFrame();
 
       const auto* const budgetWinSystem =
           collectPassBudget ? CServiceBroker::GetWinSystem() : nullptr;
@@ -3694,39 +3647,23 @@ int CApplication::Run()
                                    std::chrono::steady_clock::now() - passStartTime)
                                    .count();
         budgetRefreshNs = refreshPhase->refreshNs;
-        switch (renderResult)
+        if (pass.postPresentationCallback || (!pass.frameCallbackPending && !pass.idlePresentPass))
         {
-          case RenderIterationResult::PROGRESSED:
-          case RenderIterationResult::AWAITING_POST_PRESENTATION_CALLBACK:
-          {
-            progressedPassNs.Add(passNs);
-            progressedEndPhaseNs.Add(refreshPhase->sinceVblankNs);
-            // Ended in the last millisecond before the next vblank: too late for most
-            // compositors to latch for that refresh.
-            constexpr int64_t LATE_WINDOW_NS = 1'000'000;
-            if (refreshPhase->refreshNs - refreshPhase->sinceVblankNs < LATE_WINDOW_NS)
-              ++budgetLateProgressedPasses;
-            break;
-          }
-          case RenderIterationResult::AWAITING_OUTPUT:
-            idlePassNs.Add(passNs);
-            break;
-          case RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK:
-          case RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI:
-            idlePassNs.Add(passNs);
+          progressedPassNs.Add(passNs);
+          progressedEndPhaseNs.Add(refreshPhase->sinceVblankNs);
+          // Ended in the last millisecond before the next vblank: too late for most
+          // compositors to latch for that refresh.
+          constexpr int64_t LATE_WINDOW_NS = 1'000'000;
+          if (refreshPhase->refreshNs - refreshPhase->sinceVblankNs < LATE_WINDOW_NS)
+            ++budgetLateProgressedPasses;
+        }
+        else if (pass.frameCallbackPending)
+          ++budgetCallbackPasses;
+        else if (pass.idlePresentPass)
+        {
+          idlePassNs.Add(passNs);
+          if (pass.idleAwaitingFeedback)
             ++budgetFeedbackPasses;
-            break;
-          case RenderIterationResult::AWAITING_PRESENTATION_RELEASE:
-          case RenderIterationResult::AWAITING_RENDER_ADMISSION:
-          case RenderIterationResult::AWAITING_VIDEO_ADMISSION:
-          case RenderIterationResult::AWAITING_SETTLED_GUI:
-          case RenderIterationResult::AWAITING_VIDEO_SELECTION:
-          case RenderIterationResult::AWAITING_VIDEO_SELECTION_RETAINED_GUI:
-            idlePassNs.Add(passNs);
-            break;
-          case RenderIterationResult::FRAME_CALLBACK_PENDING:
-            ++budgetCallbackPasses;
-            break;
         }
       }
     }

@@ -2671,7 +2671,7 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
   // target is therefore shown a refresh early or on time by chance. Release it just after the
   // vblank ahead of its target instead: that vblank's latch has certainly passed then, and the
   // target's own latch is most of a refresh away. The application owner waits for the release
-  // (IdlePresentWait::PRESENTATION_RELEASE); no compositor event marks it.
+  // (the presentation release deadline); no compositor event marks it.
   constexpr int64_t MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
   constexpr int64_t RELEASE_AFTER_VBLANK_NS = 200'000;
   if (!m_latchWindowTarget || m_latchWindowTarget->submitted ||
@@ -5769,7 +5769,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // This is a bounded, exact retry edge for the initial SDR GUI candidate only. It does not
   // create presentation feedback or call the native presenter until the held output exists.
   // What it waits for is GPU completion of that output, so the application owner waits on the
-  // foundation timeline (IdlePresentWait::OUTPUT) and retries. It must not request a frame
+  // foundation timeline (the output wait) and retries. It must not request a frame
   // callback: the surface has never shown a buffer, and a compositor sends the callback of a
   // buffer-less commit to an unmapped surface only when something else repaints the output. On a
   // still screen it never arrives, the render gate then refuses every later pass, and startup
@@ -7491,12 +7491,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       runtime->FrameCoordinator() &&
       runtime->FrameCoordinator()->GuiPresentationDemand().CurrentState() ==
           VulkanGuiPresentationDemand::State::AWAITING_FEEDBACK;
-  // Keep the existing feedback wake policy until independent feedback dispatch is qualified.
-  const auto legacyWait = m_ownerPresentationReadiness.LegacyWait();
-  SetOwnerAwaitingPresentationFeedback(
-      legacyWait == IdlePresentWait::PRESENTATION_FEEDBACK ||
-      legacyWait == IdlePresentWait::VIDEO_SELECTION ||
-      m_ownerPresentationReadiness.ordinaryGuiFeedbackPending);
+  // Preserve feedback delivery qualification independently of the application wait projection.
+  SetOwnerAwaitingPresentationFeedback(m_ownerPresentationReadiness.QualifiedFeedbackWake());
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.

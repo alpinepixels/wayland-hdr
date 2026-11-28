@@ -43,6 +43,10 @@ class CServiceManager;
 class CSettingsComponent;
 class CSplash;
 class CWinSystemBase;
+namespace KODI::APPLICATION
+{
+struct OwnerRenderPassOpportunity;
+}
 namespace KODI::UTILS
 {
 class CRefreshPassBudgetSamples;
@@ -274,50 +278,9 @@ public:
 private:
   void StartDeferredStartupVideoPlaybackIfReady();
 
-  enum class RenderIterationResult
-  {
-    FRAME_CALLBACK_PENDING,
-    PROGRESSED,
-    //! The render path ran but the backend submitted nothing and had no
-    //! presentation state to advance. The owner may wait for application work
-    //! instead of immediately running the path again. The two results differ
-    //! in what ends the wait: see IdlePresentWait.
-    AWAITING_OUTPUT,
-    AWAITING_PRESENTATION_FEEDBACK,
-    //! Same feedback wait, with a clean native GUI publication qualified in this pass.
-    AWAITING_PRESENTATION_FEEDBACK_RETAINED_GUI,
-    //! An output is held until a known time; see IdlePresentWait::PRESENTATION_RELEASE.
-    AWAITING_PRESENTATION_RELEASE,
-    //! The backend refused to begin a frame while in steady state, so nothing was rendered or
-    //! presented. What it waits for is owner-progressed backend state (GPU completion,
-    //! retirement), not the next frame, so the wait is a short GPU-progress wait.
-    AWAITING_RENDER_ADMISSION,
-    AWAITING_VIDEO_ADMISSION,
-    AWAITING_SETTLED_GUI,
-    AWAITING_VIDEO_SELECTION,
-    //! Exact selection deadline and a clean native GUI publication from this pass.
-    AWAITING_VIDEO_SELECTION_RETAINED_GUI,
-    //! A successful native present already established the next callback gate.
-    AWAITING_POST_PRESENTATION_CALLBACK,
-  };
+  using RenderPassOpportunity = KODI::APPLICATION::OwnerRenderPassOpportunity;
+  [[nodiscard]] RenderPassOpportunity RenderFrame();
 
-  [[nodiscard]] RenderIterationResult RenderFrame();
-
-  //! What a render pass left for its owner to wait for.
-  struct RenderPassOpportunity
-  {
-    bool frameCallbackPending{false};
-    bool idlePresentPass{false};
-    bool idleAwaitingOutput{false};
-    bool idleAwaitingAdmission{false};
-    bool idleAwaitingRelease{false};
-    uint64_t pendingFrameCallbackIdentity{0};
-    bool idleAwaitingVideoAdmission{false};
-    bool retainedGuiWait{false};
-    bool settledGui{false};
-    bool idleAwaitingVideoSelection{false};
-    bool postPresentationCallback{false};
-  };
   //! Idle-wait counters reported by the owner loop's periodic summary.
   struct RenderPassIdleCounters
   {
@@ -335,7 +298,6 @@ private:
     uint64_t idleVideoSelectionWaits{0};
     uint64_t idleVideoSelectionWaitsNotified{0};
   };
-  [[nodiscard]] static RenderPassOpportunity ClassifyRenderPass(RenderIterationResult result);
   //! The single owner of the wait after a render pass: GPU progress for a held output, then the
   //! application work signal (input, messages, frame callback, presentation feedback). Used by
   //! Run() and by every ProcessRenderLoop() pass, so a pass that presented nothing never re-runs
