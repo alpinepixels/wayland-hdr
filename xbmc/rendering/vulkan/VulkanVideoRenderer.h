@@ -109,6 +109,7 @@ public:
                     unsigned int alpha) override;
   bool RenderCapture(int, CRenderCapture*) override { return false; }
   KODI::VIDEO::RendererColorCapabilities GetColorCapabilities() const override;
+  KODI::VIDEO::RendererColorCapabilities GetPlanningColorCapabilities() const override;
 
   KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
   GetOutputPreparationRenderTargetSnapshot() const override;
@@ -430,6 +431,7 @@ private:
   bool m_configured{};
   std::optional<ConfigurationKey> m_configurationKey;
 
+  [[nodiscard]] std::optional<KODI::VIDEO::RendererColorCapabilities> GetRealizedColorCapabilities() const;
   [[nodiscard]] VulkanRuntimeExecutionAuthority::Lease AcquireConfigurationLease() const noexcept;
   [[nodiscard]] static std::pair<int, uint64_t> FrameKey(const RenderFrameHandle& handle) noexcept
   {

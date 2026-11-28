@@ -1,6 +1,8 @@
 
 #include "VulkanRuntimeGenerationController.h"
 
+#include "VulkanColorOperations.h"
+
 #include "cores/VideoPlayer/VideoColorPolicySnapshots.h"
 #include "utils/FlightRecorder.h"
 #include "utils/VideoDiagnosticControl.h"
@@ -2141,6 +2143,7 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
 
 void VulkanRuntimeGenerationController::RequestShutdown() noexcept
 {
+  m_executionAuthority->ClearProspectiveColorCapabilities();
   if (m_activationTransaction &&
       m_activationTransaction->phase == ActivationTransactionPhase::COMMITTING)
   {
@@ -2405,12 +2408,19 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
 {
   const ScopeExit refreshPendingEnvironmentTransition{[this] {
     RefreshPendingEnvironmentTransitionObservation();
+    if (m_state.ShutdownRequested() ||
+        m_state.CurrentState() == VulkanRuntimeGenerationState::State::UNAVAILABLE)
+      m_executionAuthority->ClearProspectiveColorCapabilities();
   }};
   using State = VulkanRuntimeGenerationState::State;
   // Keep the entry observation used by diagnostics as the same immutable snapshot consumed by
   // this progression pass. Acquiring a second host snapshot here was observable to test hosts and
   // could describe a later native state than the diagnostic immediately above it.
   const auto snapshot = m_host.AcquireSnapshot();
+  // Only the non-steady-state owner path validates recovery planning evidence.
+  if (m_state.CurrentState() != State::ACTIVE || m_discardedGeometrySuccessorRetirement)
+    m_executionAuthority->ValidateProspectiveColorCapabilities(
+        snapshot ? snapshot->physicalDeviceIdentity : std::nullopt);
 
   // J6E5FB: observe the exact progression entry even when an early activation guard bypasses
   // normal progression. The captured snapshot is also reused below if this pass proceeds.
@@ -2726,6 +2736,17 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       }
       // Release is committed exactly once. Do not nominate or render a replacement here.
       retirement.activationTicket.reset();
+      const auto foundation = retirement.freshPlanningFoundation.lock();
+      if (!m_state.ShutdownRequested() && m_currentRuntime && foundation &&
+          m_currentRuntime->FoundationDomain() == foundation &&
+          retirement.freshPlanningCapabilities)
+      {
+        m_executionAuthority->PublishProspectiveColorCapabilities(
+            foundation, *retirement.freshPlanningCapabilities,
+            snapshot ? snapshot->physicalDeviceIdentity : std::nullopt);
+      }
+      retirement.freshPlanningCapabilities.reset();
+      retirement.freshPlanningFoundation.reset();
       m_lastProgressFailureReason = "RETIRED_ACTIVATION_RELEASED";
       return VulkanRuntimeGenerationProgress::WAITING;
     }
@@ -8067,6 +8088,19 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
     return false;
   }
 
+  std::optional<KODI::VIDEO::RendererColorCapabilities> freshPlanningCapabilities;
+  std::weak_ptr<VulkanRuntimeFoundation> freshPlanningFoundation;
+  if (releaseForFreshPreparation && m_currentRuntime->FoundationDomain() &&
+      m_currentRuntime->FoundationDomain() == m_retainedPredecessor->FoundationDomain())
+  {
+    const auto* graph = m_currentRuntime->VideoGraphForExecution();
+    const auto valid = graph ? graph->RuntimeValidityToken() : nullptr;
+    if (graph && valid && valid->load(std::memory_order_acquire))
+    {
+      freshPlanningCapabilities = DescribeVulkanGraphColorCapabilities(*graph);
+      freshPlanningFoundation = m_currentRuntime->FoundationDomain();
+    }
+  }
   const auto authority = *pending->videoOutputActivationAuthority;
   const auto candidateRuntime = pending->candidateRuntime;
   const auto correlation = pending->reservation.correlation;
@@ -8118,7 +8152,9 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
       true,
       ticket,
       false,
-      releaseForFreshPreparation};
+      releaseForFreshPreparation,
+      std::move(freshPlanningCapabilities),
+      std::move(freshPlanningFoundation)};
   const auto owner = pending->candidateRuntime.owner;
   m_pendingFirstPresentationAuthority.reset();
   m_firstPresentationAuthorityClaimed = false;

@@ -5,6 +5,9 @@
 
 #include "VulkanColorOperations.h"
 
+#include "VulkanRuntimeVideoGraph.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboHdr10PlusCapability.h"
+
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboQualifiedColorOperation.h"
 
 namespace KODI::RENDERING::VULKAN
@@ -45,6 +48,53 @@ void ApplyVulkanColorOperationCapabilities(KODI::VIDEO::RendererColorCapabilitie
           : VideoToneMapMethodCapability::NONE;
   // Only an operation the GPU runs with peak detection is in the set.
   capabilities.peakDetection = operations.AdmitsPeakDetection();
+}
+
+VulkanColorOperationFacts VulkanGraphColorOperationFacts(const VulkanRuntimeVideoGraph& graph)
+{
+  return {graph.SupportsHdr10SignalContainment(), graph.DolbyVisionCapability(),
+          KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability(),
+          graph.SupportsPeakDetection()};
+}
+
+KODI::VIDEO::RendererColorCapabilities DescribeVulkanGraphColorCapabilities(
+    const VulkanRuntimeVideoGraph& graph)
+{
+  KODI::VIDEO::RendererColorCapabilities capabilities;
+  capabilities.sourceImport = VulkanRuntimeVideoGraph::ResolveSourceImportCapability(
+      graph.SupportsSoftwareImport(), graph.SupportsHardwareImport(),
+      graph.SupportsFieldAwareExecution());
+  capabilities.renderTargetMode = graph.RenderTargetMode();
+  // HLG-to-PQ needs the imported linear-composition execution that PQ output
+  // processing uses. HLG-to-SDR is not an operation of this executor yet.
+  capabilities.hlg =
+      (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
+       capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
+              capabilities.renderTargetMode ==
+                  KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT
+          ? KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ
+          : KODI::VIDEO::HlgProcessingCapability::NONE;
+  capabilities.pqToneMapping =
+      (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
+       capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
+      capabilities.renderTargetMode ==
+          KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  // The declared operation set and everything derived from it (tone-map methods, peak detection):
+  // advertising either without an admitting operation makes policy request work
+  // AdmitQualifiedExecution() refuses.
+  ApplyVulkanColorOperationCapabilities(capabilities, VulkanGraphColorOperationFacts(graph));
+  capabilities.hdr10SignalContainment = graph.SupportsHdr10SignalContainment();
+  capabilities.dolbyVision = graph.DolbyVisionCapability();
+  capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
+  // Every Vulkan video execution goes through the libplacebo params builder,
+  // which maps and qualifies the scaler presets on DIRECT and processing routes.
+  capabilities.scalerPresets = true;
+  // The same builder executes brightness and contrast as libplacebo's colour adjustment where
+  // policy grants them.
+  capabilities.pictureAdjustments = true;
+  // The builder also executes the debanding presets, grain-free.
+  capabilities.debanding = true;
+  return capabilities;
 }
 
 VulkanColorOperationAdmission AdmitVulkanColorOperation(

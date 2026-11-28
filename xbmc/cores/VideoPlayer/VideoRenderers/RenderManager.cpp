@@ -12595,7 +12595,7 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
   {
     std::unique_lock stateLock(m_statelock);
     if (m_pRenderer)
-      coherentCandidate.renderer = m_pRenderer->GetColorCapabilities();
+      coherentCandidate.renderer = m_pRenderer->GetPlanningColorCapabilities();
   }
 
   KODI::VIDEO::VideoColorPolicySnapshots snapshots;
@@ -12637,7 +12637,7 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
           m_configuredCadenceSourceLifetime == lifetime &&
           m_pRenderer->GetRendererExecutionGeneration() != 0 &&
           KODI::VIDEO::HasSameRendererColorCapabilities(
-              snapshots.renderer, m_pRenderer->GetColorCapabilities()))
+              snapshots.renderer, m_pRenderer->GetPlanningColorCapabilities()))
       {
         if (adaptationEvidence->effectivePresentationCadence.value !=
             ExactPositiveRationalFromFloat(m_fps))

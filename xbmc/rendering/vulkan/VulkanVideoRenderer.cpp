@@ -8,7 +8,6 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
-#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboHdr10PlusCapability.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboScalerPresets.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
@@ -39,14 +38,6 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
-// The executor facts that select this graph's catalogue operations.
-VulkanColorOperationFacts ColorOperationFacts(const VulkanRuntimeVideoGraph& graph)
-{
-  return {graph.SupportsHdr10SignalContainment(), graph.DolbyVisionCapability(),
-          KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability(),
-          graph.SupportsPeakDetection()};
-}
-
 constexpr std::string_view RENDERER_ID{"vulkan-native"};
 
 const char* Vd5LayoutName(KODI::VIDEO::VideoSourceLayoutKind kind)
@@ -590,7 +581,7 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
                   "QUALIFIED_PROCESSING_UNSUPPORTED");
   // Operation shape: classify the request into the shared catalogue and admit it only if this
   // executor declares it (VulkanAdmittedColorOperations). Capabilities derive from the same set.
-  switch (AdmitVulkanColorOperation(request, ColorOperationFacts(*graph)))
+  switch (AdmitVulkanColorOperation(request, VulkanGraphColorOperationFacts(*graph)))
   {
     case VulkanColorOperationAdmission::ADMITTED:
       break;
@@ -1059,51 +1050,34 @@ RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
   return RendererSubmissionCapacity::UNKNOWN;
 }
 
-KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities() const
+std::optional<KODI::VIDEO::RendererColorCapabilities>
+VulkanVideoRenderer::GetRealizedColorCapabilities() const
 {
-  KODI::VIDEO::RendererColorCapabilities capabilities;
   auto configurationLease = AcquireConfigurationLease();
   auto* graph = configurationLease && configurationLease.Runtime()
                     ? configurationLease.Runtime()->VideoGraphForExecution()
                     : m_executionAuthority ? nullptr : m_graph;
   const auto runtimeValid = graph ? graph->RuntimeValidityToken() : m_runtimeValid;
   if (!graph || !runtimeValid || !runtimeValid->load(std::memory_order_acquire))
-    return capabilities;
+    return std::nullopt;
 
-  capabilities.sourceImport = VulkanRuntimeVideoGraph::ResolveSourceImportCapability(
-      graph->SupportsSoftwareImport(), graph->SupportsHardwareImport(),
-      graph->SupportsFieldAwareExecution());
-  capabilities.renderTargetMode = graph->RenderTargetMode();
-  // HLG-to-PQ needs the imported linear-composition execution that PQ output
-  // processing uses. HLG-to-SDR is not an operation of this executor yet.
-  capabilities.hlg =
-      (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
-       capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
-              capabilities.renderTargetMode ==
-                  KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT
-          ? KODI::VIDEO::HlgProcessingCapability::CONVERT_TO_PQ
-          : KODI::VIDEO::HlgProcessingCapability::NONE;
-  capabilities.pqToneMapping =
-      (capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::PROGRESSIVE_IMPORTABLE ||
-       capabilities.sourceImport == KODI::VIDEO::SourceImportCapability::FIELD_AWARE_IMPORTABLE) &&
-      capabilities.renderTargetMode ==
-          KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
-  // The declared operation set and everything derived from it (tone-map methods, peak detection):
-  // advertising either without an admitting operation makes policy request work
-  // AdmitQualifiedExecution() refuses.
-  ApplyVulkanColorOperationCapabilities(capabilities, ColorOperationFacts(*graph));
-  capabilities.hdr10SignalContainment = graph->SupportsHdr10SignalContainment();
-  capabilities.dolbyVision = graph->DolbyVisionCapability();
-  capabilities.hdr10Plus = KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability();
-  // Every Vulkan video execution goes through the libplacebo params builder,
-  // which maps and qualifies the scaler presets on DIRECT and processing routes.
-  capabilities.scalerPresets = true;
-  // The same builder executes brightness and contrast as libplacebo's colour adjustment where
-  // policy grants them.
-  capabilities.pictureAdjustments = true;
-  // The builder also executes the debanding presets, grain-free.
-  capabilities.debanding = true;
-  return capabilities;
+  return DescribeVulkanGraphColorCapabilities(*graph);
+}
+
+KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetColorCapabilities() const
+{
+  return GetRealizedColorCapabilities().value_or(KODI::VIDEO::RendererColorCapabilities{});
+}
+
+KODI::VIDEO::RendererColorCapabilities VulkanVideoRenderer::GetPlanningColorCapabilities() const
+{
+  // A realized graph is authoritative, including a realized unsupported capability.
+  if (const auto realized = GetRealizedColorCapabilities())
+    return *realized;
+  if (m_executionAuthority)
+    return m_executionAuthority->ProspectiveColorCapabilities().value_or(
+        KODI::VIDEO::RendererColorCapabilities{});
+  return {};
 }
 
 bool VulkanVideoRenderer::Supports(ERENDERFEATURE feature) const

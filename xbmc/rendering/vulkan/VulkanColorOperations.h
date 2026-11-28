@@ -12,6 +12,8 @@
 namespace KODI::RENDERING::VULKAN
 {
 
+class VulkanRuntimeVideoGraph;
+
 //! The executor facts that decide which catalogue operations the Vulkan runtime graph runs.
 struct VulkanColorOperationFacts
 {
@@ -43,6 +45,12 @@ struct VulkanColorOperationFacts
  */
 void ApplyVulkanColorOperationCapabilities(KODI::VIDEO::RendererColorCapabilities& capabilities,
                                            const VulkanColorOperationFacts& facts);
+
+//! Copy realized backend facts without retaining a graph or granting execution authority.
+[[nodiscard]] VulkanColorOperationFacts VulkanGraphColorOperationFacts(
+    const VulkanRuntimeVideoGraph& graph);
+[[nodiscard]] KODI::VIDEO::RendererColorCapabilities DescribeVulkanGraphColorCapabilities(
+    const VulkanRuntimeVideoGraph& graph);
 
 enum class VulkanColorOperationAdmission
 {

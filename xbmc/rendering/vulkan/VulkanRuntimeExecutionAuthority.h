@@ -8,10 +8,12 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
 class VulkanRuntimeBundle;
+class VulkanRuntimeFoundation;
 class VulkanVideoRenderer;
 class VulkanRuntimeVideoGraph;
 namespace TEST
@@ -216,6 +218,18 @@ public:
   void ClearCandidate(const RecordHandle& expected,
                       const char* reason = "UNSPECIFIED_CALLER") noexcept;
   void ClearAll(const char* reason = "UNSPECIFIED_CALLER") noexcept;
+  //! Owner-thread only. Planning facts from the exact retired graph are usable only while
+  //! its shared Foundation remains current. They cannot be converted into an execution lease.
+  void PublishProspectiveColorCapabilities(
+      const std::shared_ptr<VulkanRuntimeFoundation>& foundation,
+      KODI::VIDEO::RendererColorCapabilities capabilities,
+      const std::optional<GraphicsPhysicalDeviceIdentity>& observedDevice = std::nullopt) noexcept;
+  void ClearProspectiveColorCapabilities() noexcept;
+  void ValidateProspectiveColorCapabilities(
+      const std::optional<GraphicsPhysicalDeviceIdentity>& observedDevice) noexcept;
+  [[nodiscard]] std::optional<KODI::VIDEO::RendererColorCapabilities>
+  ProspectiveColorCapabilities() const noexcept;
+
   //! Applies one exact source lifetime to the currently selected active/candidate graphs while
   //! execution selection is held stable. This changes no work-ticket or presentation authority.
   void SetCanonicalSourceLifetimeAuthority(
@@ -269,6 +283,13 @@ private:
   mutable std::mutex m_mutex;
   RecordHandle m_active;
   RecordHandle m_candidate;
+  struct ProspectiveColorEvidence
+  {
+    std::weak_ptr<VulkanRuntimeFoundation> foundation;
+    GraphicsExecutionContextIdentity context;
+    KODI::VIDEO::RendererColorCapabilities capabilities;
+  };
+  std::optional<ProspectiveColorEvidence> m_prospectiveColorEvidence;
   uint64_t m_nextAuthorityGeneration{1};
 };
 } // namespace KODI::RENDERING::VULKAN

@@ -1508,6 +1508,9 @@ private:
     // Unlike a geometry-only continuation, environment recovery releases the obsolete
     // activation without nominating a successor from its sealed output requirements.
     bool releaseForFreshPreparation{};
+    // Copied backend facts, not an execution lease. Only usable on the preserved Foundation.
+    std::optional<KODI::VIDEO::RendererColorCapabilities> freshPlanningCapabilities{};
+    std::weak_ptr<VulkanRuntimeFoundation> freshPlanningFoundation{};
   };
 
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishInitial(

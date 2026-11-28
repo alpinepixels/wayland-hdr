@@ -53,6 +53,27 @@ void LogExecutionAuthorityMutation(
   logRecord("ACTIVE_AFTER", activeAfter);
   logRecord("CANDIDATE_AFTER", candidateAfter);
 }
+// Owner-thread observation only. Decoder-thread planning reads copied values, not native state.
+std::optional<GraphicsExecutionContextIdentity> ObservePlanningContext(
+    const std::shared_ptr<VulkanRuntimeFoundation>& foundation,
+    const std::optional<GraphicsPhysicalDeviceIdentity>& observedDevice) noexcept
+{
+  if (!foundation || !foundation->HasDevice() || foundation->Device().Get() == VK_NULL_HANDLE)
+    return std::nullopt;
+  const auto context = foundation->Device().ExecutionContext();
+  if (!context.IsValid() || (observedDevice && *observedDevice != context.physicalDevice))
+    return std::nullopt;
+  try
+  {
+    if (foundation->ObserveShutdown().status == VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE)
+      return std::nullopt;
+  }
+  catch (...)
+  {
+    return std::nullopt;
+  }
+  return context;
+}
 } // namespace
 
 VulkanRuntimeExecutionAuthority::Record::Record(
@@ -172,6 +193,8 @@ void VulkanRuntimeExecutionAuthority::PublishActive(RecordHandle record, const c
     activeBefore = m_active;
     candidateBefore = m_candidate;
     m_active = std::move(record);
+    if (m_active)
+      m_prospectiveColorEvidence.reset();
     activeAfter = m_active;
     candidateAfter = m_candidate;
   }
@@ -192,6 +215,8 @@ void VulkanRuntimeExecutionAuthority::PublishActiveAndClearCandidate(RecordHandl
     candidateBefore = m_candidate;
     m_candidate.reset();
     m_active = std::move(record);
+    if (m_active)
+      m_prospectiveColorEvidence.reset();
     activeAfter = m_active;
     candidateAfter = m_candidate;
   }
@@ -216,6 +241,8 @@ bool VulkanRuntimeExecutionAuthority::ReplaceActive(RecordHandle expected,
     activeBefore = m_active;
     candidateBefore = m_candidate;
     m_active = std::move(replacement);
+    if (m_active)
+      m_prospectiveColorEvidence.reset();
     activeAfter = m_active;
     candidateAfter = m_candidate;
   }
@@ -241,6 +268,8 @@ bool VulkanRuntimeExecutionAuthority::HandoffActiveToCandidate(
     candidateBefore = m_candidate;
     m_candidate.reset();
     m_active = std::move(expectedCandidate);
+    if (m_active)
+      m_prospectiveColorEvidence.reset();
     activeAfter = m_active;
     candidateAfter = m_candidate;
   }
@@ -259,6 +288,11 @@ void VulkanRuntimeExecutionAuthority::PublishCandidate(RecordHandle record, cons
     std::lock_guard lock(m_mutex);
     activeBefore = m_active;
     candidateBefore = m_candidate;
+    if (record && m_prospectiveColorEvidence &&
+        (record->ExecutionContext() != m_prospectiveColorEvidence->context ||
+         m_prospectiveColorEvidence->foundation.owner_before(record->Runtime()->FoundationDomain()) ||
+         record->Runtime()->FoundationDomain().owner_before(m_prospectiveColorEvidence->foundation)))
+      m_prospectiveColorEvidence.reset();
     m_candidate = std::move(record);
     activeAfter = m_active;
     candidateAfter = m_candidate;
@@ -321,9 +355,50 @@ void VulkanRuntimeExecutionAuthority::ClearAll(const char* reason) noexcept
     candidateBefore = m_candidate;
     m_candidate.reset();
     m_active.reset();
+    m_prospectiveColorEvidence.reset();
   }
   if (activeBefore || candidateBefore)
     LogExecutionAuthorityMutation("CLEAR_ALL", reason, activeBefore, candidateBefore, {}, {});
+}
+
+void VulkanRuntimeExecutionAuthority::PublishProspectiveColorCapabilities(
+    const std::shared_ptr<VulkanRuntimeFoundation>& foundation,
+    KODI::VIDEO::RendererColorCapabilities capabilities,
+    const std::optional<GraphicsPhysicalDeviceIdentity>& observedDevice) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  m_prospectiveColorEvidence.reset();
+  if (const auto context = ObservePlanningContext(foundation, observedDevice);
+      context && capabilities.sourceImport != KODI::VIDEO::SourceImportCapability::UNSUPPORTED)
+    m_prospectiveColorEvidence = ProspectiveColorEvidence{
+        foundation, *context, std::move(capabilities)};
+}
+
+void VulkanRuntimeExecutionAuthority::ClearProspectiveColorCapabilities() noexcept
+{
+  std::lock_guard lock(m_mutex);
+  m_prospectiveColorEvidence.reset();
+}
+
+void VulkanRuntimeExecutionAuthority::ValidateProspectiveColorCapabilities(
+    const std::optional<GraphicsPhysicalDeviceIdentity>& observedDevice) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (!m_prospectiveColorEvidence)
+    return;
+  const auto context = ObservePlanningContext(
+      m_prospectiveColorEvidence->foundation.lock(), observedDevice);
+  if (!context || *context != m_prospectiveColorEvidence->context)
+    m_prospectiveColorEvidence.reset();
+}
+
+std::optional<KODI::VIDEO::RendererColorCapabilities>
+VulkanRuntimeExecutionAuthority::ProspectiveColorCapabilities() const noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (!m_prospectiveColorEvidence || m_prospectiveColorEvidence->foundation.expired())
+    return std::nullopt;
+  return m_prospectiveColorEvidence->capabilities;
 }
 
 void VulkanRuntimeExecutionAuthority::SetCanonicalSourceLifetimeAuthority(

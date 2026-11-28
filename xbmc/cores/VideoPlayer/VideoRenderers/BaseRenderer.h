@@ -842,6 +842,12 @@ public:
     return {};
   }
 
+  // Planning facts do not grant execution. Legacy backends use their ordinary capabilities.
+  virtual KODI::VIDEO::RendererColorCapabilities GetPlanningColorCapabilities() const
+  {
+    return GetColorCapabilities();
+  }
+
   // Bounded copied producer snapshot; see the ownership-lock contract above.
   virtual KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
   GetOutputPreparationRenderTargetSnapshot() const
