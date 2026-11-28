@@ -1579,6 +1579,21 @@ bool VulkanRuntimeFrameCoordinator::CanReconcileAcceptedSdrVideo(
   return m_state == VulkanRuntimeFrameCoordinatorStatus::COMPLETE && m_sdrOutputFlight.has_value();
 }
 
+bool VulkanRuntimeFrameCoordinator::CanContinueAcceptedSdrComposition(
+    const VulkanRuntimeFrameInput::VideoFrame& current) const noexcept
+{
+  if (!current.IsValid() || !CanReconcileAcceptedSdrVideo(current.runtimeGeneration) ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || m_sdrOutputFlight ||
+      m_preparedVideoGui || !m_input.videoFrame)
+    return false;
+
+  const auto& accepted = *m_input.videoFrame;
+  return accepted.source == current.source && accepted.workTicket == current.workTicket &&
+         accepted.fieldOperation == current.fieldOperation &&
+         accepted.rendererExecutionGeneration == current.rendererExecutionGeneration &&
+         accepted.placement == current.placement && accepted.geometry == current.geometry;
+}
+
 bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlySdr() const noexcept
 {
   return m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING &&

@@ -150,6 +150,8 @@ struct IdlePresentProgressObservation
   uint64_t backendWaitDurationNs{};
   bool completionCounterObserved{};
   bool waitIssued{};
+  // This particular wait completed its exact accepted marker, not generic timeline progress.
+  bool exactCompletion{};
 };
 
 class CWinSystemBase
@@ -211,6 +213,14 @@ public:
       IdlePresentProgressObservation* /*observation*/ = nullptr) noexcept
   {
     return IdlePresentProgressWait::UNAVAILABLE;
+  }
+
+  //! Owner thread, after reacquiring the application guards. Progress only the exact composition
+  //! witnessed by the preceding wait. True permits another bounded GPU wait, not presentation.
+  [[nodiscard]] virtual bool ContinueIdlePresentProgress(
+      const IdlePresentProgressObservation& /*observation*/) noexcept
+  {
+    return false;
   }
 
   //! Position within the display refresh: nanoseconds since the most recent vblank on the

@@ -166,6 +166,8 @@ public:
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds,
       IdlePresentProgressObservation* observation = nullptr) noexcept override;
+  [[nodiscard]] bool ContinueIdlePresentProgress(
+      const IdlePresentProgressObservation& observation) noexcept override;
   [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept override
   {
     const IdlePresentWait idle = m_idlePresentRender;

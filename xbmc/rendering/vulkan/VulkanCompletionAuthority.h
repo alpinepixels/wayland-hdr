@@ -74,6 +74,10 @@ public:
   }
 
   void MarkCompleted(const VulkanCompletionToken& token) noexcept { m_completedWake = token; }
+  [[nodiscard]] bool WasCompleted(const VulkanCompletionToken& token) const noexcept
+  {
+    return m_completedWake == std::optional{token};
+  }
 
 private:
   std::optional<VulkanCompletionToken> m_completedWake;

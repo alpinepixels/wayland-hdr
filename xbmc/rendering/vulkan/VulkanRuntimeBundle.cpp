@@ -694,6 +694,29 @@ VulkanRuntimeBundle::ReconcileCompletedSdrVideoForOwnerWait(
   return m_frameCoordinator->Reconcile(diagnosticOpportunityIdentity);
 }
 
+bool VulkanRuntimeBundle::ContinueCompletedSdrCompositionForOwnerWait(
+    const VulkanCompletionToken& completion) noexcept
+{
+  if (!m_frameCoordinator || !m_native.composition || !m_native.output ||
+      !m_presentedVideoFrame ||
+      !m_frameCoordinator->CanContinueAcceptedSdrComposition(*m_presentedVideoFrame) ||
+      m_native.output->Publication().Current() ||
+      m_native.composition->Executor().PendingCompletionToken() != std::optional{completion})
+    return false;
+
+  const auto result = ReconcileCompletedSdrVideoForOwnerWait(completion);
+  if (result != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      !m_frameCoordinator->HasPendingSdrOutputFlight() ||
+      m_native.output->Publication().Current() ||
+      m_native.output->Executor().State() != VulkanSdrOutputExecutorStatus::PENDING)
+    return false;
+
+  const auto next = ObservePendingSdrFrameCompletion();
+  return next && *next == m_native.output->Executor().CompletionToken() &&
+         next->executionContext == completion.executionContext && next->queue == completion.queue &&
+         next->semaphore == completion.semaphore && next->timelineValue > completion.timelineValue;
+}
+
 bool VulkanRuntimeBundle::ReleaseRetainedGuiContentAfterPresentedSuccessor() noexcept
 {
   if (m_state != VulkanRuntimeState::QUIESCENT || !m_localQuiescenceCertificate ||

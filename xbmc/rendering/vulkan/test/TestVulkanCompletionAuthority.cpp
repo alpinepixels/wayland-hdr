@@ -588,10 +588,14 @@ TEST_F(VulkanCompletionAuthorityTest, ExactProgressWakeIsSingleUseUntilMarkerCha
   VulkanExactCompletionWakeState wake;
   EXPECT_TRUE(wake.ShouldWaitForExact(first));
   EXPECT_TRUE(wake.ShouldWaitForExact(first)); // A timeout does not consume the wake.
+  EXPECT_FALSE(wake.WasCompleted(first));
   wake.MarkCompleted(first);
+  EXPECT_TRUE(wake.WasCompleted(first));
+  EXPECT_FALSE(wake.WasCompleted(second));
   EXPECT_FALSE(wake.ShouldWaitForExact(first));
   EXPECT_FALSE(wake.ShouldWaitForExact(first));
   EXPECT_TRUE(wake.ShouldWaitForExact(second));
+  EXPECT_FALSE(wake.WasCompleted(first));
   wake.MarkCompleted(second);
   EXPECT_FALSE(wake.ShouldWaitForExact(second));
   EXPECT_FALSE(wake.ShouldWaitForExact(std::nullopt));

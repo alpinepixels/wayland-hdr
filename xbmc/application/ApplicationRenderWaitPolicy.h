@@ -81,6 +81,24 @@ inline bool EarlyVideoSelectionGuiEligible(bool guiActive,
   return processInfoActive ? stableProcessInfo : !guiActive && !visibleModal;
 }
 
+//! A continuation is a remainder of the original owner wait, never a new latency budget.
+inline uint64_t RemainingOwnerContinuationNs(
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point waitDeadline,
+    const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& maintenanceDeadline,
+    bool eligible,
+    uint64_t observedWake,
+    uint64_t currentWake)
+{
+  if (!eligible || !maintenanceDeadline || observedWake != currentWake)
+    return 0;
+  const auto deadline = std::min(waitDeadline, *maintenanceDeadline);
+  if (now >= deadline)
+    return 0;
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
+}
+
 //! A fresh observation takes precedence over a deferred maintenance witness.
 inline bool HasQuietGuiWaitObservation(
     const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,

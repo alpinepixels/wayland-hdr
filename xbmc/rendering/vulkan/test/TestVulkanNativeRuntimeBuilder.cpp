@@ -627,6 +627,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ++foreignCompletion.presentationGeneration;
   const auto beforeA = state.lastTimelineSignalValue;
   EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(foreignCompletion));
+  // A is not the selected B: do not defer application progression on A's behalf.
+  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*compositionA));
   EXPECT_EQ(state.lastTimelineSignalValue, beforeA);
   ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionA),
             VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
@@ -685,6 +687,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(bundle.OutputGraph()->Targets().HasFreeTarget())
       << "Output B requires an independent target while A is held";
   CompleteTimeline(state);
+  // A is ready/held for native presentation. Do not wait behind B's output.
+  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*compositionB));
   ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionB),
             VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_TRUE(coordinator->HasPendingSdrOutputFlight());
@@ -734,6 +738,62 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_videoGraphAttachState = nullptr;
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvancesToExactOutput)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  const VideoPictureIdentity source{15, 202, 15};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 22, 0));
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, input.videoFrame));
+  state.autoComplete = false;
+  ASSERT_EQ(coordinator->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto pending = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(pending);
+  ASSERT_TRUE(coordinator->CanReconcileAcceptedSdrVideo(bundle.Generation()));
+  const auto before = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
+  EXPECT_EQ(state.lastTimelineSignalValue, before);
+  CompleteTimeline(state);
+  ASSERT_TRUE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
+  const auto output = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(output);
+  EXPECT_EQ(*output, bundle.OutputGraph()->Executor().CompletionToken());
+  EXPECT_GT(output->timelineValue, pending->timelineValue);
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+  EXPECT_EQ(state.presents, 0U);
+  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
+  CompleteTimeline(state);
+  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*output));
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*output),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
+  EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->videoSourceIdentity,
+            std::optional{source});
+  EXPECT_EQ(state.presents, 0U);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrContinuationRejectsQuiescingRuntime)
 {
   TEST::NativeGraphState state;
@@ -765,6 +825,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrContinuationRejectsQuiescingRunti
   CompleteTimeline(state);
   ASSERT_TRUE(bundle.BeginQuiesce());
   const auto before = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ContinueCompletedSdrCompositionForOwnerWait(*pending));
   EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*pending));
   EXPECT_EQ(state.lastTimelineSignalValue, before);
   EXPECT_EQ(state.presents, 0U);

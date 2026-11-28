@@ -473,6 +473,11 @@ public:
   [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
   ReconcileCompletedSdrVideoForOwnerWait(const VulkanCompletionToken& completion,
                                         uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Advance only the current composition to its downstream SDR output. True means a new
+  //! exact GPU dependency exists and no output is ready for native presentation. False always
+  //! returns scheduling authority to the application, including after a failed or partial step.
+  [[nodiscard]] bool ContinueCompletedSdrCompositionForOwnerWait(
+      const VulkanCompletionToken& completion) noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
   [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept

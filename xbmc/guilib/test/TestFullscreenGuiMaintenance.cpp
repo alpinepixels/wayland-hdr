@@ -199,3 +199,19 @@ TEST(TestFullscreenGuiMaintenance, DeferredWaitDistinguishesExtensionDenialFromN
               DeferredGuiWaitAction::REPROCESS);
   }
 }
+
+TEST(TestFullscreenGuiMaintenance, OwnerContinuationNeverRenewsWaitOrIgnoresWork)
+{
+  using KODI::APPLICATION::RemainingOwnerContinuationNs;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  const auto deadline = now + 2ms;
+  EXPECT_EQ(RemainingOwnerContinuationNs(now + 1ms, deadline, now + 32ms, true, 7, 7),
+            1'000'000u);
+  EXPECT_EQ(RemainingOwnerContinuationNs(now + 1ms, deadline, now + 1500us, true, 7, 7),
+            500'000u);
+  EXPECT_EQ(RemainingOwnerContinuationNs(deadline, deadline, now + 32ms, true, 7, 7), 0u);
+  EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, now, true, 7, 7), 0u);
+  EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, std::nullopt, true, 7, 7), 0u);
+  EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, now + 32ms, false, 7, 7), 0u);
+  EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, now + 32ms, true, 7, 8), 0u);
+}

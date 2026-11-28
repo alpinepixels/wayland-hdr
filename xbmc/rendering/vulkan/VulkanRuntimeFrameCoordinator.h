@@ -318,6 +318,9 @@ public:
   //! Qualification for ordinary source-bearing SDR reconciliation only. Does not grant
   //! new input admission, completion, or native presentation authority.
   [[nodiscard]] bool CanReconcileAcceptedSdrVideo(uint64_t runtimeGeneration) const noexcept;
+  //! The narrower owner-wait continuation excludes earlier output and queued work.
+  [[nodiscard]] bool CanContinueAcceptedSdrComposition(
+      const VulkanRuntimeFrameInput::VideoFrame& current) const noexcept;
   //! Reconcile only accepted work after the runtime owner revokes an unpresented candidate.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileRevokedCandidate(
       uint64_t diagnosticOpportunityIdentity) noexcept;

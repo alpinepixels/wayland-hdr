@@ -2746,6 +2746,8 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
     uint64_t boundNanoseconds,
     IdlePresentProgressObservation* observation) noexcept
 {
+  if (observation)
+    *observation = {};
   // Runtime replacement and foundation retirement also run on the owner thread, so the
   // completion authority and its timeline semaphore cannot be destroyed during this wait.
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
@@ -2794,6 +2796,7 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
     observation->completionCounterObserved = completionObservation.counterObserved;
     observation->waitIssued = completionObservation.waitIssued;
+    observation->exactCompletion = exactWake && status == VulkanCompletionPollStatus::COMPLETE;
   }
   switch (status)
   {
@@ -2804,6 +2807,53 @@ IdlePresentProgressWait CWinSystemWaylandVulkan::WaitForIdlePresentProgress(
     default:
       return IdlePresentProgressWait::UNAVAILABLE;
   }
+}
+
+bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
+    const IdlePresentProgressObservation& observation) noexcept
+{
+  if (!observation.exactCompletion || !CheckRuntimeOwnerThread() || IsFrameOpen() ||
+      !m_runtimeController ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      !m_runtimeController->IsActive() || m_runtimeController->ActivationPhase() ||
+      m_runtimeController->IsFirstPresentationPending() ||
+      m_runtimeController->PendingFirstPresentationAuthority() ||
+      !m_runtimeController->FirstPresentationPromotionConsumed() ||
+      m_runtimeController->StagedExecutionRuntime() ||
+      m_runtimeController->LatestRequestedGeneration() != m_runtimeController->AdmittedGeneration() ||
+      m_pqSurfaceActivation.HasTransition() || m_runtimeRecipeUpdatePending ||
+      HasFrameCallbackTraceRequest() || (m_latchWindowTarget && !m_latchWindowTarget->submitted))
+    return false;
+
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  if (!targets.active || targets.preparing || targets.retiring ||
+      targets.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE)
+    return false;
+  const auto geometry = GetPresentationGeometry();
+  const auto surface = GetPresentationSurfaceIdentity();
+  if (!geometry || !geometry->drawableGeneration || !surface ||
+      *geometry->drawableGeneration != targets.active->identity.drawable ||
+      *surface != targets.active->identity.surface || HasOpenVulkanSdrReservation(*surface))
+    return false;
+
+  auto* const runtime = m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+      targets.active->generation, targets.active->identity);
+  if (!runtime || runtime != m_runtimeController->CurrentExecutionRuntime() ||
+      runtime->OutputPresentationTargetGeneration() != targets.active->generation.value ||
+      runtime->OutputPresentationTargetIdentity() != targets.active->identity ||
+      runtime->OwnerInstanceIdentity().value != observation.runtimeOwner ||
+      runtime->Generation() != observation.runtimeGeneration || !runtime->PresentationGraph() ||
+      runtime->PresentationGraph()->Coordinator().IsPending())
+    return false;
+
+  const auto pending = runtime->ObservePendingSdrFrameCompletion();
+  if (!pending || !m_idleExactCompletionWake.WasCompleted(*pending) ||
+      pending->executionContext.contextGeneration != observation.executionContextGeneration ||
+      pending->queue.family != observation.queueFamily || pending->queue.index != observation.queueIndex ||
+      pending->timelineValue != observation.awaitedCompletionCounter)
+    return false;
+
+  return runtime->ContinueCompletedSdrCompositionForOwnerWait(*pending);
 }
 
 void CWinSystemWaylandVulkan::ProgressPresentationTargetRetirement() noexcept

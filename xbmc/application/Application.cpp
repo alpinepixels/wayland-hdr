@@ -1711,67 +1711,131 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
         return;
       outputBoundNs = std::min(outputBoundNs, *remaining);
     }
-    const bool traceOutputWait = KODI::UTILS::FlightRecorderIsEnabled();
-    const uint64_t outputWaitSpanIdentity =
-        traceOutputWait ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
-    IdlePresentProgressObservation outputProgressObservation;
-    const uint64_t outputWaitFlags = static_cast<uint64_t>(idleAwaitingOutput) |
-                                     (static_cast<uint64_t>(idleAwaitingAdmission) << 1) |
-                                     (static_cast<uint64_t>(idleAwaitingVideoAdmission) << 2) |
-                                     (static_cast<uint64_t>(idleAwaitingRelease) << 3) |
-                                     (static_cast<uint64_t>(frameCallbackPending) << 4);
-    if (traceOutputWait)
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_BEGIN,
-          0, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OUTPUT_WAIT),
-          {outputWaitSpanIdentity, appIteration, outputBoundNs, outputWaitFlags,
-           pendingFrameCallbackIdentity});
-    const auto outputWaitStart = traceOutputWait || outputWaitNs
-                                     ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
-    const auto progress = admittingScriptThreads(
-        [outputBoundNs, traceOutputWait, &outputProgressObservation]
-        {
-          return CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(
-              outputBoundNs, traceOutputWait ? &outputProgressObservation : nullptr);
-        });
-    if (traceOutputWait)
+    // Keep this initial integration within the historical short output wait budget, even
+    // when the existing idle policy allowed a longer wait. No new per-pass latency budget.
+    auto* const winSystem = CServiceBroker::GetWinSystem();
+    const auto continuationStart = std::chrono::steady_clock::now();
+    auto continuationDeadline = continuationStart;
+    if (appWakePort && ownerMaintenanceDeadline && !ownerObservation &&
+        !idleAwaitingAdmission && !frameCallbackPending)
     {
-      const uint64_t outputWaitActualNs = static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now() - outputWaitStart)
-              .count());
-      const uint64_t packedQueue = (outputProgressObservation.queueFamily << 32) |
-                                   (outputProgressObservation.queueIndex & 0xffffffffULL);
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_END,
-          static_cast<uint16_t>(progress),
-          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OUTPUT_WAIT),
-          {outputWaitSpanIdentity, appIteration, outputBoundNs, outputWaitActualNs,
-           outputProgressObservation.backendWaitDurationNs, outputProgressObservation.runtimeOwner,
-           outputProgressObservation.runtimeGeneration,
-           outputProgressObservation.executionContextGeneration, packedQueue,
-           outputProgressObservation.completionCounterObserved
-               ? outputProgressObservation.completionCounterAtEntry
-               : 0,
-           outputProgressObservation.awaitedCompletionCounter,
-           static_cast<uint64_t>(outputProgressObservation.waitIssued)});
-    }
-    if (progress != IdlePresentProgressWait::UNAVAILABLE)
-    {
-      idleOutputProgressWaited = true;
-      if (counters)
+      if (const auto selection = winSystem->NextSelectionStepDelayNs())
       {
-        ++counters->idleOutputWaits;
-        if (idleAwaitingAdmission)
-          ++counters->idleAdmissionWaits;
-        if (progress == IdlePresentProgressWait::PROGRESSED)
-          ++counters->idleOutputWaitsProgressed;
+        continuationDeadline += std::chrono::nanoseconds(
+            std::min({outputBoundNs, IDLE_OUTPUT_PROGRESS_BOUND_NS, *selection}));
+        const auto slowRemaining = std::max(0.0f, 500.0f - m_slowTimer.GetElapsedMilliseconds());
+        continuationDeadline = std::min(
+            continuationDeadline,
+            continuationStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                    std::chrono::duration<float, std::milli>{slowRemaining}));
       }
-      if (outputWaitNs)
-        outputWaitNs->Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now() - outputWaitStart)
-                              .count());
+    }
+    const auto remainingContinuation = [&]() -> uint64_t
+    {
+      if (!appWakePort || m_bStop || appWakePort->WorkAvailable().IsClosed() ||
+          !ownerMaintenanceDeadline || ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
+          m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
+          !GetComponent<CApplicationPowerHandling>()->GetRenderGUI() ||
+          KODI::APPLICATION::RemainingOwnerContinuationNs(
+              std::chrono::steady_clock::now(), continuationDeadline, ownerMaintenanceDeadline,
+              true, wakeGeneration, appWakePort->WorkAvailable().Snapshot()) == 0)
+        return 0;
+
+      const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+      const auto appPlayer = GetComponent<CApplicationPlayer>();
+      auto* const eventServer = CEventServer::GetInstance();
+      if (windowManager.HasUnrenderedGuiChanges() || windowManager.HasPendingGuiPublication() ||
+          (eventServer && eventServer->Running() && eventServer->HasPendingInput()) ||
+          !CanMaintainFullscreenGuiProcessing(*appPlayer))
+        return 0;
+
+      return KODI::APPLICATION::RemainingOwnerContinuationNs(
+          std::chrono::steady_clock::now(), continuationDeadline, ownerMaintenanceDeadline,
+          ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline,
+          wakeGeneration, appWakePort->WorkAvailable().Snapshot());
+    };
+    const bool traceOutputWait = KODI::UTILS::FlightRecorderIsEnabled();
+    const auto waitForOutput = [&](uint64_t boundNs, IdlePresentProgressObservation* observation,
+                                   bool continuation)
+    {
+      const uint64_t outputWaitSpanIdentity =
+          traceOutputWait ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+      const uint64_t outputWaitFlags = static_cast<uint64_t>(idleAwaitingOutput) |
+                                       (static_cast<uint64_t>(idleAwaitingAdmission) << 1) |
+                                       (static_cast<uint64_t>(idleAwaitingVideoAdmission) << 2) |
+                                       (static_cast<uint64_t>(idleAwaitingRelease) << 3) |
+                                       (static_cast<uint64_t>(frameCallbackPending) << 4) |
+                                       (static_cast<uint64_t>(continuation) << 5);
+      if (traceOutputWait)
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_BEGIN,
+            0, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OUTPUT_WAIT),
+            {outputWaitSpanIdentity, appIteration, boundNs, outputWaitFlags,
+             pendingFrameCallbackIdentity});
+      const auto outputWaitStart = traceOutputWait || outputWaitNs
+                                       ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
+      const auto progress = admittingScriptThreads(
+          [boundNs, observation]
+          {
+            return CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(
+                boundNs, observation);
+          });
+      if (traceOutputWait)
+      {
+        const uint64_t outputWaitActualNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - outputWaitStart)
+                .count());
+        const uint64_t packedQueue = (observation->queueFamily << 32) |
+                                     (observation->queueIndex & 0xffffffffULL);
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_END,
+            static_cast<uint16_t>(progress),
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OUTPUT_WAIT),
+            {outputWaitSpanIdentity, appIteration, boundNs, outputWaitActualNs,
+             observation->backendWaitDurationNs, observation->runtimeOwner,
+             observation->runtimeGeneration,
+             observation->executionContextGeneration, packedQueue,
+             observation->completionCounterObserved
+                 ? observation->completionCounterAtEntry
+                 : 0,
+             observation->awaitedCompletionCounter,
+             static_cast<uint64_t>(observation->waitIssued)});
+      }
+      if (progress != IdlePresentProgressWait::UNAVAILABLE)
+      {
+        idleOutputProgressWaited = true;
+        if (counters)
+        {
+          ++counters->idleOutputWaits;
+          if (idleAwaitingAdmission)
+            ++counters->idleAdmissionWaits;
+          if (progress == IdlePresentProgressWait::PROGRESSED)
+            ++counters->idleOutputWaitsProgressed;
+        }
+        if (outputWaitNs)
+          outputWaitNs->Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - outputWaitStart)
+                                .count());
+      }
+      return progress;
+    };
+    IdlePresentProgressObservation firstObservation;
+    const auto progress = waitForOutput(
+        outputBoundNs, traceOutputWait || continuationDeadline > continuationStart
+                           ? &firstObservation : nullptr, false);
+    // WaitForIdlePresentProgress opens the script-thread door. Reconciliation must run only
+    // after the original guards have been reacquired and current application work rechecked.
+    if (progress == IdlePresentProgressWait::PROGRESSED && firstObservation.exactCompletion &&
+        remainingContinuation() != 0 && winSystem->ContinueIdlePresentProgress(firstObservation))
+    {
+      if (const auto remaining = remainingContinuation(); remaining != 0)
+      {
+        IdlePresentProgressObservation downstreamObservation;
+        static_cast<void>(waitForOutput(remaining, traceOutputWait ? &downstreamObservation : nullptr,
+                                        true));
+      }
     }
   }
 
