@@ -12846,38 +12846,6 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
       policy.snapshot.outputPrimaries != domain->primaries)
     return;
 
-  const auto nomination = PublishGuiPresentationTarget(
-      nativeSnapshot->surfaceIdentity, nativeSnapshot->geometry.drawableGeneration, true);
-  const auto presentation = GetPresentationTargetAuthority().Snapshot();
-  if (nomination == PresentationTargetCoordinatorResult::SLOT_OCCUPIED)
-  {
-    // The claim above removed only this exact request. Restore it only if it is still
-    // current and no newer publication has occupied the bounded mailbox in the meantime.
-    retainExactPendingRequest();
-    return;
-  }
-  if (nomination != PresentationTargetCoordinatorResult::ACCEPTED ||
-      !presentation.preparing || presentation.preparing->identity.surface !=
-                                     nativeSnapshot->surfaceIdentity ||
-      presentation.preparing->identity.drawable !=
-          *nativeSnapshot->geometry.drawableGeneration ||
-      presentation.preparing->identity.output.surfaceEncoding != domain->surfaceEncoding ||
-      presentation.preparing->identity.output.primaries != domain->primaries ||
-      presentation.preparing->identity.output.transfer != domain->transfer ||
-      presentation.preparing->identity.output.targetEncoding != domain->targetEncoding)
-  {
-    KODI_VIDEO_DIAGNOSTIC_LOG(
-        LOGWARNING,
-        "VULKAN-VIDEO-PREPARE-INTENT result=REJECTED "
-        "reason=DOMAIN_PTA_NOMINATION_FAILED "
-        "nomination={} activeGeneration={} preparingGeneration={} preparingPresent={}",
-        static_cast<int>(nomination),
-        presentation.active ? presentation.active->generation.value : 0,
-        presentation.preparing ? presentation.preparing->generation.value : 0,
-        presentation.preparing.has_value());
-    return;
-  }
-
   VulkanVideoOutputPreparationIntent intent;
   intent.sourceIdentity = request->sourceIdentity;
   intent.intentGeneration = request->intentGeneration;
@@ -12888,15 +12856,18 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   intent.settingsPolicyGeneration = request->settingsPolicyGeneration;
   intent.outputPolicyAuthorityIdentity = policy.snapshot.authorityIdentity;
   intent.outputPolicyGeneration = policy.snapshot.generation;
-  intent.presentationTargetGeneration = presentation.preparing->generation;
-  intent.presentationTargetIdentity = presentation.preparing->identity;
+  // Reconcile against the committed physical lease before allocating a successor. A freshly
+  // nominated PREPARING lease can never compare equal to the already ACTIVE runtime.
+  if (presentationBefore.active)
+  {
+    intent.presentationTargetGeneration = presentationBefore.active->generation;
+    intent.presentationTargetIdentity = presentationBefore.active->identity;
+  }
   intent.desiredEncoding = request->desiredEncoding;
   intent.desiredMode = request->desiredMode;
   intent.outputImageDescription = request->outputImageDescription;
   intent.outputProcessingIntent = request->outputProcessingIntent;
   intent.desiredOutputState = request->desiredOutputState;
-  if (!intent.IsValid())
-    return;
 
   const auto sameStablePreparationEnvironment = [](const VulkanVideoOutputPreparationIntent& a,
                                                    const VulkanVideoOutputPreparationIntent& b)
@@ -12958,24 +12929,56 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   // through its normal quiescence and retirement path. Returning here would discard the request.
   const auto staged = m_runtimeController->StagedPreparationObservation();
 
-  const auto presentationNow = GetPresentationTargetAuthority().Snapshot();
-  auto* const activeOwner = presentationNow.active
-                                ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
-                                      presentationNow.active->generation,
-                                      presentationNow.active->identity)
-                                : nullptr;
-  const auto activePolicy = activeOwner ? activeOwner->OutputPolicy() : std::nullopt;
-  const auto activeEnvironment = activeOwner ? activeOwner->OutputEnvironment() : std::nullopt;
-  if (!staged && activeOwner && activePolicy && activeEnvironment &&
+  if (!staged && !presentationBefore.preparing && active && activeOutputPolicy && activeOutputEnvironment &&
+      m_runtimeRecipe.runtimeOutputRequest == runtimeOutputRequest &&
+      presentationBefore.active->identity.surface == nativeSnapshot->surfaceIdentity &&
+      presentationBefore.active->identity.drawable == *nativeSnapshot->geometry.drawableGeneration &&
       m_runtimeRecipe.videoOutputPreparationIntent &&
       sameStablePreparationEnvironment(*m_runtimeRecipe.videoOutputPreparationIntent, intent) &&
-      activeOwner->OutputPresentationTargetGeneration() == intent.presentationTargetGeneration.value &&
-      activeOwner->OutputPresentationTargetIdentity() == intent.presentationTargetIdentity &&
-      activePolicy->authorityIdentity == intent.outputPolicyAuthorityIdentity &&
-      activePolicy->generation == intent.outputPolicyGeneration &&
-      activeEnvironment->Identity() == policySnapshots->outputEnvironment.Identity() &&
+      active->OutputPresentationTargetGeneration() == intent.presentationTargetGeneration.value &&
+      active->OutputPresentationTargetIdentity() == intent.presentationTargetIdentity &&
+      activeOutputPolicy->authorityIdentity == intent.outputPolicyAuthorityIdentity &&
+      activeOutputPolicy->generation == intent.outputPolicyGeneration &&
+      activeOutputEnvironment->Identity() == policySnapshots->outputEnvironment.Identity() &&
       (!intent.outputProcessingIntent ||
-       activeEnvironment->Identity() == intent.outputProcessingIntent->outputEnvironment))
+       activeOutputEnvironment->Identity() == intent.outputProcessingIntent->outputEnvironment))
+    return;
+
+  const auto nomination = PublishGuiPresentationTarget(
+      nativeSnapshot->surfaceIdentity, nativeSnapshot->geometry.drawableGeneration, true);
+  const auto presentation = GetPresentationTargetAuthority().Snapshot();
+  if (nomination == PresentationTargetCoordinatorResult::SLOT_OCCUPIED)
+  {
+    // The claim above removed only this exact request. Restore it only if it is still
+    // current and no newer publication has occupied the bounded mailbox in the meantime.
+    retainExactPendingRequest();
+    return;
+  }
+  if (nomination != PresentationTargetCoordinatorResult::ACCEPTED ||
+      !presentation.preparing || presentation.preparing->identity.surface !=
+                                     nativeSnapshot->surfaceIdentity ||
+      presentation.preparing->identity.drawable !=
+          *nativeSnapshot->geometry.drawableGeneration ||
+      presentation.preparing->identity.output.surfaceEncoding != domain->surfaceEncoding ||
+      presentation.preparing->identity.output.primaries != domain->primaries ||
+      presentation.preparing->identity.output.transfer != domain->transfer ||
+      presentation.preparing->identity.output.targetEncoding != domain->targetEncoding)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGWARNING,
+        "VULKAN-VIDEO-PREPARE-INTENT result=REJECTED "
+        "reason=DOMAIN_PTA_NOMINATION_FAILED "
+        "nomination={} activeGeneration={} preparingGeneration={} preparingPresent={}",
+        static_cast<int>(nomination),
+        presentation.active ? presentation.active->generation.value : 0,
+        presentation.preparing ? presentation.preparing->generation.value : 0,
+        presentation.preparing.has_value());
+    return;
+  }
+
+  intent.presentationTargetGeneration = presentation.preparing->generation;
+  intent.presentationTargetIdentity = presentation.preparing->identity;
+  if (!intent.IsValid())
     return;
 
   if (m_runtimeRecipe.videoOutputPreparationIntent == intent &&

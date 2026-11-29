@@ -15391,6 +15391,25 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   pqGeometrySuccessor->PqOutputGraph()->ExecutionContext());
         EXPECT_EQ(postPromotionOutput->view.extent.width, successorGeometryExtent.width);
         EXPECT_EQ(postPromotionOutput->view.extent.height, successorGeometryExtent.height);
+
+        // Continue the production owner consumers after exact physical promotion. Merely
+        // admitting/rendering another picture does not exercise the preparation mailbox that
+        // the application owner drains on its next pass.
+        const auto settledTargets = system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(settledTargets.active);
+        ASSERT_FALSE(settledTargets.preparing);
+        const auto settledOwner = pqGeometrySuccessor->OwnerInstanceIdentity();
+        WaylandVulkanOutputRealizationTestAccess::ConsumeRuntimeContentRequirementForTesting(system);
+        WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(system);
+        const auto reconciledTargets = system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(reconciledTargets.active);
+        EXPECT_EQ(reconciledTargets.active->generation, settledTargets.active->generation);
+        EXPECT_EQ(reconciledTargets.active->identity, settledTargets.active->identity);
+        EXPECT_FALSE(reconciledTargets.preparing)
+            << "ordinary post-promotion preparation must converge on the exact active lease";
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)->
+                      OwnerInstanceIdentity(), settledOwner);
+        EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
         return;
       }
 
