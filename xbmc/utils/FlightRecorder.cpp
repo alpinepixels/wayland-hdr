@@ -488,6 +488,14 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
   if (profile == FlightRecorderProfile::FULL)
     return true;
 
+  if (component == FlightComponent::WAYLAND_PRESENT &&
+      reason == static_cast<uint16_t>(FlightGenericSdrPresentReason::OWNER_PRESENTATION_RELEASE))
+    return (event == FlightEvent::ADMIT || event == FlightEvent::COMPLETE) &&
+           (profile == FlightRecorderProfile::OWNER_PROGRESS ||
+            profile == FlightRecorderProfile::VULKAN_PRESENTATION ||
+            profile == FlightRecorderProfile::SLOT_ADMISSION ||
+            profile == FlightRecorderProfile::VIDEO_QUALIFICATION);
+
   if (profile == FlightRecorderProfile::GUI_CAUSALITY)
   {
     if (component == FlightComponent::COMPOSITION)

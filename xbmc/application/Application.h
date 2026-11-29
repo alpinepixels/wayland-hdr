@@ -295,7 +295,7 @@ private:
 
   using RenderPassOpportunity = KODI::APPLICATION::OwnerRenderPassOpportunity;
   [[nodiscard]] RenderPassOpportunity RenderFrame();
-  void DispatchOwnerVideoSelection(
+  void DispatchOwnerPresentationDeadlines(
       const RenderPassOpportunity& pass,
       uint64_t wakeGeneration,
       std::optional<std::chrono::steady_clock::time_point> ownerMaintenanceDeadline);

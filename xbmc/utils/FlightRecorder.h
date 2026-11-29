@@ -794,6 +794,10 @@ enum class FlightGenericSdrPresentReason : uint16_t
   VIDEO_GUI_OWNER_AUTHORITY_SNAPSHOT = 347,
   FRAME_CALLBACK_PRESENTATION_GATE = 348,
   FRAME_CALLBACK_RENDER_GATE = 349,
+  // Independent release ADMIT/COMPLETE: opportunity, iteration, runtime owner/generation,
+  // presentation generation, source epoch/sequence/timeline; [8] callback generation
+  // on ADMIT or feedback ID on COMPLETE, [9] latch-held on COMPLETE.
+  OWNER_PRESENTATION_RELEASE = 366,
 };
 
 enum class FlightGuiCompositionDiagnosticReason : uint16_t

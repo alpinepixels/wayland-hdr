@@ -241,6 +241,10 @@ public:
   //! No flip, rendering, retirement or native presentation permission is granted.
   [[nodiscard]] virtual bool ProgressOwnerVideoSelection() { return false; }
 
+  //! Service an exact due native release, without a fresh rendering traversal.
+  //! True means the attempt was serviced, not that a frame was physically presented.
+  [[nodiscard]] virtual bool ProgressOwnerPresentationRelease() { return false; }
+
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
   //! bound expires. Use only after a pass qualified an output wait: every step that
   //! publishes the next output ends in GPU completion, which no thread reports to the

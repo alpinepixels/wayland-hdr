@@ -1781,3 +1781,24 @@ TEST(TestFlightRecorder, ComparisonRetainsOnlyEmittedRuntimeOwnershipSnapshots)
   EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON,
                                            FlightComponent::RUNTIME, FlightEvent::STATE, 263));
 }
+
+TEST(TestFlightRecorder, IndependentOwnerReleaseTraceHasBoundedProfileAdmission)
+{
+  using namespace KODI::UTILS;
+  const auto reason = static_cast<uint16_t>(FlightGenericSdrPresentReason::OWNER_PRESENTATION_RELEASE);
+  for (const auto profile : {FlightRecorderProfile::OWNER_PROGRESS,
+                             FlightRecorderProfile::VULKAN_PRESENTATION,
+                             FlightRecorderProfile::SLOT_ADMISSION,
+                             FlightRecorderProfile::VIDEO_QUALIFICATION})
+  {
+    EXPECT_TRUE(FlightRecorderProfileAllows(profile, FlightComponent::WAYLAND_PRESENT,
+                                           FlightEvent::ADMIT, reason));
+    EXPECT_TRUE(FlightRecorderProfileAllows(profile, FlightComponent::WAYLAND_PRESENT,
+                                           FlightEvent::COMPLETE, reason));
+    EXPECT_FALSE(FlightRecorderProfileAllows(profile, FlightComponent::WAYLAND_PRESENT,
+                                            FlightEvent::STATE, reason));
+  }
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::GUI_NAVIGATION,
+                                          FlightComponent::WAYLAND_PRESENT,
+                                          FlightEvent::ADMIT, reason));
+}

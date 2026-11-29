@@ -168,6 +168,7 @@ public:
   void ArmOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] bool ProgressOwnerVideoSelection() override;
+  [[nodiscard]] bool ProgressOwnerPresentationRelease() override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds,
       IdlePresentProgressObservation* observation = nullptr,
@@ -664,10 +665,18 @@ private:
     int64_t targetVblankNs;
     bool pq;
     std::chrono::steady_clock::time_point deadline;
+
+    bool operator==(const OwnerPresentationRelease&) const = default;
   };
   // Synchronous native-attempt transaction shared by prepared-output presentation routes.
   struct NativePresentationAttemptInput;
   struct NativePresentationAttemptResult;
+  struct NativePresentationCloseoutResult;
+  void ArmNativePresentationCallback();
+  [[nodiscard]] NativePresentationCloseoutResult CompleteNativePresentationAttempt(
+      const NativePresentationAttemptInput& input,
+      const NativePresentationAttemptResult& attempt,
+      bool armNativeFrameCallback, bool rendered, bool videoLayer);
   [[nodiscard]] NativePresentationAttemptResult AttemptNativePresentation(
       const NativePresentationAttemptInput& input);
 

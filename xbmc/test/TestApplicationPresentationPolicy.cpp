@@ -454,3 +454,47 @@ TEST(TestApplicationPresentationPolicy, DueOwnerSelectionDoesNotConsumeCompeting
   deadlines.videoSelection.reset();
   EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
 }
+
+TEST(TestApplicationPresentationPolicy, DueOwnerReleaseDoesNotConsumeCompetingObligations)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
+  OwnerPresentationReadiness ready;
+  ready.steadyStateIdle = true;
+  ready.releaseHeld = true;
+  const auto app = now + 5ms;
+  const auto gui = now + 10ms;
+  OwnerPresentationDeadlines deadlines{std::nullopt, now};
+  const auto eligible = [&](const OwnerRenderPassOpportunity& pass,
+                            const OwnerPresentationDeadlines& observations,
+                            std::optional<std::chrono::steady_clock::time_point> appDeadline,
+                            std::optional<std::chrono::steady_clock::time_point> guiDeadline,
+                            std::chrono::steady_clock::time_point sample,
+                            uint64_t generation = 7, bool closed = false)
+  {
+    return CanDispatchOwnerPresentationRelease(pass, observations, appDeadline, guiDeadline,
+                                               sample, 7, generation, closed);
+  };
+  const auto pass = DescribeOwnerRenderPass(ready);
+  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now));
+  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now + 1ms));
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now - 1ms));
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now, 8));
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now, 7, true));
+  EXPECT_FALSE(eligible(pass, deadlines, now, gui, now));
+  EXPECT_FALSE(eligible(pass, deadlines, app, now, now));
+  EXPECT_FALSE(eligible(pass, deadlines, app, std::nullopt, now));
+  EXPECT_FALSE(eligible({}, deadlines, app, gui, now));
+  deadlines.videoSelection = now;
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now));
+  deadlines.videoSelection = now + 1ms;
+  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now));
+  ready.sdrExecutionOutstanding = true;
+  EXPECT_FALSE(eligible(DescribeOwnerRenderPass(ready), deadlines, app, gui, now));
+  ready.sdrExecutionOutstanding = false;
+  EXPECT_FALSE(eligible(DescribeOwnerRenderPass(ready, false, OwnerRenderBoundary::CALLBACK_GATE),
+                        deadlines, app, gui, now));
+  deadlines.presentationRelease.reset();
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now));
+}

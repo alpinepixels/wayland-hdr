@@ -150,6 +150,29 @@ inline bool CanDispatchOwnerVideoSelection(
          guiMaintenance && now < *guiMaintenance;
 }
 
+//! Independently service an exact held output only in a settled owner interval.
+//! Competing work is left to the ordinary owner pass, including simultaneous
+//! due selection until the unified dispatcher can reobserve its dependencies.
+inline bool CanDispatchOwnerPresentationRelease(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& deadlines,
+    std::optional<std::chrono::steady_clock::time_point> applicationMaintenance,
+    std::optional<std::chrono::steady_clock::time_point> guiMaintenance,
+    std::chrono::steady_clock::time_point now,
+    uint64_t observedGeneration,
+    uint64_t currentGeneration,
+    bool closed) noexcept
+{
+  return pass.idleAwaitingRelease && pass.readiness.QualifiedReleaseHold() &&
+         !pass.frameCallbackPending && !pass.readiness.sdrExecutionOutstanding &&
+         !pass.readiness.videoAdmissionIdle && !pass.readiness.settledGui &&
+         !closed && observedGeneration == currentGeneration &&
+         OwnerMaintenanceDue(deadlines.presentationRelease, now) &&
+         !OwnerMaintenanceDue(deadlines.videoSelection, now) &&
+         !OwnerMaintenanceDue(applicationMaintenance, now) &&
+         guiMaintenance && now < *guiMaintenance;
+}
+
 //! Retain the legacy cadence for unnotified non-rendering input sources, but never
 //! defer application maintenance past its own deadline. Notifications may end this wait.
 inline std::chrono::steady_clock::time_point NonRenderingOwnerDeadline(

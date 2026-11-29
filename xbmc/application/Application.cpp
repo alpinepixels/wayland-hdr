@@ -3714,10 +3714,9 @@ int CApplication::Run()
                              collectPassBudget ? &outputWaitNs : nullptr, ownerObservation,
                              ownerMaintenanceDeadline);
 
-    // The exact due media frontier can be evaluated without entering a fresh
-    // application or GUI pass. The next ordinary pass still services every
-    // other compatibility obligation, including the selected frame's flip.
-    DispatchOwnerVideoSelection(pass, wakeGeneration, ownerMaintenanceDeadline);
+    // A due held output or media frontier can progress without another GUI
+    // traversal. The ordinary pass retains all remaining compatibility duties.
+    DispatchOwnerPresentationDeadlines(pass, wakeGeneration, ownerMaintenanceDeadline);
 
     if (collectPassBudget && pass.idlePresentPass)
     {
@@ -4728,12 +4727,13 @@ void CApplication::DispatchOwnerExecutionWork()
       });
 }
 
-void CApplication::DispatchOwnerVideoSelection(
+void CApplication::DispatchOwnerPresentationDeadlines(
     const RenderPassOpportunity& pass,
     uint64_t wakeGeneration,
     std::optional<std::chrono::steady_clock::time_point> ownerMaintenanceDeadline)
 {
-  if (m_bStop || !pass.idleAwaitingVideoSelection || !m_pMsgHandling ||
+  if (m_bStop || (!pass.idleAwaitingVideoSelection && !pass.idleAwaitingRelease) ||
+      !m_pMsgHandling ||
       !ownerMaintenanceDeadline || ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
       m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
       !GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
@@ -4757,15 +4757,22 @@ void CApplication::DispatchOwnerVideoSelection(
   if (m_bStop ||
       !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
           ownerMaintenanceDeadline, now, true, m_fullscreenGuiWorkGeneration,
-          work.SnapshotGuiWork()) ||
-      !KODI::APPLICATION::CanDispatchOwnerVideoSelection(
-          pass, deadlines, GetApplicationMaintenanceDeadline(), ownerMaintenanceDeadline,
-          now, wakeGeneration, work.Snapshot(), work.IsClosed()))
+          work.SnapshotGuiWork()))
     return;
 
-  // No new wait, rendering attempt or notification consumption. The backend
-  // and registered player revalidate the runtime and media identities.
-  static_cast<void>(winSystem->ProgressOwnerVideoSelection());
+  const auto applicationMaintenance = GetApplicationMaintenanceDeadline();
+  const auto currentGeneration = work.Snapshot();
+  if (KODI::APPLICATION::CanDispatchOwnerPresentationRelease(
+          pass, deadlines, applicationMaintenance, ownerMaintenanceDeadline,
+          now, wakeGeneration, currentGeneration, work.IsClosed()))
+  {
+    static_cast<void>(winSystem->ProgressOwnerPresentationRelease());
+    return; // Reobserve all obligations on the next ordinary owner pass.
+  }
+  if (KODI::APPLICATION::CanDispatchOwnerVideoSelection(
+          pass, deadlines, applicationMaintenance, ownerMaintenanceDeadline,
+          now, wakeGeneration, currentGeneration, work.IsClosed()))
+    static_cast<void>(winSystem->ProgressOwnerVideoSelection());
 }
 
 std::optional<std::chrono::steady_clock::time_point> CApplication::GetApplicationMaintenanceDeadline() const
