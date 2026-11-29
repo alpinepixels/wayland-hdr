@@ -930,6 +930,25 @@ TEST(TestWaylandFrameCallback, NativeFeedbackInboxWakesBeforeAndAfterWaitSnapsho
   }
 }
 
+TEST(TestWaylandFrameCallback, IndependentPreparationCannotGrantCallbackPermission)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  CWinSystemWaylandVulkan system;
+  WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+      system, [](uint64_t& generation) {
+        generation = 0;
+        return false;
+      });
+  ASSERT_FALSE(system.PrepareRenderFrame());
+  EXPECT_FALSE(system.ProgressOwnerVideoPreparation()); // no runtime or manager
+  bool ready = true;
+  uint64_t generation = 1;
+  ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(
+      system, ready, generation));
+  EXPECT_FALSE(ready);
+  EXPECT_EQ(generation, 0U);
+}
+
 TEST(TestWaylandFrameCallback, SharedEglRenderGateDefersAndConsumesOneExactReadyPermit)
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;

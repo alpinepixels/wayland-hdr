@@ -231,6 +231,10 @@ public:
   //! No callback permit, native issue or physical promotion is granted here.
   virtual bool ProgressOwnerPresentationFeedback() noexcept { return false; }
 
+  //! Service steady-state queued preparation, without selected publication or native issue.
+  //! True denotes a qualified servicing attempt, not completion or permission to omit other work.
+  virtual bool ProgressOwnerVideoPreparation() noexcept { return false; }
+
   //! Evaluate a due, still-current media selection using its existing scheduler.
   //! No flip, rendering, retirement or native presentation permission is granted.
   [[nodiscard]] virtual bool ProgressOwnerVideoSelection() { return false; }

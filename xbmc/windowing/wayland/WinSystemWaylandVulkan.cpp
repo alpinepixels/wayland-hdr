@@ -2796,16 +2796,22 @@ CWinSystemWaylandVulkan::GetPresentationRefreshPhase() const noexcept
   return PresentationRefreshPhase{*phase, refreshNs};
 }
 
+bool CWinSystemWaylandVulkan::CanServiceSteadyStateOwnerRuntime() noexcept
+{
+  return m_runtimeController &&
+         GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
+         m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
+         m_runtimeController->LatestRequestedGeneration() <= m_runtimeController->AdmittedGeneration() &&
+         !m_runtimeController->ActivationPhase() && !m_runtimeController->IsFirstPresentationPending() &&
+         !m_runtimeController->StagedExecutionRuntime() && !m_pqSurfaceActivation.HasTransition();
+}
+
 std::optional<VulkanGpuCompletionDependency>
 CWinSystemWaylandVulkan::PendingOwnerExecutionCompletion(const VulkanRuntimeBundle& runtime) noexcept
 {
   // Preserve the current steady-state qualification. Lifecycle obligations will acquire
   // their own registration contract rather than being admitted through ordinary frame work.
-  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
-      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
-      m_runtimeController->LatestRequestedGeneration() > m_runtimeController->AdmittedGeneration() ||
-      m_runtimeController->ActivationPhase() || m_runtimeController->IsFirstPresentationPending() ||
-      m_runtimeController->StagedExecutionRuntime() || m_pqSurfaceActivation.HasTransition())
+  if (!CanServiceSteadyStateOwnerRuntime())
     return std::nullopt;
   return runtime.ObservePendingExecutionCompletion();
 }
@@ -8019,6 +8025,324 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
   return true; // An attempt was serviced, not a claim of physical presentation.
 }
 
+void CWinSystemWaylandVulkan::RecordQueuedVideoPreparation(
+    VulkanRuntimeBundle* runtime,
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    KODI::UTILS::FlightEvent event,
+    uint16_t result,
+    KODI::UTILS::FlightQueuedPreparationReason reason,
+    uint64_t targetGeneration) noexcept
+{
+  auto* const videoGraph = runtime->VideoGraph();
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  KODI::UTILS::FlightVideoWorkIdentity identity{ticket.source.epoch,
+                                                ticket.source.sequence,
+                                                ticket.source.timelineGeneration,
+                                                ticket.identity.authorityGeneration,
+                                                ticket.identity.value,
+                                                static_cast<uint64_t>(ticket.handle.index),
+                                                ticket.handle.generation,
+                                                ticket.rendererExecutionGeneration,
+                                                ticket.runtimeGeneration,
+                                                ticket.executionContextGeneration,
+                                                targetGeneration,
+                                                0};
+  if (videoGraph)
+  {
+    const auto observed = videoGraph->ObservePreparedRead();
+    if (observed.status == KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED &&
+        observed.facts && observed.facts->workTicket == ticket)
+    {
+      if (identity.targetGeneration == 0)
+        identity.targetGeneration = observed.facts->targetGeneration;
+    }
+  }
+  KODI::UTILS::FlightRecorderTransitionDeduplicator::Key key{};
+  const auto identityFacts = identity.Facts();
+  std::copy(identityFacts.begin(), identityFacts.end(), key.begin());
+  key[12] = runtime->OwnerInstanceIdentity().value;
+  key[13] = static_cast<uint16_t>(event);
+  key[14] = result;
+  key[15] = static_cast<uint16_t>(reason);
+  const auto reasonIndex = key[15] >= 210 && key[15] <= 227 ? key[15] - 210 : 0;
+  if (!m_queuedPreparationFlightDiagnostics.ShouldRecord(reasonIndex, key))
+    return;
+  KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::VIDEO_PRODUCER, event, result,
+                                 static_cast<uint16_t>(reason), identityFacts);
+}
+
+void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
+    VulkanRuntimeBundle* runtime,
+    const KODI::VIDEO::VideoPresentationInfo& presentation) noexcept
+{
+  auto* const videoGraph = runtime->VideoGraph();
+  if (runtime->FrameCoordinator())
+    static_cast<void>(runtime->FrameCoordinator()->ProgressQueuedVideoGuiPreparation(
+        *m_renderManager));
+  const auto producerTicket = videoGraph ? videoGraph->PreparationCandidateTicket() : std::nullopt;
+  if (!producerTicket)
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+    {
+      // This is an empty producer-candidate state, not a ticket. Its reason-specific tuple
+      // records only the current owner context; source/ticket/slot fields remain zero rather
+      // than borrowing CURRENT's ticket and implying candidate authority. Fact 12 of the
+      // flight record carries the runtime owner (no work generation exists in this state).
+      KODI::UTILS::FlightVideoWorkIdentity context{};
+      context.runtimeGeneration = runtime->Generation();
+      context.executionContextGeneration =
+          videoGraph ? videoGraph->ExecutionContext().contextGeneration : 0;
+      context.targetGeneration = runtime->OutputPresentationTargetGeneration();
+      auto facts = context.Facts();
+      facts[11] = runtime->OwnerInstanceIdentity().value;
+      KODI::UTILS::FlightRecorderTransitionDeduplicator::Key key{};
+      std::copy(facts.begin(), facts.end(), key.begin());
+      key[12] = runtime->OwnerInstanceIdentity().value;
+      key[13] = static_cast<uint16_t>(KODI::UTILS::FlightEvent::STATE);
+      key[14] = 0;
+      key[15] = static_cast<uint16_t>(
+          KODI::UTILS::FlightQueuedPreparationReason::NO_PRODUCER_CANDIDATE);
+      if (m_queuedPreparationFlightDiagnostics.ShouldRecord(0, key))
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::VIDEO_PRODUCER,
+            KODI::UTILS::FlightEvent::STATE, 0,
+            static_cast<uint16_t>(
+                KODI::UTILS::FlightQueuedPreparationReason::NO_PRODUCER_CANDIDATE),
+            facts);
+      for (std::size_t index = 1;
+           index < KODI::UTILS::FlightRecorderTransitionDeduplicator::SLOT_COUNT; ++index)
+        m_queuedPreparationFlightDiagnostics.Reset(index);
+    }
+  }
+  else
+    m_queuedPreparationFlightDiagnostics.Reset(0);
+  if (producerTicket && presentation.valid && presentation.current && presentation.workTicket &&
+           *producerTicket != *presentation.workTicket &&
+           presentation.identity.epoch == producerTicket->source.epoch &&
+           presentation.identity.timelineGeneration == producerTicket->source.timelineGeneration &&
+           presentation.identity.sequence > producerTicket->source.sequence)
+  {
+    // Observe the ordering boundary, but preserve the original producer/snapshot
+    // gates below: a scheduler-advanced ticket may still have valid retained authority.
+    RecordQueuedVideoPreparation(runtime, *producerTicket, KODI::UTILS::FlightEvent::STATE, 0,
+                            KODI::UTILS::FlightQueuedPreparationReason::SOURCE_SELECTION_ADVANCED);
+  }
+  if (producerTicket && (!presentation.valid || !presentation.current || !presentation.workTicket))
+  {
+    RecordQueuedVideoPreparation(runtime,
+        *producerTicket, KODI::UTILS::FlightEvent::DEFER, 0,
+        KODI::UTILS::FlightQueuedPreparationReason::CURRENT_SELECTION_UNAVAILABLE);
+  }
+  else if (producerTicket && *producerTicket == *presentation.workTicket)
+  {
+    // The selected-source adoption path below owns this transition. Do not keep
+    // emitting it after adoption has consumed the preparation lease/result.
+    const auto preparedRead = videoGraph->ObservePreparedRead();
+    if ((preparedRead.status == KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED &&
+         preparedRead.facts && preparedRead.facts->workTicket == *producerTicket) ||
+        (runtime->FrameCoordinator() &&
+         runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction()))
+      RecordQueuedVideoPreparation(runtime, *producerTicket, KODI::UTILS::FlightEvent::STATE, 1,
+                              KODI::UTILS::FlightQueuedPreparationReason::SOURCE_ALREADY_CURRENT);
+    else
+    {
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+        m_queuedPreparationFlightDiagnostics.ResetAll();
+    }
+  }
+  else if (producerTicket && runtime->FrameCoordinator() &&
+           runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction())
+  {
+    const auto preparedOutput = runtime->FrameCoordinator()->HasPreparedVideoGuiOutput();
+    const auto ownedTicket = runtime->FrameCoordinator()->QueuedVideoGuiWorkTicket();
+    RecordQueuedVideoPreparation(runtime,
+        ownedTicket ? *ownedTicket : *producerTicket,
+        preparedOutput ? KODI::UTILS::FlightEvent::STATE : KODI::UTILS::FlightEvent::DEFER,
+        static_cast<uint16_t>(runtime->FrameCoordinator()->State()),
+        preparedOutput ? KODI::UTILS::FlightQueuedPreparationReason::COMPOSITION_COMPLETED
+                       : KODI::UTILS::FlightQueuedPreparationReason::PREPARATION_ALREADY_OWNED);
+  }
+  else if (producerTicket && videoGraph && presentation.valid && presentation.current && presentation.workTicket &&
+           runtime->FrameCoordinator())
+  {
+    const auto candidateSnapshot =
+        m_renderManager->GetVideoPresentationPreparationSnapshot(*producerTicket);
+    if (!candidateSnapshot)
+    {
+      RecordQueuedVideoPreparation(runtime, *producerTicket, KODI::UTILS::FlightEvent::DEFER, 0,
+                              KODI::UTILS::FlightQueuedPreparationReason::SNAPSHOT_UNAVAILABLE);
+    }
+    else if (!m_renderManager->ValidateVideoPresentationPreparationSnapshot(*candidateSnapshot))
+    {
+      RecordQueuedVideoPreparation(runtime, *producerTicket, KODI::UTILS::FlightEvent::REJECT, 0,
+                              KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED);
+    }
+    else
+    {
+      const auto prepared = videoGraph->ReconcilePendingSubmissionForPreparation(
+          *m_renderManager, *candidateSnapshot);
+      if (prepared.status !=
+          KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
+      {
+        const auto reason =
+            prepared.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED
+                ? KODI::UTILS::FlightQueuedPreparationReason::PRODUCER_COMPLETION_CONTAINED
+            : prepared.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING
+                ? KODI::UTILS::FlightQueuedPreparationReason::T_COMPLETION_PENDING
+            : prepared.status ==
+                    KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY
+                ? KODI::UTILS::FlightQueuedPreparationReason::GRAPH_OPERATION_BUSY
+                : KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED;
+        RecordQueuedVideoPreparation(runtime, *producerTicket, KODI::UTILS::FlightEvent::DEFER,
+                                static_cast<uint16_t>(prepared.status), reason);
+      }
+      else
+      {
+        const auto read = videoGraph->RetainPreparedRead(*m_renderManager, *candidateSnapshot);
+        if (read != KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetReadStatus::ACQUIRED)
+        {
+          const auto reason =
+              read == KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetReadStatus::PENDING
+                  ? KODI::UTILS::FlightQueuedPreparationReason::T_COMPLETION_PENDING
+              : read == KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetReadStatus::CPU_BUSY
+                  ? KODI::UTILS::FlightQueuedPreparationReason::GRAPH_OPERATION_BUSY
+                  : KODI::UTILS::FlightQueuedPreparationReason::PREPARATION_READ_UNAVAILABLE;
+          RecordQueuedVideoPreparation(runtime, *producerTicket, KODI::UTILS::FlightEvent::DEFER,
+                                  static_cast<uint16_t>(read), reason);
+        }
+        else
+        {
+          auto transfer = videoGraph->TakePreparedRead(*producerTicket);
+          if (transfer.status != KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED)
+          {
+            const auto reason =
+                transfer.status == KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::BUSY
+                    ? KODI::UTILS::FlightQueuedPreparationReason::GRAPH_OPERATION_BUSY
+                    : KODI::UTILS::FlightQueuedPreparationReason::PREPARATION_READ_UNAVAILABLE;
+            RecordQueuedVideoPreparation(runtime, *producerTicket, KODI::UTILS::FlightEvent::DEFER,
+                                    static_cast<uint16_t>(transfer.status), reason);
+          }
+          else
+          {
+            auto preparedLease = std::move(transfer.lease);
+            const auto* const composition = runtime->CompositionGraph();
+            const auto preparedView =
+                preparedLease ? preparedLease->View()
+                              : KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetView{};
+            const auto outputExtent = composition ? composition->Targets().Extent() : VkExtent2D{};
+            const KODI::VIDEO::CompositionResourceGeometry resource{
+                {preparedView.targetGeneration, preparedView.imageGeneration},
+                {preparedView.extent.width, preparedView.extent.height}};
+            const auto queuedFrame =
+                composition && preparedLease
+                    ? KODI::RENDERING::VULKAN::ResolveVulkanRuntimeVideoFrame(
+                          candidateSnapshot->geometry, producerTicket->rendererExecutionGeneration,
+                          runtime->Generation(), runtime->OutputPresentationTargetIdentity(),
+                          {runtime->OutputPresentationTargetGeneration()},
+                          {outputExtent.width, outputExtent.height}, resource, *producerTicket,
+                          candidateSnapshot->fieldOutputOperation)
+                    : std::nullopt;
+            if (!preparedLease || !queuedFrame)
+            {
+              RecordQueuedVideoPreparation(runtime,
+                  *producerTicket, KODI::UTILS::FlightEvent::REJECT, 0,
+                  KODI::UTILS::FlightQueuedPreparationReason::GEOMETRY_OR_TARGET_UNAVAILABLE,
+                  preparedView.targetGeneration);
+            }
+            else
+            {
+              KODI::RENDERING::VULKAN::VulkanRuntimeFrameInput queuedInput;
+              queuedInput.videoExpected = true;
+              queuedInput.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
+                                      KODI::VIDEO::GuiColorPrimaries::BT709,
+                                      KODI::VIDEO::GuiColorTransfer::LINEAR,
+                                      KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+              queuedInput.guiReferenceWhiteIsSdr = true;
+              queuedInput.guiPremultipliedAlpha = true;
+              queuedInput.guiReferenceWhiteNits = runtime->GuiReferenceWhiteNits();
+              queuedInput.outputTransform = runtime->OutputTransform();
+              queuedInput.outputTransformGeneration = runtime->OutputTransformGeneration();
+              queuedInput.realizationGeneration = runtime->RealizationGeneration();
+              queuedInput.compositionMode =
+                  KODI::RENDERING::VULKAN::VulkanCompositionMode::VIDEO_GUI;
+              queuedInput.videoFrame = *queuedFrame;
+              const auto status = runtime->FrameCoordinator()->PrepareQueuedVideoGui(
+                  *m_renderManager, *candidateSnapshot, queuedInput, std::move(*preparedLease));
+              const bool accepted =
+                  status == KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::PENDING &&
+                  runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction();
+              if (accepted)
+              {
+                RecordQueuedVideoPreparation(runtime,
+                    *producerTicket, KODI::UTILS::FlightEvent::SUBMIT,
+                    static_cast<uint16_t>(status),
+                    KODI::UTILS::FlightQueuedPreparationReason::COMPOSITION_SUBMITTED,
+                    preparedView.targetGeneration);
+              }
+              else
+              {
+                const auto* const pool = composition ? &composition->Targets() : nullptr;
+                bool hasFreeTarget = false;
+                if (pool)
+                {
+                  for (std::size_t slot = 0; slot < pool->SlotCount(); ++slot)
+                    hasFreeTarget |=
+                        pool->State(slot) ==
+                        KODI::RENDERING::VULKAN::VulkanCompositionTargetSlotState::FREE;
+                }
+                const auto reason =
+                    status == KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::
+                                  GUI_UNAVAILABLE
+                        ? KODI::UTILS::FlightQueuedPreparationReason::GUI_CONTENT_UNAVAILABLE
+                    : status == KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::
+                                    INVALID_INPUT
+                        ? KODI::UTILS::FlightQueuedPreparationReason::GEOMETRY_OR_TARGET_UNAVAILABLE
+                    : status == KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::
+                                    COMPOSITION_FAILED &&
+                            !hasFreeTarget
+                        ? KODI::UTILS::FlightQueuedPreparationReason::COMPOSITION_RESOURCE_OCCUPIED
+                        : KODI::UTILS::FlightQueuedPreparationReason::COMPOSITION_FAILED;
+                RecordQueuedVideoPreparation(runtime, *producerTicket, KODI::UTILS::FlightEvent::REJECT,
+                                        static_cast<uint16_t>(status), reason,
+                                        preparedView.targetGeneration);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+bool CWinSystemWaylandVulkan::ProgressOwnerVideoPreparation() noexcept
+{
+  // The wake is a hint, never source or presentation authority. Do not use the
+  // steady-state preparation lane for first-frame, replacement or detach recovery.
+  if (!m_runtimeController || !m_renderManager || IsFrameOpen() ||
+      !CheckRuntimeOwnerThread() || !CanServiceSteadyStateOwnerRuntime() ||
+      m_pendingVideoGraphDetach)
+    return false;
+  auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
+  if (!runtime || !runtime->IsActive() || !runtime->HasNativeGraph() ||
+      !runtime->VideoGraph() || !runtime->FrameCoordinator())
+    return false;
+  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  if (!IsVideoCompositionExpected(m_renderManager->IsConfigured(), player && player->IsPlayingVideo()))
+    return false;
+  const auto presentation = m_renderManager->GetVideoPresentationInfo();
+  if (!presentation.IsCurrent() || !presentation.workTicket ||
+      !m_renderManager->ValidateVideoPresentationWorkTicket(*presentation.workTicket))
+    return false;
+
+  // The existing graph and coordinator own reconciliation, cancellation, ticket
+  // validation, lease transfer and submission. Do not adopt CURRENT, publish a
+  // selected source, acquire WSI resources or consume frame callback permission.
+  static_cast<void>(runtime->VideoGraph()->ProgressPreparedRead(*m_renderManager));
+  ProgressQueuedVideoPreparation(runtime, presentation);
+  return true;
+}
+
 void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     bool* reconciledCurrentT, bool recordCurrentTReconciliation) noexcept
 {
@@ -8246,284 +8570,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
            flags});
     }
   }
-  if (runtime->FrameCoordinator())
-    static_cast<void>(runtime->FrameCoordinator()->ProgressQueuedVideoGuiPreparation(
-        *m_renderManager));
-  const auto recordQueuedPreparation = [&](const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
-                                           KODI::UTILS::FlightEvent event,
-                                           uint16_t result,
-                                           KODI::UTILS::FlightQueuedPreparationReason reason,
-                                           uint64_t targetGeneration = 0) {
-    if (!KODI::UTILS::FlightRecorderIsEnabled())
-      return;
-    KODI::UTILS::FlightVideoWorkIdentity identity{ticket.source.epoch,
-                                                  ticket.source.sequence,
-                                                  ticket.source.timelineGeneration,
-                                                  ticket.identity.authorityGeneration,
-                                                  ticket.identity.value,
-                                                  static_cast<uint64_t>(ticket.handle.index),
-                                                  ticket.handle.generation,
-                                                  ticket.rendererExecutionGeneration,
-                                                  ticket.runtimeGeneration,
-                                                  ticket.executionContextGeneration,
-                                                  targetGeneration,
-                                                  0};
-    if (videoGraph)
-    {
-      const auto observed = videoGraph->ObservePreparedRead();
-      if (observed.status == KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED &&
-          observed.facts && observed.facts->workTicket == ticket)
-      {
-        if (identity.targetGeneration == 0)
-          identity.targetGeneration = observed.facts->targetGeneration;
-      }
-    }
-    KODI::UTILS::FlightRecorderTransitionDeduplicator::Key key{};
-    const auto identityFacts = identity.Facts();
-    std::copy(identityFacts.begin(), identityFacts.end(), key.begin());
-    key[12] = runtime->OwnerInstanceIdentity().value;
-    key[13] = static_cast<uint16_t>(event);
-    key[14] = result;
-    key[15] = static_cast<uint16_t>(reason);
-    const auto reasonIndex = key[15] >= 210 && key[15] <= 227 ? key[15] - 210 : 0;
-    if (!m_queuedPreparationFlightDiagnostics.ShouldRecord(reasonIndex, key))
-      return;
-    KODI::UTILS::RecordFlightEvent(KODI::UTILS::FlightComponent::VIDEO_PRODUCER, event, result,
-                                   static_cast<uint16_t>(reason), identityFacts);
-  };
-  const auto producerTicket = videoGraph ? videoGraph->PreparationCandidateTicket() : std::nullopt;
-  if (!producerTicket)
-  {
-    if (KODI::UTILS::FlightRecorderIsEnabled())
-    {
-      // This is an empty producer-candidate state, not a ticket. Its reason-specific tuple
-      // records only the current owner context; source/ticket/slot fields remain zero rather
-      // than borrowing CURRENT's ticket and implying candidate authority. Fact 12 of the
-      // flight record carries the runtime owner (no work generation exists in this state).
-      KODI::UTILS::FlightVideoWorkIdentity context{};
-      context.runtimeGeneration = runtime->Generation();
-      context.executionContextGeneration =
-          videoGraph ? videoGraph->ExecutionContext().contextGeneration : 0;
-      context.targetGeneration = runtime->OutputPresentationTargetGeneration();
-      auto facts = context.Facts();
-      facts[11] = runtime->OwnerInstanceIdentity().value;
-      KODI::UTILS::FlightRecorderTransitionDeduplicator::Key key{};
-      std::copy(facts.begin(), facts.end(), key.begin());
-      key[12] = runtime->OwnerInstanceIdentity().value;
-      key[13] = static_cast<uint16_t>(KODI::UTILS::FlightEvent::STATE);
-      key[14] = 0;
-      key[15] = static_cast<uint16_t>(
-          KODI::UTILS::FlightQueuedPreparationReason::NO_PRODUCER_CANDIDATE);
-      if (m_queuedPreparationFlightDiagnostics.ShouldRecord(0, key))
-        KODI::UTILS::RecordFlightEvent(
-            KODI::UTILS::FlightComponent::VIDEO_PRODUCER,
-            KODI::UTILS::FlightEvent::STATE, 0,
-            static_cast<uint16_t>(
-                KODI::UTILS::FlightQueuedPreparationReason::NO_PRODUCER_CANDIDATE),
-            facts);
-      for (std::size_t index = 1;
-           index < KODI::UTILS::FlightRecorderTransitionDeduplicator::SLOT_COUNT; ++index)
-        m_queuedPreparationFlightDiagnostics.Reset(index);
-    }
-  }
-  else
-    m_queuedPreparationFlightDiagnostics.Reset(0);
-  if (producerTicket && presentation.valid && presentation.current && presentation.workTicket &&
-           *producerTicket != *presentation.workTicket &&
-           presentation.identity.epoch == producerTicket->source.epoch &&
-           presentation.identity.timelineGeneration == producerTicket->source.timelineGeneration &&
-           presentation.identity.sequence > producerTicket->source.sequence)
-  {
-    // Observe the ordering boundary, but preserve the original producer/snapshot
-    // gates below: a scheduler-advanced ticket may still have valid retained authority.
-    recordQueuedPreparation(*producerTicket, KODI::UTILS::FlightEvent::STATE, 0,
-                            KODI::UTILS::FlightQueuedPreparationReason::SOURCE_SELECTION_ADVANCED);
-  }
-  if (producerTicket && (!presentation.valid || !presentation.current || !presentation.workTicket))
-  {
-    recordQueuedPreparation(
-        *producerTicket, KODI::UTILS::FlightEvent::DEFER, 0,
-        KODI::UTILS::FlightQueuedPreparationReason::CURRENT_SELECTION_UNAVAILABLE);
-  }
-  else if (producerTicket && *producerTicket == *presentation.workTicket)
-  {
-    // The selected-source adoption path below owns this transition. Do not keep
-    // emitting it after adoption has consumed the preparation lease/result.
-    const auto preparedRead = videoGraph->ObservePreparedRead();
-    if ((preparedRead.status == KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED &&
-         preparedRead.facts && preparedRead.facts->workTicket == *producerTicket) ||
-        (runtime->FrameCoordinator() &&
-         runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction()))
-      recordQueuedPreparation(*producerTicket, KODI::UTILS::FlightEvent::STATE, 1,
-                              KODI::UTILS::FlightQueuedPreparationReason::SOURCE_ALREADY_CURRENT);
-    else
-    {
-      if (KODI::UTILS::FlightRecorderIsEnabled())
-        m_queuedPreparationFlightDiagnostics.ResetAll();
-    }
-  }
-  else if (producerTicket && runtime->FrameCoordinator() &&
-           runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction())
-  {
-    const auto preparedOutput = runtime->FrameCoordinator()->HasPreparedVideoGuiOutput();
-    const auto ownedTicket = runtime->FrameCoordinator()->QueuedVideoGuiWorkTicket();
-    recordQueuedPreparation(
-        ownedTicket ? *ownedTicket : *producerTicket,
-        preparedOutput ? KODI::UTILS::FlightEvent::STATE : KODI::UTILS::FlightEvent::DEFER,
-        static_cast<uint16_t>(runtime->FrameCoordinator()->State()),
-        preparedOutput ? KODI::UTILS::FlightQueuedPreparationReason::COMPOSITION_COMPLETED
-                       : KODI::UTILS::FlightQueuedPreparationReason::PREPARATION_ALREADY_OWNED);
-  }
-  else if (producerTicket && videoGraph && presentation.valid && presentation.current && presentation.workTicket &&
-           runtime->FrameCoordinator())
-  {
-    const auto candidateSnapshot =
-        m_renderManager->GetVideoPresentationPreparationSnapshot(*producerTicket);
-    if (!candidateSnapshot)
-    {
-      recordQueuedPreparation(*producerTicket, KODI::UTILS::FlightEvent::DEFER, 0,
-                              KODI::UTILS::FlightQueuedPreparationReason::SNAPSHOT_UNAVAILABLE);
-    }
-    else if (!m_renderManager->ValidateVideoPresentationPreparationSnapshot(*candidateSnapshot))
-    {
-      recordQueuedPreparation(*producerTicket, KODI::UTILS::FlightEvent::REJECT, 0,
-                              KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED);
-    }
-    else
-    {
-      const auto prepared = videoGraph->ReconcilePendingSubmissionForPreparation(
-          *m_renderManager, *candidateSnapshot);
-      if (prepared.status !=
-          KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS)
-      {
-        const auto reason =
-            prepared.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED
-                ? KODI::UTILS::FlightQueuedPreparationReason::PRODUCER_COMPLETION_CONTAINED
-            : prepared.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING
-                ? KODI::UTILS::FlightQueuedPreparationReason::T_COMPLETION_PENDING
-            : prepared.status ==
-                    KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY
-                ? KODI::UTILS::FlightQueuedPreparationReason::GRAPH_OPERATION_BUSY
-                : KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED;
-        recordQueuedPreparation(*producerTicket, KODI::UTILS::FlightEvent::DEFER,
-                                static_cast<uint16_t>(prepared.status), reason);
-      }
-      else
-      {
-        const auto read = videoGraph->RetainPreparedRead(*m_renderManager, *candidateSnapshot);
-        if (read != KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetReadStatus::ACQUIRED)
-        {
-          const auto reason =
-              read == KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetReadStatus::PENDING
-                  ? KODI::UTILS::FlightQueuedPreparationReason::T_COMPLETION_PENDING
-              : read == KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetReadStatus::CPU_BUSY
-                  ? KODI::UTILS::FlightQueuedPreparationReason::GRAPH_OPERATION_BUSY
-                  : KODI::UTILS::FlightQueuedPreparationReason::PREPARATION_READ_UNAVAILABLE;
-          recordQueuedPreparation(*producerTicket, KODI::UTILS::FlightEvent::DEFER,
-                                  static_cast<uint16_t>(read), reason);
-        }
-        else
-        {
-          auto transfer = videoGraph->TakePreparedRead(*producerTicket);
-          if (transfer.status != KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::ACQUIRED)
-          {
-            const auto reason =
-                transfer.status == KODI::RENDERING::VULKAN::VulkanPreparedReadAccessStatus::BUSY
-                    ? KODI::UTILS::FlightQueuedPreparationReason::GRAPH_OPERATION_BUSY
-                    : KODI::UTILS::FlightQueuedPreparationReason::PREPARATION_READ_UNAVAILABLE;
-            recordQueuedPreparation(*producerTicket, KODI::UTILS::FlightEvent::DEFER,
-                                    static_cast<uint16_t>(transfer.status), reason);
-          }
-          else
-          {
-            auto preparedLease = std::move(transfer.lease);
-            const auto* const composition = runtime->CompositionGraph();
-            const auto preparedView =
-                preparedLease ? preparedLease->View()
-                              : KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetView{};
-            const auto outputExtent = composition ? composition->Targets().Extent() : VkExtent2D{};
-            const KODI::VIDEO::CompositionResourceGeometry resource{
-                {preparedView.targetGeneration, preparedView.imageGeneration},
-                {preparedView.extent.width, preparedView.extent.height}};
-            const auto queuedFrame =
-                composition && preparedLease
-                    ? KODI::RENDERING::VULKAN::ResolveVulkanRuntimeVideoFrame(
-                          candidateSnapshot->geometry, producerTicket->rendererExecutionGeneration,
-                          runtime->Generation(), runtime->OutputPresentationTargetIdentity(),
-                          {runtime->OutputPresentationTargetGeneration()},
-                          {outputExtent.width, outputExtent.height}, resource, *producerTicket,
-                          candidateSnapshot->fieldOutputOperation)
-                    : std::nullopt;
-            if (!preparedLease || !queuedFrame)
-            {
-              recordQueuedPreparation(
-                  *producerTicket, KODI::UTILS::FlightEvent::REJECT, 0,
-                  KODI::UTILS::FlightQueuedPreparationReason::GEOMETRY_OR_TARGET_UNAVAILABLE,
-                  preparedView.targetGeneration);
-            }
-            else
-            {
-              KODI::RENDERING::VULKAN::VulkanRuntimeFrameInput queuedInput;
-              queuedInput.videoExpected = true;
-              queuedInput.guiColor = {KODI::VIDEO::GuiColorModel::RGB,
-                                      KODI::VIDEO::GuiColorPrimaries::BT709,
-                                      KODI::VIDEO::GuiColorTransfer::LINEAR,
-                                      KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
-              queuedInput.guiReferenceWhiteIsSdr = true;
-              queuedInput.guiPremultipliedAlpha = true;
-              queuedInput.guiReferenceWhiteNits = runtime->GuiReferenceWhiteNits();
-              queuedInput.outputTransform = runtime->OutputTransform();
-              queuedInput.outputTransformGeneration = runtime->OutputTransformGeneration();
-              queuedInput.realizationGeneration = runtime->RealizationGeneration();
-              queuedInput.compositionMode =
-                  KODI::RENDERING::VULKAN::VulkanCompositionMode::VIDEO_GUI;
-              queuedInput.videoFrame = *queuedFrame;
-              const auto status = runtime->FrameCoordinator()->PrepareQueuedVideoGui(
-                  *m_renderManager, *candidateSnapshot, queuedInput, std::move(*preparedLease));
-              const bool accepted =
-                  status == KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::PENDING &&
-                  runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction();
-              if (accepted)
-              {
-                recordQueuedPreparation(
-                    *producerTicket, KODI::UTILS::FlightEvent::SUBMIT,
-                    static_cast<uint16_t>(status),
-                    KODI::UTILS::FlightQueuedPreparationReason::COMPOSITION_SUBMITTED,
-                    preparedView.targetGeneration);
-              }
-              else
-              {
-                const auto* const pool = composition ? &composition->Targets() : nullptr;
-                bool hasFreeTarget = false;
-                if (pool)
-                {
-                  for (std::size_t slot = 0; slot < pool->SlotCount(); ++slot)
-                    hasFreeTarget |=
-                        pool->State(slot) ==
-                        KODI::RENDERING::VULKAN::VulkanCompositionTargetSlotState::FREE;
-                }
-                const auto reason =
-                    status == KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::
-                                  GUI_UNAVAILABLE
-                        ? KODI::UTILS::FlightQueuedPreparationReason::GUI_CONTENT_UNAVAILABLE
-                    : status == KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::
-                                    INVALID_INPUT
-                        ? KODI::UTILS::FlightQueuedPreparationReason::GEOMETRY_OR_TARGET_UNAVAILABLE
-                    : status == KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::
-                                    COMPOSITION_FAILED &&
-                            !hasFreeTarget
-                        ? KODI::UTILS::FlightQueuedPreparationReason::COMPOSITION_RESOURCE_OCCUPIED
-                        : KODI::UTILS::FlightQueuedPreparationReason::COMPOSITION_FAILED;
-                recordQueuedPreparation(*producerTicket, KODI::UTILS::FlightEvent::REJECT,
-                                        static_cast<uint16_t>(status), reason,
-                                        preparedView.targetGeneration);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
+  ProgressQueuedVideoPreparation(runtime, presentation);
   const auto previousRuntimeSource = runtime->PresentedVideoSourceIdentity();
   bool retainedNearDueSelected{};
   // A completed source-bearing T may outlive the scheduler-current role of its
@@ -8590,12 +8637,12 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
           m_renderManager->GetVideoPresentationPreparationSnapshot(*preparedTicket);
       if (!preparedSnapshot)
       {
-        recordQueuedPreparation(*preparedTicket, KODI::UTILS::FlightEvent::DEFER, 0,
+        RecordQueuedVideoPreparation(runtime, *preparedTicket, KODI::UTILS::FlightEvent::DEFER, 0,
                                 KODI::UTILS::FlightQueuedPreparationReason::SNAPSHOT_UNAVAILABLE);
       }
       else if (!m_renderManager->ValidateVideoPresentationPreparationSnapshot(*preparedSnapshot))
       {
-        recordQueuedPreparation(*preparedTicket, KODI::UTILS::FlightEvent::REJECT, 0,
+        RecordQueuedVideoPreparation(runtime, *preparedTicket, KODI::UTILS::FlightEvent::REJECT, 0,
                                 KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED);
       }
       else
@@ -8608,7 +8655,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
         const bool adoptionBusy =
             adopted ==
             KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPublicationStatus::CPU_BUSY;
-        recordQueuedPreparation(
+        RecordQueuedVideoPreparation(runtime,
             *preparedTicket,
             adoptedSuccessfully ? KODI::UTILS::FlightEvent::TRANSFER
             : adoptionBusy      ? KODI::UTILS::FlightEvent::DEFER

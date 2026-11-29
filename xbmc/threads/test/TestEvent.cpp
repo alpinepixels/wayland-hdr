@@ -1503,3 +1503,33 @@ TEST(TestApplicationWakeSignal, ExactWaitDispatchSharesCursorAndRejectsStaleBoun
   EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
                                                Boundary{third, third}));
 }
+
+TEST(TestApplicationWakeSignal, PreparationHintsCoalesceWithoutConsumingOtherDomains)
+{
+  CApplicationWakeSignal work;
+  constexpr auto reasons =
+      CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
+      CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+  uint64_t cursor = 0;
+  uint64_t feedbackCursor = 0;
+  int calls = 0;
+  work.Notify(ApplicationWakeReason::VIDEO_ADMISSION);
+  work.Notify(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+  work.Notify(ApplicationWakeReason::PRESENTATION_FEEDBACK);
+  EXPECT_TRUE(work.DispatchReasonsSince(reasons, cursor, [&] {
+    ++calls;
+    work.Notify(ApplicationWakeReason::VIDEO_ADMISSION);
+  }));
+  EXPECT_EQ(cursor, 2U);
+  EXPECT_TRUE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
+  EXPECT_EQ(cursor, 4U);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
+  EXPECT_TRUE(work.DispatchExactReasonSince(ApplicationWakeReason::PRESENTATION_FEEDBACK,
+                                            feedbackCursor, [] {}));
+  EXPECT_EQ(feedbackCursor, 3U);
+  work.Notify(ApplicationWakeReason::UNSPECIFIED);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
+  work.Close();
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
+  EXPECT_EQ(calls, 2);
+}

@@ -1025,7 +1025,11 @@ class CTestMonotonicPlaybackTime final
 public:
   int64_t Now() const
   {
-    return m_deterministic.load() ? m_hostTicks.load() : CurrentHostCounter();
+    if (m_deterministic.load())
+      return m_hostTicks.load();
+    const auto now = CurrentHostCounter();
+    m_lastLiveTicks.store(now);
+    return now;
   }
 
   std::function<int64_t()> Source()
@@ -1035,7 +1039,9 @@ public:
 
   void EnableDeterministicProgression()
   {
-    m_origin = CurrentHostCounter();
+    // Freeze at the exact live reference sample that established the playback
+    // PTS origin, not a second wall-clock reading after that sample.
+    m_origin = m_lastLiveTicks.load();
     m_hostTicks.store(m_origin);
     m_deterministic.store(true);
   }
@@ -1055,6 +1061,7 @@ public:
   }
 
 private:
+  mutable std::atomic<int64_t> m_lastLiveTicks{};
   std::atomic<int64_t> m_hostTicks{};
   std::atomic<bool> m_deterministic{};
   int64_t m_origin{};

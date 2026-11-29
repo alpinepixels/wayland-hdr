@@ -3681,6 +3681,7 @@ int CApplication::Run()
       // callback gate, active GUI or competing notification must not hide execution
       // hints. Backend authority still validates the exact runtime and token.
       static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::EXECUTION));
+      static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::VIDEO_PREPARATION));
       pass = RenderFrame();
       if (!m_bStop && appWakePort)
         CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
@@ -3731,6 +3732,11 @@ int CApplication::Run()
     // own generations and the subsequent compatibility pass.
     static_cast<void>(DispatchOwnerNativeWork(
         KODI::APPLICATION::OwnerNativeWork::PRESENTATION_FEEDBACK));
+
+    // A newly admitted or replenished queued source may be prepared independently
+    // of frame callback permission. The compatibility pass remains necessary.
+    if (!m_bStop && GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
+      static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::VIDEO_PREPARATION));
 
     // A due held output or media frontier can progress without another GUI
     // traversal. The ordinary pass retains all remaining compatibility duties.
@@ -4754,7 +4760,13 @@ bool CApplication::DispatchOwnerNativeWork(
           ApplicationWakeReason::GPU_COMPLETION, m_lastOwnerExecutionNotification,
           [&] {
             if (!m_bStop && !work.IsClosed())
+            {
               downstream = winSystem->ProgressOwnerExecutionCompletion();
+              // Preserve the exact downstream continuation contract. A preparation
+              // attempt may change dependencies, so never start one before rewaiting.
+              if (!downstream && !m_bStop && !work.IsClosed())
+                static_cast<void>(winSystem->ProgressOwnerVideoPreparation());
+            }
           }, boundary);
       return downstream;
     }
@@ -4767,6 +4779,18 @@ bool CApplication::DispatchOwnerNativeWork(
             if (!m_bStop && !work.IsClosed())
               serviced = winSystem->ProgressOwnerPresentationFeedback();
           });
+      return serviced;
+    }
+    case OwnerNativeWork::VIDEO_PREPARATION:
+    {
+      constexpr auto reasons =
+          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
+          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+      bool serviced = false;
+      work.DispatchReasonsSince(reasons, m_lastOwnerVideoPreparationNotification, [&] {
+        if (!m_bStop && !work.IsClosed())
+          serviced = winSystem->ProgressOwnerVideoPreparation();
+      });
       return serviced;
     }
     case OwnerNativeWork::VIDEO_SELECTION:

@@ -145,6 +145,30 @@ public:
     return true;
   }
 
+  //! Coalesce hints for one obligation without acknowledging unrelated reasons.
+  //! Snapshot all matching generations under the same lock. A new notification
+  //! during the dispatch remains pending; dispatch is always outside the lock.
+  template<typename Dispatch>
+  bool DispatchReasonsSince(ReasonMask reasons, Generation& lastObserved, Dispatch&& dispatch) const
+  {
+    {
+      std::lock_guard lock(m_mutex);
+      if (m_closed)
+        return false;
+      Generation latest{};
+      for (std::size_t index = 0; index < REASON_COUNT; ++index)
+      {
+        if (reasons & ReasonBit(static_cast<ApplicationWakeReason>(index)))
+          latest = std::max(latest, m_reasonGenerations[index]);
+      }
+      if (latest <= lastObserved)
+        return false;
+      lastObserved = latest;
+    }
+    dispatch();
+    return true;
+  }
+
   void Notify(ApplicationWakeReason reason = ApplicationWakeReason::UNSPECIFIED,
               std::uint64_t relatedIdentity = 0)
   {

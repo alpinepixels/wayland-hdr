@@ -168,6 +168,7 @@ public:
   void ArmOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   bool ProgressOwnerPresentationFeedback() noexcept override;
+  bool ProgressOwnerVideoPreparation() noexcept override;
   [[nodiscard]] bool ProgressOwnerVideoSelection() override;
   [[nodiscard]] bool ProgressOwnerPresentationRelease() override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
@@ -530,6 +531,17 @@ private:
   [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs) const noexcept;
   [[nodiscard]] bool ShouldHoldVideoOutputForLatchWindow(
       const VideoPictureIdentity& source) noexcept;
+  [[nodiscard]] bool CanServiceSteadyStateOwnerRuntime() noexcept;
+  void RecordQueuedVideoPreparation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      KODI::UTILS::FlightEvent event,
+      uint16_t result,
+      KODI::UTILS::FlightQueuedPreparationReason reason,
+      uint64_t targetGeneration = 0) noexcept;
+  void ProgressQueuedVideoPreparation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
+      const KODI::VIDEO::VideoPresentationInfo& presentation) noexcept;
   void PublishCurrentVideoFrame(bool* reconciledCurrentT = nullptr,
                                 bool recordCurrentTReconciliation = false) noexcept;
   enum class OutputPreparationFactsStatus
