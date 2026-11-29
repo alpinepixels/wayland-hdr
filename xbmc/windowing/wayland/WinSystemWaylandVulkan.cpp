@@ -1167,6 +1167,18 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationFeedback() noexcept
   return !IsFrameOpen() && ConsumeNativePresentationFeedback();
 }
 
+void CWinSystemWaylandVulkan::ObserveOwnerWsiFenceReadiness() noexcept
+{
+  if (IsFrameOpen() || !CheckRuntimeOwnerThread())
+    return;
+  auto* const runtime = RuntimeBundle();
+  auto* const wayland = runtime && runtime->IsActive() ? runtime->WaylandTarget() : nullptr;
+  if (!wayland || !wayland->Target().IsReady())
+    return;
+  auto& target = wayland->Target();
+  target.Lifecycle()->ObserveAcceptedFenceReadiness(*target.Swapchain());
+}
+
 bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)

@@ -3655,6 +3655,10 @@ int CApplication::Run()
     // before requesting another GUI or native rendering opportunity.
     static_cast<void>(DispatchOwnerNativeWork(
         KODI::APPLICATION::OwnerNativeWork::PRESENTATION_FEEDBACK));
+    // A compositor hint can prompt exact native fence observation without a render pass.
+    // The feedback cursor and frame callback gate retain their own authority.
+    static_cast<void>(DispatchOwnerNativeWork(
+        KODI::APPLICATION::OwnerNativeWork::WSI_FENCE_READINESS));
 
     bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
     if (!m_bStop)
@@ -3732,6 +3736,10 @@ int CApplication::Run()
     // own generations and the subsequent compatibility pass.
     static_cast<void>(DispatchOwnerNativeWork(
         KODI::APPLICATION::OwnerNativeWork::PRESENTATION_FEEDBACK));
+    // A compositor hint can prompt exact native fence observation without a render pass.
+    // The feedback cursor and frame callback gate retain their own authority.
+    static_cast<void>(DispatchOwnerNativeWork(
+        KODI::APPLICATION::OwnerNativeWork::WSI_FENCE_READINESS));
 
     // A newly admitted or replenished queued source may be prepared independently
     // of frame callback permission. The compatibility pass remains necessary.
@@ -4784,6 +4792,15 @@ bool CApplication::DispatchOwnerNativeWork(
               serviced = winSystem->ProgressOwnerPresentationFeedback();
           });
       return serviced;
+    }
+    case OwnerNativeWork::WSI_FENCE_READINESS:
+    {
+      work.DispatchReasonsSince(CApplicationWakeSignal::WsiFenceObservationReasons(),
+                                m_lastOwnerWsiNotification, [&] {
+        if (!m_bStop && !work.IsClosed())
+          winSystem->ObserveOwnerWsiFenceReadiness();
+      });
+      return false; // A status observation does not authorize skipping other obligations.
     }
     case OwnerNativeWork::VIDEO_PREPARATION:
     {

@@ -231,6 +231,10 @@ public:
   //! No callback permit, native issue or physical promotion is granted here.
   virtual bool ProgressOwnerPresentationFeedback() noexcept { return false; }
 
+  //! Observe already accepted WSI acquire/release fences on an owner work hint.
+  //! The hint is not a fence signal or a rendering permit; no native issue is allowed.
+  virtual void ObserveOwnerWsiFenceReadiness() noexcept {}
+
   //! Service steady-state queued preparation, without selected publication or native issue.
   //! True denotes a qualified servicing attempt, not completion or permission to omit other work.
   virtual bool ProgressOwnerVideoPreparation() noexcept { return false; }

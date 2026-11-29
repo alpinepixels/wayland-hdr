@@ -8,7 +8,10 @@ namespace KODI::RENDERING::VULKAN
 
 VulkanWaylandFrameLifecycle::VulkanWaylandFrameLifecycle(
     const VulkanWaylandSwapchain& swapchain) noexcept
-  : m_generation(swapchain.Generation())
+  : m_generation(swapchain.Generation()),
+    m_swapchainIdentity(swapchain.Swapchain()),
+    m_surfaceGeneration(swapchain.SurfaceGeneration()),
+    m_executionContext(swapchain.ExecutionContext())
 {
   m_records.reserve(swapchain.ImageCount());
   for (uint32_t i = 0; i < swapchain.ImageCount(); ++i)
@@ -401,6 +404,51 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::CompleteSubmission(
   record->completion = {};
   record->state = VulkanWaylandImageState::FREE;
   return VulkanWaylandFrameStatus::SUCCESS;
+}
+
+void VulkanWaylandFrameLifecycle::ObserveAcceptedFenceReadiness(
+    VulkanWaylandSwapchain& swapchain) noexcept
+{
+  if (!swapchain.IsValid() || swapchain.Generation() != m_generation ||
+      swapchain.Swapchain() != m_swapchainIdentity ||
+      swapchain.SurfaceGeneration() != m_surfaceGeneration ||
+      swapchain.ExecutionContext() != m_executionContext)
+    return;
+
+  // Read the live records on their owner, rather than keeping borrowed fence handles
+  // across a reset, a new acquire, or a runtime replacement. Status checks latch only
+  // real driver evidence. The acquire and present transactions still consume it.
+  for (const auto& record : m_records)
+  {
+    if (record.swapchainGeneration != m_generation ||
+        swapchain.ImageGeneration(record.index) != record.imageGeneration)
+      continue;
+    if (record.state == VulkanWaylandImageState::ACQUIRED &&
+        swapchain.HostObservableAcquireEnabled() && record.acquireFence != VK_NULL_HANDLE)
+    {
+      const VulkanWaylandAcquiredImage acquired{
+          record.index, record.acquireSemaphore, record.swapchainGeneration,
+          record.imageGeneration, record.acquireFence, record.acquireFenceIndex};
+      static_cast<void>(swapchain.PollAcquireReady(acquired));
+    }
+
+    // Present release can arrive before or after reacquisition. Do not turn it into
+    // FREE or PRESENT_RELEASED here: ordinary reacquisition or the terminal drain
+    // owns those state transitions. An outcome-unknown present keeps its existing
+    // containment/recovery policy.
+    if ((record.state != VulkanWaylandImageState::PRESENT_QUEUED &&
+         record.state != VulkanWaylandImageState::ACQUIRED) ||
+        record.presentEnqueue != VulkanWaylandPresentEnqueueDisposition::ENQUEUED ||
+        !record.presentOperation || !record.presentOperation->releaseFenceRequired ||
+        record.presentOperation->enqueue != VulkanWaylandPresentEnqueueDisposition::ENQUEUED)
+      continue;
+    const auto& identity = record.presentOperation->identity;
+    if (identity.imageGeneration == record.imageGeneration &&
+        identity.swapchainGeneration == m_generation &&
+        identity.surfaceGeneration == m_surfaceGeneration &&
+        identity.executionContext == m_executionContext)
+      static_cast<void>(swapchain.PollPresentRelease(identity));
+  }
 }
 
 bool VulkanWaylandFrameLifecycle::CanDestroyForDestructiveActivation(

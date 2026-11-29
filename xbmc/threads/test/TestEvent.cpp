@@ -1533,3 +1533,37 @@ TEST(TestApplicationWakeSignal, PreparationHintsCoalesceWithoutConsumingOtherDom
   EXPECT_FALSE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
   EXPECT_EQ(calls, 2);
 }
+
+TEST(TestApplicationWakeSignal, WsiHintsPreserveCallbackFeedbackAndOtherObligations)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal work;
+  uint64_t wsiCursor{}, feedbackCursor{}, callbackCursor{}, executionCursor{};
+  int calls{};
+  const auto dispatch = [&] { ++calls; };
+  constexpr auto reasons = CApplicationWakeSignal::WsiFenceObservationReasons();
+  work.Notify(Reason::GPU_COMPLETION);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  work.Notify(Reason::FRAME_CALLBACK);
+  work.Notify(Reason::PRESENTATION_FEEDBACK);
+  EXPECT_TRUE(work.DispatchReasonsSince(reasons, wsiCursor, [&] {
+    ++calls;
+    work.Notify(Reason::FRAME_CALLBACK);
+  }));
+  EXPECT_EQ(wsiCursor, 3U);
+  EXPECT_TRUE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  EXPECT_EQ(wsiCursor, 4U);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  EXPECT_TRUE(work.DispatchExactReasonSince(Reason::PRESENTATION_FEEDBACK, feedbackCursor, [] {}));
+  EXPECT_EQ(feedbackCursor, 3U);
+  EXPECT_TRUE(work.DispatchExactReasonSince(Reason::FRAME_CALLBACK, callbackCursor, [] {}));
+  EXPECT_EQ(callbackCursor, 4U);
+  EXPECT_TRUE(work.DispatchExactReasonSince(Reason::GPU_COMPLETION, executionCursor, [] {}));
+  EXPECT_EQ(executionCursor, 1U);
+  work.Notify(Reason::APP_INPUT);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  work.Notify(Reason::PRESENTATION_FEEDBACK);
+  work.Close();
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  EXPECT_EQ(calls, 2);
+}

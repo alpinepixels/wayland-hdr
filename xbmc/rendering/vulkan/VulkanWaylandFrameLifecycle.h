@@ -100,6 +100,11 @@ public:
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandAcquiredImage& acquired) noexcept;
 
+  //! Owner-only nonblocking observation of already accepted WSI operations.
+  //! Latch exact native fence evidence without resetting fences, acquiring another image,
+  //! retiring a resource, issuing a present or changing lifecycle state.
+  void ObserveAcceptedFenceReadiness(VulkanWaylandSwapchain& swapchain) noexcept;
+
   [[nodiscard]] bool CanDestroyForDestructiveActivation(
       VulkanWaylandSwapchain& swapchain) noexcept;
   //! Consume only exact present-fence release evidence during an owner-controlled drain.
@@ -124,6 +129,9 @@ private:
   [[nodiscard]] const VulkanWaylandFrameRecord* Find(uint32_t index) const noexcept;
   std::vector<VulkanWaylandFrameRecord> m_records;
   uint64_t m_generation{};
+  VkSwapchainKHR m_swapchainIdentity{};
+  uint64_t m_surfaceGeneration{};
+  GraphicsExecutionContextIdentity m_executionContext;
 };
 
 } // namespace KODI::RENDERING::VULKAN

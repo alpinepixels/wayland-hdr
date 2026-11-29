@@ -168,6 +168,7 @@ public:
   void ArmOwnerExecutionCompletion() noexcept override;
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   bool ProgressOwnerPresentationFeedback() noexcept override;
+  void ObserveOwnerWsiFenceReadiness() noexcept override;
   bool ProgressOwnerVideoPreparation() noexcept override;
   bool ProgressOwnerSelectedVideoPublication() noexcept override;
   [[nodiscard]] bool ProgressOwnerVideoSelection() override;

@@ -56,6 +56,14 @@ public:
     return ReasonMask{1} << (index < REASON_COUNT ? index : 0);
   }
 
+  //! WSI status checks may be prompted by compositor activity. Neither notification
+  //! is itself evidence of a signaled native fence or of reusable image ownership.
+  static constexpr ReasonMask WsiFenceObservationReasons() noexcept
+  {
+    return ReasonBit(ApplicationWakeReason::FRAME_CALLBACK) |
+           ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK);
+  }
+
   struct WaitResult
   {
     bool notified{};
