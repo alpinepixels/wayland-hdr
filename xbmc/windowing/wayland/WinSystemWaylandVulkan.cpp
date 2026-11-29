@@ -5484,8 +5484,7 @@ bool CWinSystemWaylandVulkan::TryBeginRetainedGuiOnlyComposite()
   return TryBeginRetainedGuiCompositeForMode(false);
 }
 
-bool CWinSystemWaylandVulkan::TryBeginRetainedGuiCompositeForMode(
-    bool videoExpected)
+bool CWinSystemWaylandVulkan::CanUseSteadyStateGuiRuntime()
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController ||
       m_guiCompositeAdmitted ||
@@ -5528,6 +5527,35 @@ bool CWinSystemWaylandVulkan::TryBeginRetainedGuiCompositeForMode(
       *geometry->drawableGeneration != targets.active->identity.drawable)
     return false;
 
+  return true;
+}
+
+bool CWinSystemWaylandVulkan::BeginOwnerGuiPublication()
+{
+  // The callback gates native submission, not offscreen production. Only the
+  // same exact active runtime and drawable admitted for retention may produce
+  // here. Activation, replacement and nested scopes retain ordinary servicing.
+  if (CRenderSystemVulkan::IsFrameOpen() || !CanUseSteadyStateGuiRuntime())
+    return false;
+  auto* runtime = CRenderSystemVulkan::RuntimeBundle();
+  if (!runtime->IsVideoFrameExpected() || runtime->IsVideoOnlyDiagnosticActive())
+    return false;
+
+  // Do not run the window-system BeginRender controller or issue a Flip.
+  // The base frame scope progresses existing GPU work and opens only the
+  // deferred GUI admission boundary; native presentation stays with its owner.
+  CRenderSystemVulkan::SetGuiAdmissionDeferred(true);
+  if (CRenderSystemVulkan::BeginRender())
+    return true;
+  CRenderSystemVulkan::SetGuiAdmissionDeferred(false);
+  return false;
+}
+
+bool CWinSystemWaylandVulkan::TryBeginRetainedGuiCompositeForMode(
+    bool videoExpected)
+{
+  if (!CanUseSteadyStateGuiRuntime())
+    return false;
   const bool reusable = videoExpected
                             ? CRenderSystemVulkan::CanReuseCurrentGuiPublication()
                             : CRenderSystemVulkan::CanReuseCurrentGuiOnlyPublication();

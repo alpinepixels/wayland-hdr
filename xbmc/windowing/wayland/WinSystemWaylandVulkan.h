@@ -201,6 +201,7 @@ public:
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   bool TryBeginRetainedGuiComposite() override;
   bool TryBeginRetainedGuiOnlyComposite() override;
+  bool BeginOwnerGuiPublication() override;
   void EndGuiComposite() override;
   void ObserveGuiRenderExecution(bool executed) override;
   void PresentRender(bool rendered, bool videoLayer) override;
@@ -466,6 +467,7 @@ private:
   PendingOwnerExecutionCompletion(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
 
+  bool CanUseSteadyStateGuiRuntime();
   bool TryBeginRetainedGuiCompositeForMode(bool videoExpected);
 
   enum class PqFrameReadiness

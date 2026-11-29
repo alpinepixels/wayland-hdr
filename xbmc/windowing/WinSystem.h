@@ -993,6 +993,8 @@ public:
   virtual bool CanRetainGuiForVideo() const { return false; }
   virtual bool TryBeginRetainedGuiComposite() { return false; }
   virtual bool TryBeginRetainedGuiOnlyComposite() { return false; }
+  // Open an offscreen GUI producer scope without granting native presentation permission.
+  virtual bool BeginOwnerGuiPublication() { return false; }
   virtual void EndGuiComposite() {}
   virtual void CompositeGui() {}
   // Observational GUI frame fact. Implementations must not use it to alter

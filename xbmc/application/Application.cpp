@@ -2316,6 +2316,65 @@ void CApplication::RenderLoopPassRender(uint64_t pass)
                            nullptr);
 }
 
+void CApplication::DispatchOwnerGuiPublication()
+{
+  // First transfer only the established steady-state fullscreen GUI scope.
+  // Do not consume dirty state for a newly activated, nested or transitional
+  // window, and keep capture requests on the full composition path.
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  const auto appPlayer = GetComponent<CApplicationPlayer>();
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  if (m_bStop || m_bInitializing || m_WaitingExternalCalls != 0 ||
+      !GetComponent<CApplicationPowerHandling>()->GetRenderGUI() ||
+      winSystem->GetName() != "wayland-vulkan" ||
+      !CGUIWindowManager::IsRetainedVideoOsdEnabled() || windowManager.IsNested() ||
+      !winSystem->GetGfxContext().IsFullScreenVideo() ||
+      winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
+      settings->m_guiVisualizeDirtyRegions || settings->m_guiSmartRedraw ||
+      windowManager.GetActiveWindow() != m_lastProcessedActiveWindow ||
+      !appPlayer->IsPlayingVideo() || !appPlayer->IsRenderingVideoLayer() ||
+      appPlayer->IsInMenu() || !windowManager.HasStableVideoOsd())
+    return;
+
+  if (!windowManager.HasPendingGuiPublication() &&
+      (m_skipGuiRender || !windowManager.HasUnrenderedGuiChanges()))
+    return;
+
+  using KODI::RENDERING::CAPTURE::CaptureContent;
+  if (const auto captureService = CServiceBroker::GetCaptureService();
+      captureService && (!captureService->TakeActive(CaptureContent::COMPOSITE).empty() ||
+                         !captureService->TakeActive(CaptureContent::VIDEO).empty()))
+    return;
+
+  if (!winSystem->BeginOwnerGuiPublication())
+    return;
+
+  auto* renderSystem = CServiceBroker::GetRenderSystem();
+  const auto disposition = winSystem->BeginGuiComposite(true);
+  bool executed = false;
+  if (disposition == GuiCompositeRenderDisposition::COMPOSITED)
+  {
+    executed = windowManager.Render();
+    windowManager.AfterRender();
+    winSystem->ObserveGuiRenderExecution(executed);
+    winSystem->EndGuiComposite();
+  }
+  const bool ended = renderSystem->EndRender();
+  const bool reconstruction = renderSystem->ConsumeGuiReconstructionRequest();
+  if (!ended || reconstruction)
+    windowManager.RequestGuiPublication();
+  if (executed && ended && !reconstruction)
+  {
+    m_lastRenderTime = std::chrono::steady_clock::now();
+    m_lastGuiRenderExecutionTime = m_lastRenderTime;
+    m_lastGuiRenderedFrameTime = CTimeUtils::GetFrameTime();
+    // The publication is not a presented frame. Do not advance the display
+    // clock, service capture taps, run RenderEx or call Flip here.
+    m_skipGuiRender = true;
+  }
+}
+
 CApplication::RenderPassOpportunity CApplication::RenderFrame()
 {
   KODI::UTILS::FlightDiagnosticSpan renderSpan(KODI::UTILS::FlightGuiPathReason::APPLICATION_RENDER,
@@ -2341,6 +2400,7 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame()
   // video render path before compositor permission is available.
   if (!CServiceBroker::GetWinSystem()->PrepareRenderFrame())
   {
+    DispatchOwnerGuiPublication();
     renderSpan.SetResult(0);
     return describe({}, false, KODI::APPLICATION::OwnerRenderBoundary::CALLBACK_GATE);
   }

@@ -294,6 +294,7 @@ private:
   void DispatchOwnerGuiWork(bool processEvents,
                             bool processGUI,
                             KODI::UTILS::FlightDiagnosticSpan& frameMoveSpan);
+  void DispatchOwnerGuiPublication();
   void DispatchOwnerMediaWork();
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
   GetApplicationMaintenanceDeadline() const;
