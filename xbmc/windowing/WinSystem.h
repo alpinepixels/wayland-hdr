@@ -235,6 +235,10 @@ public:
   //! True denotes a qualified servicing attempt, not completion or permission to omit other work.
   virtual bool ProgressOwnerVideoPreparation() noexcept { return false; }
 
+  //! Publish a newly selected exact completed source without granting rendering or native issue.
+  //! False retains compatibility progression, including first-frame and replacement recovery.
+  virtual bool ProgressOwnerSelectedVideoPublication() noexcept { return false; }
+
   //! Evaluate a due, still-current media selection using its existing scheduler.
   //! No flip, rendering, retirement or native presentation permission is granted.
   [[nodiscard]] virtual bool ProgressOwnerVideoSelection() { return false; }

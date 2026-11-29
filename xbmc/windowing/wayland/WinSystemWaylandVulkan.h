@@ -169,6 +169,7 @@ public:
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   bool ProgressOwnerPresentationFeedback() noexcept override;
   bool ProgressOwnerVideoPreparation() noexcept override;
+  bool ProgressOwnerSelectedVideoPublication() noexcept override;
   [[nodiscard]] bool ProgressOwnerVideoSelection() override;
   [[nodiscard]] bool ProgressOwnerPresentationRelease() override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
@@ -542,8 +543,10 @@ private:
   void ProgressQueuedVideoPreparation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
       const KODI::VIDEO::VideoPresentationInfo& presentation) noexcept;
-  void PublishCurrentVideoFrame(bool* reconciledCurrentT = nullptr,
-                                bool recordCurrentTReconciliation = false) noexcept;
+  void PublishCurrentVideoFrame(
+      bool* reconciledCurrentT = nullptr,
+      bool recordCurrentTReconciliation = false,
+      const KODI::VIDEO::VideoPresentationWorkTicket* ownerSelectedTicket = nullptr) noexcept;
   enum class OutputPreparationFactsStatus
   {
     READY,

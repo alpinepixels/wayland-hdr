@@ -1783,3 +1783,72 @@ TEST(VulkanCompletedVideoTargetPublicationTest,
 
   publication.BindOperationOrder(nullptr);
 }
+
+
+TEST(VulkanCompletedVideoTargetPublicationTest, IndependentSelectedPublicationRequiresExactResolvedResource)
+{
+  Fixture fixture;
+  const auto reservation = fixture.pool.Reserve(fixture.slot, fixture.source, {},
+                                                [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(reservation.IsAccepted());
+  const RendererWorkIdentity work{fixture.slot, fixture.resource, 31, {}};
+  ASSERT_TRUE(fixture.pool.Commit(reservation, work));
+  Complete(fixture, *reservation.target, work);
+  VulkanCompletedVideoTargetPublication publication;
+  auto candidate = Candidate(fixture, *reservation.target, work);
+  const auto ticket = Ticket(fixture);
+  candidate.workTicket = ticket;
+  ASSERT_EQ(publication.Publish(fixture.pool, *reservation.target, candidate,
+                                VideoSourceLifetimeIdentity::FromPicture(fixture.source)),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+  VideoPresentationInfo current;
+  current.valid = true;
+  current.current = true;
+  current.identity = fixture.source;
+  current.workTicket = ticket;
+  current.handle = ticket.handle;
+  ASSERT_TRUE(current.IsCurrent());
+  const auto exact = publication.ObserveExactCurrentSource(current, ticket.runtimeGeneration);
+  ASSERT_TRUE(exact);
+  VideoSourceGeometry source;
+  source.frame = fixture.source;
+  source.layout.kind = VideoSourceLayoutKind::PLATFORM_OPAQUE;
+  source.layout.decodedWidth = source.layout.codedWidth = source.layout.visibleWidth = 16;
+  source.layout.decodedHeight = source.layout.codedHeight = source.layout.visibleHeight = 16;
+  source.sampleAspectRatio = {1, 1, VideoSourceFactOrigin::CODEC};
+  source.orientationOrigin = VideoSourceFactOrigin::DEFAULTED;
+  current.geometryPublication = MakeVideoPresentationGeometryPublication(
+      source, {{0, 0, 16, 16}, {0, 0, 16, 16}, {0, 0, 16, 16},
+               VideoQuarterTurn::DEG_0, VideoSpatialWarp::LINEAR, {1}});
+  ASSERT_TRUE(current.geometryPublication);
+  const auto frame = ResolveVulkanRuntimeVideoFrame(
+      *current.geometryPublication, ticket.rendererExecutionGeneration, ticket.runtimeGeneration,
+      ticket.presentationTargetIdentity, {ticket.presentationTargetGeneration}, {16, 16},
+      {{exact->key.targetGeneration, exact->key.imageGeneration}, {16, 16}}, ticket);
+  ASSERT_TRUE(frame);
+  EXPECT_TRUE(frame->MatchesIndependentSelectedPublication(current, ticket, *exact));
+  auto stale = current;
+  stale.current = false;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(stale, ticket, *exact));
+  stale = current;
+  ++stale.workTicket->identity.value;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(stale, ticket, *exact));
+  stale = current;
+  ++stale.geometryPublication->semantic.identity.value;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(stale, ticket, *exact));
+  stale = current;
+  stale.fieldRequirement.deinterlace = VideoScanDeinterlaceIntent::RENDER_BOB;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(stale, ticket, *exact));
+  auto changed = *exact;
+  ++changed.key.imageGeneration;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(current, ticket, changed));
+  changed = *exact;
+  ++changed.key.targetGeneration;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(current, ticket, changed));
+  changed = *exact;
+  ++changed.key.workTicket->identity.value;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(current, ticket, changed));
+  changed = *exact;
+  ++changed.extent.width;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(current, ticket, changed));
+}

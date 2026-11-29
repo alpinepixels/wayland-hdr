@@ -949,6 +949,28 @@ TEST(TestWaylandFrameCallback, IndependentPreparationCannotGrantCallbackPermissi
   EXPECT_EQ(generation, 0U);
 }
 
+TEST(TestWaylandFrameCallback, IndependentSelectedPublicationPreservesCallbackPermission)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  CWinSystemWaylandVulkan system;
+  for (const bool expected : {false, true})
+  {
+    WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+        system, [expected](uint64_t& generation) {
+          generation = expected ? 41 : 0;
+          return expected;
+        });
+    ASSERT_EQ(system.PrepareRenderFrame(), expected);
+    EXPECT_FALSE(system.ProgressOwnerSelectedVideoPublication()); // no committed runtime/manager
+    bool ready = !expected;
+    uint64_t generation = 999;
+    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(
+        system, ready, generation));
+    EXPECT_EQ(ready, expected);
+    EXPECT_EQ(generation, expected ? 41U : 0U);
+  }
+}
+
 TEST(TestWaylandFrameCallback, SharedEglRenderGateDefersAndConsumesOneExactReadyPermit)
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;

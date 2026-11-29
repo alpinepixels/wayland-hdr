@@ -167,6 +167,29 @@ struct VulkanRuntimeFrameInput
                geometry->targetGeneration.value == workTicket->presentationTargetGeneration &&
                workTicket->rendererExecutionGeneration == rendererExecutionGeneration));
     }
+    //! Revalidate exact source, semantic geometry and completed resource after resolution.
+    //! This is observation only; no resource use, callback or presentation permit is granted.
+    [[nodiscard]] bool MatchesIndependentSelectedPublication(
+        const KODI::VIDEO::VideoPresentationInfo& current,
+        const KODI::VIDEO::VideoPresentationWorkTicket& requested,
+        const VulkanCompletedVideoTargetSnapshot& exact) const noexcept
+    {
+      return IsValid() && !fieldOperation && current.IsCurrent() && !current.selectedFieldSample &&
+             current.fieldRequirement.deinterlace != KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
+             current.workTicket == std::optional{requested} && workTicket == current.workTicket &&
+             current.geometryPublication && current.geometryPublication->IsStructurallyValid() &&
+             current.geometryPublication->frame == source &&
+             current.geometryPublication->semantic.identity == geometry->semanticIdentity &&
+             exact.IsStructurallyValid() && exact.key.workTicket == workTicket &&
+             exact.key.source == source && !exact.key.fieldOutputOperation &&
+             exact.key.runtimeGeneration == runtimeGeneration &&
+             exact.key.rendererExecutionGeneration == rendererExecutionGeneration &&
+             exact.key.executionContext.contextGeneration == requested.executionContextGeneration &&
+             exact.key.targetGeneration == geometry->compositionResourceIdentity.targetGeneration &&
+             exact.key.imageGeneration == geometry->compositionResourceIdentity.imageGeneration &&
+             exact.extent.width == geometry->compositionResourceExtent.width &&
+             exact.extent.height == geometry->compositionResourceExtent.height;
+    }
   };
 
   bool videoExpected{};

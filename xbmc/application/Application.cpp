@@ -4765,7 +4765,11 @@ bool CApplication::DispatchOwnerNativeWork(
               // Preserve the exact downstream continuation contract. A preparation
               // attempt may change dependencies, so never start one before rewaiting.
               if (!downstream && !m_bStop && !work.IsClosed())
+              {
                 static_cast<void>(winSystem->ProgressOwnerVideoPreparation());
+                if (!m_bStop && !work.IsClosed())
+                  static_cast<void>(winSystem->ProgressOwnerSelectedVideoPublication());
+              }
             }
           }, boundary);
       return downstream;
@@ -4789,12 +4793,21 @@ bool CApplication::DispatchOwnerNativeWork(
       bool serviced = false;
       work.DispatchReasonsSince(reasons, m_lastOwnerVideoPreparationNotification, [&] {
         if (!m_bStop && !work.IsClosed())
+        {
           serviced = winSystem->ProgressOwnerVideoPreparation();
+          if (!m_bStop && !work.IsClosed())
+            serviced = winSystem->ProgressOwnerSelectedVideoPublication() || serviced;
+        }
       });
       return serviced;
     }
     case OwnerNativeWork::VIDEO_SELECTION:
-      return winSystem->ProgressOwnerVideoSelection();
+    {
+      const bool selected = winSystem->ProgressOwnerVideoSelection();
+      if (selected && !m_bStop && !work.IsClosed())
+        static_cast<void>(winSystem->ProgressOwnerSelectedVideoPublication());
+      return selected;
+    }
     case OwnerNativeWork::PRESENTATION_RELEASE:
       return winSystem->ProgressOwnerPresentationRelease();
     case OwnerNativeWork::NONE:
