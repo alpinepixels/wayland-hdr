@@ -2882,6 +2882,20 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
   // own ordinary progression until their independent consumers are integrated.
   const auto dependency = PendingOwnerExecutionCompletion(*runtime);
   const auto pending = coordinator->ObservePendingFrameExecutionCompletion();
+  if (dependency && (!pending || dependency->Token() != *pending))
+  {
+    // A copy already submitted to WSI may retire its exact GPU reader without a
+    // render pass. Do not turn an acquire-pending request or a feedback hint into
+    // a native present. Lifecycle and first-presentation work retain compatibility.
+    const auto& token = dependency->Token();
+    if (runtime == RuntimeBundle() && !m_pendingVideoGraphDetach &&
+        !m_runtimeRecipeUpdatePending && !m_runtimeController->PendingFirstPresentationAuthority() &&
+        m_runtimeController->FirstPresentationPromotionConsumed() &&
+        m_idleExactCompletionWake.ShouldWaitForExact(std::optional{token}) &&
+        runtime->ReconcileCompletedNativePresentationCopy(token))
+      m_idleExactCompletionWake.MarkCompleted(token);
+    return false; // Copy settlement alone does not prove the downstream wait contract.
+  }
   if (!dependency || !pending || dependency->Token() != *pending ||
       !m_idleExactCompletionWake.ShouldWaitForExact(pending) ||
       authority->Poll(*pending) != VulkanCompletionPollStatus::COMPLETE)

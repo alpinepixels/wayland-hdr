@@ -477,6 +477,11 @@ public:
   //! Observe accepted commands across the runtime's execution stages, independent of encoding.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency>
   ObservePendingExecutionCompletion() const noexcept;
+  //! Settle only an accepted native presentation copy after exact GPU completion.
+  //! Does not acquire an image, issue a present, or prove compositor release/presentation.
+  //! True means the existing transaction was serviced, not that every dependency is settled.
+  [[nodiscard]] bool ReconcileCompletedNativePresentationCopy(
+      const VulkanCompletionToken& completion) noexcept;
   //! Reconcile accepted ordinary frame execution after its exact completion. Owner only.
   //! No new frame admission, WSI acquisition or native presentation. Lifecycle and queued
   //! preparation remain separately qualified; publication can still await other dependencies.
@@ -1136,6 +1141,10 @@ private:
   friend class TEST::VulkanRuntimeBundleTestAccess;
   friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
   friend class KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  void ReconcilePendingSdrPresentation(VulkanSdrWaylandPresentationCoordinator& presentation,
+                                       uint64_t diagnosticOpportunityIdentity) noexcept;
+  void ReconcilePendingPqPresentation() noexcept;
 
   //! Acquire a storage pin before returning the graph pointer. expectedGraph, when supplied,
   //! must be the exact graph already protected by another pin (for example the output ack).

@@ -677,6 +677,67 @@ VulkanRuntimeBundle::ObservePendingExecutionCompletion() const noexcept
   return foundation->Commands().ObservePendingRuntimeCompletion(CommandOrigin());
 }
 
+void VulkanRuntimeBundle::ReconcilePendingSdrPresentation(
+    VulkanSdrWaylandPresentationCoordinator& presentation,
+    uint64_t diagnosticOpportunityIdentity) noexcept
+{
+  const auto presentationResult = presentation.Reconcile(diagnosticOpportunityIdentity);
+  KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
+            "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRESENTATION status={} pendingAfter={}",
+            static_cast<int>(presentationResult.result), presentation.IsPending());
+  if (!presentation.IsPending() && m_native.output &&
+      m_native.output->Publication().Current())
+  {
+    const bool retired = m_native.output->Publication().Retire();
+    if (retired)
+      m_lastPresentedOutput.reset();
+  }
+  if (!presentation.IsPending() && m_frameCoordinator)
+    m_frameCoordinator->ProgressFirstCandidateSdrCancellation();
+}
+
+void VulkanRuntimeBundle::ReconcilePendingPqPresentation() noexcept
+{
+  const auto status = m_native.pqPresentation->Reconcile();
+  KODI_VULKAN_DIAGNOSTIC_LOG(
+      LOGINFO, "VULKAN-FRAME-DISPATCH PQ_PRESENTATION_RECONCILE status={} pendingAfter={}",
+      static_cast<int>(status), m_native.pqPresentation->IsPending());
+}
+
+bool VulkanRuntimeBundle::ReconcileCompletedNativePresentationCopy(
+    const VulkanCompletionToken& completion) noexcept
+{
+  if (!IsActive() || !m_nativeReady || m_videoGraphDetachPending ||
+      m_unsubmittedPresentationRevoked || !completion.IsValid() ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL)
+    return false;
+
+  // Never invoke the broad reconciliation entry for a deferred acquire, cancelled
+  // request, or contained issue. Those paths can acquire/issue/release images and
+  // retain their existing callback and lifecycle authorities.
+  auto* const sdr = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
+  auto* const pq = m_native.pqPresentation.get();
+  const bool exactSdr = sdr && m_native.output && !m_pqOutputContract &&
+                        sdr->ObserveSubmittedCopyCompletion() == std::optional{completion};
+  const bool exactPq = m_pqOutputContract && pq && pq->SubmittedOutput() &&
+                       !pq->IsWaitingForPresentRelease() && pq->PendingCopyCompletionToken() &&
+                       *pq->PendingCopyCompletionToken() == completion;
+  if (exactSdr == exactPq)
+    return false;
+  const auto* const foundation = Foundation();
+  const auto* const authority = foundation ? foundation->CompletionIfPresent() : nullptr;
+  if (!authority || authority->Poll(completion) != VulkanCompletionPollStatus::COMPLETE)
+    return false;
+
+  // Reuse the ordinary copy settlement and output ownership transition, without
+  // entering frame progression or granting any fresh presentation authority.
+  if (exactSdr)
+    ReconcilePendingSdrPresentation(*sdr, 0);
+  else
+    ReconcilePendingPqPresentation();
+  return true;
+}
+
 std::optional<VulkanRuntimeFrameCoordinatorStatus>
 VulkanRuntimeBundle::ReconcileCompletedFrameExecution(
     const VulkanCompletionToken& completion, uint64_t diagnosticOpportunityIdentity) noexcept
@@ -3245,12 +3306,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
 
   if (!pqPresentationReconciledBeforeGui && m_native.pqPresentation &&
       m_native.pqPresentation->IsPending())
-  {
-    const auto status = m_native.pqPresentation->Reconcile();
-    KODI_VULKAN_DIAGNOSTIC_LOG(
-        LOGINFO, "VULKAN-FRAME-DISPATCH PQ_PRESENTATION_RECONCILE status={} pendingAfter={}",
-        static_cast<int>(status), m_native.pqPresentation->IsPending());
-  }
+    ReconcilePendingPqPresentation();
   if (m_native.pqOutput &&
       (m_native.pqOutput->Executor().State() == VulkanPqOutputExecutorStatus::PENDING ||
        (m_native.pqOutput->Executor().HasCompletedResult() &&
@@ -3423,21 +3479,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
 
   auto* presentation = m_native.presentation ? &m_native.presentation->Coordinator() : nullptr;
   if (presentation && presentation->IsPending())
-  {
-    const auto presentationResult = presentation->Reconcile(diagnosticOpportunityIdentity);
-    KODI_VULKAN_DIAGNOSTIC_LOG(LOGINFO,
-              "VULKAN-FRAME-DISPATCH NATIVE_PROGRESS_PRESENTATION status={} pendingAfter={}",
-              static_cast<int>(presentationResult.result), presentation->IsPending());
-    if (!presentation->IsPending() && m_native.output &&
-        m_native.output->Publication().Current())
-    {
-      const bool retired = m_native.output->Publication().Retire();
-      if (retired)
-        m_lastPresentedOutput.reset();
-    }
-    if (!presentation->IsPending() && m_frameCoordinator)
-      m_frameCoordinator->ProgressFirstCandidateSdrCancellation();
-  }
+    ReconcilePendingSdrPresentation(*presentation, diagnosticOpportunityIdentity);
 
   // A completed SDR publication that has no accepted presentation request is still a runtime
   // output-pool obligation. In DRAIN, retire only its existing publication/lease; do not turn it

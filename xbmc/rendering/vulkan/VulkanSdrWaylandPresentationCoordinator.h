@@ -188,6 +188,14 @@ public:
   {
     return m_executor != nullptr;
   }
+  //! An accepted WSI copy is distinct from an acquired image awaiting native issue.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObserveSubmittedCopyCompletion() const noexcept
+  {
+    if (!m_executor || m_executor->Status() != VulkanWaylandPresentationStatus::PENDING ||
+        m_executor->IsWaitingForPresentRelease() || !m_executor->CompletionToken().IsValid())
+      return std::nullopt;
+    return m_executor->CompletionToken();
+  }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
     m_commandOrigin = origin;
