@@ -58,6 +58,8 @@ public:
           beforeNativePresent = {},
       std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus CancelPendingAcquire() noexcept;
+  //! Only advance an already-authorized cancellation; never revoke a live presentation permit.
+  void ProgressAcceptedAcquireCancellation() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   //! Emit a read-only, exact request snapshot for a quiescence diagnostic.
   void RecordShutdownOwnership(uint64_t runtimeOwner, uint64_t runtimeGeneration) const noexcept;

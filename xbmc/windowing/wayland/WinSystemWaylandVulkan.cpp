@@ -1176,7 +1176,11 @@ void CWinSystemWaylandVulkan::ObserveOwnerWsiFenceReadiness() noexcept
   if (!wayland || !wayland->Target().IsReady())
     return;
   auto& target = wayland->Target();
-  target.Lifecycle()->ObserveAcceptedFenceReadiness(*target.Swapchain());
+  target.Lifecycle()->ProgressAcceptedWsi(*target.Swapchain());
+  // Cancellation has its own admitted ownership. Do not call the general PQ
+  // reconciliation path here: it can issue a new native presentation.
+  if (auto* const pq = runtime->PqPresentationGraph())
+    pq->ProgressAcceptedAcquireCancellation();
 }
 
 bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept

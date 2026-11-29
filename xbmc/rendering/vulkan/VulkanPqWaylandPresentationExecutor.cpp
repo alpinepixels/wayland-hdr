@@ -171,6 +171,8 @@ VulkanPqWaylandPresentationExecutor::AdvanceAcquireCancellation() noexcept
     return m_state;
   }
   const auto released = m_lifecycle->AbandonAcquired(*m_swapchain, m_acquired);
+  if (released == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING)
+    return m_state; // Both the accepted acquire and its preceding native release must settle.
   if (released != VulkanWaylandFrameStatus::SUCCESS)
   {
     // Keep the lifecycle's exact ACQUIRED image record alive. Without the maintenance

@@ -731,6 +731,12 @@ VulkanRuntimePqPresentationGraph::CancelPendingAcquire() noexcept
   return VulkanRuntimePqPresentationGraphStatus::FAILED;
 }
 
+void VulkanRuntimePqPresentationGraph::ProgressAcceptedAcquireCancellation() noexcept
+{
+  if (m_executor && m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
+    static_cast<void>(CancelPendingAcquire());
+}
+
 bool VulkanRuntimePqPresentationGraph::IsPending() const noexcept
 {
   return m_executor && m_executor->IsPending();
