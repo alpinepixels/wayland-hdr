@@ -1433,7 +1433,11 @@ TEST(VulkanLibplaceboProducerBundleTest,
   ASSERT_TRUE(created.Succeeded());
   auto bundle = std::move(created.bundle);
   SourceImporter importer;
-  const auto color = Profile81RpuPqRequest();
+  auto color = Profile81RpuPqRequest();
+  ASSERT_TRUE(color.outputEnvironment);
+  ++color.settingsGeneration;
+  ASSERT_NE(color.settingsGeneration,
+            color.outputEnvironment->settingsGeneration);
   ASSERT_TRUE(color.source.IsStructurallyValid());
   ASSERT_EQ(color.source.classification, VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
   ASSERT_EQ(color.source.dynamicMetadata.dolbyVisionRpu.status, DynamicMetadataStatus::VALID);
@@ -3043,7 +3047,11 @@ TEST(VulkanLibplaceboProducerBundleTest, Hdr10SdrToneMapIsContainedToSdrWhiteAnd
     ASSERT_TRUE(created.Succeeded());
     auto bundle = std::move(created.bundle);
     SourceImporter importer;
-    const auto color = Hdr10SdrToneMappedRequest(peakDetection);
+    auto color = Hdr10SdrToneMappedRequest(peakDetection);
+    ASSERT_TRUE(color.outputEnvironment);
+    ++color.settingsGeneration;
+    ASSERT_NE(color.settingsGeneration,
+              color.outputEnvironment->settingsGeneration);
     ASSERT_EQ(color.execution, ColorExecutionDisposition::QUALIFIED);
     ASSERT_EQ(color.processing.toneMap, ToneMapMode::HDR_TO_SDR);
     ASSERT_EQ(color.processing.colorMap.mode, VideoColorMapMode::EXPLICIT_TONE_MAP);

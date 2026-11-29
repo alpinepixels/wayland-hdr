@@ -905,8 +905,11 @@ ResolveLibplaceboPqOutputDomainSignalEnvelopePolicy(
   diagnostics.targetEnvironmentSettingsGenerationNonzero = environment.settingsGeneration != 0;
   diagnostics.targetEnvironmentDisplayGenerationMatches =
       environment.displayGeneration == request.displayGeneration;
+  // Output-environment settings and video-policy settings are independently
+  // versioned. Validate the environment's own generation here; exact policy
+  // and environment authority is established by the qualified request.
   diagnostics.targetEnvironmentSettingsGenerationValid =
-      environment.settingsGeneration == request.settingsGeneration;
+      environment.settingsGeneration != 0;
   diagnostics.targetEnvironmentCurrent = diagnostics.targetEnvironmentDisplayGenerationMatches &&
                                          diagnostics.targetEnvironmentSettingsGenerationValid &&
                                          environment.IsValidForDisplay(request.displayGeneration);
@@ -1057,8 +1060,11 @@ ResolveLibplaceboSdrOutputDomainSignalEnvelopePolicy(
   diagnostics.targetEnvironmentCurrentEvaluated = true;
   diagnostics.targetEnvironmentDisplayGenerationMatches =
       environment.displayGeneration == request.displayGeneration;
+  // Output-environment settings and video-policy settings are independently
+  // versioned. Validate the environment's own generation here; exact policy
+  // and environment authority is established by the qualified request.
   diagnostics.targetEnvironmentSettingsGenerationValid =
-      environment.settingsGeneration == request.settingsGeneration;
+      environment.settingsGeneration != 0;
   diagnostics.targetEnvironmentCurrent = diagnostics.targetEnvironmentDisplayGenerationMatches &&
                                          diagnostics.targetEnvironmentSettingsGenerationValid &&
                                          environment.IsValidForDisplay(request.displayGeneration);
@@ -1242,8 +1248,11 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   diagnostics.targetEnvironmentSettingsGenerationNonzero = environment.settingsGeneration != 0;
   diagnostics.targetEnvironmentDisplayGenerationMatches =
       environment.displayGeneration == request.displayGeneration;
+  // Output-environment settings and video-policy settings are independently
+  // versioned. Validate the environment's own generation here; exact policy
+  // and environment authority is established by the qualified request.
   diagnostics.targetEnvironmentSettingsGenerationValid =
-      environment.settingsGeneration == request.settingsGeneration;
+      environment.settingsGeneration != 0;
   diagnostics.targetEnvironmentCurrent = diagnostics.targetEnvironmentDisplayGenerationMatches &&
                                          diagnostics.targetEnvironmentSettingsGenerationValid &&
                                          environment.IsValidForDisplay(request.displayGeneration);

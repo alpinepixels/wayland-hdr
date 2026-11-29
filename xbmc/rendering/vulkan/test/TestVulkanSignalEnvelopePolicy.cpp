@@ -475,6 +475,52 @@ TEST(TestVulkanSignalEnvelopePolicy, EquivalentHdr10AndP81BaseIntervalsUseTheSam
                   static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS));
 }
 
+
+TEST(TestVulkanSignalEnvelopePolicy,
+     CompatibleBaseUsesIndependentSettingsGenerationDomains)
+{
+  const auto source = CompatibleDv81BaseSource();
+  auto request = CompatibleDv81BaseRequest(source);
+  ASSERT_TRUE(request.outputEnvironment);
+
+  ++request.settingsGeneration;
+  ASSERT_NE(request.settingsGeneration,
+            request.outputEnvironment->settingsGeneration);
+
+  const auto qualified = ResolveVideoSignalEnvelopePolicy(
+      source, request, GainEvidence, 3840, 2160, true, 19);
+
+  ASSERT_TRUE(qualified.IsQualified())
+      << VideoSignalEnvelopeQualificationFailureName(
+          qualified.diagnostics.failure);
+
+  EXPECT_TRUE(qualified.envelope.IsKnown());
+  EXPECT_TRUE(qualified.envelope.IsAssociatedWith(19));
+  EXPECT_EQ(qualified.identity.generation, request.settingsGeneration);
+
+  auto invalidDisplay = request;
+  ++invalidDisplay.outputEnvironment->displayGeneration;
+
+  const auto stale = ResolveVideoSignalEnvelopePolicy(
+      source, invalidDisplay, GainEvidence, 3840, 2160, true, 19);
+
+  EXPECT_FALSE(stale.IsQualified());
+  EXPECT_FALSE(stale.envelope.IsKnown());
+  EXPECT_EQ(stale.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::GENERATION_MISMATCH);
+
+  auto invalidEnvironment = request;
+  invalidEnvironment.outputEnvironment->settingsGeneration = 0;
+
+  const auto unqualified = ResolveVideoSignalEnvelopePolicy(
+      source, invalidEnvironment, GainEvidence, 3840, 2160, true, 19);
+
+  EXPECT_FALSE(unqualified.IsQualified());
+  EXPECT_FALSE(unqualified.envelope.IsKnown());
+  EXPECT_EQ(unqualified.diagnostics.failure,
+            VideoSignalEnvelopeQualificationFailure::GENERATION_MISMATCH);
+}
+
 TEST(TestVulkanSignalEnvelopePolicy, SharedPqLinearEnvelopeQualificationRejectsInvalidBounds)
 {
   const double maximumPqWorking = static_cast<double>(
