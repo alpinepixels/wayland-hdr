@@ -3252,7 +3252,8 @@ void CWinSystemWaylandVulkan::ProgressPresentationTargetRetirement() noexcept
 CWinSystemWaylandVulkan::PqFrameReadiness
 CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
     VulkanRuntimeBundle& runtime,
-    const VulkanRuntimeGenerationController::FirstPresentationAuthority* firstPresentation) noexcept
+    const VulkanRuntimeGenerationController::FirstPresentationAuthority* firstPresentation,
+    bool acceptedVideoAcquire) noexcept
 {
   using AttachmentState = WaylandCandidateImageDescriptionAttachmentState;
   using Phase = VulkanPqSurfaceActivationPhase;
@@ -3573,7 +3574,8 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
   if (pqSelected && (gamescopePrepared || gamescopeCertificate))
   {
     auto* const presentation = runtime.PqPresentationGraph();
-    const auto* const readyOutput = presentation ? presentation->ReadyOutput() : nullptr;
+    const auto* const readyOutput = presentation ? (acceptedVideoAcquire ? presentation->AcceptedVideoAcquireOutput()
+                                                          : presentation->ReadyOutput()) : nullptr;
     const auto* const output = runtime.PqOutputGraph();
     const auto currentRepresentation = gamescopeTarget
                                            ? gamescopeTarget->PreparedPqPresentationRepresentation()
@@ -3593,7 +3595,7 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
             *gamescopePrepared, gamescopeTarget->SurfaceFacts(),
             gamescopePrepared->target, currentRepresentation) == VulkanGamescopePqVideoSignalCheck::READY;
     const bool exactReadyOutput =
-        output && presentation && presentation->CanPresent() && readyOutput &&
+        output && presentation && presentation->CanPresent(acceptedVideoAcquire) && readyOutput &&
         readyOutput->IsValid() &&
         readyOutput->candidate == runtime.OwnerInstanceIdentity() &&
         readyOutput->runtimeGeneration == runtime.Generation() &&
@@ -3760,7 +3762,8 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
 
   auto* output = runtime.PqOutputGraph();
   auto* presentation = runtime.PqPresentationGraph();
-  const auto* readyOutput = presentation ? presentation->ReadyOutput() : nullptr;
+  const auto* readyOutput = presentation ? (acceptedVideoAcquire ? presentation->AcceptedVideoAcquireOutput()
+                                                          : presentation->ReadyOutput()) : nullptr;
   const auto outputIdentity = readyOutput ? MakeVideoOutputIdentity(*readyOutput) : std::nullopt;
   const auto outputDisposition =
       m_renderManager && readyOutput && outputIdentity && readyOutput->workTicket
@@ -3775,7 +3778,7 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
        outputDisposition->state ==
            KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE);
   const bool destinationReady =
-      output && presentation && presentation->CanPresent() && readyOutput &&
+      output && presentation && presentation->CanPresent(acceptedVideoAcquire) && readyOutput &&
       readyOutput->candidate == runtime.OwnerInstanceIdentity() &&
       readyOutput->runtimeGeneration == runtime.Generation() &&
       readyOutput->executionContext == presentation->ExecutionContext() &&
@@ -3876,7 +3879,7 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
     const char* reason =
         !output ? "OUTPUT_GRAPH_MISSING" :
         !presentation ? "PRESENTATION_GRAPH_MISSING" :
-        !presentation->CanPresent() ? "PRESENTATION_GRAPH_NOT_READY" :
+        !presentation->CanPresent(acceptedVideoAcquire) ? "PRESENTATION_GRAPH_NOT_READY" :
         !readyOutput ? "COMPLETED_OUTPUT_NOT_READY" :
         !exactExpectedVideoOutput ? "EXPECTED_VIDEO_OUTPUT_NOT_CURRENT" :
         readyOutput->candidate != runtime.OwnerInstanceIdentity() ? "CANDIDATE_OWNER_MISMATCH" :
@@ -3955,7 +3958,7 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
           active ? active->identity.surface.generation : 0,
           active ? active->identity.drawable.value : 0,
           currentTarget ? currentTarget->presentationGeneration : 0,
-          presentation && presentation->CanPresent(), presentation && presentation->IsPending(),
+          presentation && presentation->CanPresent(acceptedVideoAcquire), presentation && presentation->IsPending(),
           presentation && presentation->HasOutstandingOwnership(), readyOutput != nullptr,
           readyOutput && readyOutput->videoSourceIdentity
               ? readyOutput->videoSourceIdentity->epoch
@@ -4666,6 +4669,7 @@ struct CWinSystemWaylandVulkan::NativePresentationAttemptInput
   uint64_t presentationFeedbackId;
   uint64_t presentOpportunityIdentity;
   bool genericSdrDiagnostics;
+  bool continueAcceptedPqAcquire{false};
 };
 
 struct CWinSystemWaylandVulkan::NativePresentationAttemptResult
@@ -6675,6 +6679,13 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
   const uint64_t presentOpportunityIdentity = input.presentOpportunityIdentity;
   const bool genericSdrDiagnostics = input.genericSdrDiagnostics;
   NativePresentationAttemptResult::SelectedPqOutputLineage selectedPqOutput;
+  const auto selectedPq = [&]() -> const VulkanCompletedPqOutput* {
+    const auto* graph = runtime ? runtime->PqPresentationGraph() : nullptr;
+    if (!graph)
+      return nullptr;
+    return input.continueAcceptedPqAcquire ? graph->AcceptedVideoAcquireOutput()
+                                           : graph->ReadyOutput();
+  };
   const auto steadyStateGuiOnlyPqRuntime = [this]() -> VulkanRuntimeBundle* {
     if (!m_runtimeController ||
         m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
@@ -6788,9 +6799,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
           }
           }
         }
-        const auto* const selectedOutput = runtime->PqPresentationGraph()
-                                               ? runtime->PqPresentationGraph()->ReadyOutput()
-                                               : nullptr;
+        const auto* const selectedOutput = selectedPq();
         const auto retainedPermit = runtime->PqPresentationGraph()
                                         ? runtime->PqPresentationGraph()->ActivePermit()
                                         : std::nullopt;
@@ -6843,7 +6852,8 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
               KODI::UTILS::FlightEvent::SELECT, 1, 208, selectedPqOutput.facts);
           // A video frame held for its release takes no permit this pass; the application owner
           // runs the next pass at the release.
-          latchWindowHeld = !firstCandidatePresentation && selectedOutput->videoSourceIdentity &&
+          latchWindowHeld = !input.continueAcceptedPqAcquire && !firstCandidatePresentation &&
+                            selectedOutput->videoSourceIdentity &&
                             pqReadiness == PqFrameReadiness::STEADY_STATE &&
                             !m_pqSurfaceActivation.HasTransition() &&
                             ShouldHoldVideoOutputForLatchWindow(
@@ -6973,9 +6983,8 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
       if (!latchWindowHeld && sdrVideoSource)
         latchWindowHeld = ShouldHoldVideoOutputForLatchWindow(*sdrVideoSource);
       const auto latchWindowSource =
-          selectedPqOutput.available && runtime->PqPresentationGraph() &&
-                  runtime->PqPresentationGraph()->ReadyOutput()
-              ? runtime->PqPresentationGraph()->ReadyOutput()->videoSourceIdentity
+          selectedPqOutput.available && selectedPq()
+              ? selectedPq()->videoSourceIdentity
               : sdrVideoSource;
       // Capture the actual held output before later progression can replace its
       // publication. This is a scheduling witness, not a permit.
@@ -8011,14 +8020,19 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
   PqFrameReadiness readiness = PqFrameReadiness::NOT_PQ;
   std::optional<VulkanHeldVideoOutputIdentity> exactPqOutput;
   std::optional<KODI::VIDEO::VideoPresentationPermit> reservedPermit;
+  bool continueAccepted = false;
   if (pq)
   {
     auto* const graph = runtime->PqPresentationGraph();
-    const auto* const output = graph ? graph->ReadyOutput() : nullptr;
+    const auto* const accepted = graph ? graph->AcceptedVideoAcquireOutput() : nullptr;
+    continueAccepted = accepted != nullptr;
+    const auto* const output = accepted ? accepted : graph ? graph->ReadyOutput() : nullptr;
     const auto outputIdentity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
     // Only exact completed output is admitted. CURRENT and retained near-due
     // output share RenderManager eligibility; a wake is not a presentation permit.
-    if (!runtime->PqOutputGraph() || !graph || graph->IsPending() || graph->HasPendingAcquire() ||
+    if (!runtime->PqOutputGraph() || !graph ||
+        (!continueAccepted && (graph->IsPending() || graph->HasPendingAcquire())) ||
+        (continueAccepted && (due || !graph->ObserveAcceptedVideoAcquireReady())) ||
         !output || !output->workTicket || !outputIdentity ||
         !m_renderManager->ValidateVideoPresentationWorkTicket(*output->workTicket) ||
         m_renderManager->GetVideoPresentationOutputDisposition(*output->workTicket, *outputIdentity)
@@ -8044,7 +8058,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
         (!description || !m_pqSurfaceActivation.HasFirstPresentation(
              VulkanPqSurfaceActivationIdentity{description->GetSnapshot().identity, native})))
       return false;
-    readiness = PreparePqSurfaceActivation(*runtime, nullptr);
+    readiness = PreparePqSurfaceActivation(*runtime, nullptr, continueAccepted);
     if (readiness != PqFrameReadiness::STEADY_STATE || m_pqSurfaceActivation.HasTransition())
       return false;
   }
@@ -8066,10 +8080,12 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
       return false;
     if (!pq)
       return true;
-    const auto* graph = runtime->PqPresentationGraph();
-    const auto* output = graph ? graph->ReadyOutput() : nullptr;
+    auto* graph = runtime->PqPresentationGraph();
+    const auto* output = graph ? (continueAccepted ? graph->AcceptedVideoAcquireOutput()
+                                                   : graph->ReadyOutput()) : nullptr;
     const auto identity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
-    return graph && !graph->IsPending() && !graph->HasPendingAcquire() &&
+    return graph && (continueAccepted ? graph->ObserveAcceptedVideoAcquireReady()
+                                      : !graph->IsPending() && !graph->HasPendingAcquire()) &&
            graph->ActivePermit() == reservedPermit && output && output->workTicket && identity &&
            ObserveHeldVideoOutput(output) == exactPqOutput &&
            m_renderManager->GetVideoPresentationOutputDisposition(*output->workTicket, *identity)
@@ -8082,7 +8098,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
 
   // Register the exact future release before requesting feedback or callback
   // permission. The deadline is a scheduling witness, not a presentation permit.
-  if (pq && !due && ShouldHoldVideoOutputForLatchWindow(exactPqOutput->source))
+  if (pq && !due && !continueAccepted && ShouldHoldVideoOutputForLatchWindow(exactPqOutput->source))
   {
     if (reservedPermit)
       return false; // A reserved retry retains its existing presentation contract.
@@ -8132,7 +8148,8 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
   const std::optional<VulkanFirstCandidateSdrBinding> noFirstCandidate;
   const NativePresentationAttemptInput input{
       runtime, presentation, presentation.active, readiness, true,
-      false, false, false, false, pq, noFirstCandidate, feedback, opportunity, diagnostics};
+      false, false, false, false, pq, noFirstCandidate, feedback, opportunity, diagnostics,
+      continueAccepted};
   ArmNativePresentationCallback();
   const auto attempt = AttemptNativePresentation(input);
   const auto closeout = CompleteNativePresentationAttempt(input, attempt, true, false, true);

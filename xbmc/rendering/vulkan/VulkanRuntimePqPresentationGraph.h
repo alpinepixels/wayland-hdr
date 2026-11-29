@@ -88,6 +88,10 @@ public:
   //! Exact completed output retained for a first-present retry or awaiting its initial acquire.
   //! This is distinct from Publication().Current() after ownership has moved into the executor.
   [[nodiscard]] const VulkanCompletedPqOutput* ReadyOutput() const noexcept;
+  //! Ordinary video only: the immutable source and original permit remain executor-owned.
+  [[nodiscard]] const VulkanCompletedPqOutput* AcceptedVideoAcquireOutput() const noexcept;
+  //! Nonblocking exact WSI readiness observation, not native issue authority.
+  [[nodiscard]] bool ObserveAcceptedVideoAcquireReady() noexcept;
   //! Source owned by an accepted native submission whose copy has not retired yet.
   //! This observation grants no permission to present it again. Acquire-pending and
   //! uncertain/contained submissions deliberately do not satisfy this contract.
@@ -112,7 +116,7 @@ public:
   {
     return m_executor ? &m_executor->CompletionToken() : nullptr;
   }
-  [[nodiscard]] bool CanPresent() const noexcept;
+  [[nodiscard]] bool CanPresent(bool acceptedVideoAcquire = false) const noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {
     return m_identity;

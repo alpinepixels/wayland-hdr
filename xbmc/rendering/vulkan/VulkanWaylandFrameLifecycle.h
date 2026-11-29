@@ -73,6 +73,9 @@ public:
       uint64_t timeout,
       VulkanWaylandAcquiredImage& acquired,
       uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Observe and settle only the named already-acquired image; never acquire another.
+  [[nodiscard]] VulkanWaylandFrameStatus ResumeAcquiredImage(
+      VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus MarkSubmitted(
       const VulkanWaylandAcquiredImage& acquired,
       const VulkanCompletionToken& token) noexcept;
@@ -127,8 +130,6 @@ public:
 
 private:
   [[nodiscard]] bool MatchesSwapchain(const VulkanWaylandSwapchain& swapchain) const noexcept;
-  [[nodiscard]] VulkanWaylandFrameStatus ResumeAcquiredImage(
-      VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandFrameRecord* Find(uint32_t index) noexcept;
   [[nodiscard]] const VulkanWaylandFrameRecord* Find(uint32_t index) const noexcept;
   std::vector<VulkanWaylandFrameRecord> m_records;

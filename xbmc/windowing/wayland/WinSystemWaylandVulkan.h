@@ -454,7 +454,8 @@ private:
   [[nodiscard]] PqFrameReadiness PreparePqSurfaceActivation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
-          FirstPresentationAuthority* firstPresentation = nullptr) noexcept;
+          FirstPresentationAuthority* firstPresentation = nullptr,
+      bool acceptedVideoAcquire = false) noexcept;
   [[nodiscard]] uint64_t PrepareRuntimeFramePresentation(bool requestFeedback,
                                                          bool waitForFrameCallback,
                                                          uint64_t diagnosticOpportunityIdentity = 0,

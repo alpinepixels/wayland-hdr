@@ -265,7 +265,14 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
   if (m_api.cmdCopyImage == nullptr)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::API_COPY_IMAGE);
 
-  const auto acquireStatus = m_lifecycle->Acquire(*m_swapchain, semaphoreIndex, timeout, m_acquired);
+  // A deferred request owns this exact acquisition, even after its predecessor
+  // release is observed. Never fall back to another native acquire on continuation.
+  if ((m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+       m_waitingForPresentRelease) && !m_acquired.IsValid())
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::ACQUIRED_IMAGE);
+  const auto acquireStatus = m_acquired.IsValid()
+      ? m_lifecycle->ResumeAcquiredImage(*m_swapchain, m_acquired)
+      : m_lifecycle->Acquire(*m_swapchain, semaphoreIndex, timeout, m_acquired);
   if (acquireStatus != VulkanWaylandFrameStatus::SUCCESS &&
       acquireStatus != VulkanWaylandFrameStatus::SUBOPTIMAL)
   {

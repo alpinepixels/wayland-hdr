@@ -126,7 +126,7 @@ VulkanRuntimePqPresentationGraph::Create(const VulkanRuntimePqPresentationGraphI
                                                    input.output, input.presentationApi, identity))};
 }
 
-bool VulkanRuntimePqPresentationGraph::CanPresent() const noexcept
+bool VulkanRuntimePqPresentationGraph::CanPresent(bool acceptedVideoAcquire) const noexcept
 {
   // Preserve the production short-circuit order: later accessors are only called after their
   // owning objects and earlier prerequisites have passed. The mask is an observation of these
@@ -179,7 +179,7 @@ bool VulkanRuntimePqPresentationGraph::CanPresent() const noexcept
   }
   if (result)
   {
-    output = ReadyOutput();
+    output = acceptedVideoAcquire ? AcceptedVideoAcquireOutput() : ReadyOutput();
     result = pass(4, output != nullptr);
     if (!result) firstFailedPredicate = 5;
   }
@@ -319,6 +319,42 @@ const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() c
     m_lastReadyOutputDiagnostic = state;
   }
   return available ? output : nullptr;
+}
+
+const VulkanCompletedPqOutput*
+VulkanRuntimePqPresentationGraph::AcceptedVideoAcquireOutput() const noexcept
+{
+  if (!m_executor || !m_executor->HasNativeFeedbackOwner() ||
+      !m_executor->AcquiredImage().IsValid() || !m_executor->Permit() ||
+      !m_executor->Permit()->IsValid() ||
+      (m_executor->State() != VulkanWaylandPresentationStatus::ACQUIRE_PENDING &&
+       m_executor->State() != VulkanWaylandPresentationStatus::COMPLETE))
+    return nullptr;
+  const auto* output = m_executor->CompletedSource();
+  if (!output || !output->IsValid() || !output->videoSourceIdentity || !output->workTicket ||
+      *output->workTicket != m_executor->Permit()->workTicket ||
+      *output->videoSourceIdentity != m_executor->Permit()->source ||
+      !m_output || output->candidate != m_output->CandidateIdentity() ||
+      output->runtimeGeneration != m_output->RuntimeGeneration() ||
+      output->executionContext != m_identity || !m_wayland || !m_wayland->Target().IsReady())
+    return nullptr;
+  const auto* swapchain = m_wayland->Target().Swapchain();
+  return swapchain && IsVulkanPqPresentationCompatible(*output, m_wayland->Realization(),
+                                                       *swapchain)
+             ? output
+             : nullptr;
+}
+
+bool VulkanRuntimePqPresentationGraph::ObserveAcceptedVideoAcquireReady() noexcept
+{
+  if (!AcceptedVideoAcquireOutput())
+    return false;
+  auto& target = m_wayland->Target();
+  auto* swapchain = target.Swapchain();
+  auto* lifecycle = target.Lifecycle();
+  return swapchain && lifecycle &&
+         lifecycle->ResumeAcquiredImage(*swapchain, m_executor->AcquiredImage()) ==
+             VulkanWaylandFrameStatus::SUCCESS;
 }
 
 VulkanRuntimePqPresentationGraphStatus
@@ -487,9 +523,14 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
     m_executor->SetCommandOrigin(m_commandOrigin);
   }
 
-  if (m_executor->HasNativeFeedbackOwner() &&
-      (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
-       m_executor->IsWaitingForPresentRelease()))
+  const bool acceptedVideo = AcceptedVideoAcquireOutput() != nullptr;
+  const bool continueAccepted = acceptedVideo && permit && m_executor->Permit() == permit &&
+                                presentationFeedbackId == permit->feedbackId &&
+                                ObserveAcceptedVideoAcquireReady();
+  if (!continueAccepted &&
+      (acceptedVideo || (m_executor->HasNativeFeedbackOwner() &&
+                         (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+                          m_executor->IsWaitingForPresentRelease()))))
   {
     recordDecision(VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE);
     return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
@@ -497,7 +538,7 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
 
   // An accepted acquire must keep the identity and owner that admitted it. A retry
   // before any image was acquired may supply a fresh reservation (video keeps its permit ID).
-  if (m_executor->State() == VulkanWaylandPresentationStatus::COMPLETE &&
+  if (!continueAccepted && m_executor->State() == VulkanWaylandPresentationStatus::COMPLETE &&
       !m_executor->IsWaitingForPresentRelease())
   {
     m_executor->SetPresentationFeedbackIdentity(presentationFeedbackId);
