@@ -142,7 +142,7 @@ void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyreg
   // animation might change the alpha at a later time so processing needs to continue
   const bool animated = Animate(currentTime);
   if (animated)
-    GUIProcessingObservationScope::ObserveCadence();
+    GUIProcessingObservationScope::ObserveAnimation();
 
   const bool culled = m_transform.alpha <= 0.01f;
 

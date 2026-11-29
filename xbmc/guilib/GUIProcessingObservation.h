@@ -23,6 +23,7 @@ struct GUIProcessingObservation
   std::optional<Clock::time_point> earliestDeadline;
   bool requiresCadence{false};
   bool skippedOrNestedTraversal{false};
+  std::optional<Clock::time_point> animationDeadline;
 };
 
 // Collect from the controls actually processed, including materialised list items.
@@ -31,7 +32,9 @@ struct GUIProcessingObservation
 class GUIProcessingObservationScope
 {
 public:
-  GUIProcessingObservationScope() : m_previous(m_current)
+  explicit GUIProcessingObservationScope(
+      std::optional<GUIProcessingObservation::Clock::time_point> nextAnimationDeadline = std::nullopt)
+    : m_previous(m_current), m_nextAnimationDeadline(nextAnimationDeadline)
   {
     if (m_previous)
     {
@@ -76,6 +79,18 @@ public:
       m_current->m_observation.requiresCadence = true;
   }
 
+  // Positive timing evidence, not permission to defer an active animation.
+  // Other cadence producers and unsupported timing backends keep their contract.
+  static void ObserveAnimation()
+  {
+    ObserveCadence();
+    if (m_current && m_current->m_nextAnimationDeadline)
+    {
+      m_current->m_observation.animationDeadline = m_current->m_nextAnimationDeadline;
+      ObserveDeadline(*m_current->m_nextAnimationDeadline);
+    }
+  }
+
   static void ObserveSkippedTraversal()
   {
     if (m_current)
@@ -85,6 +100,7 @@ public:
 private:
   inline static thread_local GUIProcessingObservationScope* m_current{nullptr};
   GUIProcessingObservationScope* const m_previous;
+  const std::optional<GUIProcessingObservation::Clock::time_point> m_nextAnimationDeadline;
   GUIProcessingObservation m_observation;
 };
 } // namespace KODI::GUILIB

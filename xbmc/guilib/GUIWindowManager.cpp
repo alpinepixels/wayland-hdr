@@ -1719,7 +1719,24 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
-  KODI::GUILIB::GUIProcessingObservationScope processingObservation;
+  // Dynamic stream information and boolean-cache refresh belong to control
+  // servicing, not to completion of a rendered frame. Keep other backends on
+  // their established information servicing path during this migration.
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  std::optional<std::chrono::steady_clock::time_point> nextAnimationDeadline;
+  if (winSystem->GetName() == "wayland-vulkan")
+  {
+    auto& info = CServiceBroker::GetGUI()->GetInfoManager();
+    info.UpdateAVInfo();
+    info.ResetCache();
+    const auto now = std::chrono::steady_clock::now();
+    if (const auto phase = winSystem->GetPresentationRefreshPhase();
+        phase && phase->refreshNs > 0 && phase->sinceVblankNs >= 0 &&
+        phase->sinceVblankNs < phase->refreshNs)
+      nextAnimationDeadline = now +
+          std::chrono::nanoseconds(phase->refreshNs - phase->sinceVblankNs);
+  }
+  KODI::GUILIB::GUIProcessingObservationScope processingObservation(nextAnimationDeadline);
   m_dirtyregions.clear();
   const bool recordDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   uint64_t inactiveDialogCalls = 0;
@@ -2276,7 +2293,8 @@ void CGUIWindowManager::FrameMove()
   if (m_iNested == 0)
     AdvancePendingWindowTransitions();
 
-  CServiceBroker::GetGUI()->GetInfoManager().UpdateAVInfo();
+  if (CServiceBroker::GetWinSystem()->GetName() != "wayland-vulkan")
+    CServiceBroker::GetGUI()->GetInfoManager().UpdateAVInfo();
 }
 
 CGUIDialog* CGUIWindowManager::GetDialog(int id) const

@@ -1621,13 +1621,19 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                           std::chrono::milliseconds(10)}
           : std::nullopt;
   const auto boundDeadline =
-      [this, &deadlines, maintenanceDeadline, displayAdaptationPollDeadline](auto deadline)
+      [this, &deadlines, maintenanceDeadline, displayAdaptationPollDeadline,
+       &ownerObservation](auto deadline)
   {
     auto bounded = KODI::APPLICATION::BoundOwnerWaitDeadline(
         deadline, deadlines.videoSelection, deadlines.presentationRelease, maintenanceDeadline,
         m_fullscreenGuiProcessDeadline);
     if (displayAdaptationPollDeadline)
       bounded = std::min(bounded, *displayAdaptationPollDeadline);
+    // A positive animation deadline can shorten an owner wait, but cannot
+    // extend it or qualify a skipped/nested traversal.
+    if (ownerObservation && !ownerObservation->skippedOrNestedTraversal &&
+        ownerObservation->animationDeadline)
+      bounded = std::min(bounded, *ownerObservation->animationDeadline);
     return bounded;
   };
   // Presentation feedback wakes the port once per refresh, so while nothing else can change, a
