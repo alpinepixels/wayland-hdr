@@ -522,6 +522,17 @@ TEST(VulkanPqWaylandPresentationExecutorTest,
   state.events.clear();
   std::optional<VulkanWaylandPresentOperation> operation;
   unsigned initialHookCalls{};
+  unsigned feedbackBegins{};
+  unsigned feedbackFinishes{};
+  VulkanWaylandNativeFeedbackOwner feedbackOwner;
+  feedbackOwner.beginIssue = [&](const VulkanWaylandPresentOperationIdentity&, bool& created) {
+    ++feedbackBegins;
+    created = true;
+    return true;
+  };
+  feedbackOwner.finishIssue = [&](const VulkanWaylandPresentOperationIdentity&,
+                                  const VulkanWaylandPresentOperation&) { ++feedbackFinishes; };
+  executor.SetNativeFeedbackOwner(feedbackOwner);
   {
     const auto initialHook = [&](const VulkanWaylandPresentOperationIdentity&) {
       ++initialHookCalls;
@@ -565,7 +576,14 @@ TEST(VulkanPqWaylandPresentationExecutorTest,
   EXPECT_TRUE(executor.CompletedSource()->lease.IsValid());
   EXPECT_EQ(outputPool.State(0), VulkanOutputTargetState::COMPLETE);
 
+  EXPECT_EQ(feedbackBegins, 0U);
+  EXPECT_EQ(feedbackFinishes, 0U);
   g_acquireFenceStatus = VK_SUCCESS;
+  EXPECT_EQ(lifecycle.ResumeAcquiredImage(swapchain, executor.AcquiredImage()),
+            VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(g_acquireCalls, 1U);
+  EXPECT_EQ(g_copyCount, 0U);
+  EXPECT_EQ(feedbackBegins, 0U);
   unsigned resumedHookCalls{};
   VulkanWaylandPresentOperationIdentity witnessed;
   const auto resumedStatus = executor.Reconcile(
@@ -576,6 +594,8 @@ TEST(VulkanPqWaylandPresentationExecutorTest,
       }, &operation);
   EXPECT_EQ(initialHookCalls, 0U);
   EXPECT_EQ(resumedHookCalls, 1U);
+  EXPECT_EQ(feedbackBegins, 1U);
+  EXPECT_EQ(feedbackFinishes, 1U);
   ASSERT_TRUE(operation);
   EXPECT_EQ(operation->identity, witnessed);
   EXPECT_EQ(operation->enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);

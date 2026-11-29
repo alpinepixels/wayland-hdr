@@ -36,6 +36,15 @@ bool VulkanWaylandFrameLifecycle::MatchesSwapchain(
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::ResumeAcquiredImage(
     VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired) noexcept
 {
+  const auto* record = Find(acquired.index);
+  if (!MatchesSwapchain(swapchain) || !record ||
+      record->state != VulkanWaylandImageState::ACQUIRED ||
+      acquired.swapchainGeneration != record->swapchainGeneration ||
+      acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSemaphore != record->acquireSemaphore ||
+      acquired.acquireFence != record->acquireFence ||
+      acquired.acquireFenceIndex != record->acquireFenceIndex)
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
   const auto ready = swapchain.PollAcquireReady(acquired);
   if (ready == VulkanWaylandAcquireStatus::NOT_READY)
     return VulkanWaylandFrameStatus::ACQUIRE_PENDING;

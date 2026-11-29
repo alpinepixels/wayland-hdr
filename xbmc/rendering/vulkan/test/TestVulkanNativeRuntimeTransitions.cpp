@@ -15087,7 +15087,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               requestedFeedback = requestFeedback ? orderingAFeedbackId : 0;
               return requestedFeedback;
             },
-            [](uint64_t, uint64_t) { return false; },
+            [&requestedFeedback](uint64_t id, uint64_t authority) {
+              return id != 0 && id == requestedFeedback && authority == 0;
+            },
             [](uint64_t, uint64_t) { return false; }, {}, {});
         state.presentFenceStatus = VK_NOT_READY;
         const auto presentCount = state.presents;
@@ -15238,7 +15240,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             requestedThirdFeedbackId = requestFeedback ? thirdHdrFeedbackId : 0;
             return requestedThirdFeedbackId;
           },
-          [](uint64_t, uint64_t) { return false; },
+          [&requestedThirdFeedbackId](uint64_t id, uint64_t authority) {
+            return id != 0 && id == requestedThirdFeedbackId && authority == 0;
+          },
           [](uint64_t, uint64_t) { return false; }, {}, {});
       system.PresentRender(true, false);
       EXPECT_EQ(state.presents, presentsBeforeExactC + 1)
@@ -15392,7 +15396,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             requestedFourthFeedbackId = requestFeedback ? fourthHdrFeedbackId : 0;
             return requestedFourthFeedbackId;
           },
-          [](uint64_t, uint64_t) { return false; },
+          [&requestedFourthFeedbackId](uint64_t id, uint64_t authority) {
+            return id != 0 && id == requestedFourthFeedbackId && authority == 0;
+          },
           [](uint64_t, uint64_t) { return false; }, {}, {});
       system.PresentRender(true, false);
       EXPECT_EQ(state.presents, presentsBeforeD + 1);

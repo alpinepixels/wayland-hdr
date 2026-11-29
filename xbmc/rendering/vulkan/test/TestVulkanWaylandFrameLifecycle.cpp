@@ -604,6 +604,13 @@ TEST(TestVulkanWaylandFrameLifecycle, OwnerFenceObservationLatchesAcceptedAcquir
   EXPECT_EQ(releaseImageCalls, releases);
   EXPECT_EQ(presentFenceResetCalls, resets);
   EXPECT_FALSE(lifecycle.CanDestroyForDestructiveActivation(swapchain));
+  auto stale = acquired;
+  ++stale.imageGeneration;
+  EXPECT_EQ(lifecycle.ResumeAcquiredImage(swapchain, stale),
+            VulkanWaylandFrameStatus::STALE_GENERATION);
+  EXPECT_EQ(lifecycle.ResumeAcquiredImage(foreign, acquired),
+            VulkanWaylandFrameStatus::STALE_GENERATION);
+  EXPECT_EQ(lifecycle.ResumeAcquiredImage(swapchain, acquired), VulkanWaylandFrameStatus::SUCCESS);
   VulkanWaylandAcquiredImage resumed{};
   EXPECT_EQ(lifecycle.Acquire(swapchain, 0, 0, resumed), VulkanWaylandFrameStatus::SUCCESS);
   EXPECT_EQ(resumed, acquired);

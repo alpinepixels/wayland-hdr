@@ -997,6 +997,33 @@ TEST(TestWaylandFrameCallback, IndependentSelectedPublicationPreservesCallbackPe
   }
 }
 
+TEST(TestWaylandFrameCallback, IndependentPresentationReleasePreservesCallbackWithoutRuntime)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  CWinSystemWaylandVulkan system;
+  unsigned int gateCalls = 0;
+  for (const bool expected : {false, true})
+  {
+    WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+        system, [expected, &gateCalls](uint64_t& generation) {
+          ++gateCalls;
+          generation = expected ? 43 : 0;
+          return expected;
+        });
+    ASSERT_EQ(system.PrepareRenderFrame(), expected);
+    const auto before = gateCalls;
+    EXPECT_FALSE(system.ProgressOwnerPresentationRelease());
+    EXPECT_FALSE(system.ProgressOwnerPresentationRelease());
+    EXPECT_EQ(gateCalls, before);
+    bool ready = !expected;
+    uint64_t generation = 999;
+    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(
+        system, ready, generation));
+    EXPECT_EQ(ready, expected);
+    EXPECT_EQ(generation, expected ? 43U : 0U);
+  }
+}
+
 TEST(TestWaylandFrameCallback, SharedEglRenderGateDefersAndConsumesOneExactReadyPermit)
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;
