@@ -3484,6 +3484,14 @@ void CApplication::DispatchOwnerGuiWork(bool processEvents,
     if (!m_bStop)
     {
       auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+      // Consume AV information independently of the control traversal. A change
+      // published during this service remains visible to the GUI work generation
+      // checks below. Other backends retain their existing FrameMove servicing.
+      if (CServiceBroker::GetWinSystem()->GetName() == "wayland-vulkan")
+      {
+        std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+        CServiceBroker::GetGUI()->GetInfoManager().UpdateAVInfo();
+      }
       const auto eligibleForMaintenance = [&]()
       {
         return processEvents && CanMaintainFullscreenGuiProcessing(*appPlayer);

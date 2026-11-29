@@ -1719,16 +1719,14 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
-  // Dynamic stream information and boolean-cache refresh belong to control
-  // servicing, not to completion of a rendered frame. Keep other backends on
-  // their established information servicing path during this migration.
+  // Native AV information is serviced by the application owner before deciding
+  // whether a control traversal is due. Refresh boolean dependencies only when
+  // controls are actually processed; retain other backends' established path.
   auto* const winSystem = CServiceBroker::GetWinSystem();
   std::optional<std::chrono::steady_clock::time_point> nextAnimationDeadline;
   if (winSystem->GetName() == "wayland-vulkan")
   {
-    auto& info = CServiceBroker::GetGUI()->GetInfoManager();
-    info.UpdateAVInfo();
-    info.ResetCache();
+    CServiceBroker::GetGUI()->GetInfoManager().ResetCache();
     const auto now = std::chrono::steady_clock::now();
     if (const auto phase = winSystem->GetPresentationRefreshPhase();
         phase && phase->refreshNs > 0 && phase->sinceVblankNs >= 0 &&

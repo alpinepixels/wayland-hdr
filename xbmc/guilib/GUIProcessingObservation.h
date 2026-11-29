@@ -24,6 +24,15 @@ struct GUIProcessingObservation
   bool requiresCadence{false};
   bool skippedOrNestedTraversal{false};
   std::optional<Clock::time_point> animationDeadline;
+  bool requiresUnscheduledCadence{false};
+
+  // Only explicitly timed animation observations can relax traversal cadence.
+  // A generic cadence producer or an incomplete observation remains conservative.
+  bool HasOnlyScheduledCadence() const noexcept
+  {
+    return requiresCadence && animationDeadline && !requiresUnscheduledCadence &&
+           !skippedOrNestedTraversal;
+  }
 };
 
 // Collect from the controls actually processed, including materialised list items.
@@ -76,19 +85,26 @@ public:
   static void ObserveCadence()
   {
     if (m_current)
+    {
       m_current->m_observation.requiresCadence = true;
+      m_current->m_observation.requiresUnscheduledCadence = true;
+    }
   }
 
-  // Positive timing evidence, not permission to defer an active animation.
-  // Other cadence producers and unsupported timing backends keep their contract.
+  // A scheduled animation is still active GUI work. It can bound control
+  // traversal without granting any additional publication or presentation authority.
   static void ObserveAnimation()
   {
-    ObserveCadence();
-    if (m_current && m_current->m_nextAnimationDeadline)
+    if (!m_current)
+      return;
+    if (!m_current->m_nextAnimationDeadline)
     {
-      m_current->m_observation.animationDeadline = m_current->m_nextAnimationDeadline;
-      ObserveDeadline(*m_current->m_nextAnimationDeadline);
+      ObserveCadence();
+      return;
     }
+    m_current->m_observation.requiresCadence = true;
+    m_current->m_observation.animationDeadline = m_current->m_nextAnimationDeadline;
+    ObserveDeadline(*m_current->m_nextAnimationDeadline);
   }
 
   static void ObserveSkippedTraversal()

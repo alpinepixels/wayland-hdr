@@ -196,7 +196,8 @@ FullscreenGuiMaintenanceDeadline(
     const KODI::GUILIB::GUIProcessingObservation& observation,
     KODI::GUILIB::GUIProcessingObservation::Clock::time_point traversalStart)
 {
-  if (observation.requiresCadence || observation.skippedOrNestedTraversal)
+  if (observation.skippedOrNestedTraversal ||
+      (observation.requiresCadence && !observation.HasOnlyScheduledCadence()))
     return std::nullopt;
 
   // Settled fullscreen video retains a bounded maintenance interval
@@ -206,6 +207,8 @@ FullscreenGuiMaintenanceDeadline(
   auto deadline = traversalStart + MAINTENANCE_INTERVAL;
   if (observation.earliestDeadline)
     deadline = std::min(deadline, *observation.earliestDeadline);
+  if (observation.HasOnlyScheduledCadence())
+    deadline = std::min(deadline, *observation.animationDeadline);
   return deadline;
 }
 
