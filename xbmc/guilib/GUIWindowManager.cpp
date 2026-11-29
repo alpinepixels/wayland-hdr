@@ -1939,6 +1939,14 @@ void CGUIWindowManager::MarkDirty(const CRect& rect)
            0x47554950524f50ULL});
       window->MarkDirtyRegion();
     }
+
+  // Explicit invalidation owns a servicing wake even when the control tree
+  // cannot propagate one (for example a newly allocated or absent window).
+  if (!hadPendingInvalidation)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 void CGUIWindowManager::RenderPass() const

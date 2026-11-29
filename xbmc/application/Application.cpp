@@ -3348,7 +3348,9 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
   KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
       KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
       {processEvents, processGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
-  FrameMoveGuiAndInput(processEvents, processGUI, frameMoveSpan);
+  DispatchOwnerInputWork(processEvents, processGUI);
+  DispatchOwnerGuiWork(processEvents, processGUI, frameMoveSpan);
+  GetComponent<CApplicationPlayer>()->FrameMove();
   DispatchOwnerMediaWork();
 }
 
@@ -3359,9 +3361,7 @@ void CApplication::ResetOwnerFrameMoveObservation(bool processEvents, bool proce
     m_fullscreenGuiProcessDeadline.reset();
 }
 
-void CApplication::FrameMoveGuiAndInput(bool processEvents,
-                                        bool processGUI,
-                                        KODI::UTILS::FlightDiagnosticSpan& frameMoveSpan)
+void CApplication::DispatchOwnerInputWork(bool processEvents, bool processGUI)
 {
   // Deliver window-system events before consuming the application input queue.
   // Wayland input is transferred to that queue by MessagePump; pumping only
@@ -3432,6 +3432,16 @@ void CApplication::FrameMoveGuiAndInput(bool processEvents,
     if (m_ProcessedExternalDecay && --m_ProcessedExternalDecay == 0)
       m_ProcessedExternalCalls = 0;
   }
+}
+
+void CApplication::DispatchOwnerGuiWork(bool processEvents,
+                                        bool processGUI,
+                                        KODI::UTILS::FlightDiagnosticSpan& frameMoveSpan)
+{
+  const auto appPlayer = GetComponent<CApplicationPlayer>();
+  const bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
+  if (!renderGUI || m_bStop)
+    m_fullscreenGuiProcessDeadline.reset();
 
   if (processGUI && renderGUI)
   {
@@ -3558,9 +3568,6 @@ void CApplication::FrameMoveGuiAndInput(bool processEvents,
       CServiceBroker::GetGUI()->GetWindowManager().FrameMove();
     }
   }
-
-  // Player state-change delivery is a GUI notification, not media selection.
-  appPlayer->FrameMove();
 }
 
 void CApplication::DispatchOwnerMediaWork()
@@ -3684,7 +3691,10 @@ int CApplication::Run()
       KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
           KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
           {true, renderGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
-      FrameMoveGuiAndInput(true, renderGUI, frameMoveSpan);
+      DispatchOwnerInputWork(true, renderGUI);
+      DispatchOwnerGuiWork(true, renderGUI, frameMoveSpan);
+      // Player state-change delivery is a GUI notification, not media selection.
+      GetComponent<CApplicationPlayer>()->FrameMove();
       // Separate owner dispatch boundary; all registered clients still receive
       // their existing compatibility cadence until their obligations are qualified.
       DispatchOwnerMediaWork();

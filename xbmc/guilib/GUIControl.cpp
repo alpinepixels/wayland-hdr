@@ -15,8 +15,10 @@
 #include "GUIMessage.h"
 #include "GUIProcessingObservation.h"
 #include "GUITexture.h"
+#include "GUIWindow.h"
 #include "GUIWindowManager.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "input/InputManager.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
@@ -583,11 +585,12 @@ void CGUIControl::MarkDirtyRegion(const unsigned int dirtyState)
   // if the control is culled, bail
   if (dirtyState == DIRTY_STATE_CONTROL && m_isCulled)
     return;
-  if (!m_controlDirtyState && m_parentControl)
-    m_parentControl->MarkDirtyRegion(DIRTY_STATE_CHILD);
-
   const unsigned int previousState = m_controlDirtyState;
   m_controlDirtyState |= dirtyState;
+  // Publish the descendant's dirty state before a root can notify the owner.
+  // Keep the historical clean-to-dirty propagation and coalescing contract.
+  if (!previousState && m_parentControl)
+    m_parentControl->MarkDirtyRegion(DIRTY_STATE_CHILD);
   if (previousState != m_controlDirtyState)
   {
     if (KODI::UTILS::FlightRecorderIsEnabled())
@@ -601,6 +604,16 @@ void CGUIControl::MarkDirtyRegion(const unsigned int dirtyState)
            static_cast<uint64_t>(GetControlType()), previousState, m_controlDirtyState, dirtyState,
            static_cast<uint64_t>(static_cast<int64_t>(m_parentControl ? m_parentControl->GetID() : 0)),
            KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0, 0});
+  }
+
+  // Only a processed window/dialog root represents a GUI servicing obligation.
+  // Detached controls and layout templates cannot wake the application. Work
+  // discovered inside Process is already covered by its dirty/observation result.
+  if (!previousState && m_controlDirtyState && !m_parentControl && HasProcessed() &&
+      !GUIProcessingObservationScope::IsCollecting() && dynamic_cast<const CGUIWindow*>(this))
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
 }
 

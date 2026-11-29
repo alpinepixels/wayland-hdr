@@ -66,6 +66,10 @@ public:
     }
   }
 
+  // A dirty transition discovered by the active traversal is already being
+  // serviced. It must not manufacture a second owner notification.
+  static bool IsCollecting() noexcept { return m_current != nullptr; }
+
   static void ObserveCadence()
   {
     if (m_current)

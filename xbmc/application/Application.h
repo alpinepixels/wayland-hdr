@@ -290,7 +290,8 @@ private:
                                std::optional<uint64_t> returnedGeneration = std::nullopt,
                                uint64_t passGeneration = 0);
   void ResetOwnerFrameMoveObservation(bool processEvents, bool processGUI);
-  void FrameMoveGuiAndInput(bool processEvents,
+  void DispatchOwnerInputWork(bool processEvents, bool processGUI);
+  void DispatchOwnerGuiWork(bool processEvents,
                             bool processGUI,
                             KODI::UTILS::FlightDiagnosticSpan& frameMoveSpan);
   void DispatchOwnerMediaWork();
