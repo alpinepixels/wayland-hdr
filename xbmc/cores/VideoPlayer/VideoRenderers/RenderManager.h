@@ -1386,10 +1386,6 @@ protected:
   std::optional<KODI::VIDEO::OutputPreparationPublicationResult>
   ValidateOutputPreparationCollectorPublicationLocked(
       uint64_t expectedCollectorQualificationGeneration) const;
-  // A separately scoped preparing target owns realization of its
-  // output desire. The ordinary collector must not compete with it.
-  [[nodiscard]] bool HasScopedCandidatePreparationOwnerLocked(
-      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const;
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
   TryPromoteOutputAdapterPreparationLocked();
   void LogOutputPreparationTransitionLocked(

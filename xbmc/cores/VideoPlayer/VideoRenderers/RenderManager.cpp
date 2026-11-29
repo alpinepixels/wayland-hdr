@@ -5121,9 +5121,6 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
                  result.status == OutputPreparationPublicationStatus::UNCHANGED;
         };
 
-    const bool scopedCandidateOwnsPreparation =
-        HasScopedCandidatePreparationOwnerLocked(*current);
-
     bool anyAccepted{false};
     const auto previousOutputAdapterPreparation = m_outputAdapterPreparation;
     const uint64_t previousGuiPreparedResourceGeneration =
@@ -5184,7 +5181,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         current->policy.execution == ColorExecutionDisposition::DIRECT &&
         current->policy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
         current->policy.desiredOutput.mode == VideoOutputMode::SDR;
-    if (!scopedCandidateOwnsPreparation && nativeSdrOutput && nativeSdrSurface &&
+    if (nativeSdrOutput && nativeSdrSurface &&
         nativeSdrSurface->availability == OutputPreparationAvailability::AVAILABLE &&
         nativeSdrSurface->range && nativeSdrSurface->publicationGeneration != 0 &&
         m_outputPreparationSurfaceCollection.collectorQualificationGeneration ==
@@ -5238,10 +5235,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       }
     }
 
-    // A successor target is qualified by its separately scoped collector
-    // below. A shared renderer execution context does not make that target
-    // an active output resource.
-    if (targetSnapshot.IsValid() && !scopedCandidateOwnsPreparation)
+    if (targetSnapshot.IsValid())
     {
       const uint64_t rendererGeneration = current->authorization.rendererGeneration;
       const bool sameTargetCollection =
@@ -6129,8 +6123,7 @@ CRenderManager::CommitOutputImageDescriptionPreparation(
         exactOutputCommand = pendingCommand;
     }
     const auto surface = m_outputPreparationAuthority.StoredSurfacePreparation();
-    if (!current || HasScopedCandidatePreparationOwnerLocked(*current) ||
-        !exactOutputCommand || !exactOutputCommand->IsTransportValid() || !surface ||
+    if (!current || !exactOutputCommand || !exactOutputCommand->IsTransportValid() || !surface ||
         surface->availability != OutputPreparationAvailability::AVAILABLE || !surface->range ||
         !HasSameQualifiedOutputPolicyContract(exactOutputCommand->policy, current->policy))
     {
@@ -10905,39 +10898,6 @@ CRenderManager::ValidateOutputPreparationCollectorPublicationLocked(
   return std::nullopt;
 }
 
-bool CRenderManager::HasScopedCandidatePreparationOwnerLocked(
-    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) const
-{
-  using namespace KODI::VIDEO;
-
-  const auto scope = m_outputPreparationAuthority.CandidateScope();
-  if (!scope || !scope->IsValid() ||
-      scope->sourceIdentity.epoch != command.authorization.identity.epoch ||
-      scope->sourceIdentity.timelineGeneration !=
-          command.authorization.identity.timelineGeneration ||
-      scope->rendererGeneration != command.authorization.rendererGeneration ||
-      scope->displayGeneration != command.authorization.displayGeneration ||
-      scope->settingsGeneration != command.authorization.settingsGeneration ||
-      !command.policy.outputEnvironment ||
-      scope->outputEnvironment != command.policy.outputEnvironment->Identity())
-    return false;
-
-  // This is an output preparation ownership decision, not per-picture
-  // admission. Ordinary source sequence advancement cannot create a
-  // competing output preparation transaction.
-  auto scopedPolicy = command.policy;
-  scopedPolicy.desiredOutput = scope->desiredOutputState;
-
-  if (!HasSameQualifiedOutputPolicyContract(scopedPolicy, command.policy))
-    return false;
-
-  const auto targets = m_presentationTargetAuthority.Snapshot();
-  return targets.preparing &&
-         targets.preparing->lifecycle == PresentationTargetLifecycle::PREPARING &&
-         targets.preparing->generation == scope->presentationGeneration &&
-         targets.preparing->identity == scope->presentationIdentity;
-}
-
 std::optional<CRenderManager::AuthorityRevocationSnapshot>
 CRenderManager::TryPromoteOutputAdapterPreparationLocked()
 {
@@ -10945,7 +10905,7 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked()
   const uint64_t timelineGeneration = m_dvdClock.GetTimingSnapshot().timelineGeneration;
   const auto command =
       BuildCurrentOutputAuthorizationCommandLocked(current, timelineGeneration);
-  if (!command || HasScopedCandidatePreparationOwnerLocked(*command))
+  if (!command)
     return std::nullopt;
 
   const auto executionContextGeneration =
@@ -10992,31 +10952,6 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked()
     // revalidates and commits the GUI participant under the sole coordinator.
     m_outputAdapterPreparation = prepared.preparation;
     return std::nullopt;
-  }
-
-  if (m_outputAdapterPreparation)
-  {
-    const auto& before = *m_outputAdapterPreparation;
-    const auto& after = prepared.preparation;
-
-    CLog::Log(LOGINFO,
-              "OUTPUT-ADAPTER-MATERIAL-CHANGE "
-              "source={}:{}:{} surface={}->{} metadata={}->{} "
-              "imageResource={}->{} execution={}->{} "
-              "allocation={}x{}->{}x{} gui={}->{} guiResource={}->{}",
-              current.identity.epoch, current.identity.sequence,
-              current.identity.timelineGeneration,
-              before.surface.generation, after.surface.generation,
-              before.metadata.generation, after.metadata.generation,
-              before.metadata.preparedResourceGeneration,
-              after.metadata.preparedResourceGeneration,
-              before.target.executionContextGeneration,
-              after.target.executionContextGeneration,
-              before.target.allocationWidth, before.target.allocationHeight,
-              after.target.allocationWidth, after.target.allocationHeight,
-              before.gui.generation, after.gui.generation,
-              before.gui.preparedResourceGeneration,
-              after.gui.preparedResourceGeneration);
   }
 
   return PublishOutputAdapterPreparationLocked(prepared.preparation);
@@ -11133,7 +11068,7 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked()
       exactOutputCommand = pendingCommand;
   }
   const auto surface = m_outputPreparationAuthority.StoredSurfacePreparation();
-  if (!current || HasScopedCandidatePreparationOwnerLocked(*current))
+  if (!current)
     return std::nullopt;
   if (!exactOutputCommand)
     return std::nullopt;
