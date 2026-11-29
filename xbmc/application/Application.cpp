@@ -2236,7 +2236,8 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
           !CanMaintainFullscreenGuiProcessing(*appPlayer) || work.IsClosed() ||
           work.SnapshotFor(otherReasons) > wakeGeneration ||
           std::chrono::steady_clock::now() >= executionDeadline ||
-          !winSystem->ProgressOwnerExecutionCompletion())
+          !DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::EXECUTION,
+                                   wakeResult.generationAtReturn, wakeGeneration))
         break;
 
       // The wait's returned generation, not a new global snapshot, is the
@@ -2244,7 +2245,13 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       // remains visible to the next predicate. Do not carry forward the
       // selective replenishment privilege after execution state has changed.
       observedGeneration = wakeResult.generationAtReturn;
-      const auto deadline = std::min(executionDeadline, *ownerMaintenanceDeadline);
+      // Reobserve the real native obligations after reconciliation. A changed
+      // or newly due deadline may shorten this interval, never renew its budget.
+      const auto currentDeadlines = winSystem->GetOwnerPresentationDeadlines();
+      executionDeadline = KODI::APPLICATION::BoundOwnerWaitDeadline(
+          executionDeadline, currentDeadlines.videoSelection, currentDeadlines.presentationRelease,
+          GetApplicationMaintenanceDeadline(), ownerMaintenanceDeadline);
+      const auto deadline = executionDeadline;
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline || m_bStop || work.IsClosed() ||
           work.SnapshotFor(otherReasons) > wakeGeneration ||
@@ -3668,7 +3675,7 @@ int CApplication::Run()
       // Input, messages, maintenance and player FrameMove have already run. A
       // callback gate, active GUI or competing notification must not hide execution
       // hints. Backend authority still validates the exact runtime and token.
-      DispatchOwnerExecutionWork();
+      static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::EXECUTION));
       pass = RenderFrame();
       if (!m_bStop && appWakePort)
         CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
@@ -3716,7 +3723,7 @@ int CApplication::Run()
 
     // A due held output or media frontier can progress without another GUI
     // traversal. The ordinary pass retains all remaining compatibility duties.
-    DispatchOwnerPresentationDeadlines(pass, wakeGeneration, ownerMaintenanceDeadline);
+    DispatchDueOwnerNativeWork(pass, wakeGeneration, ownerMaintenanceDeadline);
 
     if (collectPassBudget && pass.idlePresentPass)
     {
@@ -4705,29 +4712,52 @@ void CApplication::ProcessImmediateOwnerWork()
   }
 }
 
-void CApplication::DispatchOwnerExecutionWork()
+bool CApplication::DispatchOwnerNativeWork(
+    KODI::APPLICATION::OwnerNativeWork operation,
+    std::optional<uint64_t> returnedGeneration,
+    uint64_t passGeneration)
 {
+  using KODI::APPLICATION::OwnerNativeWork;
   if (m_bStop || !m_pMsgHandling)
-    return;
+    return false;
   auto* const winSystem = CServiceBroker::GetWinSystem();
   if (!winSystem)
-    return;
+    return false;
 
-  // A reason is only a scheduling hint. The existing backend progression
-  // reconciles accepted work and revalidates its exact dependency; its bool
-  // indicates downstream wait eligibility, not whether work was reconciled.
-  // Preserve the ordinary pass for publication, selection, lifecycle and other
-  // work regardless of the result. No wait budget is granted by this dispatch.
   auto& work = m_pMsgHandling->WorkAvailable();
-  work.DispatchExactReasonSince(
-      ApplicationWakeReason::GPU_COMPLETION, m_lastOwnerExecutionNotification,
-      [&] {
-        if (!m_bStop && !work.IsClosed())
-          static_cast<void>(winSystem->ProgressOwnerExecutionCompletion());
-      });
+  if (work.IsClosed())
+    return false;
+  switch (operation)
+  {
+    case OwnerNativeWork::EXECUTION:
+    {
+      // The cursor is shared by the ordinary and selective wait paths. The
+      // latter may only consume its exact wake, not a newer completion or a
+      // competing obligation. The backend bool proves a downstream wait, not
+      // simply reconciliation; false must retain ordinary owner servicing.
+      std::optional<CApplicationWakeSignal::ExactDispatchBoundary> boundary;
+      if (returnedGeneration)
+        boundary = CApplicationWakeSignal::ExactDispatchBoundary{*returnedGeneration, passGeneration};
+      bool downstream = false;
+      work.DispatchExactReasonSince(
+          ApplicationWakeReason::GPU_COMPLETION, m_lastOwnerExecutionNotification,
+          [&] {
+            if (!m_bStop && !work.IsClosed())
+              downstream = winSystem->ProgressOwnerExecutionCompletion();
+          }, boundary);
+      return downstream;
+    }
+    case OwnerNativeWork::VIDEO_SELECTION:
+      return winSystem->ProgressOwnerVideoSelection();
+    case OwnerNativeWork::PRESENTATION_RELEASE:
+      return winSystem->ProgressOwnerPresentationRelease();
+    case OwnerNativeWork::NONE:
+      return false;
+  }
+  return false;
 }
 
-void CApplication::DispatchOwnerPresentationDeadlines(
+void CApplication::DispatchDueOwnerNativeWork(
     const RenderPassOpportunity& pass,
     uint64_t wakeGeneration,
     std::optional<std::chrono::steady_clock::time_point> ownerMaintenanceDeadline)
@@ -4762,17 +4792,13 @@ void CApplication::DispatchOwnerPresentationDeadlines(
 
   const auto applicationMaintenance = GetApplicationMaintenanceDeadline();
   const auto currentGeneration = work.Snapshot();
-  if (KODI::APPLICATION::CanDispatchOwnerPresentationRelease(
-          pass, deadlines, applicationMaintenance, ownerMaintenanceDeadline,
-          now, wakeGeneration, currentGeneration, work.IsClosed()))
-  {
-    static_cast<void>(winSystem->ProgressOwnerPresentationRelease());
-    return; // Reobserve all obligations on the next ordinary owner pass.
-  }
-  if (KODI::APPLICATION::CanDispatchOwnerVideoSelection(
-          pass, deadlines, applicationMaintenance, ownerMaintenanceDeadline,
-          now, wakeGeneration, currentGeneration, work.IsClosed()))
-    static_cast<void>(winSystem->ProgressOwnerVideoSelection());
+  const auto operation = KODI::APPLICATION::SelectDueOwnerNativeWork(
+      pass, deadlines, applicationMaintenance, ownerMaintenanceDeadline,
+      now, wakeGeneration, currentGeneration, work.IsClosed());
+  // Selection and release may change publication or callback state. A fresh
+  // ordinary pass must observe that state; the old render observation is not
+  // a licence to dispatch another deadline or to start another wait.
+  static_cast<void>(DispatchOwnerNativeWork(operation));
 }
 
 std::optional<std::chrono::steady_clock::time_point> CApplication::GetApplicationMaintenanceDeadline() const

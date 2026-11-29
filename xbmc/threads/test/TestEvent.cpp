@@ -1470,3 +1470,36 @@ TEST(TestApplicationWakeSignal, ExactExecutionDispatchDoesNotConsumeLaterNotific
   EXPECT_EQ(observed, first + 1);
   EXPECT_EQ(calls, 2u);
 }
+
+TEST(TestApplicationWakeSignal, ExactWaitDispatchSharesCursorAndRejectsStaleBoundary)
+{
+  using Reason = ApplicationWakeReason;
+  using Boundary = CApplicationWakeSignal::ExactDispatchBoundary;
+  CApplicationWakeSignal signal;
+  uint64_t cursor{};
+  unsigned calls{};
+  const auto dispatch = [&] { ++calls; };
+  signal.Notify(Reason::GPU_COMPLETION);
+  const auto first = signal.Snapshot();
+  signal.Notify(Reason::GPU_COMPLETION);
+  const auto second = signal.Snapshot();
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
+                                               Boundary{first, 0}));
+  EXPECT_EQ(cursor, 0u);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
+                                              Boundary{second, 0}));
+  EXPECT_EQ(cursor, second);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch));
+  signal.Notify(Reason::GPU_COMPLETION);
+  const auto third = signal.Snapshot();
+  signal.Notify(Reason::MESSAGE);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
+                                               Boundary{third, second}));
+  EXPECT_EQ(cursor, second);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch));
+  EXPECT_EQ(cursor, third);
+  EXPECT_EQ(calls, 2u);
+  signal.Close();
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
+                                               Boundary{third, third}));
+}

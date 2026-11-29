@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 
 #include "utils/FlightRecorder.h"
 
@@ -111,19 +112,35 @@ public:
     return {index < REASON_COUNT ? m_reasonGenerations[index] : Generation{}, m_closed};
   }
 
-  //! Dispatch a newly observed hint once, without holding the notification mutex.
-  //! Only the domain owner can reconcile actual work. Record the captured generation
-  //! before invoking it, so reentrant servicing cannot consume the same hint and a
-  //! notification published during reconciliation remains visible.
+  //! A selective wait may consume only the exact reason returned by that wait,
+  //! with no competing notification newer than its original pass snapshot.
+  struct ExactDispatchBoundary
+  {
+    Generation returnedGeneration;
+    Generation passGeneration;
+  };
+
+  //! Capture and consume one hint under the signal mutex, then reconcile outside
+  //! it. A later notification is not acknowledged by an earlier wait return.
   template<typename Dispatch>
   bool DispatchExactReasonSince(ApplicationWakeReason reason,
                                 Generation& lastObserved,
-                                Dispatch&& dispatch) const
+                                Dispatch&& dispatch,
+                                std::optional<ExactDispatchBoundary> boundary = std::nullopt) const
   {
-    const auto observation = ObserveExactReason(reason);
-    if (observation.closed || observation.generation <= lastObserved)
-      return false;
-    lastObserved = observation.generation;
+    {
+      std::lock_guard lock(m_mutex);
+      const auto index = static_cast<std::size_t>(reason);
+      if (m_closed || index >= REASON_COUNT)
+        return false;
+      const auto generation = m_reasonGenerations[index];
+      if (generation <= lastObserved ||
+          (boundary &&
+           (generation != boundary->returnedGeneration ||
+            LatestGenerationLocked(~ReasonBit(reason)) > boundary->passGeneration)))
+        return false;
+      lastObserved = generation;
+    }
     dispatch();
     return true;
   }

@@ -46,6 +46,7 @@ class CWinSystemBase;
 namespace KODI::APPLICATION
 {
 struct OwnerRenderPassOpportunity;
+enum class OwnerNativeWork;
 }
 namespace KODI::UTILS
 {
@@ -282,7 +283,9 @@ private:
   void StartDeferredStartupVideoPlaybackIfReady();
   void ProcessImmediateOwnerWork();
   void ServiceApplicationMaintenance();
-  void DispatchOwnerExecutionWork();
+  bool DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork operation,
+                               std::optional<uint64_t> returnedGeneration = std::nullopt,
+                               uint64_t passGeneration = 0);
   void ResetOwnerFrameMoveObservation(bool processEvents, bool processGUI);
   void FrameMoveGuiAndInput(bool processEvents,
                             bool processGUI,
@@ -295,7 +298,7 @@ private:
 
   using RenderPassOpportunity = KODI::APPLICATION::OwnerRenderPassOpportunity;
   [[nodiscard]] RenderPassOpportunity RenderFrame();
-  void DispatchOwnerPresentationDeadlines(
+  void DispatchDueOwnerNativeWork(
       const RenderPassOpportunity& pass,
       uint64_t wakeGeneration,
       std::optional<std::chrono::steady_clock::time_point> ownerMaintenanceDeadline);

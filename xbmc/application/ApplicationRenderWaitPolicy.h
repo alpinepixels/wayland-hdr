@@ -130,30 +130,18 @@ inline bool OwnerMaintenanceDue(std::optional<std::chrono::steady_clock::time_po
   return deadline && now >= *deadline;
 }
 
-//! A due selection may be evaluated separately only within the existing
-//! settled-fullscreen scope and before any competing owner obligation is due.
-inline bool CanDispatchOwnerVideoSelection(
-    const OwnerRenderPassOpportunity& pass,
-    const OwnerPresentationDeadlines& deadlines,
-    std::optional<std::chrono::steady_clock::time_point> applicationMaintenance,
-    std::optional<std::chrono::steady_clock::time_point> guiMaintenance,
-    std::chrono::steady_clock::time_point now,
-    uint64_t observedGeneration,
-    uint64_t currentGeneration,
-    bool closed) noexcept
+enum class OwnerNativeWork
 {
-  return pass.idleAwaitingVideoSelection && !pass.frameCallbackPending &&
-         !closed && observedGeneration == currentGeneration &&
-         deadlines.videoSelection && now >= *deadlines.videoSelection &&
-         !OwnerMaintenanceDue(deadlines.presentationRelease, now) &&
-         !OwnerMaintenanceDue(applicationMaintenance, now) &&
-         guiMaintenance && now < *guiMaintenance;
-}
+  NONE,
+  EXECUTION,
+  VIDEO_SELECTION,
+  PRESENTATION_RELEASE,
+};
 
-//! Independently service an exact held output only in a settled owner interval.
-//! Competing work is left to the ordinary owner pass, including simultaneous
-//! due selection until the unified dispatcher can reobserve its dependencies.
-inline bool CanDispatchOwnerPresentationRelease(
+//! Decide one native deadline obligation from a single observation. Concurrent
+//! due deadlines, unknown GUI authority or competing notifications still require
+//! the ordinary owner pass; this decision grants no backend resource authority.
+inline OwnerNativeWork SelectDueOwnerNativeWork(
     const OwnerRenderPassOpportunity& pass,
     const OwnerPresentationDeadlines& deadlines,
     std::optional<std::chrono::steady_clock::time_point> applicationMaintenance,
@@ -163,14 +151,19 @@ inline bool CanDispatchOwnerPresentationRelease(
     uint64_t currentGeneration,
     bool closed) noexcept
 {
-  return pass.idleAwaitingRelease && pass.readiness.QualifiedReleaseHold() &&
-         !pass.frameCallbackPending && !pass.readiness.sdrExecutionOutstanding &&
-         !pass.readiness.videoAdmissionIdle && !pass.readiness.settledGui &&
-         !closed && observedGeneration == currentGeneration &&
-         OwnerMaintenanceDue(deadlines.presentationRelease, now) &&
-         !OwnerMaintenanceDue(deadlines.videoSelection, now) &&
-         !OwnerMaintenanceDue(applicationMaintenance, now) &&
-         guiMaintenance && now < *guiMaintenance;
+  if (pass.frameCallbackPending || closed || observedGeneration != currentGeneration ||
+      OwnerMaintenanceDue(applicationMaintenance, now) || !guiMaintenance || now >= *guiMaintenance)
+    return OwnerNativeWork::NONE;
+
+  const bool releaseDue = OwnerMaintenanceDue(deadlines.presentationRelease, now);
+  const bool selectionDue = OwnerMaintenanceDue(deadlines.videoSelection, now);
+  if (releaseDue && !selectionDue && pass.idleAwaitingRelease &&
+      pass.readiness.QualifiedReleaseHold() && !pass.readiness.sdrExecutionOutstanding &&
+      !pass.readiness.videoAdmissionIdle && !pass.readiness.settledGui)
+    return OwnerNativeWork::PRESENTATION_RELEASE;
+  if (selectionDue && !releaseDue && pass.idleAwaitingVideoSelection)
+    return OwnerNativeWork::VIDEO_SELECTION;
+  return OwnerNativeWork::NONE;
 }
 
 //! Retain the legacy cadence for unnotified non-rendering input sources, but never
