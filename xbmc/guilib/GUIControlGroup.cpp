@@ -8,6 +8,7 @@
 
 #include "GUIControlGroup.h"
 
+#include "GUIListItemLayout.h"
 #include "GUIMessage.h"
 #include "ServiceBroker.h"
 #include "input/mouse/MouseEvent.h"
@@ -102,7 +103,9 @@ void CGUIControlGroup::Process(unsigned int currentTime, CDirtyRegionList &dirty
   }
 
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
-  CGUIControl::Process(currentTime, dirtyregions);
+  // The group region is the union of its children, not its own geometry.
+  // Avoid projecting four corners only to overwrite that result immediately.
+  m_hasProcessed = true;
   m_renderRegion = rect;
 }
 
@@ -136,6 +139,26 @@ void CGUIControlGroup::Render()
     focusedControl->DoRender();
   CGUIControl::Render();
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
+}
+
+bool CGUIControlGroup::CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const
+{
+  const auto type = GetControlType();
+  if (type != GUICONTROL_GROUP && type != GUICONTROL_GROUPLIST && type != GUICONTROL_LISTGROUP)
+    return false;
+
+  const bool hidden = ancestorHidden || !IsVisible();
+  if (!layoutTemplate && !hidden && (!HasProcessed() || m_bInvalidated))
+    return false;
+
+  // Still examine hidden subtrees: an unknown child is not certified by its
+  // parent's visibility. Normal hidden video backgrounds remain eligible.
+  for (const auto* control : m_children)
+  {
+    if (!control || !control->CanRetainGuiOnlyControl(layoutTemplate, hidden))
+      return false;
+  }
+  return true;
 }
 
 void CGUIControlGroup::RenderEx()
@@ -499,6 +522,7 @@ void CGUIControlGroup::AddControl(CGUIControl *control, int position /* = -1*/)
   control->SetControlStats(m_controlStats);
   control->SetPushUpdates(m_pushedUpdates);
   AddLookup(control);
+  CGUIListItemLayout::InvalidateRetentionTemplateCache();
   SetInvalid();
 }
 
@@ -542,6 +566,7 @@ bool CGUIControlGroup::RemoveControl(const CGUIControl *control)
       m_children.erase(it);
       RemoveLookup(child);
       child->SetParentControl(nullptr);
+      CGUIListItemLayout::InvalidateRetentionTemplateCache();
       SetInvalid();
       return true;
     }
@@ -560,6 +585,8 @@ void CGUIControlGroup::ClearAll()
     delete control;
   }
   m_focusedControl = 0;
+  if (!m_children.empty())
+    CGUIListItemLayout::InvalidateRetentionTemplateCache();
   m_children.clear();
   ClearLookup();
   SetInvalid();

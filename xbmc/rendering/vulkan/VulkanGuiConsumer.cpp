@@ -248,6 +248,8 @@ VulkanGuiFrameStatus VulkanGuiConsumer::BeginFrame(bool initialMaterialization) 
   m_recordedItems.clear();
   m_pixelProbeCandidates.clear();
   m_pixelProbeSelection.reset();
+  // Capture the entire overlap history or none of it for this frame.
+  m_capturePixelProbe = VulkanGuiPixelProbeEnabled();
   if (m_diagnosticFrameSequence != std::numeric_limits<std::uint64_t>::max())
     ++m_diagnosticFrameSequence;
   const auto result = initialMaterialization ? m_frame.BeginInitialMaterializationFrame()
@@ -500,28 +502,61 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
                                     diffuseResolved.dependencyLease.Clone())
                : m_frame.RecordDraw(request, primaryLease.Clone(), diffuseResolved.lease.Clone());
   };
-  for (const auto& quad : item.quads)
+  const auto record = [&]() {
+    return pendingDependency ? recordWith(resolved.dependencyLease) : recordWith(resolved.lease);
+  };
+  const auto failure = [&](VulkanGuiFrameStatus status) {
+    return finish(VulkanGuiConsumerStatus::FAILED,
+                  status == VulkanGuiFrameStatus::GEOMETRY_CAPACITY_EXHAUSTED
+                      ? "geometry_arena_capacity_exhausted"
+                      : "record_draw_failed",
+                  static_cast<int>(status));
+  };
+  if (item.diagnosticPrimitive == GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS &&
+      !request.hasDiffuse && item.quads.size() > 1)
   {
-    for (size_t i = 0; i < request.vertices.size(); ++i)
+    // A producer font item already shares texture, colour, depth, clip and blend policy.
+    // Keep its triangle order, never combine separate items, and bound the scratch storage.
+    std::array<VulkanGuiVertex, 4 * MAX_GUI_GLYPH_BATCH_QUADS> vertices;
+    for (std::size_t offset = 0; offset < item.quads.size();)
     {
-      request.vertices[i] = {quad.vertices[i].x,        quad.vertices[i].y,
-                             quad.vertices[i].u,        quad.vertices[i].v,
-                             quad.vertices[i].diffuseU, quad.vertices[i].diffuseV};
+      const auto count = std::min(MAX_GUI_GLYPH_BATCH_QUADS, item.quads.size() - offset);
+      for (std::size_t q = 0; q < count; ++q)
+      {
+        const auto& quad = item.quads[offset + q];
+        for (std::size_t i = 0; i < quad.vertices.size(); ++i)
+        {
+          const auto& vertex = quad.vertices[i];
+          vertices[q * 4 + i] = {vertex.x, vertex.y, vertex.u, vertex.v,
+                                 vertex.diffuseU, vertex.diffuseV};
+        }
+      }
+      request.batchVertices = std::span<const VulkanGuiVertex>{vertices.data(), count * 4};
+      const auto status = record();
+      if (status != VulkanGuiFrameStatus::SUCCESS && status != VulkanGuiFrameStatus::NO_WORK)
+        return failure(status);
+      offset += count;
     }
-    const auto drawStatus = pendingDependency ? recordWith(resolved.dependencyLease)
-                                              : recordWith(resolved.lease);
-    // NO_WORK: this quad's clip covers no target pixel, so it legitimately draws nothing.
-    if (drawStatus == VulkanGuiFrameStatus::NO_WORK)
-      continue;
-    if (drawStatus != VulkanGuiFrameStatus::SUCCESS)
-      return finish(VulkanGuiConsumerStatus::FAILED,
-                    drawStatus == VulkanGuiFrameStatus::GEOMETRY_CAPACITY_EXHAUSTED
-                        ? "geometry_arena_capacity_exhausted"
-                        : "record_draw_failed",
-                    static_cast<int>(drawStatus));
+    request.batchVertices = {};
+  }
+  else
+  {
+    for (const auto& quad : item.quads)
+    {
+      for (size_t i = 0; i < request.vertices.size(); ++i)
+      {
+        request.vertices[i] = {quad.vertices[i].x,        quad.vertices[i].y,
+                               quad.vertices[i].u,        quad.vertices[i].v,
+                               quad.vertices[i].diffuseU, quad.vertices[i].diffuseV};
+      }
+      const auto status = record();
+      // A clip covering no target pixel legitimately draws nothing.
+      if (status != VulkanGuiFrameStatus::SUCCESS && status != VulkanGuiFrameStatus::NO_WORK)
+        return failure(status);
+    }
   }
   const auto recorded = finish(VulkanGuiConsumerStatus::RECORDED);
-  if (recorded == VulkanGuiConsumerStatus::RECORDED)
+  if (recorded == VulkanGuiConsumerStatus::RECORDED && m_capturePixelProbe)
   {
     try
     {
@@ -531,7 +566,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
     {
       // Diagnostics must never alter successful draw recording.
     }
-    if (VulkanGuiPixelProbeEnabled() && item.diagnosticWindowId == 12901)
+    if (item.diagnosticWindowId == 12901)
     {
       if (item.quads.empty())
       {
@@ -612,7 +647,8 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
             "sourceUV=({}, {}) "
             "sourceExtent={}x{} targetExtent={}x{} quadCount={} textureExtent={}x{} "
             "imageExtent={}x{} format={} swizzle={} "
-            "guiResourceGeneration={} textureImageGeneration={} scaling={} mipmapped={} "
+            "bindingState={} guiResourceGeneration={} uploadGeneration={} "
+            "textureImageGeneration={} scaling={} mipmapped={} "
             "vertex0=({}, {}, {}, {}) vertex1=({}, {}, {}, {}) "
             "vertex2=({}, {}, {}, {}) vertex3=({}, {}, {}, {}) bounds=({},{}..{}, {}) "
             "hasClip={} descriptorSet={} imageView={} imageLayout={} sampling={} "
@@ -629,16 +665,26 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
             item.texture->GetTextureWidth(), item.texture->GetTextureHeight(),
             item.texture->GetWidth(), item.texture->GetHeight(),
             static_cast<int>(item.texture->GetFormat()),
-            static_cast<int>(item.texture->GetSwizzle()), resolved.lease.GuiResourceGeneration(),
-            resolved.lease.ImageGeneration(), static_cast<int>(item.texture->GetScalingMethod()),
+            static_cast<int>(item.texture->GetSwizzle()),
+            pendingDependency ? "PENDING_DEPENDENCY" : "READY",
+            pendingDependency ? 0 : resolved.lease.GuiResourceGeneration(),
+            pendingDependency ? resolved.dependencyLease.UploadGeneration() : 0,
+            pendingDependency ? resolved.dependencyLease.ImageGeneration()
+                              : resolved.lease.ImageGeneration(),
+            static_cast<int>(item.texture->GetScalingMethod()),
             item.texture->IsMipmapped(), quad.vertices[0].x, quad.vertices[0].y, quad.vertices[0].u,
             quad.vertices[0].v, quad.vertices[1].x, quad.vertices[1].y, quad.vertices[1].u,
             quad.vertices[1].v, quad.vertices[2].x, quad.vertices[2].y, quad.vertices[2].u,
             quad.vertices[2].v, quad.vertices[3].x, quad.vertices[3].y, quad.vertices[3].u,
             quad.vertices[3].v, minX, minY, maxX, maxY, item.hasClip,
-            HandleValue(resolved.lease.DescriptorSet()), HandleValue(resolved.lease.ImageView()),
-            static_cast<int>(resolved.lease.ImageLayout()),
-            static_cast<int>(resolved.lease.SamplingPolicy()));
+            HandleValue(pendingDependency ? resolved.dependencyLease.DescriptorSet()
+                                          : resolved.lease.DescriptorSet()),
+            HandleValue(pendingDependency ? resolved.dependencyLease.ImageView()
+                                          : resolved.lease.ImageView()),
+            static_cast<int>(pendingDependency ? resolved.dependencyLease.ImageLayout()
+                                               : resolved.lease.ImageLayout()),
+            static_cast<int>(pendingDependency ? resolved.dependencyLease.SamplingPolicy()
+                                               : resolved.lease.SamplingPolicy()));
 
         const bool oneQuadTextured =
             item.diagnosticPrimitive == GUITextureDrawDiagnosticPrimitive::TEXTURED_GEOMETRY &&
@@ -690,7 +736,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
           }
           try
           {
-            m_pixelProbeCandidates.push_back({selection, item});
+            m_pixelProbeCandidates.push_back({selection});
           }
           catch (...)
           {

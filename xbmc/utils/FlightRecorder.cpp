@@ -444,6 +444,8 @@ FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value, bool& v
     return FlightRecorderProfile::VIDEO_QUALIFICATION;
   if (equals("AV_STARTUP_QUALIFICATION"))
     return FlightRecorderProfile::AV_STARTUP_QUALIFICATION;
+  if (equals("GUI_CAUSALITY"))
+    return FlightRecorderProfile::GUI_CAUSALITY;
   valid = false;
   return FlightRecorderProfile::FULL;
 }
@@ -472,6 +474,8 @@ const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept
       return "VIDEO_QUALIFICATION";
     case FlightRecorderProfile::AV_STARTUP_QUALIFICATION:
       return "AV_STARTUP_QUALIFICATION";
+    case FlightRecorderProfile::GUI_CAUSALITY:
+      return "GUI_CAUSALITY";
   }
   return "FULL";
 }
@@ -484,10 +488,54 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
   if (profile == FlightRecorderProfile::FULL)
     return true;
 
+  if (component == FlightComponent::WAYLAND_PRESENT &&
+      reason == static_cast<uint16_t>(FlightGenericSdrPresentReason::OWNER_PRESENTATION_RELEASE))
+    return (event == FlightEvent::ADMIT || event == FlightEvent::COMPLETE) &&
+           (profile == FlightRecorderProfile::OWNER_PROGRESS ||
+            profile == FlightRecorderProfile::VULKAN_PRESENTATION ||
+            profile == FlightRecorderProfile::SLOT_ADMISSION ||
+            profile == FlightRecorderProfile::VIDEO_QUALIFICATION);
+
+  if (profile == FlightRecorderProfile::GUI_CAUSALITY)
+  {
+    if (component == FlightComponent::COMPOSITION)
+      return ((reason == 1 || reason == 2) &&
+              (event == FlightEvent::ADMIT || event == FlightEvent::REJECT)) ||
+             (reason == 310 &&
+              (event == FlightEvent::ADMIT || event == FlightEvent::REJECT));
+    if (component == FlightComponent::WAYLAND_PRESENT)
+      return reason == 0 &&
+             (event == FlightEvent::COMPLETE || event == FlightEvent::REJECT);
+    if (component == FlightComponent::GUI_APPLICATION)
+      return reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_CONTROL_DIRTY_TRANSITION) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_CONTROL_PROCESS_CAUSE) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_WINDOW_DIRTY_CONTRIBUTION) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_INVALIDATION_LATCH) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_WINDOW_LIFECYCLE) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_RECONSTRUCTION_DISPOSITION) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_RETENTION_ELIGIBILITY) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_DIRTY_INVALIDATION) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_CONTENT_GENERATION_COMPLETED) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_TARGET_WORK_COMPLETED) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_SCHEDULER_ELIGIBILITY) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_WAKE_ATTRIBUTION) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_OUTPUT_WAIT) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_VIDEO_SELECTION_WAIT) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_DIALOG_AFTER_RENDER_PROPAGATION) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_UNRENDERED_CHECK) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_INACTIVE_DIALOG_PROCESS_SUMMARY) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::OWNER_WAKE_NOTIFICATION) ||
+             reason == static_cast<uint16_t>(FlightGuiPathReason::OWNER_WAIT_BOUNDARY);
+    return false;
+  }
+
   // A dedicated, sparse input-to-WSI causal chain. Do not inherit either broad GUI or
   // ownership families: GUI navigation samples are already bounded per exact watermark.
   if (profile == FlightRecorderProfile::GUI_NAVIGATION)
   {
+    if (component == FlightComponent::VULKAN_SUBMISSION)
+      return (event == FlightEvent::SUBMIT || event == FlightEvent::REJECT) &&
+             reason == static_cast<uint16_t>(FlightVulkanSubmitReason::COMMAND_STAGE_ASSOCIATION);
     if (component == FlightComponent::GUI_APPLICATION)
       return ((event == FlightEvent::SELECT || event == FlightEvent::REJECT) &&
               reason == static_cast<uint16_t>(FlightGuiPathReason::
@@ -891,6 +939,8 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
       return false; // Handled by the bounded video-qualification allowlist above.
     case FlightRecorderProfile::AV_STARTUP_QUALIFICATION:
       return false; // Handled by the AV/video allowlist and audio reason policy above.
+    case FlightRecorderProfile::GUI_CAUSALITY:
+      return false; // Handled by the dedicated GUI/application causality allowlist above.
   }
   return false;
 }
@@ -1445,7 +1495,8 @@ bool FlightGuiNavigationSnapshotTraceEnabled() noexcept
 {
   InitializeFlightRecorder();
   const auto& state = State();
-  return state.enabled && state.profile == FlightRecorderProfile::GUI_NAVIGATION;
+  // FULL is a superset and includes the sparse, watermark-bounded navigation causal chain.
+  return state.enabled && FlightRecorderProfileIncludesGuiNavigation(state.profile);
 }
 
 void RecordFlightEvent(FlightComponent component,

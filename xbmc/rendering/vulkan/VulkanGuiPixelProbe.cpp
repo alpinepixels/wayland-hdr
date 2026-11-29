@@ -146,7 +146,8 @@ VulkanGuiPixelProbeResult VulkanGuiPixelProbe::Read(
     return result;
 
   VulkanCommandRecording recording;
-  if (commands.Begin(recording, identity, target.CommandOrigin()) !=
+  if (commands.Begin(recording, identity, target.CommandOrigin(),
+                     KODI::UTILS::FlightVulkanCommandStage::GUI_PIXEL_PROBE) !=
       VulkanCommandBeginStatus::SUCCESS)
     return result;
   if (!target.RecordLayoutBarrier(recording.commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

@@ -14,6 +14,7 @@
 #include "GUIControlGroup.h"
 #include "GUIControlProfiler.h"
 #include "GUIInfoManager.h"
+#include "GUIProcessingObservation.h"
 #include "GUIWindowManager.h"
 #include "GUITexture.h"
 #include "ServiceBroker.h"
@@ -348,7 +349,10 @@ void CGUIWindow::CenterWindow()
 void CGUIWindow::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
 {
   if (!IsControlDirty() && CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
+  {
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveSkippedTraversal();
     return;
+  }
 
   CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(m_coordsRes, m_needsScaling);
   CServiceBroker::GetWinSystem()->GetGfxContext().AddGUITransform();

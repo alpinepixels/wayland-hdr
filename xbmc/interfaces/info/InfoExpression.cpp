@@ -107,9 +107,9 @@ bool InfoExpression::InfoAssociativeGroup::Evaluate(int contextWindow, const CGU
     result = use_and ^ (*it)->Evaluate(contextWindow, item);
     if (result)
     {
-      /* Move this child to the head of the list so we evaluate faster next time */
-      m_children.push_front(*it);
-      m_children.erase(it);
+      // Move the decisive child to the head without allocating a new list node
+      // or changing the shared ownership of the expression.
+      m_children.splice(m_children.begin(), m_children, it);
     }
   }
   return use_and ^ result;

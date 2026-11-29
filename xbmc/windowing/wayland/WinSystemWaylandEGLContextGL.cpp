@@ -1212,9 +1212,62 @@ void CWinSystemWaylandEGLContextGL::EstablishDefaultFramebufferPresentationState
   glDisable(GL_SCISSOR_TEST);
 }
 
+int CWinSystemWaylandEGLContextGL::GetBufferAge()
+{
+  // The modern producer clears its own FBO in BeginModernGuiComposite.
+  // EGL's default-drawable age cannot qualify the contents of that FBO.
+  if (m_modernGuiRendering && m_boundModernGuiResource)
+    return 0;
+  return CWinSystemWaylandEGLContext::GetBufferAge();
+}
+
+bool CWinSystemWaylandEGLContextGL::CanRetainGuiForVideo() const
+{
+  if (m_modernGuiOutputTeardownRequested.load(std::memory_order_acquire) ||
+      !m_activeModernGuiResource)
+    return false;
+
+  const auto request = GetModernGuiPreparationRequest();
+  const auto participant = GetGuiCompositeParticipantSnapshot();
+  const auto& active = *m_activeModernGuiResource;
+  const auto extent = GetBufferSize();
+  if (!request || !participant || !participant->active ||
+      !participant->activePhysicalResourceAvailable || participant->preparing ||
+      participant->ready || participant->requalifying ||
+      participant->active->resource != active.identity ||
+      !KODI::VIDEO::HasSameGuiCompositePhysicalPreparation(active.request, *request) ||
+      !KODI::VIDEO::HasSameGuiCompositePhysicalPreparation(participant->active->request,
+                                                            *request) ||
+      !active.fbo || !active.fbo->IsValid() || !active.shader ||
+      active.width != extent.Width() || active.height != extent.Height() ||
+      !active.contentValidity || !active.producerCompletion ||
+      !active.contentValidity->validRegion.IsValidFor(extent) ||
+      !active.contentValidity->validRegion.Covers(KODI::VIDEO::GuiRenderRegion::FullExtent(extent)))
+    return false;
+
+  return KODI::VIDEO::QualifyGuiConsumerUse(
+             *active.contentValidity, *active.producerCompletion,
+             KODI::VIDEO::GuiConsumerObservation{active.identity, true}) ==
+         KODI::VIDEO::GuiConsumerReadinessResult::READY;
+}
+
+bool CWinSystemWaylandEGLContextGL::TryBeginRetainedGuiComposite()
+{
+  // Called only on the application/render owner. Recheck at the actual
+  // admission boundary; a failed probe must fall back to ordinary production.
+  if (!CanRetainGuiForVideo())
+    return false;
+  const auto request = GetModernGuiPreparationRequest();
+  if (!request || !BeginModernGuiComposite(*request, false, true))
+    return false;
+  m_guiCompositeRenderDisposition.store(GuiCompositeRenderDisposition::COMPOSITED,
+                                        std::memory_order_release);
+  return true;
+}
+
 bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
     const KODI::VIDEO::GuiCompositePreparationRequest& request,
-    bool guiWillRender)
+    bool guiWillRender, bool retainContent)
 {
   m_boundModernGuiResource.reset();
   SynchronizeModernGuiActivation();
@@ -1249,7 +1302,12 @@ bool CWinSystemWaylandEGLContextGL::BeginModernGuiComposite(
     return false;
   }
 
+  // Only the explicit retained-content admission may keep old producer evidence.
+  if (retainContent && (guiWillRender || !CanRetainGuiForVideo()))
+    return false;
+
   auto& active = *m_activeModernGuiResource;
+  active.retainContentThisPass = retainContent;
   active.guiWillRender = guiWillRender;
   active.semantics.renderExecution = {};
   active.semantics.composition = KODI::VIDEO::GuiCompositionRequirement::REQUIRED;
@@ -1359,21 +1417,29 @@ void CWinSystemWaylandEGLContextGL::EndModernGuiComposite()
       (!m_guiCompositeBackendTestHooks || !m_guiCompositeBackendTestHooks->beginGuiTarget) &&
       m_activeModernGuiResource->fbo)
     m_activeModernGuiResource->fbo->EndRender();
-  if (boundIdentity && *boundIdentity == m_activeModernGuiResource->identity)
-    PublishFullModernGuiValidity();
-  else
-    m_activeModernGuiResource->contentValidity.reset();
-  if (boundIdentity && *boundIdentity == m_activeModernGuiResource->identity &&
-      m_activeModernGuiResource->guiWillRender &&
-      m_activeModernGuiResource->semantics.renderExecution.executed)
+  const bool retained = m_activeModernGuiResource->retainContentThisPass &&
+                        !m_activeModernGuiResource->guiWillRender && !boundIdentity &&
+                        !m_activeModernGuiResource->semantics.renderExecution.executed &&
+                        CanRetainGuiForVideo();
+  if (!retained)
   {
-    m_activeModernGuiResource->producerCompletion =
-        KODI::VIDEO::GuiProducerCompletion{m_activeModernGuiResource->identity, true};
+    if (boundIdentity && *boundIdentity == m_activeModernGuiResource->identity)
+      PublishFullModernGuiValidity();
+    else
+      m_activeModernGuiResource->contentValidity.reset();
+    if (boundIdentity && *boundIdentity == m_activeModernGuiResource->identity &&
+        m_activeModernGuiResource->guiWillRender &&
+        m_activeModernGuiResource->semantics.renderExecution.executed)
+    {
+      m_activeModernGuiResource->producerCompletion =
+          KODI::VIDEO::GuiProducerCompletion{m_activeModernGuiResource->identity, true};
+    }
+    else
+    {
+      m_activeModernGuiResource->producerCompletion.reset();
+    }
   }
-  else
-  {
-    m_activeModernGuiResource->producerCompletion.reset();
-  }
+  m_activeModernGuiResource->retainContentThisPass = false;
   m_boundModernGuiResource.reset();
   if (m_hdrPresentationSurface)
   {

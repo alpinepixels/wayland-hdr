@@ -71,7 +71,7 @@ TEST(GUITextureDrawItem, CarriesSemanticInterval)
 TEST(GUITextureDrawItem, DefaultBackendAdapterPreservesBackendInputs)
 {
   TestGUITexture texture;
-  const auto item = MakeItem();
+  auto item = MakeItem();
   texture.ConsumeDrawItem(item);
 
   EXPECT_EQ(texture.beginCount, 1);

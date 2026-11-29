@@ -1,5 +1,6 @@
 #include "rendering/vulkan/VulkanOutputTargetPool.h"
 #include "rendering/vulkan/VulkanCompletedSdrOutput.h"
+#include "rendering/vulkan/VulkanCompletedPqOutput.h"
 
 #include "VulkanTestFixtureHelpers.h"
 
@@ -433,4 +434,45 @@ TEST_F(VulkanOutputTargetPoolTest, WrongGenerationCannotMutateTarget)
   stale.targetGeneration++;
   EXPECT_EQ(pool->Poll(stale), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
   EXPECT_EQ(pool->State(0), VulkanOutputTargetState::ACQUIRED);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, HeldVideoOutputObservationRejectsReplacement)
+{
+  VulkanCompletedSdrOutput sdr;
+  sdr.videoSourceIdentity = VideoPictureIdentity{1, 2, 3};
+  sdr.view.handle = {9, 0, 1, 2, 3, TEST::Identity()};
+  sdr.completion = Marker();
+  sdr.outputTransformGeneration = 1;
+  const auto held = ObserveHeldVideoOutput(&sdr);
+  ASSERT_TRUE(held);
+  EXPECT_EQ(ObserveHeldVideoOutput(&sdr), held);
+  EXPECT_FALSE(ObserveHeldVideoOutput(static_cast<const VulkanCompletedSdrOutput*>(nullptr)));
+
+  // A different output for the same selected source is not the held output.
+  ++sdr.view.handle.slotGeneration;
+  EXPECT_NE(ObserveHeldVideoOutput(&sdr), held);
+  --sdr.view.handle.slotGeneration;
+  ++sdr.completion.timelineValue;
+  EXPECT_NE(ObserveHeldVideoOutput(&sdr), held);
+  --sdr.completion.timelineValue;
+  ++sdr.outputTransformGeneration;
+  EXPECT_NE(ObserveHeldVideoOutput(&sdr), held);
+  --sdr.outputTransformGeneration;
+  EXPECT_EQ(ObserveHeldVideoOutput(&sdr), held);
+  ++sdr.videoSourceIdentity->timelineGeneration;
+  EXPECT_NE(ObserveHeldVideoOutput(&sdr), held);
+  sdr.videoSourceIdentity.reset();
+  EXPECT_FALSE(ObserveHeldVideoOutput(&sdr));
+
+  // The PQ output uses the same exact storage and execution identity contract.
+  VulkanCompletedPqOutput pq;
+  pq.videoSourceIdentity = held->source;
+  pq.view.handle = held->target;
+  pq.completion = held->completion;
+  pq.outputTransformGeneration = held->outputTransformGeneration;
+  EXPECT_EQ(ObserveHeldVideoOutput(&pq), held);
+  ++pq.view.handle.imageGeneration;
+  EXPECT_NE(ObserveHeldVideoOutput(&pq), held);
+  pq.completion = {};
+  EXPECT_FALSE(ObserveHeldVideoOutput(&pq));
 }

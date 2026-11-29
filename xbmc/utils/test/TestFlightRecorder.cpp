@@ -1,4 +1,5 @@
 #include "utils/FlightRecorder.h"
+#include "utils/RenderEligibilityDiagnostics.h"
 
 #include <array>
 #include <chrono>
@@ -191,6 +192,108 @@ TEST(TestFlightRecorder, FocusedProfilesAreStableAndKeepRejectEvidence)
   EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
                                           FlightComponent::GUI_APPLICATION,
                                           FlightEvent::SPAN_BEGIN, 4));
+}
+
+TEST(TestFlightRecorder, FullAndGuiNavigationProfilesRetainNavigationAndCommandStageEvents)
+{
+  using namespace KODI::UTILS;
+  const auto stageReason = static_cast<uint16_t>(
+      FlightVulkanSubmitReason::COMMAND_STAGE_ASSOCIATION);
+  EXPECT_TRUE(FlightRecorderProfileIncludesGuiNavigation(FlightRecorderProfile::FULL));
+  EXPECT_TRUE(FlightRecorderProfileIncludesGuiNavigation(FlightRecorderProfile::GUI_NAVIGATION));
+  EXPECT_FALSE(FlightRecorderProfileIncludesGuiNavigation(
+      FlightRecorderProfile::VULKAN_PRESENTATION));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
+                                          FlightComponent::GUI_APPLICATION,
+                                          FlightEvent::STATE,
+                                          static_cast<uint16_t>(
+                                              FlightGuiPathReason::GUI_NAVIGATION_MUTATION)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::GUI_NAVIGATION,
+                                          FlightComponent::VULKAN_SUBMISSION,
+                                          FlightEvent::SUBMIT, stageReason));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::GUI_NAVIGATION,
+                                          FlightComponent::VULKAN_SUBMISSION,
+                                          FlightEvent::REJECT, stageReason));
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::OWNER_PROGRESS,
+                                           FlightComponent::VULKAN_SUBMISSION,
+                                           FlightEvent::SUBMIT, stageReason));
+}
+
+TEST(TestFlightRecorder, GuiCausalityProfileKeepsOnlyAssignedInstrumentation)
+{
+  using namespace KODI::UTILS;
+  bool valid{};
+  const auto profile = ParseFlightRecorderProfile("gui_causality", valid);
+  ASSERT_TRUE(valid);
+  EXPECT_EQ(FlightRecorderProfile::GUI_CAUSALITY, profile);
+  EXPECT_STREQ("GUI_CAUSALITY", FlightRecorderProfileName(profile));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::GUI_CONTROL_DIRTY_TRANSITION)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::GUI_RETENTION_ELIGIBILITY)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::OWNER_WAKE_NOTIFICATION)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::GUI_DIRTY_INVALIDATION)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(profile, FlightComponent::COMPOSITION,
+                                          FlightEvent::ADMIT, 310));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::ADMIT,
+      static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_SCHEDULER_ELIGIBILITY)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_WAKE_ATTRIBUTION)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END,
+      static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_OUTPUT_WAIT)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_VIDEO_SELECTION_WAIT)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::GUI_DIALOG_AFTER_RENDER_PROPAGATION)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::GUI_UNRENDERED_CHECK)));
+  EXPECT_TRUE(FlightRecorderProfileAllows(
+      profile, FlightComponent::GUI_APPLICATION, FlightEvent::STATE,
+      static_cast<uint16_t>(FlightGuiPathReason::GUI_INACTIVE_DIALOG_PROCESS_SUMMARY)));
+  EXPECT_FALSE(FlightRecorderProfileAllows(profile, FlightComponent::COMPOSITION,
+                                           FlightEvent::SUBMIT, 0));
+  EXPECT_FALSE(FlightRecorderProfileAllows(profile, FlightComponent::GUI_APPLICATION,
+                                           FlightEvent::SPAN_BEGIN,
+                                           static_cast<uint16_t>(FlightGuiPathReason::GUI_WINDOW_PROCESS)));
+}
+
+TEST(TestFlightRecorder, RetentionProbePreservesShortCircuitPredicateState)
+{
+  using namespace KODI::UTILS;
+  RenderEligibilityProbe probe;
+  EXPECT_FALSE(probe.Check(true, "scheduled", FlightGuiRetentionPredicate::GUI_SCHEDULED) &&
+               probe.Check(false, "unrendered", FlightGuiRetentionPredicate::NO_UNRENDERED_GUI_CHANGES) &&
+               probe.Check(true, "backend", FlightGuiRetentionPredicate::BACKEND_RETAINED_COMPOSITE));
+  EXPECT_EQ(0x201u, probe.EvaluatedMask());
+  EXPECT_EQ(0x1u, probe.PassedMask());
+  EXPECT_EQ(static_cast<uint8_t>(FlightGuiRetentionPredicate::NO_UNRENDERED_GUI_CHANGES),
+            probe.FirstFailedPredicate());
+}
+
+TEST(TestFlightRecorder, ProducerWaitProbeDistinguishesRuntimeAndSchedulerChecks)
+{
+  using namespace KODI::UTILS;
+  RenderEligibilityProbe probe;
+  EXPECT_TRUE(probe.Check(true, "runtime-qualified",
+                          FlightProducerWaitPredicate::QUALIFIED_RUNTIME_MATCH));
+  EXPECT_FALSE(probe.Check(false, "scheduler-refused",
+                           FlightProducerWaitPredicate::SCHEDULER_PERMITS_WAIT));
+  EXPECT_EQ((uint64_t{1} << 8) | (uint64_t{1} << 9), probe.EvaluatedMask());
+  EXPECT_EQ(uint64_t{1} << 8, probe.PassedMask());
+  EXPECT_EQ(static_cast<uint8_t>(FlightProducerWaitPredicate::SCHEDULER_PERMITS_WAIT),
+            probe.FirstFailedPredicate());
 }
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -1677,4 +1780,25 @@ TEST(TestFlightRecorder, ComparisonRetainsOnlyEmittedRuntimeOwnershipSnapshots)
                                            FlightComponent::RUNTIME, FlightEvent::STATE, 257));
   EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::RENDERER_COMPARISON,
                                            FlightComponent::RUNTIME, FlightEvent::STATE, 263));
+}
+
+TEST(TestFlightRecorder, IndependentOwnerReleaseTraceHasBoundedProfileAdmission)
+{
+  using namespace KODI::UTILS;
+  const auto reason = static_cast<uint16_t>(FlightGenericSdrPresentReason::OWNER_PRESENTATION_RELEASE);
+  for (const auto profile : {FlightRecorderProfile::OWNER_PROGRESS,
+                             FlightRecorderProfile::VULKAN_PRESENTATION,
+                             FlightRecorderProfile::SLOT_ADMISSION,
+                             FlightRecorderProfile::VIDEO_QUALIFICATION})
+  {
+    EXPECT_TRUE(FlightRecorderProfileAllows(profile, FlightComponent::WAYLAND_PRESENT,
+                                           FlightEvent::ADMIT, reason));
+    EXPECT_TRUE(FlightRecorderProfileAllows(profile, FlightComponent::WAYLAND_PRESENT,
+                                           FlightEvent::COMPLETE, reason));
+    EXPECT_FALSE(FlightRecorderProfileAllows(profile, FlightComponent::WAYLAND_PRESENT,
+                                            FlightEvent::STATE, reason));
+  }
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::GUI_NAVIGATION,
+                                          FlightComponent::WAYLAND_PRESENT,
+                                          FlightEvent::ADMIT, reason));
 }

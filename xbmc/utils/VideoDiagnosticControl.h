@@ -150,6 +150,49 @@ public:
     return true;
   }
 
+  // Literal format strings have a fixed policy. Resolve their prefix classification
+  // during compilation, while retaining the runtime configuration and severity gates.
+  struct FormatPolicy
+  {
+    bool alwaysVisible;
+    std::optional<VideoDiagnosticCategory> category;
+  };
+
+  static constexpr FormatPolicy ClassifyFormat(std::string_view format)
+  {
+    return {IsAlwaysMessage(format), CategoryForMessage(format)};
+  }
+
+  static bool ShouldLog(const VideoDiagnosticParseResult& configuration,
+                        int level,
+                        FormatPolicy policy)
+  {
+    return policy.alwaysVisible || !policy.category ||
+           ShouldLogCategory(configuration, *policy.category, level);
+  }
+
+  static bool ShouldLogFormat(int level, FormatPolicy policy)
+  {
+    return ShouldLog(Configuration(), level, policy);
+  }
+
+  static int EffectiveLevel(const VideoDiagnosticParseResult& configuration,
+                            int level,
+                            FormatPolicy policy)
+  {
+    return level == LOGDEBUG && policy.category &&
+                   *policy.category != VideoDiagnosticCategory::ALWAYS &&
+                   *policy.category != VideoDiagnosticCategory::SPECIAL_PROBE &&
+                   configuration.IsEnabled(*policy.category)
+               ? LOGINFO
+               : level;
+  }
+
+  static int EffectiveLevel(int level, FormatPolicy policy)
+  {
+    return EffectiveLevel(Configuration(), level, policy);
+  }
+
   static bool ShouldLogFormat(int level, std::string_view format)
   {
     return ShouldLog(level, format);
@@ -230,17 +273,17 @@ private:
     return true;
   }
 
-  static bool StartsWith(std::string_view value, std::string_view prefix) noexcept
+  static constexpr bool StartsWith(std::string_view value, std::string_view prefix) noexcept
   {
     return value.size() >= prefix.size() && value.substr(0, prefix.size()) == prefix;
   }
 
-  static bool Contains(std::string_view value, std::string_view part) noexcept
+  static constexpr bool Contains(std::string_view value, std::string_view part) noexcept
   {
     return value.find(part) != std::string_view::npos;
   }
 
-  static bool IsAlwaysMessage(std::string_view message) noexcept
+  static constexpr bool IsAlwaysMessage(std::string_view message) noexcept
   {
     return StartsWith(message, "VIDEO-LIFETIME-AUTHORITY") ||
            StartsWith(message, "VIDEOTIMELINE") || StartsWith(message, "DECODERGEN") ||
@@ -258,7 +301,7 @@ private:
            StartsWith(message, "VULKAN-VIDEO-ATTACH state=ACTIVE activation=TRANSACTION_REARM ");
   }
 
-  static std::optional<VideoDiagnosticCategory> CategoryForMessage(std::string_view message)
+  static constexpr std::optional<VideoDiagnosticCategory> CategoryForMessage(std::string_view message)
   {
     if (StartsWith(message, "PQ_READY_OUTPUT"))
       return VideoDiagnosticCategory::OUTPUT;
@@ -367,8 +410,10 @@ private:
 #define KODI_VIDEO_DIAGNOSTIC_LOG_IMPL(level, format, ...) \
   do \
   { \
-    if (::KODI::UTILS::VideoDiagnosticControl::ShouldLogFormat((level), (format))) \
-      CLog::Log(::KODI::UTILS::VideoDiagnosticControl::EffectiveLevel((level), (format)), \
+    constexpr auto kodiDiagnosticFormatPolicy = \
+        ::KODI::UTILS::VideoDiagnosticControl::ClassifyFormat((format)); \
+    if (::KODI::UTILS::VideoDiagnosticControl::ShouldLogFormat((level), kodiDiagnosticFormatPolicy)) \
+      CLog::Log(::KODI::UTILS::VideoDiagnosticControl::EffectiveLevel((level), kodiDiagnosticFormatPolicy), \
                 (format)__VA_OPT__(, ) __VA_ARGS__); \
   } while (false)
 #define KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(category, level, format, ...) \
@@ -381,7 +426,9 @@ private:
 #define KODI_VIDEO_DIAGNOSTIC_LOGF(level, format, ...) \
   do \
   { \
-    if (::KODI::UTILS::VideoDiagnosticControl::ShouldLog((level), format)) \
-      CLog::LogF(::KODI::UTILS::VideoDiagnosticControl::EffectiveLevel((level), (format)), \
+    constexpr auto kodiDiagnosticFormatPolicy = \
+        ::KODI::UTILS::VideoDiagnosticControl::ClassifyFormat((format)); \
+    if (::KODI::UTILS::VideoDiagnosticControl::ShouldLogFormat((level), kodiDiagnosticFormatPolicy)) \
+      CLog::LogF(::KODI::UTILS::VideoDiagnosticControl::EffectiveLevel((level), kodiDiagnosticFormatPolicy), \
                  format __VA_OPT__(, ) __VA_ARGS__); \
   } while (false)

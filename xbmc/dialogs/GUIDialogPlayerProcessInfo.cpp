@@ -14,8 +14,9 @@
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
-#include "guilib/GUIMessage.h"
 #include "guilib/GUIComponent.h"
+#include "guilib/GUIMessage.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
 #include "input/actions/Action.h"
@@ -511,6 +512,18 @@ CGUIDialogPlayerProcessInfo::CGUIDialogPlayerProcessInfo(void)
 
 CGUIDialogPlayerProcessInfo::~CGUIDialogPlayerProcessInfo(void) = default;
 
+void CGUIDialogPlayerProcessInfo::Open_Internal(bool /*bProcessRenderLoop*/,
+                                                const std::string& param)
+{
+  // The information dialog has no synchronous result. Keep modal input routing,
+  // but let the ordinary application owner service playback and GUI deadlines.
+  // A nested modal render loop cannot qualify the ordinary owner observation.
+  CGUIDialog::Open_Internal(false, param);
+  // Preserve the blocking open path's failed-skin cleanup.
+  if (IsDialogRunning() && !m_windowLoaded)
+    Close(true);
+}
+
 void CGUIDialogPlayerProcessInfo::OnInitWindow()
 {
   ResetPresentationBindingFingerprints();
@@ -537,11 +550,43 @@ void CGUIDialogPlayerProcessInfo::OnDeinitWindow(int nextWindowID)
 
 void CGUIDialogPlayerProcessInfo::ResetPresentationBindingFingerprints()
 {
+  m_nextPresentationRefresh.reset();
+  m_lastPresentationFocus.reset();
   m_videoSourceFingerprint.reset();
   m_videoOutputFingerprint.reset();
   m_videoTechnicalFingerprint.reset();
   m_audioSourceFingerprint.reset();
   m_audioOutputFingerprint.reset();
+}
+
+bool CGUIDialogPlayerProcessInfo::ShouldRefreshPresentationRows(
+    const KODI::VIDEO::VideoPresentationInfo& presentation,
+    int focusedControl,
+    std::chrono::steady_clock::time_point now,
+    bool felCaptureActive)
+{
+  // This is the cadence of descriptive rows, not the GUI traversal or player.
+  // A frame sequence change alone is not a new presentation authority.
+  const auto& previous = m_videoRefresh.snapshot.Presentation();
+  const bool authorityChanged =
+      previous.IsCurrent() != presentation.IsCurrent() ||
+      (presentation.IsCurrent() &&
+       (previous.identity.epoch != presentation.identity.epoch ||
+        previous.identity.timelineGeneration != presentation.identity.timelineGeneration ||
+        previous.rendererCapabilities.rendererExecutionGeneration !=
+            presentation.rendererCapabilities.rendererExecutionGeneration ||
+        previous.decoderRoute != presentation.decoderRoute ||
+        previous.colorPolicy.rendererGeneration != presentation.colorPolicy.rendererGeneration ||
+        previous.colorPolicy.displayGeneration != presentation.colorPolicy.displayGeneration ||
+        previous.colorPolicy.settingsGeneration != presentation.colorPolicy.settingsGeneration ||
+        previous.targetUse != presentation.targetUse));
+  if (!felCaptureActive && !authorityChanged && m_lastPresentationFocus == focusedControl &&
+      m_nextPresentationRefresh && now < *m_nextPresentationRefresh)
+    return false;
+
+  m_lastPresentationFocus = focusedControl;
+  m_nextPresentationRefresh = now + std::chrono::milliseconds(100);
+  return true;
 }
 
 void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
@@ -578,6 +623,24 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
     m_felCaptureSnapshot = capture.GetSnapshot(m_felCaptureRequestId);
   }
 
+  // Always observe the exact video snapshot and service the FEL request above.
+  // Only the ordinary descriptive row construction is rate limited. Focus,
+  // lifecycle changes and FEL evidence bypass the limit; base GUI processing
+  // still runs on every pass, including animation and closing invalidation.
+  const int focusedControl = GetFocusedControlID();
+  const bool felCaptureActive = felSource || m_felCaptureRequestId != 0;
+  const bool refreshRows = ShouldRefreshPresentationRows(
+      presentation, focusedControl, std::chrono::steady_clock::now(), felCaptureActive);
+  if (felCaptureActive)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
+  else if (m_nextPresentationRefresh)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*m_nextPresentationRefresh);
+  if (!refreshRows)
+  {
+    CGUIDialog::DoProcess(currentTime, dirtyregions);
+    return;
+  }
+
   RefreshVideoState(presentation);
   if (felSource)
   {
@@ -600,7 +663,7 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
 
   m_gpuTelemetryRows.clear();
   m_gpuTelemetryAuthorityGeneration = 0;
-  if (GetFocusedControlID() == CONTROL_VIDEO_TECHNICAL)
+  if (focusedControl == CONTROL_VIDEO_TECHNICAL)
   {
     using namespace KODI::UTILS;
     GpuTelemetrySamplingService::GetInstance().TouchDemand(GpuTelemetryDemandSource::MORE);
@@ -633,35 +696,49 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
     }
   }
 
-  BindVideoSource();
-  BindVideoOutput();
-  BindVideoTechnical();
-  BindAudioSource();
-  BindAudioOutput();
+  // Opening already invalidates the dialog. Subsequent passes
+  // only require explicit invalidation when a binding changes.
+  if (BindPresentationRows())
+    SetInvalid();
 
-  SetInvalid();
   CGUIDialog::DoProcess(currentTime, dirtyregions);
 }
 
-void CGUIDialogPlayerProcessInfo::BindVideoSource()
+bool CGUIDialogPlayerProcessInfo::BindPresentationRows()
+{
+  // Evaluate every binding before combining the results.
+  const bool videoSourceChanged = BindVideoSource();
+  const bool videoOutputChanged = BindVideoOutput();
+  const bool videoTechnicalChanged = BindVideoTechnical();
+  const bool audioSourceChanged = BindAudioSource();
+  const bool audioOutputChanged = BindAudioOutput();
+
+  return videoSourceChanged || videoOutputChanged ||
+         videoTechnicalChanged || audioSourceChanged ||
+         audioOutputChanged;
+}
+
+bool CGUIDialogPlayerProcessInfo::BindVideoSource()
 {
   const auto fingerprint = FingerprintRows(m_videoRefresh.viewModel.normalSource);
   if (m_videoSourceFingerprint && *m_videoSourceFingerprint == fingerprint)
-    return;
+    return false;
   BindRows(*this, CONTROL_VIDEO_SOURCE, *m_videoSourceItems, m_videoRefresh.viewModel.normalSource);
   m_videoSourceFingerprint = fingerprint;
+  return true;
 }
 
-void CGUIDialogPlayerProcessInfo::BindVideoOutput()
+bool CGUIDialogPlayerProcessInfo::BindVideoOutput()
 {
   const auto fingerprint = FingerprintRows(m_videoRefresh.viewModel.normalOutput);
   if (m_videoOutputFingerprint && *m_videoOutputFingerprint == fingerprint)
-    return;
+    return false;
   BindRows(*this, CONTROL_VIDEO_OUTPUT, *m_videoOutputItems, m_videoRefresh.viewModel.normalOutput);
   m_videoOutputFingerprint = fingerprint;
+  return true;
 }
 
-void CGUIDialogPlayerProcessInfo::BindVideoTechnical()
+bool CGUIDialogPlayerProcessInfo::BindVideoTechnical()
 {
   auto fingerprint = FingerprintTechnical(m_videoRefresh.viewModel.technical);
   fingerprint = AddFingerprint(fingerprint, m_gpuTelemetryAuthorityGeneration);
@@ -671,7 +748,7 @@ void CGUIDialogPlayerProcessInfo::BindVideoTechnical()
     fingerprint = AddFingerprint(fingerprint, value);
   }
   if (m_videoTechnicalFingerprint && *m_videoTechnicalFingerprint == fingerprint)
-    return;
+    return false;
 
   CGUIMessage reset(GUI_MSG_LABEL_RESET, GetID(), CONTROL_VIDEO_TECHNICAL);
   OnMessage(reset);
@@ -710,32 +787,35 @@ void CGUIDialogPlayerProcessInfo::BindVideoTechnical()
                    m_videoTechnicalItems.get());
   OnMessage(bind);
   m_videoTechnicalFingerprint = fingerprint;
+  return true;
 }
 
-void CGUIDialogPlayerProcessInfo::BindAudioSource()
+bool CGUIDialogPlayerProcessInfo::BindAudioSource()
 {
   const auto fingerprint = FingerprintRows(m_audioRefresh.viewModel.normalSource);
   const bool fingerprintChanged =
       !m_audioSourceFingerprint || *m_audioSourceFingerprint != fingerprint;
 
   if (!fingerprintChanged)
-    return;
+    return false;
 
   BindRows(*this, CONTROL_AUDIO_SOURCE, *m_audioSourceItems, m_audioRefresh.viewModel.normalSource);
   m_audioSourceFingerprint = fingerprint;
+  return true;
 }
 
-void CGUIDialogPlayerProcessInfo::BindAudioOutput()
+bool CGUIDialogPlayerProcessInfo::BindAudioOutput()
 {
   const auto fingerprint = FingerprintRows(m_audioRefresh.viewModel.normalOutput);
   const bool fingerprintChanged =
       !m_audioOutputFingerprint || *m_audioOutputFingerprint != fingerprint;
 
   if (!fingerprintChanged)
-    return;
+    return false;
 
   BindRows(*this, CONTROL_AUDIO_OUTPUT, *m_audioOutputItems, m_audioRefresh.viewModel.normalOutput);
   m_audioOutputFingerprint = fingerprint;
+  return true;
 }
 
 void CGUIDialogPlayerProcessInfo::RefreshVideoState(KODI::VIDEO::VideoPresentationInfo presentation)

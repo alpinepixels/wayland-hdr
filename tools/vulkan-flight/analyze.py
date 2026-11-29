@@ -144,6 +144,9 @@ GUI_PATH_REASONS = {
     37: "INPUT_MANAGER_KEY_EVENT_STAGE",
     38: "INPUT_MANAGER_KEY_HANDLER_REGISTRATION", 39: "OWNER_WAIT_BOUNDARY",
     40: "OWNER_WAKE_NOTIFICATION", 41: "APPLICATION_PROCESS_OPERATION",
+    77: "GUI_DIALOG_AFTER_RENDER_PROPAGATION", 78: "GUI_UNRENDERED_CHECK",
+    79: "GUI_INACTIVE_DIALOG_PROCESS_SUMMARY",
+    80: "APPLICATION_VIDEO_SELECTION_WAIT",
 }
 APPLICATION_PROCESS_OPERATIONS = {
     1: "WINDOW_MANAGER_THREAD_MESSAGES", 2: "MESSENGER_WINDOW_MESSAGES",
@@ -185,6 +188,7 @@ VULKAN_SUBMIT_REASONS = {
     7: "SOURCE_BINDING", 8: "GPU_TIMESTAMPS", 9: "GPU_TIMESTAMP_CAPABILITY",
     10: "COMMAND_MARKER_BINDING", 11: "COMPLETION_FIRST_POLL",
     12: "COMPLETION_FIRST_PENDING", 13: "COMPLETION_POLL_SUMMARY",
+    14: "COMMAND_STAGE_ASSOCIATION",
 }
 EVENTS = {1: "admit", 2: "select", 3: "submit", 4: "complete", 5: "reject",
           6: "defer", 7: "supersede", 8: "revoke", 9: "transfer", 10: "retire",
@@ -490,7 +494,7 @@ def read_trace(path):
                        3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
                        5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
                        7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
-                       9: "AV_STARTUP_QUALIFICATION"}.get(profile_code, "UNKNOWN")
+                       9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         elif version == 4:
             (magic, version, record_bytes, capacity, session, selected, overwritten,
@@ -501,7 +505,7 @@ def read_trace(path):
                        3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
                        5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
                        7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
-                       9: "AV_STARTUP_QUALIFICATION"}.get(profile_code, "UNKNOWN")
+                       9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         events = []
         for slot in range(capacity):
@@ -955,8 +959,378 @@ def _percentiles(values):
             "p99": percentile(.99), "max": values[-1]}
 
 
+def build_exact_command_associations(events):
+    """Return independently qualified command associations; never join by time/owner alone.
+
+    C2A uses direct command-instance fields. Supplemental composition associations
+    join a composition completion token to its exact command marker; texture uploads
+    require a positive pending-binding admission carrying the command instance.
+    """
+    records = defaultdict(list)
+    comp_tokens = defaultdict(list)
+    marker_tokens = defaultdict(list)
+    texture_positive = defaultdict(list)
+    texture_lifecycle = defaultdict(list)
+
+    def add(command, stage, evidence, identity, status=None):
+        if command in (None, 0, ""):
+            return
+        records[(int(command), stage)].append((evidence, tuple(identity), status))
+
+    for e in events:
+        c, v, r, result, f = e['component'], e['event'], e['reason'], e['result'], e['facts']
+        if c == 21 and v == 3 and r == 27 and result == 1 and len(f) >= 10:
+            # GUI_APPLICATION / GUI_TARGET_WORK_SUBMITTED: facts[9] is recording ID.
+            add(f[9], 'GUI_TARGET_COMMAND', 'GUI_TARGET_WORK_SUBMITTED',
+                (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]))
+        if c == 24 and v == 3 and r == 11 and result == 1 and len(f) >= 12:
+            # SDR_OUTPUT_LIFECYCLE: facts[2] is the exact recording ID.
+            add(f[2], 'SDR_OUTPUT_COMMAND', 'SDR_OUTPUT_SUBMITTED',
+                (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]))
+        if c == 13 and v == 12 and r == 3 and len(f) >= 12:
+            # Existing FP16 qualified composition association.
+            add(f[6], 'FP16_COMPOSITION_COMMAND', 'FP16_COMPOSITION_SUBMITTED',
+                (f[0], f[1], f[2], f[3], f[4], f[6], f[7], f[8], f[9], f[10], f[11]))
+        if c == 13 and v == 3 and r in (1, 2, 3) and result == 0 and len(f) >= 11:
+            # Composition submit key uses owner/runtime/context/exact timeline value.
+            key = (f[7], f[8], f[9], f[10])
+            comp_tokens[key].append(e)
+        if c == 17 and v == 9 and r == 10 and result == 0 and len(f) >= 11:
+            # COMMAND_MARKER_BINDING: owner/runtime/context/value and exact command.
+            key = (f[9], f[10], f[8], f[4])
+            marker_tokens[key].append(e)
+        if c == 9 and v == 12 and r == 263 and result == 1 and len(f) >= 6:
+            texture_positive[f[5]].append(e)
+        if c == 9 and v == 12 and r == 262 and len(f) >= 12:
+            texture_lifecycle[f[11]].append(e)
+
+    token_status = {}
+    for key in set(comp_tokens) | set(marker_tokens):
+        comps, markers = comp_tokens.get(key, []), marker_tokens.get(key, [])
+        if len(comps) != 1 or len(markers) != 1:
+            join_status = 'AMBIGUOUS' if comps and markers else 'MISSING_EVIDENCE'
+            token_status[key] = join_status
+            for marker_event in markers:
+                mf = marker_event['facts']
+                add(mf[2], 'VULKAN_COMPOSITION_COMMAND', 'AMBIGUOUS_COMPOSITION_TOKEN_JOIN',
+                    key + (marker_event['seq'], mf[2]), join_status)
+            continue
+        ce, me = comps[0], markers[0]
+        # The values in this key are the shared exact runtime/context/token identity.
+        # Also require the marker's source command and queue token to be nonzero.
+        mf = me['facts']
+        if not mf[2] or not mf[4] or not mf[1]:
+            token_status[key] = 'MISSING_EVIDENCE'
+            continue
+        add(mf[2], 'VULKAN_COMPOSITION_COMMAND', 'COMPOSITION_TOKEN_TO_COMMAND_MARKER',
+            key + (mf[1], mf[2], mf[3], mf[4], mf[5], mf[6], mf[7], mf[8]))
+        token_status[key] = 'EXACT'
+
+    for command, positives in texture_positive.items():
+        if len(positives) != 1:
+            # Repeated/conflicting positive admissions are not evidence of one instance.
+            for positive in positives:
+                add(command, 'GUI_TEXTURE_UPLOAD_COMMAND', 'AMBIGUOUS_BINDING_ADMISSION',
+                    (positive['seq'], command), 'AMBIGUOUS')
+            continue
+        positive = positives[0]
+        # A matching lifecycle row corroborates identity but is optional in older captures.
+        corroborating = [e for e in texture_lifecycle.get(command, [])
+                         if len(e['facts']) >= 12 and e['facts'][11] == command]
+        f = positive['facts']
+        if len(f) >= 11:
+            add(command, 'GUI_TEXTURE_UPLOAD_COMMAND', 'POSITIVE_BINDING_ADMISSION',
+                (f[0], f[1], f[2], f[3], f[4], command, f[6], f[7], f[8], f[9], f[10],
+                 bool(corroborating)))
+
+    result = {}
+    for (command, stage), items in records.items():
+        identities = {identity for _, identity, _ in items}
+        evidence = sorted({item[0] for item in items})
+        forced_status = {status for _, _, status in items if status}
+        if 'AMBIGUOUS' in forced_status or len(identities) != 1:
+            status = 'AMBIGUOUS'
+        elif 'MISSING_EVIDENCE' in forced_status:
+            status = 'MISSING_EVIDENCE'
+        else:
+            status = 'EXACT'
+        result.setdefault(command, []).append({
+            'stage': stage, 'status': status,
+            'evidence': '|'.join(evidence),
+            'identity': next(iter(identities)) if len(identities) == 1 else (),
+            'association_count': len(items),
+        })
+    return result
+
+
+VULKAN_COMMAND_STAGE_NAMES = {
+    1: 'COMPOSITION',
+    2: 'GUI_FRAME_TARGET',
+    3: 'GUI_OFFSCREEN_DRAW',
+    4: 'GUI_TEXTURE_UPLOAD',
+    5: 'GUI_PIXEL_PROBE',
+    6: 'SDR_OUTPUT',
+    7: 'PQ_OUTPUT',
+    8: 'NATIVE_PRESENTATION',
+    9: 'OFFSCREEN_TARGET',
+    10: 'OFFSCREEN_DRAW',
+}
+
+
+def build_typed_command_stage_rows(events, gpu_timestamp_rows):
+    """Join central command-stage events to exact command instances and timing rows.
+
+    Only successful COMMAND_STAGE_ASSOCIATION submissions qualify. Rejected submissions,
+    unclassified stages, conflicts, and commands with missing event evidence stay explicit.
+    """
+    evidence = defaultdict(list)
+    for event in events:
+        if event['component'] != 17 or event['reason'] != 14 or len(event['facts']) < 12:
+            continue
+        facts = event['facts']
+        command = int(facts[0])
+        if not command:
+            continue
+        stage_id = int(facts[1])
+        stage_name = VULKAN_COMMAND_STAGE_NAMES.get(stage_id, 'UNCLASSIFIED')
+        identity = tuple(facts[:10]) + (int(facts[10]), int(facts[11]))
+        if event['event'] == 3 and event['result'] == 0:
+            disposition = 'SUBMITTED'
+        elif event['event'] == 5:
+            disposition = 'REJECTED'
+        else:
+            disposition = 'INVALID_ASSOCIATION_EVENT'
+        evidence[command].append({
+            'seq': event['seq'], 'mono_ns': event['mono_ns'], 'stage_id': stage_id,
+            'stage': stage_name, 'disposition': disposition, 'identity': identity,
+            'owner_identity': facts[2], 'runtime_generation': facts[3],
+            'execution_context_generation': facts[4], 'queue_sequence': facts[5],
+            'slot': facts[6], 'queue_family': facts[7], 'queue_index': facts[8],
+            'queue_handle': facts[9], 'completion_value': facts[10],
+            'marker_sequence': facts[11],
+        })
+
+    gpu_by_command = {int(row['command_instance']): row for row in gpu_timestamp_rows}
+    result = []
+    for command in sorted(set(evidence) | set(gpu_by_command)):
+        records = evidence.get(command, [])
+        gpu = gpu_by_command.get(command, {})
+        identities = {record['identity'] for record in records}
+        submitted = [record for record in records if record['disposition'] == 'SUBMITTED']
+        rejected = [record for record in records if record['disposition'] == 'REJECTED']
+        if len(records) > 1 and (len(identities) != 1 or len(submitted) > 1 or rejected):
+            status = 'AMBIGUOUS'
+            chosen = records[0]
+        elif rejected and not submitted:
+            status, chosen = 'REJECTED', records[0]
+        elif submitted:
+            chosen = submitted[0]
+            status = 'UNCLASSIFIED' if chosen['stage_id'] == 0 or chosen['stage'] == 'UNCLASSIFIED' else 'EXACT'
+        elif records:
+            status, chosen = 'INVALID_ASSOCIATION_EVENT', records[0]
+        else:
+            status, chosen = 'MISSING_EVIDENCE', {}
+        result.append({
+            'command_instance': command,
+            'stage': chosen.get('stage', ''), 'stage_id': chosen.get('stage_id', ''),
+            'association_status': status, 'association_seq': chosen.get('seq', ''),
+            'submit_mono_ns': chosen.get('mono_ns', gpu.get('host_submit_observation_ns', '')),
+            'owner_identity': chosen.get('owner_identity', ''),
+            'runtime_generation': chosen.get('runtime_generation', ''),
+            'execution_context_generation': chosen.get('execution_context_generation',
+                                                        gpu.get('context_generation', '')),
+            'queue_sequence': chosen.get('queue_sequence', gpu.get('queue_sequence', '')),
+            'slot': chosen.get('slot', gpu.get('command_slot', '')),
+            'queue_handle': chosen.get('queue_handle', gpu.get('queue_handle', '')),
+            'queue_family': chosen.get('queue_family', gpu.get('queue_family', '')),
+            'queue_index': chosen.get('queue_index', gpu.get('queue_index', '')),
+            'completion_value': chosen.get('completion_value', gpu.get('completion_value', '')),
+            'marker_sequence': chosen.get('marker_sequence', ''),
+            'gpu_timing_status': gpu.get('gpu_timing_status', 'NO_GPU_TIMESTAMP_ROW'),
+            'gpu_command_duration_ns': gpu.get('gpu_command_duration_ns', ''),
+        })
+    return result
+
+
+def build_typed_stage_coverage(stage_rows):
+    coverage = []
+    for stage_id, stage in sorted(VULKAN_COMMAND_STAGE_NAMES.items()):
+        rows = [row for row in stage_rows if row['stage'] == stage]
+        exact = [row for row in rows if row['association_status'] == 'EXACT']
+        matched = [row for row in exact if row['gpu_timing_status'] != 'NO_GPU_TIMESTAMP_ROW']
+        coverage.append({
+            'stage_id': stage_id, 'stage': stage,
+            'exact_submissions': len(exact),
+            'ambiguous_commands': sum(row['association_status'] == 'AMBIGUOUS' for row in rows),
+            'rejected_submissions': sum(row['association_status'] == 'REJECTED' for row in rows),
+            'missing_evidence_commands': sum(row['association_status'] == 'MISSING_EVIDENCE'
+                                             for row in rows),
+            'gpu_timestamp_rows': len(matched),
+            'valid_gpu_local_intervals': sum(row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID'
+                                             for row in matched),
+            'submissions_without_gpu_timestamp': sum(row['gpu_timing_status'] ==
+                                                    'NO_GPU_TIMESTAMP_ROW' for row in exact),
+        })
+    coverage.append({
+        'stage_id': 0, 'stage': 'UNCLASSIFIED',
+        'exact_submissions': sum(row['association_status'] == 'UNCLASSIFIED' for row in stage_rows),
+        'ambiguous_commands': sum(row['association_status'] == 'AMBIGUOUS' and
+                                  row['stage_id'] == 0 for row in stage_rows),
+        'rejected_submissions': sum(row['association_status'] == 'REJECTED' and
+                                    row['stage_id'] == 0 for row in stage_rows),
+        'missing_evidence_commands': sum(row['association_status'] == 'MISSING_EVIDENCE' and
+                                         row['stage_id'] == 0 for row in stage_rows),
+        'gpu_timestamp_rows': sum(row['association_status'] == 'UNCLASSIFIED' and
+                                  row['gpu_timing_status'] != 'NO_GPU_TIMESTAMP_ROW'
+                                  for row in stage_rows),
+        'valid_gpu_local_intervals': sum(row['association_status'] == 'UNCLASSIFIED' and
+                                         row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID'
+                                         for row in stage_rows),
+        'submissions_without_gpu_timestamp': 0,
+    })
+    missing_stage = [row for row in stage_rows
+                     if row['association_status'] == 'MISSING_EVIDENCE' and row['stage_id'] == '']
+    coverage.append({
+        'stage_id': -1, 'stage': 'NO_STAGE_EVIDENCE',
+        'exact_submissions': 0, 'ambiguous_commands': 0, 'rejected_submissions': 0,
+        'missing_evidence_commands': len(missing_stage), 'gpu_timestamp_rows': 0,
+        'valid_gpu_local_intervals': 0, 'submissions_without_gpu_timestamp': 0,
+    })
+    return coverage
+
+
+def build_typed_stage_timing_summary(stage_rows, playback_segments):
+    groups = defaultdict(list)
+    for row in stage_rows:
+        if row['association_status'] != 'EXACT' or row['gpu_timing_status'] != 'GPU_LOCAL_INTERVAL_VALID':
+            continue
+        at = row['submit_mono_ns']
+        phases = []
+        if at not in ('', None):
+            phases = [segment['state'].upper() for segment in playback_segments
+                      if segment.get('start_mono_ns') not in ('', None) and
+                      segment.get('end_mono_ns') not in ('', None) and
+                      int(segment['start_mono_ns']) <= int(at) < int(segment['end_mono_ns'])]
+        phase = phases[0] if len(phases) == 1 else (
+            'AMBIGUOUS_SUBMIT_PHASE' if len(phases) > 1 else 'UNKNOWN_SUBMIT_PHASE')
+        groups[(row['stage'], phase)].append(float(row['gpu_command_duration_ns']))
+    summary = []
+    for (stage, phase), durations in sorted(groups.items()):
+        p = _percentiles(durations)
+        summary.append({
+            'stage': stage, 'submit_phase': phase, 'command_count': len(durations),
+            'aggregate_command_duration_ns_may_overlap': sum(durations),
+            'median_ns': p['p50'], 'p95_ns': p['p95'], 'p99_ns': p['p99'],
+            'maximum_ns': p['max'],
+            'scope': 'GPU_LOCAL_WHOLE_COMMAND; PHASE_IS_HOST_SUBMIT_STATE; SUM_IS_NOT_UTILIZATION',
+        })
+    return summary
+
+
+def build_gpu_execution_overlap(rows):
+    """Adjacent same-queue overlap, only in a common, wrap-disambiguated GPU clock."""
+    queues = defaultdict(list)
+    for row in rows:
+        if row.get('gpu_timing_status') == 'GPU_LOCAL_INTERVAL_VALID' and row.get('queue_sequence') != '':
+            key = (row.get('queue_handle'), row.get('queue_family'), row.get('queue_index'),
+                   row.get('context_generation'), row.get('timestamp_valid_bits'),
+                   row.get('timestamp_period_ns'))
+            queues[key].append(row)
+    result = []
+    for key, items in queues.items():
+        items.sort(key=lambda row: int(row['queue_sequence']))
+        for previous, current in zip(items, items[1:]):
+            bits = int(current['timestamp_valid_bits'])
+            mask = (1 << bits) - 1
+            ticks = (int(current['timestamp_start']) - int(previous['timestamp_start'])) & mask
+            half = 1 << (bits - 1)
+            d0 = float(previous['gpu_command_duration_ns'])
+            d1 = float(current['gpu_command_duration_ns'])
+            status, overlap = 'ORDER_OR_WRAP_AMBIGUOUS', ''
+            if ticks < half:
+                delta = ticks * float(current['timestamp_period_ns'])
+                if delta < d0:
+                    status, overlap = 'START_INTERVALS_OVERLAP', d0 - delta
+                else:
+                    status, overlap = 'NO_START_INTERVAL_OVERLAP', 0.0
+            result.append({
+                'queue_handle': key[0], 'queue_family': key[1], 'queue_index': key[2],
+                'context_generation': key[3], 'previous_command_instance': previous['command_instance'],
+                'command_instance': current['command_instance'], 'previous_duration_ns': d0,
+                'duration_ns': d1, 'overlap_ns': overlap, 'overlap_status': status,
+                'scope': 'ADJACENT_COMMAND_INTERVALS_SAME_QUEUE_GPU_CLOCK_NOT_UTILIZATION',
+            })
+    return result
+
+
+def build_gpu_execution_stage_summaries(rows, playback_segments):
+    """Summarize command intervals by exact association and host-submit playback phase."""
+    groups = defaultdict(list)
+    for row in rows:
+        if row.get('gpu_timing_status') != 'GPU_LOCAL_INTERVAL_VALID':
+            continue
+        duration = float(row['gpu_command_duration_ns'])
+        at = row.get('host_submit_observation_ns')
+        phase = 'UNKNOWN_SUBMIT_PHASE'
+        if at not in ('', None):
+            matches = [segment['state'] for segment in playback_segments
+                       if segment.get('start_mono_ns') not in ('', None) and
+                       segment.get('end_mono_ns') not in ('', None) and
+                       int(segment['start_mono_ns']) <= int(at) < int(segment['end_mono_ns'])]
+            if len(matches) == 1:
+                phase = matches[0].upper()
+            elif len(matches) > 1:
+                phase = 'AMBIGUOUS_SUBMIT_PHASE'
+        stages = [stage for stage in row.get('all_exact_association_stages', '').split('|') if stage]
+        if not stages:
+            stage = row.get('measurement_scope') or 'UNKNOWN_COMMAND'
+            stages = ['UNRESOLVED' if stage == 'UNKNOWN_COMMAND' else stage]
+        # Stage strata may overlap by design (FP16 is a qualified subset of composition).
+        for stage in stages:
+            groups[(stage, phase)].append(duration)
+    summaries = []
+    for (stage, phase), values in sorted(groups.items()):
+        p = _percentiles(values)
+        summaries.append({
+            'stage': stage, 'submit_phase': phase, 'command_count': len(values),
+            'aggregate_command_duration_ns_may_overlap': sum(values),
+            'median_ns': p['p50'], 'p95_ns': p['p95'], 'p99_ns': p['p99'],
+            'maximum_ns': p['max'],
+            'scope': 'GPU_LOCAL_WHOLE_COMMAND; PHASE_IS_HOST_SUBMIT_STATE; SUM_IS_NOT_UTILIZATION',
+        })
+    return summaries
+
+
+def build_gpu_exact_attribution_coverage(events, gpu_timestamp_rows):
+    associations = build_exact_command_associations(events)
+    timestamp_by_command = {int(row['command_instance']): row for row in gpu_timestamp_rows}
+    stages = ('GUI_TARGET_COMMAND', 'SDR_OUTPUT_COMMAND', 'FP16_COMPOSITION_COMMAND',
+              'VULKAN_COMPOSITION_COMMAND', 'GUI_TEXTURE_UPLOAD_COMMAND')
+    output = []
+    for stage in stages:
+        commands = {command for command, items in associations.items()
+                    if any(item['stage'] == stage and item['status'] == 'EXACT' for item in items)}
+        ambiguous = {command for command, items in associations.items()
+                     if any(item['stage'] == stage and item['status'] == 'AMBIGUOUS' for item in items)}
+        missing = {command for command, items in associations.items()
+                   if any(item['stage'] == stage and item['status'] == 'MISSING_EVIDENCE' for item in items)}
+        matched = commands & set(timestamp_by_command)
+        output.append({
+            'stage': stage, 'exact_association_commands': len(commands),
+            'ambiguous_commands': len(ambiguous), 'missing_evidence_commands': len(missing),
+            'commands_with_gpu_timestamp_row': len(matched),
+            'valid_gpu_local_intervals': sum(timestamp_by_command[c]['gpu_timing_status'] ==
+                                             'GPU_LOCAL_INTERVAL_VALID' for c in matched),
+            'associated_commands_without_timestamp_row': len(commands - set(timestamp_by_command)),
+            'capture_completeness': 'COMPLETE' if len(commands) == len(matched) and not ambiguous and not missing
+                                    else 'INCOMPLETE_OR_AMBIGUOUS',
+        })
+    return output
+
+
 def build_source_gpu_timing(events):
     """Exact command joins. GPU-local intervals never imply a CPU/GPU clock mapping."""
+    exact_associations = build_exact_command_associations(events)
     headers, begins, observed, bindings, conflicts, markers = {}, {}, {}, {}, set(), {}
     dispositions = defaultdict(list)
     def bind(command, identity):
@@ -1024,6 +1398,17 @@ def build_source_gpu_timing(events):
                         mf[9:11] == h['facts'][5:7])
                     if not exact_marker:
                         status, elapsed = 'COMPLETION_TOKEN_MISMATCH', ''
+        associations = exact_associations.get(command, [])
+        exact_assoc = [a for a in associations if a['status'] == 'EXACT']
+        # Keep the pre-existing source/output scope authoritative. New execution
+        # stages are exposed separately and never overwrite an FP16/PQ/native-copy bind.
+        assoc_stage = ''
+        if exact_assoc:
+            priority = ('FP16_COMPOSITION_COMMAND', 'GUI_TARGET_COMMAND',
+                        'SDR_OUTPUT_COMMAND', 'VULKAN_COMPOSITION_COMMAND',
+                        'GUI_TEXTURE_UPLOAD_COMMAND')
+            assoc_stage = next((stage for stage in priority
+                                if any(a['stage'] == stage for a in exact_assoc)), '')
         row = {
             'seq': e['seq'], 'mono_ns': e['mono_ns'], 'command_instance': command,
             'queue_sequence': h['facts'][0] if h else '',
@@ -1034,6 +1419,17 @@ def build_source_gpu_timing(events):
             'gpu_command_duration_ns': elapsed, 'query_result': e['result'],
             'gpu_timing_status': status,
             'measurement_scope': binding[10] if binding else 'UNKNOWN_COMMAND',
+            'c2a_gui_target_status': next((a['status'] for a in associations
+                                           if a['stage'] == 'GUI_TARGET_COMMAND'), 'MISSING_EVIDENCE'),
+            'c2a_sdr_output_status': next((a['status'] for a in associations
+                                           if a['stage'] == 'SDR_OUTPUT_COMMAND'), 'MISSING_EVIDENCE'),
+            'c2a_fp16_composition_status': next((a['status'] for a in associations
+                                                 if a['stage'] == 'FP16_COMPOSITION_COMMAND'), 'MISSING_EVIDENCE'),
+            'supplemental_attribution_stage': assoc_stage,
+            'supplemental_association_status': 'EXACT' if assoc_stage else 'UNRESOLVED',
+            'supplemental_association_evidence': '|'.join(a['evidence'] for a in exact_assoc
+                                                           if a['stage'] == assoc_stage),
+            'all_exact_association_stages': '|'.join(sorted(a['stage'] for a in exact_assoc)),
             'source_join_status': 'CONFLICTING_BINDINGS' if command in conflicts else
                                   'EXACT_COMMAND_BINDING' if binding else 'UNBOUND',
             'host_recording_observation_ns': b['mono_ns'] if b else '',
@@ -1717,6 +2113,587 @@ def build_gui_snapshot_presentation_correlations(events):
                 "output_target_matches_wsi": 0,
             })
     return rows
+
+
+def build_gui_causality_reports(events, outdir=None):
+    """Decode additive schema-4 GUI causality events without inventing absent evidence."""
+    origins = []
+    propagation = []
+    manager_propagation = []
+    latch_lifecycle = []
+    inactive_dialog_summaries = []
+    unrendered_checks = []
+    contributions = defaultdict(lambda: {"total_processing_calls": 0,
+                                         "zero_contribution_calls": 0,
+                                         "calls_contributing_dirty_regions": 0,
+                                         "dirty_regions": 0})
+    retention = []
+    predicate_totals = defaultdict(lambda: {"passed": 0, "rejected": 0, "unevaluated": 0})
+    reconstruction = []
+    content_generations = {}
+    composition_reuse = defaultdict(lambda: {"composition_transactions": 0,
+                                              "content_generations": set(),
+                                              "application_iterations": set()})
+    composition_rejections = defaultdict(lambda: {"rejected_attempts": 0,
+                                                   "application_iterations": set()})
+    predicate_names = [
+        "gui_scheduled", "no_forced_reconstruction", "fullscreen_video", "retention_enabled",
+        "video_rendering", "not_player_menu", "no_player_gui_work",
+        "no_previous_player_gui_work", "output_not_blocked", "no_unrendered_gui_changes",
+        "stable_osd", "stereo_off", "dirty_visualization_off", "smart_redraw_off",
+        "video_layer", "backend_retained_composite",
+    ]
+    for event in events:
+        if event["component"] == 21:
+            reason = event["reason"]
+            facts = event["facts"]
+            if reason in (16, 67, 68):
+                if reason == 67:
+                    row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                           "application_iteration": facts[8],
+                           "origin": "CONTROL_DIRTY_STATE_TRANSITION", "window_id": facts[1],
+                           "source_window_id": "NOT_APPLICABLE",
+                           "destination_window_id": facts[1], "control_id": facts[2],
+                           "control_type": facts[3], "previous_dirty_bits": facts[4],
+                           "resulting_dirty_bits": facts[5], "requested_dirty_bits": facts[6],
+                           "parent_control_id": facts[7], "cause": "MARK_DIRTY_REGION"}
+                elif reason == 16:
+                    row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                           "origin": "EXPLICIT_WINDOW_MANAGER_INVALIDATION",
+                           "window_id": facts[2], "control_id": "NOT_APPLICABLE",
+                           "source_window_id": "NOT_APPLICABLE",
+                           "destination_window_id": facts[2],
+                           "control_type": "NOT_APPLICABLE",
+                           "previous_dirty_bits": "NOT_INSTRUMENTED",
+                           "resulting_dirty_bits": "NOT_INSTRUMENTED",
+                           "requested_dirty_bits": "NOT_INSTRUMENTED",
+                           "parent_control_id": "NOT_APPLICABLE",
+                           "cause": "WINDOW_MANAGER_MARK_DIRTY",
+                           "application_iteration": facts[1], "input_identity": facts[3]}
+                elif facts[11] != 0x47554950524f50:
+                    row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                           "origin": "CONTROL_PROCESS_CAUSE", "window_id": facts[2],
+                           "source_window_id": "NOT_APPLICABLE",
+                           "destination_window_id": facts[2],
+                           "control_id": facts[3], "control_type": facts[4],
+                           "previous_dirty_bits": facts[7], "resulting_dirty_bits": event["result"],
+                           "requested_dirty_bits": "NOT_APPLICABLE", "parent_control_id": facts[2],
+                           "cause": "ANIMATION_CULLING_INVALIDATION_OR_REGION_CHANGE",
+                           "application_iteration": facts[1], "process_time_ms": facts[11],
+                           "region_width": facts[10] & 0xffffffff,
+                           "region_height": facts[10] >> 32,
+                           "animated": facts[5], "culling_changed": facts[6],
+                           "entry_invalidated": facts[8], "render_region_changed": facts[9]}
+                else:
+                    destination = facts[2] if facts[3] else facts[1]
+                    row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                           "origin": "WINDOW_MANAGER_MARK_DIRTY_PROPAGATION",
+                           "window_id": destination, "source_window_id": "WINDOW_MANAGER",
+                           "destination_window_id": destination, "control_id": "NOT_APPLICABLE",
+                           "control_type": "NOT_INSTRUMENTED",
+                           "previous_dirty_bits": "NOT_INSTRUMENTED",
+                           "resulting_dirty_bits": "NOT_INSTRUMENTED",
+                           "requested_dirty_bits": "NOT_INSTRUMENTED",
+                           "parent_control_id": facts[2],
+                           "cause": "MARK_DIRTY_TO_DIALOG" if facts[3] else
+                                    "MARK_DIRTY_TO_ACTIVE_WINDOW",
+                           "application_iteration": facts[8],
+                           "rect_x1": facts[4], "rect_y1": facts[5],
+                           "rect_x2": facts[6], "rect_y2": facts[7]}
+                    manager_propagation.append(row)
+                origins.append(row)
+            elif reason == 69:
+                window = facts[2]
+                contributions[window]["total_processing_calls"] += 1
+                if event["result"] == 0:
+                    contributions[window]["zero_contribution_calls"] += 1
+                else:
+                    contributions[window]["calls_contributing_dirty_regions"] += 1
+                contributions[window]["dirty_regions"] += event["result"]
+                contributions[window]["dialog_running"] = facts[3]
+                contributions[window].setdefault("application_iterations", set()).add(facts[11])
+            elif reason == 70:
+                latch_kinds = {1: "UNRENDERED_GUI", 2: "PENDING_INVALIDATION"}
+                transitions = {0: "CONSUME", 1: "SET"}
+                sources = {1: "DIALOG_REGISTRATION", 2: "DIRTY_GUI_PROCESS",
+                           3: "EXPLICIT_MARK_DIRTY", 4: "RENDER_CONSUME",
+                           5: "RECONSTRUCTION_RESTORE"}
+                latch_lifecycle.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                    "application_iteration": facts[1],
+                    "latch_kind": latch_kinds.get(facts[2], f"UNKNOWN_{facts[2]}"),
+                    "transition": transitions.get(facts[3], f"UNKNOWN_{facts[3]}"),
+                    "source": sources.get(facts[4], f"UNKNOWN_{facts[4]}"),
+                    "window_id": facts[5], "dirty_region_count": facts[6],
+                    "rect_x1": facts[7], "rect_y1": facts[8],
+                    "rect_x2": facts[9], "rect_y2": facts[10],
+                    "event_value": event["result"]})
+            elif reason == 77:
+                row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                       "origin": "DIALOG_AFTER_RENDER_TO_ACTIVE_WINDOW",
+                       "source_window_id": facts[2], "destination_window_id": facts[3],
+                       "source_dirty_bits": facts[4], "destination_dirty_bits_after": facts[5],
+                       "application_iteration": facts[1],
+                       "destination_is_fullscreen_video": int(facts[3] == 12005)}
+                propagation.append(row)
+                origins.append({**row, "window_id": facts[3],
+                                "control_id": "NOT_INSTRUMENTED",
+                                "control_type": "NOT_INSTRUMENTED",
+                                "previous_dirty_bits": facts[4],
+                                "resulting_dirty_bits": facts[5],
+                                "requested_dirty_bits": "NOT_INSTRUMENTED",
+                                "parent_control_id": "NOT_APPLICABLE",
+                                "cause": "DIALOG_AFTER_RENDER_INVALIDATION"})
+            elif reason == 78:
+                authority_names = {0: "CLEAN", 1: "UNRENDERED_LATCH",
+                    2: "DIRTY_REGION_LIST", 3: "PENDING_INVALIDATION",
+                    4: "MISSING_FULLSCREEN_WINDOW", 5: "MISSING_STANDARD_OSD_WINDOW",
+                    6: "FULLSCREEN_WINDOW_DIRTY", 7: "STANDARD_OSD_DIRTY",
+                    8: "COMPANION_DIALOG_DIRTY"}
+                unrendered_checks.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                    "application_iteration": facts[1],
+                    "authority": authority_names.get(facts[2], f"UNKNOWN_{facts[2]}"),
+                    "rejecting_window_id": facts[3], "evaluated_mask": facts[4],
+                    "pending_invalidation": facts[5], "unrendered_latch": facts[6],
+                    "dirty_region_count": facts[7], "fullscreen_state": facts[8],
+                    "standard_osd_state": facts[9], "companion_dialog_state": facts[10],
+                    "companion_dialogs_examined": facts[11], "returned_unrendered": event["result"]})
+            elif reason == 79:
+                inactive_dialog_summaries.append({"seq": event["seq"],
+                    "mono_ns": event["mono_ns"], "application_iteration": facts[1],
+                    "processing_calls": facts[2], "zero_contribution_calls": facts[3],
+                    "calls_contributing_dirty_regions": facts[4],
+                    "dirty_regions": facts[5]})
+            elif reason == 72:
+                reconstruction.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                                       "application_iteration": facts[1],
+                                       "previously_unrendered": facts[2], "rendered": facts[3],
+                                       "unrendered_restored": facts[4], "buffer_age": facts[5],
+                                       "dirty_region_count": facts[6], "active_window": facts[7],
+                                       "video_osd_visible": facts[8]})
+            elif reason == 73:
+                evaluated, passed = facts[3], facts[4]
+                failed = facts[5]
+                row = {"seq": event["seq"], "mono_ns": event["mono_ns"],
+                       "application_iteration": facts[1], "retention_enabled": facts[2],
+                       "evaluated_mask": evaluated, "passed_mask": passed,
+                       "first_failed_predicate": (predicate_names[failed]
+                                                   if failed < len(predicate_names) else
+                                                   "NONE_OR_UNKNOWN"),
+                       "retained": facts[6], "fullscreen_video": facts[7],
+                       "active_window": facts[8], "gui_scheduled": facts[9],
+                       "forced_reconstruction": facts[10], "native_vulkan_retention": facts[11]}
+                retention.append(row)
+                for bit, name in enumerate(predicate_names):
+                    mask = 1 << bit
+                    if not evaluated & mask:
+                        predicate_totals[name]["unevaluated"] += 1
+                    elif passed & mask:
+                        predicate_totals[name]["passed"] += 1
+                    else:
+                        predicate_totals[name]["rejected"] += 1
+            elif reason == 25:
+                f = event["facts"]
+                key = (f[3], f[4], f[10], f[5])
+                content_generations[key] = f[7]
+        elif event["component"] == 13 and event["reason"] == 310 and event["event"] == 1:
+            f = event["facts"]
+            key = (f[7], f[8], f[9], f[10])
+            item = composition_reuse[key]
+            item["composition_transactions"] += 1
+            item["application_iterations"].add(f[0])
+            if key in content_generations:
+                item["content_generations"].add(content_generations[key])
+        elif event["component"] == 13 and event["reason"] == 310 and event["event"] == 5:
+            f = event["facts"]
+            key = (f[7], f[8], f[9], f[10])
+            item = composition_rejections[key]
+            item["rejected_attempts"] += 1
+            item["application_iterations"].add(f[0])
+    origin_summary = defaultdict(int)
+    for row in origins:
+        origin_summary[(row["window_id"], row["control_id"], row["cause"])] += 1
+    origin_groups = [{"window_id": key[0], "control_id": key[1], "cause": key[2],
+                      "origin_count": count} for key, count in sorted(origin_summary.items(),
+                                                                        key=lambda pair: str(pair[0]))]
+    contribution_rows = [{"window_id": window,
+                          **{key: value for key, value in values.items()
+                             if key != "application_iterations"},
+                          "application_iterations": len(values.get("application_iterations", set())),
+                          "application_iteration_ids": ":".join(str(iteration) for iteration in
+                              sorted(values.get("application_iterations", set())))}
+                         for window, values in sorted(contributions.items(), key=lambda pair: str(pair[0]))]
+    inactive_dialog_summary = {"summary_events": len(inactive_dialog_summaries),
+        "processing_calls": sum(row["processing_calls"] for row in inactive_dialog_summaries),
+        "zero_contribution_calls": sum(row["zero_contribution_calls"] for row in inactive_dialog_summaries),
+        "calls_contributing_dirty_regions": sum(row["calls_contributing_dirty_regions"]
+                                                 for row in inactive_dialog_summaries),
+        "dirty_regions": sum(row["dirty_regions"] for row in inactive_dialog_summaries)}
+    predicate_rows = [{"predicate": name, **predicate_totals[name]}
+                      for name in predicate_names]
+    reuse_rows = [{"gui_publication_identity": ":".join(map(str, key)),
+                   "successful_composition_admissions": value["composition_transactions"],
+                   "distinct_correlated_content_generations": len(value["content_generations"]),
+                   "distinct_application_iterations": len(value["application_iterations"]),
+                   "reuse_observed": len(value["application_iterations"]) > 1}
+                  for key, value in sorted(composition_reuse.items(), key=lambda pair: pair[0])]
+    rejection_rows = [{"gui_publication_identity": ":".join(map(str, key)),
+                       "rejected_attempts": value["rejected_attempts"],
+                       "distinct_application_iterations": len(value["application_iterations"])}
+                      for key, value in sorted(composition_rejections.items(), key=lambda pair: pair[0])]
+    fullscreen_propagation = [row for row in propagation
+                              if row["destination_is_fullscreen_video"]]
+    reports = {
+        "gui_invalidation_origins": origins,
+        "gui_invalidation_origin_groups": origin_groups,
+        "gui_dialog_fullscreen_propagation": fullscreen_propagation,
+        "gui_dialog_to_active_window_propagation": propagation,
+        "gui_window_manager_mark_dirty_propagation": manager_propagation,
+        "gui_window_dirty_contributions": contribution_rows,
+        "gui_inactive_dialog_contribution_summary": inactive_dialog_summaries,
+        "gui_inactive_dialog_contribution_totals": inactive_dialog_summary,
+        "gui_invalidation_latch_lifecycle": latch_lifecycle,
+        "gui_unrendered_gui_checks": unrendered_checks,
+        "gui_retention_eligibility": retention,
+        "gui_retention_predicates": predicate_rows,
+        "gui_reconstruction_disposition": reconstruction,
+        "gui_publication_reuse": reuse_rows,
+        "gui_composition_rejections": rejection_rows,
+    }
+    if outdir is not None:
+        specs = {
+            "gui_invalidation_origins": (origins, ["seq", "mono_ns", "origin", "window_id",
+                "source_window_id", "destination_window_id", "control_id", "control_type",
+                "previous_dirty_bits", "resulting_dirty_bits",
+                "requested_dirty_bits", "parent_control_id", "cause", "application_iteration",
+                "process_time_ms", "region_width", "region_height", "animated",
+                "culling_changed", "entry_invalidated", "render_region_changed", "rect_x1",
+                "rect_y1", "rect_x2", "rect_y2"]),
+            "gui_invalidation_origin_groups": (origin_groups,
+                ["window_id", "control_id", "cause", "origin_count"]),
+            "gui_dialog_fullscreen_propagation": (fullscreen_propagation,
+                ["seq", "mono_ns", "origin", "source_window_id", "destination_window_id",
+                 "source_dirty_bits", "destination_dirty_bits_after", "application_iteration",
+                 "destination_is_fullscreen_video"]),
+            "gui_dialog_to_active_window_propagation": (propagation, ["seq", "mono_ns", "origin",
+                "source_window_id", "destination_window_id", "source_dirty_bits",
+                "destination_dirty_bits_after", "application_iteration",
+                "destination_is_fullscreen_video"]),
+            "gui_window_manager_mark_dirty_propagation": (manager_propagation,
+                ["seq", "mono_ns", "origin", "source_window_id", "destination_window_id",
+                 "cause", "application_iteration", "rect_x1", "rect_y1", "rect_x2", "rect_y2"]),
+            "gui_window_dirty_contributions": (contribution_rows,
+                ["window_id", "total_processing_calls", "zero_contribution_calls",
+                 "calls_contributing_dirty_regions", "dirty_regions", "dialog_running",
+                 "application_iterations", "application_iteration_ids"]),
+            "gui_inactive_dialog_contribution_summary": (inactive_dialog_summaries,
+                ["seq", "mono_ns", "application_iteration", "processing_calls",
+                 "zero_contribution_calls", "calls_contributing_dirty_regions", "dirty_regions"]),
+            "gui_invalidation_latch_lifecycle": (latch_lifecycle,
+                ["seq", "mono_ns", "application_iteration", "latch_kind", "transition",
+                 "source", "window_id", "dirty_region_count", "rect_x1", "rect_y1",
+                 "rect_x2", "rect_y2", "event_value"]),
+            "gui_unrendered_gui_checks": (unrendered_checks,
+                ["seq", "mono_ns", "application_iteration", "authority", "rejecting_window_id",
+                 "evaluated_mask", "pending_invalidation", "unrendered_latch",
+                 "dirty_region_count", "fullscreen_state", "standard_osd_state",
+                 "companion_dialog_state", "companion_dialogs_examined", "returned_unrendered"]),
+            "gui_retention_eligibility": (retention, ["seq", "mono_ns", "application_iteration",
+                "retention_enabled", "evaluated_mask", "passed_mask", "first_failed_predicate",
+                "retained", "fullscreen_video", "active_window", "gui_scheduled",
+                "forced_reconstruction", "native_vulkan_retention"]),
+            "gui_retention_predicates": (predicate_rows,
+                ["predicate", "passed", "rejected", "unevaluated"]),
+            "gui_reconstruction_disposition": (reconstruction, ["seq", "mono_ns",
+                "application_iteration", "previously_unrendered", "rendered", "unrendered_restored",
+                "buffer_age", "dirty_region_count", "active_window", "video_osd_visible"]),
+            "gui_publication_reuse": (reuse_rows, ["gui_publication_identity",
+                "successful_composition_admissions", "distinct_correlated_content_generations",
+                "distinct_application_iterations", "reuse_observed"]),
+            "gui_composition_rejections": (rejection_rows,
+                ["gui_publication_identity", "rejected_attempts",
+                 "distinct_application_iterations"]),
+        }
+        for name, (rows, fields) in specs.items():
+            write_csv(outdir / f"{name}.csv", rows, fields)
+        with (outdir / "gui_causality_coverage.json").open("w", encoding="utf-8") as output:
+            json.dump({"status": "INSTRUMENTED" if retention else "MISSING_INSTRUMENTATION",
+                       "retention_event_count": len(retention),
+                       "origin_event_count": len(origins),
+                       "dirty_contribution_processing_calls": sum(
+                           row["total_processing_calls"] for row in contribution_rows),
+                       "inactive_dialog_processing_calls": inactive_dialog_summary["processing_calls"],
+                       "invalidation_latch_event_count": len(latch_lifecycle),
+                       "unrendered_check_event_count": len(unrendered_checks),
+                       "zero_counts_are_distinct_from_missing": True,
+                       "zero_counts_are_distinct_from_missing": True,
+                       "unrendered_rejection_event_count": sum(
+                           row["first_failed_predicate"] == "no_unrendered_gui_changes"
+                           for row in retention)}, output, indent=2)
+    return reports
+
+
+def build_gui_application_causality(events, outdir=None, timeline_iterations=None,
+                                   retention_rejection_reason=None):
+    """Join scheduler decisions, signal generations and exact output progress waits."""
+    wake_notifications = []
+    for event in events:
+        if event["component"] == 21 and event["reason"] == 40:
+            f = event["facts"]
+            wake_notifications.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                                       "reason_code": event["result"],
+                                       "generation_before": f[0], "generation_after": f[1],
+                                       "related_identity": f[2], "issued_ns": f[3],
+                                       "signal_identity": f[4]})
+    wake_rows = []
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 75:
+            continue
+        f = event["facts"]
+        joined = [item for item in wake_notifications
+                  if item["signal_identity"] == f[9] and
+                  item["generation_before"] >= f[1] and
+                  item["generation_after"] <= f[2]]
+        reason_codes = sorted({item["reason_code"] for item in joined})
+        reasons = {0: "UNSPECIFIED", 1: "APP_INPUT", 2: "GUI_STATE", 3: "MESSAGE",
+                   4: "WAYLAND_INPUT", 5: "FRAME_CALLBACK", 6: "CALLBACK_INVALIDATED",
+                   7: "OUTPUT_ENVIRONMENT", 8: "CLOSE", 9: "PRESENTATION_FEEDBACK",
+                   10: "VIDEO_ADMISSION", 11: "VIDEO_QUEUE_REPLENISHMENT", 12: "GPU_COMPLETION",
+                   13: "SCRIPT_WORK"}
+        flags = f[7]
+        wake_rows.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                          "application_iteration": f[0],
+                          "wake_generation_before": f[1], "wake_generation_after": f[2],
+                          "notified": f[3], "closed_at_return": f[4],
+                          "elapsed_ns": f[5], "requested_wait_ns": f[6],
+                          "wait_flags": flags,
+                          "wait_mode": ("VIDEO_ADMISSION" if flags & 1 else
+                                        "OUTPUT" if flags & 2 else
+                                        "PRESENTATION_RELEASE" if flags & 4 else
+                                        "FRAME_CALLBACK" if flags & 8 else
+                                        "PRESENTATION_FEEDBACK_OR_IDLE"),
+                          "joined_notification_count": len(joined),
+                          "joined_wake_causes": ",".join(reasons.get(code, f"UNKNOWN_{code}")
+                                                       for code in reason_codes) if joined else
+                                                ("NO_NOTIFICATION" if not f[3] else
+                                                 "NOT_INSTRUMENTED_OR_LOST"),
+                          "cause_attribution": "ALL_GENERATION_MATCHES_NO_SINGLE_CAUSE_INFERRED",
+                          "pending_frame_callback_identity": f[8],
+                          "signal_identity": f[9]})
+
+    producer_rows = []
+    producer_state_by_iteration = {}
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 74:
+            continue
+        f = event["facts"]
+        if event["event"] == 12:
+            producer_state_by_iteration[f[0]] = {
+                "producer_observation_status": "ACQUIRED" if event["result"] == 0 else
+                                              "BUSY" if event["result"] == 1 else
+                                              f"UNKNOWN_{event['result']}",
+                "producer_source": f"{f[3]}:{f[4]}:{f[5]}",
+                "pending_ticket": f"{f[6]}:{f[7]}" if f[6] or f[7] else "NONE",
+                "producer_work_generation": f[8], "producer_state_flags": f[9],
+                "execution_context_generation": f[10], "target_generation": f[11]}
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 74 or event["event"] not in (1, 5):
+            continue
+        f = event["facts"]
+        if event["event"] in (1, 5):
+            evaluated, passed, failed = f[4], f[5], f[6]
+            producer_observation_status = (
+                "NOT_EVALUATED" if not (evaluated & (1 << 13)) else
+                "ACQUIRED" if f[9] == 0 and passed & (1 << 13) else
+                "BUSY_OR_UNAVAILABLE" if f[9] == 1 else
+                f"UNKNOWN_{f[9]}")
+            if event["result"]:
+                classification = "WAIT_ADMITTED"
+            elif failed == 9:
+                classification = "SCHEDULER_REJECTED"
+            elif failed in (0, 8, 10, 11, 12, 13, 14, 23, 24, 27, 28, 29, 30):
+                classification = "RUNTIME_REJECTED"
+            else:
+                classification = "OWNER_OR_RUNTIME_WORK_PENDING"
+            producer_rows.append({"seq": event["seq"], "mono_ns": event["mono_ns"],
+                                 "application_iteration": f[1],
+                                 "decision": "ADMIT" if event["result"] else "REJECT",
+                                 "classification": classification,
+                                 "runtime_owner": f[2], "runtime_generation": f[3],
+                                 "evaluated_mask": evaluated, "passed_mask": passed,
+                                 "first_failed_predicate": failed,
+                                 "presentation_feedback_identity": f[7],
+                                 "progression_calls": f[8],
+                                 "producer_observation_status": producer_observation_status,
+                                 "producer_work_generation": f[10],
+                                 "producer_source_sequence": f[11],
+                                 "predicate_state": producer_state_by_iteration.get(f[1], {})})
+
+    output_starts = {}
+    output_rows = []
+    for event in events:
+        if event["component"] != 21 or event["reason"] != 76:
+            continue
+        f = event["facts"]
+        if event["event"] == 13:
+            output_starts[f[0]] = event
+        elif event["event"] == 14:
+            begin = output_starts.pop(f[0], None)
+            flags = begin["facts"][3] if begin else "NOT_OBSERVED"
+            output_rows.append({"span_identity": f[0], "application_iteration": f[1],
+                                "start_seq": begin["seq"] if begin else "",
+                                "end_seq": event["seq"],
+                                "requested_wait_ns": f[2], "actual_wait_ns": f[3],
+                                "backend_wait_ns": f[4],
+                                "outcome": {0: "UNAVAILABLE", 1: "PROGRESSED",
+                                            2: "TIMED_OUT", 3: "INTERRUPTED"}.get(event["result"],
+                                                               f"UNKNOWN_{event['result']}"),
+                                "wait_flags": flags, "runtime_owner": f[5],
+                                "runtime_generation": f[6],
+                                "execution_context_generation": f[7],
+                                "queue_coordinate": f"{f[8] >> 32}:{f[8] & 0xffffffff}",
+                                "completion_counter_at_entry": f[9],
+                                "awaited_completion_counter": f[10],
+                                "wait_issued": f[11],
+                                "runtime_identity_status": "EXACT" if f[5] and f[6] else
+                                                          "NOT_OBSERVED"})
+    output_summary = []
+    output_groups = defaultdict(list)
+    for row in output_rows:
+        output_groups[row["outcome"]].append(row)
+    for outcome, rows in sorted(output_groups.items()):
+        durations = sorted(row["actual_wait_ns"] for row in rows)
+        output_summary.append({"outcome": outcome, "wait_count": len(rows),
+                               "min_actual_wait_ns": durations[0],
+                               "median_actual_wait_ns": durations[len(durations) // 2],
+                               "max_actual_wait_ns": durations[-1],
+                               "mean_actual_wait_ns": sum(durations) // len(durations)})
+
+    iteration_candidates = []
+    for row in producer_rows:
+        iteration_candidates.append((row["seq"], row["application_iteration"]))
+    rejection_names = [
+        "gui_scheduled", "no_forced_reconstruction", "fullscreen_video", "retention_enabled",
+        "video_rendering", "not_player_menu", "no_player_gui_work",
+        "no_previous_player_gui_work", "output_not_blocked", "no_unrendered_gui_changes",
+        "stable_osd", "stereo_off", "dirty_visualization_off", "smart_redraw_off",
+        "video_layer", "backend_retained_composite",
+    ]
+    selected_iterations = list(dict.fromkeys(int(value) for value in (timeline_iterations or [])))
+    rejection_reason_name = None
+    if retention_rejection_reason is not None:
+        if isinstance(retention_rejection_reason, int) or str(retention_rejection_reason).isdigit():
+            rejection_id = int(retention_rejection_reason)
+            if rejection_id < 0 or rejection_id >= len(rejection_names):
+                raise ValueError(f"unknown GUI retention rejection predicate id: {rejection_id}")
+            rejection_reason_name = rejection_names[rejection_id]
+        else:
+            rejection_reason_name = str(retention_rejection_reason).strip().lower()
+            if rejection_reason_name not in rejection_names:
+                raise ValueError(f"unknown GUI retention rejection reason: {retention_rejection_reason}")
+    for event in events:
+        if event["component"] == 21 and event["reason"] == 73:
+            iteration = event["facts"][1]
+            iteration_candidates.append((event["seq"], iteration))
+            failed = event["facts"][5]
+            failed_name = rejection_names[failed] if failed < len(rejection_names) else "NONE_OR_UNKNOWN"
+            if rejection_reason_name is not None and failed_name == rejection_reason_name:
+                if iteration not in selected_iterations:
+                    selected_iterations.append(iteration)
+    if timeline_iterations is None and rejection_reason_name is None:
+        selected_iterations = []
+        for _, iteration in sorted(iteration_candidates):
+            if iteration not in selected_iterations:
+                selected_iterations.append(iteration)
+            if len(selected_iterations) == 20:
+                break
+    selected = set(selected_iterations)
+    timeline_rows = []
+    for event in events:
+        if event["component"] == 21:
+            reason = event["reason"]
+            f = event["facts"]
+            if reason in (16, 72, 73, 77, 78, 79):
+                iteration = f[1]
+            elif reason == 67:
+                iteration = f[8]
+            elif reason == 68:
+                iteration = f[8] if f[11] == 0x47554950524f50 else f[1]
+            elif reason == 69:
+                iteration = f[11]
+            elif reason == 70:
+                iteration = f[1]
+            elif reason == 71:
+                iteration = f[5]
+            elif reason == 74:
+                iteration = f[0] if event["event"] == 12 else f[1]
+            elif reason in (75, 76):
+                iteration = f[0] if reason == 75 else f[1]
+            elif reason in (25, 28):
+                iteration = f[1]
+            else:
+                continue
+            if iteration in selected:
+                timeline_rows.append({"application_iteration": iteration,
+                                      "seq": event["seq"], "mono_ns": event["mono_ns"],
+                                      "component": COMPONENTS.get(event["component"], "unknown"),
+                                      "event": EVENTS.get(event["event"], "unknown"),
+                                      "reason": event["reason"], "result": event["result"],
+                                      "facts": ":".join(map(str, f))})
+        elif event["component"] == 13 and event["reason"] == 310:
+            iteration = event["facts"][0]
+            if iteration in selected:
+                timeline_rows.append({"application_iteration": iteration,
+                                      "seq": event["seq"], "mono_ns": event["mono_ns"],
+                                      "component": COMPONENTS.get(event["component"], "unknown"),
+                                      "event": EVENTS.get(event["event"], "unknown"),
+                                      "reason": event["reason"], "result": event["result"],
+                                      "facts": ":".join(map(str, event["facts"]))})
+    reports = {"application_wake_attribution": wake_rows,
+               "producer_wait_decisions": producer_rows,
+               "application_output_waits": output_rows,
+               "application_output_wait_summary": output_summary,
+               "gui_application_iteration_timeline": timeline_rows,
+               "selected_application_iterations": selected_iterations,
+               "timeline_selection": {
+                   "mode": ("EXPLICIT_ITERATIONS_AND_OR_REJECTION_REASON"
+                            if timeline_iterations is not None or rejection_reason_name is not None
+                            else "DEFAULT_FIRST_20_RELEVANT_ITERATIONS"),
+                   "requested_iterations": list(timeline_iterations or []),
+                   "retention_rejection_reason": rejection_reason_name,
+                   "selected_iterations": selected_iterations,
+                   "default_limit_applied": timeline_iterations is None and
+                                            rejection_reason_name is None}}
+    if outdir is not None:
+        specs = {
+            "application_wake_attribution": (wake_rows, ["seq", "mono_ns", "application_iteration",
+                "wake_generation_before", "wake_generation_after", "notified", "closed_at_return",
+                "elapsed_ns", "requested_wait_ns", "wait_flags", "wait_mode",
+                "joined_notification_count", "joined_wake_causes", "cause_attribution",
+                "pending_frame_callback_identity", "signal_identity"]),
+            "producer_wait_decisions": (producer_rows, ["seq", "mono_ns", "application_iteration",
+                "decision", "classification", "runtime_owner", "runtime_generation",
+                "evaluated_mask", "passed_mask", "first_failed_predicate",
+                "presentation_feedback_identity", "progression_calls",
+                "producer_observation_status", "producer_work_generation",
+                "producer_source_sequence", "predicate_state"]),
+            "application_output_waits": (output_rows, ["span_identity", "application_iteration",
+                "start_seq", "end_seq", "requested_wait_ns", "actual_wait_ns", "backend_wait_ns",
+                "outcome", "wait_flags", "runtime_owner", "runtime_generation",
+                "execution_context_generation", "queue_coordinate", "completion_counter_at_entry",
+                "awaited_completion_counter", "wait_issued", "runtime_identity_status"]),
+            "application_output_wait_summary": (output_summary, ["outcome", "wait_count",
+                "min_actual_wait_ns", "median_actual_wait_ns", "max_actual_wait_ns",
+                "mean_actual_wait_ns"]),
+            "gui_application_iteration_timeline": (timeline_rows, ["application_iteration", "seq",
+                "mono_ns", "component", "event", "reason", "result", "facts"]),
+        }
+        for name, (rows, fields) in specs.items():
+            write_csv(outdir / f"{name}.csv", rows, fields)
+        with (outdir / "gui_application_timeline_selection.json").open(
+                "w", encoding="utf-8") as output:
+            json.dump({**reports["timeline_selection"],
+                       "missing_instrumentation_is_not_zero": True}, output, indent=2)
+    return reports
 
 
 def build_gui_progression_reports(events, native_attempts):
@@ -4444,7 +5421,7 @@ def build_owner_wait_observations(events, trace_complete):
         f = event["facts"]
         if event["component"] == 21 and event["reason"] == 39:
             if event["event"] == 13:
-                entries[f[0]] = event
+                entries[(f[0], f[3])] = event
         elif event["component"] == 21 and event["reason"] == 40:
             wakes.append(event)
         elif event["component"] == 1 and event["reason"] == 300 and f[0]:
@@ -4463,10 +5440,11 @@ def build_owner_wait_observations(events, trace_complete):
         if event["component"] != 21 or event["reason"] != 39 or event["event"] != 14:
             continue
         f = event["facts"]
-        entry = entries.get(f[0])
+        key = (f[0], f[3])
+        entry = entries.get(key)
         if entry is None or entry["mono_ns"] > event["mono_ns"]:
             entry = None
-        completed.add(f[0])
+        completed.add(key)
         signal_identity = entry["facts"][7] if entry and len(entry["facts"]) > 7 else 0
         callback_identity = entry["facts"][8] if entry and len(entry["facts"]) > 8 else 0
         return_signal_identity = f[8] if len(f) > 8 else 0
@@ -4582,9 +5560,9 @@ def build_owner_wait_observations(events, trace_complete):
             "scheduler_decision_count_for_iteration": len(decisions),
             "evidence": ("COMPLETE_BOUNDARIES" if trace_complete and entry else
                          "INCOMPLETE_OR_MISSING_ENTRY")})
-    for identity, entry in entries.items():
-        if identity not in completed:
-            rows.append({"iteration": identity, "entry_ns": entry["facts"][3],
+    for key, entry in entries.items():
+        if key not in completed:
+            rows.append({"iteration": key[0], "entry_ns": entry["facts"][3],
                          "evidence": "MISSING_RETURN",
                          "readiness_during_wait": "UNKNOWN_NOT_RESAMPLED",
                          "wake_attribution": "MISSING_WAIT_RETURN"})
@@ -7857,9 +8835,13 @@ def build_resource_admission_reports(events, outdir):
     return attempt_rows, slot_rows, summary, owner_states
 
 
-def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None):
+def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
+            gui_timeline_iterations=None, gui_retention_rejection_reason=None):
     header, events = read_trace(trace)
     outdir.mkdir(parents=True, exist_ok=True)
+    gui_causality_reports = build_gui_causality_reports(events, outdir)
+    gui_application_causality = build_gui_application_causality(
+        events, outdir, gui_timeline_iterations, gui_retention_rejection_reason)
     admission_attempt_rows, admission_slot_rows, admission_summary_rows, admission_owner_rows = \
         build_resource_admission_reports(events, outdir)
     write_pq_pending_composition_reports(events, outdir)
@@ -9197,6 +10179,69 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
                "end_mono_ns", "end_source", "scheduler_snapshot_count",
                "start_media_clock_units", "end_media_clock_units", "playback_speed",
                "boundary"])
+    gpu_associations = build_exact_command_associations(events)
+    c2a_stages = ('GUI_TARGET_COMMAND', 'SDR_OUTPUT_COMMAND', 'FP16_COMPOSITION_COMMAND')
+    supplemental_stages = ('VULKAN_COMPOSITION_COMMAND', 'GUI_TEXTURE_UPLOAD_COMMAND')
+    association_coverage = build_gpu_exact_attribution_coverage(events, gpu_timestamp_rows)
+    c2a_union = set()
+    for stage in c2a_stages:
+        c2a_union.update(command for command, items in gpu_associations.items()
+                         if any(item['stage'] == stage and item['status'] == 'EXACT' for item in items))
+    attributed_union = set()
+    for stage in c2a_stages + supplemental_stages:
+        attributed_union.update(command for command, items in gpu_associations.items()
+                                if any(item['stage'] == stage and item['status'] == 'EXACT'
+                                       for item in items))
+    write_csv(outdir / 'gpu_exact_attribution_coverage.csv', association_coverage,
+              ['stage', 'exact_association_commands', 'ambiguous_commands',
+               'missing_evidence_commands',
+               'commands_with_gpu_timestamp_row', 'valid_gpu_local_intervals',
+               'associated_commands_without_timestamp_row', 'capture_completeness'])
+    unresolved_rows = [{
+        'command_instance': row['command_instance'],
+        'c2a_status': 'EXACT' if int(row['command_instance']) in c2a_union else 'UNRESOLVED',
+        'supplemental_status': 'EXACT' if int(row['command_instance']) in attributed_union - c2a_union
+                              else 'NOT_EXACTLY_ASSOCIATED',
+        'measurement_scope': row['measurement_scope'],
+        'gpu_timing_status': row['gpu_timing_status'],
+        'host_submit_observation_ns': row['host_submit_observation_ns'],
+        'queue_handle': row['queue_handle'], 'queue_family': row['queue_family'],
+        'queue_index': row['queue_index'],
+    } for row in gpu_timestamp_rows if int(row['command_instance']) not in attributed_union]
+    write_csv(outdir / 'gpu_unresolved_command_instances.csv', unresolved_rows,
+              ['command_instance', 'c2a_status', 'supplemental_status', 'measurement_scope',
+               'gpu_timing_status', 'host_submit_observation_ns', 'queue_handle',
+               'queue_family', 'queue_index'])
+    stage_summaries = build_gpu_execution_stage_summaries(gpu_timestamp_rows, playback_segments)
+    write_csv(outdir / 'gpu_execution_stage_summary.csv', stage_summaries,
+              ['stage', 'submit_phase', 'command_count',
+               'aggregate_command_duration_ns_may_overlap', 'median_ns', 'p95_ns',
+               'p99_ns', 'maximum_ns', 'scope'])
+    overlap_rows = build_gpu_execution_overlap(gpu_timestamp_rows)
+    write_csv(outdir / 'gpu_execution_overlap.csv', overlap_rows,
+              ['queue_handle', 'queue_family', 'queue_index', 'context_generation',
+               'previous_command_instance', 'command_instance', 'previous_duration_ns',
+               'duration_ns', 'overlap_ns', 'overlap_status', 'scope'])
+    typed_stage_rows = build_typed_command_stage_rows(events, gpu_timestamp_rows)
+    typed_stage_coverage = build_typed_stage_coverage(typed_stage_rows)
+    typed_stage_summaries = build_typed_stage_timing_summary(
+        typed_stage_rows, playback_segments)
+    typed_stage_fields = ['command_instance', 'stage', 'stage_id', 'association_status',
+                          'association_seq', 'submit_mono_ns', 'owner_identity',
+                          'runtime_generation', 'execution_context_generation',
+                          'queue_sequence', 'slot', 'queue_handle', 'queue_family',
+                          'queue_index', 'completion_value', 'marker_sequence',
+                          'gpu_timing_status', 'gpu_command_duration_ns']
+    write_csv(outdir / 'gpu_typed_command_stages.csv', typed_stage_rows, typed_stage_fields)
+    write_csv(outdir / 'gpu_typed_stage_coverage.csv', typed_stage_coverage,
+              ['stage_id', 'stage', 'exact_submissions', 'ambiguous_commands',
+               'rejected_submissions', 'missing_evidence_commands', 'gpu_timestamp_rows',
+               'valid_gpu_local_intervals',
+               'submissions_without_gpu_timestamp'])
+    write_csv(outdir / 'gpu_typed_stage_timing_summary.csv', typed_stage_summaries,
+              ['stage', 'submit_phase', 'command_count',
+               'aggregate_command_duration_ns_may_overlap', 'median_ns', 'p95_ns',
+               'p99_ns', 'maximum_ns', 'scope'])
 
     coordinator_rows = []
     for e in events:
@@ -9282,6 +10327,8 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
                             header.get("recorded"))),
         "row_count_matches_header": row_count_matches_header,
         "ordering": "timeline sorted by source monotonic clock; seq is recorder reservation order",
+        "gui_causality": gui_causality_reports,
+        "gui_application_causality": gui_application_causality,
         "event_count": len(events), "first_reject_or_defer": failures[0] if failures else None,
         "last_progress": progress[-1] if progress else None,
         "invariants": build_invariants(events),
@@ -9445,6 +10492,26 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None)
         "vulkan_submission_dependencies_csv": "vulkan_submission_dependencies.csv",
         "vulkan_gpu_timestamps_csv": "vulkan_gpu_timestamps.csv",
         "vulkan_gpu_timestamp_samples": len(gpu_timestamp_rows),
+        "gpu_exact_attribution": {
+            "coverage": association_coverage,
+            "c2a_distinct_exact_commands": len(c2a_union),
+            "c2a_unresolved_timestamp_intervals": sum(
+                int(row['command_instance']) not in c2a_union for row in gpu_timestamp_rows),
+            "all_exact_distinct_commands": len(attributed_union),
+            "all_exact_unresolved_timestamp_intervals": len(unresolved_rows),
+            "coverage_csv": "gpu_exact_attribution_coverage.csv",
+            "unresolved_commands_csv": "gpu_unresolved_command_instances.csv",
+            "stage_summary_csv": "gpu_execution_stage_summary.csv",
+            "overlap_csv": "gpu_execution_overlap.csv",
+            "summed_gpu_duration_is_not_utilization": True,
+            "typed_stage_exact_submissions": sum(
+                row['association_status'] == 'EXACT' for row in typed_stage_rows),
+            "typed_stage_missing_evidence_intervals": sum(
+                row['association_status'] == 'MISSING_EVIDENCE' for row in typed_stage_rows),
+            "typed_stage_coverage_csv": "gpu_typed_stage_coverage.csv",
+            "typed_stage_summary_csv": "gpu_typed_stage_timing_summary.csv",
+            "typed_command_rows_csv": "gpu_typed_command_stages.csv",
+        },
         "cadence_timing_breakdown": {
             "source_rows": len(cadence_rows),
             "csv": "cadence_timing_breakdown.csv",
@@ -9646,9 +10713,15 @@ def main():
                         help="optional inclusive monotonic start for physical-presentation summary")
     parser.add_argument("--presentation-end-ns", type=int,
                         help="optional exclusive monotonic end for physical-presentation summary")
+    parser.add_argument("--gui-timeline-iteration", type=int, action="append",
+                        dest="gui_timeline_iterations",
+                        help="include this application iteration in the GUI causal timeline; repeatable")
+    parser.add_argument("--gui-timeline-rejection-reason",
+                        help="select GUI causal iterations rejected by predicate name or numeric ID")
     args = parser.parse_args()
     result = analyze(args.trace, args.out, args.presentation_start_ns,
-                     args.presentation_end_ns)
+                     args.presentation_end_ns, args.gui_timeline_iterations,
+                     args.gui_timeline_rejection_reason)
     print(json.dumps({k: result[k] for k in (
         "schema", "recorder_schema", "session", "event_count", "profile", "profile_valid",
         "attempted", "selected", "recorded", "overwritten", "uncommitted", "write_failures", "filtered", "highest_occupancy", "dropped",

@@ -20,6 +20,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayStereoUtils.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
+#include "rendering/RenderSystem.h"
 #include "settings/DisplaySettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -102,6 +103,8 @@ void CRenderer::AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, int index
   e.pts = pts;
   e.overlay_dvd = std::move(o);
   m_buffers[index].push_back(e);
+  if (index == m_preparedIdx)
+    m_contentState.InvalidateObservation();
 }
 
 void CRenderer::Release(std::vector<SElement>& list)
@@ -129,19 +132,26 @@ void CRenderer::Flush()
     Release(buffer);
 
   ReleaseCache();
+  m_preparedIdx = -1;
+  m_contentState.BeginEpoch();
   Reset();
 }
 
 void CRenderer::Reset()
 {
+  std::unique_lock lock(m_section);
+  m_contentState.Invalidate();
   m_subtitlePosition = 0;
-  m_subtitlePosResInfo = -1;
+  m_subtitlePositionReference.reset();
+  m_subtitlePositionSavePending = false;
 }
 
 void CRenderer::Release(int idx)
 {
   std::unique_lock lock(m_section);
   Release(m_buffers[idx]);
+  if (idx == m_preparedIdx)
+    m_contentState.InvalidateObservation();
 }
 
 void CRenderer::ReleaseCache()
@@ -179,7 +189,18 @@ void CRenderer::ReleaseUnused()
 
 void CRenderer::Render(int idx, float depth)
 {
+  (void)RenderGuiWithProvenance(idx);
+}
+
+std::optional<COverlayContentState::Stamp> CRenderer::RenderGuiWithProvenance(int idx)
+{
   std::unique_lock lock(m_section);
+  if (idx < 0 || idx >= NUM_BUFFERS)
+    return std::nullopt;
+
+  const auto* renderSystem = CServiceBroker::GetRenderSystem();
+  bool complete = renderSystem && renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
+                  m_preparedIdx == idx && m_contentState.StampIfComplete(true).has_value();
 
   // during HDR composite the m_isHDROverlay overlays render via
   // RenderHDROverlays instead
@@ -192,20 +213,49 @@ void CRenderer::Render(int idx, float depth)
   {
     if (it->overlay_dvd)
     {
+      const auto& overlay = *it->overlay_dvd;
+      const bool bitmap = overlay.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ||
+                          overlay.IsOverlayType(DVDOVERLAY_TYPE_SPU);
+      const bool text = overlay.IsOverlayType(DVDOVERLAY_TYPE_TEXT) ||
+                        overlay.IsOverlayType(DVDOVERLAY_TYPE_SSA);
+      const bool visible = bitmap || (text && it->renderedImages != nullptr);
+      if (!bitmap && !text)
+        complete = false;
+      if (visible && text && m_isSettingsChanged.load())
+        complete = false;
+
       std::shared_ptr<COverlay> o = Convert(*it);
       if (!o)
+      {
+        if (visible)
+          complete = false;
         continue;
+      }
 
       if (!KODI::VIDEO::SUBTITLES::ShouldRenderStereoOverlay(it->overlay_dvd->m_stereoView,
                                                              stereoView, m_stereomode))
+      {
+        complete = false;
         continue;
+      }
 
       if (!(hdrComposite && o->m_isHDROverlay))
+      {
+        const auto before = renderSystem ? renderSystem->GetGUIElementCount() : 0;
         Render(o.get());
+        // A converted object may contain only part of an atlas or bitmap.
+        // A missing draw sink must not turn visible content into an empty stamp.
+        if (!visible || !o->HasCompleteGuiGeometry() || !renderSystem ||
+            renderSystem->GetGUIElementCount() == before)
+          complete = false;
+      }
+      else
+        complete = false;
     }
   }
 
   ReleaseUnused();
+  return m_contentState.StampIfComplete(complete);
 }
 
 // drawn onto the back buffer right after the video, bypassing the GUI
@@ -329,6 +379,34 @@ void CRenderer::Render(COverlay* o)
   o->Render(state);
 }
 
+std::optional<COverlayContentState::Stamp> CRenderer::ObservedGuiContent(
+    int idx, const CRect& source, const CRect& dest, const CRect& view) const
+{
+  std::unique_lock lock(m_section);
+  if (idx < 0 || idx >= NUM_BUFFERS || idx != m_preparedIdx ||
+      m_rs != source || m_rd != dest || m_rv != view)
+    return std::nullopt;
+
+  // Unsupported overlay types or multiple libass containers cannot be
+  // certified by the current single prepared image-list contract.
+  unsigned int textContainers = 0;
+  for (const auto& element : m_buffers[idx])
+  {
+    if (!element.overlay_dvd)
+      continue;
+    const auto& overlay = *element.overlay_dvd;
+    if (overlay.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ||
+        overlay.IsOverlayType(DVDOVERLAY_TYPE_SPU))
+      continue;
+    if ((!overlay.IsOverlayType(DVDOVERLAY_TYPE_TEXT) &&
+         !overlay.IsOverlayType(DVDOVERLAY_TYPE_SSA)) ||
+        ++textContainers > 1 || m_isSettingsChanged.load() ||
+        !static_cast<const CDVDOverlayLibass&>(overlay).GetLibassHandler())
+      return std::nullopt;
+  }
+  return m_contentState.StampIfComplete(true);
+}
+
 bool CRenderer::HasVisibleOverlay(int idx) const
 {
   std::unique_lock lock(m_section);
@@ -362,6 +440,9 @@ bool CRenderer::HasVisibleOverlay(int idx) const
 
 void CRenderer::SetVideoRect(CRect &source, CRect &dest, CRect &view)
 {
+  std::unique_lock lock(m_section);
+  if (m_rs != source || m_rd != dest || m_rv != view)
+    m_contentState.Invalidate();
   if (m_rv != view) // Screen resolution is changed
   {
     m_rv = view;
@@ -378,30 +459,61 @@ void CRenderer::OnViewChange()
 
 void CRenderer::SetStereoMode(const std::string &stereomode)
 {
+  std::unique_lock lock(m_section);
+  if (m_stereomode != stereomode)
+    m_contentState.Invalidate();
   m_stereomode = stereomode;
 }
 
 void CRenderer::SetSubtitleVerticalPosition(const int value, bool save)
 {
   std::unique_lock lock(m_section);
+  if (m_subtitlePosition != value)
+    m_contentState.Invalidate();
   m_subtitlePosition = value;
 
   if (save && m_subtitleAlign == SUBTITLES::Align::MANUAL)
   {
-    m_subtitlePosResInfo = POSRESINFO_SAVE_CHANGES;
+    m_subtitlePositionSavePending = true;
     // We save the value to XML file settings when playback is stopped
     // to avoid saving to disk too many times
     m_saveSubtitlePosition = true;
   }
 }
 
-void CRenderer::ResetSubtitlePosition()
+CRenderer::SubtitlePositionReference CRenderer::GetSubtitlePositionReference(
+    const RESOLUTION_INFO& resInfo) const
+{
+  return {resInfo.iSubtitles, resInfo.iHeight, resInfo.Overscan.top, m_rv.Height()};
+}
+
+bool CRenderer::SubtitlePositionNeedsReset(const RESOLUTION_INFO& resInfo) const
+{
+  return m_subtitlePositionReference != GetSubtitlePositionReference(resInfo);
+}
+
+void CRenderer::UpdateSubtitlePosition(RESOLUTION_INFO& resInfo)
+{
+  if (m_subtitlePositionSavePending)
+  {
+    // Commit an explicit manual move before considering calibration changes.
+    resInfo.iSubtitles = m_subtitlePosition + m_subtitleVerticalMargin;
+    auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
+    context.SetResInfo(context.GetVideoResolution(), resInfo);
+    m_subtitlePositionReference = GetSubtitlePositionReference(resInfo);
+    m_subtitlePositionSavePending = false;
+  }
+  else if (SubtitlePositionNeedsReset(resInfo))
+    ResetSubtitlePosition(resInfo);
+}
+
+void CRenderer::ResetSubtitlePosition(const RESOLUTION_INFO& resInfo)
 {
   // In the 'pos' var the vertical margin has been substracted because
   // we need to know the actual text baseline position on screen
   int pos{0};
-  m_saveSubtitlePosition = false;
-  RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+  m_subtitlePositionSavePending = false;
+  m_subtitlePositionReference = GetSubtitlePositionReference(resInfo);
 
   if (m_subtitleAlign == SUBTITLES::Align::MANUAL)
   {
@@ -410,7 +522,6 @@ void CRenderer::ResetSubtitlePosition()
         static_cast<float>(resInfo.iHeight) / 100 *
         CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->GetVerticalMarginPerc());
 
-    m_subtitlePosResInfo = resInfo.iSubtitles;
     pos = resInfo.iSubtitles - m_subtitleVerticalMargin;
   }
   else
@@ -420,7 +531,6 @@ void CRenderer::ResetSubtitlePosition()
         static_cast<float>(m_rv.Height()) / 100 *
         CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->GetVerticalMarginPerc());
 
-    m_subtitlePosResInfo = static_cast<int>(m_rv.Height());
     pos = static_cast<int>(m_rv.Height()) - m_subtitleVerticalMargin + resInfo.Overscan.top;
   }
 
@@ -497,46 +607,60 @@ void CRenderer::CreateSubtitlesStyle()
   m_overlayStyle->lineSpacing = settings->GetLineSpacing();
 }
 
-void CRenderer::PrepareOverlays(int idx)
+bool CRenderer::PrepareOverlays(int idx)
 {
   std::unique_lock lock(m_section);
-  if (idx < 0 || idx >= NUM_BUFFERS)
-    return;
+  const bool validSlot = idx >= 0 && idx < NUM_BUFFERS;
+  // A complete empty observation remains valid when selecting another empty
+  // slot. Mutations of the prepared slot and geometry/epoch changes revoke
+  // that witness. Keep the ordinary path when subtitle diagnostics are active.
+  if (validSlot && m_preparedIdx >= 0 && m_preparedIdx < NUM_BUFFERS &&
+      m_buffers[m_preparedIdx].empty() && m_buffers[idx].empty() &&
+      m_contentState.StampIfComplete(true) &&
+      !KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+          KODI::UTILS::VideoDiagnosticCategory::SUBTITLE))
+  {
+    m_preparedIdx = idx;
+    return false;
+  }
 
-  // One libass container is shared by the elements of every slot, and each
-  // ass_render_frame invalidates every image list libass returned before. Clear
-  // the cached lists of all slots, not only this one, so a slot prepared on an
-  // earlier frame never keeps a dangling ASS_Image*. Rendering a different slot
-  // than the one prepared reads this slot's output (PreparedLibassElement).
-  for (auto& buffer : m_buffers)
-    for (auto& element : buffer)
+  m_contentState.BeginObservation();
+  // Only PrepareOverlays writes renderedImages, and only in the slot it
+  // prepares. New elements start null and Release/Flush erase them. Clear
+  // that previous slot before libass can invalidate its image lists, even
+  // when preparing the same slot again or losing the current picture.
+  if (m_preparedIdx >= 0 && m_preparedIdx < NUM_BUFFERS)
+    for (auto& element : m_buffers[m_preparedIdx])
       element.renderedImages = nullptr;
+
+  if (!validSlot)
+  {
+    m_preparedIdx = -1;
+    return m_contentState.FinishObservation();
+  }
+
   m_preparedIdx = idx;
 
-  bool doMarkDirty = false;
+  bool publicationRequired = false;
+  bool pixelsChanged = false;
   bool hasImageSpu = false;
   for (auto& e : m_buffers[idx])
   {
-    // Clear last frame's cached output; libass may have invalidated the
-    // pointer on its next ass_render_frame call.
-    // (assDetectChange is consumed by ConvertLibass, not here.)
-    e.renderedImages = nullptr;
-
     if (!e.overlay_dvd)
       continue;
 
     CDVDOverlay& o = *e.overlay_dvd;
 
     // PGS/DVB and DVD SPU: only added to m_buffers at their visible PTS,
-    // so finding one means it is on screen now. m_textureid == 0 is the
-    // "new arrival" signal (also true every frame for animated PGS where
-    // each frame is a fresh CDVDOverlay). Disappearance is caught after
-    // the loop by the hasImageSpu vs m_prevHadImageSpu check.
+    // so finding one means it is on screen now. Observe its semantic
+    // identity, even if a texture already exists. Keep the existing dirty
+    // retry for a bitmap whose geometry has not yet been converted.
     if (o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) || o.IsOverlayType(DVDOVERLAY_TYPE_SPU))
     {
       hasImageSpu = true;
+      m_contentState.ObserveVisible(e.overlay_dvd);
       if (o.m_textureid == 0)
-        doMarkDirty = true;
+        publicationRequired = true;
       continue;
     }
 
@@ -547,11 +671,13 @@ void CRenderer::PrepareOverlays(int idx)
     if (!ovAss.GetLibassHandler())
       continue;
 
+    RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
     bool updateStyle = !m_overlayStyle || m_isSettingsChanged;
     if (updateStyle)
     {
       m_isSettingsChanged = false;
-      LoadSettings();
+      m_contentState.Invalidate();
+      LoadSettings(resInfo);
       CreateSubtitlesStyle();
     }
 
@@ -582,25 +708,9 @@ void CRenderer::PrepareOverlays(int idx)
         rOpts.sourceHeight = m_rs.Height() * 2;
     }
 
-    // Set position of subtitles based on video calibration settings
-    RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
-    // Keep track of subtitle position value change,
-    // can be changed by GUI Calibration or by window mode/resolution change or
-    // by user manual change (e.g. keyboard shortcut)
-    if (m_subtitlePosResInfo != resInfo.iSubtitles)
-    {
-      if (m_subtitlePosResInfo == POSRESINFO_SAVE_CHANGES)
-      {
-        // m_subtitlePosition has been changed
-        // and has been requested to save the value to resInfo
-        resInfo.iSubtitles = m_subtitlePosition + m_subtitleVerticalMargin;
-        CServiceBroker::GetWinSystem()->GetGfxContext().SetResInfo(
-            CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution(), resInfo);
-        m_subtitlePosResInfo = m_subtitlePosition + m_subtitleVerticalMargin;
-      }
-      else
-        ResetSubtitlePosition();
-    }
+    // Calibration, resolution and frame changes revoke the previous position
+    // reference. A stable reference must not undo a manual session move.
+    UpdateSubtitlePosition(resInfo);
 
     rOpts.m_par = resInfo.fPixelRatio;
 
@@ -666,20 +776,20 @@ void CRenderer::PrepareOverlays(int idx)
     int currentChange = 0;
     e.renderedImages = ovAss.GetLibassHandler()->RenderImage(e.pts, rOpts, updateStyle,
                                                              m_overlayStyle, &currentChange);
+    if (e.renderedImages)
+      m_contentState.ObserveVisible(e.overlay_dvd);
     if (currentChange > 0)
     {
       // Persist on the overlay so a skipped GUI render does not drop the change.
       ovAss.m_pendingChange = currentChange;
-      doMarkDirty = true;
+      pixelsChanged = true;
     }
   }
 
-  // PGS/DVB/SPU disappearance: arrival is caught by m_textureid==0 in
-  // the loop above. Without this, a PGS subtitle ending leaves its
-  // cached bitmap on the GUI plane until something else dirties.
-  if (hasImageSpu != m_prevHadImageSpu)
-    doMarkDirty = true;
-  m_prevHadImageSpu = hasImageSpu;
+  // Compare the complete ordered visible set, including replacements and
+  // disappearance of individual cues or the whole libass container.
+  if (m_contentState.FinishObservation(pixelsChanged))
+    publicationRequired = true;
 
   // Subtitle diagnostic category: log each change in what the renderer holds for the slot.
   if (::KODI::UTILS::VideoDiagnosticControl::IsEnabled(
@@ -702,17 +812,15 @@ void CRenderer::PrepareOverlays(int idx)
       s_lastElements = m_buffers[idx].size();
       s_lastLibassImages = libassImages;
       s_lastImageSpu = hasImageSpu;
-      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
-          ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
-          "SUBTITLE-DIAG prepare idx={} elements={} libassImages={} libassPts={:.3f} "
-          "imageSpu={} markDirty={} videoRect={}x{}",
-          idx, m_buffers[idx].size(), libassImages, libassPts / 1000000.0, hasImageSpu, doMarkDirty,
-          m_rd.Width(), m_rd.Height());
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE, LOGDEBUG,
+                "SUBTITLE-DIAG prepare idx={} elements={} libassImages={} libassPts={:.3f} "
+                "imageSpu={} publicationRequired={} videoRect={}x{}",
+                idx, m_buffers[idx].size(), libassImages, libassPts / 1000000.0, hasImageSpu,
+                publicationRequired, m_rd.Width(), m_rd.Height());
     }
   }
 
-  if (doMarkDirty)
-    MarkDirty();
+  return publicationRequired;
 }
 
 CRenderer::SElement& CRenderer::PreparedLibassElement(SElement& e)
@@ -815,7 +923,9 @@ void CRenderer::Notify(const Observable& obs, const ObservableMessage msg)
     case ObservableMessagePositionChanged:
     {
       std::unique_lock lock(m_section);
-      m_subtitlePosResInfo = POSRESINFO_UNSET;
+      m_contentState.Invalidate();
+      m_subtitlePositionReference.reset();
+      m_subtitlePositionSavePending = false;
       break;
     }
     default:
@@ -823,10 +933,10 @@ void CRenderer::Notify(const Observable& obs, const ObservableMessage msg)
   }
 }
 
-void CRenderer::LoadSettings()
+void CRenderer::LoadSettings(const RESOLUTION_INFO& resInfo)
 {
   const auto settings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
   m_subtitleHorizontalAlign = settings->GetHorizontalAlignment();
   m_subtitleAlign = settings->GetAlignment();
-  ResetSubtitlePosition();
+  ResetSubtitlePosition(resInfo);
 }

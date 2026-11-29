@@ -16,6 +16,8 @@
 class CGUIWindowSystemInfo : public CGUIWindow
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowSystemInfo(void);
   ~CGUIWindowSystemInfo(void) override;
   bool OnMessage(CGUIMessage& message) override;

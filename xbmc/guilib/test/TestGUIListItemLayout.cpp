@@ -20,6 +20,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -40,6 +41,24 @@ public:
   explicit CTestContainer(const CTestContainer& other) : CGUIListContainer(other) {}
 
   using CGUIBaseContainer::Reset;
+  using CGUIBaseContainer::FreeMemory;
+  using CGUIBaseContainer::GetMaterializedItemIndices;
+  using CGUIBaseContainer::HasCurrentMaterializedItemIndex;
+
+  void AddBareItem(const std::shared_ptr<CGUIListItem>& item)
+  {
+    InvalidateMaterializedItems();
+    m_items.emplace_back(item);
+  }
+
+  void Materialize(int index, bool focused = false)
+  {
+    auto& item = *m_items.at(index);
+    item.SetCurrentItem(index + 1);
+    CreateItemLayout(item, focused ? m_focusedLayouts.front() : m_layouts.front(), focused);
+  }
+
+  const std::shared_ptr<CGUIListItem>& Item(int index) const { return m_items.at(index); }
 
   void AddItem(const std::shared_ptr<CGUIListItem>& item)
   {
@@ -128,6 +147,210 @@ private:
   CGUITestComponent m_gui;
 };
 } // namespace
+
+TEST_F(TestGUIListItemLayout, GuiOnlyRetentionQualifiesNormalAndFocusedTemplates)
+{
+  CTestContainer container;
+  LoadLayouts(container);
+  EXPECT_TRUE(container.CanRetainGuiOnlyControl(true));
+}
+
+TEST_F(TestGUIListItemLayout, TemplateRetentionReusesStructureAndRequalifiesAfterMutation)
+{
+  class CCountingGroup : public CGUIControlGroup
+  {
+  public:
+    CCountingGroup() { ControlType = GUICONTROL_LISTGROUP; }
+    bool CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const override
+    {
+      ++checks;
+      return CGUIControlGroup::CanRetainGuiOnlyControl(layoutTemplate, ancestorHidden);
+    }
+    mutable unsigned int checks{0};
+  };
+  class CUnsupportedGroup : public CGUIControlGroup
+  {
+  public:
+    CUnsupportedGroup() { ControlType = GUICONTROL_UNKNOWN; }
+  };
+
+  CTestGroup ancestor;
+  CGUIListItemLayout layout;
+  layout.SetParentControl(&ancestor);
+  CXBMCTinyXML xml;
+  ASSERT_TRUE(xml.Parse(R"(<itemlayout width="100" height="20">
+    <control type="group" id="10"/>
+  </itemlayout>)"s));
+  layout.LoadLayout(xml.RootElement(), 0, false, 100, 100);
+  auto* group = dynamic_cast<CGUIControlGroup*>(ancestor.GetControl(10));
+  ASSERT_NE(group, nullptr);
+  auto* counting = new CCountingGroup;
+  group->AddControl(counting);
+
+  EXPECT_TRUE(layout.CanRetainGuiOnlyControl());
+  EXPECT_TRUE(layout.CanRetainGuiOnlyControl());
+  EXPECT_EQ(counting->checks, 1u);
+
+  // An unknown descendant must revoke the previous positive certificate.
+  auto* unsupported = new CUnsupportedGroup;
+  counting->AddControl(unsupported);
+  EXPECT_FALSE(layout.CanRetainGuiOnlyControl());
+  EXPECT_FALSE(layout.CanRetainGuiOnlyControl());
+  EXPECT_EQ(counting->checks, 2u);
+
+  ASSERT_TRUE(counting->RemoveControl(unsupported));
+  delete unsupported;
+  EXPECT_TRUE(layout.CanRetainGuiOnlyControl());
+  EXPECT_EQ(counting->checks, 3u);
+
+  counting->AddControl(new CUnsupportedGroup);
+  EXPECT_FALSE(layout.CanRetainGuiOnlyControl());
+  counting->ClearAll();
+  EXPECT_TRUE(layout.CanRetainGuiOnlyControl());
+  EXPECT_EQ(counting->checks, 5u);
+}
+
+TEST_F(TestGUIListItemLayout, NestedTemplateAdditionRevokesRetentionCertificate)
+{
+  CTestGroup ancestor;
+  CGUIListItemLayout layout;
+  layout.SetParentControl(&ancestor);
+  CXBMCTinyXML xml;
+  ASSERT_TRUE(xml.Parse(R"(<itemlayout width="100" height="20">
+    <control type="list" id="12">
+      <width>100</width><height>20</height>
+      <itemlayout width="100" height="20"><control type="group" id="13"/></itemlayout>
+    </control>
+  </itemlayout>)"s));
+  layout.LoadLayout(xml.RootElement(), 0, false, 100, 100);
+  ASSERT_TRUE(layout.CanRetainGuiOnlyControl());
+  ASSERT_TRUE(layout.CanRetainGuiOnlyControl());
+
+  auto* nested = dynamic_cast<CGUIBaseContainer*>(ancestor.GetControl(12));
+  ASSERT_NE(nested, nullptr);
+  CXBMCTinyXML appended;
+  ASSERT_TRUE(appended.Parse(R"(<control type="list">
+    <focusedlayout width="100" height="20"><control type="videowindow" id="14"/></focusedlayout>
+  </control>)"s));
+  nested->LoadLayout(appended.RootElement());
+  EXPECT_FALSE(layout.CanRetainGuiOnlyControl());
+}
+
+TEST_F(TestGUIListItemLayout, MaterializedIndexTracksLocalAndExternalAllocations)
+{
+  CTestContainer container;
+  LoadLayouts(container);
+  for (int index = 0; index < 256; ++index)
+    container.AddBareItem(std::make_shared<CGUIListItem>());
+
+  EXPECT_TRUE(container.GetMaterializedItemIndices().empty());
+  ASSERT_TRUE(container.HasCurrentMaterializedItemIndex());
+
+  container.Materialize(150);
+  EXPECT_TRUE(container.HasCurrentMaterializedItemIndex());
+  container.Materialize(3, true);
+  EXPECT_TRUE(container.HasCurrentMaterializedItemIndex());
+  container.Materialize(150, true);
+  EXPECT_TRUE(container.HasCurrentMaterializedItemIndex());
+  EXPECT_EQ(container.GetMaterializedItemIndices(), (std::vector<int>{3, 150}));
+
+  // A layout can be allocated through a shared reference, outside ProcessItem.
+  container.Item(200)->SetLayout(std::make_unique<CGUIListItemLayout>());
+  EXPECT_FALSE(container.HasCurrentMaterializedItemIndex());
+  EXPECT_EQ(container.GetMaterializedItemIndices(), (std::vector<int>{3, 150, 200}));
+
+  container.Item(150)->FreeMemory();
+  EXPECT_TRUE(container.HasCurrentMaterializedItemIndex());
+  EXPECT_EQ(container.GetMaterializedItemIndices(), (std::vector<int>{3, 200}));
+  container.Materialize(150);
+  EXPECT_TRUE(container.HasCurrentMaterializedItemIndex());
+  EXPECT_EQ(container.GetMaterializedItemIndices(), (std::vector<int>{3, 150, 200}));
+
+  container.Reset();
+  EXPECT_TRUE(container.GetMaterializedItemIndices().empty());
+}
+
+TEST_F(TestGUIListItemLayout, MaterializedIndexPreservesSharedAliasesAndKeepRanges)
+{
+  CTestContainer container;
+  LoadLayouts(container);
+  auto shared = std::make_shared<CGUIListItem>();
+  for (int index = 0; index < 256; ++index)
+    container.AddBareItem(index == 5 || index == 190 ? shared : std::make_shared<CGUIListItem>());
+
+  ASSERT_TRUE(container.GetMaterializedItemIndices().empty());
+  container.Materialize(190);
+  // The sparse index must rediscover both occurrences of the shared item.
+  EXPECT_FALSE(container.HasCurrentMaterializedItemIndex());
+  EXPECT_EQ(container.GetMaterializedItemIndices(), (std::vector<int>{5, 190}));
+  container.FreeMemory(180, 200);
+  EXPECT_EQ(shared->GetLayout(), nullptr);
+  EXPECT_TRUE(container.GetMaterializedItemIndices().empty());
+
+  for (int index : {0, 20, 21, 219, 220, 255})
+    container.Materialize(index);
+  container.FreeMemory(220, 20);
+  EXPECT_EQ(container.GetMaterializedItemIndices(), (std::vector<int>{0, 20, 220, 255}));
+  container.FreeMemory(20, 220);
+  EXPECT_EQ(container.GetMaterializedItemIndices(), (std::vector<int>{20, 220}));
+  container.FreeMemory(20, 20);
+  EXPECT_EQ(container.GetMaterializedItemIndices(), (std::vector<int>{20, 220}));
+}
+
+TEST_F(TestGUIListItemLayout, MaterializedDepthKeepsFocusedItemLast)
+{
+  class CDepthWitness : public CGUIControlGroup
+  {
+  public:
+    CDepthWitness(int tag, std::vector<int>& visits) : m_tag(tag), m_visits(visits)
+    {
+      ControlType = GUICONTROL_LISTGROUP;
+    }
+
+    CDepthWitness* Clone() const override { return new CDepthWitness(*this); }
+    void AssignDepth() override { m_visits.emplace_back(m_tag); }
+
+  private:
+    int m_tag;
+    std::vector<int>& m_visits;
+  };
+
+  std::vector<int> visits;
+  CTestGroup ancestor;
+  CTestContainer container;
+  for (int index = 0; index < 256; ++index)
+    container.AddBareItem(std::make_shared<CGUIListItem>());
+
+  // The focused item is at offset + cursor == 0. Each materialized
+  // layout records its depth assignment instead of using the GPU.
+  for (int index : {0, 5, 200})
+  {
+    for (bool focused : {false, true})
+    {
+      const int tag = index * 2 + (focused ? 1 : 0);
+      const int id = tag + 10;
+      CXBMCTinyXML xml;
+      ASSERT_TRUE(xml.Parse("<itemlayout width=\"100\" height=\"20\"><control type=\"group\" id=\""s +
+                            std::to_string(id) + "\"/></itemlayout>"));
+      auto layout = std::make_unique<CGUIListItemLayout>();
+      layout->SetParentControl(&ancestor);
+      layout->LoadLayout(xml.RootElement(), 0, focused, 100, 100);
+      auto* group = dynamic_cast<CGUIControlGroup*>(ancestor.GetControl(id));
+      ASSERT_NE(group, nullptr);
+      group->AddControl(new CDepthWitness(tag, visits));
+      if (focused)
+        container.Item(index)->SetFocusedLayout(std::move(layout));
+      else
+        container.Item(index)->SetLayout(std::move(layout));
+    }
+  }
+
+  container.AssignDepth();
+  EXPECT_EQ(visits, (std::vector<int>{11, 10, 401, 400, 1, 0}));
+  visits.clear();
+  container.AssignDepth();
+  EXPECT_EQ(visits, (std::vector<int>{11, 10, 401, 400, 1, 0}));
+}
 
 TEST_F(TestGUIListItemLayout, ResetReleasesRetainedItemLayouts)
 {

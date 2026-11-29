@@ -1673,8 +1673,9 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   if (!std::dynamic_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream) ||
       m_playerOptions.state.empty())
   {
-    // SetEnableStream only if not visible, when visible OpenStream already implied that stream is enabled
-    if (valid && !visible)
+    // Keep eligible selected text subtitles available while hidden. OpenStream
+    // already enabled the demux stream; visibility is applied by the video player.
+    if (valid && !visible && !KeepHiddenSubtitleStreamEnabled())
       SetEnableStream(m_CurrentSubtitle, false);
 
     SetSubtitleVisibleInternal(visible);
@@ -4100,9 +4101,9 @@ void CVideoPlayer::HandleMessages()
         SetSubtitle(GetSubtitle());
       }
 
-      // Keep the selected demux subtitle stream in sync with subtitle visibility.
+      // Visibility is independent of packet delivery for eligible text subtitles.
       if (m_CurrentSubtitle.id >= 0)
-        SetEnableStream(m_CurrentSubtitle, isVisible);
+        SetEnableStream(m_CurrentSubtitle, isVisible || KeepHiddenSubtitleStreamEnabled());
 
       SetSubtitleVisibleInternal(isVisible);
 
@@ -4256,11 +4257,19 @@ void CVideoPlayer::HandleMessages()
 
       m_playSpeed = speed;
 
+      const bool wasBuffering =
+          m_caching == CACHESTATE_INIT || m_caching == CACHESTATE_FULL;
+
       m_caching = CACHESTATE_DONE;
       m_clock.SetSpeed(speed);
       m_VideoPlayerAudio->SetSpeed(speed);
       m_VideoPlayerVideo->SetSpeed(speed);
       m_streamPlayerSpeed = speed;
+
+      // Speed commands can complete caching without passing through
+      // SetCaching(). Publish the same buffering-exit notification.
+      if (wasBuffering)
+        m_callback.OnPlayBackBuffering(false);
 
       CLog::Log(LOGDEBUG,
                 "PLAYSPEED applied current={} caching={} streamSpeed={} "
@@ -4829,6 +4838,19 @@ void CVideoPlayer::SetEnableStream(CCurrentStream& current, bool isEnabled)
   {
     m_pDemuxer->EnableStream(current.demuxerId, current.id, isEnabled);
   }
+}
+
+bool CVideoPlayer::KeepHiddenSubtitleStreamEnabled() const
+{
+  // Only the selected, ordinary embedded text stream in finite file playback.
+  // Do not change forced, bitmap, disc, live or add-on subtitle policy.
+  const auto& subtitle = m_CurrentSubtitle;
+  return subtitle.id >= 0 && STREAM_SOURCE_MASK(subtitle.source) == STREAM_SOURCE_DEMUX &&
+         (subtitle.hint.codec == AV_CODEC_ID_SUBRIP || subtitle.hint.codec == AV_CODEC_ID_TEXT) &&
+         !(subtitle.hint.flags & StreamFlags::FLAG_FORCED) && m_pInputStream &&
+         m_pInputStream->IsStreamType(DVDSTREAM_TYPE_FILE) && !m_pInputStream->IsRealtime() &&
+         dynamic_cast<const CDVDDemuxFFmpeg*>(m_pDemuxer.get()) && !EvaluateIsStreaming() &&
+         m_pInputStream->CanSeek() && m_pInputStream->GetLength() > 0;
 }
 
 void CVideoPlayer::SetSubtitleVisibleInternal(bool bVisible)
@@ -6991,6 +7013,12 @@ void CVideoPlayer::FrameMove()
   m_renderManager.FrameMove();
 }
 
+bool CVideoPlayer::ProgressOwnerVideoSelection(
+    const CRenderManager* manager, const KODI::VIDEO::VideoSelectionDeadline& observation)
+{
+  return manager == &m_renderManager && m_renderManager.ProgressOwnerVideoSelection(observation);
+}
+
 void CVideoPlayer::Render(bool clear, uint32_t alpha, bool gui)
 {
   m_renderManager.Render(clear, 0, alpha, gui);
@@ -7032,6 +7060,11 @@ void CVideoPlayer::TriggerUpdateResolution()
 bool CVideoPlayer::IsRenderingVideo() const
 {
   return m_renderManager.IsConfigured();
+}
+
+bool CVideoPlayer::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) const
+{
+  return m_renderManager.CanSkipPlayerGuiPassForRetainedVideo(subtitleWork);
 }
 
 bool CVideoPlayer::HasVisibleOverlay() const

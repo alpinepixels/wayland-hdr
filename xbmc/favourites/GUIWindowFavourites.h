@@ -13,6 +13,8 @@
 class CGUIWindowFavourites : public CGUIMediaWindow
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowFavourites();
   ~CGUIWindowFavourites() override;
 

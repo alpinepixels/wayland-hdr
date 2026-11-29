@@ -84,6 +84,14 @@ enum class VulkanRuntimeState
   TERMINAL,
 };
 
+//! Owner scheduling result, never presentation authority.
+enum class VulkanOwnerFrameProgress
+{
+  REJECTED,
+  RECONCILIATION_ATTEMPTED,
+  DOWNSTREAM_PENDING,
+};
+
 struct VulkanRuntimeRealizationKey
 {
   KODI::WINDOWING::PresentationSurfaceIdentity surface;
@@ -261,6 +269,9 @@ public:
     bool submittedSourceLessPqOutput{};
     uint64_t submittedPqPublicationGeneration{};
     VulkanOutputTargetHandle submittedPqOutputHandle{};
+    // Exact receipt of this invocation's lifecycle Present call, if reached.
+    // A missing receipt is not an asynchronous completion or presentation permit.
+    std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
   };
 
   enum class NativeCreateStatus
@@ -487,6 +498,35 @@ public:
     return IsLocallyQuiescent() && IsSharedFoundationQuiescent();
   }
   [[nodiscard]] VulkanRuntimeOutstandingOwnership ObserveOutstandingOwnership() const noexcept;
+  //! Owner-local scheduling observation of an accepted SDR composition/output operation.
+  //! It never advances either executor or transfers ownership.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingSdrFrameCompletion() const noexcept;
+  //! Observe accepted commands across the runtime's execution stages, independent of encoding.
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency>
+  ObservePendingExecutionCompletion() const noexcept;
+  //! Settle only an accepted native presentation copy after exact GPU completion.
+  //! Does not acquire an image, issue a present, or prove compositor release/presentation.
+  //! True means the existing transaction was serviced, not that every dependency is settled.
+  [[nodiscard]] bool ReconcileCompletedNativePresentationCopy(
+      const VulkanCompletionToken& completion) noexcept;
+  //! Reconcile accepted ordinary frame execution after its exact completion. Owner only.
+  //! No new frame admission, WSI acquisition or native presentation. Lifecycle and queued
+  //! preparation remain separately qualified; publication can still await other dependencies.
+  [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
+  ReconcileCompletedFrameExecution(const VulkanCompletionToken& completion,
+                                   uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Reconcile one already accepted ordinary SDR video transaction after exact GPU completion.
+  //! Owner thread only; callers must separately qualify the active controller and application
+  //! work/deadline authority. No new source selection, graph admission or native presentation.
+  //! A returned coordinator state is not permission to skip the next application pass.
+  [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
+  ReconcileCompletedSdrVideoForOwnerWait(const VulkanCompletionToken& completion,
+                                        uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Reconcile one exact accepted ordinary frame at the qualified owner boundary. Only the
+  //! existing source-correlated SDR continuation may request a downstream compatibility wait.
+  [[nodiscard]] VulkanOwnerFrameProgress ProgressCompletedFrameForOwner(
+      const VulkanCompletionToken& completion,
+      std::optional<::VideoPictureIdentity> requiredSource = std::nullopt) noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
   [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept
@@ -1085,11 +1125,22 @@ public:
   }
   [[nodiscard]] bool BeginFrame() noexcept;
   [[nodiscard]] bool EndFrame() noexcept;
+  //! Observation belongs to this exact progression call and runtime, never a wait permit.
+  struct NativeVideoAdmissionObservation
+  {
+    uint64_t runtimeOwner{};
+    uint64_t runtimeGeneration{};
+    VulkanNativeProgressOrigin origin{VulkanNativeProgressOrigin::UNSPECIFIED};
+    uint64_t diagnosticOpportunityIdentity{};
+    VulkanVideoAdmissionObservation admission;
+  };
+
   //! Progresses existing work and publishes completed output, but never initiates SDR WSI
   //! presentation. The legacy return is false; target-qualified PresentRender owns admission.
   bool ProgressNativeFrameWork(
       VulkanNativeProgressOrigin origin = VulkanNativeProgressOrigin::UNSPECIFIED,
-      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      uint64_t diagnosticOpportunityIdentity = 0,
+      NativeVideoAdmissionObservation* admission = nullptr) noexcept;
   //! Performs one nonblocking completion observation for exact active NORMAL SDR GUI-only work.
   //! Does not admit work or touch WSI; PresentRender retains callback and native-issue authority.
   [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
@@ -1122,7 +1173,15 @@ public:
       uint64_t diagnosticOpportunityIdentity = 0,
       const VulkanFirstCandidateSdrBinding* firstCandidateSdrBinding = nullptr,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-          beforeNativePresent = {}) noexcept;
+          beforeNativePresent = {},
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforePqNativePresent = {},
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {},
+      bool ordinaryGuiPresentation = false) noexcept;
+  [[nodiscard]] bool IsCurrentOrdinaryGuiDemandSettled() const noexcept;
+  [[nodiscard]] bool ObserveOrdinaryGuiPresentationFeedback(
+      uint64_t feedbackId, const KODI::WINDOWING::PresentationSurfaceIdentity& surface,
+      bool presented) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
   [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
@@ -1148,6 +1207,10 @@ private:
   friend class TEST::VulkanRuntimeBundleTestAccess;
   friend class TEST::VulkanRuntimeGenerationControllerTestAccess;
   friend class KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan;
+
+  void ReconcilePendingSdrPresentation(VulkanSdrWaylandPresentationCoordinator& presentation,
+                                       uint64_t diagnosticOpportunityIdentity) noexcept;
+  void ReconcilePendingPqPresentation() noexcept;
 
   //! Acquire a storage pin before returning the graph pointer. expectedGraph, when supplied,
   //! must be the exact graph already protected by another pin (for example the output ack).
@@ -1240,7 +1303,8 @@ private:
   bool ProgressNativeFrameWork(
       NativeFrameProgressMode mode,
       VulkanNativeProgressOrigin origin = VulkanNativeProgressOrigin::UNSPECIFIED,
-      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      uint64_t diagnosticOpportunityIdentity = 0,
+      NativeVideoAdmissionObservation* admission = nullptr) noexcept;
   void LogVideoGuiCompositionState(uint8_t phase,
                                    int operationResult = -1,
                                    const VideoPictureIdentity* compositionSource = nullptr) noexcept;
@@ -1252,7 +1316,10 @@ private:
       uint64_t diagnosticOpportunityIdentity = 0,
       VulkanCompletedSdrOutputPublication* candidateSdrPublication = nullptr,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-          beforeNativePresent = {}) noexcept;
+          beforeNativePresent = {},
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforePqNativePresent = {},
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {}) noexcept;
   VulkanNativeFrameProgressResult ProgressNativeFrame(NativeFrameProgressMode mode) noexcept;
   VulkanRuntimeState m_state{VulkanRuntimeState::UNINITIALIZED};
   bool m_quiescenceReached{};

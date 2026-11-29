@@ -224,6 +224,11 @@ public:
   {
     return m_state == VulkanCompositionFrameStatus::PENDING && m_token.IsValid();
   }
+  //! The exact issued marker, not the next hypothetical timeline value.
+  [[nodiscard]] std::optional<VulkanCompletionToken> PendingCompletionToken() const noexcept
+  {
+    return HasPendingCompletionToken() ? std::optional{m_token} : std::nullopt;
+  }
   [[nodiscard]] uint64_t PendingCompletionValue() const noexcept
   {
     return HasPendingCompletionToken() ? m_token.timelineValue : 0;

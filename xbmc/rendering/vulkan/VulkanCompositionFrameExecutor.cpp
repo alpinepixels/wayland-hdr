@@ -796,7 +796,8 @@ VulkanCompositionFrameStatus VulkanCompositionFrameExecutor::Execute(
        outputIdentity.slotGeneration, outputIdentity.targetGeneration,
        m_executionContext.contextGeneration});
 
-  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::COMPOSITION) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     ReleasePreIssue();

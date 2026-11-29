@@ -73,6 +73,16 @@ public:
     return font.CopyCharToTexture(&glyph, x, y, x, y);
   }
 
+  static auto CachedColorRuns(const CGUIFontTTFVulkan& font, unsigned int handle)
+  {
+    return font.m_buffers.at(handle).colorRuns;
+  }
+
+  static bool HasBuffer(const CGUIFontTTFVulkan& font, unsigned int handle)
+  {
+    return font.m_buffers.find(handle) != font.m_buffers.end();
+  }
+
   static float TextureScaleY(const CGUIFontTTFVulkan& font) { return font.m_textureScaleY; }
 };
 
@@ -629,4 +639,59 @@ TEST(GUIFontTTFVulkan, OrdinaryGuiVertexTransformRemainsTheSharedOracle)
   EXPECT_FLOAT_EQ(ordinaryVertex.x, context.ScaleFinalXCoord(x, y));
   EXPECT_FLOAT_EQ(ordinaryVertex.y, context.ScaleFinalYCoord(x, y));
   EXPECT_FLOAT_EQ(ordinaryVertex.z, context.ScaleFinalZCoord(x, y));
+}
+
+TEST(GUIFontTTFVulkan, CachedGlyphColorRunsFollowBufferLifetime)
+{
+  CGUIFontTTFVulkan font("cached-color-runs");
+  std::vector<SVertex> vertices(12);
+  for (size_t i = 0; i < vertices.size(); ++i)
+  {
+    vertices[i].r = 0xff;
+    vertices[i].g = i >= 4 && i < 8 ? 0 : 0xff;
+    vertices[i].b = 0xff;
+    vertices[i].a = 0xff;
+  }
+  auto buffer = font.CreateVertexBuffer(vertices);
+  const auto handle = buffer.bufferHandle;
+  const std::vector<std::pair<size_t, size_t>> expected{{0, 4}, {4, 8}, {8, 12}};
+  EXPECT_EQ(CGUIFontTTFVulkanTestAccess::CachedColorRuns(font, handle), expected);
+  // Editing the input after creation cannot affect the immutable cached mesh.
+  vertices[4].g = 0xff;
+  EXPECT_EQ(CGUIFontTTFVulkanTestAccess::CachedColorRuns(font, handle), expected);
+  font.DestroyVertexBuffer(buffer);
+  EXPECT_FALSE(CGUIFontTTFVulkanTestAccess::HasBuffer(font, handle));
+  EXPECT_EQ(buffer.bufferHandle, 0U);
+}
+
+TEST(GUIFontTTFVulkan, PreparedVertexTransformMatchesOriginalPerVertexArithmetic)
+{
+  const auto matrix = TransformMatrix::CreateTranslation(19.25F, -7.375F) *
+                      TransformMatrix::CreateScaler(1.75F, 2.25F);
+  const GUIFontTTFTransformSnapshot snapshot(matrix, 0.625F, 0.375F, 4.0F,
+                                              CRect{0, 0, 100, 100});
+  for (const float translateX : {-3.125F, 0.0F, 20.5F})
+  {
+    const float translateY = translateX * 0.75F;
+    const float offsetX = -2.25F;
+    const float offsetY = 3.125F;
+    const GUIFontTTFVulkanGeometry::PreparedVertexTransform prepared(
+        snapshot, translateX, translateY, offsetX, offsetY);
+    for (const float sourceX : {-1.0F, 0.0F, 1.125F, 42.75F})
+    {
+      const float sourceY = sourceX * -0.875F;
+      const float pixelX = matrix.TransformXCoord(translateX, translateY, 0.0F);
+      const float pixelY = matrix.TransformYCoord(translateX, translateY, 0.0F);
+      const float correctionX = -pixelX + std::round(pixelX);
+      const float correctionY = -pixelY + std::round(pixelY);
+      float x = (sourceX + correctionX) * snapshot.guiScaleX + translateX + offsetX;
+      float y = (sourceY + correctionY) * snapshot.guiScaleY + translateY + offsetY;
+      float z = 0.0F;
+      matrix.TransformPosition(x, y, z);
+      const auto actual = prepared.Apply(sourceX, sourceY);
+      EXPECT_EQ(actual.x, x);
+      EXPECT_EQ(actual.y, y);
+      EXPECT_EQ(actual.z, z);
+    }
+  }
 }

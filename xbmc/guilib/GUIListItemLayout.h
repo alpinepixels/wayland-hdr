@@ -13,6 +13,8 @@
 #include "guilib/guiinfo/GUIInfoLabel.h"
 #include "threads/SystemClock.h"
 
+#include <cstdint>
+
 class CGUIListItem;
 class CFileItem;
 class CLabelInfo;
@@ -27,6 +29,10 @@ public:
   void LoadLayout(TiXmlElement *layout, int context, bool focused, float maxWidth, float maxHeight);
   void Process(CGUIListItem *item, int parentID, unsigned int currentTime, CDirtyRegionList &dirtyregions);
   void Render(CGUIListItem *item, int parentID);
+  // Template qualification is structural: visibility and processed state are
+  // deliberately not authoritative here. Live controls are still checked live.
+  bool CanRetainGuiOnlyControl() const;
+  static void InvalidateRetentionTemplateCache();
   float Size(ORIENTATION orientation) const;
   unsigned int GetFocusedItem() const;
   void SetFocusedItem(unsigned int focus);
@@ -71,5 +77,9 @@ protected:
   std::chrono::milliseconds m_infoUpdateMillis =
       XbmcThreads::EndTime<decltype(m_infoUpdateMillis)>::Max();
   XbmcThreads::EndTime<> m_infoUpdateTimeout;
+
+private:
+  mutable uint64_t m_retentionTemplateRevision{0};
+  mutable bool m_retentionTemplateEligible{false};
 };
 

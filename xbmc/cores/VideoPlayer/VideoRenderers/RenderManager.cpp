@@ -7,6 +7,7 @@
  */
 
 #include "RenderManager.h"
+#include "utils/RenderEligibilityDiagnostics.h"
 
 #include "RenderFlushTransaction.h"
 #include "cores/VideoPlayer/FelVideoCapture.h"
@@ -29,6 +30,7 @@
 #include "PresentationCadenceTrace.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/RendererLibplacebo.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
@@ -50,6 +52,7 @@
 #include "utils/StringUtils.h"
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
+#include "rendering/RenderSystem.h"
 #include "utils/FlightRecorder.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/GuiSdrPeakLuminance.h"
@@ -1298,7 +1301,10 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
     }
 
     std::unique_lock presentationLock(m_presentlock);
-    current = GetCurrentPresentation();
+    if (const auto* frame = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT))
+      current = *frame;
+    else
+      current = PresentationFrame::ReservedPresentation();
     publishedColor = m_colorPolicySnapshotOwner.GetPublished();
   }
 
@@ -6650,6 +6656,11 @@ bool CRenderManager::Configure(const VideoPicture& picture,
         picture.sourceContributorIdentity.timelineGeneration);
   }
 
+  // Configuration is now published for the owner. Notify outside both scheduler locks.
+  if (const auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::VIDEO_ADMISSION,
+                              picture.sourceContributorIdentity.packetSequence);
+
   if (!m_stateEvent.Wait(1000ms))
   {
     KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -7474,6 +7485,132 @@ void CRenderManager::SetConfigurationResult(bool configured)
   m_stateEvent.Set();
 }
 
+bool CRenderManager::CanWaitForVideoProducer() const
+{
+  KODI::UTILS::RenderEligibilityProbe probe;
+  const bool eligible = [&]()
+  {
+    std::unique_lock stateLock(m_statelock);
+    std::unique_lock presentationLock(m_presentlock);
+
+    return probe.Check(static_cast<bool>(m_renderState == STATE_CONFIGURED), "not-configured") &&
+        probe.Check(static_cast<bool>(m_pRenderer), "no-renderer") &&
+        probe.Check(static_cast<bool>(m_acceptingPresentations), "admission-closed") &&
+        probe.Check(static_cast<bool>(!m_ownershipInvariantFailed), "ownership-fault") &&
+        probe.Check(static_cast<bool>(!m_admissionClosurePendingRevocation), "revocation-pending") &&
+        probe.Check(static_cast<bool>(m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING), "scheduler-not-running") &&
+        probe.Check(static_cast<bool>(m_presentstep == PRESENT_IDLE), "presentation-not-idle") &&
+        probe.Check(static_cast<bool>(!m_forceNext), "forced-next") &&
+        probe.Check(static_cast<bool>(m_queued.empty()), "queue-not-empty") &&
+        probe.Check(static_cast<bool>(m_current == RenderFrameHandle::ReservedPresentation()), "current-frame-owned") &&
+        probe.Check(static_cast<bool>(m_past == RenderFrameHandle{}), "past-frame-owned") &&
+        probe.Check(static_cast<bool>(m_QueueSize > 1), "insufficient-capacity") &&
+        probe.Check(static_cast<bool>(CountSlots(RenderSlotState::FREE) == m_QueueSize - 1), "slots-not-free");
+  }();
+
+  static thread_local KODI::UTILS::RenderEligibilityCounters
+      schedulerEligibility{"producer-scheduler"};
+  schedulerEligibility.Record(probe.Reason());
+  return eligible;
+}
+
+std::optional<CRenderManager::EarlyVideoSelectionWindow>
+CRenderManager::ConsumeEarlyVideoSelectionWindow(const VideoPictureIdentity& presentedSource)
+{
+  const auto observed = m_earlyVideoSelection;
+  m_earlyVideoSelection.reset();
+  if (!observed || observed->presentedSource != presentedSource ||
+      !IsEarlyVideoSelectionWindowCurrent(*observed))
+    return std::nullopt;
+  return observed;
+}
+
+bool CRenderManager::IsEarlyVideoSelectionWindowCurrent(
+    const EarlyVideoSelectionWindow& observed) const
+{
+  // This is an owner-local witness. Neither reading it nor rejecting it
+  // changes the scheduler, the queue or any presentation permission.
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  return IsEarlyVideoSelectionWindowCurrentLocked(observed);
+}
+
+bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
+    const EarlyVideoSelectionWindow& observed) const
+{
+  if (observed.observationGeneration == 0 ||
+      observed.observationGeneration != m_earlyVideoSelectionGeneration)
+    return false;
+
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer || !m_showVideo ||
+      !m_acceptingPresentations || m_ownershipInvariantFailed ||
+      m_admissionClosurePendingRevocation || m_forceNext || m_clockSync.m_enabled ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      m_schedulerLifecycleGeneration != observed.lifecycleGeneration ||
+      m_presentstep != PRESENT_READY || m_queued.empty() ||
+      m_queued.front() != observed.next || m_current != observed.current ||
+      m_past.HasGeneration() || CountSlots(RenderSlotState::RETIRING) != 0 ||
+      CountSlots(RenderSlotState::SUBMITTING) != 0)
+    return false;
+
+  const auto current = GetCurrentPresentation();
+  if (current.identity != observed.presentedSource || current.handle != observed.current ||
+      current.presentMethod != PRESENT_METHOD_SINGLE)
+    return false;
+
+  const auto clock = m_dvdClock.GetTimingSnapshot();
+  if (clock.timelineGeneration != observed.timelineGeneration ||
+      clock.playbackStateGeneration != observed.playbackGeneration ||
+      GetPlaybackModeLocked(clock) != KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD)
+    return false;
+  return true;
+}
+
+std::optional<std::chrono::steady_clock::time_point>
+CRenderManager::GetCurrentEarlyVideoSelectionDeadline(
+    const KODI::VIDEO::VideoSelectionDeadline& observed) const
+{
+  if (!IsEarlyVideoSelectionWindowCurrent(observed.witness))
+    return std::nullopt;
+  return observed.deadline;
+}
+
+bool CRenderManager::ProgressOwnerVideoSelection(
+    const KODI::VIDEO::VideoSelectionDeadline& observed)
+{
+  if (std::chrono::steady_clock::now() < observed.deadline)
+    return false;
+
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  if (!IsEarlyVideoSelectionWindowCurrentLocked(observed.witness) ||
+      m_bTriggerUpdateResolution || !m_playerPort)
+    return false;
+
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->IsFrameLatencyAdjustmentRefreshAnchored())
+    return false;
+
+  // Refresh timing policy with the same state-lock scope as FrameMove.
+  // Configuration and resolution changes remain ordinary media obligations.
+  presentationLock.unlock();
+  CheckEnableClockSync();
+  presentationLock.lock();
+  if (m_bTriggerUpdateResolution ||
+      !IsEarlyVideoSelectionWindowCurrentLocked(observed.witness))
+    return false;
+
+  // Consume the exact observation before re-evaluating. The scheduler samples
+  // current media time and applies its existing generation-checked decision.
+  // As in FrameMove, keep the presentation lock, not the state lock, across
+  // the selection transaction. Flip and all other media duties remain separate.
+  ++m_earlyVideoSelectionGeneration;
+  m_earlyVideoSelection.reset();
+  stateLock.unlock();
+  PrepareNextRender();
+  return true;
+}
+
 bool CRenderManager::IsConfigured() const
 {
   std::unique_lock lock(m_statelock);
@@ -7510,8 +7647,50 @@ bool CRenderManager::IsPresenting()
     return false;
 }
 
+void CRenderManager::ServiceFrameMoveSelectionLocked()
+{
+  // An independent selection can leave the last queued frame in PRESENT_FLIP.
+  // Do not erase that committed selection before consuming its flip.
+  if (m_queued.empty() && m_presentstep != PRESENT_FLIP)
+  {
+    m_presentstep = PRESENT_IDLE;
+  }
+  else
+  {
+    m_presentTimer.Set(1000ms);
+  }
+
+  if (m_presentstep == PRESENT_READY)
+  {
+    PrepareNextRender();
+  }
+
+  if (m_presentstep == PRESENT_FLIP)
+  {
+    const PresentationFrame flipFrame = GetCurrentPresentation();
+
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RENDER_MANAGER,
+        KODI::UTILS::FlightEvent::SELECT, 1, 0,
+        {flipFrame.identity.epoch, flipFrame.identity.sequence,
+         flipFrame.identity.timelineGeneration,
+         static_cast<uint64_t>(flipFrame.handle.index),
+         flipFrame.handle.generation, 0, 0, 0});
+
+    CLog::LogF(LOGDEBUG,
+               "VIDEOPRESENT flip-consumed frame={} past={} queued={} retiring={} free={}",
+               flipFrame.ToString(), m_past.ToString(), m_queued.size(),
+               CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
+
+    m_presentstep = PRESENT_FRAME;
+    m_presentevent.notifyAll();
+  }
+}
+
 void CRenderManager::FrameMove()
 {
+  ++m_earlyVideoSelectionGeneration;
+  m_earlyVideoSelection.reset();
   const uint64_t frameMoveStartNs = KODI::UTILS::FlightRecorderIsEnabled()
                                         ? KODI::UTILS::FlightRecorderMonotonicNowNs()
                                         : 0;
@@ -7611,40 +7790,7 @@ void CRenderManager::FrameMove()
     ++m_retirementReaperHeartbeatSequence;
     m_lastRetirementReaperHeartbeat = reaperNow;
 
-    if (m_queued.empty())
-    {
-      m_presentstep = PRESENT_IDLE;
-    }
-    else
-    {
-      m_presentTimer.Set(1000ms);
-    }
-
-    if (m_presentstep == PRESENT_READY)
-    {
-      PrepareNextRender();
-    }
-
-    if (m_presentstep == PRESENT_FLIP)
-    {
-      const PresentationFrame flipFrame = GetCurrentPresentation();
-
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::RENDER_MANAGER,
-          KODI::UTILS::FlightEvent::SELECT, 1, 0,
-          {flipFrame.identity.epoch, flipFrame.identity.sequence,
-           flipFrame.identity.timelineGeneration,
-           static_cast<uint64_t>(flipFrame.handle.index),
-           flipFrame.handle.generation, 0, 0, 0});
-
-      CLog::LogF(LOGDEBUG,
-                 "VIDEOPRESENT flip-consumed frame={} past={} queued={} retiring={} free={}",
-                 flipFrame.ToString(), m_past.ToString(), m_queued.size(),
-                 CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
-
-      m_presentstep = PRESENT_FRAME;
-      m_presentevent.notifyAll();
-    }
+    ServiceFrameMoveSelectionLocked();
 
     if (m_presentstep == PRESENT_IDLE && m_past.index >= 0 &&
         !UsesQualifiedPresentationDrawContract(m_pRenderer))
@@ -7854,11 +8000,40 @@ void CRenderManager::FrameMove()
                                 firstFrame);
 
   // Run libass for the current PTS and cache the output for ConvertLibass
-  // to use during the render pass. PrepareOverlays MarkDirty's on libass
-  // changes and on PGS/DVB/SPU arrival/disappearance.
+  // to use during the render pass. Overlay preparation reports publication
+  // demand; the owner chooses how to request reconstruction.
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
-  if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
-    m_overlays.PrepareOverlays(snapshot.current.handle.index);
+  // Native subtitle observation must use the current geometry, not the geometry
+  // from the last GUI reconstruction (which may now be retained indefinitely).
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  const bool independentGui = winSystem && winSystem->GetName() == "wayland-vulkan" &&
+                              m_pRenderer->SupportsIndependentPlayerGuiReuse();
+  CRect src, dst, view;
+  if (independentGui)
+  {
+    m_pRenderer->GetVideoRect(src, dst, view);
+    m_overlays.SetVideoRect(src, dst, view);
+  }
+  const int overlayIndex = snapshot.current.handle.QueueIndexValid(m_QueueSize)
+                               ? snapshot.current.handle.index
+                               : -1;
+  if (m_overlays.PrepareOverlays(overlayIndex))
+  {
+    auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+    // Keep the legacy notification for unsupported content, missing pictures,
+    // and other rendering paths. Complete native observations have an
+    // independent publication obligation, including an empty subtitle image.
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+    if (independentGui && m_pRenderer->HasVideoPlane() && !m_pRenderer->IsGuiLayer() &&
+        winSystem->GetGfxContext().IsFullScreenVideo() &&
+        winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+        CGUIWindowManager::IsRetainedVideoOsdEnabled() &&
+        !settings->m_guiSmartRedraw && !settings->m_guiVisualizeDirtyRegions &&
+        m_overlays.ObservedGuiContent(overlayIndex, src, dst, view))
+      windowManager.RequestGuiPublication();
+    else
+      windowManager.MarkDirty();
+  }
 
   ManageCaptures();
   ApplyPresentationTargetRetirementProgress();
@@ -9420,14 +9595,16 @@ void CRenderManager::ServiceVideoCaptures(const PresentationFrame& frame)
 
 CRenderManager::PresentationFrame CRenderManager::GetCurrentPresentation() const
 {
-  const auto current = GetSlotPresentation(m_current, RenderSlotState::PRESENT_CURRENT);
-  return current.value_or(PresentationFrame::ReservedPresentation());
+  if (const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT))
+    return *current;
+  return PresentationFrame::ReservedPresentation();
 }
 
 CRenderManager::PresentationFrame CRenderManager::GetPastPresentation() const
 {
-  const auto past = GetSlotPresentation(m_past, RenderSlotState::PRESENT_PAST);
-  return past.value_or(PresentationFrame{});
+  if (const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST))
+    return *past;
+  return {};
 }
 
 std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> CRenderManager::
@@ -9690,8 +9867,18 @@ void CRenderManager::RevokeOutputShadowAuthorizationLocked(
       m_transferredCanonicalIdleSdrSuccessor->authorization.owner ==
           KODI::VIDEO::OutputAuthorizationOwner::SYSTEM_NEUTRAL;
 
+  // Activation-deferred and mixed-cause invalidations retain the original conservative
+  // behaviour. A timeline-only exception must not survive coalescing with another cause.
+  if (outputShadowInvalidationMode ==
+          CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE &&
+      m_outputAuthorizationMailbox.ActivationDeferred())
+    outputShadowInvalidationMode = CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
+
   if (invalidationPending)
   {
+    if (outputShadowInvalidationMode !=
+        CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE)
+      m_outputAuthorizationMailbox.DisallowPendingTimelineRebind();
     snapshot.drainOutputShadowMailbox = true;
     complete(VideoAuthorityTargetOutcome::NO_OBLIGATION);
     return;
@@ -9979,6 +10166,8 @@ CRenderManager::BeginAuthorityRevocationLocked(
       outputShadowInvalidationMode =
           resetWithoutPhysicalTarget
               ? KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR
+          : request.event == KODI::VIDEO::VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION
+              ? KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE
               : KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
     }
   }
@@ -10936,12 +11125,14 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
   while (true)
   {
     std::optional<KODI::VIDEO::CurrentOutputMailboxEvent> event;
+    bool needsTimelineRebindWitness{false};
     uint8_t deferredDiagnostics{0};
     {
       std::unique_lock shadowLock(m_outputShadowMutex);
       if (m_outputAuthorizationMailbox.ActivationDeferred())
         return;
       event = m_outputAuthorizationMailbox.Peek();
+      needsTimelineRebindWitness = m_outputShadowObserver.NeedsTimelineRebindWitness();
       deferredDiagnostics = m_outputShadowDeferredDiagnostics;
       m_outputShadowDeferredDiagnostics = 0;
     }
@@ -11004,9 +11195,12 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       afterPreparation();
 
     std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> exactActiveTarget;
-    if (event->type == KODI::VIDEO::CurrentOutputMailboxEventType::INVALIDATION &&
-        event->invalidationMode ==
-            KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT)
+    using InvalidationMode = KODI::VIDEO::CurrentOutputInvalidationMode;
+    using MailboxEventType = KODI::VIDEO::CurrentOutputMailboxEventType;
+    if ((event->type == MailboxEventType::INVALIDATION &&
+         (event->invalidationMode == InvalidationMode::REQUALIFY_COMMITTED_OUTPUT ||
+          event->invalidationMode == InvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE)) ||
+        (event->type == MailboxEventType::COMMAND && needsTimelineRebindWitness))
     {
       const auto presentation = m_presentationTargetAuthority.Snapshot();
       if (presentation.active && presentation.active->AdmitsNewUse())
@@ -11328,6 +11522,68 @@ CRenderManager::PresentationSnapshot CRenderManager::GetPresentationSnapshot() c
   return {GetCurrentPresentation(), m_past, m_presentstep};
 }
 
+bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) const
+{
+  if (subtitleWork)
+    *subtitleWork = false;
+  if (!ValidateRendererLifecycleThread())
+    return false;
+
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer ||
+      !m_pRenderer->SupportsIndependentPlayerGuiReuse() ||
+      m_pRenderer->IsGuiLayer() || !m_pRenderer->HasVideoPlane() ||
+      !m_acceptingPresentations || m_terminalShutdownPending ||
+      m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      !m_showVideo.load())
+    return false;
+
+  const auto current = GetCurrentPresentation();
+  if (!current.handle.QueueIndexValid(m_QueueSize) ||
+      !current.handle.HasGeneration() ||
+      !current.identity.IsPresentationAdmissible() ||
+      current.identity.timelineGeneration != m_dvdClock.GetTimelineGeneration())
+    return false;
+
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto* renderSystem = CServiceBroker::GetRenderSystem();
+  const bool nativeSubtitleRetention = winSystem && renderSystem &&
+      winSystem->GetName() == "wayland-vulkan" &&
+      renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
+      winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF;
+  if (nativeSubtitleRetention)
+  {
+    CRect src, dst, view;
+    m_pRenderer->GetVideoRect(src, dst, view);
+    const auto observed = m_overlays.ObservedGuiContent(current.handle.index, src, dst, view);
+    const bool required = !observed ||
+        !renderSystem->HasCurrentGuiSubtitleContent(observed->epoch, observed->revision);
+    if (subtitleWork)
+      *subtitleWork = required;
+    if (required)
+      return false;
+  }
+  else if (m_overlays.HasVisibleOverlay(current.handle.index))
+    return false;
+
+  if (m_renderDebug || m_renderedDebugOverlay || m_bTriggerUpdateResolution)
+    return false;
+
+  // Preserve the GUI-side output-preparation collector whenever the
+  // output shadow has unresolved transition or mailbox obligations.
+  // Existing lock order: state -> presentation -> output shadow.
+  std::lock_guard shadowLock(m_outputShadowMutex);
+  const auto& coordinator = m_outputShadowObserver.Coordinator();
+
+  return !coordinator.GetPending() &&
+         coordinator.GetRetiring().empty() &&
+         m_outputAuthorizationMailbox.PendingCount() == 0 &&
+         !m_outputAuthorizationMailbox.ActivationDeferral();
+}
+
 bool CRenderManager::HasVisibleOverlay() const
 {
   const PresentationSnapshot snapshot = GetPresentationSnapshot();
@@ -11551,7 +11807,23 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     m_pRenderer->GetVideoRect(src, dst, view);
     m_overlays.SetVideoRect(src, dst, view);
     if (snapshot.current.handle.QueueIndexValid(m_QueueSize))
-      m_overlays.Render(snapshot.current.handle.index);
+    {
+      const auto subtitle = m_overlays.RenderGuiWithProvenance(snapshot.current.handle.index);
+      auto* renderSystem = CServiceBroker::GetRenderSystem();
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      if (renderSystem && winSystem && winSystem->GetName() == "wayland-vulkan")
+      {
+        const bool qualified = fullscreenVideo && !videoPresentationBlocked &&
+                               m_pRenderer->SupportsIndependentPlayerGuiReuse() &&
+                               m_pRenderer->HasVideoPlane() && !m_pRenderer->IsGuiLayer() &&
+                               snapshot.current.handle.HasGeneration() &&
+                               winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+                               subtitle.has_value();
+        // A failed or unqualified pass must revoke an earlier claim in the same recording.
+        (void)renderSystem->RecordGuiSubtitleContent(qualified ? subtitle->epoch : 0,
+                                                      qualified ? subtitle->revision : 0);
+      }
+    }
 
     if (m_renderDebug)
     {
@@ -13339,6 +13611,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   bool runtimeTransitionPending{false};
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest> queuedPreparationRequest;
   bool preparationRequestAccepted{false};
+  bool preparationRequiresImmediateOwner{false};
 
   const auto logVd5Admission = [&](const char* result, const char* reason,
                                    bool outputQualified, bool executionQualified)
@@ -13926,6 +14199,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
           if (currentApplicationRequest && currentApplicationRequest->IsValid())
             preparation.applicationOutputRequest = currentApplicationRequest;
 
+          // A changed or unqualified preparation request is urgent. A source-only
+          // successor can be deferred only after the exact mailbox accepts it.
+          preparationRequiresImmediateOwner = true;
+          bool routinePreparationSuccessor = false;
           if (!m_lastVideoOutputPreparationRequest ||
               !preparation.SameIntent(*m_lastVideoOutputPreparationRequest))
           {
@@ -13940,8 +14217,12 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             }
           }
           else
+          {
             preparation.intentGeneration =
                 m_lastVideoOutputPreparationRequest->intentGeneration;
+            routinePreparationSuccessor = IsRoutineSdrPreparationSuccessor(
+                *m_lastVideoOutputPreparationRequest, preparation);
+          }
 
           // SameIntent identifies the reusable output-preparation environment, not the exact
           // source tuple that is eligible to consume it. Keep the authoritative request bound
@@ -13955,7 +14236,10 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
             preparationRequestAccepted =
                 winSystem->OnVideoOutputPreparationRequested(preparation);
             if (preparationRequestAccepted)
+            {
               queuedPreparationRequest = preparation;
+              preparationRequiresImmediateOwner = !routinePreparationSuccessor;
+            }
           }
         }
       }
@@ -14469,8 +14753,9 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   if (submission.status != RendererSubmissionStatus::ACCEPTED)
   {
     KODI_VIDEO_DIAGNOSTIC_LOGF(
-        submission.status == RendererSubmissionStatus::RETRY_LATER ||
-                submission.status == RendererSubmissionStatus::OPERATION_BUSY
+        (submission.status == RendererSubmissionStatus::RETRY_LATER ||
+         (submission.status == RendererSubmissionStatus::OPERATION_BUSY &&
+          submission.disposition == RendererSubmissionDisposition::CALLER_RETAINED))
             ? LOGDEBUG
             : LOGERROR,
         "FRAMEOWNER renderer submission rejected handle={} status={} disposition={}",
@@ -14745,6 +15030,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
                                     CountSlots(RenderSlotState::FREE));
 
+  // Only an existing ready queue can be replenished without changing its head.
+  const bool previouslyReady = m_presentstep == PRESENT_READY;
   // signal to any waiters to check state
   if (m_presentstep == PRESENT_IDLE)
   {
@@ -14764,7 +15051,103 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
        std::bit_cast<uint64_t>(m_dvdClock.GetClock()),
        std::bit_cast<uint64_t>(m_dvdClock.GetClockSpeed())});
 
-  return {PictureSubmissionResult::ACCEPTED, GetResourceSnapshotLocked()};
+  // Publish every accepted insertion. Only a qualified append behind an existing
+  // successor can use the replenishment reason; all other consumers still wake for it.
+  const PictureSubmissionOutcome outcome{PictureSubmissionResult::ACCEPTED,
+                                         GetResourceSnapshotLocked()};
+  const bool replenishment =
+      previouslyReady && !preparationRequiresImmediateOwner &&
+      (!queuedPreparationRequest ||
+       signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED) &&
+      IsVideoQueueReplenishmentLocked(handle);
+  lock.unlock();
+  if (const auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(replenishment ? ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT
+                                           : ApplicationWakeReason::VIDEO_ADMISSION,
+                              picture.identity.sequence);
+  return outcome;
+}
+
+bool CRenderManager::IsRoutineSdrPreparationSuccessor(
+    const KODI::VIDEO::VideoOutputPreparationRequest& previous,
+    const KODI::VIDEO::VideoOutputPreparationRequest& next)
+{
+  using namespace KODI::VIDEO;
+  return previous.IsValid() && next.IsValid() &&
+         next.desiredEncoding == OutputEncoding::SDR_BT709 &&
+         next.desiredMode == VideoOutputMode::SDR &&
+         next.intentGeneration == previous.intentGeneration &&
+         next.sourceIdentity.sequence > previous.sourceIdentity.sequence &&
+         next.SameIntent(previous);
+}
+
+bool CRenderManager::IsVideoQueueReplenishmentLocked(const RenderFrameHandle& admitted) const
+{
+  using namespace KODI::VIDEO;
+  if (!m_acceptingPresentations || m_ownershipInvariantFailed ||
+      m_admissionClosurePendingRevocation || m_forceNext || !m_showVideo ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
+      m_presentstep != PRESENT_READY || m_queued.size() != 2 || m_queued.back() != admitted ||
+      CountSlots(RenderSlotState::RETIRING) != 0)
+    return false;
+
+  const auto clock = m_dvdClock.GetTimingSnapshot();
+  if (clock.paused || clock.playbackSpeed != 1.0)
+    return false;
+
+  const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  const auto* head = FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED);
+  const auto* tail = FindSlotPresentationLocked(admitted, RenderSlotState::QUEUED);
+  if (!current || !head || !tail)
+    return false;
+
+  const auto ordinary = [&](const PresentationFrame& frame) {
+    return frame.request == PresentationRequestType::NORMAL &&
+           frame.presentMethod == PRESENT_METHOD_SINGLE && !frame.workTicketRevoked &&
+           !frame.candidateFrameExecutionAuthorization && frame.workTicket &&
+           frame.workTicket->IsValid() && frame.workTicket->source == frame.identity &&
+           frame.workTicket->handle == frame.handle &&
+           frame.workTicket->identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration &&
+           frame.workTicket->identity.value <= m_nextVideoWorkTicketIdentity &&
+           frame.workTicket->schedulerLifecycleGeneration == m_schedulerLifecycleGeneration &&
+           frame.identity.timelineGeneration == clock.timelineGeneration &&
+           frame.sourceColorState.classification == VideoSourceClassification::SDR &&
+           frame.colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
+           frame.colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+           std::isfinite(frame.pts) && frame.pts != DVD_NOPTS_VALUE;
+  };
+  if (!ordinary(*current) || !ordinary(*head) || !ordinary(*tail))
+    return false;
+
+  const auto sameLineage = [&](const PresentationFrame& successor) {
+    auto ticket = *successor.workTicket;
+    // Compare the complete existing authority contract, excluding only the
+    // fields which necessarily identify a different accepted picture.
+    ticket.identity.value = current->workTicket->identity.value;
+    ticket.source = current->identity;
+    ticket.handle = current->handle;
+    const auto& a = current->sourceDisplayGeometry;
+    const auto& b = successor.sourceDisplayGeometry;
+    return ticket == *current->workTicket &&
+           successor.identity.epoch == current->identity.epoch &&
+           HasSameSemanticSourceState(current->sourceColorState, successor.sourceColorState) &&
+           HasSameQualifiedPhysicalOutput(current->colorPolicy.desiredOutput,
+                                          successor.colorPolicy.desiredOutput) &&
+           current->sourceScanState == successor.sourceScanState &&
+           current->executionScanState == successor.executionScanState &&
+           current->sourceTemporalState == successor.sourceTemporalState &&
+           current->stereoMode == successor.stereoMode &&
+           a.sampleAspectRatio.numerator == b.sampleAspectRatio.numerator &&
+           a.sampleAspectRatio.denominator == b.sampleAspectRatio.denominator &&
+           a.sampleAspectRatio.origin == b.sampleAspectRatio.origin &&
+           a.streamDisplayAspect == b.streamDisplayAspect &&
+           a.streamDisplayAspectOrigin == b.streamDisplayAspectOrigin &&
+           a.forcedDisplayAspect == b.forcedDisplayAspect &&
+           a.orientationDegrees == b.orientationDegrees && a.orientationOrigin == b.orientationOrigin;
+  };
+  return current->pts < head->pts && head->pts < tail->pts &&
+         current->identity.sequence < head->identity.sequence &&
+         head->identity.sequence < tail->identity.sequence && sameLineage(*head) && sameLineage(*tail);
 }
 
 void CRenderManager::AddOverlay(std::shared_ptr<CDVDOverlay> o,
@@ -15302,8 +15685,7 @@ KODI::VIDEO::PresentationPlaybackMode CRenderManager::GetPlaybackModeLocked(
   PresentationRequestType request = PresentationRequestType::NORMAL;
   if (!m_queued.empty())
   {
-    const auto first = GetSlotPresentation(m_queued.front(), RenderSlotState::QUEUED);
-    if (first.has_value())
+    if (const auto* first = FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED))
       request = first->request;
   }
 
@@ -15455,19 +15837,19 @@ std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
 
   for (const RenderFrameHandle& handle : m_queued)
   {
-    const auto frame = GetSlotPresentation(handle, RenderSlotState::QUEUED);
-    if (!frame.has_value())
+    const auto* frame = FindSlotPresentationLocked(handle, RenderSlotState::QUEUED);
+    if (!frame)
       return std::nullopt;
     snapshot.queue.emplace_back(adaptFrame(*frame));
   }
 
-  const PresentationFrame current = GetCurrentPresentation();
-  if (current.handle.HasGeneration())
-    snapshot.current = adaptFrame(current);
+  // Only scheduler facts leave this locked observation region. Do not copy
+  // the full source, policy and renderer-resource records to project them.
+  if (const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT))
+    snapshot.current = adaptFrame(*current);
 
-  const PresentationFrame past = GetPastPresentation();
-  if (past.handle.HasGeneration())
-    snapshot.past = adaptFrame(past);
+  if (const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST))
+    snapshot.past = adaptFrame(*past);
 
   return snapshot;
 }
@@ -15557,17 +15939,17 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
       return false;
     }
 
-    const auto frame = GetSlotPresentation(unit.handle, state);
-    return frame.has_value() && sameIdentity(frame->identity, unit.identity) &&
+    const auto* frame = FindSlotPresentationLocked(unit.handle, state);
+    return frame && sameIdentity(frame->identity, unit.identity) &&
            requestMatches(frame->request, unit.oneShotIntent);
   };
   const auto frameObservationIsCurrent = [&](const PresentationUnit& unit)
   {
-    if (!unit.observedGenerationCurrent)
+    if (!unit.observedGenerationCurrent || !unit.handle.QueueIndexValid(m_QueueSize))
       return false;
 
-    const auto frame = GetSlotPresentation(unit.handle, m_slots[unit.handle.index].state);
-    return frame.has_value() && sameIdentity(frame->identity, unit.identity);
+    const auto* frame = FindSlotPresentationLocked(unit.handle, m_slots[unit.handle.index].state);
+    return frame && sameIdentity(frame->identity, unit.identity);
   };
   const auto sameUnit = [&](const PresentationUnit& left, const PresentationUnit& right)
   {
@@ -16471,7 +16853,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 
 CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySchedulerSnapshot(
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
-    const CClockSync* proposedClockSync)
+    const CClockSync* proposedClockSync,
+    std::optional<double> unadjustedRenderPts)
 {
   const KODI::VIDEO::PresentationDecision decision = KODI::VIDEO::EvaluatePresentation(snapshot);
   if (!snapshot.queue.empty())
@@ -16509,6 +16892,30 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
   ++m_schedulerEvaluationCount;
   const SchedulerApplicationResult result =
       ApplySchedulerDecision(snapshot, decision, proposedClockSync);
+  // A deadline may be derived only from an accepted, ordinary EARLY decision.
+  // Use the selection time before cadence hold, and reserve its full possible
+  // positive offset when converting this observation to the compositor grid.
+  if (unadjustedRenderPts && proposedClockSync && !proposedClockSync->m_enabled &&
+      result == SchedulerApplicationResult::NO_ACTION &&
+      snapshot.lifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
+      snapshot.playback.mode == KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD &&
+      !snapshot.timing.HasDiscontinuity() && !snapshot.timing.IsRecovering() &&
+      decision.type == KODI::VIDEO::PresentationDecisionType::WAIT &&
+      decision.reason == KODI::VIDEO::PresentationDecisionReason::EARLY &&
+      decision.nextSelectionAfterPts && decision.selected && snapshot.current &&
+      decision.selected->method == KODI::VIDEO::PresentationMethod::SINGLE &&
+      snapshot.current->method == KODI::VIDEO::PresentationMethod::SINGLE &&
+      !snapshot.resources.RetirementPending())
+  {
+    const double period = snapshot.timing.FrameDuration();
+    const double gap = *decision.nextSelectionAfterPts - *unadjustedRenderPts;
+    if (std::isfinite(gap) && gap > 0.0 && std::isfinite(period) && period > 0.0)
+      m_earlyVideoSelection = EarlyVideoSelectionWindow{
+          gap, period, snapshot.current->identity, snapshot.current->handle,
+          decision.selected->handle, snapshot.observedLifecycleGeneration,
+          snapshot.timing.TimelineGeneration(), snapshot.timing.PlaybackStateGeneration(),
+          ++m_earlyVideoSelectionGeneration};
+  }
   // Keep the normal frame path free of diagnostic formatting. Failures retain
   // a complete, read-only snapshot without becoming timing input.
   if (result != SchedulerApplicationResult::APPLIED &&
@@ -16651,6 +17058,7 @@ void CRenderManager::PrepareNextRender()
       pauseFreezesPresentationTime ? 0.0 : m_displayLatency;
 
   double renderPts = clock.mediaTime + effectiveDisplayLatency;
+  const double unadjustedRenderPts = renderPts;
   CClockSync proposedClockSync = m_clockSync;
   KODI::VIDEO::ClockCorrectionRequest correction;
   if (proposedClockSync.m_enabled)
@@ -16767,7 +17175,11 @@ void CRenderManager::PrepareNextRender()
     return;
   }
 
-  EvaluateAndApplySchedulerSnapshot(*snapshot, &proposedClockSync);
+  const bool captureEarlySelection =
+      CServiceBroker::GetWinSystem()->IsFrameLatencyAdjustmentRefreshAnchored();
+  EvaluateAndApplySchedulerSnapshot(
+      *snapshot, &proposedClockSync,
+      captureEarlySelection ? std::optional<double>{unadjustedRenderPts} : std::nullopt);
 }
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {
@@ -17723,23 +18135,26 @@ CRenderManager::PictureSubmissionResult CRenderManager::ClassifySubmissionResult
   return PictureSubmissionResult::BACKEND_REJECTED;
 }
 
-std::optional<CRenderManager::PresentationFrame> CRenderManager::GetSlotPresentation(
+const CRenderManager::PresentationFrame* CRenderManager::FindSlotPresentationLocked(
     const RenderFrameHandle& handle, RenderSlotState expected) const
 {
   if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
-  {
-    return std::nullopt;
-  }
+    return nullptr;
 
   const RenderSlotRecord& slot = m_slots[handle.index];
-
   if (slot.state != expected || !slot.presentation.has_value() ||
       slot.presentation->handle != handle)
-  {
-    return std::nullopt;
-  }
+    return nullptr;
 
-  return slot.presentation;
+  return &*slot.presentation;
+}
+
+std::optional<CRenderManager::PresentationFrame> CRenderManager::GetSlotPresentation(
+    const RenderFrameHandle& handle, RenderSlotState expected) const
+{
+  if (const auto* frame = FindSlotPresentationLocked(handle, expected))
+    return *frame;
+  return std::nullopt;
 }
 
 int CRenderManager::CountSlots(RenderSlotState state) const

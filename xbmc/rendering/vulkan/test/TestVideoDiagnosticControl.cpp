@@ -18,6 +18,46 @@
 using KODI::UTILS::VideoDiagnosticCategory;
 using KODI::UTILS::VideoDiagnosticControl;
 
+TEST(VideoDiagnosticControlTest, LiteralFormatPolicyPreservesVisibilityAndSeverity)
+{
+  constexpr auto runtime = VideoDiagnosticControl::ClassifyFormat("WAYLAND-VULKAN callback state={}");
+  static_assert(runtime.category == VideoDiagnosticCategory::RUNTIME && !runtime.alwaysVisible);
+  constexpr auto lifecycle =
+      VideoDiagnosticControl::ClassifyFormat("WAYLAND-VULKAN render-system active");
+  static_assert(lifecycle.category == VideoDiagnosticCategory::RUNTIME && lifecycle.alwaysVisible);
+  constexpr auto probe = VideoDiagnosticControl::ClassifyFormat("VULKAN-GUI-PIXEL-PROBE result={}");
+  static_assert(probe.category == VideoDiagnosticCategory::SPECIAL_PROBE);
+  constexpr auto unclassified = VideoDiagnosticControl::ClassifyFormat("ordinary Kodi message");
+  static_assert(!unclassified.category && !unclassified.alwaysVisible);
+
+  for (const auto config : {"", "runtime", "video", "gui", "presentation", "all"})
+  {
+    const auto parsed = VideoDiagnosticControl::Parse(config);
+    for (const std::string_view message : {
+             "WAYLAND-VULKAN callback state={}",
+             "WAYLAND-VULKAN render-system active",
+             "VULKAN-GUI-PIXEL-PROBE result={}",
+             "ordinary Kodi message",
+             "VIDEO-LIFETIME-AUTHORITY state={}",
+             "VULKAN-FRAME-DISPATCH GUI PRESENT result={}",
+             "VULKAN-FRAME-DISPATCH GUI result={}",
+             "VULKAN-FRAME-DISPATCH result={}",
+             "FRAME_PRESENT_SCHEDULER state=REJECTED",
+             "VULKAN-VIDEO-PREPARE phase=RECIPE_RESULT status={}",
+         })
+    {
+      const auto policy = VideoDiagnosticControl::ClassifyFormat(message);
+      for (const auto level : {LOGDEBUG, LOGINFO, LOGWARNING, LOGERROR, LOGFATAL})
+      {
+        EXPECT_EQ(VideoDiagnosticControl::ShouldLog(parsed, level, message),
+                  VideoDiagnosticControl::ShouldLog(parsed, level, policy)) << message;
+        EXPECT_EQ(VideoDiagnosticControl::EffectiveLevel(parsed, level, message),
+                  VideoDiagnosticControl::EffectiveLevel(parsed, level, policy)) << message;
+      }
+    }
+  }
+}
+
 TEST(VideoDiagnosticControlTest, UnsetOrEmptyConfigurationDisablesQualification)
 {
   const auto unset = VideoDiagnosticControl::Parse("");

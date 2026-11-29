@@ -77,6 +77,7 @@ public:
   bool IsRenderingGuiLayer() const;
   bool IsRenderingVideoLayer() const;
   bool HasVisibleOverlay() const;
+  [[nodiscard]] bool CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork = nullptr) const;
   bool Supports(EINTERLACEMETHOD method) const;
   EINTERLACEMETHOD GetDeinterlacingMethodDefault() const;
 

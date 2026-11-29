@@ -10,6 +10,16 @@
 #include "application/Application.h"
 #include "application/ApplicationWakeSignal.h"
 #include "ServiceBroker.h"
+#include "dialogs/GUIDialogKaiToast.h"
+#include "guilib/GUIMessage.h"
+#include "guilib/GUIWindowManager.h"
+#include "input/InputManager.h"
+#include "input/actions/Action.h"
+#include "input/actions/ActionIDs.h"
+#include "input/cec/ICecInputProvider.h"
+#include "input/keyboard/Key.h"
+#include "interfaces/generic/ILanguageInvocationHandler.h"
+#include "interfaces/generic/ScriptInvocationManager.h"
 #include "messaging/ApplicationMessenger.h"
 #include "threads/Event.h"
 #include "threads/IRunnable.h"
@@ -18,6 +28,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <stdio.h>
 #include <thread>
 #include <vector>
@@ -843,6 +854,84 @@ TEST(TestApplicationWakeSignal, DetailedWaitReturnsExactGenerationAndClosureSnap
   EXPECT_EQ(signal.DiagnosticInstanceIdentity(), instanceIdentity);
 }
 
+TEST(TestApplicationWakeSignal, PresentationWakesDoNotConsumeGuiWorkGeneration)
+{
+  CApplicationWakeSignal signal;
+  CApplicationWakeSignal::Generation initial{};
+  const auto owner = signal.Snapshot(&initial);
+  EXPECT_EQ(initial, signal.SnapshotGuiWork());
+  for (const auto reason : {ApplicationWakeReason::FRAME_CALLBACK,
+                            ApplicationWakeReason::PRESENTATION_FEEDBACK,
+                            ApplicationWakeReason::VIDEO_ADMISSION})
+    signal.Notify(reason);
+  EXPECT_EQ(signal.SnapshotGuiWork(), initial);
+  EXPECT_NE(signal.Snapshot(), owner);
+
+  for (const auto reason : {ApplicationWakeReason::APP_INPUT, ApplicationWakeReason::GUI_STATE,
+                            ApplicationWakeReason::MESSAGE, ApplicationWakeReason::WAYLAND_INPUT,
+                            ApplicationWakeReason::CALLBACK_INVALIDATED,
+                            ApplicationWakeReason::OUTPUT_ENVIRONMENT,
+                            ApplicationWakeReason::UNSPECIFIED})
+  {
+    const auto previous = signal.SnapshotGuiWork();
+    signal.Notify(reason);
+    EXPECT_NE(signal.SnapshotGuiWork(), previous);
+    EXPECT_EQ(signal.SnapshotGuiWork(), signal.Snapshot());
+    signal.Notify(ApplicationWakeReason::FRAME_CALLBACK);
+    EXPECT_NE(signal.SnapshotGuiWork(), signal.Snapshot());
+  }
+  signal.Close();
+  EXPECT_EQ(signal.SnapshotGuiWork(), signal.Snapshot());
+}
+
+TEST(TestApplicationWakeSignal, ReleaseWaitDefersOnlyQueueReplenishment)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto observed = signal.Snapshot();
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT, 2);
+  const auto deferred = signal.WaitForPresentationReleaseUntil(
+      observed, std::chrono::steady_clock::now());
+  EXPECT_FALSE(deferred.notified);
+  EXPECT_EQ(deferred.generationAtReturn, observed + 1);
+  EXPECT_EQ(signal.SnapshotGuiWork(), observed);
+  EXPECT_TRUE(signal.WaitForChangeFor(observed, 0ms));
+
+  for (const auto reason : {Reason::VIDEO_ADMISSION, Reason::APP_INPUT, Reason::GUI_STATE,
+                            Reason::MESSAGE, Reason::WAYLAND_INPUT, Reason::FRAME_CALLBACK,
+                            Reason::CALLBACK_INVALIDATED, Reason::OUTPUT_ENVIRONMENT,
+                            Reason::PRESENTATION_FEEDBACK, Reason::UNSPECIFIED})
+  {
+    const auto before = signal.Snapshot();
+    signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+    signal.Notify(reason);
+    signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+    const auto result = signal.WaitForPresentationReleaseUntil(
+        before, std::chrono::steady_clock::now());
+    EXPECT_TRUE(result.notified);
+    EXPECT_EQ(result.generationAtReturn, before + 3);
+  }
+  const auto beforeInput = signal.Snapshot();
+  CApplicationWakeSignal::WaitResult inputResult;
+  std::thread waiter([&] {
+    inputResult = signal.WaitForPresentationReleaseUntil(
+        beforeInput, std::chrono::steady_clock::now() + 5s);
+  });
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  signal.Notify(Reason::APP_INPUT);
+  waiter.join();
+  EXPECT_TRUE(inputResult.notified);
+  EXPECT_EQ(inputResult.generationAtReturn, beforeInput + 2);
+
+  const auto beforeClose = signal.Snapshot();
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  signal.Close();
+  const auto closed = signal.WaitForPresentationReleaseUntil(
+      beforeClose, std::chrono::steady_clock::now());
+  EXPECT_TRUE(closed.notified);
+  EXPECT_TRUE(closed.closedAtReturn);
+}
+
 TEST(TestApplicationWakeSignal, ClosedPortCannotAccumulateNewNotifications)
 {
   CApplicationWakeSignal signal;
@@ -853,6 +942,71 @@ TEST(TestApplicationWakeSignal, ClosedPortCannotAccumulateNewNotifications)
   EXPECT_FALSE(signal.WaitForChangeFor(finalGeneration, 0ms));
 }
 
+
+TEST(TestApplicationWakeSignal, IndependentReasonSetsPreserveEarlierWork)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto input = CApplicationWakeSignal::ReasonBit(Reason::APP_INPUT) |
+                     CApplicationWakeSignal::ReasonBit(Reason::WAYLAND_INPUT);
+  const auto feedback = CApplicationWakeSignal::ReasonBit(Reason::PRESENTATION_FEEDBACK);
+  const auto observed = signal.Snapshot();
+  signal.Notify(Reason::APP_INPUT);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK);
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_EQ(signal.SnapshotFor(input), observed + 1);
+  EXPECT_EQ(signal.SnapshotFor(feedback), observed + 2);
+  const auto deadline = std::chrono::steady_clock::now();
+  EXPECT_TRUE(signal.WaitForReasonsUntil(observed, input, deadline).notified);
+  EXPECT_TRUE(signal.WaitForReasonsUntil(observed, feedback, deadline).notified);
+  EXPECT_FALSE(signal.WaitForReasonsUntil(observed + 1, input, deadline).notified);
+  EXPECT_FALSE(signal.WaitForReasonsUntil(observed + 2, feedback, deadline).notified);
+  signal.Notify(Reason::WAYLAND_INPUT);
+  EXPECT_EQ(signal.SnapshotFor(input), observed + 4);
+  EXPECT_EQ(signal.SnapshotFor(feedback), observed + 2);
+}
+
+TEST(TestApplicationWakeSignal, UnknownWorkInvalidatesAllReasonSets)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto feedback = CApplicationWakeSignal::ReasonBit(Reason::PRESENTATION_FEEDBACK);
+  auto observed = signal.SnapshotFor(feedback);
+  for (const auto reason : {Reason::UNSPECIFIED, static_cast<Reason>(65535)})
+  {
+    signal.Notify(reason);
+    EXPECT_TRUE(signal.WaitForReasonsUntil(observed, feedback,
+                                           std::chrono::steady_clock::now()).notified);
+    observed = signal.SnapshotFor(feedback);
+    EXPECT_EQ(observed, signal.Snapshot());
+  }
+}
+
+TEST(TestApplicationWakeSignal, SelectedWaitObservesConcurrentWorkAndTerminalClosure)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto feedback = CApplicationWakeSignal::ReasonBit(Reason::PRESENTATION_FEEDBACK);
+  const auto observed = signal.SnapshotFor(feedback);
+  CApplicationWakeSignal::WaitResult result;
+  std::thread waiter([&] {
+    result = signal.WaitForReasonsUntil(observed, feedback,
+                                        std::chrono::steady_clock::now() + 5s);
+  });
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK);
+  waiter.join();
+  EXPECT_TRUE(result.notified);
+  EXPECT_FALSE(result.closedAtReturn);
+  EXPECT_EQ(result.generationAtReturn, observed + 2);
+  signal.Close();
+  const auto closed = signal.WaitForReasonsUntil(signal.SnapshotFor(feedback), feedback,
+                                                 std::chrono::steady_clock::now());
+  EXPECT_TRUE(closed.notified);
+  EXPECT_TRUE(closed.closedAtReturn);
+  // An indefinite waiter registered after closure must not strand shutdown.
+  signal.WaitForChange(signal.Snapshot());
+}
 
 // S3b.2: exercise the real S3a producer path, not just the notification primitive.
 // These tests do not introduce any application-loop suspension.
@@ -1014,4 +1168,402 @@ TEST(TestApplicationMessengerWake, RegistrationChangeNotifiesOnlyCurrentPort)
   CServiceBroker::RegisterAppPort(first.current);
   messenger.Cleanup();
   second->Close();
+}
+
+namespace
+{
+class WakeTestCecProvider : public KODI::CEC::ICecInputProvider
+{
+public:
+  std::optional<CKey> GetCecKey() override
+  {
+    if (!m_pending)
+      return std::nullopt;
+    m_pending = false;
+    return CKey{};
+  }
+
+private:
+  bool m_pending{true};
+};
+
+// Preserve the shared toast queue, including notifications from other tests.
+struct WakeTestToastQueueAccess : CGUIDialogKaiToast
+{
+  using Clock = CGUIDialogKaiToast::Clock;
+  using CGUIDialogKaiToast::IsDelayElapsed;
+
+  void SetTimer(Clock::time_point now) { m_timer = now; }
+
+  static void SwapQueue(TOASTQUEUE& queue)
+  {
+    std::unique_lock lock(m_critical);
+    m_notifications.swap(queue);
+  }
+};
+
+struct ScopedWakeTestToastQueue
+{
+  CGUIDialogKaiToast::TOASTQUEUE previous;
+  ScopedWakeTestToastQueue() { WakeTestToastQueueAccess::SwapQueue(previous); }
+  ~ScopedWakeTestToastQueue() { WakeTestToastQueueAccess::SwapQueue(previous); }
+};
+} // namespace
+
+TEST(TestApplicationQueuedWorkWake, WindowThreadMessageNotifiesAfterEnqueue)
+{
+  ScopedMessengerWakePort port;
+  CGUIWindowManager manager;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  const CGUIMessage message(GUI_MSG_REFRESH_TIMER, 0, 0);
+  std::thread producer([&] { manager.SendThreadMessage(message); });
+  const bool notified = port.current->WorkAvailable().WaitForChangeFor(before, 1s);
+  producer.join();
+  const int ids[] = {GUI_MSG_REFRESH_TIMER, 0};
+  EXPECT_EQ(manager.RemoveThreadMessageByMessageIds(ids), 1);
+  EXPECT_TRUE(notified);
+}
+
+TEST(TestApplicationQueuedWorkWake, QueuedActionNotifiesOwner)
+{
+  ScopedMessengerWakePort port;
+  CInputManager input;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  input.QueueAction(CAction(ACTION_MOVE_LEFT));
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+  EXPECT_TRUE(port.current->WorkAvailable().WaitForChangeFor(before, 0ms));
+}
+
+TEST(TestApplicationQueuedWorkWake, CecProviderNotifiesOnlyForAvailableKey)
+{
+  ScopedMessengerWakePort port;
+  WakeTestCecProvider provider;
+  CInputManager input;
+  input.RegisterCecInputProvider(&provider);
+  const auto before = port.current->WorkAvailable().Snapshot();
+  input.ProcessCec();
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+  input.ProcessCec();
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+  input.UnregisterCecInputProvider(&provider);
+}
+
+TEST(TestApplicationQueuedWorkWake, ToastEnqueueNotifiesButDuplicateDoesNot)
+{
+  ScopedMessengerWakePort port;
+  ScopedWakeTestToastQueue queue;
+  const auto before = port.current->WorkAvailable().Snapshot();
+  CGUIDialogKaiToast::QueueNotification("Wake test", "Queued notification");
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+  CGUIDialogKaiToast::QueueNotification("Wake test", "Queued notification");
+  EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
+}
+
+TEST(TestApplicationQueuedWorkWake, ToastQueueRetainsPendingObligationAfterWake)
+{
+  ScopedMessengerWakePort port;
+  ScopedWakeTestToastQueue queue;
+  EXPECT_FALSE(CGUIDialogKaiToast::HasPendingNotifications());
+
+  const auto before = port.current->WorkAvailable().Snapshot();
+  CGUIDialogKaiToast::QueueNotification("Wake test", "First notification");
+  CGUIDialogKaiToast::QueueNotification("Wake test", "Second notification");
+  EXPECT_TRUE(port.current->WorkAvailable().WaitForChangeFor(before, 0ms));
+  EXPECT_TRUE(CGUIDialogKaiToast::HasPendingNotifications());
+
+  CGUIDialogKaiToast::TOASTQUEUE pending;
+  WakeTestToastQueueAccess::SwapQueue(pending);
+  ASSERT_EQ(pending.size(), 2u);
+  pending.pop();
+  WakeTestToastQueueAccess::SwapQueue(pending);
+  EXPECT_TRUE(CGUIDialogKaiToast::HasPendingNotifications());
+  WakeTestToastQueueAccess::SwapQueue(pending);
+  EXPECT_FALSE(CGUIDialogKaiToast::HasPendingNotifications());
+}
+
+TEST(TestApplicationQueuedWorkWake, ToastDelayUsesElapsedMonotonicTime)
+{
+  WakeTestToastQueueAccess toast;
+  using Clock = WakeTestToastQueueAccess::Clock;
+  const auto start = Clock::time_point{} + 10s;
+  EXPECT_TRUE(toast.IsDelayElapsed(start, 1000));
+
+  toast.SetTimer(start);
+  for (auto interval : {7ms, 16ms, 100ms, 500ms})
+  {
+    for (auto elapsed = 0ms; elapsed <= 1000ms; elapsed += interval)
+      EXPECT_FALSE(toast.IsDelayElapsed(start + elapsed, 1000));
+    EXPECT_FALSE(toast.IsDelayElapsed(start + 1000ms, 1000));
+    EXPECT_TRUE(toast.IsDelayElapsed(start + 1001ms, 1000));
+  }
+  EXPECT_FALSE(toast.IsDelayElapsed(start + 5000ms, 5000));
+  EXPECT_TRUE(toast.IsDelayElapsed(start + 5001ms, 5000));
+
+  toast.SetTimer(start + 8s);
+  EXPECT_FALSE(toast.IsDelayElapsed(start + 9s, 1000));
+  EXPECT_TRUE(toast.IsDelayElapsed(start + 9s + 1ms, 1000));
+}
+
+TEST(TestApplicationWakeSignal, GpuCompletionDoesNotInvalidateGuiOrHideInput)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  constexpr auto gpu = CApplicationWakeSignal::ReasonBit(Reason::GPU_COMPLETION);
+  const auto initial = signal.Snapshot();
+  signal.Notify(Reason::GPU_COMPLETION, 42);
+  EXPECT_EQ(signal.SnapshotGuiWork(), initial);
+  EXPECT_EQ(signal.SnapshotFor(~gpu), initial);
+  EXPECT_TRUE(signal.WaitForReasonsUntil(initial, gpu, std::chrono::steady_clock::now()).notified);
+  EXPECT_FALSE(signal.WaitForReasonsUntil(initial, ~gpu, std::chrono::steady_clock::now()).notified);
+  signal.Notify(Reason::APP_INPUT);
+  signal.Notify(Reason::GPU_COMPLETION, 43);
+  EXPECT_EQ(signal.SnapshotFor(~gpu), initial + 2);
+  EXPECT_EQ(signal.SnapshotGuiWork(), initial + 2);
+  EXPECT_TRUE(signal.WaitForReasonsUntil(initial, ~gpu, std::chrono::steady_clock::now()).notified);
+}
+
+
+namespace
+{
+class CompatibilityScriptHandler : public ILanguageInvocationHandler
+{
+public:
+  std::shared_ptr<ILanguageInvoker> CreateInvoker() override { return {}; }
+};
+
+class ObservedScriptHandler : public CompatibilityScriptHandler
+{
+public:
+  bool HasPendingOwnerWork() override { return pending; }
+  void Process() override { pending = false; }
+  bool pending{false};
+};
+} // namespace
+
+// Use a separate manager, not the process-global Python handler registry. The
+// completion record models manager bookkeeping only, not a running thread.
+class CTestScriptInvocationManagerAccess
+{
+public:
+  static void QualifyHandlerDemand()
+  {
+    ObservedScriptHandler observed;
+    CompatibilityScriptHandler compatibility;
+    CScriptInvocationManager manager;
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    CEvent locked, release;
+    std::thread producer([&] {
+      std::unique_lock lock(manager.m_critSection);
+      locked.Set();
+      release.Wait();
+    });
+    locked.Wait();
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    release.Set();
+    producer.join();
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    manager.RegisterLanguageInvocationHandler(&observed, ".owner-observed");
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    observed.pending = true;
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    manager.Process();
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    manager.RegisterLanguageInvocationHandler(&compatibility, ".owner-compatibility");
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    manager.UnregisterLanguageInvocationHandler(&compatibility);
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+  }
+
+  static void QualifyExactCompletion()
+  {
+    ScopedMessengerWakePort port;
+    CScriptInvocationManager manager;
+    manager.m_scripts.emplace(42, CScriptInvocationManager::LanguageInvokerThread{
+                                     nullptr, "owner-test-script", false});
+    manager.m_scriptPaths.emplace("owner-test-script", 42);
+    auto& signal = port.current->WorkAvailable();
+    const auto before = signal.Snapshot();
+    constexpr auto script = CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::SCRIPT_WORK);
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    manager.OnExecutionDone(41);
+    EXPECT_EQ(signal.Snapshot(), before);
+    manager.OnExecutionDone(42);
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    const auto completed = signal.SnapshotFor(script);
+    EXPECT_GT(completed, before);
+    manager.OnExecutionDone(42);
+    EXPECT_EQ(signal.Snapshot(), completed);
+    manager.Process();
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    EXPECT_TRUE(manager.m_scriptPaths.empty());
+    manager.OnExecutionDone(42);
+    EXPECT_EQ(signal.Snapshot(), completed);
+  }
+};
+
+TEST(TestApplicationScriptWork, UnknownHandlersKeepCompatibilityAndObservedHandlersQuiesce)
+{
+  CTestScriptInvocationManagerAccess::QualifyHandlerDemand();
+}
+
+TEST(TestApplicationScriptWork, ExactCompletionPublishesOnceUntilReconciled)
+{
+  CTestScriptInvocationManagerAccess::QualifyExactCompletion();
+}
+
+
+TEST(TestApplicationWakeSignal, ExactExecutionDispatchRetainsCompetingWork)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  uint64_t observed{};
+  unsigned calls{};
+  const auto dispatch = [&] { ++calls; };
+  signal.Notify(Reason::UNSPECIFIED);
+  signal.Notify(Reason::APP_INPUT);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, dispatch));
+  EXPECT_EQ(observed, 0u);
+  signal.Notify(Reason::GPU_COMPLETION, 42);
+  const auto exact = signal.Snapshot();
+  signal.Notify(Reason::PRESENTATION_FEEDBACK);
+  signal.Notify(Reason::UNSPECIFIED);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, dispatch));
+  EXPECT_EQ(observed, exact);
+  EXPECT_EQ(calls, 1u);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, dispatch));
+  EXPECT_GT(signal.SnapshotFor(~CApplicationWakeSignal::ReasonBit(Reason::GPU_COMPLETION)),
+            observed);
+  EXPECT_EQ(calls, 1u);
+  signal.Close();
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, dispatch));
+  EXPECT_TRUE(signal.ObserveExactReason(Reason::GPU_COMPLETION).closed);
+}
+
+TEST(TestApplicationWakeSignal, ExactExecutionDispatchDoesNotConsumeLaterNotification)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  uint64_t observed{};
+  unsigned calls{};
+  signal.Notify(Reason::GPU_COMPLETION, 42);
+  const auto first = signal.Snapshot();
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed, [&] {
+    ++calls;
+    EXPECT_EQ(observed, first);
+    EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed,
+                                                 [&] { ++calls; }));
+    signal.Notify(Reason::GPU_COMPLETION, 43);
+    signal.Notify(Reason::MESSAGE);
+  }));
+  EXPECT_EQ(observed, first);
+  EXPECT_EQ(calls, 1u);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed,
+                                             [&] { ++calls; }));
+  EXPECT_EQ(observed, first + 1);
+  EXPECT_EQ(calls, 2u);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed,
+                                              [&] { ++calls; }));
+  signal.Notify(Reason::GPU_COMPLETION, 44);
+  signal.Close();
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, observed,
+                                              [&] { ++calls; }));
+  EXPECT_EQ(observed, first + 1);
+  EXPECT_EQ(calls, 2u);
+}
+
+TEST(TestApplicationWakeSignal, ExactWaitDispatchSharesCursorAndRejectsStaleBoundary)
+{
+  using Reason = ApplicationWakeReason;
+  using Boundary = CApplicationWakeSignal::ExactDispatchBoundary;
+  CApplicationWakeSignal signal;
+  uint64_t cursor{};
+  unsigned calls{};
+  const auto dispatch = [&] { ++calls; };
+  signal.Notify(Reason::GPU_COMPLETION);
+  const auto first = signal.Snapshot();
+  signal.Notify(Reason::GPU_COMPLETION);
+  const auto second = signal.Snapshot();
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
+                                               Boundary{first, 0}));
+  EXPECT_EQ(cursor, 0u);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
+                                              Boundary{second, 0}));
+  EXPECT_EQ(cursor, second);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch));
+  signal.Notify(Reason::GPU_COMPLETION);
+  const auto third = signal.Snapshot();
+  signal.Notify(Reason::MESSAGE);
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
+                                               Boundary{third, second}));
+  EXPECT_EQ(cursor, second);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch));
+  EXPECT_EQ(cursor, third);
+  EXPECT_EQ(calls, 2u);
+  signal.Close();
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, dispatch,
+                                               Boundary{third, third}));
+}
+
+TEST(TestApplicationWakeSignal, PreparationHintsCoalesceWithoutConsumingOtherDomains)
+{
+  CApplicationWakeSignal work;
+  constexpr auto reasons =
+      CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
+      CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+  uint64_t cursor = 0;
+  uint64_t feedbackCursor = 0;
+  int calls = 0;
+  work.Notify(ApplicationWakeReason::VIDEO_ADMISSION);
+  work.Notify(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+  work.Notify(ApplicationWakeReason::PRESENTATION_FEEDBACK);
+  EXPECT_TRUE(work.DispatchReasonsSince(reasons, cursor, [&] {
+    ++calls;
+    work.Notify(ApplicationWakeReason::VIDEO_ADMISSION);
+  }));
+  EXPECT_EQ(cursor, 2U);
+  EXPECT_TRUE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
+  EXPECT_EQ(cursor, 4U);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
+  EXPECT_TRUE(work.DispatchExactReasonSince(ApplicationWakeReason::PRESENTATION_FEEDBACK,
+                                            feedbackCursor, [] {}));
+  EXPECT_EQ(feedbackCursor, 3U);
+  work.Notify(ApplicationWakeReason::UNSPECIFIED);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
+  work.Close();
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, cursor, [&] { ++calls; }));
+  EXPECT_EQ(calls, 2);
+}
+
+TEST(TestApplicationWakeSignal, WsiHintsPreserveCallbackFeedbackAndOtherObligations)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal work;
+  uint64_t wsiCursor{}, feedbackCursor{}, callbackCursor{}, executionCursor{};
+  int calls{};
+  const auto dispatch = [&] { ++calls; };
+  constexpr auto reasons = CApplicationWakeSignal::WsiFenceObservationReasons();
+  work.Notify(Reason::GPU_COMPLETION);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  work.Notify(Reason::FRAME_CALLBACK);
+  work.Notify(Reason::PRESENTATION_FEEDBACK);
+  EXPECT_TRUE(work.DispatchReasonsSince(reasons, wsiCursor, [&] {
+    ++calls;
+    work.Notify(Reason::FRAME_CALLBACK);
+  }));
+  EXPECT_EQ(wsiCursor, 3U);
+  EXPECT_TRUE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  EXPECT_EQ(wsiCursor, 4U);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  EXPECT_TRUE(work.DispatchExactReasonSince(Reason::PRESENTATION_FEEDBACK, feedbackCursor, [] {}));
+  EXPECT_EQ(feedbackCursor, 3U);
+  EXPECT_TRUE(work.DispatchExactReasonSince(Reason::FRAME_CALLBACK, callbackCursor, [] {}));
+  EXPECT_EQ(callbackCursor, 4U);
+  EXPECT_TRUE(work.DispatchExactReasonSince(Reason::GPU_COMPLETION, executionCursor, [] {}));
+  EXPECT_EQ(executionCursor, 1U);
+  work.Notify(Reason::APP_INPUT);
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  work.Notify(Reason::PRESENTATION_FEEDBACK);
+  work.Close();
+  EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
+  EXPECT_EQ(calls, 2);
 }

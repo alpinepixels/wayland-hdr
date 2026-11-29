@@ -16,6 +16,7 @@
 #include "utils/RssReader.h"
 #include "utils/StringUtils.h"
 
+#include <chrono>
 #include <mutex>
 
 using namespace KODI::GUILIB;
@@ -35,7 +36,7 @@ CGUIRSSControl::CGUIRSSControl(int parentID,
     m_label(labelInfo),
     m_channelColor(channelColor),
     m_headlineColor(headlineColor),
-    m_scrollInfo(0, 0, labelInfo.scrollSpeed, "")
+    m_scrollInfo(std::chrono::milliseconds::zero(), 0, labelInfo.scrollSpeed, "")
 {
   m_pReader = NULL;
   m_rtl = false;
@@ -153,6 +154,21 @@ void CGUIRSSControl::Process(unsigned int currentTime, CDirtyRegionList &dirtyre
     MarkDirtyRegion();
 
   CGUIControl::Process(currentTime, dirtyregions);
+}
+
+bool CGUIRSSControl::CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const
+{
+  // Render() services reader updates, independently of dirty-region changes.
+  if (layoutTemplate)
+    return false;
+  if (ancestorHidden || !IsVisible())
+    return true;
+  if (!HasProcessed() || m_bInvalidated)
+    return false;
+  const auto settings = CServiceBroker::GetSettingsComponent();
+  return settings && settings->GetSettings() &&
+         (!settings->GetSettings()->GetBool(CSettings::SETTING_LOOKANDFEEL_ENABLERSSFEEDS) ||
+          !CRssManager::GetInstance().IsActive());
 }
 
 void CGUIRSSControl::Render()

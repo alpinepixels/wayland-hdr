@@ -1,8 +1,11 @@
 #pragma once
 
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
 #include "cores/VideoPlayer/PresentationTargetUseCorrelation.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "rendering/vulkan/CRenderSystemVulkan.h"
+#include "rendering/vulkan/VulkanCompletionAuthority.h"
+#include "rendering/vulkan/VulkanCompletedSdrOutput.h"
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
 #include "rendering/vulkan/VulkanPqPresentationRpuFeedbackJoin.h"
@@ -14,6 +17,7 @@
 #include "windowing/wayland/PresentationFeedbackTiming.h"
 #include "windowing/wayland/WinSystemWayland.h"
 
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -159,17 +163,30 @@ public:
   [[nodiscard]] std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase()
       const noexcept override;
   [[nodiscard]] std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept override;
-  [[nodiscard]] uint64_t IdlePresentReleaseDelayNs() const noexcept override
+  [[nodiscard]] OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept override;
+  [[nodiscard]] bool CanDeferVideoQueueReplenishmentForRelease() const noexcept override
   {
-    return m_idlePresentReleaseDelayNs;
+    return m_idlePresentReleaseMayDeferQueueReplenishment && IsOwnerPresentationReleaseCurrent();
   }
+  void ArmOwnerExecutionCompletion() noexcept override;
+  [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
+  bool ProgressOwnerPresentationFeedback() noexcept override;
+  void ObserveOwnerWsiFenceReadiness() noexcept override;
+  bool ProgressOwnerVideoPreparation() noexcept override;
+  bool ProgressOwnerSelectedVideoPublication() noexcept override;
+  [[nodiscard]] bool ProgressOwnerVideoSelection() override;
+  [[nodiscard]] bool ProgressOwnerPresentationRelease() override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
-      uint64_t boundNanoseconds) noexcept override;
-  [[nodiscard]] IdlePresentWait ConsumeIdlePresentRender() noexcept override
+      uint64_t boundNanoseconds,
+      IdlePresentProgressObservation* observation = nullptr,
+      uint64_t observedWorkGeneration = 0) noexcept override;
+  [[nodiscard]] bool ContinueIdlePresentProgress(
+      const IdlePresentProgressObservation& observation) noexcept override;
+  [[nodiscard]] OwnerPresentationReadiness ConsumeOwnerPresentationReadiness() noexcept override
   {
-    const IdlePresentWait idle = m_idlePresentRender;
-    m_idlePresentRender = IdlePresentWait::NONE;
-    return idle;
+    const auto readiness = m_ownerPresentationReadiness;
+    m_ownerPresentationReadiness = {};
+    return readiness;
   }
   bool PrepareVideoRenderer(CRenderManager& renderManager) override;
   InitialVideoPlaybackReadiness GetInitialVideoPlaybackReadiness() const override;
@@ -182,6 +199,8 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate) const noexcept override;
   bool BeginRender() override;
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
+  bool TryBeginRetainedGuiComposite() override;
+  bool TryBeginRetainedGuiOnlyComposite() override;
   void EndGuiComposite() override;
   void ObserveGuiRenderExecution(bool executed) override;
   void PresentRender(bool rendered, bool videoLayer) override;
@@ -443,6 +462,12 @@ public:
 private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
 
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+  PendingOwnerExecutionCompletion(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+
+  bool TryBeginRetainedGuiCompositeForMode(bool videoExpected);
+
   enum class PqFrameReadiness
   {
     NOT_PQ,
@@ -504,7 +529,8 @@ private:
           FirstPresentationAuthority* firstPresentation = nullptr) noexcept;
   [[nodiscard]] uint64_t PrepareRuntimeFramePresentation(bool requestFeedback,
                                                          bool waitForFrameCallback,
-                                                         uint64_t diagnosticOpportunityIdentity = 0);
+                                                         uint64_t diagnosticOpportunityIdentity = 0,
+                                                         bool reserveFeedbackOnly = false);
   [[nodiscard]] bool AssociateRuntimePresentationFeedback(
       uint64_t feedbackId, uint64_t authorityIdentity,
       uint64_t diagnosticOpportunityIdentity = 0);
@@ -550,7 +576,7 @@ private:
       KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe) noexcept;
   void HandleNativePresentationFeedback(
       const CWinSystemWayland::NativePresentationFeedback& feedback) noexcept;
-  void ConsumeNativePresentationFeedback() noexcept;
+  bool ConsumeNativePresentationFeedback() noexcept;
   [[nodiscard]] bool CancelRuntimePresentationFeedback(uint64_t feedbackId,
                                                        uint64_t authorityIdentity) noexcept;
   [[nodiscard]] static bool BeginVideoPresentationIssue(
@@ -579,8 +605,21 @@ private:
   [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs) const noexcept;
   [[nodiscard]] bool ShouldHoldVideoOutputForLatchWindow(
       const VideoPictureIdentity& source) noexcept;
-  void PublishCurrentVideoFrame(bool* reconciledCurrentT = nullptr,
-                                bool recordCurrentTReconciliation = false) noexcept;
+  [[nodiscard]] bool CanServiceSteadyStateOwnerRuntime() noexcept;
+  void RecordQueuedVideoPreparation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      KODI::UTILS::FlightEvent event,
+      uint16_t result,
+      KODI::UTILS::FlightQueuedPreparationReason reason,
+      uint64_t targetGeneration = 0) noexcept;
+  void ProgressQueuedVideoPreparation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
+      const KODI::VIDEO::VideoPresentationInfo& presentation) noexcept;
+  void PublishCurrentVideoFrame(
+      bool* reconciledCurrentT = nullptr,
+      bool recordCurrentTReconciliation = false,
+      const KODI::VIDEO::VideoPresentationWorkTicket* ownerSelectedTicket = nullptr) noexcept;
   enum class OutputPreparationFactsStatus
   {
     READY,
@@ -703,14 +742,49 @@ private:
   //! time is never chosen. 0 until measured.
   std::atomic<int64_t> m_selectionPreparationNs{0};
   [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs) const noexcept;
-  //! Owner-thread report of the last PresentRender; see ConsumeIdlePresentRender().
-  IdlePresentWait m_idlePresentRender{IdlePresentWait::NONE};
-  //! With IdlePresentWait::PRESENTATION_RELEASE: time from the end of that pass to the release.
-  uint64_t m_idlePresentReleaseDelayNs{0};
-  //! Whether the owner's latest pass is waiting for presentation feedback before it may submit
-  //! again. Written by the owner thread, read by the Wayland event thread to decide whether a
-  //! feedback handoff must wake the owner.
-  std::atomic<bool> m_ownerAwaitingPresentationFeedback{false};
+  //! Owner-thread observations of the latest backend pass, consumed together.
+  OwnerPresentationReadiness m_ownerPresentationReadiness;
+  //! Exact held output observation, not a second presentation authority.
+  struct OwnerPresentationRelease
+  {
+    const CRenderManager* manager;
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
+    uint64_t runtimeGeneration;
+    KODI::VIDEO::PresentationTargetGeneration presentationGeneration;
+    KODI::VIDEO::PresentationTargetIdentity presentationTarget;
+    KODI::RENDERING::VULKAN::VulkanHeldVideoOutputIdentity output;
+    int64_t targetVblankNs;
+    bool pq;
+    std::chrono::steady_clock::time_point deadline;
+
+    bool operator==(const OwnerPresentationRelease&) const = default;
+  };
+  // Synchronous native-attempt transaction shared by prepared-output presentation routes.
+  struct NativePresentationAttemptInput;
+  struct NativePresentationAttemptResult;
+  struct NativePresentationCloseoutResult;
+  void ArmNativePresentationCallback(
+      const std::optional<KODI::VIDEO::PresentationTargetInstance>& target);
+  [[nodiscard]] NativePresentationCloseoutResult CompleteNativePresentationAttempt(
+      const NativePresentationAttemptInput& input,
+      const NativePresentationAttemptResult& attempt,
+      bool armNativeFrameCallback, bool rendered, bool videoLayer);
+  [[nodiscard]] NativePresentationAttemptResult AttemptNativePresentation(
+      const NativePresentationAttemptInput& input);
+
+  std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
+  [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
+  struct OwnerVideoSelectionDeadline
+  {
+    const CRenderManager* manager;
+    KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
+    uint64_t runtimeGeneration;
+    KODI::VIDEO::VideoSelectionDeadline observation;
+  };
+  std::optional<OwnerVideoSelectionDeadline> m_ownerVideoSelectionDeadline;
+  [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
+  bool m_idlePresentReleaseMayDeferQueueReplenishment{false};
+  KODI::RENDERING::VULKAN::VulkanExactCompletionWakeState m_idleExactCompletionWake;
   // The frame callback paces the native target submitted when it was armed. Retain that exact
   // identity so a genuine drawable replacement can retire only an obsolete callback hint.
   std::optional<KODI::VIDEO::PresentationTargetInstance> m_frameCallbackPacingTargetIdentity;
@@ -724,8 +798,8 @@ private:
   std::optional<std::array<uint64_t, 12>> m_lastCallbackIndependentPresenterFacts;
   std::optional<std::array<uint64_t, 16>> m_lastFirstCandidatePqReadinessFacts;
   std::string m_lastFirstCandidatePqReadinessDiagnostic;
-  //! Owner thread: the release delay computed by the latest latch-window hold.
-  int64_t m_latchWindowReleaseDelayNs{0};
+  //! Owner thread: deadline from the latest latch-window clock observation.
+  std::chrono::steady_clock::time_point m_latchWindowReleaseDeadline{};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
   // Owner-thread-only evidence; not a second output or presentation owner.
   // The owner writes on its presentation thread; Media Info may read on another.

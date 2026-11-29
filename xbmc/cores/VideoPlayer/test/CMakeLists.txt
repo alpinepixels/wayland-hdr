@@ -46,6 +46,8 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestQualifiedLayeredSourceInputs.cpp
             TestRenderFactory.cpp
             TestRenderManagerFlush.cpp
+            TestOverlayContentState.cpp
+            TestDVDSubtitlesLibass.cpp
             TestSecondaryVideoContributor.cpp
             TestRendererQualifiedExecution.cpp
             TestVideoAuthorityRevocation.cpp

@@ -17,6 +17,7 @@ set(HEADERS BaseRenderer.h
             ColorManager.h
             DebugInfo.h
             OverlayRenderer.h
+            OverlayContentState.h
             OverlayRendererFactory.h
             OverlayRendererUtil.h
             OverlayRendererVulkan.h

@@ -2,6 +2,8 @@
 
 #include "utils/FlightRecorder.h"
 
+#include <array>
+#include <cassert>
 #include <type_traits>
 #include <utility>
 
@@ -18,6 +20,181 @@ uint64_t HandleValue(Handle handle) noexcept
     return static_cast<uint64_t>(handle);
 }
 } // namespace
+
+VulkanCompletionObserver::~VulkanCompletionObserver()
+{
+  // The foundation owns the native parents and must retain them if Stop fails.
+  assert(!m_thread.joinable());
+  assert(m_control == VK_NULL_HANDLE);
+}
+
+bool VulkanCompletionObserver::Start() noexcept
+{
+  if (m_thread.joinable() || !m_device || !m_api.create || !m_api.destroy ||
+      !m_api.wait || !m_api.counter || !m_api.signal)
+    return false;
+  VkSemaphoreTypeCreateInfo type{};
+  type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+  type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+  VkSemaphoreCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  info.pNext = &type;
+  if (m_api.create(m_device, &info, nullptr, &m_control) != VK_SUCCESS)
+  {
+    m_control = VK_NULL_HANDLE;
+    return false;
+  }
+  try
+  {
+    m_thread = std::thread([this] { Run(); });
+  }
+  catch (...)
+  {
+    m_api.destroy(m_device, m_control, nullptr);
+    m_control = VK_NULL_HANDLE;
+    return false;
+  }
+  return true;
+}
+
+bool VulkanCompletionObserver::InterruptLocked() noexcept
+{
+  if (!m_waiting)
+    return true;
+  if (m_controlValue == UINT64_MAX)
+    return false;
+  VkSemaphoreSignalInfo signal{};
+  signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+  signal.semaphore = m_control;
+  signal.value = m_controlValue + 1;
+  if (m_api.signal(m_device, &signal) != VK_SUCCESS)
+    return false;
+  m_controlValue = signal.value;
+  return true;
+}
+
+bool VulkanCompletionObserver::Register(const VulkanCompletionToken& token, Notify notify) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (!m_thread.joinable() || m_stopping || m_failed || !token.IsValid() ||
+      token.semaphore == m_control || !notify)
+    return false;
+  if (m_requested == token)
+    return true;
+  ++m_revision;
+  m_requested = token;
+  m_result.reset();
+  m_notify = std::move(notify);
+  if (!InterruptLocked())
+  {
+    m_failed = true;
+    m_requested.reset();
+    m_notify = {};
+    return false;
+  }
+  m_changed.notify_one();
+  return true;
+}
+
+bool VulkanCompletionObserver::Cancel() noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (!m_requested)
+    return !m_failed;
+  ++m_revision;
+  m_requested.reset();
+  m_result.reset();
+  m_notify = {};
+  if (!InterruptLocked())
+    m_failed = true;
+  m_changed.notify_one();
+  return !m_failed;
+}
+
+std::optional<VulkanCompletionPollStatus> VulkanCompletionObserver::Result(
+    const VulkanCompletionToken& token) const noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (m_requested != token)
+    return std::nullopt;
+  return m_result;
+}
+
+bool VulkanCompletionObserver::Stop(bool executionDrained) noexcept
+{
+  {
+    std::lock_guard lock(m_mutex);
+    m_stopping = true;
+    m_requested.reset();
+    m_notify = {};
+    m_changed.notify_one();
+    if (!InterruptLocked() && !executionDrained)
+      return false; // Cannot assume a failed host signal released a native wait.
+    // With exact execution drainage or terminal device authority, the original
+    // accepted marker wait can return independently of the host control signal.
+  }
+  if (m_thread.joinable())
+    m_thread.join();
+  if (m_control)
+  {
+    m_api.destroy(m_device, m_control, nullptr);
+    m_control = VK_NULL_HANDLE;
+  }
+  return true;
+}
+
+void VulkanCompletionObserver::Run() noexcept
+{
+  std::unique_lock lock(m_mutex);
+  while (!m_stopping)
+  {
+    m_changed.wait(lock, [this] { return m_stopping || (m_requested && !m_result); });
+    if (m_stopping)
+      break;
+    const auto token = *m_requested;
+    const auto revision = m_revision;
+    // Only this private semaphore is host-signaled. The execution timeline is never modified.
+    const std::array<VkSemaphore, 2> semaphores{token.semaphore, m_control};
+    if (m_controlValue == UINT64_MAX)
+    {
+      m_result = VulkanCompletionPollStatus::WAIT_FAILED;
+      m_notify(token);
+      continue;
+    }
+    const std::array<uint64_t, 2> values{token.timelineValue, m_controlValue + 1};
+    VkSemaphoreWaitInfo wait{};
+    wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wait.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
+    wait.semaphoreCount = static_cast<uint32_t>(semaphores.size());
+    wait.pSemaphores = semaphores.data();
+    wait.pValues = values.data();
+    m_waiting = true;
+    lock.unlock();
+    const auto waited = m_api.wait(m_device, &wait, UINT64_MAX);
+    // WAIT_ANY success is not proof of execution completion. Query the execution timeline.
+    uint64_t counter{};
+    const auto queried = waited == VK_SUCCESS
+                             ? m_api.counter(m_device, token.semaphore, &counter)
+                             : waited;
+    lock.lock();
+    m_waiting = false;
+    if (m_stopping || revision != m_revision || !m_requested)
+      continue;
+    if (queried == VK_ERROR_DEVICE_LOST)
+      m_result = VulkanCompletionPollStatus::DEVICE_LOST;
+    else if (waited != VK_SUCCESS)
+      m_result = VulkanCompletionPollStatus::WAIT_FAILED;
+    else if (queried != VK_SUCCESS)
+      m_result = VulkanCompletionPollStatus::QUERY_FAILED;
+    else if (counter >= token.timelineValue)
+      m_result = VulkanCompletionPollStatus::COMPLETE;
+    else
+      m_result = VulkanCompletionPollStatus::WAIT_FAILED; // No matching change or completion.
+    // Serialize notification with cancellation. The callback is notification-only and must
+    // not re-enter this observer. No owner/resource mutation occurs on this thread.
+    m_notify(token);
+  }
+}
 
 VulkanCompletionAuthority::VulkanCompletionAuthority(
     VkDevice device,
@@ -243,9 +420,41 @@ VulkanCompletionPollStatus VulkanCompletionAuthority::Wait(
   return VulkanCompletionPollStatus::WAIT_FAILED;
 }
 
-VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForProgress(
-    uint64_t timeoutNanoseconds) const noexcept
+VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForExactProgress(
+    const VulkanCompletionToken& token,
+    uint64_t timeoutNanoseconds,
+    VulkanCompletionProgressObservation* observation) const noexcept
 {
+  if (observation)
+    *observation = {};
+
+  uint64_t counter{};
+  const auto status = Poll(token, counter);
+  if (status != VulkanCompletionPollStatus::COMPLETE &&
+      status != VulkanCompletionPollStatus::PENDING)
+    return status;
+
+  if (observation)
+  {
+    observation->counterAtEntry = counter;
+    observation->counterObserved = true;
+    observation->awaitedCounter = token.timelineValue;
+  }
+  if (status == VulkanCompletionPollStatus::COMPLETE)
+    return status;
+
+  if (observation)
+    observation->waitIssued = true;
+  // Completion between Poll and Wait satisfies this same marker immediately.
+  return Wait(token, timeoutNanoseconds);
+}
+
+VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForProgress(
+    uint64_t timeoutNanoseconds,
+    VulkanCompletionProgressObservation* observation) const noexcept
+{
+  if (observation)
+    *observation = {};
   if (m_device == VK_NULL_HANDLE || m_semaphore == VK_NULL_HANDLE ||
       m_api.getSemaphoreCounterValue == nullptr || m_api.waitSemaphores == nullptr)
     return VulkanCompletionPollStatus::WAIT_FAILED;
@@ -255,11 +464,21 @@ VulkanCompletionPollStatus VulkanCompletionAuthority::WaitForProgress(
   if (query != VK_SUCCESS)
     return query == VK_ERROR_DEVICE_LOST ? VulkanCompletionPollStatus::DEVICE_LOST
                                          : VulkanCompletionPollStatus::QUERY_FAILED;
+  if (observation)
+  {
+    observation->counterAtEntry = current;
+    observation->counterObserved = true;
+  }
   if (current == UINT64_MAX)
     return VulkanCompletionPollStatus::COMPLETE;
 
   // Progress that lands between the query and the wait satisfies the wait immediately.
   const uint64_t next = current + 1;
+  if (observation)
+  {
+    observation->awaitedCounter = next;
+    observation->waitIssued = true;
+  }
   VkSemaphoreWaitInfo waitInfo{};
   waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
   waitInfo.semaphoreCount = 1;

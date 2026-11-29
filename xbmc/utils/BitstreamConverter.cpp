@@ -237,30 +237,40 @@ static const uint8_t* avc_find_startcode(const uint8_t* p, const uint8_t* end)
 
 static bool has_sei_recovery_point(const uint8_t* p, const uint8_t* end)
 {
-  int pt(0), ps(0), offset(1);
+  if (end - p <= 1)
+    return false;
+
+  const uint8_t* cursor = p + 1;
+  const auto readField = [&](size_t& value) {
+    value = 0;
+    while (cursor < end)
+    {
+      const uint8_t byte = *cursor++;
+      if (byte > SIZE_MAX - value)
+        return false;
+      value += byte;
+      if (byte != 0xff)
+        return true;
+    }
+    return false;
+  };
 
   do
   {
-    pt = 0;
-    do
-    {
-      pt += p[offset];
-    } while (p[offset++] == 0xFF);
-
-    ps = 0;
-    do
-    {
-      ps += p[offset];
-    } while (p[offset++] == 0xFF);
+    size_t pt, ps;
+    if (!readField(pt) || !readField(ps) || ps > static_cast<size_t>(end - cursor))
+      return false;
 
     if (pt == SEI_RECOVERY_POINT)
     {
+      if (ps == 0)
+        return false;
       nal_bitstream bs;
-      nal_bs_init(&bs, p + offset, ps);
+      nal_bs_init(&bs, cursor, ps);
       return nal_bs_read_ue(&bs) >= 0;
     }
-    offset += ps;
-  } while (p + offset < end && p[offset] != 0x80);
+    cursor += ps;
+  } while (cursor < end && *cursor != 0x80);
 
   return false;
 }
@@ -843,7 +853,7 @@ bool CBitstreamConverter::IsRecoveryBoundary(AVCodecID codec,
                                                 const uint8_t* extradata,
                                                 int extrasize)
 {
-  if (!data || size <= 0)
+  if (!data || size <= 0 || (codec != AV_CODEC_ID_H264 && codec != AV_CODEC_ID_HEVC))
     return false;
 
   static thread_local unsigned int recoveryProbePacket{0};
@@ -933,8 +943,66 @@ bool CBitstreamConverter::IsRecoveryBoundary(AVCodecID codec,
     return isRecoverySei(unitType) && has_sei_recovery_point(nal, nal + nalSize);
   };
 
+  const auto parseLengthPrefixed = [&](int lengthSize, bool& boundary) {
+    boundary = false;
+    int offset = 0;
+    const unsigned int minimumNalSize = codec == AV_CODEC_ID_HEVC ? 2 : 1;
+    while (offset < size)
+    {
+      if (lengthSize > size - offset)
+        return false;
+
+      uint32_t nalSize = 0;
+      for (int index = 0; index < lengthSize; ++index)
+        nalSize = (nalSize << 8) | data[offset + index];
+      offset += lengthSize;
+      if (nalSize < minimumNalSize || nalSize > static_cast<uint32_t>(size - offset))
+        return false;
+
+      if (!boundary)
+        boundary = isRecoveryUnit(data + offset, static_cast<int>(nalSize));
+      offset += static_cast<int>(nalSize);
+    }
+    return true;
+  };
+
+  // A version-one AVC/HEVC configuration record declares the NAL length width.
+  // Validate the complete packet using that width before treating it as Annex B.
+  // In particular, a length field can itself resemble a start code.
+  int qualifiedLengthSize = 0;
+  if (extradata && extrasize > 0 && extradata[0] == 1)
+  {
+    if (codec == AV_CODEC_ID_H264 && extrasize >= 7)
+      qualifiedLengthSize = (extradata[4] & 0x03) + 1;
+    else if (codec == AV_CODEC_ID_HEVC && extrasize >= 23)
+      qualifiedLengthSize = (extradata[21] & 0x03) + 1;
+  }
+
+  if (qualifiedLengthSize != 0)
+  {
+    bool boundary;
+    if (parseLengthPrefixed(qualifiedLengthSize, boundary))
+    {
+      if (probe)
+        CLog::Log(LOGDEBUG,
+                  "RECOVERYPROBE packet={} framing=length-prefixed lengthSize={}",
+                  probePacket,
+                  qualifiedLengthSize);
+      return boundary;
+    }
+
+    // Some sources supply Annex B packets despite configuration-record extradata.
+    // Only fall back when the packet itself begins with an Annex B prefix (allow
+    // leading zero bytes); do not search a malformed length-prefixed payload.
+    int first = 0;
+    while (first < size && data[first] == 0)
+      ++first;
+    if (first < 2 || first == size || data[first] != 1)
+      return false;
+  }
+
   const auto findStartCode = [data, size](int offset) {
-    for (int index = offset; index + 3 < size; ++index)
+    for (int index = offset; index <= size - 4; ++index)
     {
       if (data[index] != 0 || data[index + 1] != 0)
         continue;
@@ -942,7 +1010,7 @@ bool CBitstreamConverter::IsRecoveryBoundary(AVCodecID codec,
       if (data[index + 2] == 1)
         return index;
 
-      if (index + 3 < size && data[index + 2] == 0 && data[index + 3] == 1)
+      if (data[index + 2] == 0 && data[index + 3] == 1)
         return index;
     }
 
@@ -1003,27 +1071,8 @@ bool CBitstreamConverter::IsRecoveryBoundary(AVCodecID codec,
               lengthSize);
   }
 
-  int offset{0};
-
-  while (offset + lengthSize <= size)
-  {
-    int nalSize{0};
-
-    for (int index = 0; index < lengthSize; ++index)
-      nalSize = (nalSize << 8) | data[offset + index];
-
-    offset += lengthSize;
-
-    if (nalSize <= 0 || nalSize > size - offset)
-      return false;
-
-    if (isRecoveryUnit(data + offset, nalSize))
-      return true;
-
-    offset += nalSize;
-  }
-
-  return false;
+  bool boundary;
+  return parseLengthPrefixed(lengthSize, boundary) && boundary;
 }
 
 bool CBitstreamConverter::IsIDR(uint8_t unit_type)

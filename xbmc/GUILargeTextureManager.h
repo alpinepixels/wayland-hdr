@@ -133,6 +133,8 @@ public:
   void CleanupUnusedImages(bool immediately = false);
 
 private:
+  friend class CGUILargeTextureManagerTestAccess;
+
   class CLargeTexture
   {
   public:

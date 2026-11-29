@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DirtyRegionTracker.h"
+#include "GUIProcessingObservation.h"
 #include "GUIWindow.h"
 #include "IMsgTargetCallback.h"
 #include "IWindowManagerCallback.h"
@@ -92,11 +93,18 @@ public:
 
   /*! \brief Process active controls allowing them to animate before rendering.
    */
-  void Process(unsigned int currentTime);
+  //! Returns partial positive scheduling observations, never idle-sleep authority.
+  KODI::GUILIB::GUIProcessingObservation Process(unsigned int currentTime);
 
   /*! \brief Mark the screen as dirty, forcing a redraw at the next Render()
    */
   void MarkDirty();
+
+  // Owner-thread publication demand: reconstruct the target without invalidating
+  // already processed controls when the native backend redraws the whole target.
+  // Other backends retain their existing dirty-region contract.
+  void RequestGuiPublication();
+  bool HasPendingGuiPublication() const { return m_guiPublicationRequested; }
 
   /*! \brief Mark a region as dirty, forcing a redraw at the next Render()
    */
@@ -111,6 +119,18 @@ public:
   //! (MarkDirty) has not yet been consumed by Render. Removing content (a dialog closing, a window
   //! with nothing to draw replacing another) is reported only through MarkDirty, so callers that
   //! skip clean GUI frames must see it too.
+  // Owner-thread-only retained OSD scheduling. The dirty latch
+  // survives multiple Process calls while the backend declines admission.
+  static bool IsRetainedVideoOsdEnabled();
+  bool HasStableVideoOsd() const;
+  //! Current clean fullscreen lifecycle gate for bounded processing deferral.
+  //! Publication demand and render history are not control-processing obligations.
+  //! When Process Info is required, an empty dialog set cannot qualify.
+  bool CanDeferFullscreenVideoProcessing(bool requireProcessInfo = false) const;
+  //! Owner-thread eligibility for retaining a settled, qualified GUI-only publication.
+  //! Does not establish backend publication or presentation authority.
+  bool CanRetainGuiOnlyWindow() const;
+  bool HasUnrenderedGuiChanges() const;
   bool HasDirtyRegions() const
   {
     return !m_dirtyregions.empty() || HasPendingInvalidation();
@@ -266,6 +286,9 @@ public:
   void DumpTextureUse();
 #endif
 private:
+  bool HasQualifiedVideoDialogs(bool forProcessing) const;
+  bool CanDeferRenderDepth(const CGUIWindow* window) const;
+  void AssignRenderDepth(CGUIWindow* window);
   void RenderPass() const;
   /*! \brief Render in one back to front pass.
    */
@@ -328,6 +351,12 @@ private:
   bool HandleAction(const CAction &action) const;
 
   std::unordered_map<int, std::shared_ptr<CGUIWindow>> m_mapWindows;
+
+  // Immutable processing snapshot, invalidated under the graphics
+  // context lock whenever the registered window map changes.
+  using WindowProcessingSnapshot =
+      std::vector<std::shared_ptr<CGUIWindow>>;
+  std::shared_ptr<const WindowProcessingSnapshot> m_processWindowSnapshot;
   std::vector<std::shared_ptr<CGUIWindow>> m_vecCustomWindows;
   std::vector<std::shared_ptr<CGUIWindow>> m_activeDialogs;
   std::vector<std::shared_ptr<CGUIWindow>> m_deleteWindows;
@@ -344,7 +373,14 @@ private:
   mutable bool m_touchGestureActive{false};
   mutable bool m_inhibitTouchGestureEvents{false};
 
+  // Owner-thread state: the last Process pass deferred depth preparation.
+  // A render-only pass must also prepare fresh depth when this is set.
+  bool m_renderDepthDeferred{false};
+  // Separate from control dirtiness. Survives processing and refused admission.
+  // Consumed by Render; the backend owns completion and failed-publication retry.
+  bool m_guiPublicationRequested{false};
   CDirtyRegionList m_dirtyregions;
+  std::atomic_bool m_unrenderedGuiChanges{true};
   CDirtyRegionTracker m_tracker;
   //! Set by MarkDirty and by input reaching OnAction, cleared when Render consumes the tracker.
   //! Mutable because OnAction is const.

@@ -1278,9 +1278,14 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
                                               stream->time_base.den);
 
           const bool containerKey = (m_pkt.pkt.flags & AV_PKT_FLAG_KEY) != 0;
-          const bool bitstreamBoundary = CBitstreamConverter::IsRecoveryBoundary(
-              stream->codecpar->codec_id, m_pkt.pkt.data, m_pkt.pkt.size,
-              stream->codecpar->extradata, stream->codecpar->extradata_size);
+          const bool bitstreamChecked =
+              !containerKey && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+              (stream->codecpar->codec_id == AV_CODEC_ID_H264 ||
+               stream->codecpar->codec_id == AV_CODEC_ID_HEVC);
+          const bool bitstreamBoundary =
+              bitstreamChecked && CBitstreamConverter::IsRecoveryBoundary(
+                                      stream->codecpar->codec_id, m_pkt.pkt.data, m_pkt.pkt.size,
+                                      stream->codecpar->extradata, stream->codecpar->extradata_size);
 
           pPacket->m_recoveryBoundary = containerKey || bitstreamBoundary;
           pPacket->m_recoveryBoundaryClassified = true;
@@ -1289,13 +1294,14 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
           {
             CLog::Log(LOGDEBUG,
                       "RECOVERYBOUNDARY stream={} codec={} pts={} size={} flags=0x{:x} "
-                      "containerKey={} bitstreamBoundary={} result={}",
+                      "containerKey={} bitstreamChecked={} bitstreamBoundary={} result={}",
                       m_pkt.pkt.stream_index,
                       static_cast<int>(stream->codecpar->codec_id),
                       m_pkt.pkt.pts,
                       m_pkt.pkt.size,
                       m_pkt.pkt.flags,
                       containerKey,
+                      bitstreamChecked,
                       bitstreamBoundary,
                       pPacket->m_recoveryBoundary);
           }

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include <vulkan/vulkan.h>
 
@@ -23,12 +24,17 @@ struct VulkanGuiVertex
   float diffuseV{};
 };
 
+// Bound each batch well below the uint16 index limit and initial arena capacity.
+inline constexpr std::size_t MAX_GUI_GLYPH_BATCH_QUADS = 256;
+
 struct VulkanGuiGeometryRequest
 {
   GraphicsExecutionContextIdentity executionContext;
   std::array<VulkanGuiVertex, 4> vertices{};
   std::array<uint16_t, 6> indices{0, 1, 2, 2, 3, 0};
   VkDeviceSize nonCoherentAtomSize{1};
+  //! Synchronously borrowed contiguous vertices, four per quad, for arena draws only.
+  std::span<const VulkanGuiVertex> batchVertices{};
 };
 
 enum class VulkanGuiGeometryStatus

@@ -97,6 +97,10 @@ public:
   // non GUI rendering operations
   virtual void RenderEx() {}
 
+  // GUI-only reuse must not suppress drawing with an independent render obligation.
+  // Layout templates have no authoritative visibility or processed state.
+  virtual bool CanRetainGuiOnlyControl(bool layoutTemplate = false, bool ancestorHidden = false) const;
+
   /*! \brief Returns whether or not we have processed */
   bool HasProcessed() const { return m_hasProcessed; }
 
@@ -188,6 +192,7 @@ public:
 
   void MarkDirtyRegion(const unsigned int dirtyState = DIRTY_STATE_CONTROL);
   bool IsControlDirty() const { return m_controlDirtyState != 0; }
+  unsigned int GetControlDirtyState() const { return m_controlDirtyState; }
 
   /*! \brief return the render region in screen coordinates of this control
    */

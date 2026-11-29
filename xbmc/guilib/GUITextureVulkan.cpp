@@ -75,20 +75,19 @@ void CGUITextureVulkan::ClearDrawSink()
   m_drawSink = {};
 }
 
-void CGUITextureVulkan::SubmitDrawItem(const GUITextureDrawItem& item)
+void CGUITextureVulkan::SubmitDrawItem(GUITextureDrawItem& item)
 {
   if (m_drawSink)
   {
-    auto diagnosticItem = item;
-    diagnosticItem.sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention();
+    item.sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention();
     const auto origin = GetGUITextureDrawDiagnosticOrigin();
-    diagnosticItem.diagnosticWindowId = origin.windowId;
-    diagnosticItem.diagnosticControlId = origin.controlId;
-    diagnosticItem.diagnosticParentControlId = origin.parentControlId;
-    diagnosticItem.diagnosticControlType = origin.controlType;
-    AccumulateDrawDiagnostics(diagnosticItem);
+    item.diagnosticWindowId = origin.windowId;
+    item.diagnosticControlId = origin.controlId;
+    item.diagnosticParentControlId = origin.parentControlId;
+    item.diagnosticControlType = origin.controlType;
+    AccumulateDrawDiagnostics(item);
     ++CRenderSystemBase::m_GUIElementCount;
-    m_drawSink(diagnosticItem);
+    m_drawSink(item);
   }
 }
 
@@ -171,19 +170,7 @@ CGUITextureVulkan* CGUITextureVulkan::Clone() const
   return new CGUITextureVulkan(*this);
 }
 
-void CGUITextureVulkan::ConsumeDrawItem(const GUITextureDrawItem& item)
+void CGUITextureVulkan::ConsumeDrawItem(GUITextureDrawItem& item)
 {
-  if (m_drawSink)
-  {
-    auto diagnosticItem = item;
-    diagnosticItem.sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention();
-    const auto origin = GetGUITextureDrawDiagnosticOrigin();
-    diagnosticItem.diagnosticWindowId = origin.windowId;
-    diagnosticItem.diagnosticControlId = origin.controlId;
-    diagnosticItem.diagnosticParentControlId = origin.parentControlId;
-    diagnosticItem.diagnosticControlType = origin.controlType;
-    AccumulateDrawDiagnostics(diagnosticItem);
-    ++CRenderSystemBase::m_GUIElementCount;
-    m_drawSink(diagnosticItem);
-  }
+  SubmitDrawItem(item);
 }

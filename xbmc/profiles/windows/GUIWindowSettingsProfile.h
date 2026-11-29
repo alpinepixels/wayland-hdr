@@ -16,6 +16,8 @@ class CGUIWindowSettingsProfile :
       public CGUIWindow
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowSettingsProfile(void);
   ~CGUIWindowSettingsProfile(void) override;
   bool OnMessage(CGUIMessage& message) override;

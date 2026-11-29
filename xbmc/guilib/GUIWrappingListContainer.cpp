@@ -123,6 +123,7 @@ void CGUIWrappingListContainer::ValidateOffset()
   // no need to check the range here, but we need to check we have
   // more items than slots.
   ResetExtraItems();
+  InvalidateMaterializedItems();
   if (!m_items.empty())
   {
     size_t numItems = m_items.size();
@@ -213,7 +214,10 @@ void CGUIWrappingListContainer::ResetExtraItems()
 {
   // delete any extra items
   if (m_extraItems)
+  {
+    InvalidateMaterializedItems();
     m_items.erase(m_items.begin() + m_items.size() - m_extraItems, m_items.end());
+  }
   m_extraItems = 0;
 }
 

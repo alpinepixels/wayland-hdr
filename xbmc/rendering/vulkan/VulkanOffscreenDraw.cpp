@@ -52,7 +52,8 @@ VulkanOffscreenDrawStatus VulkanOffscreenDraw::Draw(
     return VulkanOffscreenDrawStatus::INVALID_DRAWER;
 
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_executionContext, m_commandOrigin) !=
+  if (m_commandPool->Begin(recording, m_executionContext, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::OFFSCREEN_DRAW) !=
       VulkanCommandBeginStatus::SUCCESS)
     return VulkanOffscreenDrawStatus::COMMAND_BEGIN_FAILED;
 

@@ -149,17 +149,26 @@ bool CEventClient::AddPacket(std::unique_ptr<CEventPacket> packet)
   return true;
 }
 
-void CEventClient::ProcessEvents()
+bool CEventClient::ProcessEvents()
 {
-  if (!m_readyPackets.empty())
+  bool inputProcessed = false;
+  while (!m_readyPackets.empty())
   {
-    while ( ! m_readyPackets.empty() )
-    {
-      ProcessPacket(m_readyPackets.front().get());
-      if ( ! m_readyPackets.empty() ) // in case the BYE packet cleared the queues
-        m_readyPackets.pop();
-    }
+    const auto type = m_readyPackets.front()->Type();
+    const bool valid = ProcessPacket(m_readyPackets.front().get());
+    if (valid && (type == PT_BUTTON || type == EVENTPACKET::PT_MOUSE || type == PT_ACTION))
+      inputProcessed = true;
+    if (!m_readyPackets.empty()) // in case the BYE packet cleared the queues
+      m_readyPackets.pop();
   }
+  return inputProcessed;
+}
+
+bool CEventClient::HasPendingInput()
+{
+  std::unique_lock lock(m_critSection);
+  return m_currentButton.Active() || !m_buttonQueue.empty() || !m_actionQueue.empty() ||
+         m_bMouseMoved;
 }
 
 bool CEventClient::GetNextAction(CEventAction &action)

@@ -13,6 +13,8 @@
 class CGUIWindowMusicPlayList : public CGUIWindowMusicBase
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowMusicPlayList(void);
   ~CGUIWindowMusicPlayList(void) override;
 

@@ -9,6 +9,7 @@
 class CGUITextureVulkan : public CGUITexture
 {
 public:
+  // Synchronous borrowed draw: the sink must not retain the item or its geometry.
   using DrawSink = std::function<void(const GUITextureDrawItem&)>;
   using Registration = std::pair<CreateGUITextureFunc, DrawQuadFunc>;
 
@@ -42,7 +43,8 @@ public:
                                     const CTextureInfo& texture);
   static void SetDrawSink(DrawSink sink);
   static void ClearDrawSink();
-  static void SubmitDrawItem(const GUITextureDrawItem& item);
+  // Stamp producer metadata in place without taking ownership of the quad storage.
+  static void SubmitDrawItem(GUITextureDrawItem& item);
   static void BeginDrawDiagnosticCapture() noexcept;
   [[nodiscard]] static DrawDiagnostics EndDrawDiagnosticCapture() noexcept;
 
@@ -66,7 +68,7 @@ protected:
   {
   }
   void End() override {}
-  void ConsumeDrawItem(const GUITextureDrawItem& item) override;
+  void ConsumeDrawItem(GUITextureDrawItem& item) override;
 
 private:
   static void AccumulateDrawDiagnostics(const GUITextureDrawItem& item) noexcept;

@@ -128,6 +128,12 @@ any required correlation family is absent. A conservative estimate is below 20,0
 overwritten, and dropped counters for each run. Broad per-frame ownership and GUI process/render
 families are excluded.
 
+`FULL` is the superset profile: watermark-bounded GUI navigation snapshot submissions and
+typed Vulkan command-stage associations are retained in FULL as well as in the focused
+profiles. The GUI navigation snapshot cap remains eight observations per stage and exact
+watermark; this corrects the former call-site gate that omitted these records from FULL even
+though FULL accepts all recorder event families.
+
 `VIDEO_QUALIFICATION` is explicitly selected with `KODI_VULKAN_FLIGHT_PROFILE=VIDEO_QUALIFICATION`.
 Strict qualification is currently supported for Vulkan, whose structured producers provide the
 required FQ, contributor, libplacebo-submit and PQ/WSI lineage. GL can select the same profile only

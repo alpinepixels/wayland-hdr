@@ -37,6 +37,8 @@ struct VulkanGuiDrawRequest
   //! The draw samples a second (diffuse/mask) texture at diffuseU/diffuseV and
   //! must be recorded with a diffuse descriptor set on the diffuse pipelines.
   bool hasDiffuse{false};
+  //! Optional arena-only batch, borrowed until RecordDraw returns.
+  std::span<const VulkanGuiVertex> batchVertices{};
 };
 
 enum class VulkanGuiOffscreenDrawState

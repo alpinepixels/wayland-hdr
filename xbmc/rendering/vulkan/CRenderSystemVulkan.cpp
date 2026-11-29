@@ -384,13 +384,84 @@ bool CRenderSystemVulkan::FlushPendingGuiClear() noexcept
   // untouched part of this target to reveal the separately composed video.
   // Apply the policy when the queued clear is recorded, so deferred GUI work
   // uses the composition mode current at the point of use.
-  if (m_bundle && m_bundle->IsVideoFrameExpected())
+  const bool videoExpected = m_bundle && m_bundle->IsVideoFrameExpected();
+  if (videoExpected)
     clearColor &= 0x00ffffff;
-  if (m_guiBridge->RecordClear(clearColor) !=
+  if (m_guiBridge->RecordClear(clearColor, m_bundle && !videoExpected) !=
       VulkanGuiFrameStatus::SUCCESS)
     return false;
   m_state.clearRequested = false;
   return true;
+}
+
+bool CRenderSystemVulkan::RecordGuiSubtitleContent(uint64_t epoch, uint64_t revision) noexcept
+{
+  if (!m_state.frameOpen || !m_guiBridge || ShouldSuppressGuiRendering())
+    return false;
+
+  // Failed consumer materialisation must revoke the recording witness too.
+  if (m_state.clearRequested || !m_guiBridge->MaterializationComplete())
+    epoch = 0;
+  return m_guiBridge->RecordSubtitleContent({epoch, revision});
+}
+
+bool CRenderSystemVulkan::HasCurrentGuiSubtitleContent(uint64_t epoch,
+                                                        uint64_t revision) const noexcept
+{
+  if (!m_bRenderCreated || !m_bundle || !m_bundle->IsActive() ||
+      !m_bundle->HasNativeGraph() || !m_bundle->IsVideoFrameExpected() ||
+      m_state.runtimeGeneration != m_bundle->Generation() ||
+      m_preparedHostActivation || ShouldSuppressGuiRendering())
+    return false;
+
+  // Owner-side maintenance observes completed content between render frames.
+  // Unlike recording or reuse admission, this query neither acquires a target
+  // nor authorizes a submission. Pending host reconstruction still vetoes
+  // maintenance; the open-frame caller handles those requests separately.
+  if (!m_state.frameOpen &&
+      (m_state.clearRequested || m_guiReconstructionRequested.load(std::memory_order_acquire)))
+    return false;
+
+  auto* gui = m_bundle->GuiGraph();
+  return gui && &gui->Frame() == m_guiBridge &&
+         gui->Targets().HasCurrentSubtitleContent({epoch, revision});
+}
+
+bool CRenderSystemVulkan::CanReuseCurrentGuiPublication() const noexcept
+{
+  return CanReuseCurrentGuiPublicationForMode(true);
+}
+
+bool CRenderSystemVulkan::CanReuseCurrentGuiOnlyPublication() const noexcept
+{
+  return CanReuseCurrentGuiPublicationForMode(false);
+}
+
+bool CRenderSystemVulkan::CanReuseCurrentGuiPublicationForMode(
+    bool videoExpected) const noexcept
+{
+  if (!m_bRenderCreated || !m_bundle || !m_guiBridge ||
+      !m_bundle->IsActive() || !m_bundle->HasNativeGraph() ||
+      m_bundle->IsVideoFrameExpected() != videoExpected ||
+      !m_state.frameOpen || !m_guiAdmissionDeferred ||
+      m_state.runtimeGeneration != m_bundle->Generation() ||
+      m_preparedHostActivation || m_guiFrameSuppressed ||
+      ShouldSuppressGuiRendering() || m_state.clearRequested ||
+      m_guiReconstructionRequested.load(std::memory_order_acquire))
+    return false;
+
+  auto* gui = m_bundle->GuiGraph();
+  if (!gui || &gui->Frame() != m_guiBridge ||
+      // A completed native GUI target has returned to the pool.
+      // The producer no longer owns a target in this steady state.
+      m_guiBridge->State() != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE ||
+      !m_guiBridge->MaterializationComplete())
+    return false;
+
+  // The existing pool validates the exact completed content identity.
+  // Existing composition readers do not prevent reuse.
+  return gui->Targets().CurrentContentIdentity().has_value() &&
+         (videoExpected || gui->Targets().HasQualifiedGuiOnlyContent());
 }
 
 bool CRenderSystemVulkan::HasRecordedGuiClear() const noexcept

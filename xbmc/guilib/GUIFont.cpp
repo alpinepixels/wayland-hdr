@@ -9,6 +9,7 @@
 #include "GUIFont.h"
 
 #include "GUIFontTTF.h"
+#include "GUIProcessingObservation.h"
 #include "ServiceBroker.h"
 #include "utils/CharsetConverter.h"
 #include "utils/MathUtils.h"
@@ -20,11 +21,11 @@
 
 #define ROUND(x) (float)(MathUtils::round_int(x))
 
-CScrollInfo::CScrollInfo(unsigned int wait /* = 50 */,
+CScrollInfo::CScrollInfo(std::chrono::milliseconds wait,
                          float pos /* = 0 */,
                          int speed /* = defaultSpeed */,
                          const std::string& scrollSuffix /* = " | " */)
-  : m_initialWait(wait), m_initialPos(pos)
+  : m_initialPos(pos), m_initialWait(wait)
 
 {
   SetSpeed(speed ? speed : defaultSpeed);
@@ -34,6 +35,24 @@ CScrollInfo::CScrollInfo(unsigned int wait /* = 50 */,
   m_suffix.reserve(wsuffix.size());
   m_suffix = vecText(wsuffix.begin(), wsuffix.end());
   Reset();
+}
+
+bool CScrollInfo::AdvanceWait(Clock::time_point now)
+{
+  if (!m_waiting)
+    return false;
+
+  // Start on first eligible processing, not construction/reset: a label may
+  // have been prepared long before it becomes visible or starts scrolling.
+  if (!m_waitDeadline)
+    m_waitDeadline = now + m_initialWait;
+
+  if (now < *m_waitDeadline)
+    return false;
+
+  m_waiting = false;
+  m_waitDeadline.reset();
+  return true;
 }
 
 float CScrollInfo::GetPixelsPerFrame()
@@ -136,7 +155,9 @@ void CGUIFont::DrawTextInternal(float x,
     context.RestoreClipRegion();
 }
 
-bool CGUIFont::UpdateScrollInfo(std::span<const character_t> text, CScrollInfo& scrollInfo)
+bool CGUIFont::UpdateScrollInfo(std::span<const character_t> text,
+                                CScrollInfo& scrollInfo,
+                                std::optional<CScrollInfo::Clock::time_point> now)
 {
   CWinSystemBase* const winSystem = CServiceBroker::GetWinSystem();
   if (!winSystem)
@@ -151,14 +172,23 @@ bool CGUIFont::UpdateScrollInfo(std::span<const character_t> text, CScrollInfo& 
   //   If the string is smaller than the viewport, then it may be plotted even
   //   more times than that.
   //
-  if (scrollInfo.m_waitTime)
+  if (scrollInfo.IsWaiting())
   {
-    scrollInfo.m_waitTime--;
-    return true;
+    // The delay does not move text. Its completion can switch the font
+    // into scrolling mode; movement begins on a subsequent update.
+    const bool completed = scrollInfo.AdvanceWait(now ? *now : CScrollInfo::Clock::now());
+    if (const auto deadline = scrollInfo.GetWaitDeadline())
+      KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*deadline);
+    else if (scrollInfo.m_pixelSpeed != 0.0f && !text.empty())
+      KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
+    return completed && scrollInfo.m_pixelSpeed != 0.0f;
   }
 
   if (text.empty())
     return false;
+
+  if (scrollInfo.m_pixelSpeed != 0.0f)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
 
   CScrollInfo old(scrollInfo);
 
@@ -232,7 +262,7 @@ void CGUIFont::DrawScrollingText(float x,
   for (const auto& color : colors)
     renderColors.emplace_back(context.MergeColor(color ? color : m_textColor));
 
-  bool scroll = !scrollInfo.m_waitTime && scrollInfo.m_pixelSpeed;
+  bool scroll = !scrollInfo.IsWaiting() && scrollInfo.m_pixelSpeed;
   if (shadowColor)
   {
     shadowColor = context.MergeColor(shadowColor);

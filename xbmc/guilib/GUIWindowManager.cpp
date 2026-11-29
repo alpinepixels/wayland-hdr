@@ -9,11 +9,13 @@
 #include "GUIWindowManager.h"
 
 #include "GUIAudioManager.h"
+#include "GUIControlProfiler.h"
 #include "GUIDialog.h"
 #include "GUIInfoManager.h"
 #include "GUIPassword.h"
 #include "GUITexture.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "WindowIDs.h"
 #include "addons/Skin.h"
 #include "addons/gui/GUIWindowAddonBrowser.h"
@@ -72,7 +74,10 @@
 #include "windows/GUIWindowStartup.h"
 #include "windows/GUIWindowSystemInfo.h"
 
+#include <cstdlib>
 #include <mutex>
+#include <optional>
+#include <utility>
 
 // Dialog includes
 #include "music/dialogs/GUIDialogMusicOSD.h"
@@ -706,6 +711,7 @@ bool CGUIWindowManager::Add(CGUIWindow* pWindow)
     }
 
     m_mapWindows.insert(std::make_pair(id, windowPtr));
+    m_processWindowSnapshot.reset();
   }
   return true;
 }
@@ -736,7 +742,26 @@ void CGUIWindowManager::RegisterDialog(CGUIWindow* dialog)
   }
   auto it = m_mapWindows.find(dialog->GetID());
   if (it != m_mapWindows.end())
+  {
     m_activeDialogs.emplace_back(it->second);
+    const bool wasUnrendered = m_unrenderedGuiChanges.exchange(true, std::memory_order_acq_rel);
+    if (!wasUnrendered && KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_INVALIDATION_LATCH),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           KODI::UTILS::CurrentFlightApplicationIteration(), 1, 1, 1,
+           static_cast<uint64_t>(static_cast<int64_t>(dialog->GetID())), 0, 0, 0, 0, 0, 0});
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_LIFECYCLE),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           static_cast<uint64_t>(static_cast<int64_t>(dialog->GetID())),
+           static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())),
+           m_activeDialogs.size(), 1, KODI::UTILS::CurrentFlightApplicationIteration(),
+           0, 0, 0, 0, 0});
+  }
 }
 
 void CGUIWindowManager::Remove(int id)
@@ -755,6 +780,9 @@ void CGUIWindowManager::Remove(int id)
                                          [window](const std::shared_ptr<CGUIWindow>& w)
                                          { return w.get() == window; }),
                           m_activeDialogs.end());
+    // Release the cached snapshot before dropping map ownership.
+    // An in-progress Process call independently retains its snapshot.
+    m_processWindowSnapshot.reset();
     m_mapWindows.erase(it);
   }
   else
@@ -1369,7 +1397,321 @@ void RenderDialogWithOsdDiagnostic(CGUIWindow& window, const char* pass)
       draw.maxX, draw.maxY, before, after);
 }
 
-void CGUIWindowManager::Process(unsigned int currentTime)
+bool CGUIWindowManager::IsRetainedVideoOsdEnabled()
+{
+  // Enable retention by default on native Wayland Vulkan. Preserve the explicit
+  // override for comparison flights and the existing opt-in on other backends.
+  static const auto overrideEnabled = []() -> std::optional<bool>
+  {
+    const char* value = std::getenv("KODI_GUI_RETAIN_CLEAN_OSD");
+    if (!value)
+      return std::nullopt;
+    return value[0] == '1' && value[1] == '\0';
+  }();
+  if (overrideEnabled)
+    return *overrideEnabled;
+
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  return winSystem && winSystem->GetName() == "wayland-vulkan";
+}
+
+bool CGUIWindowManager::HasUnrenderedGuiChanges() const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  constexpr uint64_t LATCH_EVALUATED = 1U << 0;
+  constexpr uint64_t DIRTY_REGION_LIST_EVALUATED = 1U << 1;
+  constexpr uint64_t PENDING_INVALIDATION_EVALUATED = 1U << 2;
+  constexpr uint64_t FULLSCREEN_LOOKUP_EVALUATED = 1U << 3;
+  constexpr uint64_t OSD_LOOKUP_EVALUATED = 1U << 4;
+  constexpr uint64_t FULLSCREEN_DIRTY_EVALUATED = 1U << 5;
+  constexpr uint64_t OSD_DIRTY_EVALUATED = 1U << 6;
+  constexpr uint64_t COMPANION_DIALOGS_EVALUATED = 1U << 7;
+  uint64_t evaluated = LATCH_EVALUATED;
+  uint64_t pendingInvalidation = 2; // Not evaluated along the production short-circuit path.
+  uint64_t unrenderedLatch = 2;
+  uint64_t fullscreenState = 3; // Not looked up.
+  uint64_t osdState = 3;
+  uint64_t companionDialogState = 3;
+  uint64_t companionDialogsExamined = 0;
+  int rejectingWindow = 0;
+  size_t dirtyRegionCount = 0;
+
+  const auto recordDecision = [&](KODI::UTILS::FlightGuiUnrenderedReason reason)
+  {
+    if (!KODI::UTILS::FlightRecorderIsEnabled())
+      return;
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(reason),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_UNRENDERED_CHECK),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(reason),
+         static_cast<uint64_t>(static_cast<int64_t>(rejectingWindow)), evaluated,
+         pendingInvalidation, unrenderedLatch,
+         dirtyRegionCount, fullscreenState, osdState, companionDialogState,
+         companionDialogsExamined});
+  };
+
+  unrenderedLatch = m_unrenderedGuiChanges.load(std::memory_order_acquire);
+  if (unrenderedLatch)
+  {
+    recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::UNRENDERED_LATCH);
+    return true;
+  }
+
+  evaluated |= DIRTY_REGION_LIST_EVALUATED;
+  dirtyRegionCount = m_dirtyregions.size();
+  if (dirtyRegionCount != 0)
+  {
+    recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::DIRTY_REGION_LIST);
+    return true;
+  }
+
+  evaluated |= PENDING_INVALIDATION_EVALUATED;
+  pendingInvalidation = HasPendingInvalidation();
+  if (pendingInvalidation)
+  {
+    recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::PENDING_INVALIDATION);
+    return true;
+  }
+
+  // FrameMove and input may dirty a control after Process collected its list.
+  // Do not skip the producer on those observations.
+  const auto* fullscreen = GetWindow(WINDOW_FULLSCREEN_VIDEO);
+  evaluated |= FULLSCREEN_LOOKUP_EVALUATED;
+  if (!fullscreen)
+  {
+    fullscreenState = 0;
+    recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::MISSING_FULLSCREEN_WINDOW);
+    return true;
+  }
+
+  const auto* osd = GetWindow(WINDOW_DIALOG_VIDEO_OSD);
+  evaluated |= OSD_LOOKUP_EVALUATED;
+  if (!osd)
+  {
+    osdState = 0;
+    recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::MISSING_STANDARD_OSD_WINDOW);
+    return true;
+  }
+
+  evaluated |= FULLSCREEN_DIRTY_EVALUATED;
+  fullscreenState = fullscreen->IsControlDirty() ? 2 : 1;
+  if (fullscreenState == 2)
+  {
+    rejectingWindow = WINDOW_FULLSCREEN_VIDEO;
+    recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::FULLSCREEN_WINDOW_DIRTY);
+    return true;
+  }
+
+  evaluated |= OSD_DIRTY_EVALUATED;
+  osdState = osd->IsControlDirty() ? 2 : 1;
+  // An inactive OSD may retain local dirty state without participating
+  // in the current GUI. Opening and removal retain their independent
+  // global invalidation obligations.
+  if (osdState == 2 && osd->IsDialogRunning())
+  {
+    rejectingWindow = WINDOW_DIALOG_VIDEO_OSD;
+    recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::STANDARD_OSD_DIRTY);
+    return true;
+  }
+
+  // Every running dialog participates in the GUI composition.
+  // FrameMove or input may invalidate a companion dialog after Process.
+  for (const auto& dialog : m_activeDialogs)
+  {
+    ++companionDialogsExamined;
+    if (dialog->IsDialogRunning() && dialog->IsControlDirty())
+    {
+      evaluated |= COMPANION_DIALOGS_EVALUATED;
+      companionDialogState = 1;
+      rejectingWindow = dialog->GetID();
+      recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::COMPANION_DIALOG_DIRTY);
+      return true;
+    }
+  }
+
+  evaluated |= COMPANION_DIALOGS_EVALUATED;
+  companionDialogState = 2;
+  recordDecision(KODI::UTILS::FlightGuiUnrenderedReason::CLEAN);
+  return false;
+}
+
+bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+
+  // Window rendering capability and the current control tree replace the ID allowlist.
+  // Backend publication authority remains an independent requirement.
+  const int activeWindow = GetActiveWindow();
+  if (IsNested() || m_waitingForWindowClose || !m_pendingWindowTransitions.empty() ||
+      CGUIControlProfiler::IsRunning())
+    return false;
+
+  if (HasPendingGuiPublication() || m_unrenderedGuiChanges.load(std::memory_order_acquire) ||
+      !m_dirtyregions.empty() || HasPendingInvalidation())
+    return false;
+
+  auto* window = GetWindow(activeWindow);
+  if (!window || window->IsDialog() || window->IsCustom() ||
+      !window->SupportsGuiOnlyRetention() || !window->HasProcessed() ||
+      window->IsControlDirty() || window->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+      window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+    return false;
+
+  // Inactive dialogs do not participate in the current composition.
+  // Running dialogs require separate qualification.
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (dialog->IsDialogRunning())
+      return false;
+  }
+
+  return window->CanRetainGuiOnlyControl();
+}
+
+bool CGUIWindowManager::HasStableVideoOsd() const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || m_waitingForWindowClose ||
+      !m_pendingWindowTransitions.empty())
+    return false;
+
+  auto* fullscreen = GetWindow(WINDOW_FULLSCREEN_VIDEO);
+  if (!fullscreen || !fullscreen->HasProcessed() ||
+      fullscreen->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+      fullscreen->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+    return false;
+
+  return HasQualifiedVideoDialogs(false);
+}
+
+bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing) const
+{
+  // The caller holds the graphics lock and has qualified the fullscreen window.
+  // Publication retention accepts the ordinary OSD; processing deferral only
+  // accepts the built-in Process Info dialog and its qualified companions.
+  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+  const bool estuary = skin && skin->ID() == "skin.estuary";
+  constexpr int ESTUARY_TOP_BAR_OVERLAY = 11109;
+  bool foundOsd = false;
+  bool foundMediaInfo = false;
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (!dialog->IsDialogRunning())
+    {
+      if (forProcessing)
+        return false;
+      continue;
+    }
+
+    if (!dialog->HasProcessed() ||
+        dialog->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+        dialog->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+      return false;
+
+    const int id = dialog->GetID();
+    if (id == WINDOW_DIALOG_VIDEO_OSD)
+    {
+      if (forProcessing || foundOsd)
+        return false;
+      foundOsd = true;
+    }
+    else if (id == WINDOW_DIALOG_PLAYER_PROCESS_INFO && !dialog->IsCustom())
+    {
+      if (foundMediaInfo)
+        return false;
+      foundMediaInfo = true;
+    }
+    else
+    {
+      const bool companion = estuary && !dialog->IsModalDialog() &&
+          (id == WINDOW_DIALOG_SEEK_BAR ||
+           (id == ESTUARY_TOP_BAR_OVERLAY && dialog->IsCustom() &&
+            StringUtils::EqualsNoCase(
+                URIUtils::GetFileName(dialog->GetProperty("xmlfile").asString()),
+                "Custom_1109_TopBarOverlay.xml")));
+      if (!companion)
+        return false;
+    }
+
+    // Retention has its own unrendered-content gate. Processing additionally
+    // requires the current control hierarchy to qualify for deferral.
+    if (forProcessing && (dialog->IsControlDirty() || !dialog->CanRetainGuiOnlyControl()))
+      return false;
+  }
+
+  return foundMediaInfo || (!forProcessing && foundOsd);
+}
+
+bool CGUIWindowManager::CanDeferFullscreenVideoProcessing(bool requireProcessInfo) const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || IsNested() || m_waitingForWindowClose ||
+      !m_pendingWindowTransitions.empty() ||
+      !m_processWindowSnapshot || CGUIControlProfiler::IsRunning() ||
+      m_unrenderedGuiChanges.load(std::memory_order_acquire) || HasDirtyRegions())
+    return false;
+
+  auto* const fullscreen = GetWindow(WINDOW_FULLSCREEN_VIDEO);
+  if (!fullscreen || fullscreen->IsCustom() || !fullscreen->HasProcessed() ||
+      fullscreen->IsControlDirty() || fullscreen->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+      fullscreen->IsAnimating(ANIM_TYPE_WINDOW_CLOSE) || !fullscreen->CanRetainGuiOnlyControl())
+    return false;
+
+  // Rendering a completed publication does not itself create control work.
+  // The owner still requires a complete, quiet traversal and a live deadline.
+  if (m_activeDialogs.empty())
+    return !requireProcessInfo;
+
+  return HasQualifiedVideoDialogs(true);
+}
+
+bool CGUIWindowManager::CanDeferRenderDepth(const CGUIWindow* window) const
+{
+  // Keep the existing processing lifecycle on other backends and special GUI
+  // paths. Some depth overrides (e.g. the PVR grid) also maintain resources.
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto* renderSystem = winSystem->GetRenderSystem();
+  if (!renderSystem || renderSystem->GetRenderBackend() != RenderBackend::VULKAN ||
+      winSystem->GetName() != "wayland-vulkan" ||
+      winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
+      IsNested() || m_waitingForWindowClose || !m_pendingWindowTransitions.empty() ||
+      CGUIControlProfiler::IsRunning())
+    return false;
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  if (settings->m_guiSmartRedraw || settings->m_guiVisualizeDirtyRegions || !window ||
+      window->IsCustom() || window->IsDialog() || !window->SupportsGuiOnlyRetention() ||
+      !window->HasProcessed())
+    return false;
+
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (dialog->IsDialogRunning())
+      return false;
+  }
+
+  // The ordinary control contract excludes independently rendered and
+  // unqualified controls, including the PVR grid and RSS reader.
+  return window->CanRetainGuiOnlyControl();
+}
+
+void CGUIWindowManager::AssignRenderDepth(CGUIWindow* window)
+{
+  if (window)
+    window->AssignDepth();
+
+  auto activeDialogs = m_activeDialogs;
+  stable_sort(activeDialogs.begin(), activeDialogs.end(), RenderOrderSortFunction);
+  for (const auto& dialog : activeDialogs)
+  {
+    if (dialog->IsDialogRunning())
+      dialog->AssignDepth();
+  }
+}
+
+KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int currentTime)
 {
   KODI::UTILS::FlightDiagnosticSpan processSpan(
       KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
@@ -1377,42 +1719,155 @@ void CGUIWindowManager::Process(unsigned int currentTime)
   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
+  KODI::GUILIB::GUIProcessingObservationScope processingObservation;
   m_dirtyregions.clear();
+  const bool recordDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
+  uint64_t inactiveDialogCalls = 0;
+  uint64_t inactiveDialogZeroContributionCalls = 0;
+  uint64_t inactiveDialogContributingCalls = 0;
+  uint64_t inactiveDialogDirtyRegions = 0;
+  const auto recordContribution = [this, currentTime, &inactiveDialogCalls,
+                                   &inactiveDialogZeroContributionCalls,
+                                   &inactiveDialogContributingCalls,
+                                   &inactiveDialogDirtyRegions](int windowId, bool isDialog,
+                                                               bool dialogRunning, size_t before)
+  {
+    const size_t after = m_dirtyregions.size();
+    const size_t contributionCount = after - before;
+    if (isDialog && !dialogRunning)
+    {
+      ++inactiveDialogCalls;
+      if (contributionCount == 0)
+      {
+        ++inactiveDialogZeroContributionCalls;
+        return;
+      }
+      ++inactiveDialogContributingCalls;
+      inactiveDialogDirtyRegions += contributionCount;
+    }
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float x2 = 0.0f;
+    float y2 = 0.0f;
+    if (after != before)
+    {
+      x1 = m_dirtyregions[before].x1;
+      y1 = m_dirtyregions[before].y1;
+      x2 = m_dirtyregions[before].x2;
+      y2 = m_dirtyregions[before].y2;
+      for (size_t i = before + 1; i < after; ++i)
+      {
+        x1 = std::min(x1, m_dirtyregions[i].x1);
+        y1 = std::min(y1, m_dirtyregions[i].y1);
+        x2 = std::max(x2, m_dirtyregions[i].x2);
+        y2 = std::max(y2, m_dirtyregions[i].y2);
+      }
+    }
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, after - before,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_DIRTY_CONTRIBUTION),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(), currentTime, static_cast<uint64_t>(windowId),
+         dialogRunning, before, after, static_cast<uint64_t>(static_cast<int64_t>(x1)),
+         static_cast<uint64_t>(static_cast<int64_t>(y1)),
+         static_cast<uint64_t>(static_cast<int64_t>(x2)),
+         static_cast<uint64_t>(static_cast<int64_t>(y2)), 0,
+         KODI::UTILS::CurrentFlightApplicationIteration()});
+  };
 
   CGUIWindow* pWindow = GetWindow(GetActiveWindow());
   if (pWindow)
+  {
+    const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
     pWindow->DoProcess(currentTime, m_dirtyregions);
+    if (recordDiagnostics)
+      recordContribution(pWindow->GetID(), false, false, before);
+  }
 
-  // process all dialogs - visibility may change etc.
-  // copy shared_ptrs to ensure windows stay alive during iteration even if map is modified
-  std::vector<std::shared_ptr<CGUIWindow>> windows;
-  windows.reserve(m_mapWindows.size());
-  for (const auto& entry : m_mapWindows)
-    windows.emplace_back(entry.second);
-
-  for (const auto& window : windows)
+  // Reuse the immutable registry snapshot until registration changes.
+  // Keep a local owner so callbacks can add/remove windows or enter a
+  // nested processing pass without invalidating this iteration.
+  if (!m_processWindowSnapshot)
   {
-    if (window && window->IsDialog())
+    auto snapshot = std::make_shared<WindowProcessingSnapshot>();
+    snapshot->reserve(m_mapWindows.size());
+    for (const auto& entry : m_mapWindows)
+      snapshot->emplace_back(entry.second);
+
+    m_processWindowSnapshot = std::move(snapshot);
+  }
+
+  const auto windows = m_processWindowSnapshot;
+
+  for (const auto& window : *windows)
+  {
+    // Evaluate eligibility at dispatch, not while taking the lifetime
+    // snapshot: an earlier dialog may open or close another dialog.
+    if (window && window->IsDialog() && window->NeedsDialogProcessing())
+    {
+      const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
       window->DoProcess(currentTime, m_dirtyregions);
+      // IsDialogRunning may dispatch into an add-on implementation. Only
+      // query it here when the recorder will consume the observation.
+      if (recordDiagnostics)
+        recordContribution(window->GetID(), true, window->IsDialogRunning(), before);
+    }
   }
 
-  // assign depth values to all active controls
-  if (pWindow)
-    pWindow->AssignDepth();
+  if (inactiveDialogCalls != 0 && recordDiagnostics)
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        static_cast<uint16_t>(inactiveDialogCalls),
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_INACTIVE_DIALOG_PROCESS_SUMMARY),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), inactiveDialogCalls,
+         inactiveDialogZeroContributionCalls, inactiveDialogContributingCalls,
+         inactiveDialogDirtyRegions, 0, 0, 0, 0, 0, 0});
 
-  auto activeDialogs = m_activeDialogs;
-  stable_sort(activeDialogs.begin(), activeDialogs.end(), RenderOrderSortFunction);
+  // Processing and reconstruction need not run at the same frequency.
+  // Keep the original eager path for anything outside the qualified contract.
+  const bool sameWindow = pWindow == GetWindow(GetActiveWindow());
+  if (!pWindow || !sameWindow)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveSkippedTraversal();
 
-  for (const auto& window : activeDialogs)
+  const bool deferDepth = sameWindow && CanDeferRenderDepth(pWindow);
+  if (!deferDepth)
   {
-    if (window->IsDialogRunning())
-      window->AssignDepth();
+    if (m_renderDepthDeferred)
+      CServiceBroker::GetWinSystem()->GetGfxContext().ResetDepth();
+    AssignRenderDepth(pWindow);
   }
+  m_renderDepthDeferred = deferDepth;
 
+  if (!m_dirtyregions.empty())
+  {
+    const bool wasUnrendered = m_unrenderedGuiChanges.exchange(true, std::memory_order_acq_rel);
+    if (!wasUnrendered && recordDiagnostics)
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_INVALIDATION_LATCH),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           KODI::UTILS::CurrentFlightApplicationIteration(), 1, 1, 2,
+           static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())), m_dirtyregions.size(),
+           0, 0, 0, 0, 0});
+  }
   for (auto& itr : m_dirtyregions)
     m_tracker.MarkDirtyRegion(itr);
   processSpan.SetFact(2, m_dirtyregions.size());
   processSpan.SetResult(m_dirtyregions.empty() ? 0 : 1);
+  return processingObservation.GetObservation();
+}
+
+void CGUIWindowManager::RequestGuiPublication()
+{
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto* renderSystem = winSystem->GetRenderSystem();
+  if (renderSystem && renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
+      winSystem->GetName() == "wayland-vulkan" && winSystem->GetBufferAge() == 0)
+  {
+    m_guiPublicationRequested = true;
+    return;
+  }
+  MarkDirty();
 }
 
 void CGUIWindowManager::MarkDirty()
@@ -1429,21 +1884,61 @@ void CGUIWindowManager::MarkDirty(const CRect& rect)
         static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_DIRTY_INVALIDATION),
         {KODI::UTILS::NextFlightDiagnosticIdentity(),
          KODI::UTILS::CurrentFlightApplicationIteration(),
-         static_cast<uint64_t>(GetActiveWindow()),
+         static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())),
          KODI::UTILS::CurrentFlightInputIdentity(), 1, 0, 0, 0, 0, 0, 0, 0});
   }
   m_tracker.MarkDirtyRegion(CDirtyRegion(rect));
-  m_pendingInvalidation.store(true, std::memory_order_release);
+  const bool hadPendingInvalidation = m_pendingInvalidation.exchange(true, std::memory_order_acq_rel);
+  if (!hadPendingInvalidation && KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_INVALIDATION_LATCH),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), 2, 1, 3,
+         static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())), 0,
+         static_cast<uint64_t>(static_cast<int64_t>(rect.x1)),
+         static_cast<uint64_t>(static_cast<int64_t>(rect.y1)),
+         static_cast<uint64_t>(static_cast<int64_t>(rect.x2)),
+         static_cast<uint64_t>(static_cast<int64_t>(rect.y2)), 0});
 
   CGUIWindow* pWindow = GetWindow(GetActiveWindow());
   if (pWindow)
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_CONTROL_PROCESS_CAUSE),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())), 0, 0,
+         static_cast<uint64_t>(static_cast<int64_t>(rect.x1)),
+         static_cast<uint64_t>(static_cast<int64_t>(rect.y1)),
+         static_cast<uint64_t>(static_cast<int64_t>(rect.x2)),
+         static_cast<uint64_t>(static_cast<int64_t>(rect.y2)),
+         KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0,
+         0x47554950524f50ULL});
     pWindow->MarkDirtyRegion();
+  }
 
   // make copy of vector as we may remove items from it as we go
   auto activeDialogs = m_activeDialogs;
   for (const auto& window : activeDialogs)
     if (window->IsDialogRunning())
+    {
+      if (KODI::UTILS::FlightRecorderIsEnabled())
+        KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_CONTROL_PROCESS_CAUSE),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())),
+           static_cast<uint64_t>(static_cast<int64_t>(window->GetID())), 1,
+           static_cast<uint64_t>(static_cast<int64_t>(rect.x1)),
+           static_cast<uint64_t>(static_cast<int64_t>(rect.y1)),
+           static_cast<uint64_t>(static_cast<int64_t>(rect.x2)),
+           static_cast<uint64_t>(static_cast<int64_t>(rect.y2)),
+           KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0,
+           0x47554950524f50ULL});
       window->MarkDirtyRegion();
+    }
 }
 
 void CGUIWindowManager::RenderPass() const
@@ -1562,7 +2057,18 @@ bool CGUIWindowManager::Render()
     m_tracker.CleanMarkedRegions(10);
 
   CDirtyRegionList dirtyRegions = m_tracker.GetDirtyRegions();
-  m_pendingInvalidation.store(false, std::memory_order_release);
+  // Consume only after a render pass has actually been admitted. A request
+  // raised during rendering is left pending for the next pass.
+  const bool publicationRequested = std::exchange(m_guiPublicationRequested, false);
+  const bool hadPendingInvalidation = m_pendingInvalidation.exchange(false, std::memory_order_acq_rel);
+  if (hadPendingInvalidation && KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_INVALIDATION_LATCH),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), 2, 0, 4,
+         static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())), dirtyRegions.size(),
+         0, 0, 0, 0, 0});
 
   const auto* videoOsd = GetDialog(WINDOW_DIALOG_VIDEO_OSD);
   const bool videoOsdVisible = videoOsd && videoOsd->IsDialogRunning();
@@ -1576,21 +2082,36 @@ bool CGUIWindowManager::Render()
         GetActiveWindow(), bufferAge, dirtyRegions.size(), guiElementCountBefore);
   }
 
+  const bool previouslyUnrendered =
+      m_unrenderedGuiChanges.exchange(false, std::memory_order_acq_rel);
   bool hasRendered = false;
+  const auto renderPreparedPass = [&]()
+  {
+    if (!hasRendered && m_renderDepthDeferred)
+    {
+      // Use the current window/dialog order and a fresh depth range. A retained
+      // or refused pass must not consume layers for a future reconstruction.
+      auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
+      std::unique_lock depthLock(context);
+      context.ResetDepth();
+      AssignRenderDepth(GetWindow(GetActiveWindow()));
+    }
+    RenderPass();
+  };
   // If we visualize the regions we will always render the entire viewport
   // If the buffer age is zero, the current content is undefined and has to be rendered
-  if (visualizeDirtyRegions || bufferAge == 0 ||
+  if (publicationRequested || visualizeDirtyRegions || bufferAge == 0 ||
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions ==
           DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS)
   {
-    RenderPass();
+    renderPreparedPass();
     hasRendered = true;
   }
   else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions == DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE)
   {
     if (!dirtyRegions.empty())
     {
-      RenderPass();
+      renderPreparedPass();
       hasRendered = true;
     }
   }
@@ -1605,7 +2126,7 @@ bool CGUIWindowManager::Render()
         CServiceBroker::GetWinSystem()->SetDirtyRegions(dirtyRegions);
 
       CServiceBroker::GetWinSystem()->GetGfxContext().SetScissors(i);
-      RenderPass();
+      renderPreparedPass();
       hasRendered = true;
     }
     CServiceBroker::GetWinSystem()->GetGfxContext().ResetScissors();
@@ -1632,6 +2153,27 @@ bool CGUIWindowManager::Render()
         CRenderSystemBase::m_GUIElementCount);
   }
 
+  if (!hasRendered && previouslyUnrendered)
+  {
+    const bool wasUnrendered = m_unrenderedGuiChanges.exchange(true, std::memory_order_acq_rel);
+    if (!wasUnrendered && KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_INVALIDATION_LATCH),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           KODI::UTILS::CurrentFlightApplicationIteration(), 1, 1, 5,
+           static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())), 0, 0, 0, 0, 0, 0});
+  }
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        hasRendered ? 1 : 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_RECONSTRUCTION_DISPOSITION),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), previouslyUnrendered, hasRendered,
+         !hasRendered && previouslyUnrendered, static_cast<uint64_t>(bufferAge),
+         dirtyRegions.size(), static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())),
+         videoOsdVisible, 0, 0});
   renderSpan.SetResult(hasRendered ? 1 : 0);
   renderSpan.SetFact(1, dirtyRegions.size());
   renderSpan.SetFact(2, bufferAge);
@@ -1658,9 +2200,34 @@ void CGUIWindowManager::AfterRender()
     if (window->IsDialogRunning())
     {
       window->AfterRender();
-      // Dialog state can affect visibility states
-      if (pWindow && window->IsControlDirty())
+      // Smart redraw can skip processing of a clean underlying window.
+      if (pWindow && window->IsControlDirty() &&
+          CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
+      {
+        const auto sourceDirtyState = window->GetControlDirtyState();
+        static const bool traceDirty = []
+        {
+          const char* value = std::getenv("KODI_GUI_DIRTY_ORIGINS");
+          return value && value[0] == '1' && value[1] == '\0';
+        }();
+        if (traceDirty && pWindow->GetID() == WINDOW_FULLSCREEN_VIDEO)
+          CLog::Log(LOGDEBUG,
+                    "GUI-DIRTY-PROPAGATION source=after-render dialog={} target={}",
+                    window->GetID(), pWindow->GetID());
+
         pWindow->MarkDirtyRegion();
+        if (KODI::UTILS::FlightRecorderIsEnabled())
+          KODI::UTILS::RecordFlightEvent(
+              KODI::UTILS::FlightComponent::GUI_APPLICATION,
+              KODI::UTILS::FlightEvent::STATE, 1,
+              static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::
+                                        GUI_DIALOG_AFTER_RENDER_PROPAGATION),
+              {KODI::UTILS::NextFlightDiagnosticIdentity(),
+               KODI::UTILS::CurrentFlightApplicationIteration(),
+               static_cast<uint64_t>(static_cast<int64_t>(window->GetID())),
+               static_cast<uint64_t>(static_cast<int64_t>(pWindow->GetID())),
+               sourceDirtyState, pWindow->GetControlDirtyState(), 0, 0, 0, 0, 0, 0});
+      }
     }
   }
 }
@@ -1798,6 +2365,7 @@ void CGUIWindowManager::DeInitialize()
   m_pendingWindowTransitions.clear();
   m_waitingForWindowClose = false;
   m_dispatchingWindowTransition = false;
+  m_renderDepthDeferred = false;
 
   m_initialized = false;
 }
@@ -1814,6 +2382,14 @@ void CGUIWindowManager::RemoveDialog(int id)
   if (removed == m_activeDialogs.end())
     return;
   m_activeDialogs.erase(removed, m_activeDialogs.end());
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_LIFECYCLE),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         static_cast<uint64_t>(static_cast<int64_t>(id)),
+         static_cast<uint64_t>(static_cast<int64_t>(GetActiveWindow())), m_activeDialogs.size(),
+         0, KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0, 0, 0, 0});
 
   // A removed dialog no longer takes part in Process, so nothing else invalidates the area it
   // last drew. Invalidate here, on every close path (the ActivateWindow modal path also does this
@@ -1869,6 +2445,9 @@ void CGUIWindowManager::SendThreadMessage(const CGUIMessage& message, int window
 
   CGUIMessage* msg = new CGUIMessage(message);
   m_vecThreadMessages.emplace_back(msg, window);
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::MESSAGE);
 }
 
 void CGUIWindowManager::DispatchThreadMessages()

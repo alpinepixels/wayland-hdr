@@ -231,7 +231,8 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
     return VulkanSdrOutputExecutorStatus::OUTPUT_NOT_AVAILABLE;
   }
 
-  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_executionContext, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::SDR_OUTPUT) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     ReleasePreIssue();
@@ -350,7 +351,8 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Execute(
   const auto submitStatus = pendingReadValid
       ? m_commandPool->Submit(m_recording, m_executionContext, *m_completion, synchronization,
                               m_token, m_completionDependency)
-      : m_commandPool->Submit(m_recording, m_executionContext, *m_completion, m_token);
+      : m_commandPool->Submit(m_recording, m_executionContext, *m_completion, m_token,
+                              m_completionDependency);
   if (submitStatus != VulkanCommandSubmitStatus::SUCCESS)
   {
     ContainIssued();

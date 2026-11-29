@@ -599,7 +599,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   // Model the actual runtime-selected source, not just a synthetic coordinator input.
   ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, frameA.videoFrame));
   ASSERT_EQ(bundle.PresentedVideoSourceIdentity(), std::optional{sourceA});
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait({}));
   ASSERT_EQ(coordinator->Advance(frameA), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto compositionA = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(compositionA);
 
   // Prepare B before submitting SDR output A. On the fixture's single timeline,
   // B's GUI completion must precede A's output command if B is to be ready
@@ -619,7 +622,19 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_EQ(bundle.PresentedVideoSourceIdentity(), std::optional{sourceB});
   ASSERT_GE(state.completedValue, compositionACompletion);
   state.autoComplete = false; // Keep subsequent SDR output A genuinely pending.
-  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(coordinator->CanReconcileAcceptedSdrVideo(bundle.Generation() + 1));
+  auto foreignCompletion = *compositionA;
+  ++foreignCompletion.presentationGeneration;
+  const auto beforeA = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(foreignCompletion));
+  // A is not the selected B: do not defer application progression on A's behalf.
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*compositionA, sourceA),
+            VulkanOwnerFrameProgress::REJECTED);
+  EXPECT_EQ(state.lastTimelineSignalValue, beforeA);
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(*compositionA),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionA));
   ASSERT_TRUE(coordinator->HasPendingSdrOutputFlight());
   ASSERT_EQ(bundle.CompositionGraph()->Executor().State(), VulkanCompositionFrameStatus::SUCCESS);
   ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
@@ -635,10 +650,29 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_TRUE(coordinator->HasPendingSdrOutputFlight());
   EXPECT_EQ(bundle.CompositionGraph()->Executor().State(), VulkanCompositionFrameStatus::PENDING);
   EXPECT_EQ(bundle.OutputGraph()->Executor().OutputLeaseHandle(), outputA);
+  const auto earliestCompletion = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(earliestCompletion);
+  EXPECT_EQ(*earliestCompletion, bundle.OutputGraph()->Executor().CompletionToken());
+  EXPECT_LT(earliestCompletion->timelineValue,
+            bundle.CompositionGraph()->Executor().PendingCompletionValue());
+
+  // The pending token cannot authorize progress before actual completion, and a later
+  // token cannot bypass A's earlier outstanding marker.
+  const auto compositionB = bundle.CompositionGraph()->Executor().PendingCompletionToken();
+  ASSERT_TRUE(compositionB);
+  const auto beforeWait = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*earliestCompletion));
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*compositionB));
+  EXPECT_EQ(state.lastTimelineSignalValue, beforeWait);
+  EXPECT_EQ(bundle.OutputGraph()->Executor().OutputLeaseHandle(), outputA);
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
 
   // Output A must retain its own exact source despite B now being coordinator current.
   state.completedValue = outputACompletion;
-  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*earliestCompletion),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*earliestCompletion));
+  EXPECT_EQ(state.lastTimelineSignalValue, beforeWait);
   ASSERT_FALSE(coordinator->HasPendingSdrOutputFlight());
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Current().has_value());
   EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->videoSourceIdentity,
@@ -655,7 +689,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(bundle.OutputGraph()->Targets().HasFreeTarget())
       << "Output B requires an independent target while A is held";
   CompleteTimeline(state);
-  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  // A is ready/held for native presentation. Do not wait behind B's output.
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(*compositionB),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_TRUE(coordinator->HasPendingSdrOutputFlight());
   ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
   const uint64_t outputBCompletion = state.lastTimelineSignalValue;
@@ -664,8 +701,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(outputBHandle.IsValid());
   EXPECT_NE(outputBHandle, publishedA);
 
+  const auto outputB = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(outputB);
   state.completedValue = outputBCompletion;
-  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(*outputB),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*outputB));
+  EXPECT_EQ(state.lastTimelineSignalValue, outputBCompletion);
   EXPECT_TRUE(coordinator->HasPendingSdrOutputFlight());
   EXPECT_TRUE(bundle.OutputGraph()->Executor().HasCompletedResult());
   EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->videoSourceIdentity,
@@ -691,7 +733,119 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(bundle.PresentedVideoSourceIdentity(), std::optional{sourceB});
   EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->view.handle, outputBHandle);
   EXPECT_FALSE(bundle.OutputGraph()->Executor().HasCompletedResult());
+  EXPECT_FALSE(bundle.ObservePendingSdrFrameCompletion());
+  EXPECT_EQ(state.presents, 0U);
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvancesToExactOutput)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  const VideoPictureIdentity source{15, 202, 15};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 22, 0));
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, input.videoFrame));
+  state.autoComplete = false;
+  ASSERT_EQ(coordinator->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto pending = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(pending);
+  ASSERT_TRUE(coordinator->CanReconcileAcceptedSdrVideo(bundle.Generation()));
+  const auto before = state.lastTimelineSignalValue;
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending), VulkanOwnerFrameProgress::REJECTED);
+  EXPECT_EQ(state.lastTimelineSignalValue, before);
+  CompleteTimeline(state);
+  for (const auto wrong : {VideoPictureIdentity{16, 202, 15},
+                           VideoPictureIdentity{15, 203, 15},
+                           VideoPictureIdentity{15, 202, 16}})
+  {
+    EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending, wrong),
+              VulkanOwnerFrameProgress::REJECTED);
+    EXPECT_EQ(state.lastTimelineSignalValue, before);
+    EXPECT_EQ(bundle.ObservePendingSdrFrameCompletion(), pending);
+    EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+    EXPECT_EQ(state.presents, 0U);
+  }
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(*pending, source),
+            VulkanOwnerFrameProgress::DOWNSTREAM_PENDING);
+  const auto output = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(output);
+  EXPECT_EQ(*output, bundle.OutputGraph()->Executor().CompletionToken());
+  EXPECT_GT(output->timelineValue, pending->timelineValue);
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+  EXPECT_EQ(state.presents, 0U);
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending), VulkanOwnerFrameProgress::REJECTED);
+  CompleteTimeline(state);
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(*output),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*output), VulkanOwnerFrameProgress::REJECTED);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
+  EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->videoSourceIdentity,
+            std::optional{source});
+  EXPECT_EQ(state.presents, 0U);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrContinuationRejectsQuiescingRuntime)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  const VideoPictureIdentity source{15, 202, 15};
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 22, 0));
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, input.videoFrame));
+  state.autoComplete = false;
+  ASSERT_EQ(coordinator->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto pending = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(pending);
+  ASSERT_TRUE(coordinator->CanReconcileAcceptedSdrVideo(bundle.Generation()));
+  CompleteTimeline(state);
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  const auto before = state.lastTimelineSignalValue;
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending), VulkanOwnerFrameProgress::REJECTED);
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*pending));
+  EXPECT_EQ(state.lastTimelineSignalValue, before);
+  EXPECT_EQ(state.presents, 0U);
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_EQ(state.presents, 0U);
   result.bundle.reset();
   g_videoGraphAttachState = nullptr;
 }
@@ -808,6 +962,51 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   const auto b = bundle.OutputGraph()->Publication().Current()->view.handle;
   EXPECT_NE(b, a);
   EXPECT_EQ(bundle.OutputGraph()->Publication().ReaderCount(), 0U);
+  EXPECT_TRUE(bundle.OutputGraph()->Publication().Retire());
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(bundle, state));
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, SdrFrameCompletionObservationTracksIssuedStages)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+  EXPECT_FALSE(bundle.ObservePendingSdrFrameCompletion());
+
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  ASSERT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto composition = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(composition);
+  EXPECT_EQ(composition->timelineValue,
+            bundle.CompositionGraph()->Executor().PendingCompletionValue());
+  EXPECT_EQ(bundle.ObservePendingSdrFrameCompletion(), composition);
+
+  state.completedValue = composition->timelineValue;
+  // Exact completion is not sufficient for the source-bearing continuation route.
+  const auto before = state.lastTimelineSignalValue;
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(*composition));
+  EXPECT_EQ(state.lastTimelineSignalValue, before);
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(bundle.OutputGraph()->Executor().State(), VulkanSdrOutputExecutorStatus::PENDING);
+  const auto output = bundle.ObservePendingSdrFrameCompletion();
+  ASSERT_TRUE(output);
+  EXPECT_EQ(*output, bundle.OutputGraph()->Executor().CompletionToken());
+  EXPECT_GT(output->timelineValue, composition->timelineValue);
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+
+  CompleteTimeline(state);
+  bundle.ProgressNativeFrameWork();
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_FALSE(bundle.ObservePendingSdrFrameCompletion());
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
   EXPECT_TRUE(bundle.OutputGraph()->Publication().Retire());
   ASSERT_TRUE(bundle.BeginQuiesce());
   EXPECT_TRUE(DrainBundle(bundle, state));
@@ -1672,8 +1871,83 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.presents, 0U);
   EXPECT_EQ(presentation.presentation,
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::WAITING_FOR_FRAME_CALLBACK);
+  EXPECT_FALSE(presentation.nativePresentOperation);
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
   EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+}
+
+namespace
+{
+void PublishChangedGuiContent(VulkanRuntimeBundle& bundle, TEST::NativeGraphState& state,
+                              uint32_t argb)
+{
+  auto& frame = bundle.GuiGraph()->Frame();
+  const auto before = frame.ObserveCurrentContent();
+  ASSERT_TRUE(before);
+  ASSERT_EQ(frame.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame.RecordClear(argb), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(frame.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  CompleteTimeline(state);
+  ASSERT_EQ(frame.Poll(), VulkanGuiConsumerStatus::RECORDED);
+  const auto after = frame.ObserveCurrentContent();
+  ASSERT_TRUE(after);
+  EXPECT_NE(after->contentGeneration, before->contentGeneration);
+}
+} // namespace
+
+TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndSuppressesUnchangedContent)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto* const coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  CompleteTimeline(state);
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
+  using State = VulkanGuiPresentationDemand::State;
+  ASSERT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::CLAIMED);
+  EXPECT_FALSE(bundle.IsCurrentOrdinaryGuiDemandSettled());
+  const auto submissions = bundle.CompositionGraph()->Executor().SubmissionCount();
+  VulkanWaylandNativeFeedbackOwner owner;
+  owner.beginIssue = [](const VulkanWaylandPresentOperationIdentity&, bool& created) {
+    created = true;
+    return true;
+  };
+  const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+      KODI::VIDEO::PresentationTargetGeneration{bundle.OutputPresentationTargetGeneration()},
+      bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0, nullptr, {}, {}, owner, true);
+  ASSERT_EQ(receipt.presentation, VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  ASSERT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::AWAITING_FEEDBACK);
+  EXPECT_FALSE(bundle.IsCurrentOrdinaryGuiDemandSettled());
+  CompleteTimeline(state);
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions);
+  const auto surface = bundle.WaylandTarget()->Target().Identity().surface;
+  EXPECT_FALSE(bundle.ObserveOrdinaryGuiPresentationFeedback(702, surface, true));
+  EXPECT_FALSE(bundle.ObserveOrdinaryGuiPresentationFeedback(701, {}, true));
+  EXPECT_TRUE(bundle.ObserveOrdinaryGuiPresentationFeedback(701, surface, true));
+  EXPECT_FALSE(bundle.ObserveOrdinaryGuiPresentationFeedback(701, surface, false));
+  EXPECT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::PRESENTED);
+  EXPECT_TRUE(bundle.IsCurrentOrdinaryGuiDemandSettled());
+  const auto content = bundle.GuiGraph()->Frame().ObserveCurrentContent();
+  ASSERT_TRUE(content);
+  const VulkanGuiPresentationDemandIdentity changedContract{
+      *content, bundle.WaylandTarget()->Target().Identity(),
+      bundle.OutputTransformGeneration() + 1, bundle.RealizationGeneration()};
+  EXPECT_FALSE(coordinator->GuiPresentationDemand().IsSettled(changedContract));
+  for (int i = 0; i < 4; ++i)
+    static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions);
+  ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
+  EXPECT_FALSE(bundle.IsCurrentOrdinaryGuiDemandSettled());
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), submissions + 1);
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -1705,6 +1979,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     ASSERT_EQ(bundle.OutputGraph()->Targets().TargetCount(), targetCount);
     ASSERT_EQ(handleA.slot, 0U);
 
+    // Materialize genuinely new B before A's copy is submitted so the independent GUI
+    // completion cannot accidentally signal A's presentation copy.
+    ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
+
     // A is accepted by the real target-qualified presenter, but its exact copy completion is
     // deliberately left outstanding. Its publication read lease must keep target 0 owned.
     state.autoComplete = false;
@@ -1718,8 +1996,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->view.handle, handleA);
 
     // B arrives at the next genuine renderer owner opportunity while A's WSI consumer owns
-    // target 0. No new GUI render is needed: the exact current GUI content is reused by the
-    // ordinary GUI_ONLY composition path.
+    // target 0. The newly completed GUI content B, not capacity, authorizes composition.
     const auto compositionSubmissionsBeforeB =
         bundle.CompositionGraph()->Executor().SubmissionCount();
     const auto outputDrawsBeforeB = state.outputDrawCalls;
@@ -1866,6 +2143,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     const auto handleA = publication.Current()->view.handle;
     const auto tokenA = publication.Current()->completion.timelineValue;
 
+    ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
     // Start B while A remains published. B's independent output command is issued before
     // A's native copy, so B can complete while A's exact presentation read is still pending.
     state.autoComplete = false;
@@ -1939,6 +2217,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       continue;
     }
 
+    // A distinct GUI materialization C is required before the next producer is admitted.
+    ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff604020));
     const auto nativeSubmissionsBeforeB = state.presents;
     const auto nativeAcquisitionsBeforeB = state.acquisitions;
     static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN,
@@ -2143,6 +2423,212 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.pqOutputDrawCalls, 1U);
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1aNativePresentReceiptPreservesEnqueueDisposition)
+{
+  using Disposition = VulkanWaylandPresentEnqueueDisposition;
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  struct Case
+  {
+    VkResult result;
+    Disposition enqueue;
+  };
+  const Case cases[]{
+      {VK_SUCCESS, Disposition::ENQUEUED},
+      {VK_ERROR_OUT_OF_DATE_KHR, Disposition::ENQUEUED},
+      {VK_ERROR_OUT_OF_HOST_MEMORY, Disposition::NOT_ENQUEUED},
+      {VK_ERROR_DEVICE_LOST, Disposition::UNKNOWN},
+  };
+  for (bool pq : {false, true})
+  {
+    for (const auto& test : cases)
+    {
+      SCOPED_TRACE(::testing::Message() << "pq=" << pq << " result=" << test.result);
+      TEST::NativeGraphState state;
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+      auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                      : TEST::BuildGuiOnlyRuntime(state);
+      ASSERT_TRUE(built.Succeeded());
+      auto& bundle = *built.bundle;
+      ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+      ASSERT_TRUE(bundle.Activate());
+      ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+      auto input = GuiOnlyFrameInput(bundle);
+      if (pq)
+      {
+        input.outputTransform = bundle.OutputTransform();
+        input.outputTransformGeneration = bundle.OutputTransformGeneration();
+      }
+      state.autoComplete = false;
+      ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
+                VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      CompleteTimeline(state);
+      static_cast<void>(bundle.ProgressNativeFrameWork(
+          VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+      ASSERT_TRUE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                     : bundle.OutputGraph()->Publication().Current().has_value());
+      state.queuePresentResult = test.result;
+      const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+          {bundle.OutputPresentationTargetGeneration()},
+          bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0);
+      ASSERT_EQ(state.presents, 1U);
+      ASSERT_TRUE(receipt.nativePresentOperation);
+      EXPECT_EQ(receipt.nativePresentOperation->result, test.result);
+      EXPECT_EQ(receipt.nativePresentOperation->enqueue, test.enqueue);
+      EXPECT_EQ(receipt.nativePresentOperation->identity.IsValid(),
+                test.enqueue != Disposition::NOT_ENQUEUED);
+      EXPECT_EQ(receipt.presentation,
+                test.result == VK_SUCCESS ? NativeDisposition::SUBMITTED
+                                          : NativeDisposition::FAILED);
+    }
+  }
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1cNativeFeedbackOwnerReceivesExactAttemptAndEnqueueDisposition)
+{
+  using Disposition = VulkanWaylandPresentEnqueueDisposition;
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  struct Case
+  {
+    VkResult result;
+    Disposition enqueue;
+  };
+  const Case cases[]{
+      {VK_SUCCESS, Disposition::ENQUEUED},
+      {VK_SUBOPTIMAL_KHR, Disposition::ENQUEUED},
+      {VK_ERROR_OUT_OF_DATE_KHR, Disposition::ENQUEUED},
+      {VK_ERROR_OUT_OF_HOST_MEMORY, Disposition::NOT_ENQUEUED},
+      {VK_ERROR_DEVICE_LOST, Disposition::UNKNOWN},
+  };
+  for (bool pq : {false, true})
+  {
+    for (const auto& test : cases)
+    {
+      SCOPED_TRACE(::testing::Message() << "pq=" << pq << " result=" << test.result);
+      TEST::NativeGraphState state;
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+      auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                      : TEST::BuildGuiOnlyRuntime(state);
+      ASSERT_TRUE(built.Succeeded());
+      auto& bundle = *built.bundle;
+      ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+      ASSERT_TRUE(bundle.Activate());
+      ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+      auto input = GuiOnlyFrameInput(bundle);
+      if (pq)
+      {
+        input.outputTransform = bundle.OutputTransform();
+        input.outputTransformGeneration = bundle.OutputTransformGeneration();
+      }
+      state.autoComplete = false;
+      ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
+                VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      CompleteTimeline(state);
+      static_cast<void>(bundle.ProgressNativeFrameWork(
+          VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+      ASSERT_TRUE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                     : bundle.OutputGraph()->Publication().Current().has_value());
+      state.queuePresentResult = test.result;
+      unsigned int begins{};
+      unsigned int finishes{};
+      VulkanWaylandPresentOperationIdentity attempted;
+      VulkanWaylandNativeFeedbackOwner owner;
+      owner.beginIssue = [&](const VulkanWaylandPresentOperationIdentity& identity,
+                             bool& feedbackCreated) {
+        ++begins;
+        EXPECT_EQ(state.presents, 0U);
+        EXPECT_TRUE(identity.IsValid());
+        attempted = identity;
+        feedbackCreated = true;
+        return true;
+      };
+      owner.finishIssue = [&](const VulkanWaylandPresentOperationIdentity& identity,
+                              const VulkanWaylandPresentOperation& operation) {
+        ++finishes;
+        EXPECT_EQ(state.presents, 1U);
+        EXPECT_EQ(identity, attempted);
+        EXPECT_TRUE(identity.IsValid());
+        EXPECT_EQ(operation.result, test.result);
+        EXPECT_EQ(operation.enqueue, test.enqueue);
+      };
+      const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+          {bundle.OutputPresentationTargetGeneration()},
+          bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0, nullptr, {}, {}, owner);
+      EXPECT_EQ(begins, 1U);
+      EXPECT_EQ(finishes, 1U);
+      ASSERT_EQ(state.presents, 1U);
+      ASSERT_TRUE(receipt.nativePresentOperation);
+      EXPECT_EQ(receipt.nativePresentOperation->result, test.result);
+      EXPECT_EQ(receipt.nativePresentOperation->enqueue, test.enqueue);
+      EXPECT_EQ(receipt.nativePresentOperation->identity.IsValid(),
+                test.enqueue != Disposition::NOT_ENQUEUED);
+      EXPECT_EQ(receipt.presentation,
+                (test.result == VK_SUCCESS || test.result == VK_SUBOPTIMAL_KHR)
+                    ? NativeDisposition::SUBMITTED : NativeDisposition::FAILED);
+    }
+  }
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, G5W1bNativeIssueHookIsExactAndSynchronous)
+{
+  using Disposition = VulkanWaylandPresentEnqueueDisposition;
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  using Hook = std::function<bool(const VulkanWaylandPresentOperationIdentity&)>;
+  for (bool pq : {false, true})
+  {
+    for (bool allow : {false, true})
+    {
+      SCOPED_TRACE(::testing::Message() << "pq=" << pq << " allow=" << allow);
+      TEST::NativeGraphState state;
+      KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+      auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                      : TEST::BuildGuiOnlyRuntime(state);
+      ASSERT_TRUE(built.Succeeded());
+      auto& bundle = *built.bundle;
+      ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+      ASSERT_TRUE(bundle.Activate());
+      ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+      auto input = GuiOnlyFrameInput(bundle);
+      if (pq)
+      {
+        input.outputTransform = bundle.OutputTransform();
+        input.outputTransformGeneration = bundle.OutputTransformGeneration();
+      }
+      state.autoComplete = false;
+      ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
+                VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      CompleteTimeline(state);
+      static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN));
+      ASSERT_TRUE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                     : bundle.OutputGraph()->Publication().Current().has_value());
+      unsigned calls{};
+      VulkanWaylandPresentOperationIdentity witnessed;
+      const Hook selected = [&](const VulkanWaylandPresentOperationIdentity& operation) {
+        ++calls;
+        EXPECT_EQ(state.presents, 0U);
+        EXPECT_TRUE(operation.IsValid());
+        witnessed = operation;
+        return allow;
+      };
+      const Hook wrongRoute = [&](const VulkanWaylandPresentOperationIdentity&) {
+        ADD_FAILURE() << "other encoding's hook must not run";
+        return false;
+      };
+      const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+          {bundle.OutputPresentationTargetGeneration()},
+          bundle.OutputPresentationTargetIdentity(), 702, {}, {}, 0, nullptr,
+          pq ? wrongRoute : selected, pq ? selected : wrongRoute);
+      EXPECT_EQ(calls, 1U);
+      EXPECT_EQ(state.presents, allow ? 1U : 0U);
+      ASSERT_TRUE(receipt.nativePresentOperation);
+      EXPECT_EQ(receipt.nativePresentOperation->identity, witnessed);
+      EXPECT_EQ(receipt.nativePresentOperation->enqueue,
+                allow ? Disposition::ENQUEUED : Disposition::NOT_ENQUEUED);
+      EXPECT_EQ(receipt.presentation,
+                allow ? NativeDisposition::SUBMITTED : NativeDisposition::FAILED);
+    }
+  }
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
      GuiOnlyPqPublicationFromRendererOwnerUsesExactTargetPresenterWithoutPresentOpportunity)
 {
@@ -2162,6 +2648,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   input.realizationGeneration = bundle.SwapchainGeneration();
   input.guiReferenceWhiteNits = bundle.OutputEnvironment()->guiReferenceWhiteNits;
   ASSERT_TRUE(input.outputTransform.IsValid());
+  input.ordinaryGuiDemandTarget = bundle.WaylandTarget()->Target().Identity();
   state.autoComplete = false;
   ASSERT_EQ(bundle.FrameCoordinator()->Advance(input),
             VulkanRuntimeFrameCoordinatorStatus::PENDING);
@@ -2205,12 +2692,22 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(presented.submittedPqPublicationGeneration, publicationGeneration);
 
   // A pre-take or stale identity cannot start work. The exact successfully submitted
-  // source-less output, however, frees publication capacity and can offer one normal Start.
+  // source-less output, however, frees publication capacity without creating demand.
   EXPECT_EQ(TEST::VulkanRuntimeBundleTestAccess::ProgressGuiOnlyCompositionAfterPqTake(
                 bundle, outputHandle, publicationGeneration + 1,
                 bundle.OutputPresentationTargetGeneration(),
                 bundle.OutputPresentationTargetIdentity(), 702),
             VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  const auto unchangedSubmissions = bundle.CompositionGraph()->Executor().SubmissionCount();
+  EXPECT_EQ(TEST::VulkanRuntimeBundleTestAccess::ProgressGuiOnlyCompositionAfterPqTake(
+                bundle, outputHandle, publicationGeneration,
+                bundle.OutputPresentationTargetGeneration(),
+                bundle.OutputPresentationTargetIdentity(), 702),
+            VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), unchangedSubmissions);
+  // A still belongs to the presentation executor. Materializing B is independent of
+  // releasing that owner, even if the shared GPU timeline has now signalled A's copy.
+  ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
   const auto exactContinuationBlocker =
       TEST::VulkanRuntimeBundleTestAccess::GuiOnlyPqCompositionAdmissionBlocker(
           bundle, bundle.OutputPresentationTargetGeneration(),
@@ -2254,6 +2751,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0);
   EXPECT_NE(duplicate.presentation,
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+  EXPECT_FALSE(duplicate.nativePresentOperation);
   EXPECT_EQ(state.presents, 1U);
   EXPECT_FALSE(bundle.PqOutputGraph()->Publication().HasCurrent());
   ASSERT_NE(bundle.PqPresentationGraph()->SubmittedOutput(), nullptr);
@@ -3215,4 +3713,244 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   wrong = authority;
   wrong.feedbackProvenanceIdentity = 0;
   EXPECT_FALSE(wrong.IsValid());
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecution)
+{
+  for (const bool pq : {false, true})
+  {
+    SCOPED_TRACE(pq ? "PQ" : "SDR");
+    TEST::NativeGraphState state;
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+    auto result = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                     : TEST::BuildGuiOnlyRuntime(state);
+    ASSERT_TRUE(result.Succeeded());
+    auto& bundle = *result.bundle;
+    ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+    ASSERT_TRUE(bundle.Activate());
+    state.autoComplete = false;
+    ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
+    const auto gui = bundle.ObservePendingExecutionCompletion();
+    ASSERT_TRUE(gui);
+    EXPECT_EQ(gui->Token().timelineValue, state.lastTimelineSignalValue);
+    EXPECT_EQ(bundle.GuiGraph()->Frame().State(), VulkanGuiFrameExecutorState::FRAME_PENDING);
+    CompleteTimeline(state);
+    ASSERT_EQ(bundle.GuiGraph()->Frame().Poll(), VulkanGuiConsumerStatus::RECORDED);
+    EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
+
+    auto input = GuiOnlyFrameInput(bundle);
+    if (pq)
+    {
+      input.outputTransform = bundle.OutputTransform();
+      input.outputTransformGeneration = bundle.OutputTransformGeneration();
+      input.ordinaryGuiDemandTarget = bundle.WaylandTarget()->Target().Identity();
+    }
+    ASSERT_EQ(bundle.FrameCoordinator()->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    const auto pending = bundle.ObservePendingExecutionCompletion();
+    ASSERT_TRUE(pending);
+    EXPECT_GT(pending->Token().timelineValue, gui->Token().timelineValue);
+    EXPECT_EQ(state.presents, 0U);
+    // The common observation alone cannot progress execution or present a frame.
+    EXPECT_EQ(bundle.ObservePendingExecutionCompletion(), pending);
+    EXPECT_EQ(bundle.FrameCoordinator()->ObservePendingFrameExecutionCompletion(),
+              std::optional{pending->Token()});
+    EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(pending->Token()),
+              VulkanOwnerFrameProgress::REJECTED);
+    EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(gui->Token()),
+              VulkanOwnerFrameProgress::REJECTED);
+    EXPECT_EQ(state.presents, 0U);
+    // Both GUI-only paths can submit output with a GPU-side dependency on composition.
+    // Complete only the earlier marker: CompleteTimeline would complete both stages.
+    const auto outputToken = pq ? bundle.PqOutputGraph()->Executor().CompletionToken()
+                                : bundle.OutputGraph()->Executor().CompletionToken();
+    ASSERT_TRUE(outputToken.IsValid());
+    ASSERT_EQ(pending->Token().timelineValue,
+              bundle.CompositionGraph()->Executor().PendingCompletionValue());
+    ASSERT_GT(outputToken.timelineValue, pending->Token().timelineValue);
+    ASSERT_EQ(outputToken.timelineValue, state.lastTimelineSignalValue);
+    ASSERT_LT(state.completedValue, pending->Token().timelineValue);
+    const auto submitted = state.submissions.size();
+    state.completedValue = pending->Token().timelineValue;
+    auto foreign = pending->Token();
+    ++foreign.presentationGeneration;
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(foreign));
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(outputToken));
+    ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(pending->Token()),
+              VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+    EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(pending->Token()));
+    const auto output = bundle.ObservePendingExecutionCompletion();
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->Token(), outputToken);
+    EXPECT_EQ(state.submissions.size(), submitted);
+    EXPECT_FALSE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                    : bundle.OutputGraph()->Publication().Current().has_value());
+    EXPECT_EQ(state.presents, 0U);
+
+    state.completedValue = outputToken.timelineValue;
+    // Reconcile the accepted transaction, not the broad renderer entry point, which
+    // may admit new GUI work. This test owns admission through Advance above.
+    ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(outputToken),
+              VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+    EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+    EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
+    EXPECT_EQ(state.submissions.size(), submitted);
+    EXPECT_EQ(state.presents, 0U);
+    if (pq)
+    {
+      const auto& publication = bundle.PqOutputGraph()->Publication().Current();
+      ASSERT_TRUE(publication);
+      EXPECT_EQ(publication->completion, outputToken);
+    }
+    else
+    {
+      const auto& publication = bundle.OutputGraph()->Publication().Current();
+      ASSERT_TRUE(publication);
+      EXPECT_EQ(publication->completion, outputToken);
+    }
+    EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(outputToken));
+    EXPECT_FALSE(bundle.FrameCoordinator()->ObservePendingFrameExecutionCompletion());
+    EXPECT_EQ(bundle.FrameCoordinator()->Reconcile(),
+              VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+    EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
+    EXPECT_EQ(state.submissions.size(), submitted);
+    EXPECT_EQ(state.presents, 0U);
+  }
+}
+
+
+class VulkanOwnerPresentationCopyTest : public VulkanNativeRuntimeBuilderTest
+{
+};
+
+TEST_F(VulkanOwnerPresentationCopyTest, ExactAcceptedCopySettlesWithoutNativeIssue)
+{
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  for (const bool pq : {false, true})
+  {
+    SCOPED_TRACE(pq ? "PQ" : "SDR");
+    TEST::NativeGraphState state;
+    state.enableSwapchainMaintenance1 = true;
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+    auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                    : TEST::BuildGuiOnlyRuntime(state);
+    ASSERT_TRUE(built.Succeeded());
+    auto& bundle = *built.bundle;
+    ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+    ASSERT_TRUE(bundle.Activate());
+    ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+    auto input = GuiOnlyFrameInput(bundle);
+    if (pq)
+    {
+      input.outputTransform = bundle.OutputTransform();
+      input.outputTransformGeneration = bundle.OutputTransformGeneration();
+    }
+    state.autoComplete = false;
+    ASSERT_EQ(bundle.FrameCoordinator()->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    CompleteTimeline(state);
+    static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+    ASSERT_TRUE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                   : bundle.OutputGraph()->Publication().Current().has_value());
+    const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+        {bundle.OutputPresentationTargetGeneration()}, bundle.OutputPresentationTargetIdentity(),
+        701, {}, {}, 0);
+    ASSERT_EQ(receipt.presentation, NativeDisposition::SUBMITTED);
+    ASSERT_EQ(state.presents, 1U);
+    // The common command observation exposes the earliest outstanding slot,
+    // which may precede this WSI copy even after the output is published.
+    // Identify the exact submitted copy from its transaction owner instead.
+    std::optional<VulkanCompletionToken> copy;
+    if (pq)
+    {
+      ASSERT_TRUE(bundle.PqPresentationGraph()->SubmittedOutput());
+      const auto* submitted = bundle.PqPresentationGraph()->PendingCopyCompletionToken();
+      ASSERT_NE(submitted, nullptr);
+      copy = *submitted;
+    }
+    else
+      copy = bundle.PresentationGraph()->Coordinator().ObserveSubmittedCopyCompletion();
+    ASSERT_TRUE(copy);
+    const auto token = *copy;
+    ASSERT_TRUE(token.IsValid());
+    ASSERT_EQ(token.timelineValue, state.lastTimelineSignalValue);
+    ASSERT_LT(state.completedValue, token.timelineValue);
+    const auto pending = bundle.ObservePendingExecutionCompletion();
+    ASSERT_TRUE(pending);
+    ASSERT_LE(pending->Token().timelineValue, token.timelineValue);
+    const auto isPending = [&]() {
+      return pq ? bundle.PqPresentationGraph()->IsPending()
+                : bundle.PresentationGraph()->Coordinator().IsPending();
+    };
+    ASSERT_TRUE(isPending());
+    const auto acquires = state.acquisitions;
+    const auto copies = state.copyImageCalls;
+    const auto submissions = state.submissions.size();
+    const auto released = state.releasedSwapchainImages;
+    EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(token));
+    EXPECT_TRUE(isPending());
+    CompleteTimeline(state);
+    if (pending->Token() != token)
+    {
+      EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(pending->Token()));
+      EXPECT_TRUE(isPending());
+    }
+    auto foreign = token;
+    ++foreign.presentationGeneration;
+    EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(foreign));
+    EXPECT_TRUE(isPending());
+    ASSERT_TRUE(bundle.ReconcileCompletedNativePresentationCopy(token));
+    EXPECT_FALSE(isPending());
+    EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(token));
+    if (!pq)
+      EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+    EXPECT_EQ(state.acquisitions, acquires);
+    EXPECT_EQ(state.copyImageCalls, copies);
+    EXPECT_EQ(state.submissions.size(), submissions);
+    EXPECT_EQ(state.presents, 1U);
+    EXPECT_EQ(state.releasedSwapchainImages, released);
+  }
+}
+
+TEST_F(VulkanOwnerPresentationCopyTest, NoImageDoesNotGrantAnotherAcquire)
+{
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  for (const bool pq : {false, true})
+  {
+    SCOPED_TRACE(pq ? "PQ" : "SDR");
+    TEST::NativeGraphState state;
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+    auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
+                    : TEST::BuildGuiOnlyRuntime(state);
+    ASSERT_TRUE(built.Succeeded());
+    auto& bundle = *built.bundle;
+    ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+    ASSERT_TRUE(bundle.Activate());
+    ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+    auto input = GuiOnlyFrameInput(bundle);
+    if (pq)
+    {
+      input.outputTransform = bundle.OutputTransform();
+      input.outputTransformGeneration = bundle.OutputTransformGeneration();
+    }
+    state.autoComplete = false;
+    ASSERT_EQ(bundle.FrameCoordinator()->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    const auto completedOutput = pq ? bundle.PqOutputGraph()->Executor().CompletionToken()
+                                    : bundle.OutputGraph()->Executor().CompletionToken();
+    ASSERT_TRUE(completedOutput.IsValid());
+    CompleteTimeline(state);
+    static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+    ASSERT_TRUE(pq ? bundle.PqOutputGraph()->Publication().HasCurrent()
+                   : bundle.OutputGraph()->Publication().Current().has_value());
+    state.acquireResult = VK_NOT_READY;
+    const auto receipt = bundle.PresentCompletedNativeFrame();
+    ASSERT_EQ(receipt.presentation, NativeDisposition::WAITING_FOR_FRAME_CALLBACK);
+    ASSERT_EQ(state.acquisitions, 1U);
+    state.acquireResult = VK_SUCCESS;
+    const auto submissions = state.submissions.size();
+    EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(completedOutput));
+    EXPECT_EQ(state.acquisitions, 1U);
+    EXPECT_EQ(state.presents, 0U);
+    EXPECT_EQ(state.copyImageCalls, 0U);
+    EXPECT_EQ(state.submissions.size(), submissions);
+  }
 }

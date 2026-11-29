@@ -262,3 +262,141 @@ TEST(TestPresentationFeedbackTiming, LatchTargetStepIsWhenTheTargetNextAdvances)
   EXPECT_EQ(ComputeNextLatchTargetStepNs(sample, *step, lead, margin, age), *step + refresh);
   EXPECT_FALSE(ComputeNextLatchTargetStepNs(sample, 1'000'000'000 + age + 1, lead, margin, age));
 }
+
+TEST(TestPresentationFeedbackTiming, EarlyVideoSelectionSkipsOnlyDefinitelyEarlyGridSteps)
+{
+  constexpr int64_t refresh = 6'944'444;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  constexpr int64_t now = 1'001'000'000;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  const auto step = ComputeNextLatchTargetStepNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target && step);
+  const auto delay = ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 20'000.0, refresh / 1000.0);
+  ASSERT_TRUE(delay);
+  EXPECT_EQ(*delay, static_cast<uint64_t>(*step - now + 2 * refresh));
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, now + *delay, lead, margin, age),
+            *target + 3 * refresh);
+  EXPECT_EQ(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 5'000.0, refresh / 1000.0),
+      static_cast<uint64_t>(*step - now));
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 4'000.0, refresh / 1000.0));
+}
+
+TEST(TestPresentationFeedbackTiming, EarlyVideoSelectionRejectsStaleAnchorAndBoundsLongWait)
+{
+  constexpr int64_t refresh = 6'944'444;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  constexpr int64_t now = 1'001'000'000;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target);
+  EXPECT_EQ(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 100'000.0, refresh / 1000.0), 33'000'000U);
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target - refresh, lead, margin, age, 20'000.0, refresh / 1000.0));
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 20'000.0, 16'667.0));
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, -1.0, refresh / 1000.0));
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now + age, *target, lead, margin, age, 20'000.0, refresh / 1000.0));
+  // The selected grid target has not changed, but feedback freshness expires first.
+  EXPECT_EQ(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, 12'000'000, 100'000.0, refresh / 1000.0),
+      11'000'000U);
+}
+
+TEST(TestPresentationFeedbackTiming, EarlyVideoSelectionKeepsExactSubRefreshDeadline)
+{
+  constexpr int64_t refresh = 6'944'444;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  constexpr int64_t now = 1'004'000'000;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  const auto step = ComputeNextLatchTargetStepNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target && step);
+  EarlyVideoSelectionDelayFailure reason{};
+  const auto delay = ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 5'000.0, refresh / 1000.0, &reason);
+  ASSERT_TRUE(delay);
+  EXPECT_EQ(*delay, static_cast<uint64_t>(*step - now));
+  EXPECT_LT(*delay, static_cast<uint64_t>(refresh));
+  EXPECT_EQ(reason, EarlyVideoSelectionDelayFailure::NONE);
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 4'000.0, refresh / 1000.0, &reason));
+  EXPECT_EQ(reason, EarlyVideoSelectionDelayFailure::CADENCE_GUARD);
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target - refresh, lead, margin, age, 20'000.0, refresh / 1000.0, &reason));
+  EXPECT_EQ(reason, EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE);
+  // Even a useful sub-refresh deadline cannot outlive its timing anchor.
+  EXPECT_EQ(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, 4'100'000, 20'000.0, refresh / 1000.0, &reason),
+      100'000U);
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, 4'000'000, 20'000.0, refresh / 1000.0, &reason));
+  EXPECT_EQ(reason, EarlyVideoSelectionDelayFailure::FRESHNESS_EXPIRED);
+}
+
+TEST(TestPresentationFeedbackTiming, EarlyVideoSelectionAcceptsBoundedFutureVblankAnchor)
+{
+  constexpr int64_t refresh = 6'944'444;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  constexpr int64_t now = 999'650'000;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  const auto step = ComputeNextLatchTargetStepNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target && step);
+  EarlyVideoSelectionDelayFailure reason{};
+  const auto delay = ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 20'000.0, refresh / 1000.0, &reason);
+  ASSERT_TRUE(delay);
+  EXPECT_EQ(reason, EarlyVideoSelectionDelayFailure::NONE);
+  EXPECT_EQ(*delay, static_cast<uint64_t>(*step - now + 2 * refresh));
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, now + *delay, lead, margin, age),
+            *target + 3 * refresh);
+  // A future anchor does not earn extra freshness or bypass other guards.
+  EXPECT_EQ(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, 2'000'000, 20'000.0, refresh / 1000.0),
+      2'000'000U);
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target - refresh, lead, margin, age, 20'000.0, refresh / 1000.0, &reason));
+  EXPECT_EQ(reason, EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE);
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 4'000.0, refresh / 1000.0, &reason));
+  EXPECT_EQ(reason, EarlyVideoSelectionDelayFailure::CADENCE_GUARD);
+}
+
+TEST(TestPresentationFeedbackTiming, EarlyVideoSelectionRejectsExcessiveFutureVblankSkew)
+{
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  for (const int64_t refresh : {6'944'444LL, 2'000'000LL})
+  {
+    const PresentedVblankSample sample{1'000'000'000, refresh};
+    const int64_t limit = std::min<int64_t>(1'000'000, refresh / 4);
+    for (const int64_t extra : {0LL, 1LL})
+    {
+      const int64_t now = sample.presentedNs - limit - extra;
+      const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+      ASSERT_TRUE(target);
+      EarlyVideoSelectionDelayFailure reason{};
+      const auto delay = ComputeEarlyVideoSelectionDelayNs(
+          sample, now, *target, lead, margin, age, 20'000.0, refresh / 1000.0, &reason);
+      EXPECT_EQ(delay.has_value(), extra == 0);
+      EXPECT_EQ(reason, extra == 0 ? EarlyVideoSelectionDelayFailure::NONE
+                                  : EarlyVideoSelectionDelayFailure::INVALID_INPUT);
+    }
+  }
+}

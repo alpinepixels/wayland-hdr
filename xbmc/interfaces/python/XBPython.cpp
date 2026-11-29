@@ -16,6 +16,7 @@
 
 #include "ServiceBroker.h"
 #include "Util.h"
+#include "application/AppInboundProtocol.h"
 #include "filesystem/SpecialProtocol.h"
 #include "interfaces/AnnouncementManager.h"
 #include "interfaces/legacy/AddonUtils.h"
@@ -492,6 +493,14 @@ void XBPython::Uninitialize()
   tmpvec.clear();
 }
 
+bool XBPython::HasPendingOwnerWork()
+{
+  std::unique_lock lock(m_vecPyList, std::try_to_lock);
+  if (!lock.owns_lock())
+    return true;
+  return std::ranges::any_of(m_vecPyList, [](const auto& script) { return script.bDone; });
+}
+
 void XBPython::Process()
 {
   PyList tmpvec;
@@ -560,6 +569,7 @@ void XBPython::NotifyScriptAborting(ILanguageInvoker* invoker)
 
 void XBPython::OnExecutionEnded(ILanguageInvoker* invoker)
 {
+  bool changed = false;
   std::unique_lock lock(m_vecPyList);
   PyList::iterator it = m_vecPyList.begin();
   while (it != m_vecPyList.end())
@@ -570,9 +580,16 @@ void XBPython::OnExecutionEnded(ILanguageInvoker* invoker)
         CLog::Log(LOGDEBUG, "Python interpreter interrupted by user");
       else
         CLog::Log(LOGDEBUG, "Python interpreter stopped");
+      changed |= !it->bDone;
       it->bDone = true;
     }
     ++it;
+  }
+  lock.unlock();
+  if (changed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::SCRIPT_WORK);
   }
 }
 

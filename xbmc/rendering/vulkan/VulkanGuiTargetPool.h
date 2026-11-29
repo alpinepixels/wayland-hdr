@@ -81,6 +81,14 @@ struct VulkanGuiCurrentContentIdentity
                          const VulkanGuiCurrentContentIdentity&) = default;
 };
 
+//! Subtitle provenance paired with the existing exact current GUI identity.
+//! Does not grant a lease or replace any retained-content qualification.
+struct VulkanGuiSubtitlePublication
+{
+  VulkanGuiCurrentContentIdentity content;
+  VulkanGuiSubtitleContentStamp subtitle;
+};
+
 //! Exact completed GUI content held only as an unconsumed owner lease. This is
 //! distinct from an in-flight GPU reader: it may be retained across physical
 //! output replacement, but cannot be retired until the successor is PRESENTED.
@@ -226,7 +234,11 @@ public:
   // content while its slot is owned by GUI recording or an in-flight reader.
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentContentLease() noexcept;
   [[nodiscard]] bool HasCurrentContent() const noexcept;
+  [[nodiscard]] bool HasQualifiedGuiOnlyContent() const noexcept;
   [[nodiscard]] std::optional<VulkanGuiCurrentContentIdentity> CurrentContentIdentity() const noexcept;
+  [[nodiscard]] bool HasCurrentSubtitleContent(VulkanGuiSubtitleContentStamp required) const noexcept;
+  [[nodiscard]] std::optional<VulkanGuiSubtitlePublication> CurrentSubtitlePublication()
+      const noexcept;
   //! True while a valid completed image exists, including while leased to a consumer.
   [[nodiscard]] bool HasDefinedContent() const noexcept;
   [[nodiscard]] bool ConsumeFullReconstructionRequest() noexcept;
@@ -313,6 +325,8 @@ private:
     uint64_t guiSequence{};
     std::vector<ConsumerUse> consumers;
     bool contentValid{};
+    bool guiOnlyClearPolicy{};
+    std::optional<VulkanGuiSubtitleContentStamp> subtitleContent;
     bool navigationSnapshotSelected{};
     std::unique_ptr<VulkanGuiPixelProbe> pixelProbe;
     std::optional<VulkanGuiPixelProbeSelection> pixelProbeSelection;

@@ -57,6 +57,7 @@ namespace EVENTSERVER
     bool ExecuteNextAction();
     bool GetMousePos(float &x, float &y);
     int GetNumberOfClients();
+    bool HasPendingInput();
 
   protected:
     void Cleanup();

@@ -33,6 +33,7 @@
 #include "utils/DisplayInfo.h"
 #include "utils/HDRCapabilities.h"
 
+#include <chrono>
 #include <functional>
 #include <cstdint>
 #include <memory>
@@ -101,20 +102,34 @@ enum class GuiCompositeRenderDisposition
   BLOCKED,
 };
 
-//! What a presentation pass that submitted nothing is waiting for.
-enum class IdlePresentWait
+//! Qualified monotonic deadlines for the current owner pass; neither grants execution authority.
+struct OwnerPresentationDeadlines
 {
-  //! The pass made progress, or the backend does not report idle passes.
-  NONE,
-  //! The next output is not published yet. Nothing notifies the application port for this.
-  OUTPUT,
-  //! An output is ready but may not be submitted until the previous submission's presentation
-  //! feedback arrives. The feedback handoff notifies the application port.
-  PRESENTATION_FEEDBACK,
-  //! An output is ready but is held until a known time, so that it is shown on the vblank it was
-  //! selected for. Nothing notifies the application port at that time: wait for at most
-  //! IdlePresentReleaseDelayNs().
-  PRESENTATION_RELEASE,
+  using Clock = std::chrono::steady_clock;
+  std::optional<Clock::time_point> videoSelection;
+  std::optional<Clock::time_point> presentationRelease;
+};
+
+//! Independent observations from one backend pass. They describe scheduling facts, not
+//! authorization to admit, publish, present or retire resources. A feedback request ID
+//! does not establish physical presentation or even a committed native submission.
+struct OwnerPresentationReadiness
+{
+  bool steadyStateIdle{};
+  bool outputRetry{};
+  bool releaseHeld{};
+  bool sdrExecutionOutstanding{};
+  bool videoAdmissionIdle{};
+  bool settledGui{};
+  bool earlyVideoSelection{};
+  bool feedbackRequested{};
+  bool ordinaryGuiFeedbackPending{};
+  bool postPresentationCallback{};
+
+  [[nodiscard]] constexpr bool QualifiedReleaseHold() const noexcept
+  {
+    return steadyStateIdle && !outputRetry && releaseHeld;
+  }
 };
 
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
@@ -126,6 +141,25 @@ enum class IdlePresentProgressWait
   PROGRESSED,
   //! The bound expired with no GPU progress.
   TIMED_OUT,
+  //! Unrelated owner work interrupted the exact completion wait.
+  INTERRUPTED,
+};
+
+//! Exact runtime/timeline witness for an existing idle GPU progress wait.
+struct IdlePresentProgressObservation
+{
+  uint64_t runtimeOwner{};
+  uint64_t runtimeGeneration{};
+  uint64_t executionContextGeneration{};
+  uint64_t queueFamily{};
+  uint64_t queueIndex{};
+  uint64_t completionCounterAtEntry{};
+  uint64_t awaitedCompletionCounter{};
+  uint64_t backendWaitDurationNs{};
+  bool completionCounterObserved{};
+  bool waitIssued{};
+  // This particular wait completed its exact accepted marker, not generic timeline progress.
+  bool exactCompletion{};
 };
 
 class CWinSystemBase
@@ -235,26 +269,79 @@ public:
   //! subject to its independent output and ownership authorities.
   [[nodiscard]] virtual bool PrepareRenderFrame() { return true; }
 
-  //! What the most recent presentation pass was left waiting for, if it submitted nothing while
-  //! the backend was in steady state. Reading consumes the report. This is a statement about
-  //! the pass that just ran, not rendering permission; PrepareRenderFrame remains the only gate.
-  [[nodiscard]] virtual IdlePresentWait ConsumeIdlePresentRender() noexcept
+  //! Independent scheduling observations for the most recent backend pass. Reading consumes
+  //! the report. PrepareRenderFrame remains the rendering permission gate.
+  [[nodiscard]] virtual OwnerPresentationReadiness ConsumeOwnerPresentationReadiness() noexcept
   {
-    return IdlePresentWait::NONE;
+    return {};
   }
 
-  //! After a pass reported IdlePresentWait::PRESENTATION_RELEASE: nanoseconds from the end of
-  //! that pass until its held output may be submitted. Grants no rendering permission.
-  [[nodiscard]] virtual uint64_t IdlePresentReleaseDelayNs() const noexcept { return 0; }
+  //! Owner-thread snapshot of independently qualified deadlines from the current render pass.
+  //! Empty means no qualified deadline, not an expired deadline. Grants no rendering permission.
+  [[nodiscard]] virtual OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept
+  {
+    return {};
+  }
+  [[nodiscard]] virtual bool CanDeferVideoQueueReplenishmentForRelease() const noexcept
+  {
+    return false;
+  }
+
+  //! Register accepted GPU execution for asynchronous notification independently of the
+  //! last presentation wait classification. No admission or presentation authority is granted.
+  virtual void ArmOwnerExecutionCompletion() noexcept {}
+
+  //! Owner-side, nonblocking reconciliation of accepted execution after a notification.
+  //! May be dispatched before a new render attempt, independently of the wait class.
+  //! True only when the backend proves and arms a distinct downstream dependency;
+  //! false does not mean no work occurred. The compatibility wait may use true to
+  //! continue its existing bounded wait. Ordinary selection, publication, presentation
+  //! and lifecycle remain independently authoritative.
+  [[nodiscard]] virtual bool ProgressOwnerExecutionCompletion() noexcept { return false; }
+
+  //! Reconcile queued compositor feedback on the owner, outside rendering.
+  //! No callback permit, native issue or physical promotion is granted here.
+  virtual bool ProgressOwnerPresentationFeedback() noexcept { return false; }
+
+  //! Observe already accepted WSI acquire/release fences on an owner work hint.
+  //! The hint is not a fence signal or a rendering permit; no native issue is allowed.
+  virtual void ObserveOwnerWsiFenceReadiness() noexcept {}
+
+  //! Service steady-state queued preparation, without selected publication or native issue.
+  //! True denotes a qualified servicing attempt, not completion or permission to omit other work.
+  virtual bool ProgressOwnerVideoPreparation() noexcept { return false; }
+
+  //! Publish a newly selected exact completed source without granting rendering or native issue.
+  //! False retains compatibility progression, including first-frame and replacement recovery.
+  virtual bool ProgressOwnerSelectedVideoPublication() noexcept { return false; }
+
+  //! Evaluate a due, still-current media selection using its existing scheduler.
+  //! No flip, rendering, retirement or native presentation permission is granted.
+  [[nodiscard]] virtual bool ProgressOwnerVideoSelection() { return false; }
+
+  //! Service an exact due native release, without a fresh rendering traversal.
+  //! True means the attempt was serviced, not that a frame was physically presented.
+  [[nodiscard]] virtual bool ProgressOwnerPresentationRelease() { return false; }
 
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
-  //! bound expires. Use only after a pass reported IdlePresentWait::OUTPUT: every step that
+  //! bound expires. Use only after a pass qualified an output wait: every step that
   //! publishes the next output ends in GPU completion, which no thread reports to the
   //! application port. This grants no rendering permission.
   [[nodiscard]] virtual IdlePresentProgressWait WaitForIdlePresentProgress(
-      uint64_t /*boundNanoseconds*/) noexcept
+      uint64_t /*boundNanoseconds*/,
+      IdlePresentProgressObservation* /*observation*/ = nullptr,
+      uint64_t /*observedWorkGeneration*/ = 0) noexcept
   {
     return IdlePresentProgressWait::UNAVAILABLE;
+  }
+
+  //! Owner thread, after reacquiring the application guards. Reconcile exact accepted frame
+  //! execution witnessed by the preceding wait. True permits another bounded GPU wait only.
+  //! False may include reconciliation; neither result grants presentation authority.
+  [[nodiscard]] virtual bool ContinueIdlePresentProgress(
+      const IdlePresentProgressObservation& /*observation*/) noexcept
+  {
+    return false;
   }
 
   //! Position within the display refresh: nanoseconds since the most recent vblank on the
@@ -901,6 +988,11 @@ public:
   {
     return GuiCompositeRenderDisposition::DIRECT;
   }
+  // Optional exact-resource retained GUI path. False leaves the caller to
+  // execute the ordinary GUI producer pass. Never infer reuse from a skipped draw.
+  virtual bool CanRetainGuiForVideo() const { return false; }
+  virtual bool TryBeginRetainedGuiComposite() { return false; }
+  virtual bool TryBeginRetainedGuiOnlyComposite() { return false; }
   virtual void EndGuiComposite() {}
   virtual void CompositeGui() {}
   // Observational GUI frame fact. Implementations must not use it to alter
@@ -1009,6 +1101,10 @@ protected:
   bool m_bBlankOtherDisplay = false;
   float m_fRefreshRate = 0.0f;
   std::unique_ptr<KODI::WINDOWING::COSScreenSaverManager> m_screenSaverManager;
+  // Keep the registered player's lifetime protected by the existing registry
+  // lock. The manager pointer is an identity, not a borrowed execution target.
+  bool ProgressRegisteredVideoSelection(const CRenderManager* manager,
+                                        const KODI::VIDEO::VideoSelectionDeadline& observation);
   CCriticalSection m_renderLoopSection;
   std::vector<IRenderLoop*> m_renderLoopClients;
 

@@ -28,9 +28,18 @@ public:
   //! Returns NO_WORK when valid current content already exists.
   [[nodiscard]] VulkanGuiFrameStatus MaterializeInitialContent() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem& item) noexcept;
-  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb) noexcept
+  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb, bool guiOnlyClearPolicy = false) noexcept
   {
-    return m_consumer ? m_consumer->RecordClear(argb) : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+    return m_consumer ? m_consumer->RecordClear(argb, guiOnlyClearPolicy) : VulkanGuiFrameStatus::INVALID_EXECUTOR;
+  }
+  [[nodiscard]] bool RecordSubtitleContent(VulkanGuiSubtitleContentStamp stamp) noexcept
+  {
+    return m_consumer && m_consumer->RecordSubtitleContent(stamp);
+  }
+  [[nodiscard]] std::optional<VulkanGuiSubtitlePublication> ObserveCurrentSubtitlePublication()
+      const noexcept
+  {
+    return m_pool ? m_pool->CurrentSubtitlePublication() : std::nullopt;
   }
   [[nodiscard]] bool HasRecordedClear() const noexcept
   {
@@ -45,6 +54,7 @@ public:
   [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseUnpresentedContentLease(
       VulkanGuiTargetSlotIdentity& releasedIdentity) noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentLease() noexcept;
+  [[nodiscard]] std::optional<VulkanGuiCurrentContentIdentity> ObserveCurrentContent() const noexcept;
   //! True only while a newly completed GUI target lease is waiting to be consumed by composition.
   [[nodiscard]] bool HasUnconsumedCompletedLease() const noexcept
   {

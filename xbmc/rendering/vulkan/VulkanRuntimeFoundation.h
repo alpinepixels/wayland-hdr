@@ -54,8 +54,8 @@ public:
   VulkanRuntimeFoundation() = default;
   VulkanRuntimeFoundation(const VulkanRuntimeFoundation&) = delete;
   VulkanRuntimeFoundation& operator=(const VulkanRuntimeFoundation&) = delete;
-  VulkanRuntimeFoundation(VulkanRuntimeFoundation&&) noexcept = default;
-  VulkanRuntimeFoundation& operator=(VulkanRuntimeFoundation&&) noexcept = default;
+  VulkanRuntimeFoundation(VulkanRuntimeFoundation&&) = delete;
+  VulkanRuntimeFoundation& operator=(VulkanRuntimeFoundation&&) = delete;
   ~VulkanRuntimeFoundation();
 
   [[nodiscard]] static std::pair<VulkanRuntimeFoundationStatus,
@@ -77,6 +77,10 @@ public:
   {
     return m_completion.get();
   }
+  //! Only the owner may register an accepted token from this foundation.
+  [[nodiscard]] VulkanCompletionObserver* ObserveAcceptedCompletion(
+      const VulkanGpuCompletionDependency& dependency, VulkanCompletionObserver::Notify notify) noexcept;
+  void CancelCompletionObservation() noexcept;
   [[nodiscard]] VulkanCommandPool& Commands() noexcept { return *m_commands; }
   [[nodiscard]] const VulkanCommandPool& Commands() const noexcept { return *m_commands; }
   [[nodiscard]] bool IsQuiescent() const noexcept
@@ -118,6 +122,7 @@ private:
   std::unique_ptr<VulkanCompletionAuthority> m_completion;
   std::unique_ptr<VulkanCommandPool> m_commands;
   std::unique_ptr<VulkanDeferredRetirement> m_retirement;
+  std::unique_ptr<VulkanCompletionObserver> m_completionObserver;
   bool m_terminalTeardownAuthorized{};
 };
 } // namespace KODI::RENDERING::VULKAN

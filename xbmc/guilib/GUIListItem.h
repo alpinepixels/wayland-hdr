@@ -129,6 +129,9 @@ public:
   bool HasOverlay() const;
   virtual bool IsFileItem() const { return false; }
 
+  // Changes only when a previously unmaterialized item gains a layout.
+  // Containers use this to detect additions through shared item references.
+  static uint64_t GetLayoutMaterializationRevision();
   void SetLayout(std::unique_ptr<CGUIListItemLayout> layout);
   CGUIListItemLayout *GetLayout();
 

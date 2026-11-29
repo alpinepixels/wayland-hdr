@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -166,6 +167,90 @@ inline std::optional<int64_t> ComputeNextLatchTargetStepNs(const PresentedVblank
   if (!target)
     return std::nullopt;
   return *target - std::max<int64_t>(submitMarginNs, 0) - std::max<int64_t>(requiredLeadNs, 0) + 1;
+}
+
+//! Why a verified early observation could not supply a safe grid deadline.
+// Values are recorded as diagnostic facts, not used to authorize presentation.
+enum class EarlyVideoSelectionDelayFailure : uint16_t
+{
+  NONE,
+  INVALID_INPUT,
+  REFRESH_MISMATCH,
+  TARGET_CHANGED_OR_STALE,
+  STEP_UNAVAILABLE,
+  CADENCE_GUARD,
+  FRESHNESS_EXPIRED,
+};
+
+//! A bounded wake at the first grid step that could make a verified EARLY
+//! picture eligible. The caller supplies the raw (pre-cadence-hold) distance
+//! to the near-due boundary in DVD clock microseconds. A stale anchor or
+//! mismatched refresh period cannot qualify. This never selects a picture.
+inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
+    const PresentedVblankSample& sample,
+    int64_t nowNs,
+    int64_t observedTargetNs,
+    int64_t leadNs,
+    int64_t marginNs,
+    int64_t maximumSampleAgeNs,
+    double distanceToNearDueUs,
+    double observedPeriodUs,
+    EarlyVideoSelectionDelayFailure* failure = nullptr)
+{
+  const auto reject = [failure](EarlyVideoSelectionDelayFailure reason)
+      -> std::optional<uint64_t>
+  {
+    if (failure)
+      *failure = reason;
+    return std::nullopt;
+  };
+  if (failure)
+    *failure = EarlyVideoSelectionDelayFailure::NONE;
+  constexpr int64_t MAXIMUM_WAIT_NS = 33'000'000;
+  constexpr int64_t CLOCK_GUARD_NS = 1'000'000;
+  if (sample.presentedNs <= 0 || nowNs <= 0 ||
+      sample.refreshNs <= 0 || sample.refreshNs > MAXIMUM_WAIT_NS ||
+      maximumSampleAgeNs <= 0 || !std::isfinite(distanceToNearDueUs) ||
+      !std::isfinite(observedPeriodUs) || observedPeriodUs <= 0.0 || distanceToNearDueUs <= 0.0)
+    return reject(EarlyVideoSelectionDelayFailure::INVALID_INPUT);
+
+  // Presentation feedback may arrive just before its reported vblank timestamp.
+  // Selection already uses that timestamp as a grid anchor. Accept the same
+  // anchor for waiting, but only inside the existing clock guard and a fraction
+  // of one refresh. Do not move the grid or extend its freshness into the future.
+  const int64_t sampleAgeNs = nowNs - sample.presentedNs;
+  const int64_t maximumFutureSkewNs = std::min(CLOCK_GUARD_NS, sample.refreshNs / 4);
+  if (sampleAgeNs < -maximumFutureSkewNs)
+    return reject(EarlyVideoSelectionDelayFailure::INVALID_INPUT);
+  const double periodNs = observedPeriodUs * 1000.0;
+  if (std::abs(periodNs - sample.refreshNs) > sample.refreshNs * 0.01)
+    return reject(EarlyVideoSelectionDelayFailure::REFRESH_MISMATCH);
+  const auto target = ComputeLatchTargetedVblankNs(sample, nowNs, leadNs, marginNs,
+                                                     maximumSampleAgeNs);
+  if (!target || *target != observedTargetNs)
+    return reject(EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE);
+  const auto step = ComputeNextLatchTargetStepNs(sample, nowNs, leadNs, marginNs,
+                                                   maximumSampleAgeNs);
+  if (!step || *step <= nowNs)
+    return reject(EarlyVideoSelectionDelayFailure::STEP_UNAVAILABLE);
+  // HoldCadencePhase can add at most half a period (two quarter-period margins).
+  // Wake one step earlier in the uncertain boundary region, never later.
+  const double safeDistance = std::min(
+      distanceToNearDueUs * 1000.0 -
+          0.5 * std::max(periodNs, static_cast<double>(sample.refreshNs)) - CLOCK_GUARD_NS,
+      static_cast<double>(MAXIMUM_WAIT_NS + sample.refreshNs));
+  if (safeDistance <= 0.0)
+    return reject(EarlyVideoSelectionDelayFailure::CADENCE_GUARD);
+  // The current target is still definitely early, even if the next grid step
+  // might make it eligible. Zero skipped steps is a useful deadline, not a
+  // failed qualification. Do not replace it with an arbitrary refresh poll.
+  const auto skippedSteps = static_cast<int64_t>(safeDistance / sample.refreshNs);
+  const int64_t delay = *step - nowNs + skippedSteps * sample.refreshNs;
+  const int64_t freshness = maximumSampleAgeNs - std::max<int64_t>(sampleAgeNs, 0);
+  const int64_t bounded = std::min({delay, MAXIMUM_WAIT_NS, freshness});
+  if (bounded <= 0)
+    return reject(EarlyVideoSelectionDelayFailure::FRESHNESS_EXPIRED);
+  return static_cast<uint64_t>(bounded);
 }
 
 //! Learns how long before a vblank a presentation must be submitted to be shown on it.

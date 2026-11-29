@@ -47,6 +47,32 @@ struct VulkanCompletedSdrOutput
   }
 };
 
+//! Read-only identity of a completed video output held for its latch deadline.
+//! Does not retain a lease or grant presentation permission.
+struct VulkanHeldVideoOutputIdentity
+{
+  ::VideoPictureIdentity source;
+  VulkanOutputTargetHandle target;
+  VulkanCompletionToken completion;
+  uint64_t outputTransformGeneration{};
+
+  bool operator==(const VulkanHeldVideoOutputIdentity&) const = default;
+};
+
+template<typename Output>
+[[nodiscard]] std::optional<VulkanHeldVideoOutputIdentity> ObserveHeldVideoOutput(
+    const Output* output) noexcept
+{
+  if (!output || !output->videoSourceIdentity ||
+      !output->videoSourceIdentity->IsPresentationAdmissible() ||
+      !output->view.handle.IsValid() || !output->completion.IsValid() ||
+      output->view.handle.executionContext != output->completion.executionContext ||
+      output->outputTransformGeneration == 0)
+    return std::nullopt;
+  return VulkanHeldVideoOutputIdentity{*output->videoSourceIdentity, output->view.handle,
+                                      output->completion, output->outputTransformGeneration};
+}
+
 class VulkanCompletedSdrOutputPublication;
 
 class VulkanCompletedSdrOutputReadLease final

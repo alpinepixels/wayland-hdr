@@ -21,7 +21,11 @@ from analyze import (analyze, build_frame_pipeline, build_invariants, build_play
                      build_wayland_render_callback_gate,
                      build_wayland_callback_commit_liveness,
                      build_first_presentation_liveness, read_trace)
-from analyze import build_queue_gap_analysis, build_shutdown_presentation_ownership, build_source_gpu_timing
+from analyze import (build_exact_command_associations, build_gpu_exact_attribution_coverage,
+                     build_gpu_execution_overlap, build_gpu_execution_stage_summaries,
+                     build_typed_command_stage_rows, build_typed_stage_coverage,
+                     build_typed_stage_timing_summary, build_queue_gap_analysis,
+                     build_shutdown_presentation_ownership, build_source_gpu_timing)
 from analyze import build_owner_wait_observations, build_producer_capacity_waits
 from analyze import build_sdr_output_to_present_reports
 from analyze import build_gui_only_pq_readyoutput_reports
@@ -45,9 +49,167 @@ from analyze import build_gui_snapshot_presentation_correlations
 from analyze import build_wayland_output_routes
 from analyze import build_video_color_policy_decisions
 from analyze import build_wayland_image_description_presentations
+from analyze import build_gui_causality_reports, build_gui_application_causality
 
 
 class FlightAnalyzerTest(unittest.TestCase):
+    def test_gui_causality_reports_distinguish_rejected_unevaluated_and_missing(self):
+        facts = [11, 90, 1, 0x3ff, 0x1ff, 9, 0, 1, 100, 1, 0, 0]
+        reports = build_gui_causality_reports([
+            {"seq": 1, "mono_ns": 1000, "component": 21, "event": 12,
+             "reason": 73, "result": 0, "facts": facts},
+            {"seq": 2, "mono_ns": 2000, "component": 21, "event": 12,
+             "reason": 73, "result": 0,
+             "facts": [12, 91, 1, 0x1ff, 0x1ff, 0xff, 0, 1, 100, 1, 0, 0]},
+        ])
+        self.assertEqual("no_unrendered_gui_changes",
+                         reports["gui_retention_eligibility"][0]["first_failed_predicate"])
+        self.assertEqual("NONE_OR_UNKNOWN",
+                         reports["gui_retention_eligibility"][1]["first_failed_predicate"])
+        predicates = {row["predicate"]: row for row in reports["gui_retention_predicates"]}
+        self.assertEqual(1, predicates["no_unrendered_gui_changes"]["rejected"])
+        self.assertEqual(2, predicates["backend_retained_composite"]["unevaluated"])
+        empty = build_gui_causality_reports([])
+        self.assertEqual([], empty["gui_retention_eligibility"])
+        self.assertEqual([], empty["gui_invalidation_origins"])
+
+    def test_application_causality_joins_all_wakes_and_decodes_wait_boundaries(self):
+        def event(seq, component, kind, reason, result, facts):
+            return {"seq": seq, "mono_ns": seq * 1000, "component": component,
+                    "event": kind, "reason": reason, "result": result,
+                    "facts": facts + [0] * (12 - len(facts))}
+
+        events = [
+            event(1, 21, 12, 40, 10, [4, 5, 100, 1100, 77]),
+            event(2, 21, 12, 75, 1, [31, 4, 5, 1, 0, 500, 2000, 1, 0, 77]),
+            event(3, 21, 5, 74, 0, [1, 32, 8, 9, (1 << 0) | (1 << 8),
+                                   1, 8, 0, 0, 0, 0, 0]),
+            event(4, 21, 5, 74, 0, [2, 33, 8, 9, (1 << 9), 0, 9, 0, 0, 0, 0, 0]),
+            event(5, 21, 13, 76, 0, [55, 34, 1000, 2, 0]),
+            event(6, 21, 14, 76, 1, [55, 34, 1000, 900, 800, 8, 9, 10,
+                                   (2 << 32) | 3, 20, 21, 1]),
+        ]
+        reports = build_gui_application_causality(events)
+        self.assertEqual("VIDEO_ADMISSION", reports["application_wake_attribution"][0]["wait_mode"])
+        self.assertEqual("VIDEO_ADMISSION",
+                         reports["application_wake_attribution"][0]["joined_wake_causes"])
+        deferred = build_gui_application_causality([
+            event(9, 21, 12, 40, 11, [5, 6, 101, 9000, 77]),
+            event(10, 21, 12, 75, 0, [32, 5, 6, 0, 0, 2000, 2000, 20 | 64, 0, 77]),
+        ])["application_wake_attribution"][0]
+        self.assertEqual("PRESENTATION_RELEASE", deferred["wait_mode"])
+        self.assertEqual("VIDEO_QUEUE_REPLENISHMENT", deferred["joined_wake_causes"])
+        script = build_gui_application_causality([
+            event(11, 21, 12, 40, 13, [6, 7, 0, 10000, 77]),
+            event(12, 21, 12, 75, 1, [33, 6, 7, 1, 0, 500, 2000, 1, 0, 77]),
+        ])["application_wake_attribution"][0]
+        self.assertEqual("SCRIPT_WORK", script["joined_wake_causes"])
+        self.assertTrue(script["notified"])
+        self.assertFalse(deferred["notified"])
+        self.assertEqual(6, deferred["wake_generation_after"])
+        self.assertEqual("RUNTIME_REJECTED", reports["producer_wait_decisions"][0]["classification"])
+        self.assertEqual("SCHEDULER_REJECTED", reports["producer_wait_decisions"][1]["classification"])
+        self.assertEqual("NOT_EVALUATED",
+                         reports["producer_wait_decisions"][0]["producer_observation_status"])
+        observed = event(7, 21, 5, 74, 1,
+                         [3, 35, 8, 9, (1 << 13) | (1 << 14),
+                          (1 << 13) | (1 << 14), 255, 0, 0, 0, 10, 20])
+        detail = event(8, 21, 12, 74, 0, [35, 8, 9, 1, 20, 2, 0, 0, 30, 0, 40, 50])
+        observed_report = build_gui_application_causality([observed, detail])
+        self.assertEqual("ACQUIRED", observed_report["producer_wait_decisions"][0]
+                         ["producer_observation_status"])
+        self.assertEqual("ACQUIRED", observed_report["producer_wait_decisions"][0]
+                         ["predicate_state"]["producer_observation_status"])
+        self.assertEqual("PROGRESSED", reports["application_output_waits"][0]["outcome"])
+        self.assertEqual("2:3", reports["application_output_waits"][0]["queue_coordinate"])
+
+    def test_gui_causality_separates_manager_and_dialog_propagation_and_decodes_latches(self):
+        marker = 0x47554950524f50
+        events = [
+            {"seq": 1, "mono_ns": 10, "component": 21, "event": 12,
+             "reason": 68, "result": 1,
+             "facts": [1, 12005, 12901, 1, 2, 3, 40, 50, 8, 0, 0, marker]},
+            {"seq": 2, "mono_ns": 20, "component": 21, "event": 12,
+             "reason": 77, "result": 1,
+             "facts": [2, 9, 12901, 12005, 3, 1, 0, 0, 0, 0, 0, 0]},
+            {"seq": 3, "mono_ns": 30, "component": 21, "event": 12,
+             "reason": 70, "result": 1,
+             "facts": [3, 9, 1, 1, 2, 12005, 4, 1, 2, 3, 4, 0]},
+            {"seq": 4, "mono_ns": 40, "component": 21, "event": 12,
+             "reason": 70, "result": 0,
+             "facts": [4, 10, 1, 0, 4, 12005, 0, 0, 0, 0, 0, 0]},
+            {"seq": 5, "mono_ns": 50, "component": 21, "event": 12,
+             "reason": 69, "result": 0,
+             "facts": [5, 11, 12901, 0, 0, 0, 0, 0, 0, 0, 0, 21]},
+            {"seq": 6, "mono_ns": 60, "component": 21, "event": 12,
+             "reason": 69, "result": 2,
+             "facts": [6, 12, 12901, 1, 0, 2, 0, 0, 10, 10, 0, 22]},
+            {"seq": 7, "mono_ns": 70, "component": 21, "event": 12,
+             "reason": 79, "result": 3,
+             "facts": [7, 22, 3, 2, 1, 2, 0, 0, 0, 0, 0, 0]},
+            {"seq": 8, "mono_ns": 80, "component": 21, "event": 12,
+             "reason": 78, "result": 8,
+             "facts": [8, 22, 8, 13007, 255, 0, 0, 0, 1, 1, 1, 3]},
+        ]
+        reports = build_gui_causality_reports(events)
+        self.assertEqual("WINDOW_MANAGER", reports["gui_invalidation_origins"][0]
+                         ["source_window_id"])
+        self.assertEqual("MARK_DIRTY_TO_DIALOG", reports["gui_window_manager_mark_dirty_propagation"][0]
+                         ["cause"])
+        self.assertEqual([12901], [row["source_window_id"]
+                                   for row in reports["gui_dialog_to_active_window_propagation"]])
+        self.assertEqual(1, len(reports["gui_dialog_fullscreen_propagation"]))
+        self.assertEqual(["SET", "CONSUME"], [row["transition"]
+                                               for row in reports["gui_invalidation_latch_lifecycle"]])
+        contribution = reports["gui_window_dirty_contributions"][0]
+        self.assertEqual(2, contribution["total_processing_calls"])
+        self.assertEqual(1, contribution["zero_contribution_calls"])
+        self.assertEqual(1, contribution["calls_contributing_dirty_regions"])
+        self.assertEqual("21:22", contribution["application_iteration_ids"])
+        self.assertEqual(2, reports["gui_inactive_dialog_contribution_totals"]
+                         ["zero_contribution_calls"])
+        self.assertEqual("COMPANION_DIALOG_DIRTY", reports["gui_unrendered_gui_checks"][0]
+                         ["authority"])
+        self.assertEqual(13007, reports["gui_unrendered_gui_checks"][0]
+                         ["rejecting_window_id"])
+        authority_events = [{"seq": 20 + authority, "mono_ns": 100 + authority,
+            "component": 21, "event": 12, "reason": 78, "result": authority,
+            "facts": [1, 30 + authority, authority, 0, 0, 2, 2, 0, 3, 3, 3, 0]}
+            for authority in range(9)]
+        self.assertEqual(["CLEAN", "UNRENDERED_LATCH", "DIRTY_REGION_LIST",
+                          "PENDING_INVALIDATION", "MISSING_FULLSCREEN_WINDOW",
+                          "MISSING_STANDARD_OSD_WINDOW", "FULLSCREEN_WINDOW_DIRTY",
+                          "STANDARD_OSD_DIRTY", "COMPANION_DIALOG_DIRTY"],
+                         [row["authority"] for row in
+                          build_gui_causality_reports(authority_events)["gui_unrendered_gui_checks"]])
+
+    def test_gui_publication_reuse_uses_admissions_only(self):
+        def composition(seq, event_kind, iteration):
+            return {"seq": seq, "mono_ns": seq * 100, "component": 13,
+                    "event": event_kind, "reason": 310, "result": event_kind,
+                    "facts": [iteration, 0, 0, 0, 0, 0, 0, 4, 5, 6, 7, 0]}
+
+        reports = build_gui_causality_reports([
+            composition(1, 1, 50), composition(2, 5, 51), composition(3, 1, 52)])
+        self.assertEqual(2, reports["gui_publication_reuse"][0]
+                         ["successful_composition_admissions"])
+        self.assertTrue(reports["gui_publication_reuse"][0]["reuse_observed"])
+        self.assertEqual(1, reports["gui_composition_rejections"][0]["rejected_attempts"])
+
+    def test_gui_causal_timeline_selects_iterations_and_rejection_reason_without_default_cap(self):
+        events = []
+        for index in range(24):
+            events.append({"seq": index + 1, "mono_ns": index + 100,
+                           "component": 21, "event": 12, "reason": 73, "result": 0,
+                           "facts": [index + 1, 1000 + index, 1, 0xffff, 0x1ff, 9,
+                                     0, 1, 12005, 1, 0, 1]})
+        by_reason = build_gui_application_causality(
+            events, retention_rejection_reason="no_unrendered_gui_changes")
+        self.assertEqual(24, len(by_reason["selected_application_iterations"]))
+        self.assertEqual(24, len(by_reason["gui_application_iteration_timeline"]))
+        by_iteration = build_gui_application_causality(events, timeline_iterations=[1017])
+        self.assertEqual([1017], by_iteration["selected_application_iterations"])
+
     def test_policy_decisions_decode_exact_inputs_without_inference(self):
         def event(seq, identity, preference, hdr_enabled, tone_method, sdr_requested,
                   can_tone_map, output, processing):
@@ -363,6 +525,28 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual([row["wake_attribution"] for row in rows],
                          ["TIMEOUT", "SIGNAL_CLOSED_AT_RETURN",
                           "SIGNAL_IDENTITY_MISSING_OR_MISMATCHED", "STOP_OBSERVED"])
+
+    def test_owner_wait_joins_multiple_waits_in_one_iteration(self):
+        def event(kind, reason, result, time, facts):
+            return {"component": 21, "event": kind, "reason": reason,
+                    "result": result, "mono_ns": time, "seq": time,
+                    "facts": facts + [0] * (12-len(facts))}
+        events = [
+            event(13, 39, 0, 10, [7, 3, 20, 10, 0, 0, 1, 70]),
+            event(12, 40, 12, 14, [3, 4, 1, 13, 70]),
+            event(14, 39, 1, 15, [7, 3, 4, 10, 15, 1, 0, 20, 70, 0]),
+            event(13, 39, 0, 18, [7, 4, 12, 18, 0, 0, 1, 70]),
+            event(12, 40, 3, 21, [4, 5, 0, 20, 70]),
+            event(14, 39, 1, 22, [7, 4, 5, 18, 22, 1, 0, 12, 70, 0]),
+            event(13, 39, 0, 25, [7, 5, 5, 25, 0, 0, 1, 70]),
+        ]
+        rows = build_owner_wait_observations(events, True)
+        self.assertEqual([row["iteration"] for row in rows], [7, 7, 7])
+        self.assertEqual([row["entry_ns"] for row in rows], [10, 18, 25])
+        self.assertEqual([row["wake_attribution"] for row in rows],
+                         ["MATCHING_NOTIFICATION", "MATCHING_NOTIFICATION",
+                          "MISSING_WAIT_RETURN"])
+        self.assertEqual([row["wake_sources"] for row in rows[:2]], ["12", "3"])
 
     def test_owner_timeout_and_exact_resource_blocker_remain_distinct(self):
         owner_events = [
@@ -2285,10 +2469,26 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual([event["seq"] for event in events], [0, 1])
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 96)
+            self.assertEqual(report["gpu_exact_attribution"]["c2a_unresolved_timestamp_intervals"], 0)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 122)
+            self.assertTrue((root / "out" / "gpu_exact_attribution_coverage.csv").exists())
+            self.assertTrue((root / "out" / "gpu_unresolved_command_instances.csv").exists())
+            self.assertTrue((root / "out" / "gpu_execution_stage_summary.csv").exists())
+            self.assertTrue((root / "out" / "gpu_execution_overlap.csv").exists())
+            self.assertTrue((root / "out" / "gpu_typed_command_stages.csv").exists())
+            self.assertTrue((root / "out" / "gpu_typed_stage_coverage.csv").exists())
+            self.assertTrue((root / "out" / "gpu_typed_stage_timing_summary.csv").exists())
             self.assertEqual(report["queue_gap_analysis"]["csv"], "queue_gap_analysis.csv")
             self.assertEqual(report["shutdown_presentation_ownership"]["csv"],
                              "shutdown_presentation_ownership.csv")
+            selected_report = analyze(trace, root / "out-selected",
+                                      gui_timeline_iterations=[42])
+            self.assertEqual([42], selected_report["gui_application_causality"]
+                             ["selected_application_iterations"])
+            selection = json.loads((root / "out-selected" /
+                                    "gui_application_timeline_selection.json").read_text())
+            self.assertEqual("EXPLICIT_ITERATIONS_AND_OR_REJECTION_REASON", selection["mode"])
+            self.assertEqual([42], selection["selected_iterations"])
             for name in ("queue_gap_analysis.csv", "shutdown_presentation_ownership.csv",
                          "wayland_output_routing.csv",
                          "video_color_policy_decisions.csv",
@@ -2309,6 +2509,16 @@ class FlightAnalyzerTest(unittest.TestCase):
                          "gui_navigation_target_chain.csv",
                          "gui_navigation_snapshot_bindings.csv",
                          "gui_snapshot_presentation_correlations.csv",
+                         "gui_dialog_to_active_window_propagation.csv",
+                         "gui_window_manager_mark_dirty_propagation.csv",
+                         "gui_inactive_dialog_contribution_summary.csv",
+                         "gui_invalidation_latch_lifecycle.csv",
+                         "gui_unrendered_gui_checks.csv",
+                         "gui_composition_rejections.csv",
+                         "application_wake_attribution.csv",
+                         "producer_wait_decisions.csv", "application_output_waits.csv",
+                         "application_output_wait_summary.csv",
+                         "gui_application_iteration_timeline.csv",
                          "producer_target_ownership.csv", "producer_capacity_exhaustion.csv",
                          "owner_pacing.csv",
                          "gui_transaction_lifecycle.csv", "wayland_gui_presentation.csv",
@@ -2638,6 +2848,125 @@ class FlightAnalyzerTest(unittest.TestCase):
         self.assertEqual(row['cpu_submit_to_gpu_start_ns'], '')
         self.assertEqual(row['gpu_end_to_host_observation_ns'], '')
         self.assertEqual(row['clock_correlation'], 'UNCALIBRATED_GPU_DOMAIN_ONLY')
+
+    @staticmethod
+    def association_event(seq, component, event, reason, facts, result=0):
+        return {'seq': seq, 'mono_ns': seq * 10, 'thread': 1, 'component': component,
+                'event': event, 'reason': reason, 'result': result,
+                'facts': (facts + [0] * 12)[:12]}
+
+    def test_exact_c2a_gui_sdr_fp16_and_duplicate_direct_associations(self):
+        gui = self.association_event(1, 21, 3, 27, [1, 2, 3, 4, 5, 6, 7, 8, 9, 42], result=1)
+        sdr = self.association_event(2, 24, 3, 11, [1, 2, 43, 4, 5, 6, 7, 8, 9, 10, 11, 12], result=1)
+        fp16 = self.association_event(3, 13, 12, 3, [1, 2, 3, 4, 5, 6, 44, 8, 9, 10, 11, 12])
+        duplicate = dict(gui)
+        associations = build_exact_command_associations([gui, duplicate, sdr, fp16])
+        self.assertEqual(associations[42][0]['stage'], 'GUI_TARGET_COMMAND')
+        self.assertEqual(associations[42][0]['status'], 'EXACT')
+        self.assertEqual(associations[42][0]['association_count'], 2)
+        self.assertEqual(associations[43][0]['stage'], 'SDR_OUTPUT_COMMAND')
+        self.assertEqual(associations[44][0]['stage'], 'FP16_COMPOSITION_COMMAND')
+
+    def test_typed_command_stage_join_requires_one_successful_exact_submission(self):
+        def stage(seq, command, stage_id=2, event=3, result=0, context=7, queue_seq=11):
+            return self.association_event(
+                seq, 17, event, 14,
+                [command, stage_id, 3, 4, context, queue_seq, 1, 0, 0, 0xA0, 99, 5],
+                result=result)
+
+        timestamps = [{'command_instance': 42, 'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID',
+                       'gpu_command_duration_ns': 250, 'host_submit_observation_ns': 100,
+                       'context_generation': 7, 'queue_sequence': 11, 'command_slot': 1,
+                       'queue_handle': 0xA0, 'queue_family': 0, 'queue_index': 0,
+                       'completion_value': 99}]
+        rows = build_typed_command_stage_rows(
+            [stage(1, 42), stage(2, 43, event=5, result=1), stage(3, 44),
+             stage(4, 44), stage(5, 45, stage_id=2), stage(6, 45, stage_id=3)],
+            timestamps)
+        by_id = {row['command_instance']: row for row in rows}
+        self.assertEqual(by_id[42]['association_status'], 'EXACT')
+        self.assertEqual(by_id[42]['stage'], 'GUI_FRAME_TARGET')
+        self.assertEqual(by_id[42]['gpu_command_duration_ns'], 250)
+        self.assertEqual(by_id[43]['association_status'], 'REJECTED')
+        self.assertEqual(by_id[44]['association_status'], 'AMBIGUOUS')
+        self.assertEqual(by_id[44]['gpu_timing_status'], 'NO_GPU_TIMESTAMP_ROW')
+        self.assertEqual(by_id[45]['association_status'], 'AMBIGUOUS')
+
+    def test_typed_command_stage_missing_evidence_and_timing_summary_are_explicit(self):
+        timestamps = [{'command_instance': 90, 'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID',
+                       'gpu_command_duration_ns': 80, 'host_submit_observation_ns': 100}]
+        rows = build_typed_command_stage_rows([], timestamps)
+        self.assertEqual(rows[0]['association_status'], 'MISSING_EVIDENCE')
+        coverage = build_typed_stage_coverage(rows)
+        self.assertTrue(all(item['exact_submissions'] == 0 for item in coverage))
+        missing_stage = next(item for item in coverage if item['stage'] == 'NO_STAGE_EVIDENCE')
+        self.assertEqual(missing_stage['missing_evidence_commands'], 1)
+        self.assertEqual(build_typed_stage_timing_summary(rows, []), [])
+
+    def test_reused_command_identity_with_conflicting_gui_evidence_is_ambiguous(self):
+        first = self.association_event(1, 21, 3, 27, [1, 2, 3, 4, 5, 6, 7, 8, 9, 42], result=1)
+        reused = self.association_event(2, 21, 3, 27, [99, 2, 3, 4, 5, 6, 7, 8, 9, 42], result=1)
+        associations = build_exact_command_associations([first, reused])
+        self.assertEqual(associations[42][0]['status'], 'AMBIGUOUS')
+
+    def test_composition_token_join_requires_one_exact_marker_and_submit(self):
+        # composition key (owner, runtime, context, token value)
+        comp = self.association_event(1, 13, 3, 1,
+                                      [0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 12])
+        marker = self.association_event(2, 17, 9, 10,
+                                       [5, 0xAA, 77, 0xBB, 12, 0xAA, 3, 0, 11, 9, 10])
+        result = build_exact_command_associations([comp, marker])
+        self.assertEqual(result[77][0]['stage'], 'VULKAN_COMPOSITION_COMMAND')
+        self.assertEqual(result[77][0]['status'], 'EXACT')
+        missing = build_exact_command_associations([marker])
+        self.assertEqual(missing[77][0]['status'], 'MISSING_EVIDENCE')
+        duplicate_marker = dict(marker)
+        duplicate_marker['seq'] = 3
+        ambiguous = build_exact_command_associations([comp, marker, duplicate_marker])
+        self.assertEqual(ambiguous[77][0]['status'], 'AMBIGUOUS')
+
+    def test_texture_upload_requires_positive_binding_and_exact_command_id(self):
+        rejected = self.association_event(1, 9, 12, 263, [1, 2, 3, 4, 5, 90], result=0)
+        self.assertNotIn(90, build_exact_command_associations([rejected]))
+        accepted = self.association_event(2, 9, 12, 263,
+                                          [1, 2, 3, 4, 5, 91, 7, 8, 9, 10, 11], result=1)
+        result = build_exact_command_associations([accepted])
+        self.assertEqual(result[91][0]['stage'], 'GUI_TEXTURE_UPLOAD_COMMAND')
+
+    def test_incomplete_capture_reports_association_without_timestamp_row(self):
+        submitted = self.association_event(1, 21, 3, 27, [1, 2, 3, 4, 5, 6, 7, 8, 9, 92], result=1)
+        coverage = build_gpu_exact_attribution_coverage([submitted], [])
+        gui = next(row for row in coverage if row['stage'] == 'GUI_TARGET_COMMAND')
+        self.assertEqual(gui['exact_association_commands'], 1)
+        self.assertEqual(gui['associated_commands_without_timestamp_row'], 1)
+        self.assertEqual(gui['capture_completeness'], 'INCOMPLETE_OR_AMBIGUOUS')
+
+    def test_stage_summaries_and_overlap_keep_gpu_time_domain_and_phase_limits(self):
+        rows = [
+            {'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID', 'gpu_command_duration_ns': 20,
+             'host_submit_observation_ns': 15, 'supplemental_attribution_stage': 'GUI_TARGET_COMMAND',
+             'measurement_scope': 'UNKNOWN_COMMAND', 'all_exact_association_stages': 'GUI_TARGET_COMMAND'},
+            {'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID', 'gpu_command_duration_ns': 10,
+             'host_submit_observation_ns': '', 'supplemental_attribution_stage': '',
+             'measurement_scope': 'UNKNOWN_COMMAND', 'all_exact_association_stages': ''},
+        ]
+        segments = [{'state': 'playing', 'start_mono_ns': 10, 'end_mono_ns': 20}]
+        summary = build_gpu_execution_stage_summaries(rows, segments)
+        self.assertEqual(summary[0]['submit_phase'], 'PLAYING')
+        self.assertEqual(summary[0]['aggregate_command_duration_ns_may_overlap'], 20)
+        self.assertIn('NOT_UTILIZATION', summary[0]['scope'])
+        overlap = build_gpu_execution_overlap([
+            {'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID', 'queue_sequence': 1,
+             'queue_handle': 1, 'queue_family': 0, 'queue_index': 0, 'context_generation': 1,
+             'timestamp_valid_bits': 64, 'timestamp_period_ns': 1.0, 'timestamp_start': 100,
+             'command_instance': 1, 'gpu_command_duration_ns': 30},
+            {'gpu_timing_status': 'GPU_LOCAL_INTERVAL_VALID', 'queue_sequence': 2,
+             'queue_handle': 1, 'queue_family': 0, 'queue_index': 0, 'context_generation': 1,
+             'timestamp_valid_bits': 64, 'timestamp_period_ns': 1.0, 'timestamp_start': 110,
+             'command_instance': 2, 'gpu_command_duration_ns': 20},
+        ])
+        self.assertEqual(overlap[0]['overlap_ns'], 20)
+        self.assertIn('NOT_UTILIZATION', overlap[0]['scope'])
 
     def test_gpu_timing_rejects_wrong_context_token_slot_and_unobserved_submission(self):
         for field, value, status in [(9, 6, 'CONTEXT_MISMATCH'),

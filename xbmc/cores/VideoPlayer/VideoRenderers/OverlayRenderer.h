@@ -10,6 +10,7 @@
 #pragma once
 
 #include "BaseRenderer.h"
+#include "OverlayContentState.h"
 #include "OverlayRendererFactory.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
 #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
@@ -20,6 +21,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 typedef struct ass_image ASS_Image;
@@ -30,6 +32,7 @@ class CDVDOverlayImage;
 class CDVDOverlaySpu;
 class CDVDOverlaySSA;
 class CDVDOverlayText;
+struct RESOLUTION_INFO;
 
 namespace OVERLAY {
 
@@ -71,6 +74,8 @@ namespace OVERLAY {
     virtual ~COverlay();
 
     virtual void Render(SRenderState& state) = 0;
+    // Only a backend that can prove complete conversion may qualify a subtitle.
+    virtual bool HasCompleteGuiGeometry() const noexcept { return false; }
 
     enum EType
     {
@@ -131,6 +136,9 @@ namespace OVERLAY {
 
     void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, int index);
     virtual void Render(int idx, float depth = 0.0f);
+    [[nodiscard]] std::optional<COverlayContentState::Stamp> RenderGuiWithProvenance(int idx);
+    [[nodiscard]] std::optional<COverlayContentState::Stamp> ObservedGuiContent(
+        int idx, const CRect& source, const CRect& dest, const CRect& view) const;
 
     // render overlays already in HDR (not sRGB)
     void RenderHDROverlays(int idx);
@@ -140,10 +148,10 @@ namespace OVERLAY {
      *  Called once per frame on the GUI/main thread before the GUI walk-skip
      *  decision. Caches the ASS_Image* and detect_change flag on each
      *  SElement so ConvertLibass can consume them during the walk without
-     *  re-entering libass. Calls MarkDirty internally when libass reports
-     *  a visible or changed subtitle.
+     *  re-entering libass. Returns whether changed content or pending bitmap
+     *  conversion requires a GUI publication. The caller owns notification policy.
      */
-    void PrepareOverlays(int idx);
+    bool PrepareOverlays(int idx);
 
     /*!
      * \brief Release resources
@@ -189,7 +197,8 @@ namespace OVERLAY {
     /*!
      * \brief Reset the subtitle position to default value
      */
-    void ResetSubtitlePosition();
+    void ResetSubtitlePosition(const RESOLUTION_INFO& resInfo);
+    void UpdateSubtitlePosition(RESOLUTION_INFO& resInfo);
 
     /*!
      * \brief Called when the screen resolution is changed
@@ -227,13 +236,20 @@ namespace OVERLAY {
     /*!
      * \brief Load and store settings locally
      */
-    void LoadSettings();
+    void LoadSettings(const RESOLUTION_INFO& resInfo);
 
-    enum PositonResInfoState
+    // Position inputs, not the resulting baseline. Manual movement changes the
+    // baseline without changing this reference.
+    struct SubtitlePositionReference
     {
-      POSRESINFO_UNSET = -1,
-      POSRESINFO_SAVE_CHANGES = -2,
+      int calibration;
+      int resolutionHeight;
+      int overscanTop;
+      float frameHeight;
+      bool operator==(const SubtitlePositionReference&) const = default;
     };
+    SubtitlePositionReference GetSubtitlePositionReference(const RESOLUTION_INFO& resInfo) const;
+    bool SubtitlePositionNeedsReset(const RESOLUTION_INFO& resInfo) const;
 
     mutable CCriticalSection m_section;
     std::vector<SElement> m_buffers[NUM_BUFFERS];
@@ -245,9 +261,8 @@ namespace OVERLAY {
     std::string m_stereomode;
     // Current subtitle position
     int m_subtitlePosition{0};
-    // Current subtitle position from resolution info,
-    // or PositonResInfoState enum values for deferred processing
-    int m_subtitlePosResInfo{POSRESINFO_UNSET};
+    std::optional<SubtitlePositionReference> m_subtitlePositionReference;
+    bool m_subtitlePositionSavePending{false};
     int m_subtitleVerticalMargin{0};
     bool m_saveSubtitlePosition{false}; // To save subtitle position permanently
     KODI::SUBTITLES::HorizontalAlign m_subtitleHorizontalAlign{
@@ -256,11 +271,9 @@ namespace OVERLAY {
 
     std::shared_ptr<struct KODI::SUBTITLES::STYLE::style> m_overlayStyle;
     std::atomic<bool> m_isSettingsChanged{false};
-    // Whether last frame had any image/SPU overlay. Used by PrepareOverlays
-    // to detect arrival/disappearance transitions (image/SPU have no
-    // per-frame change signal of their own, unlike libass detect_change).
-    bool m_prevHadImageSpu{false};
-    // Slot whose libass output PrepareOverlays cached this frame.
+    // Observe ordered visible content independently of geometry conversion.
+    COverlayContentState m_contentState;
+    // Only this slot may hold image-list pointers; -1 means none is prepared.
     int m_preparedIdx{-1};
   };
 }

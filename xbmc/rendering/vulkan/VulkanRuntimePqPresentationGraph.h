@@ -59,9 +59,18 @@ public:
       uint64_t timeoutNanoseconds = 0,
       std::optional<KODI::VIDEO::VideoPresentationPermit> permit = {},
       KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks = {},
-      uint64_t presentationFeedbackId = 0) noexcept;
-  [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile() noexcept;
+      uint64_t presentationFeedbackId = 0,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {},
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {}) noexcept;
+  [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile(
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {},
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus CancelPendingAcquire() noexcept;
+  //! Only advance an already-authorized cancellation; never revoke a live presentation permit.
+  void ProgressAcceptedAcquireCancellation() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   //! Emit a read-only, exact request snapshot for a quiescence diagnostic.
   void RecordShutdownOwnership(uint64_t runtimeOwner, uint64_t runtimeGeneration) const noexcept;

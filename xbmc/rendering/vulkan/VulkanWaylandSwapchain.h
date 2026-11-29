@@ -125,6 +125,20 @@ struct VulkanWaylandPresentOperation
   bool releaseFenceRequired{};
 };
 
+//! Owner-lifetime callbacks for a reserved native feedback identity. Unlike a per-call
+//! pre-present hook, these survive an accepted asynchronous acquire. The platform owner
+//! must capture only immutable transaction facts and its own lifetime, never caller locals.
+struct VulkanWaylandNativeFeedbackOwner
+{
+  std::function<bool(const VulkanWaylandPresentOperationIdentity&, bool& feedbackCreated)> beginIssue;
+  std::function<void(const VulkanWaylandPresentOperationIdentity&,
+                     const VulkanWaylandPresentOperation&)> finishIssue;
+  // Exact attempted native issue receipt, including feedback-less transport. Does not imply
+  // feedback creation or physical presentation and does not replace finishIssue cleanup.
+  std::function<void(const VulkanWaylandPresentOperationIdentity&,
+                     const VulkanWaylandPresentOperation&)> finishAttempt;
+};
+
 enum class VulkanWaylandPresentReleaseStatus
 {
   RELEASED,

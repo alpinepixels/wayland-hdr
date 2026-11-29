@@ -12,6 +12,7 @@
 #include "cores/IPlayerCallback.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/VideoPlayer/DVDDemuxers/DVDDemux.h"
+#include "cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h"
 #include "cores/VideoPlayer/DVDInputStreams/DVDInputStream.h"
 #include "cores/VideoPlayer/Interface/InputStreamConstants.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
@@ -21,6 +22,7 @@
 #include "settings/SettingsComponent.h"
 
 #include <stdexcept>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -34,6 +36,13 @@ public:
   void OnPlayBackStopped() override {}
   void OnPlayBackError() override {}
   void OnQueueNextItem() override {}
+
+  void OnPlayBackBuffering(bool buffering) override
+  {
+    bufferingEvents.push_back(buffering);
+  }
+
+  std::vector<bool> bufferingEvents;
 };
 
 enum class TestSeekStep
@@ -67,6 +76,38 @@ public:
     return GetBookmarkPos(idx);
   }
   bool InvokeEvaluateIsStreaming() const { return EvaluateIsStreaming(); }
+
+  bool InvokeKeepHiddenSubtitleStreamEnabled() const { return KeepHiddenSubtitleStreamEnabled(); }
+  void SetSelectedSubtitle(int id, int source, AVCodecID codec, int flags = 0)
+  {
+    m_CurrentSubtitle.id = id;
+    m_CurrentSubtitle.source = source;
+    m_CurrentSubtitle.hint.codec = codec;
+    m_CurrentSubtitle.hint.flags = flags;
+  }
+
+  void EnterInitialBuffering() { SetCaching(CACHESTATE_INIT); }
+  void EnterFullBuffering() { SetCaching(CACHESTATE_FULL); }
+  void CompleteBuffering() { SetCaching(CACHESTATE_DONE); }
+
+  bool ApplyQueuedPlaybackSpeed(int speed)
+  {
+    m_messenger.Init();
+
+    const CDVDMsgPlayerSetSpeed::SpeedParams params{speed, false};
+
+    const bool queued =
+        m_messenger.Put(std::make_shared<CDVDMsgPlayerSetSpeed>(params)) == MSGQ_OK;
+
+    if (queued)
+      HandleMessages();
+
+    m_messenger.End();
+
+    return queued;
+  }
+
+  bool IsCachingDone() const { return m_caching == CACHESTATE_DONE; }
 
   void SetCurrentVideoId(int id) { m_CurrentVideo.id = id; }
   void SetCurrentAudioId(int id) { m_CurrentAudio.id = id; }
@@ -500,11 +541,17 @@ namespace
 class CTestInputStream : public CDVDInputStream
 {
 public:
-  CTestInputStream(DVDStreamType type, const CFileItem& item) : CDVDInputStream(type, item) {}
+  CTestInputStream(DVDStreamType type, const CFileItem& item, int64_t length = 0)
+    : CDVDInputStream(type, item), m_length(length)
+  {
+  }
   int Read(uint8_t* buf, int buf_size) override { return 0; }
   int64_t Seek(int64_t offset, int whence) override { return 0; }
-  int64_t GetLength() override { return 0; }
+  int64_t GetLength() override { return m_length; }
   bool IsEOF() override { return false; }
+
+private:
+  int64_t m_length;
 };
 
 class CTestDemux : public CDVDDemux
@@ -528,6 +575,103 @@ private:
   bool m_isStreaming{false};
 };
 } // namespace
+
+TEST_F(TestVideoPlayer, SpeedCommandPublishesBufferingExit)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+
+  const CFileItem item("/home/user/video.mkv", false);
+  player.SetInputStream(
+      std::make_shared<CTestInputStream>(DVDSTREAM_TYPE_FILE, item));
+
+  // Reproduce the startup sequence: normal playback speed is
+  // requested while the player is still in initial buffering.
+  player.EnterInitialBuffering();
+
+  ASSERT_EQ(callback.bufferingEvents, (std::vector<bool>{true}));
+
+  ASSERT_TRUE(player.ApplyQueuedPlaybackSpeed(DVD_PLAYSPEED_NORMAL));
+  EXPECT_TRUE(player.IsCachingDone());
+
+  EXPECT_EQ(callback.bufferingEvents, (std::vector<bool>{true, false}));
+
+  // Repeated commands outside buffering must not publish another exit.
+  callback.bufferingEvents.clear();
+
+  ASSERT_TRUE(player.ApplyQueuedPlaybackSpeed(DVD_PLAYSPEED_NORMAL));
+  EXPECT_TRUE(callback.bufferingEvents.empty());
+
+  // The full-cache state must obey the same lifecycle contract.
+  player.EnterFullBuffering();
+
+  ASSERT_EQ(callback.bufferingEvents, (std::vector<bool>{true}));
+
+  ASSERT_TRUE(player.ApplyQueuedPlaybackSpeed(DVD_PLAYSPEED_NORMAL));
+  EXPECT_TRUE(player.IsCachingDone());
+
+  EXPECT_EQ(callback.bufferingEvents, (std::vector<bool>{true, false}));
+
+  // A pause command can also terminate caching. The independent
+  // playback pause callback remains responsible for paused activity.
+  callback.bufferingEvents.clear();
+
+  player.EnterInitialBuffering();
+
+  ASSERT_EQ(callback.bufferingEvents, (std::vector<bool>{true}));
+
+  ASSERT_TRUE(player.ApplyQueuedPlaybackSpeed(DVD_PLAYSPEED_PAUSE));
+  EXPECT_TRUE(player.IsCachingDone());
+
+  EXPECT_EQ(callback.bufferingEvents, (std::vector<bool>{true, false}));
+
+  // Resume outside buffering does not produce a duplicate notification.
+  callback.bufferingEvents.clear();
+
+  ASSERT_TRUE(player.ApplyQueuedPlaybackSpeed(DVD_PLAYSPEED_NORMAL));
+  EXPECT_TRUE(callback.bufferingEvents.empty());
+
+  // Preserve the ordinary buffering-completion path.
+  player.EnterInitialBuffering();
+  player.CompleteBuffering();
+
+  EXPECT_EQ(callback.bufferingEvents, (std::vector<bool>{true, false}));
+}
+
+TEST_F(TestVideoPlayer, HiddenSubtitlePacketRetentionIsRestrictedToSelectedFileText)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  const CFileItem item("/home/user/video.mkv", false);
+  player.SetItem(item);
+  player.SetInputStream(std::make_shared<CTestInputStream>(DVDSTREAM_TYPE_FILE, item, 1000));
+  player.SetDemuxer(std::make_unique<CDVDDemuxFFmpeg>());
+
+  EXPECT_FALSE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  player.SetSelectedSubtitle(8, STREAM_SOURCE_DEMUX, AV_CODEC_ID_SUBRIP);
+  EXPECT_TRUE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  player.SetSelectedSubtitle(8, STREAM_SOURCE_DEMUX, AV_CODEC_ID_TEXT);
+  EXPECT_TRUE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  player.SetSelectedSubtitle(8, STREAM_SOURCE_DEMUX, AV_CODEC_ID_SUBRIP, StreamFlags::FLAG_FORCED);
+  EXPECT_FALSE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  for (const auto codec : {AV_CODEC_ID_ASS, AV_CODEC_ID_HDMV_PGS_SUBTITLE, AV_CODEC_ID_DVD_SUBTITLE})
+  {
+    player.SetSelectedSubtitle(8, STREAM_SOURCE_DEMUX, codec);
+    EXPECT_FALSE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  }
+  player.SetSelectedSubtitle(8, STREAM_SOURCE_DEMUX_SUB, AV_CODEC_ID_SUBRIP);
+  EXPECT_FALSE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  player.SetSelectedSubtitle(8, STREAM_SOURCE_DEMUX, AV_CODEC_ID_SUBRIP);
+  player.SetInputStream(std::make_shared<CTestInputStream>(DVDSTREAM_TYPE_FILE, item));
+  EXPECT_FALSE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  player.SetInputStream(std::make_shared<CTestInputStream>(DVDSTREAM_TYPE_ADDON, item, 1000));
+  EXPECT_FALSE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  player.SetInputStream(std::make_shared<CTestInputStream>(DVDSTREAM_TYPE_FILE, item, 1000));
+  player.SetDemuxer(std::make_unique<CTestDemux>(true));
+  EXPECT_FALSE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+  player.SetDemuxer(std::make_unique<CTestDemux>(false));
+  EXPECT_FALSE(player.InvokeKeepHiddenSubtitleStreamEnabled());
+}
 
 TEST_F(TestVideoPlayer, IsStreamingLocalFileReturnsFalse)
 {

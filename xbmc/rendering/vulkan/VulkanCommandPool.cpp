@@ -74,6 +74,27 @@ void TraceSubmission(VkResult result, uint64_t sequence, VkQueue queue,
        static_cast<uint64_t>(recording.slot), waitCount, signalCount, completionValue});
 }
 
+void TraceCommandStage(VkResult result, uint64_t sequence, VkQueue queue,
+                      const VulkanCommandRecording& recording,
+                      KODI::UTILS::FlightVulkanCommandStage stage,
+                      VulkanQueueCoordinate coordinate, uint64_t completionValue,
+                      uint64_t markerSequence) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderIsEnabled())
+    return;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
+      result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
+                           : KODI::UTILS::FlightEvent::REJECT,
+      static_cast<uint16_t>(result),
+      static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::COMMAND_STAGE_ASSOCIATION),
+      {recording.instance.value, static_cast<uint64_t>(stage),
+       recording.origin.ownerIdentity, recording.origin.runtimeGeneration,
+       recording.executionContext.contextGeneration, sequence,
+       static_cast<uint64_t>(recording.slot), coordinate.family, coordinate.index,
+       HandleValue(queue), completionValue, markerSequence});
+}
+
 void TraceDependency(KODI::UTILS::FlightVulkanSubmitReason reason, VkResult result,
                      uint64_t sequence, VkQueue queue,
                      const VulkanCommandRecording& recording,
@@ -248,13 +269,22 @@ bool VulkanCommandPool::EnableGpuTimestampsForDiagnostics() noexcept
 VulkanCommandBeginStatus VulkanCommandPool::Begin(
     VulkanCommandRecording& recording, const GraphicsExecutionContextIdentity& identity) noexcept
 {
-  return Begin(recording, identity, {});
+  return Begin(recording, identity, {}, KODI::UTILS::FlightVulkanCommandStage::UNCLASSIFIED);
 }
 
 VulkanCommandBeginStatus VulkanCommandPool::Begin(
     VulkanCommandRecording& recording,
     const GraphicsExecutionContextIdentity& identity,
     const VulkanCommandOrigin& origin) noexcept
+{
+  return Begin(recording, identity, origin, KODI::UTILS::FlightVulkanCommandStage::UNCLASSIFIED);
+}
+
+VulkanCommandBeginStatus VulkanCommandPool::Begin(
+    VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    const VulkanCommandOrigin& origin,
+    KODI::UTILS::FlightVulkanCommandStage stage) noexcept
 {
   recording = {};
   if (identity != m_identity || (origin.IsValid() && origin.executionContext != identity))
@@ -287,6 +317,7 @@ VulkanCommandBeginStatus VulkanCommandPool::Begin(
   it->state = VulkanCommandSlotState::RECORDING;
   it->instance = *instance;
   it->origin = origin;
+  it->stage = stage;
   it->failure = {};
   it->completion = {};
   it->completionPollAttempts = 0;
@@ -296,7 +327,7 @@ VulkanCommandBeginStatus VulkanCommandPool::Begin(
   it->lastPendingCompletionPollNs = 0;
   it->lastCompletionPollStartNs = 0;
   it->maximumCompletionPollIntervalNs = 0;
-  recording = {slotIndex, it->commandBuffer, m_identity, *instance, origin};
+  recording = {slotIndex, it->commandBuffer, m_identity, *instance, origin, stage};
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::VULKAN_COMMAND,
       KODI::UTILS::FlightEvent::STATE, 1, origin.runtimeLocalDependenciesQualified ? 1 : 0,
@@ -401,6 +432,7 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
        identity.contextGeneration, recording.slot, m_queue.family, 0, 0});
   if (result != VK_SUCCESS)
   {
+    TraceCommandStage(result, submitSequence, *queue, recording, slot->stage, m_queue, 0, 0);
     slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
     slot->failure = {VulkanCommandShutdownFailurePhase::COMMAND_SUBMISSION,
                      QueueSubmitFailureProvesNotSubmitted(result)
@@ -415,6 +447,8 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
 
   uint64_t markerSequence{};
   const auto markerStatus = completion.IssueMarker(token, &markerSequence);
+  TraceCommandStage(VK_SUCCESS, submitSequence, *queue, recording, slot->stage, m_queue,
+                    token.timelineValue, markerSequence);
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
@@ -589,6 +623,8 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
                   submitSequence, *queue, recording, m_queue,
                   reservedToken.timelineValue, synchronization.signalCount,
                   completion.Semaphore(), reservedToken.timelineValue, 0);
+  TraceCommandStage(result, submitSequence, *queue, recording, slot->stage, m_queue,
+                    reservedToken.timelineValue, 0);
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::VULKAN_COMMAND,
       result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
@@ -797,6 +833,28 @@ VulkanRuntimeCommandObservation VulkanCommandPool::ObserveRuntime(
   return observation;
 }
 
+std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingRuntimeCompletion(
+    const VulkanCommandOrigin& origin) const noexcept
+{
+  if (!origin.IsValid() || !origin.runtimeLocalDependenciesQualified ||
+      origin.executionContext != m_identity || !m_completionAuthority)
+    return std::nullopt;
+
+  const Slot* earliest = nullptr;
+  for (const auto& slot : m_slots)
+  {
+    // SUBMITTED_PENDING is established only after accepted submission and marker issue.
+    // Unknown, foreign and evidence-unavailable commands retain their own obligations.
+    if (slot.state != VulkanCommandSlotState::SUBMITTED_PENDING || slot.origin != origin ||
+        !slot.completion.IsValid())
+      continue;
+    if (!earliest || slot.completion.timelineValue < earliest->completion.timelineValue)
+      earliest = &slot;
+  }
+  return earliest ? m_completionAuthority->AcceptedSubmissionDependency(earliest->completion)
+                  : std::nullopt;
+}
+
 VulkanCommandShutdownResolveStatus VulkanCommandPool::ResolveShutdownObligation(
     const VulkanCommandShutdownObligation& obligation, uint64_t timeoutNanoseconds) noexcept
 {
@@ -982,6 +1040,7 @@ void VulkanCommandPool::ReleaseSlot(Slot& slot) noexcept
   slot.state = VulkanCommandSlotState::FREE;
   slot.instance = {};
   slot.origin = {};
+  slot.stage = KODI::UTILS::FlightVulkanCommandStage::UNCLASSIFIED;
   slot.completion = {};
   slot.failure = {};
   slot.firstCompletionPollRecorded = false;

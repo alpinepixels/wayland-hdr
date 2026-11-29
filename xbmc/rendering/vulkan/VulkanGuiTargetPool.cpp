@@ -566,6 +566,12 @@ bool VulkanGuiTargetPool::HasCurrentContent() const noexcept
          VulkanGuiWorkingTargetContract::Matches(*slot.target);
 }
 
+bool VulkanGuiTargetPool::HasQualifiedGuiOnlyContent() const noexcept
+{
+  return !m_fullReconstructionRequest && HasCurrentContent() &&
+         m_slots[*m_currentContentSlot].guiOnlyClearPolicy;
+}
+
 std::optional<VulkanGuiCurrentContentIdentity>
 VulkanGuiTargetPool::CurrentContentIdentity() const noexcept
 {
@@ -580,6 +586,27 @@ VulkanGuiTargetPool::CurrentContentIdentity() const noexcept
                                            slot.watermarkInputIdentity,
                                            slot.watermarkApplicationIteration};
   return identity.IsValid() ? std::optional{identity} : std::nullopt;
+}
+
+std::optional<VulkanGuiSubtitlePublication> VulkanGuiTargetPool::CurrentSubtitlePublication()
+    const noexcept
+{
+  if (m_fullReconstructionRequest)
+    return std::nullopt;
+  const auto identity = CurrentContentIdentity();
+  if (!identity)
+    return std::nullopt;
+  const auto& subtitle = m_slots[identity->target.slot].subtitleContent;
+  if (!subtitle || !subtitle->IsValid())
+    return std::nullopt;
+  return VulkanGuiSubtitlePublication{*identity, *subtitle};
+}
+
+bool VulkanGuiTargetPool::HasCurrentSubtitleContent(
+    VulkanGuiSubtitleContentStamp required) const noexcept
+{
+  const auto current = CurrentSubtitlePublication();
+  return required.IsValid() && current && current->subtitle == required;
 }
 
 bool VulkanGuiTargetPool::HasDefinedContent() const noexcept
@@ -716,6 +743,10 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
         return returnAt(205, VulkanGuiTargetPoolStatus::CONTAINED, &slot, slotStateBefore,
                         205, 1, 0, 4, 0, false);
       }
+      // Take provenance from the executor's completed transaction, not the
+      // caller-supplied transaction or a later observation of subtitle state.
+      // Pending pixel-probe transfer and incomplete frames remain unreadable.
+      slot.subtitleContent = completed->subtitleContent;
       slot.target = std::move(completed->target);
       if (KODI::UTILS::FlightRecorderIsEnabled())
         KODI::UTILS::RecordFlightEvent(
@@ -852,6 +883,7 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
     }
     const uint64_t previousContentGeneration = slot.contentGeneration;
     slot.contentGeneration = m_nextContentGeneration++;
+    slot.guiOnlyClearPolicy = transaction.guiOnlyClearPolicy;
     slot.navigationMutationIdentity = transaction.navigationMutationIdentity;
     slot.inputIdentity = transaction.inputIdentity;
     slot.applicationIteration = transaction.applicationIteration;

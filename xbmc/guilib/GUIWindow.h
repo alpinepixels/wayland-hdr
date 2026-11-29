@@ -121,7 +121,12 @@ public:
   void FreeResources(bool forceUnLoad = false) override;
   void DynamicResourceAlloc(bool bOnOff) override;
   virtual bool IsDialog() const { return false; }
+  // Opt in only for windows whose GUI drawing is covered by ordinary control processing.
+  // Custom drawing and unknown window implementations must retain their render path.
+  virtual bool SupportsGuiOnlyRetention() const { return false; }
   virtual bool IsDialogRunning() const { return false; }
+  // Unknown dialog implementations retain their existing processing contract.
+  virtual bool NeedsDialogProcessing() const { return true; }
   virtual bool IsModalDialog() const { return false; }
   virtual bool IsMediaWindow() const { return false; }
   virtual bool HasListItems() const { return false; }

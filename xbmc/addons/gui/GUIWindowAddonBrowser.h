@@ -24,6 +24,8 @@ enum class AddonType;
 class CGUIWindowAddonBrowser : public CGUIMediaWindow
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowAddonBrowser(void);
   ~CGUIWindowAddonBrowser(void) override;
   bool OnMessage(CGUIMessage& message) override;

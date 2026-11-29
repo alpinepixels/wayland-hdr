@@ -9,6 +9,7 @@
 #include "GUIFadeLabelControl.h"
 
 #include "GUIMessage.h"
+#include "GUIProcessingObservation.h"
 #include "ServiceBroker.h"
 #include "utils/Random.h"
 #include "windowing/WinSystem.h"
@@ -16,7 +17,8 @@
 using namespace KODI::GUILIB;
 
 CGUIFadeLabelControl::CGUIFadeLabelControl(int parentID, int controlID, float posX, float posY, float width, float height, const CLabelInfo& labelInfo, bool scrollOut, unsigned int timeToDelayAtEnd, bool resetOnLabelChange, bool randomized)
-    : CGUIControl(parentID, controlID, posX, posY, width, height), m_label(labelInfo), m_scrollInfo(50, labelInfo.offsetX, labelInfo.scrollSpeed)
+    : CGUIControl(parentID, controlID, posX, posY, width, height), m_label(labelInfo)
+    , m_scrollInfo(CScrollInfo::defaultWait, labelInfo.offsetX, labelInfo.scrollSpeed)
     , m_textLayout(labelInfo.font, false)
     , m_fadeAnim(CAnimation::CreateFader(100, 0, timeToDelayAtEnd, 200))
 {
@@ -109,6 +111,8 @@ void CGUIFadeLabelControl::Process(unsigned int currentTime, CDirtyRegionList &d
 
   if (m_infoLabels.size() > 1 || !m_shortText)
   { // have scrolling text
+    // The private fade/rotation state machine is independent of CGUIControl animations.
+    GUIProcessingObservationScope::ObserveCadence();
     bool moveToNextLabel = false;
     if (!m_scrollOut)
     {

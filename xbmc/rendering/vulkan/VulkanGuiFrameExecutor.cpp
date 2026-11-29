@@ -122,7 +122,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
                             1, 0, false);
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   }
-  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::GUI_FRAME_TARGET) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     RecordGuiExecutorReturn(104, static_cast<uint64_t>(VulkanGuiFrameStatus::COMMAND_BEGIN_FAILED),
@@ -163,6 +164,9 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
   m_pendingDependencyLeases.clear();
   m_geometryDrawCount = 0;
   m_clearRecorded = false;
+  m_guiOnlyClearPolicy = false;
+  m_subtitleContentAttempted = false;
+  m_subtitleContent.reset();
   m_allowEmptyFrame = allowEmpty;
   const auto navigation = KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled()
                               ? KODI::UTILS::CurrentFlightGuiNavigationProvenance()
@@ -187,7 +191,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::BeginFrame(bool allowEmpty) noexcep
   return VulkanGuiFrameStatus::SUCCESS;
 }
 
-VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordClear(uint32_t argb) noexcept
+VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordClear(
+    uint32_t argb, bool guiOnlyClearPolicy) noexcept
 {
   if (m_state != VulkanGuiFrameExecutorState::RECORDING || !m_target ||
       !m_recording.IsValid() || !m_target->Image() || !m_api.clearAttachments)
@@ -212,7 +217,27 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordClear(uint32_t argb) noexcept
   // clear/draw ordering without discarding the existing GUI target ownership.
   m_api.clearAttachments(m_recording.commandBuffer, 1, &attachment, 1, &rect);
   m_clearRecorded = true;
+  m_guiOnlyClearPolicy = guiOnlyClearPolicy;
+  // Any later clear erases the previously recorded subtitle content.
+  m_subtitleContentAttempted = false;
+  m_subtitleContent.reset();
   return VulkanGuiFrameStatus::SUCCESS;
+}
+
+bool VulkanGuiFrameExecutor::RecordSubtitleContent(VulkanGuiSubtitleContentStamp stamp) noexcept
+{
+  if (m_state != VulkanGuiFrameExecutorState::RECORDING)
+    return false;
+  if (!m_clearRecorded || m_allowEmptyFrame || m_guiOnlyClearPolicy ||
+      m_subtitleContentAttempted || !stamp.IsValid())
+  {
+    m_subtitleContentAttempted = true;
+    m_subtitleContent.reset();
+    return false;
+  }
+  m_subtitleContentAttempted = true;
+  m_subtitleContent = stamp;
+  return true;
 }
 
 VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDraw(
@@ -308,6 +333,7 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::RecordDrawImpl(
     return VulkanGuiFrameStatus::INVALID_EXECUTION_DOMAIN;
   }
   VulkanGuiGeometryRequest geometryRequest{m_identity};
+  geometryRequest.batchVertices = request.batchVertices;
   for (std::size_t i = 0; i < request.vertices.size(); ++i)
     geometryRequest.vertices[i] = {request.vertices[i].x,        request.vertices[i].y,
                                    request.vertices[i].u,        request.vertices[i].v,
@@ -486,7 +512,8 @@ VulkanGuiFrameStatus VulkanGuiFrameExecutor::EndFrame(VulkanGuiFrameTransaction&
                completionToken, m_navigationMutationIdentity, m_inputIdentity,
                m_applicationIteration, m_navigationCoalescedFromMutationIdentity,
                m_navigationCoalescedMutationCount, m_navigationEventWatermark,
-               m_watermarkInputIdentity, m_watermarkApplicationIteration};
+               m_watermarkInputIdentity, m_watermarkApplicationIteration,
+               m_guiOnlyClearPolicy, m_subtitleContent};
   for (auto& arena : m_geometryArenas)
     arena->CommitSubmission(completionToken);
   transaction = m_pending;
@@ -529,6 +556,9 @@ bool VulkanGuiFrameExecutor::CancelFrame() noexcept
     arena->CancelUnsubmitted();
   m_geometryDrawCount = 0;
   m_clearRecorded = false;
+  m_guiOnlyClearPolicy = false;
+  m_subtitleContentAttempted = false;
+  m_subtitleContent.reset();
   m_pending = {};
   m_contentValid = false;
   m_state = VulkanGuiFrameExecutorState::READY;
@@ -653,7 +683,9 @@ std::optional<VulkanCompletedDrawTarget> VulkanGuiFrameExecutor::TakeCompletedTa
                             static_cast<uint64_t>(m_state), 17, 0, false);
     return std::nullopt;
   }
-  auto result = VulkanCompletedDrawTarget{std::move(m_target), m_identity, m_pending.targetGeneration, m_sequence};
+  auto result = VulkanCompletedDrawTarget{std::move(m_target), m_identity,
+                                          m_pending.targetGeneration, m_sequence,
+                                          m_pending.subtitleContent};
   m_pending = {};
   m_state = VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE;
   RecordGuiExecutorReturn(701, 1, stateBefore, m_state, targetGeneration, result.drawSequence,

@@ -520,7 +520,18 @@ TEST(VulkanPqWaylandPresentationExecutorTest,
       std::move(completed), PqRealization(), swapchain, lifecycle, commands, completion, queues,
       {2, 0}, TEST::Identity(), *candidate, 1, {CaptureBarriers, CaptureCopy});
   state.events.clear();
-  EXPECT_EQ(executor.Execute(0, 12345), VulkanWaylandPresentationStatus::ACQUIRE_PENDING);
+  std::optional<VulkanWaylandPresentOperation> operation;
+  unsigned initialHookCalls{};
+  {
+    const auto initialHook = [&](const VulkanWaylandPresentOperationIdentity&) {
+      ++initialHookCalls;
+      return false;
+    };
+    EXPECT_EQ(executor.Execute(0, 12345, &operation, initialHook),
+              VulkanWaylandPresentationStatus::ACQUIRE_PENDING);
+  }
+  EXPECT_EQ(initialHookCalls, 0U);
+  EXPECT_FALSE(operation);
   EXPECT_EQ(g_acquireCalls, 1U);
   EXPECT_EQ(g_lastAcquireTimeout, 0U)
       << "host-observable acquire never waits inside vkAcquireNextImageKHR";
@@ -555,8 +566,20 @@ TEST(VulkanPqWaylandPresentationExecutorTest,
   EXPECT_EQ(outputPool.State(0), VulkanOutputTargetState::COMPLETE);
 
   g_acquireFenceStatus = VK_SUCCESS;
-  const auto resumedStatus = executor.Execute(0);
-  EXPECT_EQ(resumedStatus, VulkanWaylandPresentationStatus::SUCCESS)
+  unsigned resumedHookCalls{};
+  VulkanWaylandPresentOperationIdentity witnessed;
+  const auto resumedStatus = executor.Reconcile(
+      [&](const VulkanWaylandPresentOperationIdentity& identity) {
+        ++resumedHookCalls;
+        witnessed = identity;
+        return true;
+      }, &operation);
+  EXPECT_EQ(initialHookCalls, 0U);
+  EXPECT_EQ(resumedHookCalls, 1U);
+  ASSERT_TRUE(operation);
+  EXPECT_EQ(operation->identity, witnessed);
+  EXPECT_EQ(operation->enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+  EXPECT_EQ(resumedStatus, VulkanWaylandPresentationStatus::PENDING)
       << "invalidInput=" << static_cast<int>(executor.InvalidInputReason())
       << " acquireStatusCalls=" << g_acquireFenceStatusCalls
       << " acquires=" << g_acquireCalls;
@@ -569,9 +592,11 @@ TEST(VulkanPqWaylandPresentationExecutorTest,
   EXPECT_EQ(g_submitWaitCounts[1], 0U)
       << "the presentation-copy submit has no acquire binary wait after its fence was observed";
   EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
-  EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::PENDING);
+  EXPECT_EQ(executor.Reconcile({}, &operation), VulkanWaylandPresentationStatus::PENDING);
+  EXPECT_FALSE(operation);
   state.counter = executor.CompletionToken().timelineValue;
-  EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::COMPLETE);
+  EXPECT_EQ(executor.Reconcile({}, &operation), VulkanWaylandPresentationStatus::COMPLETE);
+  EXPECT_FALSE(operation);
 }
 
 TEST(VulkanPqWaylandPresentationExecutorTest,

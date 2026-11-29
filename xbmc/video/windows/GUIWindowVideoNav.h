@@ -31,6 +31,8 @@ enum class IncludeAllSeasonsAndSpecials
 class CGUIWindowVideoNav : public CGUIWindowVideoBase
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
 
   CGUIWindowVideoNav(void);
   ~CGUIWindowVideoNav(void) override;

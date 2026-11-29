@@ -26,6 +26,8 @@ class CGUIWindowFileManager :
       public CJobQueue
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
 
   CGUIWindowFileManager(void);
   ~CGUIWindowFileManager(void) override;

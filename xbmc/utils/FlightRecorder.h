@@ -129,6 +129,127 @@ enum class FlightGuiPathReason : uint16_t
   GUI_NAVIGATION_OUTPUT_SNAPSHOT_COMPLETE = 64,
   GUI_NAVIGATION_COMPOSITION_TARGET_COMPLETE = 65,
   GUI_NAVIGATION_COMPOSITION_SNAPSHOT_COMPLETE = 66,
+  // GUI/application causality additions. These numeric reason IDs are additive within schema 4.
+  GUI_CONTROL_DIRTY_TRANSITION = 67,
+  GUI_CONTROL_PROCESS_CAUSE = 68,
+  GUI_WINDOW_DIRTY_CONTRIBUTION = 69,
+  GUI_INVALIDATION_LATCH = 70,
+  GUI_WINDOW_LIFECYCLE = 71,
+  GUI_RECONSTRUCTION_DISPOSITION = 72,
+  GUI_RETENTION_ELIGIBILITY = 73,
+  APPLICATION_SCHEDULER_ELIGIBILITY = 74,
+  APPLICATION_WAKE_ATTRIBUTION = 75,
+  APPLICATION_OUTPUT_WAIT = 76,
+  GUI_DIALOG_AFTER_RENDER_PROPAGATION = 77,
+  GUI_UNRENDERED_CHECK = 78,
+  GUI_INACTIVE_DIALOG_PROCESS_SUMMARY = 79,
+  APPLICATION_VIDEO_SELECTION_WAIT = 80,
+  APPLICATION_OWNER_CONTINUATION = 81,
+};
+
+//! Diagnostic-only outcomes for exact GPU completion continuation. They grant no authority.
+enum class FlightOwnerContinuationOutcome : uint16_t
+{
+  NO_INITIAL_BUDGET = 1,
+  CURRENT_AUTHORITY_DENIED = 2,
+  DOWNSTREAM_WAIT_DENIED = 3,
+  DOWNSTREAM_WAIT_RETURNED = 4,
+  RUNTIME_OR_CALLBACK_GUARD = 10,
+  TARGET_LIFECYCLE = 11,
+  SURFACE_OR_RESERVATION = 12,
+  RUNTIME_OR_GRAPH_IDENTITY = 13,
+  EXACT_COMPLETION = 14,
+  LATCH_SOURCE_MISMATCH = 15,
+  COMPOSITION_OR_OUTPUT = 16,
+  CONTINUED_WITHOUT_LATCH = 17,
+  CONTINUED_WITH_EXACT_LATCH = 18,
+  RECONCILIATION_ATTEMPTED = 19,
+};
+
+//! First unqualified boundary of the experimental owner-local video selection wait.
+//! These values are diagnostic only and grant no authority to wait or present.
+enum class FlightVideoSelectionWaitQualification : uint16_t
+{
+  NOT_ELIGIBLE_PASS = 0,
+  COMPOSITOR_WORK_PENDING = 1,
+  NO_EXACT_EARLY_SELECTION = 2,
+  COORDINATOR_OR_FOUNDATION_BUSY = 3,
+  OUTSTANDING_OWNERSHIP = 4,
+  PRODUCER_BUSY = 5,
+  CLOCK_UNQUALIFIED = 6,
+  DEADLINE_UNQUALIFIED = 7,
+  QUALIFIED = 8,
+};
+
+enum class FlightGuiUnrenderedReason : uint8_t
+{
+  CLEAN = 0,
+  UNRENDERED_LATCH = 1,
+  DIRTY_REGION_LIST = 2,
+  PENDING_INVALIDATION = 3,
+  MISSING_FULLSCREEN_WINDOW = 4,
+  MISSING_STANDARD_OSD_WINDOW = 5,
+  FULLSCREEN_WINDOW_DIRTY = 6,
+  STANDARD_OSD_DIRTY = 7,
+  COMPANION_DIALOG_DIRTY = 8,
+};
+
+// Stable bit positions for the ordered, short-circuit retained-OSD qualification checks.
+// A clear evaluated bit means the production expression did not reach that predicate.
+enum class FlightGuiRetentionPredicate : uint8_t
+{
+  GUI_SCHEDULED = 0,
+  NO_FORCED_RECONSTRUCTION = 1,
+  FULLSCREEN_VIDEO = 2,
+  RETENTION_ENABLED = 3,
+  VIDEO_RENDERING = 4,
+  NOT_PLAYER_MENU = 5,
+  NO_PLAYER_GUI_WORK = 6,
+  NO_PREVIOUS_PLAYER_GUI_WORK = 7,
+  OUTPUT_NOT_BLOCKED = 8,
+  NO_UNRENDERED_GUI_CHANGES = 9,
+  STABLE_OSD = 10,
+  STEREO_OFF = 11,
+  DIRTY_VISUALIZATION_OFF = 12,
+  SMART_REDRAW_OFF = 13,
+  VIDEO_LAYER = 14,
+  BACKEND_RETAINED_COMPOSITE = 15,
+};
+
+// Stable bit positions for the ordered VIDEO_ADMISSION owner/runtime qualification.
+enum class FlightProducerWaitPredicate : uint8_t
+{
+  STEADY_STATE_RUNTIME = 0,
+  NO_GUI_RENDER = 1,
+  VIDEO_LAYER = 2,
+  NO_RELEASE_LATCH = 3,
+  NO_SDR_OUTPUT_IN_FLIGHT = 4,
+  NO_PRESENTATION_FEEDBACK_PENDING = 5,
+  NO_PROGRESSION_PERFORMED = 6,
+  RENDER_MANAGER_PRESENT = 7,
+  QUALIFIED_RUNTIME_MATCH = 8,
+  SCHEDULER_PERMITS_WAIT = 9,
+  VIDEO_NOT_ALREADY_PRESENTED = 10,
+  NO_TARGET_PREPARING = 11,
+  NO_TARGET_RETIRING = 12,
+  PRODUCER_OBSERVATION_ACQUIRED = 13,
+  PRODUCER_FACTS_AVAILABLE = 14,
+  NO_PRODUCER_TRANSACTION = 15,
+  NO_PENDING_SUBMISSION = 16,
+  NO_PENDING_BOB = 17,
+  NO_PREPARED_READ = 18,
+  NO_PENDING_WORK_TICKET = 19,
+  NO_PREPARED_CANDIDATE_TICKET = 20,
+  NO_OUTSTANDING_READ_OWNERSHIP = 21,
+  NO_OUTSTANDING_PREPARATION_RESOURCE = 22,
+  COORDINATOR_PRESENT = 23,
+  COORDINATOR_COMPLETE = 24,
+  NO_QUEUED_VIDEO_GUI_TRANSACTION = 25,
+  NO_PENDING_SDR_FLIGHT = 26,
+  FOUNDATION_PRESENT = 27,
+  FOUNDATION_QUIESCENT = 28,
+  NO_OUTSTANDING_OWNERSHIP = 29,
+  NO_OUTPUT_PUBLICATION = 30,
 };
 
 enum class FlightGuiNavigationTraceStage : uint8_t
@@ -309,6 +430,10 @@ enum class FlightPreparationPredicate : uint16_t
 // Exact Vulkan vkQueueSubmit observations. SUBMIT records are emitted only while the
 // opt-in recorder is enabled. Header facts identify queue order and command provenance;
 // WAIT/SIGNAL records serialize each semaphore dependency without packing away values/stages.
+// COMMAND_STAGE_ASSOCIATION facts are recording instance, FlightVulkanCommandStage, owner,
+// runtime generation, execution-context generation, queue sequence, slot, queue family/index,
+// queue handle, completion timeline value (zero when unavailable), and marker sequence. SUBMIT
+// means native queue submission succeeded; REJECT means it did not. This record is diagnostic.
 enum class FlightVulkanSubmitReason : uint16_t
 {
   HEADER = 1,
@@ -332,6 +457,24 @@ enum class FlightVulkanSubmitReason : uint16_t
   // maximum interval between poll starts, packed queue family/index. Event mono_ns is
   // completion observation.
   COMPLETION_POLL_SUMMARY = 13,
+  COMMAND_STAGE_ASSOCIATION = 14,
+};
+
+// Typed stage attached to the exact VulkanCommandRecording identity. Zero is deliberately
+// unclassified; stages are diagnostic labels and never grant execution or retirement authority.
+enum class FlightVulkanCommandStage : uint8_t
+{
+  UNCLASSIFIED = 0,
+  COMPOSITION = 1,
+  GUI_FRAME_TARGET = 2,
+  GUI_OFFSCREEN_DRAW = 3,
+  GUI_TEXTURE_UPLOAD = 4,
+  GUI_PIXEL_PROBE = 5,
+  SDR_OUTPUT = 6,
+  PQ_OUTPUT = 7,
+  NATIVE_PRESENTATION = 8,
+  OFFSCREEN_TARGET = 9,
+  OFFSCREEN_DRAW = 10,
 };
 // GUI_ONLY composition -> SDR output dependent-read lifecycle. These are observations of
 // existing command/lease ownership; they grant no scheduling or release authority.
@@ -497,7 +640,15 @@ enum class FlightRecorderProfile : uint32_t
   GUI_NAVIGATION = 7,
   VIDEO_QUALIFICATION = 8,
   AV_STARTUP_QUALIFICATION = 9,
+  GUI_CAUSALITY = 10,
 };
+
+[[nodiscard]] constexpr bool FlightRecorderProfileIncludesGuiNavigation(
+    FlightRecorderProfile profile) noexcept
+{
+  return profile == FlightRecorderProfile::FULL ||
+         profile == FlightRecorderProfile::GUI_NAVIGATION;
+}
 
 // Shared A/V startup diagnostics. These reason IDs use existing playback timeline, packet,
 // stream, output-generation and physical-receipt identities; they do not create authority.
@@ -673,6 +824,10 @@ enum class FlightGenericSdrPresentReason : uint16_t
   VIDEO_GUI_OWNER_AUTHORITY_SNAPSHOT = 347,
   FRAME_CALLBACK_PRESENTATION_GATE = 348,
   FRAME_CALLBACK_RENDER_GATE = 349,
+  // Independent release ADMIT/COMPLETE: opportunity, iteration, runtime owner/generation,
+  // presentation generation, source epoch/sequence/timeline; [8] callback generation
+  // on ADMIT or feedback ID on COMPLETE, [9] latch-held on COMPLETE.
+  OWNER_PRESENTATION_RELEASE = 366,
 };
 
 enum class FlightGuiCompositionDiagnosticReason : uint16_t

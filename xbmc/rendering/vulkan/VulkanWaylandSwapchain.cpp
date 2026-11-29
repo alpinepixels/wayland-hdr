@@ -697,8 +697,11 @@ VulkanWaylandPresentReleaseStatus VulkanWaylandSwapchain::WaitPresentRelease(
     return image.generation == operation.imageGeneration;
   });
   if (it == m_images.end() || !it->presentFenceArmed ||
-      it->presentSerial != operation.serial || it->presentFence == VK_NULL_HANDLE ||
-      !m_api.waitForFences)
+      it->presentSerial != operation.serial || it->presentFence == VK_NULL_HANDLE)
+    return VulkanWaylandPresentReleaseStatus::STALE_OPERATION;
+  if (it->presentReleaseObserved)
+    return VulkanWaylandPresentReleaseStatus::RELEASED;
+  if (!m_api.waitForFences)
     return VulkanWaylandPresentReleaseStatus::STALE_OPERATION;
   const VkResult status = m_api.waitForFences(m_device, 1, &it->presentFence, VK_TRUE, UINT64_MAX);
   if (status != VK_SUCCESS)

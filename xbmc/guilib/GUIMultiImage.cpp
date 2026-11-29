@@ -11,6 +11,7 @@
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "GUIMessage.h"
+#include "GUIProcessingObservation.h"
 #include "ServiceBroker.h"
 #include "TextureCache.h"
 #include "TextureManager.h"
@@ -131,11 +132,18 @@ void CGUIMultiImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyre
         MarkDirtyRegion();
 
         m_imageTimer.StartZero();
+        // The next image may have a different end-of-loop pause. Re-evaluate it.
+        GUIProcessingObservationScope::ObserveCadence();
       }
+      else
+        GUIProcessingObservationScope::ObserveTimer(
+            m_imageTimer, std::chrono::milliseconds(timeToShow));
     }
   }
   else if (m_directoryStatus != LOADING)
     m_image.SetFileName("");
+
+  ObserveDirectoryProcessing(m_directoryStatus, !m_currentPath.empty());
 
   if (CServiceBroker::GetWinSystem()->GetGfxContext().SetClipRegion(m_posX, m_posY, m_width, m_height))
   {
@@ -148,6 +156,15 @@ void CGUIMultiImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyre
   }
 
   CGUIControl::Process(currentTime, dirtyregions);
+}
+
+void CGUIMultiImage::ObserveDirectoryProcessing(DIRECTORY_STATUS status, bool hasPath)
+{
+  // An empty, unloaded path cannot start a directory job. A later path change
+  // is handled by normal information processing; all other unfinished states
+  // still require servicing at the existing cadence.
+  if (status != READY && (status != UNLOADED || hasPath))
+    GUIProcessingObservationScope::ObserveCadence();
 }
 
 void CGUIMultiImage::Render()

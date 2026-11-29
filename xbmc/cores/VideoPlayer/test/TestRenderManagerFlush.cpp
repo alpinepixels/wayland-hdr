@@ -89,6 +89,13 @@ class CRecordingOutputCommandWinSystem final : public CWinSystemBase
 {
 public:
   CRenderSystemBase* GetRenderSystem() override { return renderSystem; }
+  const std::string GetName() override { return windowSystemName; }
+  bool IsFrameLatencyAdjustmentRefreshAnchored() const override { return selectionAnchored; }
+  float GetDisplayLatency() override
+  {
+    return selectionAnchored ? 0.0f : CWinSystemBase::GetDisplayLatency();
+  }
+  bool selectionAnchored{false};
   bool CreateNewWindow(const std::string&, bool, RESOLUTION_INFO&) override { return true; }
   bool ResizeWindow(int, int, int, int) override { return true; }
   bool SetFullScreen(bool, RESOLUTION_INFO&, bool) override { return true; }
@@ -196,6 +203,7 @@ public:
   bool preservePresentationTargetOnVideoDetach{false};
   bool accept{true};
   CRenderSystemBase* renderSystem{nullptr};
+  std::string windowSystemName{"platform default"};
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus deliveryStatus{
       KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus::ACCEPTED};
   std::vector<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus>
@@ -493,6 +501,13 @@ public:
     return true;
   }
   bool IsConfigured() override { return true; }
+  bool IsGuiLayer() override { return !independentPlayerGuiReuse; }
+  bool HasVideoPlane() override { return independentPlayerGuiReuse; }
+  bool SupportsIndependentPlayerGuiReuse() const override
+  {
+    return independentPlayerGuiReuse;
+  }
+  bool independentPlayerGuiReuse{false};
   void AddVideoPicture(const VideoPicture&, int) override {}
   RendererSubmissionResult SubmitVideoPicture(const VideoPicture&,
                                               const RenderFrameHandle& handle) override
@@ -2382,6 +2397,21 @@ public:
         CRenderManager::RenderSlotTransitionReason::SUBMISSION_ACCEPTED));
   }
 
+  static bool IsRoutineSdrPreparationSuccessor(
+      const KODI::VIDEO::VideoOutputPreparationRequest& previous,
+      const KODI::VIDEO::VideoOutputPreparationRequest& next)
+  {
+    return CRenderManager::IsRoutineSdrPreparationSuccessor(previous, next);
+  }
+
+  static bool ObserveQueueReplenishment(CRenderManager& manager, const RenderFrameHandle& admitted)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.m_presentstep = CRenderManager::PRESENT_READY;
+    manager.m_showVideo = true;
+    return manager.IsVideoQueueReplenishmentLocked(admitted);
+  }
+
   static std::vector<RenderFrameHandle> QueuedHandles(const CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
@@ -2866,6 +2896,24 @@ public:
     return static_cast<int>(manager.EvaluateAndApplySchedulerSnapshot(snapshot));
   }
 
+  static int ObserveEarlySelection(CRenderManager& manager,
+                                   const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot)
+  {
+    manager.m_earlyVideoSelection.reset();
+    manager.m_presentstep = CRenderManager::PRESENT_READY;
+    manager.m_showVideo.store(true);
+    CRenderManager::CClockSync proposal = manager.m_clockSync;
+    proposal.m_enabled = false;
+    return static_cast<int>(manager.EvaluateAndApplySchedulerSnapshot(
+        snapshot, &proposal, snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency()));
+  }
+
+  static void ServiceFrameMoveSelection(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.ServiceFrameMoveSelectionLocked();
+  }
+
   static uint64_t SchedulerEvaluationCount(const CRenderManager& manager)
   {
     return manager.m_schedulerEvaluationCount;
@@ -2903,6 +2951,39 @@ public:
   static CRenderManager::PresentationFrame Past(const CRenderManager& manager)
   {
     return manager.GetPastPresentation();
+  }
+
+  static void PrepareEmptySubtitleObservation(CRenderManager& manager, int index)
+  {
+    manager.m_overlays.PrepareOverlays(index);
+  }
+
+  static void RevokeSubtitleObservation(CRenderManager& manager, int index)
+  {
+    manager.m_overlays.Release(index);
+  }
+
+  static void SetRetainedGuiPlayerFacts(CRenderManager& manager,
+                                       bool showVideo,
+                                       bool debugEnabled,
+                                       bool debugPreviouslyRendered,
+                                       bool resolutionPending)
+  {
+    std::unique_lock lock(manager.m_statelock);
+    manager.m_showVideo.store(showVideo);
+    manager.m_renderDebug = debugEnabled;
+    manager.m_renderedDebugOverlay = debugPreviouslyRendered;
+    manager.m_bTriggerUpdateResolution = resolutionPending;
+  }
+
+  static void SetRetainedGuiAdmissionFaults(CRenderManager& manager,
+                                          bool invariantFailed,
+                                          bool revocationPending)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
+    manager.m_ownershipInvariantFailed = invariantFailed;
+    manager.m_admissionClosurePendingRevocation = revocationPending;
   }
 
   static void SetConfigured(CRenderManager& manager, bool configured)
@@ -3462,6 +3543,16 @@ public:
   static int PresentReadyStep()
   {
     return static_cast<int>(CRenderManager::PRESENT_READY);
+  }
+
+  static int PresentFlipStep()
+  {
+    return static_cast<int>(CRenderManager::PRESENT_FLIP);
+  }
+
+  static int PresentFrameStep()
+  {
+    return static_cast<int>(CRenderManager::PRESENT_FRAME);
   }
 
   static void SetNoRetirementReason(CRenderManager& manager, int index)
@@ -6105,6 +6196,39 @@ TEST(TestRenderManagerPresentationFrame, ReservedPresentationDoesNotFabricateFac
   EXPECT_TRUE(frame.stereoMode.empty());
 }
 
+TEST(TestRenderManagerPresentationFrame, CurrentAndPastCopiesSurviveSlotReplacement)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+  auto current = Access::MakeFrame(1, 41);
+  current.stereoMode = "split_vertical";
+  auto past = Access::MakeFrame(2, 40);
+  past.stereoMode = "split_horizontal";
+  Access::SetCurrent(manager, current);
+  Access::SetPast(manager, past);
+
+  const auto savedCurrent = Access::Current(manager);
+  const auto savedPast = Access::Past(manager);
+  const auto oldHandle = current.handle;
+  Access::SetCurrent(manager, Access::MakeFrame(1, 42));
+  Access::SetPast(manager, Access::MakeFrame(2, 43));
+
+  EXPECT_EQ(savedCurrent.handle, current.handle);
+  EXPECT_EQ(savedCurrent.identity, current.identity);
+  EXPECT_EQ(savedCurrent.stereoMode, current.stereoMode);
+  EXPECT_EQ(savedPast.handle, past.handle);
+  EXPECT_EQ(savedPast.identity, past.identity);
+  EXPECT_EQ(savedPast.stereoMode, past.stereoMode);
+  EXPECT_FALSE(Access::Current(manager, oldHandle).has_value());
+  Access::AliasCurrentTo(manager, oldHandle);
+  EXPECT_TRUE(Access::Current(manager).handle.IsReservedPresentation());
+  Access::AliasCurrentTo(manager, Access::Past(manager).handle);
+  EXPECT_TRUE(Access::Current(manager).handle.IsReservedPresentation());
+  Access::AliasCurrentTo(manager, RenderFrameHandle{1, 42});
+}
+
 TEST(TestRenderManagerNativePresentationIssue,
      DefinitiveNonSubmissionLeavesFrontierAvailableForNewerTicket)
 {
@@ -7896,6 +8020,18 @@ TEST(TestRenderManagerConfigure, PublishesConfiguredRendererMethodWithExecutionL
 TEST(TestRenderManagerConfigure,
      ReplacementRendererInheritsUnchangedCanonicalSourceLifetimeBeforePublication)
 {
+  struct AppPortScope
+  {
+    std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+    std::shared_ptr<CAppInboundProtocol> port{
+        std::make_shared<CAppInboundProtocol>(g_application)};
+    AppPortScope() { CServiceBroker::RegisterAppPort(port); }
+    ~AppPortScope()
+    {
+      CServiceBroker::RegisterAppPort(previous);
+      port->Close();
+    }
+  } app;
   // Scoped: a process-thread mark left on the global messenger leaks into later tests.
   CScopedProcessThreadMessenger processThreadMessenger;
   CDVDClock clock;
@@ -7925,9 +8061,11 @@ TEST(TestRenderManagerConfigure,
   // Force a renderer replacement without changing the canonical epoch or
   // timeline. The caller waits for the render-thread configure transaction,
   // which this test drives explicitly, just as the real render loop does.
+  const auto wakeBeforeConfigure = app.port->WorkAvailable().Snapshot();
   auto callerConfigure = std::async(std::launch::async,
                                     [&manager, &picture]()
                                     { return manager.Configure(picture, 24.0F, 1, 3); });
+  EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(wakeBeforeConfigure, 500ms));
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
   while (!CTestRenderManagerFlushAccess::RenderThreadConfigurePending(manager) &&
          callerConfigure.wait_for(0ms) != std::future_status::ready &&
@@ -8318,6 +8456,18 @@ TEST(TestRenderManagerSubmission, CancellationAllowsAbsentBackendIdentity)
 
 TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState)
 {
+  struct AppPortScope
+  {
+    std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+    std::shared_ptr<CAppInboundProtocol> port{
+        std::make_shared<CAppInboundProtocol>(g_application)};
+    AppPortScope() { CServiceBroker::RegisterAppPort(port); }
+    ~AppPortScope()
+    {
+      CServiceBroker::RegisterAppPort(previous);
+      port->Close();
+    }
+  } app;
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
   CTestRenderMsg renderMsg;
@@ -8402,10 +8552,13 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
       KODI::VIDEO::GetVideoColorProcessingInvalidReason(policy.processing),
       KODI::VIDEO::VideoColorProcessingInvalidReason::NONE);
 
+  const auto wakeBeforeSubmission = app.port->WorkAvailable().Snapshot();
   const auto outcome = manager.AddVideoPicture(
       picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
       CRenderManager::PresentationRequestType::NORMAL, *reservation, policy);
   ASSERT_EQ(outcome.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+  EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(wakeBeforeSubmission, 0ms));
+  EXPECT_EQ(app.port->WorkAvailable().Snapshot(), wakeBeforeSubmission + 1);
 
   const auto queued = CTestRenderManagerFlushAccess::Queued(manager, reservation->handle);
   ASSERT_TRUE(queued.has_value());
@@ -8459,11 +8612,13 @@ TEST(TestRenderManagerColorState, SuccessfulSubmissionBindsExactOwnedSourceState
   const auto repeatedReservation = manager.ReservePresentation(repeatedPicture.identity);
   ASSERT_TRUE(repeatedReservation);
   const int submissionsBeforeRejectedBob = renderer.submissionCalls;
+  const auto wakeBeforeRejection = app.port->WorkAvailable().Snapshot();
   const auto repeatedOutcome = manager.AddVideoPicture(
       repeatedPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
       CRenderManager::PresentationRequestType::NORMAL, *repeatedReservation, policy);
   EXPECT_EQ(repeatedOutcome.result,
             CRenderManager::PictureSubmissionResult::FIELD_EXECUTION_UNQUALIFIED);
+  EXPECT_EQ(app.port->WorkAvailable().Snapshot(), wakeBeforeRejection);
   EXPECT_EQ(renderer.submissionCalls, submissionsBeforeRejectedBob)
       << "incomplete field timing must be rejected before backend ownership is acquired";
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, repeatedReservation->handle.index));
@@ -9598,6 +9753,36 @@ TEST(TestRenderManagerColorTransport,
   EXPECT_EQ(advancingNativeSdrPreparation->sourceIdentity, picture.identity);
   EXPECT_TRUE(advancingNativeSdrPreparation->IsValid());
 
+  using Access = CTestRenderManagerFlushAccess;
+  EXPECT_TRUE(Access::IsRoutineSdrPreparationSuccessor(
+      *nativeSdrPreparation, *advancingNativeSdrPreparation));
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(
+      *nativeSdrPreparation, *nativeSdrPreparation));
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(
+      *advancingNativeSdrPreparation, *nativeSdrPreparation));
+
+  auto changed = *advancingNativeSdrPreparation;
+  ++changed.intentGeneration;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.sourceIdentity.epoch;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.sourceIdentity.timelineGeneration;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.rendererExecutionGeneration;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.displayPolicyGeneration;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  ++changed.applicationOutputRequest->generation;
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+  changed = *advancingNativeSdrPreparation;
+  changed.outputImageDescription.reset();
+  EXPECT_FALSE(Access::IsRoutineSdrPreparationSuccessor(*nativeSdrPreparation, changed));
+
   auto wrongApplicationDomain = *nativeSdrPreparation;
   wrongApplicationDomain.applicationOutputRequest->domain =
       KODI::WINDOWING::RuntimeOutputDomain::HDR;
@@ -10583,7 +10768,7 @@ TEST(TestRenderManagerFlush, VulkanTimelineFlushRequalifiesOutputAndShutdownAlon
   ASSERT_TRUE(timelineEvent);
   EXPECT_EQ(timelineEvent->type, KODI::VIDEO::CurrentOutputMailboxEventType::INVALIDATION);
   EXPECT_EQ(timelineEvent->invalidationMode,
-            CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT);
+            CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputMailboxEvent(timelineManager));
 
   CDVDClock shutdownClock;
@@ -13526,6 +13711,338 @@ TEST(TestRenderManagerFrameAdvance, PausedSatisfiedWaitHonorsStop)
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, current.handle));
 }
 
+TEST(TestRenderManagerQueueAdmission,
+     G5A5BPlayerGuiReuseRequiresQualifiedCurrentPresentation)
+{
+  CScopedProcessThreadMessenger processThreadMessenger;
+  ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+
+  using Access = CTestRenderManagerFlushAccess;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+
+  Access::ConfigurePool(manager, 4);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+
+  struct DetachRenderer
+  {
+    CRenderManager& manager;
+    ~DetachRenderer() { Access::SetRenderer(manager, nullptr); }
+  } detach{manager};
+
+  Access::SetConfigured(manager, true);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  renderer.independentPlayerGuiReuse = true;
+
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo())
+      << "An empty scheduler must not qualify player GUI reuse";
+
+  const auto frame = Access::MakeFrame(1, 101);
+  Access::SetCurrent(manager, frame);
+
+  ASSERT_EQ(Access::Current(manager).handle, frame.handle);
+  ASSERT_FALSE(Access::ShadowPending(manager));
+  ASSERT_TRUE(Access::ShadowRetiringOutputs(manager).empty());
+  ASSERT_EQ(Access::OutputAuthorizationPendingCount(manager), 0U);
+
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  EXPECT_EQ(Access::Current(manager).handle, frame.handle);
+  EXPECT_EQ(Access::Current(manager).identity, frame.identity);
+
+  renderer.independentPlayerGuiReuse = false;
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  renderer.independentPlayerGuiReuse = true;
+
+  Access::SetConfigured(manager, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  Access::SetConfigured(manager, true);
+
+  Access::SetRetainedGuiPlayerFacts(manager, false, false, false, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, true, false, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, true, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, true);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiAdmissionFaults(manager, true, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiAdmissionFaults(manager, false, true);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetRetainedGuiAdmissionFaults(manager, false, false);
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  Access::SetTerminalShutdownPending(manager, true);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  Access::SetTerminalShutdownPending(manager, false);
+
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo())
+      << "The previously selected picture no longer belongs to the current timeline";
+}
+
+TEST(TestRenderManagerQueueAdmission, G5A5BPlayerGuiReuseRequiresCurrentSubtitlePublication)
+{
+  using Stamp = OVERLAY::COverlayContentState::Stamp;
+  class CSubtitlePublicationRenderSystem : public
+      KODI::RENDERING::VULKAN::CRenderSystemVulkan
+  {
+  public:
+    bool HasCurrentGuiSubtitleContent(uint64_t epoch, uint64_t revision) const noexcept override
+    {
+      requested = Stamp{epoch, revision};
+      return published && *published == *requested;
+    }
+    mutable std::optional<Stamp> requested;
+    std::optional<Stamp> published;
+  } renderSystem;
+
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.windowSystemName = "wayland-vulkan";
+  winSystem.renderSystem = &renderSystem;
+  CScopedWinSystemRegistration winRegistration{&winSystem};
+  CScopedProcessThreadMessenger processThreadMessenger;
+  using Access = CTestRenderManagerFlushAccess;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+  Access::ConfigurePool(manager, 4);
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  struct DetachRenderer
+  {
+    CRenderManager& manager;
+    ~DetachRenderer() { Access::SetRenderer(manager, nullptr); }
+  } detach{manager};
+  Access::SetConfigured(manager, true);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  renderer.independentPlayerGuiReuse = true;
+  const auto frame = Access::MakeFrame(1, 101);
+  Access::SetCurrent(manager, frame);
+
+  bool subtitleWork = false;
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  EXPECT_FALSE(renderSystem.requested);
+
+  // An empty observation still needs an exact publication: the previous
+  // GUI image could contain a subtitle from an earlier cue or session.
+  Access::PrepareEmptySubtitleObservation(manager, frame.handle.index);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  ASSERT_TRUE(renderSystem.requested);
+  const auto expected = *renderSystem.requested;
+  renderSystem.published = Stamp{expected.epoch, expected.revision + 1};
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  renderSystem.published = Stamp{expected.epoch + 1, expected.revision};
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  renderSystem.published = expected;
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_FALSE(subtitleWork);
+
+  // An independent obligation remains a veto, but is not subtitle work.
+  Access::SetRetainedGuiPlayerFacts(manager, true, true, false, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_FALSE(subtitleWork);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+
+  Access::RevokeSubtitleObservation(manager, frame.handle.index);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+  Access::PrepareEmptySubtitleObservation(manager, frame.handle.index);
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_FALSE(subtitleWork);
+
+  // A lost publication reasserts the obligation even with no visible cue.
+  renderSystem.published.reset();
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_TRUE(subtitleWork);
+}
+
+TEST(TestRenderManagerQueueAdmission,
+     G5A5BPlayerGuiReusePreservesOutputMailboxObligations)
+{
+  CScopedProcessThreadMessenger processThreadMessenger;
+  ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+
+  Access::ConfigurePool(manager, 4);
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+
+  struct DetachRenderer
+  {
+    CRenderManager& manager;
+    ~DetachRenderer() { Access::SetRenderer(manager, nullptr); }
+  } detach{manager};
+
+  renderer.independentPlayerGuiReuse = true;
+  Access::SetConfigured(manager, true);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+
+  const auto frame = Access::MakeFrame(
+      1, 102, 0.0, FS_NONE, Access::SingleMethod(),
+      CRenderManager::PresentationRequestType::NORMAL,
+      Access::SourceState(), AuthoritativeOutputPolicy(manager));
+
+  Access::SetCurrent(manager, frame);
+
+  ASSERT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  const OutputTransitionCorrelation deferral{{91}, 4};
+  ASSERT_TRUE(Access::BeginOutputActivationDeferral(manager, deferral));
+
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  ASSERT_TRUE(Access::EndOutputActivationDeferral(manager, deferral));
+
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  const auto authorization = Access::OutputAuthorization(manager, frame, 1);
+  ASSERT_TRUE(authorization);
+  ASSERT_TRUE(Access::PublishOutputCommand(manager, *authorization));
+
+  const auto pendingCount = Access::OutputAuthorizationPendingCount(manager);
+  ASSERT_GT(pendingCount, 0U);
+
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  EXPECT_EQ(Access::OutputAuthorizationPendingCount(manager), pendingCount)
+      << "Reuse observation must not drain or consume output authorization";
+  EXPECT_EQ(Access::Current(manager).handle, frame.handle);
+}
+
+TEST(TestRenderManagerQueueAdmission, G5A3AProducerWaitRequiresEmptyRunningScheduler)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  // An empty pool alone does not qualify a producer wait.
+  EXPECT_FALSE(manager.CanWaitForVideoProducer());
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+
+  EXPECT_TRUE(manager.CanWaitForVideoProducer());
+
+  // Forced presentation remains owner work even with an empty queue.
+  CTestRenderManagerFlushAccess::SetForceNext(manager, true);
+  EXPECT_FALSE(manager.CanWaitForVideoProducer());
+  CTestRenderManagerFlushAccess::SetForceNext(manager, false);
+  EXPECT_TRUE(manager.CanWaitForVideoProducer());
+
+  // A reserved producer slot excludes the externally idle classification.
+  const auto reservation = manager.ReservePresentation({1, 1, 1});
+  EXPECT_TRUE(reservation.has_value());
+  if (reservation)
+  {
+    EXPECT_FALSE(manager.CanWaitForVideoProducer());
+    EXPECT_TRUE(manager.CancelPresentation(*reservation));
+    EXPECT_TRUE(manager.CanWaitForVideoProducer());
+  }
+
+  // Configuration loss must revoke the wait qualification.
+  CTestRenderManagerFlushAccess::SetConfigured(manager, false);
+  EXPECT_FALSE(manager.CanWaitForVideoProducer());
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+  EXPECT_FALSE(manager.CanWaitForVideoProducer());
+}
+
+TEST(TestRenderManagerQueueAdmission, QueueReplenishmentRequiresExactOrdinarySuccessorLineage)
+{
+  using Access = CTestRenderManagerFlushAccess;
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+  const auto make = [&](int index, uint64_t identity, double pts) {
+    auto frame = Access::MakeFrame(index, identity, pts, FS_NONE, Access::SingleMethod(),
+                                  CRenderManager::PresentationRequestType::NORMAL,
+                                  Access::SourceState(VideoSourceClassification::SDR),
+                                  Access::OutputPolicy(OutputEncoding::SDR_BT709));
+    Access::AttachIssueTicket(manager, frame, identity);
+    return frame;
+  };
+  auto current = make(1, 1, 1000.0);
+  auto head = make(2, 2, 2000.0);
+  auto tail = make(3, 3, 3000.0);
+  ASSERT_TRUE(current.workTicket && current.workTicket->IsValid());
+  ASSERT_TRUE(head.workTicket && head.workTicket->IsValid());
+  ASSERT_TRUE(tail.workTicket && tail.workTicket->IsValid());
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, head);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, head.handle));
+  Access::SetQueued(manager, tail);
+  EXPECT_TRUE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, head.handle));
+  Access::SetForceNext(manager, true);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  Access::SetForceNext(manager, false);
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL * 2);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
+  EXPECT_TRUE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  auto changedCurrent = current;
+  changedCurrent.workTicket->runtimeGeneration++;
+  Access::SetCurrent(manager, changedCurrent);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  changedCurrent = current;
+  changedCurrent.pts = head.pts;
+  Access::SetCurrent(manager, changedCurrent);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  changedCurrent = current;
+  changedCurrent.request = CRenderManager::PresentationRequestType::RECOVERY;
+  Access::SetCurrent(manager, changedCurrent);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  Access::SetCurrent(manager, current);
+  EXPECT_TRUE(Access::ObserveQueueReplenishment(manager, tail.handle));
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(Access::ObserveQueueReplenishment(manager, tail.handle));
+}
+
 TEST(TestRenderManagerQueueAdmission, ReorderedDecoderOutputIsQueuedByPresentationTime)
 {
   CDVDClock clock;
@@ -13573,6 +14090,41 @@ TEST(TestRenderManagerQueueAdmission, ReorderedDecoderOutputIsQueuedByPresentati
     EXPECT_EQ(queuedPresentation->identity.timelineGeneration,
               frame.identity.timelineGeneration);
   }
+}
+
+TEST(TestRenderManagerSchedulerBoundary, SnapshotOwnsProjectedFactsAcrossSlotReplacement)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+  const auto current = Access::MakeFrame(1, 71, 10.0);
+  const auto past = Access::MakeFrame(2, 70, 0.0);
+  const auto queued = Access::MakeFrame(3, 72, 50.0);
+  Access::SetCurrent(manager, current);
+  Access::SetPast(manager, past);
+  Access::SetQueued(manager, queued);
+
+  const auto snapshot = Access::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->current);
+  ASSERT_TRUE(snapshot->past);
+  ASSERT_EQ(snapshot->queue.size(), 1U);
+  Access::SetCurrent(manager, Access::MakeFrame(1, 73, 90.0));
+  Access::SetPast(manager, Access::MakeFrame(2, 74, 80.0));
+
+  EXPECT_EQ(snapshot->current->identity, current.identity);
+  EXPECT_EQ(snapshot->current->handle, current.handle);
+  EXPECT_EQ(snapshot->current->pts, current.pts);
+  EXPECT_EQ(snapshot->past->identity, past.identity);
+  EXPECT_EQ(snapshot->past->handle, past.handle);
+  EXPECT_EQ(snapshot->queue.front().identity, queued.identity);
+  EXPECT_EQ(snapshot->queue.front().pts, queued.pts);
+  const auto next = Access::SchedulerSnapshot(manager);
+  ASSERT_TRUE(next);
+  ASSERT_TRUE(next->current);
+  EXPECT_NE(next->current->handle, snapshot->current->handle);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, UnchangedSnapshotAppliesExactlyOnce)
@@ -18067,6 +18619,152 @@ TEST(TestRenderManagerSchedulerBoundary, PrepareEvaluatesExactlyOnce)
   EXPECT_EQ(CTestRenderManagerFlushAccess::EvaluateAndApplySchedulerSnapshot(manager, *snapshot),
             CTestRenderManagerFlushAccess::Applied());
   EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), 1U);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAndSingleUse)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, nullptr);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  CTestRenderManagerFlushAccess::SetConfigured(manager, true);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  const double now = clock.GetTimingSnapshot().mediaTime;
+  const auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 201, now - 10'000.0);
+  const auto next = CTestRenderManagerFlushAccess::MakeFrame(2, 202, now + 1'000'000.0);
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+  CTestRenderManagerFlushAccess::SetQueued(manager, next);
+  const auto snapshot = CTestRenderManagerFlushAccess::SchedulerSnapshot(manager, 6944.0);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(KODI::VIDEO::EvaluatePresentation(*snapshot).reason,
+            KODI::VIDEO::PresentationDecisionReason::EARLY);
+  ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
+            CTestRenderManagerFlushAccess::NoAction());
+  const auto observation = manager.ConsumeEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  EXPECT_GT(observation->distanceToNearDueUs, 0.0);
+  EXPECT_DOUBLE_EQ(observation->displayPeriodUs, 6944.0);
+  EXPECT_EQ(observation->presentedSource, current.identity);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+  const KODI::VIDEO::VideoSelectionDeadline obligation{*observation, deadline};
+  EXPECT_EQ(manager.GetCurrentEarlyVideoSelectionDeadline(obligation), deadline);
+  const auto evaluations = CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager);
+  const KODI::VIDEO::VideoSelectionDeadline notDue{
+      *observation, std::chrono::steady_clock::time_point::max()};
+  EXPECT_FALSE(manager.ProgressOwnerVideoSelection(notDue));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), evaluations);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  auto wrongSource = *observation;
+  wrongSource.presentedSource = next.identity;
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(wrongSource));
+  auto wrongFrontier = *observation;
+  wrongFrontier.next = observation->current;
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(wrongFrontier));
+
+  ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
+            CTestRenderManagerFlushAccess::NoAction());
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  EXPECT_FALSE(manager.GetCurrentEarlyVideoSelectionDeadline(obligation));
+  const KODI::VIDEO::VideoSelectionDeadline stale{
+      *observation, std::chrono::steady_clock::time_point::min()};
+  EXPECT_FALSE(manager.ProgressOwnerVideoSelection(stale));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), evaluations + 1);
+  EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(next.identity));
+  EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
+
+  ASSERT_EQ(CTestRenderManagerFlushAccess::ObserveEarlySelection(manager, *snapshot),
+            CTestRenderManagerFlushAccess::NoAction());
+  const auto latest = manager.ConsumeEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(latest);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*latest));
+  const KODI::VIDEO::VideoSelectionDeadline successor{*latest, deadline};
+  EXPECT_EQ(manager.GetCurrentEarlyVideoSelectionDeadline(successor), deadline);
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*latest));
+  EXPECT_FALSE(manager.GetCurrentEarlyVideoSelectionDeadline(successor));
+  const KODI::VIDEO::VideoSelectionDeadline wrongTimeline{
+      *latest, std::chrono::steady_clock::time_point::min()};
+  EXPECT_FALSE(manager.ProgressOwnerVideoSelection(wrongTimeline));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::SchedulerEvaluationCount(manager), evaluations + 2);
+  EXPECT_FALSE(manager.ConsumeEarlyVideoSelectionWindow(current.identity));
+}
+
+TEST(TestRenderManagerSchedulerBoundary, DueOwnerSelectionEvaluatesOnceWithoutFrameMove)
+{
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.selectionAnchored = true;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                    RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset()
+    {
+      static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+    }
+  } rendererReset{manager};
+  using Access = CTestRenderManagerFlushAccess;
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  const double now = clock.GetTimingSnapshot().mediaTime;
+  const auto current = Access::MakeFrame(1, 201, now - 10'000.0);
+  const auto next = Access::MakeFrame(2, 202, now + 100'000'000.0);
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, next);
+  const auto snapshot = Access::SchedulerSnapshot(manager, 6944.0);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(KODI::VIDEO::EvaluatePresentation(*snapshot).reason,
+            KODI::VIDEO::PresentationDecisionReason::EARLY);
+  ASSERT_EQ(Access::ObserveEarlySelection(manager, *snapshot), Access::NoAction());
+  const auto observation = manager.ConsumeEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  const KODI::VIDEO::VideoSelectionDeadline due{
+      *observation, std::chrono::steady_clock::time_point::min()};
+  const auto evaluations = Access::SchedulerEvaluationCount(manager);
+  ASSERT_TRUE(manager.ProgressOwnerVideoSelection(due));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+  EXPECT_FALSE(manager.ProgressOwnerVideoSelection(due));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+  EXPECT_TRUE(Access::IsQueued(manager, next.handle));
+  EXPECT_EQ(Access::PresentStep(manager), Access::PresentReadyStep());
+}
+
+TEST(TestRenderManagerSchedulerBoundary, IndependentlySelectedLastFrameRetainsItsFlip)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+  const auto frame = Access::MakeFrame(1, 211);
+  Access::SetQueued(manager, frame);
+  const auto snapshot = Access::SchedulerSnapshot(manager);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(Access::EvaluateAndApplySchedulerSnapshot(manager, *snapshot), Access::Applied());
+  ASSERT_EQ(Access::QueuedCount(manager), 0U);
+  ASSERT_EQ(Access::PresentStep(manager), Access::PresentFlipStep());
+  const auto evaluations = Access::SchedulerEvaluationCount(manager);
+
+  Access::ServiceFrameMoveSelection(manager);
+  EXPECT_EQ(Access::PresentStep(manager), Access::PresentFrameStep());
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations);
+  EXPECT_TRUE(Access::Current(manager, frame.handle));
 }
 
 TEST(TestRenderManagerSchedulerBoundary, StructuredDiagnosticIsCompleteAndReadOnly)

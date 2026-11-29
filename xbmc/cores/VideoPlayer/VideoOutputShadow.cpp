@@ -413,6 +413,21 @@ CurrentOutputMailboxResult CurrentOutputAuthorizationMailbox::Invalidate(
                               : CurrentOutputMailboxResult::INVALIDATED;
 }
 
+void CurrentOutputAuthorizationMailbox::DisallowPendingTimelineRebind() noexcept
+{
+  using Mode = CurrentOutputInvalidationMode;
+  if (!m_activationDeferredEvents.empty())
+  {
+    auto& front = m_activationDeferredEvents.front();
+    if (front.type == CurrentOutputMailboxEventType::INVALIDATION &&
+        front.invalidationMode == Mode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE)
+      front.invalidationMode = Mode::REQUALIFY_COMMITTED_OUTPUT;
+  }
+  else if (m_pendingInvalidation &&
+           m_pendingInvalidationMode == Mode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE)
+    m_pendingInvalidationMode = Mode::REQUALIFY_COMMITTED_OUTPUT;
+}
+
 std::optional<CurrentOutputAuthorizationCommand>
 CurrentOutputAuthorizationMailbox::LatestCommand() const
 {
@@ -3055,6 +3070,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
     else
     {
       m_qualificationGeneration = event.qualificationGeneration;
+      m_timelineRequalification.reset();
       if (event.invalidationProvenance &&
           event.invalidationProvenance->coordinator.coordinatorLifetimeIdentity !=
               m_coordinator.LifetimeIdentity())
@@ -3108,9 +3124,14 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
         }
       }
       const auto activeBefore = m_coordinator.GetActive();
-      const bool requalification =
+      const bool timelineRequalification =
           event.invalidationMode ==
-              CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT &&
+          CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE;
+      const bool preserveCommittedAuthority =
+          event.invalidationMode == CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT ||
+          timelineRequalification;
+      const bool requalification =
+          preserveCommittedAuthority &&
           activeBefore && activeBefore->IsDrawable() && activeBefore->targetUse &&
           exactActiveTarget && *activeBefore->targetUse == *exactActiveTarget;
       bool requalified{false};
@@ -3125,12 +3146,11 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
           if (pendingCorrelation)
             MarkCorrelationBindingsRetiring(*pendingCorrelation);
           m_requiresRequalification = true;
+          if (timelineRequalification && event.invalidationProvenance)
+            m_timelineRequalification = event.invalidationProvenance;
         }
       }
 
-      const bool preserveCommittedAuthority =
-          event.invalidationMode ==
-          CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT;
       if (!requalified && !preserveCommittedAuthority)
       {
         // Generic invalidation retains its existing teardown semantics. Native
@@ -3627,6 +3647,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             m_authorization = event.command->authorization;
             m_currentCommand = event.command;
             m_requiresRequalification = false;
+            m_timelineRequalification.reset();
             if (reboundActive)
               observation.shouldLog = false;
             else
@@ -3682,46 +3703,77 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             previousPending &&
             CandidateFrameSupersedesPendingAuthorization(*previousPending, *event.command,
                                                          m_currentCommand);
+        // A timeline change revokes frame execution, not an unchanged native SDR output.
+        // Require the same exact drawable predecessor at invalidation and command commit.
+        // A command may precede frame target-use admission; do not fabricate its targetUse.
+        const auto& authorization = event.command->authorization;
+        const bool sameTargetTimelineRebind =
+            NeedsTimelineRebindWitness() && sameSemanticContracts && !metadataPhysicalReplacement &&
+            !previousPending && !event.command->candidatePreparationScope &&
+            !event.command->candidateFrameAuthorization &&
+            authorization.owner == OutputAuthorizationOwner::PRESENTATION &&
+            activeBeforeRequest->authorization.owner == OutputAuthorizationOwner::PRESENTATION &&
+            authorization.identity.timelineGeneration >
+                activeBeforeRequest->authorization.identity.timelineGeneration &&
+            authorization.rendererGeneration == activeBeforeRequest->authorization.rendererGeneration &&
+            authorization.displayGeneration == activeBeforeRequest->authorization.displayGeneration &&
+            authorization.settingsGeneration == activeBeforeRequest->authorization.settingsGeneration &&
+            built.contracts.surface.encoding == OutputSurfaceEncoding::SDR &&
+            built.contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT &&
+            built.contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
+            built.contracts.videoRenderTargetRequired &&
+            event.command->preparation->metadata.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
+            m_coordinator.GetDrawableActive() && activeBeforeRequest->resources.runtimeOutputTarget &&
+            activeBeforeRequest->resources.runtimeOutputTarget->HasToken() && exactActiveTarget &&
+            activeBeforeRequest->targetUse == exactActiveTarget &&
+            (!authorization.targetUse || authorization.targetUse == exactActiveTarget) &&
+            m_timelineRequalification->coordinator.coordinatorLifetimeIdentity ==
+                m_coordinator.LifetimeIdentity() &&
+            m_timelineRequalification->active ==
+                CurrentOutputInvalidationProvenance::Capture(m_coordinator).active;
         const bool forceSuccessor =
-            m_requiresRequalification || metadataPhysicalReplacement || candidateTakeover ||
+            (m_requiresRequalification && !sameTargetTimelineRebind) ||
+            metadataPhysicalReplacement || candidateTakeover ||
             exactCandidateVideoTargetSuccessor;
         const auto pendingRoleBefore = previousPending ? static_cast<int>(previousPending->state) : -1;
         const auto requested =
             m_coordinator.Request(event.command->authorization, built.contracts, 0, forceSuccessor);
         const auto pendingAfterRequest = m_coordinator.GetPending();
         const auto activeAfterRequest = m_coordinator.GetActive();
-        CLog::LogF(
-            LOGDEBUG,
-            "OUTPUT-COORDINATOR-MUTATION operation=request-pending "
-            "origin=ADAPTER_PREPARATION_COMMIT reason={} "
-            "caller=VideoOutputShadowObserver::CommitPrepared "
-            "source={}:{}:{} handle={} mailbox={} qualification={} activeOwner={} "
-            "activeCorrelation={}:{} pendingBefore={}:{} roleBefore={} pendingAfter={}:{} "
-            "roleAfter={} result={} transition={} outputGeneration={} requestCorrelation={}:{}",
-            m_requiresRequalification     ? "EXPLICIT_REQUALIFICATION"
-            : metadataPhysicalReplacement ? "METADATA_PHYSICAL_REPLACEMENT"
-                                          : "ADAPTER_PREPARATION_OR_CONTRACT_CHANGE",
-            event.command->authorization.identity.epoch,
-            event.command->authorization.identity.sequence,
-            event.command->authorization.identity.timelineGeneration,
-            event.command->authorization.handle.ToString(), event.command->mailboxGeneration,
-            event.qualificationGeneration,
-            activeAfterRequest ? activeAfterRequest->ownerIdentity.value : 0,
-            activeAfterRequest && activeAfterRequest->transitionProvenance
-                ? activeAfterRequest->transitionProvenance->coordinatorLifetimeIdentity.value
-                : 0,
-            activeAfterRequest && activeAfterRequest->transitionProvenance
-                ? activeAfterRequest->transitionProvenance->transitionGeneration
-                : 0,
-            previousCorrelation ? previousCorrelation->coordinatorLifetimeIdentity.value : 0,
-            previousCorrelation ? previousCorrelation->transitionGeneration : 0, pendingRoleBefore,
-            requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
-            requested.correlation ? requested.correlation->transitionGeneration : 0,
-            pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
-            static_cast<int>(requested.code), requested.transitionGeneration,
-            requested.outputGeneration.value_or(0),
-            requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value : 0,
-            requested.correlation ? requested.correlation->transitionGeneration : 0);
+        CLog::LogF(LOGDEBUG,
+                   "OUTPUT-COORDINATOR-MUTATION operation=request-pending "
+                   "origin=ADAPTER_PREPARATION_COMMIT reason={} caller=VideoOutputShadowObserver::CommitPrepared "
+                   "source={}:{}:{} handle={} mailbox={} qualification={} activeOwner={} "
+                   "activeCorrelation={}:{} pendingBefore={}:{} roleBefore={} pendingAfter={}:{} "
+                   "roleAfter={} result={} transition={} outputGeneration={} requestCorrelation={}:{}",
+                   sameTargetTimelineRebind ? "TIMELINE_REBIND_ACTIVE" :
+                   m_requiresRequalification ? "EXPLICIT_REQUALIFICATION" :
+                   metadataPhysicalReplacement ? "METADATA_PHYSICAL_REPLACEMENT" :
+                                                  "ADAPTER_PREPARATION_OR_CONTRACT_CHANGE",
+                   event.command->authorization.identity.epoch,
+                   event.command->authorization.identity.sequence,
+                   event.command->authorization.identity.timelineGeneration,
+                   event.command->authorization.handle.ToString(), event.command->mailboxGeneration,
+                   event.qualificationGeneration,
+                   activeAfterRequest ? activeAfterRequest->ownerIdentity.value : 0,
+                   activeAfterRequest && activeAfterRequest->transitionProvenance
+                       ? activeAfterRequest->transitionProvenance->coordinatorLifetimeIdentity.value
+                       : 0,
+                   activeAfterRequest && activeAfterRequest->transitionProvenance
+                       ? activeAfterRequest->transitionProvenance->transitionGeneration
+                       : 0,
+                   previousCorrelation ? previousCorrelation->coordinatorLifetimeIdentity.value : 0,
+                   previousCorrelation ? previousCorrelation->transitionGeneration : 0,
+                   pendingRoleBefore,
+                   requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
+                                         : 0,
+                   requested.correlation ? requested.correlation->transitionGeneration : 0,
+                   pendingAfterRequest ? static_cast<int>(pendingAfterRequest->state) : -1,
+                   static_cast<int>(requested.code), requested.transitionGeneration,
+                   requested.outputGeneration.value_or(0),
+                   requested.correlation ? requested.correlation->coordinatorLifetimeIdentity.value
+                                         : 0,
+                   requested.correlation ? requested.correlation->transitionGeneration : 0);
         if (requested.code == OutputCoordinatorResultCode::REQUESTED && activeBeforeRequest)
         {
           const auto& activeContracts = activeBeforeRequest->contracts;
@@ -3844,13 +3896,10 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             observation.coordinatorRequest = requested;
           m_authorization = event.command->authorization;
           m_currentCommand = event.command;
-          if (reboundActive)
-            m_requiresRequalification = false;
-          else
-          {
-            m_requiresRequalification = false;
+          m_requiresRequalification = false;
+          m_timelineRequalification.reset();
+          if (!reboundActive)
             static_cast<void>(TryMarkCoordinatorReady());
-          }
         }
         observation.shouldLog = m_lastLoggedClassification != observation.classification ||
                                 m_lastLoggedReason != observation.reason;
@@ -3943,6 +3992,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitRuntimeOutputCandi
   m_authorization = command.authorization;
   m_currentCommand = command;
   m_requiresRequalification = false;
+  m_timelineRequalification.reset();
 
   // The exact staged native candidate provides S and the persistent runtime output owner;
   // metadata and GUI bindings are then attached to the same opaque coordinator correlation.

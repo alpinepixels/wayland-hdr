@@ -13,6 +13,7 @@
 #include "utils/ColorUtils.h"
 
 #include <memory>
+#include <optional>
 
 #include <ass/ass.h>
 #include <ass/ass_types.h>
@@ -44,8 +45,6 @@ public:
                          bool updateStyle,
                          const std::shared_ptr<struct KODI::SUBTITLES::STYLE::style>& subStyle,
                          int* changes = NULL);
-
-  ASS_Event* GetEvents();
 
   /*!
   * \brief Get the number of events (subtitle entries) in the ASS track
@@ -101,7 +100,7 @@ protected:
   * native (loaded from ASS/SSA file or stream)
   * or adapted (converted from other types e.g. SubRip)
   */
-  void SetSubtitleType(ASSSubType type) { m_subtitleType = type; }
+  void SetSubtitleType(ASSSubType type);
 
   /*!
   * \brief Add an ASS event to show a subtitle on a specified time
@@ -153,6 +152,22 @@ private:
                             ASS_Style* style);
   void ApplyStyle(const std::shared_ptr<struct KODI::SUBTITLES::STYLE::style>& subStyle,
                   const KODI::SUBTITLES::STYLE::renderOpts& opts);
+
+  // A stable empty render has no libass-owned image pointers to retain.
+  // All track/configuration mutations revoke this observation under m_section.
+  struct EmptyRenderObservation
+  {
+    double pts;
+    KODI::SUBTITLES::STYLE::renderOpts options;
+    std::weak_ptr<KODI::SUBTITLES::STYLE::style> style;
+  };
+  std::optional<EmptyRenderObservation> m_emptyRender;
+  bool CanReuseEmptyRender(
+      double pts,
+      const KODI::SUBTITLES::STYLE::renderOpts& opts,
+      bool updateStyle,
+      const std::shared_ptr<KODI::SUBTITLES::STYLE::style>& subStyle) const;
+  friend struct DVDSubtitlesLibassTestAccess;
 
   ASS_Library* m_library = nullptr;
   ASS_Track* m_track = nullptr;

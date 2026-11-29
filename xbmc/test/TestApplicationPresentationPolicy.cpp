@@ -4,6 +4,7 @@
  */
 
 #include "application/ApplicationPresentationPolicy.h"
+#include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 
 #include <memory>
@@ -239,4 +240,295 @@ TEST(TestApplicationPresentationPolicy, FailedCandidateLedgerIsCancelledAndRepla
   retiredLedger.reset();
   EXPECT_TRUE(retiredLedgerWeak.expired());
   EXPECT_EQ(queuedCompletion(retiredCommand), LedgerResult::STALE);
+}
+
+TEST(TestApplicationPresentationPolicy, RetainedFeedbackWaitRespectsRefreshAndSelection)
+{
+  using KODI::APPLICATION::RetainedGuiFeedbackWaitBoundMs;
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 20'000'000),
+                  1000.0f / 144.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 3'000'000), 3.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 250'000), 0.25f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 60.0f, 50.0f, 40'000'000),
+                  1000.0f / 60.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 10.0f, 50.0f, 90'000'000), 50.0f);
+}
+
+TEST(TestApplicationPresentationPolicy, RetainedFeedbackWaitFallsBackWithoutQualifiedTiming)
+{
+  using KODI::APPLICATION::RetainedGuiFeedbackWaitBoundMs;
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, std::nullopt), 1.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(6.0f, 144.0f, 50.0f, std::nullopt), 6.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 0), 1.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 0.0f, 50.0f, 5'000'000), 1.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, -1.0f, 50.0f, 5'000'000), 1.0f);
+}
+
+TEST(TestApplicationPresentationPolicy, IndependentOwnerDeadlinesNeverExtendWait)
+{
+  using namespace std::chrono_literals;
+  using KODI::APPLICATION::BoundOwnerWaitDeadline;
+  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, std::nullopt, std::nullopt), now + 20ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, now + 4ms, std::nullopt), now + 4ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, std::nullopt, now + 6ms), now + 6ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, now + 4ms, now + 6ms), now + 4ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 20ms, now + 6ms, now + 4ms), now + 4ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 1ms, now + 6ms, now + 4ms), now + 1ms);
+}
+
+TEST(TestApplicationPresentationPolicy, OwnerDeadlineDoesNotRestartAfterNotification)
+{
+  using namespace std::chrono_literals;
+  using KODI::APPLICATION::BoundOwnerWaitDeadline;
+  using KODI::APPLICATION::RemainingOwnerDeadlineNs;
+  const auto start = std::chrono::steady_clock::time_point{} + 100ms;
+  const auto release = start + 8ms;
+  const auto selection = start + 5ms;
+  const auto first = BoundOwnerWaitDeadline(start + 20ms, selection, release);
+  EXPECT_EQ(first, selection);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(first, start + 3ms), 2'000'000u);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 23ms, selection, release), first);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(first, start + 5ms), 0u);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(first, start + 6ms), 0u);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(std::nullopt, start), 0u);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, start - 1ms, std::nullopt), start - 1ms);
+}
+
+
+TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessRetainsConcurrentObservations)
+{
+  using KODI::APPLICATION::DescribeOwnerRenderPass;
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  readiness.releaseHeld = true;
+  readiness.sdrExecutionOutstanding = true;
+  readiness.feedbackRequested = true;
+  readiness.ordinaryGuiFeedbackPending = true;
+  const auto held = DescribeOwnerRenderPass(readiness, true);
+  EXPECT_TRUE(held.idleAwaitingRelease);
+  EXPECT_TRUE(held.readiness.QualifiedReleaseHold());
+  EXPECT_TRUE(held.readiness.sdrExecutionOutstanding);
+  EXPECT_TRUE(held.readiness.feedbackRequested);
+  EXPECT_TRUE(held.readiness.ordinaryGuiFeedbackPending);
+  EXPECT_FALSE(held.retainedGuiWait);
+  readiness.releaseHeld = false;
+  const auto output = DescribeOwnerRenderPass(readiness, true);
+  EXPECT_TRUE(output.idleAwaitingOutput);
+  EXPECT_TRUE(output.readiness.feedbackRequested);
+  readiness.sdrExecutionOutstanding = false;
+  const auto feedback = DescribeOwnerRenderPass(readiness, true);
+  EXPECT_TRUE(feedback.idleAwaitingFeedback);
+  EXPECT_TRUE(feedback.retainedGuiWait);
+  const auto empty = DescribeOwnerRenderPass({});
+  EXPECT_FALSE(empty.idlePresentPass);
+  EXPECT_FALSE(empty.readiness.QualifiedReleaseHold());
+  EXPECT_FALSE(empty.readiness.feedbackRequested);
+}
+
+TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessPreservesCompatibilityPriority)
+{
+  using namespace KODI::APPLICATION;
+  enum class Previous { NONE, OUTPUT, RELEASE, ADMISSION, GUI, SELECTION, FEEDBACK, CALLBACK };
+  for (unsigned mask = 0; mask < 1024; ++mask)
+  {
+    const auto bit = [mask](unsigned n) { return (mask & (1u << n)) != 0; };
+    OwnerPresentationReadiness r;
+    r.steadyStateIdle = bit(0);
+    r.outputRetry = bit(1);
+    r.releaseHeld = bit(2);
+    r.sdrExecutionOutstanding = bit(3);
+    r.videoAdmissionIdle = bit(4);
+    r.settledGui = bit(5);
+    r.earlyVideoSelection = bit(6);
+    r.feedbackRequested = bit(7);
+    r.postPresentationCallback = bit(8);
+    r.ordinaryGuiFeedbackPending = bit(9);
+    const auto previous = r.postPresentationCallback ? Previous::CALLBACK
+        : r.outputRetry ? Previous::OUTPUT
+        : !r.steadyStateIdle ? Previous::NONE
+        : r.releaseHeld ? Previous::RELEASE
+        : r.sdrExecutionOutstanding ? Previous::OUTPUT
+        : r.videoAdmissionIdle ? Previous::ADMISSION
+        : r.settledGui ? Previous::GUI
+        : r.earlyVideoSelection ? Previous::SELECTION
+        : r.feedbackRequested ? Previous::FEEDBACK : Previous::OUTPUT;
+    const auto pass = DescribeOwnerRenderPass(r, true);
+    EXPECT_EQ(pass.frameCallbackPending, previous == Previous::CALLBACK) << mask;
+    EXPECT_EQ(pass.postPresentationCallback, previous == Previous::CALLBACK) << mask;
+    EXPECT_EQ(pass.idleAwaitingOutput, previous == Previous::OUTPUT) << mask;
+    EXPECT_EQ(pass.idleAwaitingRelease, previous == Previous::RELEASE) << mask;
+    EXPECT_EQ(pass.idleAwaitingVideoAdmission, previous == Previous::ADMISSION) << mask;
+    EXPECT_EQ(pass.settledGui, previous == Previous::GUI) << mask;
+    EXPECT_EQ(pass.idleAwaitingVideoSelection, previous == Previous::SELECTION) << mask;
+    EXPECT_EQ(pass.idleAwaitingFeedback, previous == Previous::FEEDBACK) << mask;
+    EXPECT_EQ(pass.retainedGuiWait,
+              previous == Previous::FEEDBACK || previous == Previous::SELECTION) << mask;
+    EXPECT_EQ(pass.idlePresentPass,
+              previous != Previous::NONE && previous != Previous::CALLBACK) << mask;
+    EXPECT_EQ(r.QualifiedReleaseHold(),
+              r.steadyStateIdle && !r.outputRetry && r.releaseHeld) << mask;
+    EXPECT_EQ(pass.readiness.sdrExecutionOutstanding, r.sdrExecutionOutstanding) << mask;
+    EXPECT_EQ(pass.readiness.feedbackRequested, r.feedbackRequested) << mask;
+    EXPECT_EQ(pass.readiness.releaseHeld, r.releaseHeld) << mask;
+    const auto refused = DescribeOwnerRenderPass(r, true, OwnerRenderBoundary::BEGIN_REFUSED);
+    EXPECT_EQ(refused.idleAwaitingAdmission, previous == Previous::OUTPUT) << mask;
+    EXPECT_EQ(refused.idleAwaitingOutput, previous == Previous::OUTPUT) << mask;
+    EXPECT_EQ(refused.idlePresentPass, previous == Previous::OUTPUT) << mask;
+    EXPECT_FALSE(refused.retainedGuiWait) << mask;
+    EXPECT_FALSE(refused.frameCallbackPending) << mask;
+    const auto gated = DescribeOwnerRenderPass(r, true, OwnerRenderBoundary::CALLBACK_GATE);
+    EXPECT_TRUE(gated.frameCallbackPending) << mask;
+    EXPECT_FALSE(gated.postPresentationCallback) << mask;
+    EXPECT_FALSE(gated.idlePresentPass) << mask;
+    EXPECT_FALSE(gated.retainedGuiWait) << mask;
+  }
+}
+
+
+TEST(TestApplicationPresentationPolicy, ApplicationMaintenanceIsAnIndependentAbsoluteObligation)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto start = std::chrono::steady_clock::time_point{} + 100ms;
+  const auto maintenance = start + 5ms;
+  const auto gui = start + 9ms;
+  EXPECT_FALSE(OwnerMaintenanceDue(std::nullopt, start));
+  EXPECT_FALSE(OwnerMaintenanceDue(maintenance, start + 4ms));
+  EXPECT_TRUE(OwnerMaintenanceDue(maintenance, start + 5ms));
+  EXPECT_TRUE(OwnerMaintenanceDue(maintenance, start + 7ms));
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, start + 8ms, start + 10ms,
+                                  maintenance, gui), maintenance);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 25ms, start + 8ms, start + 10ms,
+                                  maintenance, gui), maintenance);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, std::nullopt, std::nullopt,
+                                  maintenance, start + 2ms), start + 2ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(start + 20ms, start + 1ms, start + 2ms,
+                                  maintenance, gui), start + 1ms);
+}
+
+TEST(TestApplicationPresentationPolicy, NonRenderingOwnerRetainsCadenceButHonoursMaintenance)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto start = std::chrono::steady_clock::time_point{} + 100ms;
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, std::nullopt), start + 15ms);
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, start + 25ms), start + 15ms);
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, start + 4ms), start + 4ms);
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, start), start);
+  EXPECT_EQ(NonRenderingOwnerDeadline(start, start - 1ms), start - 1ms);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(NonRenderingOwnerDeadline(start, start + 4ms),
+                                     start + 3ms), 1'000'000u);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(NonRenderingOwnerDeadline(start, start + 4ms),
+                                     start + 4ms), 0u);
+}
+
+
+TEST(TestApplicationPresentationPolicy, DueOwnerSelectionDoesNotConsumeCompetingObligations)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
+  OwnerPresentationReadiness ready;
+  ready.steadyStateIdle = true;
+  ready.earlyVideoSelection = true;
+  const auto pass = DescribeOwnerRenderPass(ready, true);
+  const auto app = now + 5ms;
+  const auto gui = now + 10ms;
+  OwnerPresentationDeadlines deadlines{now, std::nullopt};
+  const auto CanDispatchOwnerVideoSelection = [](const OwnerRenderPassOpportunity& pass,
+      const OwnerPresentationDeadlines& deadlines,
+      std::optional<std::chrono::steady_clock::time_point> app,
+      std::optional<std::chrono::steady_clock::time_point> gui,
+      std::chrono::steady_clock::time_point now, uint64_t observed, uint64_t current, bool closed)
+  {
+    return SelectDueOwnerNativeWork(pass, deadlines, app, gui, now, observed, current, closed) ==
+           OwnerNativeWork::VIDEO_SELECTION;
+  };
+  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
+  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now + 1ms, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now - 1ms, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 8, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, true));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, now, now, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, std::nullopt, now, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, now, gui, now, 7, 7, false));
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection({}, deadlines, app, gui, now, 7, 7, false));
+  deadlines.presentationRelease = now;
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
+  deadlines.presentationRelease = now + 1ms;
+  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
+  deadlines.videoSelection.reset();
+  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
+}
+
+TEST(TestApplicationPresentationPolicy, DueOwnerReleaseDoesNotConsumeCompetingObligations)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
+  OwnerPresentationReadiness ready;
+  ready.steadyStateIdle = true;
+  ready.releaseHeld = true;
+  const auto app = now + 5ms;
+  const auto gui = now + 10ms;
+  OwnerPresentationDeadlines deadlines{std::nullopt, now};
+  const auto eligible = [&](const OwnerRenderPassOpportunity& pass,
+                            const OwnerPresentationDeadlines& observations,
+                            std::optional<std::chrono::steady_clock::time_point> appDeadline,
+                            std::optional<std::chrono::steady_clock::time_point> guiDeadline,
+                            std::chrono::steady_clock::time_point sample,
+                            uint64_t generation = 7, bool closed = false)
+  {
+    return SelectDueOwnerNativeWork(pass, observations, appDeadline, guiDeadline,
+                                    sample, 7, generation, closed) ==
+           OwnerNativeWork::PRESENTATION_RELEASE;
+  };
+  const auto pass = DescribeOwnerRenderPass(ready);
+  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now));
+  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now + 1ms));
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now - 1ms));
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now, 8));
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now, 7, true));
+  EXPECT_FALSE(eligible(pass, deadlines, now, gui, now));
+  EXPECT_FALSE(eligible(pass, deadlines, app, now, now));
+  EXPECT_FALSE(eligible(pass, deadlines, app, std::nullopt, now));
+  EXPECT_FALSE(eligible({}, deadlines, app, gui, now));
+  deadlines.videoSelection = now;
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now));
+  deadlines.videoSelection = now + 1ms;
+  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now));
+  ready.sdrExecutionOutstanding = true;
+  EXPECT_FALSE(eligible(DescribeOwnerRenderPass(ready), deadlines, app, gui, now));
+  ready.sdrExecutionOutstanding = false;
+  EXPECT_FALSE(eligible(DescribeOwnerRenderPass(ready, false, OwnerRenderBoundary::CALLBACK_GATE),
+                        deadlines, app, gui, now));
+  deadlines.presentationRelease.reset();
+  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now));
+}
+
+TEST(TestApplicationPresentationPolicy, NativeDeadlineDispatchPreservesConcurrentObligations)
+{
+  using namespace std::chrono_literals;
+  using namespace KODI::APPLICATION;
+  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
+  OwnerPresentationReadiness ready;
+  ready.steadyStateIdle = true;
+  ready.releaseHeld = true;
+  ready.earlyVideoSelection = true;
+  const auto release = DescribeOwnerRenderPass(ready, true);
+  const auto choose = [&](const OwnerRenderPassOpportunity& pass, OwnerPresentationDeadlines d)
+  {
+    return SelectDueOwnerNativeWork(pass, d, now + 5ms, now + 10ms, now, 7, 7, false);
+  };
+  EXPECT_EQ(choose(release, {now, now}), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose(release, {now + 1ms, now}), OwnerNativeWork::PRESENTATION_RELEASE);
+  ready.releaseHeld = false;
+  const auto select = DescribeOwnerRenderPass(ready, true);
+  EXPECT_EQ(choose(select, {now, now}), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose(select, {now, now + 1ms}), OwnerNativeWork::VIDEO_SELECTION);
+  EXPECT_EQ(choose(select, {now + 1ms, now + 1ms}), OwnerNativeWork::NONE);
+  // Reobserved deadlines can shorten but cannot replenish the previous budget.
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 4ms, now + 1ms, now + 8ms), now + 1ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 1ms, now + 7ms, std::nullopt), now + 1ms);
 }

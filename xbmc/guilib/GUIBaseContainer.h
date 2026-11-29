@@ -17,6 +17,7 @@
 #include "IGUIContainer.h"
 #include "utils/Stopwatch.h"
 
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <optional>
@@ -67,6 +68,7 @@ public:
 
   void DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
   void Process(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
+  bool CanRetainGuiOnlyControl(bool layoutTemplate = false, bool ancestorHidden = false) const override;
 
   void LoadLayout(TiXmlElement *layout);
   void LoadListProvider(TiXmlElement *content, int defaultItem, bool defaultAlways);
@@ -117,6 +119,11 @@ protected:
   virtual void Scroll(int amount);
   virtual bool MoveDown(bool wrapAround);
   virtual bool MoveUp(bool wrapAround);
+  // Advance held directional navigation using the supplied frame clock.
+  unsigned int AdvanceHeldNavigation(int actionId,
+                                     unsigned int holdTime,
+                                     unsigned int frameTime,
+                                     unsigned int& frameDuration);
   virtual bool GetOffsetRange(int &minOffset, int &maxOffset) const;
   virtual void ValidateOffset();
   virtual int  CorrectOffset(int offset, int cursor) const;
@@ -159,6 +166,12 @@ protected:
   int ScrollCorrectionRange() const;
   inline float Size() const;
   void FreeMemory(int keepStart, int keepEnd);
+  // Invalidate before changing membership or order of m_items.
+  void InvalidateMaterializedItems();
+  const std::vector<int>& GetMaterializedItemIndices();
+  void CreateItemLayout(CGUIListItem& item, const CGUIListItemLayout& layout, bool focused);
+  // Current for additions; released layouts are pruned on lookup.
+  bool HasCurrentMaterializedItemIndex() const;
   void GetCurrentLayouts();
   CGUIListItemLayout *GetFocusedLayout() const;
 
@@ -176,6 +189,13 @@ protected:
   float m_screenEnd;
 
   std::vector<std::shared_ptr<CGUIListItem>> m_items;
+  // An ordered, non-owning index; never prolong item or layout lifetime.
+  // The original scan is cheaper for short lists.
+  static constexpr size_t MATERIALIZED_INDEX_MIN_ITEMS = 128;
+  std::vector<int> m_materializedItemIndices;
+  std::optional<uint64_t> m_materializedRevision;
+  std::optional<bool> m_materializedItemsUnique;
+  size_t m_materializedItemCount{0};
   typedef std::vector<std::shared_ptr<CGUIListItem>>::iterator iItems;
   std::shared_ptr<CGUIListItem> m_lastItem;
 
@@ -265,6 +285,7 @@ protected:
 
 private:
   bool OnContextMenu();
+  void ResetHeldNavigation();
 
   int m_cursor;
   int m_offset;
@@ -281,6 +302,8 @@ private:
   CStopWatch m_matchTimer;
   std::string m_match;
   float m_scrollItemsPerFrame;
+  int m_heldNavigationAction = 0;
+  unsigned int m_lastNavigationHoldTime = 0;
   static const int letter_match_timeout = 1000;
 
   bool m_gestureActive = false;

@@ -269,6 +269,11 @@ struct PresentationDecision
   std::optional<PresentationStaleOwnership> stale;
   std::vector<RenderFrameHandle> skipped;
   ClockCorrectionRequest clockCorrection;
+  // For an ordinary EARLY decision, the adjusted presentation clock must
+  // strictly exceed this boundary before the selected frontier can advance.
+  // This is a media-time observation, not a monotonic deadline or permission
+  // to select: the caller must revalidate the snapshot and its dependencies.
+  std::optional<double> nextSelectionAfterPts;
 };
 
 PresentationDecision EvaluatePresentation(const PresentationSchedulerSnapshot& snapshot);

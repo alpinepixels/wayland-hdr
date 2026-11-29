@@ -609,8 +609,14 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
                                                           uint64_t timeoutNanoseconds,
                                                           std::optional<KODI::VIDEO::VideoPresentationPermit> permit,
                                                           KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
-                                                          uint64_t presentationFeedbackId) noexcept
+    uint64_t presentationFeedbackId,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   if (m_discardedFirstOutputRetirement)
     return VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT;
   using Invalid = KODI::UTILS::FlightPqPresentInvalidReason;
@@ -781,7 +787,24 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
     m_executor->SetCommandOrigin(m_commandOrigin);
   }
 
-  m_executor->SetPresentationFeedbackIdentity(presentationFeedbackId);
+  if (m_executor->HasNativeFeedbackOwner() &&
+      (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
+       m_executor->IsWaitingForPresentRelease()))
+  {
+    recordDecision(VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE);
+    return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  }
+
+  // An accepted acquire must keep the identity and owner that admitted it. A retry
+  // before any image was acquired may supply a fresh reservation (video keeps its permit ID).
+  if (m_executor->State() == VulkanWaylandPresentationStatus::COMPLETE &&
+      !m_executor->IsWaitingForPresentRelease())
+  {
+    m_executor->SetPresentationFeedbackIdentity(presentationFeedbackId);
+    m_executor->SetNativeFeedbackOwner(feedbackOwner);
+  }
+  else if (!m_executor->HasNativeFeedbackOwner() && !feedbackOwner.beginIssue)
+    m_executor->SetPresentationFeedbackIdentity(presentationFeedbackId);
 
   if (m_executor->State() == VulkanWaylandPresentationStatus::PENDING)
   {
@@ -790,7 +813,8 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
     return VulkanRuntimePqPresentationGraphStatus::PENDING;
   }
 
-  const auto result = m_executor->Execute(semaphoreIndex, timeoutNanoseconds);
+  const auto result = m_executor->Execute(semaphoreIndex, timeoutNanoseconds,
+                                          nativePresentOperation, beforeNativePresent);
   CaptureFirstCandidatePresentOperation();
   if (result == VulkanWaylandPresentationStatus::SUCCESS ||
       result == VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL)
@@ -846,8 +870,13 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   return VulkanRuntimePqPresentationGraphStatus::FAILED;
 }
 
-VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconcile() noexcept
+VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconcile(
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   if (!m_executor)
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
   if (ReleaseInertExecutor())
@@ -862,7 +891,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
     return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
   if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
   {
-    const auto status = m_executor->Reconcile();
+    const auto status = m_executor->Reconcile(beforeNativePresent, nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
         status == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED)
       return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
@@ -876,7 +905,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
   }
   if (m_executor->IsWaitingForPresentRelease())
   {
-    const auto status = m_executor->Reconcile();
+    const auto status = m_executor->Reconcile(beforeNativePresent, nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING)
       return VulkanRuntimePqPresentationGraphStatus::PENDING;
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_READY)
@@ -885,7 +914,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
   }
   if (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
   {
-    const auto status = m_executor->Reconcile();
+    const auto status = m_executor->Reconcile(beforeNativePresent, nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED)
     {
       m_executor.reset();
@@ -911,7 +940,7 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
       m_executor->State() != VulkanWaylandPresentationStatus::CONTAINED)
     return VulkanRuntimePqPresentationGraphStatus::FAILED;
 
-  const auto status = m_executor->Reconcile();
+  const auto status = m_executor->Reconcile(beforeNativePresent, nativePresentOperation);
   if (status == VulkanWaylandPresentationStatus::PENDING ||
       status == VulkanWaylandPresentationStatus::CONTAINED)
     return VulkanRuntimePqPresentationGraphStatus::PENDING;
@@ -1031,6 +1060,12 @@ VulkanRuntimePqPresentationGraph::CancelPendingAcquire() noexcept
   m_firstCandidateVideoOutputPromoted = false;
   m_firstCandidateVideoCancellationStarted = false;
   return VulkanRuntimePqPresentationGraphStatus::CANCELLED;
+}
+
+void VulkanRuntimePqPresentationGraph::ProgressAcceptedAcquireCancellation() noexcept
+{
+  if (m_executor && m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
+    static_cast<void>(CancelPendingAcquire());
 }
 
 bool VulkanRuntimePqPresentationGraph::IsPending() const noexcept

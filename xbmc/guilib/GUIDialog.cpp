@@ -110,6 +110,14 @@ void CGUIDialog::OnDeinitWindow(int nextWindowID)
   CGUIWindow::OnDeinitWindow(nextWindowID);
 }
 
+bool CGUIDialog::NeedsDialogProcessing() const
+{
+  // A closed dialog still owes one pass to invalidate its previous render
+  // region. Visibility conditions and auto-close timers also require polling.
+  return m_active || IsDialogRunning() || m_wasRunning || m_closing || m_autoClosing ||
+         static_cast<bool>(m_visibleCondition);
+}
+
 void CGUIDialog::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
 {
   UpdateVisibility();
@@ -130,8 +138,12 @@ void CGUIDialog::UpdateVisibility()
   {
     if (m_visibleCondition->Get(INFO::DEFAULT_CONTEXT))
       Open();
-    else
+    else if (m_active)
       Close();
+    // DoProcess runs on the GUI owner under the graphics context lock.
+    // Close_Internal is a no-op for an inactive dialog; avoid dispatching
+    // that transaction every time a closed dialog's condition is false.
+    // DoProcess still handles its final dirty region and auto-close state.
   }
 
   if (m_autoClosing)

@@ -9,6 +9,7 @@ set(SOURCES TestGUIControlFactory.cpp
             TestGUIListItemLayout.cpp
             TestGUITextLayout.cpp
             TestGUIWindowOnAction.cpp
+            TestFullscreenGuiMaintenance.cpp
             TestGUITextureDrawItem.cpp
             TestGUITextureVulkan.cpp
             TestGUIFontTTFVulkan.cpp

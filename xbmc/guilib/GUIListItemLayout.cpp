@@ -16,7 +16,37 @@
 #include "ServiceBroker.h"
 #include "utils/XBMCTinyXML.h"
 
+#include <atomic>
+
 using namespace KODI::GUILIB;
+
+namespace
+{
+// Conservative invalidation across all group and template topology changes.
+// This is not a lifetime or locking mechanism: GUI ownership remains unchanged.
+std::atomic<uint64_t> g_retentionTemplateRevision{1};
+}
+
+void CGUIListItemLayout::InvalidateRetentionTemplateCache()
+{
+  g_retentionTemplateRevision.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool CGUIListItemLayout::CanRetainGuiOnlyControl() const
+{
+  const auto revision = g_retentionTemplateRevision.load(std::memory_order_relaxed);
+  if (m_retentionTemplateRevision == revision)
+    return m_retentionTemplateEligible;
+
+  const bool eligible = m_group.CanRetainGuiOnlyControl(true);
+  // Unrelated topology changes may invalidate this check conservatively.
+  if (g_retentionTemplateRevision.load(std::memory_order_relaxed) == revision)
+  {
+    m_retentionTemplateEligible = eligible;
+    m_retentionTemplateRevision = revision;
+  }
+  return eligible;
+}
 
 CGUIListItemLayout::CGUIListItemLayout()
 : m_group(0, 0, 0, 0, 0, 0)

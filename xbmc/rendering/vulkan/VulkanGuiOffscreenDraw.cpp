@@ -44,7 +44,7 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
 {
   transaction = {};
   if (!m_target || !m_pipelines || !m_commandPool || !m_completion || !m_target->Image() ||
-      !lease.IsValid())
+      !lease.IsValid() || !request.batchVertices.empty())
     return VulkanGuiOffscreenDrawStatus::INVALID_DRAWER;
   if (m_state != VulkanGuiOffscreenDrawState::READY ||
       m_target->State() != VulkanOffscreenTargetState::READY ||
@@ -84,7 +84,8 @@ VulkanGuiOffscreenDrawStatus VulkanGuiOffscreenDraw::Draw(
   }
 
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_identity, m_commandOrigin) !=
+  if (m_commandPool->Begin(recording, m_identity, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::GUI_OFFSCREEN_DRAW) !=
       VulkanCommandBeginStatus::SUCCESS)
     return VulkanGuiOffscreenDrawStatus::COMMAND_BEGIN_FAILED;
   const auto initialLayout = m_target->Image()->Layout();

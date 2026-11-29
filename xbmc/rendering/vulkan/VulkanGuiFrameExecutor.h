@@ -58,6 +58,8 @@ struct VulkanGuiFrameTransaction
   uint64_t navigationEventWatermark{};
   uint64_t watermarkInputIdentity{};
   uint64_t watermarkApplicationIteration{};
+  bool guiOnlyClearPolicy{};
+  std::optional<VulkanGuiSubtitleContentStamp> subtitleContent{};
   [[nodiscard]] bool IsValid() const noexcept
   {
     return recording.IsValid() && executionContext.IsValid() && targetGeneration != 0 && sequence != 0;
@@ -96,8 +98,12 @@ public:
   //! Begins the one zero-draw frame that establishes defined initial target contents.
   //! Ordinary empty-frame suppression remains unchanged for all other frames.
   [[nodiscard]] VulkanGuiFrameStatus BeginInitialMaterializationFrame() noexcept;
-  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb) noexcept;
+  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb, bool guiOnlyClearPolicy = false) noexcept;
   [[nodiscard]] bool HasRecordedClear() const noexcept { return m_clearRecorded; }
+  //! Called by the overlay owner only after complete subtitle materialization
+  //! (including the empty set) into this explicitly cleared recording.
+  //! This is recorded provenance, never completion or presentation authority.
+  [[nodiscard]] bool RecordSubtitleContent(VulkanGuiSubtitleContentStamp stamp) noexcept;
   [[nodiscard]] bool LoadedExistingContent() const noexcept { return m_loadExisting; }
   [[nodiscard]] uint64_t FrameGeneration() const noexcept { return m_frameGeneration; }
   [[nodiscard]] VkExtent2D TargetExtent() const noexcept
@@ -180,6 +186,9 @@ private:
   bool m_abortEmptyFrame{};
   bool m_allowEmptyFrame{};
   bool m_clearRecorded{};
+  bool m_guiOnlyClearPolicy{};
+  bool m_subtitleContentAttempted{};
+  std::optional<VulkanGuiSubtitleContentStamp> m_subtitleContent;
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;
   VkImageLayout m_initialLayout{VK_IMAGE_LAYOUT_UNDEFINED};

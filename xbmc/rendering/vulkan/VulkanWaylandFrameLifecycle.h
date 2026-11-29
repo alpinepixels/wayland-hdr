@@ -104,6 +104,12 @@ public:
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandAcquiredImage& acquired) noexcept;
 
+  //! Owner-only nonblocking progression of already accepted WSI operations.
+  //! Settle a reacquired image's preceding release only after both exact fences prove
+  //! readiness. A queued present retains its ownership until reacquisition or terminal drain.
+  //! Never acquire another image or grant a native presentation permit here.
+  void ProgressAcceptedWsi(VulkanWaylandSwapchain& swapchain) noexcept;
+
   [[nodiscard]] bool CanDestroyForDestructiveActivation(
       VulkanWaylandSwapchain& swapchain) noexcept;
   //! Consume only exact present-fence release evidence during an owner-controlled drain.
@@ -129,10 +135,16 @@ public:
   [[nodiscard]] const VulkanWaylandFrameRecord* Record(uint32_t index) const noexcept;
 
 private:
+  [[nodiscard]] bool MatchesSwapchain(const VulkanWaylandSwapchain& swapchain) const noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus ResumeAcquiredImage(
+      VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandFrameRecord* Find(uint32_t index) noexcept;
   [[nodiscard]] const VulkanWaylandFrameRecord* Find(uint32_t index) const noexcept;
   std::vector<VulkanWaylandFrameRecord> m_records;
   uint64_t m_generation{};
+  VkSwapchainKHR m_swapchainIdentity{};
+  uint64_t m_surfaceGeneration{};
+  GraphicsExecutionContextIdentity m_executionContext;
 };
 
 } // namespace KODI::RENDERING::VULKAN

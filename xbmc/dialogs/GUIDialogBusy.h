@@ -45,6 +45,8 @@ private:
 
   void Open_Internal(bool bProcessRenderLoop, const std::string& param = "") override;
   bool OnBack(int actionID) override;
+  // Preserve custom processing and cleanup outside the base dialog contract.
+  bool NeedsDialogProcessing() const override { return true; }
   void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
   void Render() override;
 

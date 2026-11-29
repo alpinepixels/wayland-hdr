@@ -7,6 +7,7 @@
  */
 
 #include "Application.h"
+#include "utils/RenderEligibilityDiagnostics.h"
 
 #include "Autorun.h"
 #include "CompileInfo.h"
@@ -46,6 +47,7 @@
 #include "application/ApplicationPowerHandling.h"
 #include "application/ApplicationPresentationPolicy.h"
 #include "application/ApplicationProcessTrace.h"
+#include "application/ApplicationRenderWaitPolicy.h"
 #include "application/ApplicationRendererSelection.h"
 #include "application/ApplicationSkinHandling.h"
 #include "application/ApplicationStackHelper.h"
@@ -1589,30 +1591,15 @@ constexpr float IDLE_FEEDBACK_BOUND_MS = 1.0f;
 constexpr float IDLE_OUTPUT_POLL_MS = 0.25f;
 } // namespace
 
-CApplication::RenderPassOpportunity CApplication::ClassifyRenderPass(RenderIterationResult result)
-{
-  RenderPassOpportunity pass;
-  pass.frameCallbackPending = result == RenderIterationResult::FRAME_CALLBACK_PENDING;
-  pass.idleAwaitingAdmission = result == RenderIterationResult::AWAITING_RENDER_ADMISSION;
-  // A refused begin waits for the same GPU progress as an output wait.
-  pass.idleAwaitingOutput =
-      result == RenderIterationResult::AWAITING_OUTPUT || pass.idleAwaitingAdmission;
-  pass.idleAwaitingRelease = result == RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
-  pass.idlePresentPass = pass.idleAwaitingOutput || pass.idleAwaitingRelease ||
-                         result == RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
-  if (pass.frameCallbackPending)
-  {
-    if (const auto* const winSystem = CServiceBroker::GetWinSystem())
-      pass.pendingFrameCallbackIdentity = winSystem->PendingFrameCallbackDiagnosticIdentity();
-  }
-  return pass;
-}
-
 void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
                                             uint64_t appIteration,
                                             uint64_t wakeGeneration,
-                                            RenderPassIdleCounters& counters,
-                                            KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs)
+                                            RenderPassIdleCounters* counters,
+                                            KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
+                                            const std::optional<KODI::GUILIB::GUIProcessingObservation>&
+                                                ownerObservation,
+                                            std::optional<std::chrono::steady_clock::time_point>
+                                                ownerMaintenanceDeadline)
 {
   CApplicationMessageHandling* const appWakePort = m_pMsgHandling.get();
   const bool frameCallbackPending = pass.frameCallbackPending;
@@ -1620,14 +1607,38 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
   const bool idleAwaitingOutput = pass.idleAwaitingOutput;
   const bool idleAwaitingAdmission = pass.idleAwaitingAdmission;
   const bool idleAwaitingRelease = pass.idleAwaitingRelease;
+  const bool idleAwaitingVideoAdmission = pass.idleAwaitingVideoAdmission;
   const uint64_t pendingFrameCallbackIdentity = pass.pendingFrameCallbackIdentity;
+  // Only current-pass observations may constrain waiting. A completed pass with no wait
+  // does not inherit a preceding presentation deadline.
+  const auto deadlines = (frameCallbackPending || idlePresentPass)
+                             ? CServiceBroker::GetWinSystem()->GetOwnerPresentationDeadlines()
+                             : OwnerPresentationDeadlines{};
+  const auto maintenanceDeadline = GetApplicationMaintenanceDeadline();
+  const auto displayAdaptationPollDeadline =
+      CServiceBroker::GetWinSystem()->RequiresDisplayAdaptationPoll()
+          ? std::optional{std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(10)}
+          : std::nullopt;
+  const auto boundDeadline =
+      [this, &deadlines, maintenanceDeadline, displayAdaptationPollDeadline](auto deadline)
+  {
+    auto bounded = KODI::APPLICATION::BoundOwnerWaitDeadline(
+        deadline, deadlines.videoSelection, deadlines.presentationRelease, maintenanceDeadline,
+        m_fullscreenGuiProcessDeadline);
+    if (displayAdaptationPollDeadline)
+      bounded = std::min(bounded, *displayAdaptationPollDeadline);
+    return bounded;
+  };
   // Presentation feedback wakes the port once per refresh, so while nothing else can change, a
   // feedback wait needs no shorter bound than one refresh: it only limits the cost of a lost
   // wake. The GUI is the exception. Its animations advance in FrameMove() and its next frame
   // is drawn by the passes that run while feedback is pending; a refresh-long wait would start
   // that work only when the feedback arrives, too late for the next vblank. So the long bound
   // applies only after the GUI has drawn nothing for GUI_ACTIVE_HOLD, which also spans GUI
-  // that redraws intermittently. Input and messages wake the port either way.
+  // that redraws intermittently. A pass that qualified native GUI retention can instead
+  // use the known selection step as a deadline for feedback waiting only.
+  // Input and messages wake the port either way.
   constexpr auto GUI_ACTIVE_HOLD = std::chrono::milliseconds(250);
   constexpr float IDLE_FEEDBACK_MAXIMUM_BOUND_MS = 50.0f;
   const bool guiActive =
@@ -1648,6 +1659,17 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       !guiActive && displayRefreshHz > 0.0f
           ? std::min(1000.0f / displayRefreshHz, IDLE_FEEDBACK_MAXIMUM_BOUND_MS)
           : IDLE_FEEDBACK_BOUND_MS;
+  // All waits remain bounded by the next maintenance traversal. Only a
+  // revalidated owner-pass deadline below can qualify presentation waiting
+  // in the absence of a fresh GUI observation.
+  const auto remainingGuiMaintenanceNs = [this]() -> std::optional<uint64_t>
+  {
+    if (!m_fullscreenGuiProcessDeadline)
+      return std::nullopt;
+    const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        *m_fullscreenGuiProcessDeadline - std::chrono::steady_clock::now()).count();
+    return static_cast<uint64_t>(std::max<int64_t>(0, remaining));
+  };
   bool idleOutputProgressWaited = false;
   if (idleAwaitingOutput && !m_bStop)
   {
@@ -1667,112 +1689,593 @@ void CApplication::WaitForRenderOpportunity(const RenderPassOpportunity& pass,
       {
         outputBoundNs = std::clamp(*step + SELECTION_STEP_GUARD_NS,
                                    IDLE_OUTPUT_PROGRESS_BOUND_NS, IDLE_OUTPUT_MAXIMUM_BOUND_NS);
-        ++counters.idleOutputWaitsToSelectionStep;
+        if (counters)
+          ++counters->idleOutputWaitsToSelectionStep;
       }
     }
-    const auto outputWaitStart = std::chrono::steady_clock::now();
-    const auto progress = admittingScriptThreads(
-        [outputBoundNs]
-        { return CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(outputBoundNs); });
-    if (progress != IdlePresentProgressWait::UNAVAILABLE)
+    if (const auto remaining = remainingGuiMaintenanceNs())
     {
-      idleOutputProgressWaited = true;
-      ++counters.idleOutputWaits;
-      if (idleAwaitingAdmission)
-        ++counters.idleAdmissionWaits;
-      if (progress == IdlePresentProgressWait::PROGRESSED)
-        ++counters.idleOutputWaitsProgressed;
-      if (outputWaitNs)
-        outputWaitNs->Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now() - outputWaitStart)
-                              .count());
+      if (*remaining == 0)
+        return;
+      outputBoundNs = std::min(outputBoundNs, *remaining);
+    }
+    // Keep this initial integration within the historical short output wait budget, even
+    // when the existing idle policy allowed a longer wait. No new per-pass latency budget.
+    auto* const winSystem = CServiceBroker::GetWinSystem();
+    const auto continuationStart = std::chrono::steady_clock::now();
+    auto continuationDeadline = continuationStart;
+    if (appWakePort && ownerMaintenanceDeadline && !ownerObservation &&
+        !idleAwaitingAdmission && !frameCallbackPending)
+    {
+      if (const auto selection = winSystem->NextSelectionStepDelayNs())
+      {
+        continuationDeadline += std::chrono::nanoseconds(
+            std::min({outputBoundNs, IDLE_OUTPUT_PROGRESS_BOUND_NS, *selection}));
+        continuationDeadline = boundDeadline(continuationDeadline);
+      }
+    }
+    const auto continuationWorkGeneration = [&]()
+    {
+      constexpr auto otherWork =
+          ~CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::GPU_COMPLETION);
+      return std::max(wakeGeneration, appWakePort->WorkAvailable().SnapshotFor(otherWork));
+    };
+    const auto remainingContinuation = [&]() -> uint64_t
+    {
+      if (!appWakePort || m_bStop || appWakePort->WorkAvailable().IsClosed() ||
+          !ownerMaintenanceDeadline || ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
+          m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
+          !GetComponent<CApplicationPowerHandling>()->GetRenderGUI() ||
+          KODI::APPLICATION::RemainingOwnerContinuationNs(
+              std::chrono::steady_clock::now(), continuationDeadline, ownerMaintenanceDeadline,
+              true, wakeGeneration, continuationWorkGeneration()) == 0)
+        return 0;
+
+      const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+      const auto appPlayer = GetComponent<CApplicationPlayer>();
+      auto* const eventServer = CEventServer::GetInstance();
+      if (windowManager.HasUnrenderedGuiChanges() || windowManager.HasPendingGuiPublication() ||
+          (eventServer && eventServer->Running() && eventServer->HasPendingInput()) ||
+          !CanMaintainFullscreenGuiProcessing(*appPlayer))
+        return 0;
+
+      return KODI::APPLICATION::RemainingOwnerContinuationNs(
+          std::chrono::steady_clock::now(), continuationDeadline, ownerMaintenanceDeadline,
+          ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline,
+          wakeGeneration, continuationWorkGeneration());
+    };
+    const bool traceOutputWait = KODI::UTILS::FlightRecorderIsEnabled();
+    const auto waitForOutput = [&](uint64_t boundNs, IdlePresentProgressObservation* observation,
+                                   bool continuation)
+    {
+      const uint64_t outputWaitSpanIdentity =
+          traceOutputWait ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+      const uint64_t outputWaitFlags = static_cast<uint64_t>(idleAwaitingOutput) |
+                                       (static_cast<uint64_t>(idleAwaitingAdmission) << 1) |
+                                       (static_cast<uint64_t>(idleAwaitingVideoAdmission) << 2) |
+                                       (static_cast<uint64_t>(idleAwaitingRelease) << 3) |
+                                       (static_cast<uint64_t>(frameCallbackPending) << 4) |
+                                       (static_cast<uint64_t>(continuation) << 5);
+      const auto now = std::chrono::steady_clock::now();
+      boundNs = KODI::APPLICATION::RemainingOwnerDeadlineNs(
+          boundDeadline(now + std::chrono::nanoseconds(boundNs)), now);
+      if (boundNs == 0)
+        return IdlePresentProgressWait::UNAVAILABLE;
+      if (traceOutputWait)
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_BEGIN,
+            0, static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OUTPUT_WAIT),
+            {outputWaitSpanIdentity, appIteration, boundNs, outputWaitFlags,
+             pendingFrameCallbackIdentity});
+      const auto outputWaitStart = traceOutputWait || outputWaitNs
+                                       ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
+      const auto progress = admittingScriptThreads(
+          [boundNs, observation, wakeGeneration]
+          {
+            return CServiceBroker::GetWinSystem()->WaitForIdlePresentProgress(
+                boundNs, observation, wakeGeneration);
+          });
+      if (traceOutputWait)
+      {
+        const uint64_t outputWaitActualNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - outputWaitStart)
+                .count());
+        const uint64_t packedQueue = (observation->queueFamily << 32) |
+                                     (observation->queueIndex & 0xffffffffULL);
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_END,
+            static_cast<uint16_t>(progress),
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OUTPUT_WAIT),
+            {outputWaitSpanIdentity, appIteration, boundNs, outputWaitActualNs,
+             observation->backendWaitDurationNs, observation->runtimeOwner,
+             observation->runtimeGeneration,
+             observation->executionContextGeneration, packedQueue,
+             observation->completionCounterObserved
+                 ? observation->completionCounterAtEntry
+                 : 0,
+             observation->awaitedCompletionCounter,
+             static_cast<uint64_t>(observation->waitIssued)});
+      }
+      if (progress != IdlePresentProgressWait::UNAVAILABLE)
+      {
+        idleOutputProgressWaited = true;
+        if (counters)
+        {
+          ++counters->idleOutputWaits;
+          if (idleAwaitingAdmission)
+            ++counters->idleAdmissionWaits;
+          if (progress == IdlePresentProgressWait::PROGRESSED)
+            ++counters->idleOutputWaitsProgressed;
+        }
+        if (outputWaitNs)
+          outputWaitNs->Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - outputWaitStart)
+                                .count());
+      }
+      return progress;
+    };
+    IdlePresentProgressObservation firstObservation;
+    const auto progress = waitForOutput(
+        outputBoundNs, traceOutputWait || continuationDeadline > continuationStart
+                           ? &firstObservation : nullptr, false);
+    // WaitForIdlePresentProgress opens the script-thread door. Reconciliation must run only
+    // after the original guards have been reacquired and current application work rechecked.
+    if (progress == IdlePresentProgressWait::PROGRESSED && firstObservation.exactCompletion)
+    {
+      using Outcome = KODI::UTILS::FlightOwnerContinuationOutcome;
+      const auto traceContinuation = [&](Outcome outcome)
+      {
+        if (traceOutputWait)
+          KODI::UTILS::RecordFlightEvent(
+              KODI::UTILS::FlightComponent::GUI_APPLICATION,
+              KODI::UTILS::FlightEvent::STATE, static_cast<uint16_t>(outcome),
+              static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_OWNER_CONTINUATION),
+              {appIteration, firstObservation.runtimeOwner, firstObservation.runtimeGeneration,
+               firstObservation.awaitedCompletionCounter});
+      };
+      if (continuationDeadline == continuationStart)
+        traceContinuation(Outcome::NO_INITIAL_BUDGET);
+      else if (remainingContinuation() == 0)
+        traceContinuation(Outcome::CURRENT_AUTHORITY_DENIED);
+      else if (winSystem->ContinueIdlePresentProgress(firstObservation))
+      {
+        if (const auto remaining = remainingContinuation(); remaining != 0)
+        {
+          IdlePresentProgressObservation downstreamObservation;
+          static_cast<void>(waitForOutput(remaining, traceOutputWait ? &downstreamObservation : nullptr,
+                                          true));
+          traceContinuation(Outcome::DOWNSTREAM_WAIT_RETURNED);
+        }
+        else
+          traceContinuation(Outcome::DOWNSTREAM_WAIT_DENIED);
+      }
     }
   }
 
   if ((frameCallbackPending || (idlePresentPass && !idleOutputProgressWaited)) && !m_bStop &&
       appWakePort)
   {
-    // The only timed wake is the existing ProcessSlow maintenance deadline
-    // (which runs after 500 ms). Input, application messages, callback
-    // completion, and callback invalidation wake this wait immediately.
-    constexpr float PROCESS_SLOW_DEADLINE_MS = 501.0f;
+    // Application maintenance has its own absolute deadline. Input, messages,
+    // callback completion and invalidation can wake this wait earlier.
+    // Keep a bounded compatibility wait if the maintenance timer is not yet armed
+    // (for example during a nested startup loop).
     // Presentation feedback wakes this wait, so its bound only limits the cost of a missing
     // wake. An output wait reaches here only when the backend cannot wait on its GPU progress;
     // it is then a poll, kept short because every interval is latency added to the next
     // submission.
-    const float deadlineMs =
-        std::max(0.0f, PROCESS_SLOW_DEADLINE_MS - m_slowTimer.GetElapsedMilliseconds());
+    const float deadlineMs = maintenanceDeadline
+        ? static_cast<float>(KODI::APPLICATION::RemainingOwnerDeadlineNs(
+              maintenanceDeadline, std::chrono::steady_clock::now())) / 1'000'000.0f
+        : 501.0f;
     // A held output is released at a known time and nothing wakes the port for it, so the wait
     // ends exactly then.
     const float releaseMs =
         idleAwaitingRelease
-            ? static_cast<float>(CServiceBroker::GetWinSystem()->IdlePresentReleaseDelayNs()) /
-                  1'000'000.0f
+            ? static_cast<float>(KODI::APPLICATION::RemainingOwnerDeadlineNs(
+                  deadlines.presentationRelease, std::chrono::steady_clock::now())) / 1'000'000.0f
             : 0.0f;
-    float remainingMs =
-        frameCallbackPending
-            ? deadlineMs
-            : std::min(deadlineMs, idleAwaitingOutput    ? IDLE_OUTPUT_POLL_MS
-                                   : idleAwaitingRelease ? releaseMs
-                                                         : idleFeedbackBoundMs);
-    if (CServiceBroker::GetWinSystem()->RequiresDisplayAdaptationPoll())
-      remainingMs = std::min(remainingMs, 10.0f);
-    const uint64_t waitStartNs =
-        KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
-    if (waitStartNs != 0)
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_BEGIN, 0,
-          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::OWNER_WAIT_BOUNDARY),
-          {appIteration, wakeGeneration, static_cast<uint64_t>(remainingMs * 1'000'000.0f),
-           waitStartNs, static_cast<uint64_t>(frameCallbackPending),
-           static_cast<uint64_t>(m_bStop), 1,
-           appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
-           pendingFrameCallbackIdentity});
-    const auto wakeResult = admittingScriptThreads(
-        [&]
-        {
-          return appWakePort->WorkAvailable().WaitForChangeForDetailed(
-              wakeGeneration, std::chrono::duration<float, std::milli>{remainingMs});
-        });
-    const bool workNotified = wakeResult.notified;
-    if (idlePresentPass)
+    // Carry the current retained-GUI witness through either feedback or exact
+    // selection waiting. If the longer selection wait is not qualified, the
+    // established retained-GUI refresh/step bound still applies.
+    const float feedbackBoundMs =
+        pass.retainedGuiWait
+            ? KODI::APPLICATION::RetainedGuiFeedbackWaitBoundMs(
+                  idleFeedbackBoundMs, displayRefreshHz, IDLE_FEEDBACK_MAXIMUM_BOUND_MS,
+                  CServiceBroker::GetWinSystem()->NextSelectionStepDelayNs())
+            : idleFeedbackBoundMs;
+    // Input and messages interrupt the same generation-based work signal. Keep a bounded
+    // maintenance poll for skin timers and input sources that do not signal the port.
+    // Only a clean, processed, non-playing qualified window may relax the refresh-bound wait.
+    const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+    const bool cleanWindow = pass.settledGui &&
+        m_lastProcessedActiveWindow == windowManager.GetActiveWindow() &&
+        !GetComponent<CApplicationPlayer>()->IsPlaying() &&
+        windowManager.CanRetainGuiOnlyWindow();
+    const float historicalGuiBoundMs = KODI::APPLICATION::SettledGuiWaitBoundMs(
+        idleFeedbackBoundMs, cleanWindow, guiActive, displayRefreshHz);
+    float settledGuiBoundMs = historicalGuiBoundMs;
+    if (ownerObservation && cleanWindow && !guiActive &&
+        !frameCallbackPending && !idleAwaitingOutput && !idleAwaitingRelease &&
+        !idleAwaitingVideoAdmission && !idleAwaitingAdmission)
     {
-      if (idleAwaitingOutput)
-        ++counters.idleOutputPollFallbacks;
-      else if (idleAwaitingRelease)
-        ++counters.idleReleaseWaits;
-      else
+      const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+      const auto appPower = GetComponent<CApplicationPowerHandling>();
+      const bool eligible = skin && skin->ID() == "skin.estuary" &&
+                            !appPower->IsInScreenSaver() && !appPower->IsDPMSActive() &&
+                            !m_deferredStartupVideoPlayback;
+      if (eligible)
       {
-        ++counters.idleFeedbackWaits;
-        if (workNotified)
-          ++counters.idleFeedbackWaitsNotified;
-        if (!guiActive)
-          ++counters.idleFeedbackWaitsGuiIdle;
+        auto* const eventServer = CEventServer::GetInstance();
+        // The owner already services this singleton in InputManager::Process().
+        const bool pendingWork = CGUIDialogKaiToast::HasPendingNotifications() ||
+                                 m_pInertialScrollingHandler->IsScrolling() ||
+                                 m_WaitingExternalCalls != 0 ||
+                                 (eventServer && eventServer->Running() &&
+                                  eventServer->HasPendingInput());
+        settledGuiBoundMs = KODI::APPLICATION::SettledGuiDeadlineWaitBoundMs(
+            historicalGuiBoundMs, true, pendingWork, ownerObservation,
+            std::chrono::steady_clock::now());
+        if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
+          settledGuiBoundMs = std::min(
+              settledGuiBoundMs, static_cast<float>(m_guiRefreshTimer.GetTimeLeft().count()));
       }
     }
-    if (waitStartNs != 0)
+    float videoSelectionBoundMs = feedbackBoundMs;
+    float postPresentationCallbackBoundMs = 0.0f;
+    if (pass.idleAwaitingVideoSelection || pass.postPresentationCallback)
     {
-      const uint64_t waitEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
-      const auto returnedGeneration = wakeResult.generationAtReturn;
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_END,
-          static_cast<uint16_t>(workNotified),
-          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::OWNER_WAIT_BOUNDARY),
-          {appIteration, wakeGeneration, returnedGeneration, waitStartNs, waitEndNs,
-           static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop),
-           static_cast<uint64_t>(remainingMs * 1'000'000.0f),
-           appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
-           static_cast<uint64_t>(wakeResult.closedAtReturn), pendingFrameCallbackIdentity});
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::GUI_APPLICATION,
-          workNotified ? KODI::UTILS::FlightEvent::TRANSFER : KODI::UTILS::FlightEvent::DEFER,
-          static_cast<uint16_t>(workNotified),
-          static_cast<uint16_t>(
-              KODI::UTILS::FlightGuiPathReason::APPLICATION_WAIT_FOR_RENDER_PERMIT),
-          {appIteration, wakeGeneration, returnedGeneration,
-           static_cast<uint64_t>(remainingMs * 1'000'000.0f), waitEndNs - waitStartNs,
-           static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop), 0, 0, 0, 0, 0});
+      const auto appPlayer = GetComponent<CApplicationPlayer>();
+      const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+      auto* const eventServer = CEventServer::GetInstance();
+      const bool processInfoActive =
+          windowManager.IsWindowActive(WINDOW_DIALOG_PLAYER_PROCESS_INFO, false);
+      const bool visibleModal = windowManager.HasVisibleModalDialog();
+      const bool osdActive = windowManager.IsWindowActive(WINDOW_DIALOG_VIDEO_OSD, false);
+      // Establish the cheap dialog context first. Current lifecycle and control
+      // authority are qualified once below, only for an otherwise eligible wait.
+      const bool processInfoContext = processInfoActive && !osdActive &&
+          CGUIWindowManager::IsRetainedVideoOsdEnabled() && !windowManager.IsNested() &&
+          (!visibleModal ||
+           windowManager.GetTopmostModalDialog() == WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+      const bool guiContextEligible = KODI::APPLICATION::EarlyVideoSelectionGuiEligible(
+          guiActive, visibleModal, processInfoActive, processInfoContext);
+      const bool baseEligible = (ownerObservation || ownerMaintenanceDeadline) &&
+          skin && skin->ID() == "skin.estuary" &&
+          m_lastProcessedActiveWindow == WINDOW_FULLSCREEN_VIDEO &&
+          windowManager.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
+          !windowManager.HasUnrenderedGuiChanges() && !osdActive &&
+          appPlayer->IsPlayingVideo() && !appPlayer->IsPausedPlayback() && !appPlayer->IsInMenu() &&
+          !m_pInertialScrollingHandler->IsScrolling() &&
+          !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0 &&
+          !(eventServer && eventServer->Running() && eventServer->HasPendingInput());
+      // A stale processing witness must not be reused on the next owner pass.
+      // Do not discard a different witness established by intervening work.
+      const auto discardDeferredWitness = [this, &ownerMaintenanceDeadline]()
+      {
+        if (ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline)
+          m_fullscreenGuiProcessDeadline.reset();
+      };
+      // Reject invalid deferred witnesses before inspecting player publication state.
+      if (ownerMaintenanceDeadline &&
+          (!baseEligible || ownerObservation ||
+           ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
+           m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
+           !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+               ownerMaintenanceDeadline, std::chrono::steady_clock::now(), true,
+               m_fullscreenGuiWorkGeneration, appWakePort->WorkAvailable().SnapshotGuiWork()) ||
+           !GetComponent<CApplicationPowerHandling>()->GetRenderGUI()))
+      {
+        discardDeferredWitness();
+        return;
+      }
+
+      // Processing authority alone does not certify presentation waiting.
+      // Observe exact subtitle publication after rendering, never carry it
+      // across a render or wait boundary.
+      const bool subtitleVisible = baseEligible && appPlayer->GetSubtitleVisible();
+      const bool needsProcessingQualification = ownerMaintenanceDeadline || subtitleVisible;
+      // A current processing qualification requiring Process Info also proves
+      // its stable dialog lifecycle. Do not walk the same dialogs twice.
+      const bool processingEligible = baseEligible &&
+          (ownerMaintenanceDeadline || guiContextEligible) &&
+          (needsProcessingQualification
+               ? CanMaintainFullscreenGuiProcessing(*appPlayer, processInfoActive)
+               : (!processInfoActive || windowManager.HasStableVideoOsd()));
+      // Publication demand can deny an extension without invalidating the
+      // independently qualified control traversal.
+      const bool eligible = processingEligible && guiContextEligible &&
+          !windowManager.HasPendingGuiPublication() &&
+          (!subtitleVisible || appPlayer->CanSkipPlayerGuiPassForRetainedVideo());
+      const auto now = std::chrono::steady_clock::now();
+      // Revalidate after the current publication observation. A rejected
+      // extension (e.g. recent GUI rendering) is not new control work.
+      using KODI::APPLICATION::DeferredGuiWaitAction;
+      auto deferredWait = DeferredGuiWaitAction::EXTENDED;
+      if (ownerMaintenanceDeadline)
+      {
+        deferredWait = KODI::APPLICATION::ClassifyDeferredGuiWait(
+            ownerMaintenanceDeadline, now,
+            processingEligible && ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline &&
+                m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
+                GetComponent<CApplicationPowerHandling>()->GetRenderGUI(),
+            eligible, m_fullscreenGuiWorkGeneration,
+            appWakePort->WorkAvailable().SnapshotGuiWork());
+        if (deferredWait == DeferredGuiWaitAction::REPROCESS)
+        {
+          discardDeferredWitness();
+          return;
+        }
+      }
+
+      if (pass.postPresentationCallback)
+      {
+        // The backend certified an actual committed callback. The owner must
+        // still certify current GUI wait eligibility and ordinary playback.
+        postPresentationCallbackBoundMs = KODI::APPLICATION::PostPresentationCallbackWaitBoundMs(
+            displayRefreshHz, eligible && appPlayer->GetPlaySpeed() == 1.0f &&
+                                  pendingFrameCallbackIdentity != 0,
+            ownerObservation, std::chrono::steady_clock::now(), ownerMaintenanceDeadline);
+        if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
+          postPresentationCallbackBoundMs = std::min(
+              postPresentationCallbackBoundMs,
+              static_cast<float>(m_guiRefreshTimer.GetTimeLeft().count()));
+        if (postPresentationCallbackBoundMs <= 0.0f)
+          return;
+      }
+      else
+      {
+        // The backend certified a selection delay. If only the extension was
+        // denied, use the historical short, interruptible wait instead of
+        // repeatedly running the owner with the same deferred traversal.
+        const float selectionPollBoundMs = deferredWait == DeferredGuiWaitAction::CONSERVATIVE
+                                               ? std::min(feedbackBoundMs, IDLE_FEEDBACK_BOUND_MS)
+                                               : feedbackBoundMs;
+        const auto now = std::chrono::steady_clock::now();
+        videoSelectionBoundMs = KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs(
+            selectionPollBoundMs,
+            KODI::APPLICATION::RemainingOwnerDeadlineNs(deadlines.videoSelection, now),
+            eligible, ownerObservation, now, ownerMaintenanceDeadline);
+      }
     }
+    float remainingMs =
+        frameCallbackPending
+            ? (pass.postPresentationCallback ? std::min(deadlineMs, postPresentationCallbackBoundMs)
+                                             : deadlineMs)
+            : std::min(deadlineMs, idleAwaitingOutput    ? IDLE_OUTPUT_POLL_MS
+                                   : idleAwaitingRelease ? releaseMs
+                                   : idleAwaitingVideoAdmission
+                                       ? std::min(idleFeedbackBoundMs,
+                                                  IDLE_OUTPUT_PROGRESS_BOUND_NS /
+                                                      1'000'000.0f)
+                                       : pass.settledGui ? settledGuiBoundMs
+                                       : pass.idleAwaitingVideoSelection ? videoSelectionBoundMs
+                                                                        : feedbackBoundMs);
+    if (const auto remaining = remainingGuiMaintenanceNs())
+    {
+      if (*remaining == 0)
+        return;
+      remainingMs = std::min(remainingMs, static_cast<float>(*remaining) / 1'000'000.0f);
+    }
+    // A completed output held for its release can ignore an ordinary queue-tail
+    // replenishment, but only with a current processing witness and a known
+    // next selection step. Never apply this policy to an empty-queue wait.
+    bool deferReplenishment = false;
+    auto releaseWaitDeadline = std::chrono::steady_clock::time_point{};
+    if (idleAwaitingRelease && deadlines.presentationRelease && !frameCallbackPending &&
+        !idleAwaitingOutput && !idleAwaitingVideoAdmission &&
+        CServiceBroker::GetWinSystem()->CanDeferVideoQueueReplenishmentForRelease() &&
+        ownerMaintenanceDeadline && !ownerObservation &&
+        ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline &&
+        m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
+        KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+            ownerMaintenanceDeadline, std::chrono::steady_clock::now(), true,
+            m_fullscreenGuiWorkGeneration, appWakePort->WorkAvailable().SnapshotGuiWork()) &&
+        !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingGuiPublication() &&
+        GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
+    {
+      const auto initialDeadline = std::chrono::steady_clock::now() +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<float, std::milli>{remainingMs});
+      const auto appPlayer = GetComponent<CApplicationPlayer>();
+      auto* const eventServer = CEventServer::GetInstance();
+      if (!(eventServer && eventServer->Running() && eventServer->HasPendingInput()) &&
+          CanMaintainFullscreenGuiProcessing(*appPlayer))
+      {
+        const auto selectionSample = std::chrono::steady_clock::now();
+        if (const auto selection = CServiceBroker::GetWinSystem()->NextSelectionStepDelayNs())
+        {
+          // The release must be the original qualified absolute deadline.
+          releaseWaitDeadline = std::min(
+              {initialDeadline, *ownerMaintenanceDeadline,
+               selectionSample + std::chrono::nanoseconds(*selection),
+               *deadlines.presentationRelease});
+          const auto now = std::chrono::steady_clock::now();
+          remainingMs = std::max(0.0f, std::chrono::duration<float, std::milli>(
+                                          releaseWaitDeadline - now).count());
+          deferReplenishment = remainingMs > 0.0f;
+        }
+      }
+    }
+    const auto waitStart = std::chrono::steady_clock::now();
+    const auto waitDeadline = boundDeadline(
+        deferReplenishment
+            ? releaseWaitDeadline
+            : waitStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<float, std::milli>{remainingMs}));
+    remainingMs = std::max(0.0f, std::chrono::duration<float, std::milli>(
+                                    waitDeadline - waitStart).count());
+    // A continuation may only consume the remainder of the current wait and the
+    // current selection step. Unknown selection timing retains the ordinary pass.
+    auto executionDeadline = waitStart;
+    auto* const winSystem = CServiceBroker::GetWinSystem();
+    if (!idleAwaitingOutput && !idleAwaitingAdmission && !idleAwaitingVideoAdmission &&
+        !frameCallbackPending && ownerMaintenanceDeadline && !ownerObservation)
+    {
+      if (const auto selection = winSystem->NextSelectionStepDelayNs())
+        executionDeadline = std::min(waitDeadline, waitStart + std::chrono::nanoseconds(*selection));
+    }
+    const bool extendedGuiWait = (pass.settledGui && remainingMs > historicalGuiBoundMs) ||
+        (pass.idleAwaitingVideoSelection && remainingMs > feedbackBoundMs);
+    const auto waitForWork = [&](uint64_t observedGeneration,
+                                 std::chrono::steady_clock::time_point deadline,
+                                 float boundMs, bool deferQueueTail)
+    {
+      const uint64_t waitStartNs =
+          KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+      if (waitStartNs != 0)
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_BEGIN, 0,
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::OWNER_WAIT_BOUNDARY),
+            {appIteration, observedGeneration, static_cast<uint64_t>(boundMs * 1'000'000.0f),
+             waitStartNs, static_cast<uint64_t>(frameCallbackPending),
+             static_cast<uint64_t>(m_bStop), 1,
+             appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
+             pendingFrameCallbackIdentity});
+      const auto wakeResult = admittingScriptThreads(
+          [&]
+          {
+            if (deferQueueTail)
+              return appWakePort->WorkAvailable().WaitForPresentationReleaseUntil(
+                  observedGeneration, deadline);
+            return appWakePort->WorkAvailable().WaitForReasonsUntil(
+                observedGeneration, ~CApplicationWakeSignal::ReasonMask{0}, deadline);
+          });
+      const bool workNotified = wakeResult.notified;
+      if (counters && idlePresentPass)
+      {
+        if (idleAwaitingOutput)
+          ++counters->idleOutputPollFallbacks;
+        else if (idleAwaitingRelease)
+          ++counters->idleReleaseWaits;
+        else if (idleAwaitingVideoAdmission)
+        {
+          ++counters->idleVideoAdmissionWaits;
+          if (workNotified)
+            ++counters->idleVideoAdmissionWaitsNotified;
+        }
+        else if (pass.idleAwaitingVideoSelection)
+        {
+          ++counters->idleVideoSelectionWaits;
+          if (workNotified)
+            ++counters->idleVideoSelectionWaitsNotified;
+        }
+        else if (!pass.settledGui)
+        {
+          ++counters->idleFeedbackWaits;
+          if (workNotified)
+            ++counters->idleFeedbackWaitsNotified;
+          if (!guiActive)
+            ++counters->idleFeedbackWaitsGuiIdle;
+        }
+      }
+      if (waitStartNs != 0)
+      {
+        const uint64_t waitEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+        const auto returnedGeneration = wakeResult.generationAtReturn;
+        const uint64_t waitFlags = static_cast<uint64_t>(idleAwaitingVideoAdmission) |
+                                   (static_cast<uint64_t>(idleAwaitingOutput) << 1) |
+                                   (static_cast<uint64_t>(idleAwaitingRelease) << 2) |
+                                   (static_cast<uint64_t>(frameCallbackPending) << 3) |
+                                   (static_cast<uint64_t>(idlePresentPass) << 4) |
+                                   (static_cast<uint64_t>(pass.idleAwaitingVideoSelection) << 5) |
+                                   (static_cast<uint64_t>(deferQueueTail) << 6) |
+                                   (static_cast<uint64_t>(observedGeneration != wakeGeneration) << 7);
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION,
+            KODI::UTILS::FlightEvent::STATE, static_cast<uint16_t>(workNotified),
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_WAKE_ATTRIBUTION),
+            {appIteration, observedGeneration, returnedGeneration,
+             static_cast<uint64_t>(workNotified),
+             static_cast<uint64_t>(wakeResult.closedAtReturn), waitEndNs - waitStartNs,
+             static_cast<uint64_t>(boundMs * 1'000'000.0f), waitFlags,
+             pendingFrameCallbackIdentity,
+             appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
+             static_cast<uint64_t>(pass.postPresentationCallback), 0});
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_END,
+            static_cast<uint16_t>(workNotified),
+            static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::OWNER_WAIT_BOUNDARY),
+            {appIteration, observedGeneration, returnedGeneration, waitStartNs, waitEndNs,
+             static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop),
+             static_cast<uint64_t>(boundMs * 1'000'000.0f),
+             appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
+             static_cast<uint64_t>(wakeResult.closedAtReturn), pendingFrameCallbackIdentity});
+        KODI::UTILS::RecordFlightEvent(
+            KODI::UTILS::FlightComponent::GUI_APPLICATION,
+            workNotified ? KODI::UTILS::FlightEvent::TRANSFER : KODI::UTILS::FlightEvent::DEFER,
+            static_cast<uint16_t>(workNotified),
+            static_cast<uint16_t>(
+                KODI::UTILS::FlightGuiPathReason::APPLICATION_WAIT_FOR_RENDER_PERMIT),
+            {appIteration, observedGeneration, returnedGeneration,
+             static_cast<uint64_t>(boundMs * 1'000'000.0f), waitEndNs - waitStartNs,
+             static_cast<uint64_t>(workNotified), static_cast<uint64_t>(m_bStop), 0, 0, 0, 0, 0});
+      }
+      return wakeResult;
+    };
+
+    // Accepted execution is armed at the owner boundary before entering this wait.
+    // The compatibility continuation still arms an exact downstream dependency itself.
+    auto observedGeneration = wakeGeneration;
+    auto wakeResult = waitForWork(observedGeneration, waitDeadline, remainingMs, deferReplenishment);
+    auto& work = appWakePort->WorkAvailable();
+    constexpr auto executionReason =
+        CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::GPU_COMPLETION);
+    constexpr auto otherReasons = ~executionReason;
+    // Only skip unrelated Process/FrameMove work when the current GUI witness,
+    // actual selection deadline and all other notification domains remain valid.
+    // The backend must prove distinct downstream execution before another wait.
+    while (!m_bStop && std::chrono::steady_clock::now() < executionDeadline &&
+           KODI::APPLICATION::CanProgressOwnerExecutionNotification(
+               wakeGeneration, observedGeneration, wakeResult.generationAtReturn,
+               work.SnapshotFor(executionReason), work.SnapshotFor(otherReasons),
+               wakeResult.notified, wakeResult.closedAtReturn) &&
+           ownerMaintenanceDeadline && ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline &&
+           m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
+           KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+               ownerMaintenanceDeadline, std::chrono::steady_clock::now(), true,
+               m_fullscreenGuiWorkGeneration, work.SnapshotGuiWork()) &&
+           !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingGuiPublication() &&
+           GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
+    {
+      const auto appPlayer = GetComponent<CApplicationPlayer>();
+      auto* const eventServer = CEventServer::GetInstance();
+      if ((eventServer && eventServer->Running() && eventServer->HasPendingInput()) ||
+          !CanMaintainFullscreenGuiProcessing(*appPlayer) || work.IsClosed() ||
+          work.SnapshotFor(otherReasons) > wakeGeneration ||
+          std::chrono::steady_clock::now() >= executionDeadline ||
+          !DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::EXECUTION,
+                                   wakeResult.generationAtReturn, wakeGeneration))
+        break;
+
+      // The wait's returned generation, not a new global snapshot, is the
+      // consumed observation. Work arriving during reconciliation or rearming
+      // remains visible to the next predicate. Do not carry forward the
+      // selective replenishment privilege after execution state has changed.
+      observedGeneration = wakeResult.generationAtReturn;
+      // Reobserve the real native obligations after reconciliation. A changed
+      // or newly due deadline may shorten this interval, never renew its budget.
+      const auto currentDeadlines = winSystem->GetOwnerPresentationDeadlines();
+      executionDeadline = KODI::APPLICATION::BoundOwnerWaitDeadline(
+          executionDeadline, currentDeadlines.videoSelection, currentDeadlines.presentationRelease,
+          GetApplicationMaintenanceDeadline(), ownerMaintenanceDeadline);
+      const auto deadline = executionDeadline;
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline || m_bStop || work.IsClosed() ||
+          work.SnapshotFor(otherReasons) > wakeGeneration ||
+          ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
+          windowManager.HasUnrenderedGuiChanges() || windowManager.HasPendingGuiPublication())
+        break;
+      wakeResult = waitForWork(observedGeneration, deadline,
+                               std::chrono::duration<float, std::milli>(deadline - now).count(),
+                               false);
+    }
+    // Refresh the animation clock after a genuinely extended sleep, before the
+    // next Process()/FrameMove() consumes it. Ordinary cadence is unchanged.
+    if (extendedGuiWait && !m_bStop &&
+        std::chrono::steady_clock::now() - waitStart > 17ms)
+      CTimeUtils::UpdateFrameTime(false);
   }
 }
 
@@ -1794,22 +2297,38 @@ void CApplication::RenderLoopPassRender(uint64_t pass)
     Render();
     return;
   }
-  const RenderIterationResult result = RenderFrame();
+  const auto result = RenderFrame();
   if (m_bStop)
     return;
-  RenderPassIdleCounters counters;
-  WaitForRenderOpportunity(ClassifyRenderPass(result),
-                           KODI::UTILS::CurrentFlightApplicationIteration(), pass, counters,
+  // Nested and render-only loops retain their previous admission scope. They do
+  // not run the general owner execution dispatcher.
+  if (m_pMsgHandling && !result.idleAwaitingOutput &&
+      (result.frameCallbackPending || result.idlePresentPass))
+    CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
+  WaitForRenderOpportunity(result,
+                           KODI::UTILS::CurrentFlightApplicationIteration(), pass, nullptr,
                            nullptr);
 }
 
-CApplication::RenderIterationResult CApplication::RenderFrame()
+CApplication::RenderPassOpportunity CApplication::RenderFrame()
 {
   KODI::UTILS::FlightDiagnosticSpan renderSpan(KODI::UTILS::FlightGuiPathReason::APPLICATION_RENDER,
                                                {m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0, 0, 0});
   // do not render if we are stopped or in background
   if (m_bStop)
-    return RenderIterationResult::PROGRESSED;
+    return {};
+
+  const auto describe = [](OwnerPresentationReadiness readiness, bool retainedGui,
+                           KODI::APPLICATION::OwnerRenderBoundary boundary)
+  {
+    auto pass = KODI::APPLICATION::DescribeOwnerRenderPass(readiness, retainedGui, boundary);
+    if (pass.frameCallbackPending)
+    {
+      if (const auto* winSystem = CServiceBroker::GetWinSystem())
+        pass.pendingFrameCallbackIdentity = winSystem->PendingFrameCallbackDiagnosticIdentity();
+    }
+    return pass;
+  };
 
   // Wayland frame callbacks pace rendering, not the application owner. Keep Process()/FrameMove()
   // active while this nonblocking gate is closed, but do not repeatedly execute the full GUI and
@@ -1817,7 +2336,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   if (!CServiceBroker::GetWinSystem()->PrepareRenderFrame())
   {
     renderSpan.SetResult(0);
-    return RenderIterationResult::FRAME_CALLBACK_PENDING;
+    return describe({}, false, KODI::APPLICATION::OwnerRenderBoundary::CALLBACK_GATE);
   }
 
   // Opt-in only. This reserves the render-pass/swap correlation before GUI
@@ -1855,9 +2374,8 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   {
     // A refused begin ran no GUI, video or presentation pass. Only the backend knows whether it
     // is waiting in steady state; without that report, retry at once as before.
-    return CServiceBroker::GetWinSystem()->ConsumeIdlePresentRender() == IdlePresentWait::OUTPUT
-               ? RenderIterationResult::AWAITING_RENDER_ADMISSION
-               : RenderIterationResult::PROGRESSED;
+    return describe(CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness(), false,
+                    KODI::APPLICATION::OwnerRenderBoundary::BEGIN_REFUSED);
   }
 
   const bool guiEnabled = appPower->GetRenderGUI();
@@ -1875,12 +2393,15 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
               appPlayer->IsPlayingVideo() && activeWindow != WINDOW_FULLSCREEN_VIDEO && guiEnabled,
               guiEnabled);
   }
-  const bool forceGuiReconstruction = guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  const bool backendReconstruction = guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
+  if (backendReconstruction)
+    windowManager.RequestGuiPublication();
+  const bool forceGuiReconstruction =
+      guiEnabled && (backendReconstruction || windowManager.HasPendingGuiPublication());
   if (forceGuiReconstruction)
-  {
-    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
     m_skipGuiRender = false;
-  }
 
   // render gui layer
   // A window activated after this iteration's GUI processing (input and messages are handled
@@ -1890,34 +2411,172 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   // the window first, and the dirty state is kept until then.
   const bool activeWindowUnprocessed =
       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() != m_lastProcessedActiveWindow;
-  const bool guiWillRender = guiEnabled && !activeWindowUnprocessed &&
-                             (forceGuiReconstruction || !m_skipGuiRender);
-  const auto guiCompositeDisposition =
-      CServiceBroker::GetWinSystem()->BeginGuiComposite(guiWillRender);
-  KODI::UTILS::RecordFlightEvent(
-      KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
-      guiWillRender ? 1 : 0,
-      static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_REDRAW_DECISION),
-      {KODI::UTILS::NextFlightDiagnosticIdentity(),
-       KODI::UTILS::CurrentFlightApplicationIteration(), guiEnabled, forceGuiReconstruction,
-       m_skipGuiRender, CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions(), beginRender,
-       appPlayer->IsRenderingVideoLayer(), appPlayer->IsPlayingVideo(),
-       static_cast<uint64_t>(guiCompositeDisposition), 0, 0});
-  // A Vulkan successor target may require a full retained-image reconstruction.
-  // BeginGuiComposite acquires that target, so consume this request here—before
-  // GUIWindowManager::Render computes/uses its dirty-region list.
-  // With buffer age 0 that Render already redraws the whole target, so the request needs nothing
-  // more. MarkDirty would also mark every window dirty for the next Process; since every pooled
-  // target acquisition requests reconstruction, each GUI render would then force the next one.
+  bool guiWillRender = guiEnabled && !activeWindowUnprocessed &&
+                       (forceGuiReconstruction || !m_skipGuiRender);
+  const bool retainedOsdEnabled = CGUIWindowManager::IsRetainedVideoOsdEnabled();
+  const bool nativeVulkanRetention =
+      renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
+      winSystem->GetName() == "wayland-vulkan";
+
+  const char* videoGuiWorkReason = "current-video-gui-work";
+  bool subtitleWork = false;
+  const bool videoGuiWork = retainedOsdEnabled && [&]()
+  {
+    // Native Vulkan's framebuffer classification is not an obligation
+    // to reconstruct the GUI image. Consult the exact player-side work
+    // authority instead, while preserving the established GL policy.
+    if (nativeVulkanRetention)
+    {
+      if (!appPlayer->CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork))
+      {
+        videoGuiWorkReason = subtitleWork ? "subtitle-publication-required"
+                                          : "player-gui-pass-required";
+        return true;
+      }
+      // The native player has qualified the current subtitle publication.
+      // Visibility or the enable switch is not itself a reconstruction obligation.
+      return false;
+    }
+    else if (appPlayer->IsRenderingGuiLayer())
+    {
+      videoGuiWorkReason = "player-gui-layer-active";
+      return true;
+    }
+    if (appPlayer->HasVisibleOverlay())
+    {
+      videoGuiWorkReason = "player-overlay-visible";
+      return true;
+    }
+    if (appPlayer->GetSubtitleVisible())
+    {
+      videoGuiWorkReason = "player-subtitles-enabled";
+      return true;
+    }
+    return false;
+  }();
+  // FrameMove may have set the skip before VideoPlayer prepared the latest cue.
+  // Reassert the subtitle obligation until its exact publication is complete,
+  // including disappearance and failed/blocked reconstruction. Do not bypass
+  // window processing, stereo qualification or backend admission.
+  if (nativeVulkanRetention && subtitleWork && guiEnabled && fullscreenVideo &&
+      !activeWindowUnprocessed && appPlayer->IsRenderingVideoLayer())
+  {
+    guiWillRender = true;
+    m_skipGuiRender = false;
+    if (!windowManager.HasPendingInvalidation())
+      windowManager.RequestGuiPublication();
+  }
+  bool retainedGui = false;
+  GuiCompositeRenderDisposition guiCompositeDisposition = GuiCompositeRenderDisposition::DIRECT;
+  KODI::UTILS::RenderEligibilityProbe probe;
+  static thread_local KODI::UTILS::RenderEligibilityCounters
+      osdEligibility{"retained-osd"};
+  // A processed, stable fullscreen video OSD with no pending
+  // producer work. Do not change modal navigation or direct GL rendering.
+  using RetentionPredicate = KODI::UTILS::FlightGuiRetentionPredicate;
+  if (probe.Check(guiWillRender, "gui-not-scheduled", RetentionPredicate::GUI_SCHEDULED) &&
+      probe.Check(!forceGuiReconstruction, "forced-reconstruction",
+                  RetentionPredicate::NO_FORCED_RECONSTRUCTION) &&
+      probe.Check(fullscreenVideo, "not-fullscreen-video", RetentionPredicate::FULLSCREEN_VIDEO) &&
+      probe.Check(retainedOsdEnabled, "disabled", RetentionPredicate::RETENTION_ENABLED) &&
+      probe.Check(appPlayer->IsRenderingVideo(), "video-not-rendering",
+                  RetentionPredicate::VIDEO_RENDERING) &&
+      probe.Check(!appPlayer->IsInMenu(), "player-menu", RetentionPredicate::NOT_PLAYER_MENU) &&
+      probe.Check(!videoGuiWork, videoGuiWorkReason, RetentionPredicate::NO_PLAYER_GUI_WORK) &&
+      // Native current publication authority supersedes the previous-pass
+      // heuristic. The backend still validates reuse admission below.
+      probe.Check(nativeVulkanRetention || !m_lastGuiRenderHadVideoGuiWork,
+                  "previous-video-gui-work", RetentionPredicate::NO_PREVIOUS_PLAYER_GUI_WORK) &&
+      probe.Check(!winSystem->IsVideoOutputPresentationBlocked(), "output-blocked",
+                  RetentionPredicate::OUTPUT_NOT_BLOCKED) &&
+      probe.Check(!windowManager.HasUnrenderedGuiChanges(), "unrendered-gui-changes",
+                  RetentionPredicate::NO_UNRENDERED_GUI_CHANGES) &&
+      probe.Check(windowManager.HasStableVideoOsd(), "unstable-osd", RetentionPredicate::STABLE_OSD) &&
+      probe.Check(winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF,
+                  "stereo-active", RetentionPredicate::STEREO_OFF) &&
+      probe.Check(!CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiVisualizeDirtyRegions,
+                  "visualize-dirty", RetentionPredicate::DIRTY_VISUALIZATION_OFF) &&
+      probe.Check(!CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw,
+                  "smart-redraw", RetentionPredicate::SMART_REDRAW_OFF))
+  {
+    if (nativeVulkanRetention)
+    {
+      if (probe.Check(appPlayer->IsRenderingVideoLayer(), "not-video-layer",
+                      RetentionPredicate::VIDEO_LAYER) &&
+          probe.Check(winSystem->TryBeginRetainedGuiComposite(), "backend-refused",
+                      RetentionPredicate::BACKEND_RETAINED_COMPOSITE))
+      {
+        // Native Vulkan retains its existing publication without opening
+        // a GUI producer transaction. Video composition remains independent.
+        guiCompositeDisposition = GuiCompositeRenderDisposition::DIRECT;
+        retainedGui = true;
+      }
+    }
+    else if (probe.Check(static_cast<bool>(winSystem->TryBeginRetainedGuiComposite()),
+                         "backend-refused", RetentionPredicate::BACKEND_RETAINED_COMPOSITE))
+    {
+      guiCompositeDisposition = GuiCompositeRenderDisposition::COMPOSITED;
+      retainedGui = true;
+    }
+  }
+  osdEligibility.Record(probe.Reason());
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        retainedGui ? 1 : 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_RETENTION_ELIGIBILITY),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), retainedOsdEnabled,
+         probe.EvaluatedMask(), probe.PassedMask(), probe.FirstFailedPredicate(), retainedGui,
+         fullscreenVideo, static_cast<uint64_t>(windowManager.GetActiveWindow()), guiWillRender,
+         forceGuiReconstruction, nativeVulkanRetention});
+  // A qualified settled window may retain its independently completed GUI publication.
+  // Keep normal GUI processing, video progression and presentation opportunities.
+  // The retention policy also covers qualified GUI-only publications.
+  const auto advancedSettings =
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+
+  const bool retainedWindow =
+      !retainedGui && guiWillRender && !forceGuiReconstruction &&
+      retainedOsdEnabled && nativeVulkanRetention &&
+      !fullscreenVideo &&
+      !appPlayer->IsPlaying() &&
+      !appPlayer->IsRenderingVideo() &&
+      !appPlayer->IsRenderingVideoLayer() &&
+      !winSystem->IsVideoOutputPresentationBlocked() &&
+      winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+      !advancedSettings->m_guiVisualizeDirtyRegions &&
+      !advancedSettings->m_guiSmartRedraw &&
+      windowManager.CanRetainGuiOnlyWindow() &&
+      winSystem->TryBeginRetainedGuiOnlyComposite();
+
+  if (retainedGui || retainedWindow)
+    guiWillRender = false;
+  else
+    guiCompositeDisposition = winSystem->BeginGuiComposite(guiWillRender);
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+        guiWillRender ? 1 : 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_REDRAW_DECISION),
+        {KODI::UTILS::NextFlightDiagnosticIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), guiEnabled, forceGuiReconstruction,
+         m_skipGuiRender, CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions(), beginRender,
+         appPlayer->IsRenderingVideoLayer(), appPlayer->IsPlayingVideo(),
+         static_cast<uint64_t>(guiCompositeDisposition), 0, 0});
+  // Target acquisition may raise a reconstruction obligation. Route it through
+  // the same publication request before Render consumes the admitted target.
+  // Keep the existing zero-age handling on other backends.
   const bool guiReconstructionRequested =
       guiEnabled && renderSystem->ConsumeGuiReconstructionRequest();
-  if (guiReconstructionRequested && CServiceBroker::GetWinSystem()->GetBufferAge() != 0)
-    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+  if (guiReconstructionRequested && (nativeVulkanRetention || winSystem->GetBufferAge() != 0))
+    windowManager.RequestGuiPublication();
   KODI_VIDEO_DIAGNOSTIC_LOGF(
       LOGINFO,
       "VULKAN-FRAME-DISPATCH APP_RENDER_GUI_DECISION enabled={} force={} willRender={} "
-      "disposition={}",
-      guiEnabled, forceGuiReconstruction, guiWillRender, static_cast<int>(guiCompositeDisposition));
+      "disposition={} retainedCleanOsd={}",
+      guiEnabled, forceGuiReconstruction, guiWillRender, static_cast<int>(guiCompositeDisposition),
+      retainedGui);
   const bool compositing = guiCompositeDisposition == GuiCompositeRenderDisposition::COMPOSITED;
   // A modern output contract may be authoritative before its exact GUI
   // resource is ACTIVE. Direct default-framebuffer rendering would apply
@@ -1955,6 +2614,7 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
     {
       m_lastGuiRenderExecutionTime = m_lastRenderTime;
       m_lastGuiRenderedFrameTime = CTimeUtils::GetFrameTime();
+      m_lastGuiRenderHadVideoGuiWork = videoGuiWork;
     }
   }
 
@@ -2006,10 +2666,11 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   renderSpan.SetFact(2, guiRenderExecuted);
   renderSpan.SetFact(3, hasRendered);
   KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
-                             "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
-                             endRender, hasRendered);
-  if (renderSystem->ConsumeGuiReconstructionRequest())
-    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+                              "VULKAN-FRAME-DISPATCH APP_RENDER_EXIT success={} hasRendered={}",
+                              endRender, hasRendered);
+  const bool endGuiReconstructionRequested = renderSystem->ConsumeGuiReconstructionRequest();
+  if (endGuiReconstructionRequested)
+    windowManager.RequestGuiPublication();
 
   // reset our info cache - we do this at the end of Render so that it is
   // fresh for the next process(), or after a windowclose animation (where process()
@@ -2030,18 +2691,11 @@ CApplication::RenderIterationResult CApplication::RenderFrame()
   CTimeUtils::UpdateFrameTime(hasRendered);
   // Flip() ran the backend presentation pass. If it had nothing to present and nothing to
   // advance, say so; the owner loop decides whether and how long to wait.
-  switch (CServiceBroker::GetWinSystem()->ConsumeIdlePresentRender())
-  {
-    case IdlePresentWait::OUTPUT:
-      return RenderIterationResult::AWAITING_OUTPUT;
-    case IdlePresentWait::PRESENTATION_FEEDBACK:
-      return RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK;
-    case IdlePresentWait::PRESENTATION_RELEASE:
-      return RenderIterationResult::AWAITING_PRESENTATION_RELEASE;
-    case IdlePresentWait::NONE:
-      break;
-  }
-  return RenderIterationResult::PROGRESSED;
+  const bool retainedGuiWait = retainedGui && nativeVulkanRetention && endRender && videoLayer &&
+                               !hasRendered && !guiReconstructionRequested &&
+                               !endGuiReconstructionRequested;
+  return describe(CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness(),
+                  retainedGuiWait, KODI::APPLICATION::OwnerRenderBoundary::PRESENTATION_PASS);
 }
 
 bool CApplication::OnAction(const CAction& action)
@@ -2638,6 +3292,8 @@ void CApplication::OnApplicationMessage(ThreadMessage* pMsg)
 void CApplication::LockFrameMoveGuard()
 {
   ++m_WaitingExternalCalls;
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::SCRIPT_WORK);
   m_frameMoveGuard.lock();
   ++m_ProcessedExternalCalls;
   CServiceBroker::GetWinSystem()->GetGfxContext().lock();
@@ -2650,11 +3306,63 @@ void CApplication::UnlockFrameMoveGuard()
   m_frameMoveGuard.unlock();
 }
 
+bool CApplication::CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer,
+                                                      bool requireProcessInfo)
+{
+  const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  if (!m_pMsgHandling || m_bInitializing ||
+      !CGUIWindowManager::IsRetainedVideoOsdEnabled() ||
+      windowManager.GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO ||
+      m_lastProcessedActiveWindow != WINDOW_FULLSCREEN_VIDEO ||
+      winSystem->GetName() != "wayland-vulkan" ||
+      !winSystem->GetGfxContext().IsFullScreenVideo() ||
+      winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
+      winSystem->IsVideoOutputPresentationBlocked() || settings->m_guiSmartRedraw ||
+      settings->m_guiVisualizeDirtyRegions ||
+      !appPlayer.IsPlayingVideo() || appPlayer.IsPausedPlayback() ||
+      appPlayer.GetPlaySpeed() != 1.0f || !appPlayer.IsRenderingVideoLayer() ||
+      appPlayer.IsCaching() || appPlayer.IsInMenu() ||
+      appPlayer.GetSeekHandler().InProgress() ||
+      m_pInertialScrollingHandler->IsScrolling() || m_WaitingExternalCalls != 0 ||
+      CGUIDialogKaiToast::HasPendingNotifications())
+    return false;
+
+  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+  if (!skin || skin->ID() != "skin.estuary" ||
+      !windowManager.CanDeferFullscreenVideoProcessing(requireProcessInfo))
+    return false;
+
+  // Control processing does not own subtitle publication. DriveRenderLoop
+  // prepares overlays independently and requests publication or legacy
+  // invalidation. Rendering and presentation waiting still qualify the
+  // current publication separately.
+  return true;
+}
+
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
+  // Modal and render-only callers retain the complete historical FrameMove scope.
+  ResetOwnerFrameMoveObservation(processEvents, processGUI);
   KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
       KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
       {processEvents, processGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
+  FrameMoveGuiAndInput(processEvents, processGUI, frameMoveSpan);
+  DispatchOwnerMediaWork();
+}
+
+void CApplication::ResetOwnerFrameMoveObservation(bool processEvents, bool processGUI)
+{
+  m_guiProcessingObservation.reset();
+  if (!processEvents || !processGUI)
+    m_fullscreenGuiProcessDeadline.reset();
+}
+
+void CApplication::FrameMoveGuiAndInput(bool processEvents,
+                                        bool processGUI,
+                                        KODI::UTILS::FlightDiagnosticSpan& frameMoveSpan)
+{
   // Deliver window-system events before consuming the application input queue.
   // Wayland input is transferred to that queue by MessagePump; pumping only
   // after FrameMove made each event wait for the next application iteration.
@@ -2662,6 +3370,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
 
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
+  if (!renderGUI || m_bStop)
+    m_fullscreenGuiProcessDeadline.reset();
   if (processEvents)
   {
     // currently we calculate the repeat time (ie time from last similar keypress) just global as fps
@@ -2757,13 +3467,61 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
 
     if (!m_bStop)
     {
-      KODI::UTILS::FlightDiagnosticSpan guiProcessSpan(
-          KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
-          {CTimeUtils::GetFrameTime(),
-           static_cast<uint64_t>(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow()), 0,
-           0, 0, 0, 0, 0, 0});
-      CServiceBroker::GetGUI()->GetWindowManager().Process(CTimeUtils::GetFrameTime());
-      m_lastProcessedActiveWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
+      auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+      const auto eligibleForMaintenance = [&]()
+      {
+        return processEvents && CanMaintainFullscreenGuiProcessing(*appPlayer);
+      };
+      const bool observeWork = processEvents && m_pMsgHandling;
+      const auto guiWorkGeneration =
+          observeWork ? m_pMsgHandling->WorkAvailable().SnapshotGuiWork() : 0;
+      const auto traversalStart = std::chrono::steady_clock::now();
+      // A live deadline and unchanged work are cheap prerequisites. Inspect
+      // the current control tree only when there is a traversal to defer.
+      // A skipped traversal never becomes a fresh observation.
+      const bool deferTraversal = observeWork &&
+          KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+              m_fullscreenGuiProcessDeadline, traversalStart, true,
+              m_fullscreenGuiWorkGeneration, guiWorkGeneration) &&
+          eligibleForMaintenance() &&
+          KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+              m_fullscreenGuiProcessDeadline, std::chrono::steady_clock::now(), true,
+              m_fullscreenGuiWorkGeneration, m_pMsgHandling->WorkAvailable().SnapshotGuiWork());
+      frameMoveSpan.SetFact(4, deferTraversal);
+      if (!deferTraversal)
+      {
+        m_fullscreenGuiProcessDeadline.reset();
+        KODI::UTILS::FlightDiagnosticSpan guiProcessSpan(
+            KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_PROCESS,
+            {CTimeUtils::GetFrameTime(), static_cast<uint64_t>(windowManager.GetActiveWindow()),
+             0, 0, 0, 0, 0, 0, 0});
+        const int processedWindow = windowManager.GetActiveWindow();
+        const bool previouslyProcessedWindow = processedWindow == m_lastProcessedActiveWindow;
+        auto observation = windowManager.Process(CTimeUtils::GetFrameTime());
+        m_lastProcessedActiveWindow = windowManager.GetActiveWindow();
+        if (processEvents && processedWindow == m_lastProcessedActiveWindow)
+        {
+          m_guiProcessingObservation = observation;
+          // Arm a new witness from the completed traversal, not from an
+          // earlier eligibility result. Work raised during this owner pass
+          // must still force another traversal.
+          const auto deadline =
+              KODI::APPLICATION::FullscreenGuiMaintenanceDeadline(observation, traversalStart);
+          if (observeWork && previouslyProcessedWindow &&
+              guiWorkGeneration == m_guiWorkAtPassStart &&
+              KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+                  deadline, std::chrono::steady_clock::now(), true, guiWorkGeneration,
+                  m_pMsgHandling->WorkAvailable().SnapshotGuiWork()) &&
+              eligibleForMaintenance() &&
+              KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+                  deadline, std::chrono::steady_clock::now(), true, guiWorkGeneration,
+                  m_pMsgHandling->WorkAvailable().SnapshotGuiWork()))
+          {
+            m_fullscreenGuiProcessDeadline = deadline;
+            m_fullscreenGuiWorkGeneration = guiWorkGeneration;
+          }
+        }
+      }
     }
 
     // Dirty-driven skip: on paths with a persistent framebuffer (D2P plane or
@@ -2801,9 +3559,15 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     }
   }
 
+  // Player state-change delivery is a GUI notification, not media selection.
   appPlayer->FrameMove();
+}
 
-  // this will go away when render systems gets its own thread
+void CApplication::DispatchOwnerMediaWork()
+{
+  // VideoPlayer and RetroPlayer register their owner callbacks here. Preserve
+  // the registry's lifetime lock and the players' own selection authorities.
+  // This boundary does not run the application GUI/input pass or RenderFrame().
   CServiceBroker::GetWinSystem()->DriveRenderLoop();
 }
 
@@ -2818,9 +3582,6 @@ int CApplication::Run()
 {
   CLog::Log(LOGINFO, "Running the application...");
 
-  std::chrono::time_point<std::chrono::steady_clock> lastFrameTime;
-  std::chrono::milliseconds frameTime;
-  const unsigned int noRenderFrameTime = 15; // Simulates ~66fps
   // Borrow, do not share: m_pMsgHandling lives for the whole application, and
   // Stop() (reached from a message handled inside this loop) waits until it is
   // the port's only owner. A shared copy here made that wait always run to its
@@ -2869,10 +3630,14 @@ int CApplication::Run()
   // Diagnostic budget of render-loop passes: what each kind of pass costs, where in the refresh
   // the passes that made progress ended, and how long output waits lasted. It changes nothing;
   // it measures what a refresh-deadline schedule would need to budget for.
-  KODI::UTILS::CRefreshPassBudgetSamples progressedPassNs;
-  KODI::UTILS::CRefreshPassBudgetSamples idlePassNs;
-  KODI::UTILS::CRefreshPassBudgetSamples progressedEndPhaseNs;
-  KODI::UTILS::CRefreshPassBudgetSamples outputWaitNs;
+  const bool collectPassBudget = KODI::UTILS::VideoDiagnosticControl::ShouldLogCategory(
+      KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO);
+  const std::size_t passBudgetCapacity =
+      collectPassBudget ? KODI::UTILS::CRefreshPassBudgetSamples::DEFAULT_CAPACITY : 0;
+  KODI::UTILS::CRefreshPassBudgetSamples progressedPassNs(passBudgetCapacity);
+  KODI::UTILS::CRefreshPassBudgetSamples idlePassNs(passBudgetCapacity);
+  KODI::UTILS::CRefreshPassBudgetSamples progressedEndPhaseNs(passBudgetCapacity);
+  KODI::UTILS::CRefreshPassBudgetSamples outputWaitNs(passBudgetCapacity);
   uint64_t budgetFeedbackPasses = 0;
   uint64_t budgetCallbackPasses = 0;
   uint64_t budgetLateProgressedPasses = 0;
@@ -2882,7 +3647,8 @@ int CApplication::Run()
   // Run the app
   while (!m_bStop)
   {
-    const auto wakeGeneration = appWakePort ? appWakePort->WorkAvailable().Snapshot() : 0;
+    const auto wakeGeneration =
+        appWakePort ? appWakePort->WorkAvailable().Snapshot(&m_guiWorkAtPassStart) : 0;
     const uint64_t appIteration = KODI::UTILS::NextFlightDiagnosticIdentity();
     KODI::UTILS::FlightApplicationIterationScope iterationScope(appIteration);
     KODI::UTILS::FlightDiagnosticSpan iterationSpan(
@@ -2890,41 +3656,59 @@ int CApplication::Run()
         {appIteration, m_bStop, 0, 0, 0, 0, 0, 0, 0});
     // Animate and render a frame
 
-    lastFrameTime = std::chrono::steady_clock::now();
-    const auto passStartTime = lastFrameTime;
-    KODI::UTILS::FlightDiagnosticSpan processSpan(
-        KODI::UTILS::FlightGuiPathReason::APPLICATION_PROCESS, {m_bStop, 0, 0, 0, 0, 0, 0, 0, 0});
+    const auto passStartTime = std::chrono::steady_clock::now();
     {
+      KODI::UTILS::FlightDiagnosticSpan processSpan(
+          KODI::UTILS::FlightGuiPathReason::APPLICATION_PROCESS,
+          {m_bStop, 0, 0, 0, 0, 0, 0, 0, 0});
       KODI::APPLICATION::ApplicationProcessIdentityScope processIdentityScope(
           processSpan.Identity());
-      Process();
+      ProcessImmediateOwnerWork();
+      ServiceApplicationMaintenance();
+      processSpan.SetResult(m_bStop ? 0 : 1);
     }
-    processSpan.SetResult(m_bStop ? 0 : 1);
+
+    // Feedback is an owner obligation, not rendering permission. Consume it
+    // before requesting another GUI or native rendering opportunity.
+    static_cast<void>(DispatchOwnerNativeWork(
+        KODI::APPLICATION::OwnerNativeWork::PRESENTATION_FEEDBACK));
+    // A compositor hint can prompt exact native fence observation without a render pass.
+    // The feedback cursor and frame callback gate retain their own authority.
+    static_cast<void>(DispatchOwnerNativeWork(
+        KODI::APPLICATION::OwnerNativeWork::WSI_FENCE_READINESS));
 
     bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
     if (!m_bStop)
     {
-      FrameMove(true, renderGUI);
+      ResetOwnerFrameMoveObservation(true, renderGUI);
+      KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
+          KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
+          {true, renderGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
+      FrameMoveGuiAndInput(true, renderGUI, frameMoveSpan);
+      // Separate owner dispatch boundary; all registered clients still receive
+      // their existing compatibility cadence until their obligations are qualified.
+      DispatchOwnerMediaWork();
     }
 
-    bool frameCallbackPending = false;
-    bool idlePresentPass = false;
-    bool idleAwaitingOutput = false;
-    bool idleAwaitingAdmission = false;
-    bool idleAwaitingRelease = false;
-    uint64_t pendingFrameCallbackIdentity = 0;
+    const auto ownerObservation = m_guiProcessingObservation;
+    const auto ownerMaintenanceDeadline = !ownerObservation && renderGUI && !m_bStop
+                                              ? m_fullscreenGuiProcessDeadline
+                                              : std::nullopt;
+    RenderPassOpportunity pass;
     if (renderGUI && !m_bStop)
     {
-      const RenderIterationResult renderResult = RenderFrame();
-      const auto pass = ClassifyRenderPass(renderResult);
-      frameCallbackPending = pass.frameCallbackPending;
-      idleAwaitingAdmission = pass.idleAwaitingAdmission;
-      idleAwaitingOutput = pass.idleAwaitingOutput;
-      idleAwaitingRelease = pass.idleAwaitingRelease;
-      idlePresentPass = pass.idlePresentPass;
-      pendingFrameCallbackIdentity = pass.pendingFrameCallbackIdentity;
+      // Service accepted execution before asking for fresh rendering permission.
+      // Input, messages, maintenance and player FrameMove have already run. A
+      // callback gate, active GUI or competing notification must not hide execution
+      // hints. Backend authority still validates the exact runtime and token.
+      static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::EXECUTION));
+      static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::VIDEO_PREPARATION));
+      pass = RenderFrame();
+      if (!m_bStop && appWakePort)
+        CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
 
-      const auto* const budgetWinSystem = CServiceBroker::GetWinSystem();
+      const auto* const budgetWinSystem =
+          collectPassBudget ? CServiceBroker::GetWinSystem() : nullptr;
       const auto refreshPhase =
           budgetWinSystem ? budgetWinSystem->GetPresentationRefreshPhase() : std::nullopt;
       if (refreshPhase)
@@ -2933,88 +3717,86 @@ int CApplication::Run()
                                    std::chrono::steady_clock::now() - passStartTime)
                                    .count();
         budgetRefreshNs = refreshPhase->refreshNs;
-        switch (renderResult)
+        if (pass.postPresentationCallback || (!pass.frameCallbackPending && !pass.idlePresentPass))
         {
-          case RenderIterationResult::PROGRESSED:
-          {
-            progressedPassNs.Add(passNs);
-            progressedEndPhaseNs.Add(refreshPhase->sinceVblankNs);
-            // Ended in the last millisecond before the next vblank: too late for most
-            // compositors to latch for that refresh.
-            constexpr int64_t LATE_WINDOW_NS = 1'000'000;
-            if (refreshPhase->refreshNs - refreshPhase->sinceVblankNs < LATE_WINDOW_NS)
-              ++budgetLateProgressedPasses;
-            break;
-          }
-          case RenderIterationResult::AWAITING_OUTPUT:
-            idlePassNs.Add(passNs);
-            break;
-          case RenderIterationResult::AWAITING_PRESENTATION_FEEDBACK:
-            idlePassNs.Add(passNs);
+          progressedPassNs.Add(passNs);
+          progressedEndPhaseNs.Add(refreshPhase->sinceVblankNs);
+          // Ended in the last millisecond before the next vblank: too late for most
+          // compositors to latch for that refresh.
+          constexpr int64_t LATE_WINDOW_NS = 1'000'000;
+          if (refreshPhase->refreshNs - refreshPhase->sinceVblankNs < LATE_WINDOW_NS)
+            ++budgetLateProgressedPasses;
+        }
+        else if (pass.frameCallbackPending)
+          ++budgetCallbackPasses;
+        else if (pass.idlePresentPass)
+        {
+          idlePassNs.Add(passNs);
+          if (pass.idleAwaitingFeedback)
             ++budgetFeedbackPasses;
-            break;
-          case RenderIterationResult::AWAITING_PRESENTATION_RELEASE:
-          case RenderIterationResult::AWAITING_RENDER_ADMISSION:
-            idlePassNs.Add(passNs);
-            break;
-          case RenderIterationResult::FRAME_CALLBACK_PENDING:
-            ++budgetCallbackPasses;
-            break;
         }
       }
     }
-    else if (!renderGUI)
-    {
-      auto now = std::chrono::steady_clock::now();
-      frameTime = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFrameTime);
-      if (frameTime.count() < noRenderFrameTime)
-        KODI::TIME::Sleep(std::chrono::milliseconds(noRenderFrameTime - frameTime.count()));
-    }
+    else if (!renderGUI && !m_bStop)
+      WaitForNonRenderingWork(passStartTime, wakeGeneration);
 
-    // An idle pass waiting for output is waiting for GPU work: video production, composition or
-    // the PQ output pass. No thread reports GPU completion to the application port, so block on
-    // the backend's GPU progress instead. The bound only limits input and message latency while
-    // the GPU has nothing in flight; a bound expiry is counted, so a flight shows how often it
-    // decided the wait.
-    WaitForRenderOpportunity({frameCallbackPending, idlePresentPass, idleAwaitingOutput,
-                              idleAwaitingAdmission, idleAwaitingRelease,
-                              pendingFrameCallbackIdentity},
-                             appIteration, wakeGeneration, idleCounters, &outputWaitNs);
+    // Held output waits on backend GPU progress, including exact pending completion when
+    // qualified. Other waits use the application work signal and presentation deadlines.
+    // Keep the applicable maintenance and latency bounds in the shared wait policy.
+    WaitForRenderOpportunity(pass, appIteration, wakeGeneration,
+                             collectPassBudget ? &idleCounters : nullptr,
+                             collectPassBudget ? &outputWaitNs : nullptr, ownerObservation,
+                             ownerMaintenanceDeadline);
 
-    if (idlePresentPass)
+    // Reconcile newly queued compositor evidence at the wait boundary even
+    // when the prior rendering gate was closed. Other reasons retain their
+    // own generations and the subsequent compatibility pass.
+    static_cast<void>(DispatchOwnerNativeWork(
+        KODI::APPLICATION::OwnerNativeWork::PRESENTATION_FEEDBACK));
+    // A compositor hint can prompt exact native fence observation without a render pass.
+    // The feedback cursor and frame callback gate retain their own authority.
+    static_cast<void>(DispatchOwnerNativeWork(
+        KODI::APPLICATION::OwnerNativeWork::WSI_FENCE_READINESS));
+
+    // A newly admitted or replenished queued source may be prepared independently
+    // of frame callback permission. The compatibility pass remains necessary.
+    if (!m_bStop && GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
+      static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::VIDEO_PREPARATION));
+
+    // A due held output or media frontier can progress without another GUI
+    // traversal. The ordinary pass retains all remaining compatibility duties.
+    DispatchDueOwnerNativeWork(pass, wakeGeneration, ownerMaintenanceDeadline);
+
+    if (collectPassBudget && pass.idlePresentPass)
     {
       const auto summaryNow = std::chrono::steady_clock::now();
       if (summaryNow - idlePresentSummaryTime >= std::chrono::seconds(1))
       {
         KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
             KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO,
-            "APP-IDLE-PRESENT-WAIT outputWaits={} outputEndedByGpuProgress={} "
-            "outputEndedByBound={} outputBoundMs={} outputPollFallbacks={} "
-            "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
-            "feedbackEndedByBound={} feedbackBoundMs={} feedbackWaitsGuiIdle={} "
-            "releaseWaits={} outputWaitsToSelectionStep={} admissionWaits={}",
-            idleCounters.idleOutputWaits, idleCounters.idleOutputWaitsProgressed,
-            idleCounters.idleOutputWaits - idleCounters.idleOutputWaitsProgressed,
-            IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000, idleCounters.idleOutputPollFallbacks,
-            IDLE_OUTPUT_POLL_MS, idleCounters.idleFeedbackWaits,
-            idleCounters.idleFeedbackWaitsNotified,
-            idleCounters.idleFeedbackWaits - idleCounters.idleFeedbackWaitsNotified,
-            IDLE_FEEDBACK_BOUND_MS, idleCounters.idleFeedbackWaitsGuiIdle,
-            idleCounters.idleReleaseWaits, idleCounters.idleOutputWaitsToSelectionStep,
-            idleCounters.idleAdmissionWaits);
-        idleCounters.idleOutputWaits = 0;
-        idleCounters.idleOutputWaitsProgressed = 0;
-        idleCounters.idleOutputPollFallbacks = 0;
-        idleCounters.idleFeedbackWaits = 0;
-        idleCounters.idleFeedbackWaitsNotified = 0;
-        idleCounters.idleFeedbackWaitsGuiIdle = 0;
-        idleCounters.idleReleaseWaits = 0;
-        idleCounters.idleOutputWaitsToSelectionStep = 0;
-        idleCounters.idleAdmissionWaits = 0;
+                  "APP-IDLE-PRESENT-WAIT outputWaits={} outputEndedByGpuProgress={} "
+                  "outputEndedByBound={} outputBoundMs={} outputPollFallbacks={} "
+                  "outputPollMs={} feedbackWaits={} feedbackEndedByWake={} "
+                  "feedbackEndedByBound={} feedbackBoundMs={} feedbackWaitsGuiIdle={} "
+                  "releaseWaits={} outputWaitsToSelectionStep={} admissionWaits={} "
+                  "videoAdmissionWaits={} videoAdmissionEndedByWake={} "
+                  "videoSelectionWaits={} videoSelectionEndedByWake={}",
+                  idleCounters.idleOutputWaits, idleCounters.idleOutputWaitsProgressed,
+                  idleCounters.idleOutputWaits - idleCounters.idleOutputWaitsProgressed,
+                  IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000, idleCounters.idleOutputPollFallbacks,
+                  IDLE_OUTPUT_POLL_MS, idleCounters.idleFeedbackWaits, idleCounters.idleFeedbackWaitsNotified,
+                  idleCounters.idleFeedbackWaits - idleCounters.idleFeedbackWaitsNotified, IDLE_FEEDBACK_BOUND_MS,
+                  idleCounters.idleFeedbackWaitsGuiIdle, idleCounters.idleReleaseWaits, idleCounters.idleOutputWaitsToSelectionStep,
+                  idleCounters.idleAdmissionWaits,
+                  idleCounters.idleVideoAdmissionWaits,
+                  idleCounters.idleVideoAdmissionWaitsNotified,
+                  idleCounters.idleVideoSelectionWaits,
+                  idleCounters.idleVideoSelectionWaitsNotified);
+        idleCounters = {};
         idlePresentSummaryTime = summaryNow;
       }
     }
-    if (budgetRefreshNs > 0)
+    if (collectPassBudget && budgetRefreshNs > 0)
     {
       const auto summaryNow = std::chrono::steady_clock::now();
       if (summaryNow - passBudgetSummaryTime >= std::chrono::seconds(1))
@@ -4030,6 +4812,13 @@ void CApplication::StartDeferredStartupVideoPlaybackIfReady()
 
 void CApplication::Process()
 {
+  // Nested render loops keep the same owner-service order as Run().
+  ProcessImmediateOwnerWork();
+  ServiceApplicationMaintenance();
+}
+
+void CApplication::ProcessImmediateOwnerWork()
+{
   using KODI::APPLICATION::ApplicationProcessTrace;
   using KODI::APPLICATION::ProcessOperation;
 
@@ -4046,8 +4835,10 @@ void CApplication::Process()
     CServiceBroker::GetAppMessenger()->ProcessWindowMessages();
   }
 
-  // handle any active scripts
-
+  // Only a pending script cleanup or a waiting external caller needs this
+  // handoff. Unknown language handlers retain their compatibility cadence.
+  auto& scriptManager = CScriptInvocationManager::GetInstance();
+  if (scriptManager.HasPendingOwnerWork() || m_WaitingExternalCalls != 0)
   {
     ApplicationProcessTrace contextHandoff(ProcessOperation::SCRIPT_PROCESS_CONTEXT_HANDOFF);
     // Allow processing of script threads to let them shut down properly.
@@ -4055,7 +4846,7 @@ void CApplication::Process()
     m_frameMoveGuard.unlock();
     {
       ApplicationProcessTrace scripts(ProcessOperation::SCRIPT_INVOCATION_PROCESS);
-      CScriptInvocationManager::GetInstance().Process();
+      scriptManager.Process();
     }
     {
       ApplicationProcessTrace guardReacquire(ProcessOperation::FRAME_MOVE_GUARD_REACQUIRE);
@@ -4077,13 +4868,193 @@ void CApplication::Process()
     ApplicationProcessTrace operation(ProcessOperation::SKIN_PENDING_RELOAD);
     GetComponent<CApplicationSkinHandling>()->ProcessPendingSkinReload();
   }
+}
 
-  // do any processing that isn't needed on each run
-  if (m_slowTimer.GetElapsedMilliseconds() > 500)
+bool CApplication::DispatchOwnerNativeWork(
+    KODI::APPLICATION::OwnerNativeWork operation,
+    std::optional<uint64_t> returnedGeneration,
+    uint64_t passGeneration)
+{
+  using KODI::APPLICATION::OwnerNativeWork;
+  if (m_bStop || !m_pMsgHandling)
+    return false;
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem)
+    return false;
+
+  auto& work = m_pMsgHandling->WorkAvailable();
+  if (work.IsClosed())
+    return false;
+  switch (operation)
   {
-    m_slowTimer.Reset();
-    ApplicationProcessTrace operation(ProcessOperation::PROCESS_SLOW);
-    ProcessSlow();
+    case OwnerNativeWork::EXECUTION:
+    {
+      // The cursor is shared by the ordinary and selective wait paths. The
+      // latter may only consume its exact wake, not a newer completion or a
+      // competing obligation. The backend bool proves a downstream wait, not
+      // simply reconciliation; false must retain ordinary owner servicing.
+      std::optional<CApplicationWakeSignal::ExactDispatchBoundary> boundary;
+      if (returnedGeneration)
+        boundary = CApplicationWakeSignal::ExactDispatchBoundary{*returnedGeneration, passGeneration};
+      bool downstream = false;
+      work.DispatchExactReasonSince(
+          ApplicationWakeReason::GPU_COMPLETION, m_lastOwnerExecutionNotification,
+          [&] {
+            if (!m_bStop && !work.IsClosed())
+            {
+              downstream = winSystem->ProgressOwnerExecutionCompletion();
+              // Preserve the exact downstream continuation contract. A preparation
+              // attempt may change dependencies, so never start one before rewaiting.
+              if (!downstream && !m_bStop && !work.IsClosed())
+              {
+                static_cast<void>(winSystem->ProgressOwnerVideoPreparation());
+                if (!m_bStop && !work.IsClosed())
+                  static_cast<void>(winSystem->ProgressOwnerSelectedVideoPublication());
+              }
+            }
+          }, boundary);
+      return downstream;
+    }
+    case OwnerNativeWork::PRESENTATION_FEEDBACK:
+    {
+      bool serviced = false;
+      work.DispatchExactReasonSince(
+          ApplicationWakeReason::PRESENTATION_FEEDBACK, m_lastOwnerFeedbackNotification,
+          [&] {
+            if (!m_bStop && !work.IsClosed())
+              serviced = winSystem->ProgressOwnerPresentationFeedback();
+          });
+      return serviced;
+    }
+    case OwnerNativeWork::WSI_FENCE_READINESS:
+    {
+      work.DispatchReasonsSince(CApplicationWakeSignal::WsiFenceObservationReasons(),
+                                m_lastOwnerWsiNotification, [&] {
+        if (!m_bStop && !work.IsClosed())
+          winSystem->ObserveOwnerWsiFenceReadiness();
+      });
+      return false; // A status observation does not authorize skipping other obligations.
+    }
+    case OwnerNativeWork::VIDEO_PREPARATION:
+    {
+      constexpr auto reasons =
+          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
+          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+      bool serviced = false;
+      work.DispatchReasonsSince(reasons, m_lastOwnerVideoPreparationNotification, [&] {
+        if (!m_bStop && !work.IsClosed())
+        {
+          serviced = winSystem->ProgressOwnerVideoPreparation();
+          if (!m_bStop && !work.IsClosed())
+            serviced = winSystem->ProgressOwnerSelectedVideoPublication() || serviced;
+        }
+      });
+      return serviced;
+    }
+    case OwnerNativeWork::VIDEO_SELECTION:
+    {
+      const bool selected = winSystem->ProgressOwnerVideoSelection();
+      if (selected && !m_bStop && !work.IsClosed())
+        static_cast<void>(winSystem->ProgressOwnerSelectedVideoPublication());
+      return selected;
+    }
+    case OwnerNativeWork::PRESENTATION_RELEASE:
+      return winSystem->ProgressOwnerPresentationRelease();
+    case OwnerNativeWork::NONE:
+      return false;
+  }
+  return false;
+}
+
+void CApplication::DispatchDueOwnerNativeWork(
+    const RenderPassOpportunity& pass,
+    uint64_t wakeGeneration,
+    std::optional<std::chrono::steady_clock::time_point> ownerMaintenanceDeadline)
+{
+  if (m_bStop || (!pass.idleAwaitingVideoSelection && !pass.idleAwaitingRelease) ||
+      !m_pMsgHandling ||
+      !ownerMaintenanceDeadline || ownerMaintenanceDeadline != m_fullscreenGuiProcessDeadline ||
+      m_fullscreenGuiWorkGeneration != m_guiWorkAtPassStart ||
+      !GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
+    return;
+
+  auto& work = m_pMsgHandling->WorkAvailable();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || winSystem->RequiresDisplayAdaptationPoll() ||
+      work.IsClosed() || work.Snapshot() != wakeGeneration)
+    return;
+
+  const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* const eventServer = CEventServer::GetInstance();
+  const auto appPlayer = GetComponent<CApplicationPlayer>();
+  if ((eventServer && eventServer->Running() && eventServer->HasPendingInput()) ||
+      windowManager.HasUnrenderedGuiChanges() || windowManager.HasPendingGuiPublication() ||
+      !CanMaintainFullscreenGuiProcessing(*appPlayer))
+    return;
+
+  const auto deadlines = winSystem->GetOwnerPresentationDeadlines();
+  const auto now = std::chrono::steady_clock::now();
+  if (m_bStop ||
+      !KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+          ownerMaintenanceDeadline, now, true, m_fullscreenGuiWorkGeneration,
+          work.SnapshotGuiWork()))
+    return;
+
+  const auto applicationMaintenance = GetApplicationMaintenanceDeadline();
+  const auto currentGeneration = work.Snapshot();
+  const auto operation = KODI::APPLICATION::SelectDueOwnerNativeWork(
+      pass, deadlines, applicationMaintenance, ownerMaintenanceDeadline,
+      now, wakeGeneration, currentGeneration, work.IsClosed());
+  // Selection and release may change publication or callback state. A fresh
+  // ordinary pass must observe that state; the old render observation is not
+  // a licence to dispatch another deadline or to start another wait.
+  static_cast<void>(DispatchOwnerNativeWork(operation));
+}
+
+std::optional<std::chrono::steady_clock::time_point> CApplication::GetApplicationMaintenanceDeadline() const
+{
+  return m_slowTimer.GetRunningDeadline(500ms);
+}
+
+void CApplication::ServiceApplicationMaintenance()
+{
+  if (m_bStop || !KODI::APPLICATION::OwnerMaintenanceDue(
+                     GetApplicationMaintenanceDeadline(), std::chrono::steady_clock::now()))
+    return;
+
+  // Consume before calling services: a service may enter a nested owner loop.
+  // Preserve the existing restart-on-service cadence, not a catch-up burst.
+  m_slowTimer.Reset();
+  KODI::APPLICATION::ApplicationProcessTrace operation(
+      KODI::APPLICATION::ProcessOperation::PROCESS_SLOW);
+  ProcessSlow();
+}
+
+void CApplication::WaitForNonRenderingWork(std::chrono::steady_clock::time_point passStart,
+                                           uint64_t wakeGeneration)
+{
+  auto deadline = KODI::APPLICATION::NonRenderingOwnerDeadline(
+      passStart, GetApplicationMaintenanceDeadline());
+  const auto now = std::chrono::steady_clock::now();
+  if (const auto* winSystem = CServiceBroker::GetWinSystem();
+      winSystem && winSystem->RequiresDisplayAdaptationPoll())
+    deadline = std::min(deadline, now + std::chrono::milliseconds(10));
+  if (m_bStop || now >= deadline)
+    return;
+
+  if (auto* const port = m_pMsgHandling.get())
+  {
+    // Like presentation waits, this boundary touches no GUI state. Release the
+    // owner guards while waiting and reacquire before servicing the next obligation.
+    CSingleExit exitGfx(CServiceBroker::GetWinSystem()->GetGfxContext());
+    CSingleExit exitFrameMove(m_frameMoveGuard);
+    port->WorkAvailable().WaitForReasonsUntil(
+        wakeGeneration, ~CApplicationWakeSignal::ReasonMask{0}, deadline);
+  }
+  else
+  {
+    // Startup/teardown compatibility when there is no live work port.
+    KODI::TIME::Sleep(std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
   }
 }
 

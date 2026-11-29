@@ -31,10 +31,11 @@ struct VulkanGuiGeometryAllocation
   VkDeviceSize vertexOffset{};
   VkDeviceSize indexOffset{};
   uint64_t arenaGeneration{};
+  uint32_t indexCount{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return buffer != VK_NULL_HANDLE && arenaGeneration != 0;
+    return buffer != VK_NULL_HANDLE && arenaGeneration != 0 && indexCount != 0;
   }
 };
 

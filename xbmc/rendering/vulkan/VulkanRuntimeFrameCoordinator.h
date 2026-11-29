@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanRuntimeCompositionGraph.h"
+#include "VulkanGuiPresentationDemand.h"
 #include "VulkanRuntimePqOutputGraph.h"
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanRuntimeVideoGraph.h"
@@ -29,6 +30,43 @@ enum class VulkanRuntimeFrameCoordinatorStatus
   COMPOSITION_FAILED,
   OUTPUT_FAILED,
   WAITING_FOR_REALIZATION,
+};
+
+//! Reason for an actual rejected video composition start, not permission to wait.
+//! Values 1-17 match the existing composition decision diagnostic codes.
+enum class VulkanVideoAdmissionRejection
+{
+  NONE = 0,
+  VIDEO_NOT_EXPECTED = 1,
+  NO_VIDEO_FRAME = 2,
+  INVALID_SOURCE_IDENTITY = 3,
+  CANONICAL_GEOMETRY_CONTRACT_INVALID = 4,
+  INVALID_PLACEMENT = 5,
+  MISSING_RENDERER_EXECUTION_GENERATION = 6,
+  MISSING_RUNTIME_GENERATION = 7,
+  VIDEO_GRAPH_UNAVAILABLE = 8,
+  PUBLICATION_SOURCE_MISMATCH = 9,
+  PUBLICATION_CURRENT_ABSENT = 10,
+  PUBLICATION_CURRENT_INVALID = 11,
+  PUBLICATION_CONTEXT_MISMATCH = 12,
+  COMPOSITION_RESOURCE_EXTENT_MISMATCH = 13,
+  COMPOSITION_RESOURCE_IDENTITY_MISMATCH = 14,
+  EXECUTION_TARGET_EXTENT_MISMATCH = 15,
+  PUBLICATION_NOT_CURRENT = 16,
+  WORK_TICKET_MISMATCH = 17,
+  EXACT_PUBLICATION_LOST = 18,
+  READ_LEASE_REJECTED = 19,
+  READ_LEASE_OWNERSHIP_OR_IDENTITY_MISMATCH = 20,
+  EXECUTOR_REJECTED = 21,
+};
+
+//! Caller-owned, single-call observation. NONE includes calls which only reconcile
+//! existing work. Source and ticket describe the rejected input, not an accepted lease.
+struct VulkanVideoAdmissionObservation
+{
+  VulkanVideoAdmissionRejection rejection{VulkanVideoAdmissionRejection::NONE};
+  std::optional<VideoPictureIdentity> source;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
 };
 
 [[nodiscard]] constexpr bool IsVideoCompositionExpected(bool renderManagerConfigured,
@@ -178,6 +216,29 @@ struct VulkanRuntimeFrameInput
                candidateInputRetentionLease->WorkTicket() &&
                *candidateInputRetentionLease->WorkTicket() == *workTicket));
     }
+    //! Revalidate exact source, semantic geometry and completed resource after resolution.
+    //! This is observation only; no resource use, callback or presentation permit is granted.
+    [[nodiscard]] bool MatchesIndependentSelectedPublication(
+        const KODI::VIDEO::VideoPresentationInfo& current,
+        const KODI::VIDEO::VideoPresentationWorkTicket& requested,
+        const VulkanCompletedVideoTargetSnapshot& exact) const noexcept
+    {
+      return IsValid() && !fieldOperation && current.IsCurrent() && !current.selectedFieldSample &&
+             current.fieldRequirement.deinterlace != KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
+             current.workTicket == std::optional{requested} && workTicket == current.workTicket &&
+             current.geometryPublication && current.geometryPublication->IsStructurallyValid() &&
+             current.geometryPublication->frame == source &&
+             current.geometryPublication->semantic.identity == geometry->semanticIdentity &&
+             exact.IsStructurallyValid() && exact.key.workTicket == workTicket &&
+             exact.key.source == source && !exact.key.fieldOutputOperation &&
+             exact.key.runtimeGeneration == runtimeGeneration &&
+             exact.key.rendererExecutionGeneration == rendererExecutionGeneration &&
+             exact.key.executionContext.contextGeneration == requested.executionContextGeneration &&
+             exact.key.targetGeneration == geometry->compositionResourceIdentity.targetGeneration &&
+             exact.key.imageGeneration == geometry->compositionResourceIdentity.imageGeneration &&
+             exact.extent.width == geometry->compositionResourceExtent.width &&
+             exact.extent.height == geometry->compositionResourceExtent.height;
+    }
   };
 
   bool videoExpected{};
@@ -190,6 +251,9 @@ struct VulkanRuntimeFrameInput
   uint64_t outputTransformGeneration{};
   uint64_t realizationGeneration{};
   VulkanCompositionMode compositionMode{VulkanCompositionMode::GUI_ONLY};
+  // Only the ordinary ACTIVE owner supplies this exact native target. Candidate, video and
+  // drain progression retain their existing admission contracts.
+  std::optional<VulkanWaylandPresentationTargetIdentity> ordinaryGuiDemandTarget;
 };
 
 //! Immutable identity of the controller-owned candidate for first-present SDR completion.
@@ -285,8 +349,18 @@ public:
   //! Progresses work already accepted by the GUI/video producer owners. This
   //! may consume a completed GUI lease and create downstream composition or
   //! output work, but it never begins a producer frame or admits source work.
+  [[nodiscard]] VulkanGuiPresentationDemand& GuiPresentationDemand() noexcept
+  {
+    return m_guiPresentationDemand;
+  }
+  [[nodiscard]] const VulkanGuiPresentationDemand& GuiPresentationDemand() const noexcept
+  {
+    return m_guiPresentationDemand;
+  }
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressAccepted(
-      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      const VulkanRuntimeFrameInput& input,
+      uint64_t diagnosticOpportunityIdentity = 0,
+      VulkanVideoAdmissionObservation* admission = nullptr) noexcept;
   //! True if input carries a valid VIDEO_GUI frame identity that has not yet
   //! been accepted by this coordinator. Stable GUI content is intentionally not
   //! an admission token.
@@ -301,7 +375,9 @@ public:
   //! Start only a gate-qualified same-video GUI refresh. Ordinary video, candidate and
   //! drain admissions continue through ProgressAccepted without changing their meaning.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressCurrentGuiRefresh(
-      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      const VulkanRuntimeFrameInput& input,
+      uint64_t diagnosticOpportunityIdentity = 0,
+      VulkanVideoAdmissionObservation* admission = nullptr) noexcept;
   //! Read-only source/ticket provenance for a completed VIDEO_GUI transaction. A queued
   //! preparation becomes the accepted baseline at adoption, even though StartImpl is skipped.
   [[nodiscard]] bool HasExactVideoGuiBaselineForDiagnostics(
@@ -313,6 +389,16 @@ public:
   }
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Reconcile(
       uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Earliest exact accepted composition/output dependency of the ordinary frame transaction.
+  //! Queued preparation, first-candidate and graph attachment have separate authority.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingFrameExecutionCompletion()
+      const noexcept;
+  //! Qualification for ordinary source-bearing SDR reconciliation only. Does not grant
+  //! new input admission, completion, or native presentation authority.
+  [[nodiscard]] bool CanReconcileAcceptedSdrVideo(uint64_t runtimeGeneration) const noexcept;
+  //! The narrower owner-wait continuation excludes earlier output and queued work.
+  [[nodiscard]] bool CanContinueAcceptedSdrComposition(
+      const VulkanRuntimeFrameInput::VideoFrame& current) const noexcept;
   //! Reconcile only accepted work after the runtime owner revokes an unpresented candidate.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileRevokedCandidate(
       uint64_t diagnosticOpportunityIdentity) noexcept;
@@ -567,10 +653,13 @@ private:
   };
 
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus Start(
-      const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      const VulkanRuntimeFrameInput& input,
+      uint64_t diagnosticOpportunityIdentity = 0,
+      VulkanVideoAdmissionObservation* admission = nullptr) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus StartImpl(
       const VulkanRuntimeFrameInput& input,
-      uint64_t diagnosticOpportunityIdentity) noexcept;
+      uint64_t diagnosticOpportunityIdentity,
+      VulkanVideoAdmissionRejection& rejection) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileImpl(
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileComposition(
@@ -603,6 +692,7 @@ private:
   VulkanRuntimeFrameCoordinatorStatus m_state{
       VulkanRuntimeFrameCoordinatorStatus::COMPLETE};
   VulkanRuntimeFrameInput m_input;
+  VulkanGuiPresentationDemand m_guiPresentationDemand;
   VulkanCompositionMode m_lastAcceptedCompositionMode{VulkanCompositionMode::GUI_ONLY};
   std::unique_ptr<VulkanCompositionDescriptorSet> m_compositionDescriptor;
   std::unique_ptr<VulkanRuntimeSdrOutputDescriptor> m_outputDescriptor;

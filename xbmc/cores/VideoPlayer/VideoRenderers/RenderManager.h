@@ -363,6 +363,9 @@ public:
   void UpdateSourceLifetimeTimeline(uint64_t timelineGeneration, std::string_view reason);
   void UpdateSourceLifetimeEpoch(uint32_t epoch, std::string_view reason);
   bool IsConfigured() const;
+  //! True only for an empty, running scheduler with no outstanding slot ownership.
+  //! Observation only: grants neither presentation authority nor permission to sleep.
+  [[nodiscard]] bool CanWaitForVideoProducer() const;
   void ToggleDebug();
   void ToggleDebugVideo();
 
@@ -394,6 +397,19 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
+  // Owner-local scheduling witness from an accepted EARLY decision. Initial
+  // delivery is single-use; a delivered witness can be revalidated without
+  // advancing selection or granting resource authority.
+  using EarlyVideoSelectionWindow = KODI::VIDEO::EarlyVideoSelectionWindow;
+  [[nodiscard]] std::optional<EarlyVideoSelectionWindow> ConsumeEarlyVideoSelectionWindow(
+      const VideoPictureIdentity& presentedSource);
+  [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrent(
+      const EarlyVideoSelectionWindow& observed) const;
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+  GetCurrentEarlyVideoSelectionDeadline(const KODI::VIDEO::VideoSelectionDeadline& observed) const;
+  // Selection only, on the registered application owner. A successful call
+  // means the scheduler evaluated the exact due frontier, not that it selected.
+  [[nodiscard]] bool ProgressOwnerVideoSelection(const KODI::VIDEO::VideoSelectionDeadline& observed);
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>
@@ -719,6 +735,10 @@ public:
    */
   bool HasVisibleOverlay() const;
 
+  //! Render-owner observation after FrameMove. Does not authorize GUI
+  //! resource reuse, consume invalidation, or progress presentation.
+  [[nodiscard]] bool CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork = nullptr) const;
+
   /**
    * If player uses buffering it has to wait for a buffer before it calls
    * AddVideoPicture and AddOverlay. The result explicitly describes whether
@@ -857,6 +877,9 @@ protected:
   [[nodiscard]] bool ValidatePresentationTargetUse(
       const RendererPresentationAuthorization& authorization) const;
 
+  [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrentLocked(
+      const EarlyVideoSelectionWindow& observed) const;
+  void ServiceFrameMoveSelectionLocked();
   void PrepareNextRender();
   std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> BuildPresentationSchedulerSnapshot(
       const DVDClockTimingSnapshot& clock,
@@ -875,7 +898,8 @@ protected:
       OutputAuthorizationPublicationRoute* publicationRoute = nullptr);
   SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
-      const CClockSync* proposedClockSync = nullptr);
+      const CClockSync* proposedClockSync = nullptr,
+      std::optional<double> unadjustedRenderPts = std::nullopt);
   SchedulerCycleDiagnostic BuildSchedulerCycleDiagnostic(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision,
@@ -1580,6 +1604,10 @@ protected:
   double m_lastNextFramePts{DVD_NOPTS_VALUE};
   CadenceHoldDiagnostic m_cadenceHoldDiagnostic;
   EPRESENTSTEP m_presentstep = PRESENT_IDLE; // m_presentlock
+  // Owner-local. A new frame move invalidates a delivered scheduling witness
+  // even if no subsequent EARLY decision is produced.
+  uint64_t m_earlyVideoSelectionGeneration{};
+  std::optional<EarlyVideoSelectionWindow> m_earlyVideoSelection;
   uint64_t m_frameMoveCount{0};
   uint64_t m_prepareNextRenderCount{0};
   uint64_t m_schedulerEvaluationCount{0};
@@ -1608,6 +1636,10 @@ protected:
                                   const PhysicalOwnershipCensus& census) const;
   [[nodiscard]] ShutdownPhysicalOwnershipScan ScanShutdownPhysicalOwnershipLocked() const;
 
+  [[nodiscard]] static bool IsRoutineSdrPreparationSuccessor(
+      const KODI::VIDEO::VideoOutputPreparationRequest& previous,
+      const KODI::VIDEO::VideoOutputPreparationRequest& next);
+  [[nodiscard]] bool IsVideoQueueReplenishmentLocked(const RenderFrameHandle& admitted) const;
   PresentationFrame GetCurrentPresentation() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationOutputDisposition
   GetVideoPresentationOutputDispositionLocked(
@@ -1651,6 +1683,10 @@ protected:
                                                    size_t reservationSlots,
                                                    RendererSubmissionCapacity backendCapacity);
   static PictureSubmissionResult ClassifySubmissionResult(RendererSubmissionStatus status);
+  // Borrow only within the existing presentation observation/lock scope.
+  // Never retain across slot mutation, unlock, or a backend/owner call.
+  const PresentationFrame* FindSlotPresentationLocked(const RenderFrameHandle& handle,
+                                                      RenderSlotState expected) const;
   std::optional<PresentationFrame> GetSlotPresentation(const RenderFrameHandle& handle,
                                                        RenderSlotState expected) const;
   int CountSlots(RenderSlotState state) const;

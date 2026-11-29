@@ -477,6 +477,30 @@ TEST_F(VulkanCommandPoolTest, InvalidTimelineDependencyIsRejectedBeforeQueueSubm
   EXPECT_EQ(command.submitCalls, 0);
 }
 
+TEST_F(VulkanCommandPoolTest, CommandStageIdentityIsResetOnAbortAndSlotReuse)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin origin{21, 7, Identity(), true};
+  VulkanCommandRecording canceled;
+  ASSERT_EQ(pool->Begin(canceled, Identity(), origin,
+                        KODI::UTILS::FlightVulkanCommandStage::GUI_TEXTURE_UPLOAD),
+            VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_EQ(canceled.stage, KODI::UTILS::FlightVulkanCommandStage::GUI_TEXTURE_UPLOAD);
+  ASSERT_EQ(pool->Abort(canceled, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  EXPECT_EQ(command.submitCalls, 0);
+
+  VulkanCommandRecording reused;
+  ASSERT_EQ(pool->Begin(reused, Identity(), origin,
+                        KODI::UTILS::FlightVulkanCommandStage::GUI_PIXEL_PROBE),
+            VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_NE(reused.instance, canceled.instance);
+  EXPECT_EQ(reused.slot, canceled.slot);
+  EXPECT_EQ(reused.stage, KODI::UTILS::FlightVulkanCommandStage::GUI_PIXEL_PROBE);
+  EXPECT_EQ(pool->Abort(reused, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  EXPECT_EQ(command.submitCalls, 0);
+}
+
 TEST_F(VulkanCommandPoolTest, PendingDoesNotReclaimAndCompleteDoes)
 {
   auto pool = Make(1); ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
@@ -998,4 +1022,98 @@ TEST_F(VulkanCommandPoolTest, IndependentTimestampSlotsRetainQueriesUntilTheirOw
   EXPECT_EQ(pool->Poll(b, Identity()), VulkanCommandPollStatus::COMPLETE);
   EXPECT_EQ(command.queryReads, 2);
   EXPECT_EQ(completionState.waitCalls, 0);
+}
+
+TEST_F(VulkanCommandPoolTest, RuntimeCompletionObservationUsesAcceptedMarkersInTimelineOrder)
+{
+  auto pool = Make(4);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin current{21, 7, Identity(), true};
+  const VulkanCommandOrigin predecessor{21, 6, Identity(), true};
+  VulkanCommandRecording firstSlot, secondSlot, foreign, recording;
+  ASSERT_EQ(pool->Begin(firstSlot, Identity(), current), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(secondSlot, Identity(), current), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(foreign, Identity(), predecessor), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(recording, Identity(), current), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion(current));
+  ASSERT_EQ(pool->End(foreign, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->End(firstSlot, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->End(secondSlot, Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion(current));
+
+  VulkanCompletionToken oldToken, firstToken, secondToken;
+  ASSERT_EQ(pool->Submit(foreign, Identity(), *completion, oldToken),
+            VulkanCommandSubmitStatus::SUCCESS);
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion(current));
+  // Submit slot 1 before slot 0: slot order is not execution order.
+  ASSERT_EQ(pool->Submit(secondSlot, Identity(), *completion, firstToken),
+            VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(firstSlot, Identity(), *completion, secondToken),
+            VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_LT(oldToken.timelineValue, firstToken.timelineValue);
+  ASSERT_LT(firstToken.timelineValue, secondToken.timelineValue);
+  const auto queries = completionState.queryCalls;
+  const auto waits = completionState.waitCalls;
+  const auto submits = command.submitCalls;
+  const auto first = pool->ObservePendingRuntimeCompletion(current);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->Token(), firstToken);
+  const auto old = pool->ObservePendingRuntimeCompletion(predecessor);
+  ASSERT_TRUE(old);
+  EXPECT_EQ(old->Token(), oldToken);
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion({22, 7, Identity(), true}));
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion({21, 7, Identity(20), true}));
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion({21, 7, Identity(), false}));
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion({}));
+  EXPECT_EQ(completionState.queryCalls, queries);
+  EXPECT_EQ(completionState.waitCalls, waits);
+  EXPECT_EQ(command.submitCalls, submits);
+
+  completionState.counter = secondToken.timelineValue;
+  // Observing a signalled dependency does not reclaim its command.
+  EXPECT_EQ(pool->ObservePendingRuntimeCompletion(current), first);
+  ASSERT_EQ(pool->Poll(secondSlot, Identity()), VulkanCommandPollStatus::COMPLETE);
+  const auto second = pool->ObservePendingRuntimeCompletion(current);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->Token(), secondToken);
+  ASSERT_EQ(pool->Poll(firstSlot, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion(current));
+  ASSERT_EQ(pool->Poll(foreign, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion(predecessor));
+  EXPECT_EQ(pool->Abort(recording, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  EXPECT_TRUE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, RuntimeCompletionObservationRejectsUnacceptedSubmission)
+{
+  auto pool = Make(2);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin current{21, 7, Identity(), true};
+  VulkanCommandRecording accepted, rejected;
+  ASSERT_EQ(pool->Begin(accepted, Identity(), current), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(rejected, Identity(), current), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(accepted, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->End(rejected, Identity()), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(pool->Submit(accepted, Identity(), *completion, token),
+            VulkanCommandSubmitStatus::SUCCESS);
+  command.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+  VulkanCompletionToken failedToken;
+  EXPECT_EQ(pool->Submit(rejected, Identity(), *completion,
+                         VulkanCommandSubmitSynchronization{}, failedToken),
+            VulkanCommandSubmitStatus::QUEUE_SUBMIT_FAILED);
+  ASSERT_EQ(pool->State(rejected.slot), VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE);
+  const auto pending = pool->ObservePendingRuntimeCompletion(current);
+  ASSERT_TRUE(pending);
+  EXPECT_EQ(pending->Token(), token);
+  completionState.counter = token.timelineValue;
+  ASSERT_EQ(pool->Poll(accepted, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(pool->ObservePendingRuntimeCompletion(current));
+  // Failed evidence remains a lifecycle obligation, never an accepted completion.
+  const auto shutdown = pool->ObserveShutdown();
+  ASSERT_EQ(shutdown.obligations.size(), 1U);
+  EXPECT_EQ(shutdown.obligations[0].instance, rejected.instance);
+  EXPECT_EQ(pool->ResolveShutdownObligation(shutdown.obligations[0], 0),
+            VulkanCommandShutdownResolveStatus::RESOLVED);
+  EXPECT_TRUE(pool->IsQuiescent());
 }

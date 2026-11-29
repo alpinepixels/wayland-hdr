@@ -13,6 +13,7 @@
 #include "GUIControlProfiler.h"
 #include "GUIInfoManager.h"
 #include "GUIMessage.h"
+#include "GUIProcessingObservation.h"
 #include "GUITexture.h"
 #include "GUIWindowManager.h"
 #include "ServiceBroker.h"
@@ -21,8 +22,12 @@
 #include "input/actions/ActionIDs.h"
 #include "input/mouse/MouseEvent.h"
 #include "input/mouse/MouseStat.h"
+#include "utils/FlightRecorder.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
+#include "guilib/WindowIDs.h"
+
+#include <cstdlib>
 
 using namespace KODI;
 using namespace GUILIB;
@@ -124,6 +129,9 @@ void CGUIControl::DynamicResourceAlloc(bool bOnOff)
 void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
 {
   CRect dirtyRegion = m_renderRegion;
+  const auto entryDirtyState = m_controlDirtyState;
+  const bool entryInvalidated = m_bInvalidated;
+  bool regionChanged = false;
 
   bool changed = (m_controlDirtyState & DIRTY_STATE_CONTROL) != 0 || (m_bInvalidated && IsVisible());
   m_controlDirtyState = 0;
@@ -131,6 +139,8 @@ void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyreg
   // If the control has an active animation, mark it as dirty even if culled because the
   // animation might change the alpha at a later time so processing needs to continue
   const bool animated = Animate(currentTime);
+  if (animated)
+    GUIProcessingObservationScope::ObserveCadence();
 
   const bool culled = m_transform.alpha <= 0.01f;
 
@@ -155,6 +165,7 @@ void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyreg
 
     if (dirtyRegion != m_renderRegion)
     {
+      regionChanged = true;
       dirtyRegion.Union(m_renderRegion);
       changed = true;
     }
@@ -171,6 +182,22 @@ void CGUIControl::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyreg
   if (changed)
   {
     dirtyregions.emplace_back(dirtyRegion);
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+          m_controlDirtyState,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_CONTROL_PROCESS_CAUSE),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           KODI::UTILS::CurrentFlightApplicationIteration(),
+           static_cast<uint64_t>(static_cast<int64_t>(GetParentID())),
+           static_cast<uint64_t>(static_cast<int64_t>(GetID())),
+           static_cast<uint64_t>(GetControlType()), animated, cullingChanged, entryDirtyState,
+           entryInvalidated, regionChanged,
+           static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(dirtyRegion.Width()))) |
+               (static_cast<uint64_t>(static_cast<uint32_t>(
+                    static_cast<int32_t>(dirtyRegion.Height())))
+                << 32),
+           currentTime});
   }
 }
 
@@ -179,6 +206,46 @@ void CGUIControl::Process(unsigned int currentTime, CDirtyRegionList &dirtyregio
   // update our render region
   m_renderRegion = CServiceBroker::GetWinSystem()->GetGfxContext().GenerateAABB(CalcRenderRegion());
   m_hasProcessed = true;
+}
+
+bool CGUIControl::CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const
+{
+  const bool visible = !ancestorHidden && IsVisible();
+  if (!layoutTemplate && visible && (!HasProcessed() || m_bInvalidated))
+    return false;
+
+  // Only known controls whose drawing is represented by the processing/dirty contract
+  // qualify. Composite controls must independently certify their descendants/layouts.
+  switch (GetControlType())
+  {
+    case GUICONTROL_BORDEREDIMAGE:
+    case GUICONTROL_BUTTON:
+    case GUICONTROL_COLORBUTTON:
+    case GUICONTROL_EDIT:
+    case GUICONTROL_FADELABEL:
+    case GUICONTROL_IMAGE:
+    case GUICONTROL_LABEL:
+    case GUICONTROL_LISTLABEL:
+    case GUICONTROL_MULTI_IMAGE:
+    case GUICONTROL_PROGRESS:
+    case GUICONTROL_RADIO:
+    case GUICONTROL_RANGES:
+    case GUICONTROL_SCROLLBAR:
+    case GUICONTROL_SETTINGS_SLIDER:
+    case GUICONTROL_SLIDER:
+    case GUICONTROL_SPIN:
+    case GUICONTROL_SPINEX:
+    case GUICONTROL_TEXTBOX:
+    case GUICONTROL_TOGGLEBUTTON:
+      return true;
+    case GUICONTROL_VIDEO:
+    case GUICONTROL_VISUALISATION:
+      // Estuary includes these in ordinary backgrounds. Hidden controls do not
+      // draw GUI content; RenderEx and application playback gates stay independent.
+      return !layoutTemplate && !visible;
+    default:
+      return false;
+  }
 }
 
 // the main render routine.
@@ -519,7 +586,22 @@ void CGUIControl::MarkDirtyRegion(const unsigned int dirtyState)
   if (!m_controlDirtyState && m_parentControl)
     m_parentControl->MarkDirtyRegion(DIRTY_STATE_CHILD);
 
+  const unsigned int previousState = m_controlDirtyState;
   m_controlDirtyState |= dirtyState;
+  if (previousState != m_controlDirtyState)
+  {
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
+          m_controlDirtyState,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::GUI_CONTROL_DIRTY_TRANSITION),
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           static_cast<uint64_t>(static_cast<int64_t>(GetParentID())),
+           static_cast<uint64_t>(static_cast<int64_t>(GetID())),
+           static_cast<uint64_t>(GetControlType()), previousState, m_controlDirtyState, dirtyState,
+           static_cast<uint64_t>(static_cast<int64_t>(m_parentControl ? m_parentControl->GetID() : 0)),
+           KODI::UTILS::CurrentFlightApplicationIteration(), 0, 0, 0});
+  }
 }
 
 CRect CGUIControl::CalcRenderRegion() const
@@ -879,8 +961,12 @@ bool CGUIControl::Animate(unsigned int currentTime)
   GUIVISIBLE visible = m_visible;
 
   m_transform.Reset();
-  bool changed = false;
+  // Preserve the identity reset even when animations have just been removed.
+  // Without animation definitions there is no effect that needs the center.
+  if (m_animations.empty())
+    return false;
 
+  bool changed = false;
   CPoint center(GetXPosition() + GetWidth() * 0.5f, GetYPosition() + GetHeight() * 0.5f);
   for (unsigned int i = 0; i < m_animations.size(); i++)
   {

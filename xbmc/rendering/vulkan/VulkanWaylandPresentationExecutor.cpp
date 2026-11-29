@@ -142,8 +142,11 @@ void VulkanWaylandPresentationExecutor::Contain(bool submitted) noexcept
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     uint32_t semaphoreIndex, uint64_t timeout,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-        beforeNativePresent) noexcept
+        beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   m_acquireAttempted = false;
   const ExecutorFlightResult flightResult(*this, 304);
   if (m_state != VulkanWaylandPresentationStatus::COMPLETE &&
@@ -277,7 +280,8 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
 
-  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::NATIVE_PRESENTATION) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     Contain(false);
@@ -396,10 +400,28 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
   }
   VulkanWaylandPresentOperation presentOperation{};
+  VulkanWaylandPresentOperationIdentity feedbackAttempt;
+  bool feedbackCreated{};
+  const auto issueHook = [&](const VulkanWaylandPresentOperationIdentity& operation)
+  {
+    if (m_feedbackOwner.beginIssue)
+    {
+      feedbackAttempt = operation;
+      if (!m_feedbackOwner.beginIssue(operation, feedbackCreated))
+        return false;
+    }
+    return !beforeNativePresent || beforeNativePresent(operation);
+  };
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
                                             m_acquired, presentOperation,
                                             m_diagnosticOpportunityIdentity,
-                                            beforeNativePresent);
+                                            issueHook);
+  if (feedbackCreated && m_feedbackOwner.finishIssue)
+    m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
+  if (feedbackAttempt.IsValid() && m_feedbackOwner.finishAttempt)
+    m_feedbackOwner.finishAttempt(feedbackAttempt, presentOperation);
+  if (nativePresentOperation)
+    *nativePresentOperation = presentOperation;
   const auto* presentedOutput =
       m_publication && m_publication->Current() ? &*m_publication->Current() : nullptr;
   if (KODI::UTILS::FlightRecorderIsEnabled() && presentedOutput && m_read.IsValid() &&
@@ -480,12 +502,18 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
              : VulkanWaylandPresentationStatus::SUCCESS;
 }
 
-VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile() noexcept
+VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile(
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   const ExecutorFlightResult flightResult(*this, 305);
   if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
   {
-    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout);
+    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout,
+                                beforeNativePresent, nativePresentOperation);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
         status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
       return status;

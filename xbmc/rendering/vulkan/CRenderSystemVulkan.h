@@ -57,6 +57,13 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus EndGuiFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelGuiFrame() noexcept;
   [[nodiscard]] bool HasRecordedGuiClear() const noexcept;
+  bool RecordGuiSubtitleContent(uint64_t epoch, uint64_t revision) noexcept override;
+  [[nodiscard]] bool HasCurrentGuiSubtitleContent(uint64_t epoch,
+                                                  uint64_t revision) const noexcept override;
+  //! Observe reusable completed GUI content without acquiring ownership.
+  //! Valid only within the current deferred GUI admission opportunity.
+  [[nodiscard]] bool CanReuseCurrentGuiPublication() const noexcept;
+  [[nodiscard]] bool CanReuseCurrentGuiOnlyPublication() const noexcept;
   void SetGuiAdmissionDeferred(bool deferred) noexcept { m_guiAdmissionDeferred = deferred; }
   void PresentRender(bool rendered, bool videoLayer) override;
   void InvalidateColorBuffer() override;
@@ -101,6 +108,8 @@ public:
   [[nodiscard]] bool IsFrameOpen() const noexcept { return m_state.frameOpen; }
 
 private:
+  [[nodiscard]] bool CanReuseCurrentGuiPublicationForMode(
+      bool videoExpected) const noexcept;
   [[nodiscard]] bool FlushPendingGuiClear() noexcept;
   [[nodiscard]] bool ShouldSuppressGuiRendering() const noexcept;
   void SubmitGuiTextureDrawItem(const GUITextureDrawItem& item,

@@ -13,6 +13,7 @@
 #include "GUIInfoManager.h"
 #include "GUIListItemLayout.h"
 #include "GUIMessage.h"
+#include "GUIProcessingObservation.h"
 #include "ServiceBroker.h"
 #include "guilib/GUIListItem.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
@@ -35,6 +36,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <unordered_set>
 
 #include <tinyxml.h>
 
@@ -127,7 +129,7 @@ CGUIBaseContainer::CGUIBaseContainer(const CGUIBaseContainer& other)
     m_unfocusActions(other.m_unfocusActions),
     m_matchTimer(other.m_matchTimer),
     m_match(other.m_match),
-    m_scrollItemsPerFrame(other.m_scrollItemsPerFrame),
+    m_scrollItemsPerFrame(0.0f),
     m_gestureActive(other.m_gestureActive),
     m_waitForScrollEnd(other.m_waitForScrollEnd),
     m_lastScrollValue(other.m_lastScrollValue)
@@ -158,6 +160,8 @@ void CGUIBaseContainer::DoProcess(unsigned int currentTime, CDirtyRegionList &di
 
   if (m_pageChangeTimer.IsRunning() && m_pageChangeTimer.GetElapsedMilliseconds() > 200)
     m_pageChangeTimer.Stop();
+  KODI::GUILIB::GUIProcessingObservationScope::ObserveTimer(
+      m_pageChangeTimer, std::chrono::milliseconds(200));
   m_wasReset = false;
 
   // if not visible, we reset the autoscroll timer
@@ -171,6 +175,9 @@ void CGUIBaseContainer::Process(unsigned int currentTime, CDirtyRegionList &dirt
 {
   // update our auto-scrolling as necessary
   UpdateAutoScrolling(currentTime);
+  // Auto-scroll is still driven by the display animation clock and a skin condition.
+  if (m_autoScrollCondition || m_gestureActive || m_waitForScrollEnd || m_scroller.IsScrolling())
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
 
   if (!m_waitForScrollEnd && !m_gestureActive)
     ValidateOffset();
@@ -257,7 +264,7 @@ void CGUIBaseContainer::ProcessItem(float posX,
   {
     if (!item->GetFocusedLayout())
     {
-      item->SetFocusedLayout(std::make_unique<CGUIListItemLayout>(*m_focusedLayout, this));
+      CreateItemLayout(*item, *m_focusedLayout, true);
     }
     if (item->GetFocusedLayout())
     {
@@ -283,8 +290,7 @@ void CGUIBaseContainer::ProcessItem(float posX,
       item->GetFocusedLayout()->SetFocusedItem(0);  // focus is not set
     if (!item->GetLayout())
     {
-      auto layout = std::make_unique<CGUIListItemLayout>(*m_layout, this);
-      item->SetLayout(std::move(layout));
+      CreateItemLayout(*item, *m_layout, false);
     }
     if (item->GetFocusedLayout() && item->GetFocusedLayout()->IsAnimating(ANIM_TYPE_UNFOCUS))
       item->GetFocusedLayout()->Process(item.get(), m_parentID, currentTime, dirtyregions);
@@ -293,6 +299,26 @@ void CGUIBaseContainer::ProcessItem(float posX,
   }
 
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
+}
+
+bool CGUIBaseContainer::CanRetainGuiOnlyControl(bool layoutTemplate, bool ancestorHidden) const
+{
+  const auto type = GetControlType();
+  if (type != GUICONTAINER_LIST && type != GUICONTAINER_FIXEDLIST &&
+      type != GUICONTAINER_PANEL && type != GUICONTAINER_WRAPLIST)
+    return false;
+
+  if (!layoutTemplate && !ancestorHidden && IsVisible() &&
+      (!HasProcessed() || m_bInvalidated))
+    return false;
+
+  // Item visibility is data-dependent. Qualify every possible normal and focused
+  // template, not only the selected template or the currently visible items.
+  // Production item layouts are cloned from these templates by ProcessItem.
+  const auto qualified = [](const CGUIListItemLayout& layout)
+  { return layout.CanRetainGuiOnlyControl(); };
+  return std::all_of(m_layouts.begin(), m_layouts.end(), qualified) &&
+         std::all_of(m_focusedLayouts.begin(), m_focusedLayouts.end(), qualified);
 }
 
 void CGUIBaseContainer::Render()
@@ -405,10 +431,66 @@ void CGUIBaseContainer::RenderItem(float posX, float posY, CGUIListItem *item, b
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
 }
 
+void CGUIBaseContainer::ResetHeldNavigation()
+{
+  m_heldNavigationAction = 0;
+  m_lastNavigationHoldTime = 0;
+  m_scrollItemsPerFrame = 0.0f;
+}
+
+unsigned int CGUIBaseContainer::AdvanceHeldNavigation(int actionId,
+                                                      unsigned int holdTime,
+                                                      unsigned int frameTime,
+                                                      unsigned int& frameDuration)
+{
+  const bool firstRepeat = m_heldNavigationAction != actionId ||
+                           holdTime < m_lastNavigationHoldTime;
+  if (firstRepeat)
+    ResetHeldNavigation();
+
+  m_heldNavigationAction = actionId;
+  m_lastNavigationHoldTime = holdTime;
+
+  const float speed = std::min(1.0f, static_cast<float>(holdTime - HOLD_TIME_START) /
+                                        (HOLD_TIME_END - HOLD_TIME_START));
+  frameDuration = std::min(frameTime - m_lastHoldTime, 50u);
+  // Preserve the existing sustained acceleration and elapsed-time cap.
+  const float maxSpeed = std::max(frameDuration * 0.001f * 30,
+                                  frameDuration * 0.001f * GetRows() / 7);
+  const float minSpeed = frameDuration * 0.001f * 10;
+  m_scrollItemsPerFrame += std::max(minSpeed, speed * maxSpeed);
+  m_lastHoldTime = frameTime;
+
+  const auto move = [&]() {
+    if (actionId == ACTION_MOVE_LEFT || actionId == ACTION_MOVE_UP)
+      MoveUp(false);
+    else
+      MoveDown(false);
+  };
+
+  // Never suppress the first repeat solely because its earned movement
+  // is fractional. Keep that fraction for the existing sustained cadence.
+  if (firstRepeat && m_scrollItemsPerFrame < 1.0f)
+  {
+    move();
+    return 1;
+  }
+
+  unsigned int movesApplied = 0;
+  while (m_scrollItemsPerFrame >= 1.0f)
+  {
+    move();
+    ++movesApplied;
+    m_scrollItemsPerFrame--;
+  }
+  return movesApplied;
+}
+
 bool CGUIBaseContainer::OnAction(const CAction &action)
 {
   if (action.GetID() == KEY_UNICODE)
   {
+    ResetHeldNavigation();
     std::string letter;
     g_charsetConverter.wToUTF8({action.GetUnicode()}, letter);
     OnJumpLetter(letter);
@@ -421,6 +503,8 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
                                 action.GetID() == ACTION_MOVE_RIGHT ||
                                 action.GetID() == ACTION_MOVE_UP ||
                                 action.GetID() == ACTION_MOVE_DOWN;
+  if (!navigationAction)
+    ResetHeldNavigation();
   const bool traceNavigation = navigationAction &&
                                KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled();
   const int selectedBefore = traceNavigation ? GetSelectedItem() : -1;
@@ -464,6 +548,7 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
     {
       if (!HasFocus())
       {
+        ResetHeldNavigation();
         recordNavigation(false, 0, 0);
         return false;
       }
@@ -471,43 +556,18 @@ bool CGUIBaseContainer::OnAction(const CAction &action)
       if (action.GetHoldTime() > HOLD_TIME_START &&
         ((m_orientation == VERTICAL && (action.GetID() == ACTION_MOVE_UP || action.GetID() == ACTION_MOVE_DOWN)) ||
          (m_orientation == HORIZONTAL && (action.GetID() == ACTION_MOVE_LEFT || action.GetID() == ACTION_MOVE_RIGHT))))
-      { // action is held down - repeat a number of times
-        float speed = std::min(1.0f, (float)(action.GetHoldTime() - HOLD_TIME_START) / (HOLD_TIME_END - HOLD_TIME_START));
-        unsigned int frameDuration = std::min(CTimeUtils::GetFrameTime() - m_lastHoldTime, 50u); // max 20fps
-
-        // maximal scroll rate is at least 30 items per second, and at most (item_rows/7) items per second
-        //  i.e. timed to take 7 seconds to traverse the list at full speed.
-        // minimal scroll rate is at least 10 items per second
-        float maxSpeed = std::max(frameDuration * 0.001f * 30, frameDuration * 0.001f * GetRows() / 7);
-        float minSpeed = frameDuration * 0.001f * 10;
-        m_scrollItemsPerFrame += std::max(minSpeed, speed*maxSpeed); // accelerate to max speed
-        m_lastHoldTime = CTimeUtils::GetFrameTime();
-
-        if(m_scrollItemsPerFrame < 1.0f)//not enough hold time accumulated for one step
-        {
-          recordNavigation(true, 0, frameDuration);
-          return true;
-        }
-
-        unsigned int movesApplied = 0;
-        while (m_scrollItemsPerFrame >= 1)
-        {
-          if (action.GetID() == ACTION_MOVE_LEFT || action.GetID() == ACTION_MOVE_UP)
-            MoveUp(false);
-          else
-            MoveDown(false);
-          ++movesApplied;
-          m_scrollItemsPerFrame--;
-        }
+      {
+        unsigned int frameDuration = 0;
+        const unsigned int movesApplied = AdvanceHeldNavigation(
+            action.GetID(), action.GetHoldTime(), CTimeUtils::GetFrameTime(), frameDuration);
         recordNavigation(true, movesApplied, frameDuration);
         return true;
       }
       else
       {
-        //if HOLD_TIME_START is reached we need
-        //a sane initial value for calculating m_scrollItemsPerPage
+        // An ordinary press ends the previous held-navigation sequence.
         m_lastHoldTime = CTimeUtils::GetFrameTime();
-        m_scrollItemsPerFrame = 0.0f;
+        ResetHeldNavigation();
         const bool handled = CGUIControl::OnAction(action);
         recordNavigation(handled, 0, 0);
         return handled;
@@ -1036,6 +1096,7 @@ void CGUIBaseContainer::SetFocus(bool bOnOff)
 {
   if (bOnOff != HasFocus())
   {
+    ResetHeldNavigation();
     SetInvalid();
     m_lastItem.reset();
   }
@@ -1153,10 +1214,9 @@ void CGUIBaseContainer::UpdateVisibility(const CGUIListItem *item)
 void CGUIBaseContainer::AssignDepth()
 {
   std::shared_ptr<CGUIListItem> focusedItem = nullptr;
-  int32_t current = 0;
-
-  for (const auto& item : m_items)
+  const auto assignItemDepth = [&](int current)
   {
+    const auto& item = m_items[current];
     bool focused = (current == GetOffset() + GetCursor());
     if (focused)
     {
@@ -1169,7 +1229,17 @@ void CGUIBaseContainer::AssignDepth()
       if (item->GetLayout())
         item->GetLayout()->AssignDepth();
     }
-    current++;
+  };
+
+  if (m_items.size() < MATERIALIZED_INDEX_MIN_ITEMS)
+  {
+    for (int current = 0; current < static_cast<int>(m_items.size()); ++current)
+      assignItemDepth(current);
+  }
+  else
+  {
+    for (int current : GetMaterializedItemIndices())
+      assignItemDepth(current);
   }
 
   if (focusedItem)
@@ -1401,6 +1471,12 @@ void CGUIBaseContainer::UpdateScrollOffset(unsigned int currentTime)
     m_lastScrollStartTimer.Stop();
     SetCursor(GetCursor());
   }
+
+  if (m_scroller.IsScrolling())
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
+  else
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveTimer(
+        m_lastScrollStartTimer, std::chrono::milliseconds(SCROLLING_GAP));
 }
 
 int CGUIBaseContainer::CorrectOffset(int offset, int cursor) const
@@ -1410,7 +1486,9 @@ int CGUIBaseContainer::CorrectOffset(int offset, int cursor) const
 
 void CGUIBaseContainer::Reset()
 {
+  ResetHeldNavigation();
   m_wasReset = true;
+  InvalidateMaterializedItems();
   for (const auto& item : m_items)
     item->FreeMemory();
   m_items.clear();
@@ -1428,6 +1506,7 @@ void CGUIBaseContainer::LoadLayout(TiXmlElement *layout)
     m_layouts.back().LoadLayout(itemElement, GetParentID(), false, m_width, m_height);
     itemElement = itemElement->NextSiblingElement("itemlayout");
     m_layouts.back().SetParentControl(this);
+    CGUIListItemLayout::InvalidateRetentionTemplateCache();
   }
   itemElement = layout->FirstChildElement("focusedlayout");
   while (itemElement)
@@ -1436,6 +1515,7 @@ void CGUIBaseContainer::LoadLayout(TiXmlElement *layout)
     m_focusedLayouts.back().LoadLayout(itemElement, GetParentID(), true, m_width, m_height);
     itemElement = itemElement->NextSiblingElement("focusedlayout");
     m_focusedLayouts.back().SetParentControl(this);
+    CGUIListItemLayout::InvalidateRetentionTemplateCache();
   }
 }
 
@@ -1460,8 +1540,113 @@ void CGUIBaseContainer::SetRenderOffset(const CPoint &offset)
   m_renderOffset = offset;
 }
 
+void CGUIBaseContainer::InvalidateMaterializedItems()
+{
+  m_materializedItemIndices.clear();
+  m_materializedRevision.reset();
+  m_materializedItemsUnique.reset();
+  m_materializedItemCount = 0;
+}
+
+bool CGUIBaseContainer::HasCurrentMaterializedItemIndex() const
+{
+  return m_materializedItemCount == m_items.size() &&
+         m_materializedRevision == CGUIListItem::GetLayoutMaterializationRevision();
+}
+
+const std::vector<int>& CGUIBaseContainer::GetMaterializedItemIndices()
+{
+  if (m_materializedItemCount != m_items.size())
+    InvalidateMaterializedItems();
+
+  const auto revision = CGUIListItem::GetLayoutMaterializationRevision();
+  if (m_materializedRevision != revision)
+  {
+    // A shared item may have gained a layout outside this container. Reconcile
+    // with the complete membership before relying on the sparse index.
+    m_materializedItemIndices.clear();
+    std::unordered_set<const CGUIListItem*> identities;
+    if (!m_materializedItemsUnique.has_value())
+      identities.reserve(m_items.size());
+    bool unique = true;
+    for (int index = 0; index < static_cast<int>(m_items.size()); ++index)
+    {
+      const auto& item = m_items[index];
+      if (!m_materializedItemsUnique.has_value() && !identities.insert(item.get()).second)
+        unique = false;
+      if (item->GetLayout() || item->GetFocusedLayout())
+        m_materializedItemIndices.emplace_back(index);
+    }
+    if (!m_materializedItemsUnique.has_value())
+      m_materializedItemsUnique = unique;
+    m_materializedItemCount = m_items.size();
+    m_materializedRevision = revision;
+  }
+  else
+  {
+    // Removal does not require a full rescan. Items can release their layouts
+    // independently of a container, so discard stale entries before use.
+    std::erase_if(m_materializedItemIndices,
+                  [this](int index)
+                  {
+                    return !m_items[index]->GetLayout() && !m_items[index]->GetFocusedLayout();
+                  });
+  }
+  return m_materializedItemIndices;
+}
+
+void CGUIBaseContainer::CreateItemLayout(CGUIListItem& item,
+                                         const CGUIListItemLayout& layout,
+                                         bool focused)
+{
+  const auto revision = CGUIListItem::GetLayoutMaterializationRevision();
+  const auto position = item.GetCurrentItem(); // one-based, set before ProcessItem
+  const bool track = m_materializedItemsUnique.value_or(false) &&
+                     m_materializedItemCount == m_items.size() &&
+                     m_materializedRevision == revision && position > 0 &&
+                     position <= m_items.size() && m_items[position - 1].get() == &item &&
+                     !item.GetLayout() && !item.GetFocusedLayout();
+
+  auto created = std::make_unique<CGUIListItemLayout>(layout, this);
+  if (focused)
+    item.SetFocusedLayout(std::move(created));
+  else
+    item.SetLayout(std::move(created));
+
+  // Account for our own first materialization without scanning the full list.
+  // Duplicate identities or any intervening materialization elsewhere leave
+  // the revision stale and force reconciliation on the next lookup.
+  if (track && m_materializedItemsUnique.value_or(false) && m_materializedRevision == revision &&
+      m_materializedItemCount == m_items.size() && position <= m_items.size() &&
+      m_items[position - 1].get() == &item &&
+      CGUIListItem::GetLayoutMaterializationRevision() == revision + 1)
+  {
+    const int index = static_cast<int>(position - 1);
+    const auto it = std::lower_bound(m_materializedItemIndices.begin(),
+                                     m_materializedItemIndices.end(), index);
+    if (it == m_materializedItemIndices.end() || *it != index)
+      m_materializedItemIndices.insert(it, index);
+    m_materializedRevision = revision + 1;
+  }
+}
+
 void CGUIBaseContainer::FreeMemory(int keepStart, int keepEnd)
 {
+  if (m_items.size() >= MATERIALIZED_INDEX_MIN_ITEMS)
+  {
+    // Preserve the original inclusive keep range (including wrapping) and
+    // list order. A shared item occurring outside the range is released even
+    // if another occurrence is inside it, as in the original full scan.
+    for (int index : GetMaterializedItemIndices())
+    {
+      const bool release = keepStart < keepEnd ? index < keepStart || index > keepEnd
+                                              : index > keepEnd && index < keepStart;
+      if (release)
+        m_items[index]->FreeMemory();
+    }
+    return;
+  }
+
   if (keepStart < keepEnd)
   { // remove before keepStart and after keepEnd
     for (int i = 0; i < keepStart && i < (int)m_items.size(); ++i)

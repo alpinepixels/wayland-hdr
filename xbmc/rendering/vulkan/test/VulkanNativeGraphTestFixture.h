@@ -348,6 +348,12 @@ inline VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice, uint32_t, uint32_t, V
 }
 inline VKAPI_ATTR void VKAPI_CALL CmdBeginRendering(VkCommandBuffer, const VkRenderingInfo*) {}
 inline VKAPI_ATTR void VKAPI_CALL CmdEndRendering(VkCommandBuffer) {}
+inline VKAPI_ATTR void VKAPI_CALL CmdClearAttachments(
+    VkCommandBuffer, uint32_t, const VkClearAttachment*,
+    uint32_t, const VkClearRect*)
+{
+  g_state->events.emplace_back("ClearAttachments");
+}
 inline VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceProcAddress(VkDevice, const char* name)
 {
   if (std::strcmp(name, "vkDeviceWaitIdle") == 0)
@@ -908,6 +914,7 @@ inline VulkanNativeRuntimeRecipe GuiOnlyRecipe()
   recipe.guiImageApi = ImageApi();
   recipe.guiOffscreenApi = OffscreenApi();
   recipe.guiDrawApi = {BeginRendering, EndRendering};
+  recipe.guiDrawApi.clearAttachments = CmdClearAttachments;
   recipe.compositionPoolGeneration = 1;
   recipe.compositionPipelineApi = PipelineApi();
   recipe.compositionImageApi = ImageApi();

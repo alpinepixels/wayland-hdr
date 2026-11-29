@@ -105,8 +105,13 @@ public:
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
                                                         uint64_t timeout = 0,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
-          beforeNativePresent = {}) noexcept;
-  [[nodiscard]] VulkanWaylandPresentationStatus Reconcile() noexcept;
+          beforeNativePresent = {},
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
+  //! A deferred acquire can issue native presentation. Hooks belong to this call only.
+  [[nodiscard]] VulkanWaylandPresentationStatus Reconcile(
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {},
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
   [[nodiscard]] bool IsPending() const noexcept
   {
     return m_state == VulkanWaylandPresentationStatus::PENDING ||
@@ -138,6 +143,10 @@ public:
   void SetDiagnosticOpportunityIdentity(uint64_t identity) noexcept
   {
     m_diagnosticOpportunityIdentity = identity;
+  }
+  void SetNativeFeedbackOwner(const VulkanWaylandNativeFeedbackOwner& owner)
+  {
+    m_feedbackOwner = owner;
   }
   void SetPresentationFeedbackIdentity(uint64_t identity) noexcept
   {
@@ -173,6 +182,7 @@ private:
   VulkanCommandOrigin m_commandOrigin;
   uint64_t m_diagnosticOpportunityIdentity{};
   uint64_t m_presentationFeedbackIdentity{};
+  VulkanWaylandNativeFeedbackOwner m_feedbackOwner;
   bool m_acquireAttempted{};
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};

@@ -350,12 +350,18 @@ void CInputManager::QueueAction(const CAction& action)
   }
 
   m_queuedActions.push_back(action);
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::APP_INPUT);
 }
 
 void CInputManager::QueueCecKey(const CKey& key)
 {
   std::unique_lock lock(m_cecKeyMutex);
   m_queuedCecKeys.emplace_back(key);
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::APP_INPUT);
 }
 
 bool CInputManager::Process(int windowId, float frameTime)

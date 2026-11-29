@@ -360,6 +360,22 @@ VulkanGuiTargetPoolStatus VulkanGuiFrameBridge::ReleaseRetainedCurrentContent(
   return status;
 }
 
+std::optional<VulkanGuiCurrentContentIdentity> VulkanGuiFrameBridge::ObserveCurrentContent() const noexcept
+{
+  if (m_completedLease)
+  {
+    const auto view = m_completedLease->View();
+    if (!view.IsValid())
+      return std::nullopt;
+    return VulkanGuiCurrentContentIdentity{
+        view.Identity(), view.ContentGeneration(), view.ImageGeneration(),
+        view.NavigationMutationIdentity(), view.InputIdentity(), view.ApplicationIteration(),
+        view.NavigationEventWatermark(), view.WatermarkInputIdentity(),
+        view.WatermarkApplicationIteration()};
+  }
+  return m_pool ? m_pool->CurrentContentIdentity() : std::nullopt;
+}
+
 std::optional<VulkanGuiCompletedTargetLease> VulkanGuiFrameBridge::AcquireCurrentLease() noexcept
 {
   if (m_completedLease)

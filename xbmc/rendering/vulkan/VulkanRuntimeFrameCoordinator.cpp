@@ -132,8 +132,12 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Advance(
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccepted(
-    const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity) noexcept
+    const VulkanRuntimeFrameInput& input,
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionObservation* admission) noexcept
 {
+  if (admission)
+    *admission = {};
   if (!diagnosticOpportunityIdentity)
     diagnosticOpportunityIdentity = KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity();
   if (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
@@ -148,19 +152,44 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccep
   }
   if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
     return m_state;
-  return Start(input, diagnosticOpportunityIdentity);
+  // The existing pending transaction and SDR flight have been reconciled above. Only NEW
+  // ordinary GUI composition requires demand; capacity and GPU completion do not create it.
+  if (input.ordinaryGuiDemandTarget && !input.videoExpected &&
+      input.compositionMode == VulkanCompositionMode::GUI_ONLY && m_gui)
+  {
+    const auto content = m_gui->Frame().ObserveCurrentContent();
+    if (content && m_guiPresentationDemand.Covers({*content, *input.ordinaryGuiDemandTarget,
+                                                  input.outputTransformGeneration,
+                                                  input.realizationGeneration}))
+      return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+  }
+  return Start(input, diagnosticOpportunityIdentity, admission);
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
-    const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity) noexcept
+    const VulkanRuntimeFrameInput& input,
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionObservation* admission) noexcept
 {
+  if (admission)
+    *admission = {};
   if (!diagnosticOpportunityIdentity)
     diagnosticOpportunityIdentity = KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity();
   m_diagnosticTransactionIdentity = KODI::UTILS::FlightRecorderIsEnabled()
                                         ? KODI::UTILS::NextFlightDiagnosticIdentity()
                                         : 0;
   const auto stateBefore = m_state;
-  const auto result = StartImpl(input, diagnosticOpportunityIdentity);
+  auto rejection = VulkanVideoAdmissionRejection::NONE;
+  const auto result = StartImpl(input, diagnosticOpportunityIdentity, rejection);
+  if (admission && result == VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE)
+  {
+    admission->rejection = rejection;
+    if (input.videoFrame)
+    {
+      admission->source = input.videoFrame->source;
+      admission->workTicket = input.videoFrame->workTicket;
+    }
+  }
   if (KODI::UTILS::FlightRecorderIsEnabled())
   {
     const auto* frame = input.videoFrame ? &*input.videoFrame : nullptr;
@@ -790,18 +819,23 @@ bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressCurrentGuiRefresh(
-    const VulkanRuntimeFrameInput& input, uint64_t diagnosticOpportunityIdentity) noexcept
+    const VulkanRuntimeFrameInput& input,
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionObservation* admission) noexcept
 {
+  if (admission)
+    *admission = {};
   if (!HasEligibleCurrentGuiRefresh(input))
     return m_state;
   // StartImpl retains all nine GUI provenance fields and uses the original
   // completed-video stable read, composition and PQ output-lease contracts.
-  return ProgressAccepted(input, diagnosticOpportunityIdentity);
+  return ProgressAccepted(input, diagnosticOpportunityIdentity, admission);
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     const VulkanRuntimeFrameInput& input,
-    uint64_t diagnosticOpportunityIdentity) noexcept
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionRejection& rejection) noexcept
 {
   auto compositionMode = input.compositionMode;
   auto effectiveInput = input;
@@ -824,42 +858,42 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     const char* reason = "EXACT_VIDEO_PUBLICATION";
     if (!input.videoExpected)
     {
-      decision = 1;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::VIDEO_NOT_EXPECTED);
       reason = "VIDEO_NOT_EXPECTED";
     }
     else if (!frame)
     {
-      decision = 2;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::NO_VIDEO_FRAME);
       reason = "NO_VIDEO_FRAME";
     }
     else if (!frame->source.IsPresentationAdmissible())
     {
-      decision = 3;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::INVALID_SOURCE_IDENTITY);
       reason = "INVALID_SOURCE_IDENTITY";
     }
     else if (!frame->IsValid())
     {
-      decision = 4;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::CANONICAL_GEOMETRY_CONTRACT_INVALID);
       reason = "CANONICAL_GEOMETRY_CONTRACT_INVALID";
     }
     else if (!frame->placement.IsStructurallyValid())
     {
-      decision = 5;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::INVALID_PLACEMENT);
       reason = "INVALID_PLACEMENT";
     }
     else if (frame->rendererExecutionGeneration == 0)
     {
-      decision = 6;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::MISSING_RENDERER_EXECUTION_GENERATION);
       reason = "MISSING_RENDERER_EXECUTION_GENERATION";
     }
     else if (frame->runtimeGeneration == 0)
     {
-      decision = 7;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::MISSING_RUNTIME_GENERATION);
       reason = "MISSING_RUNTIME_GENERATION";
     }
     else if (!m_video)
     {
-      decision = 8;
+      decision = static_cast<int>(VulkanVideoAdmissionRejection::VIDEO_GRAPH_UNAVAILABLE);
       reason = "VIDEO_GRAPH_UNAVAILABLE";
     }
     else
@@ -877,26 +911,27 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
       current = publications.exact;
       if (!current)
       {
-        decision = latest ? 9 : 10;
+        decision = static_cast<int>(latest ? VulkanVideoAdmissionRejection::PUBLICATION_SOURCE_MISMATCH
+                                           : VulkanVideoAdmissionRejection::PUBLICATION_CURRENT_ABSENT);
         reason = latest ? "PUBLICATION_SOURCE_MISMATCH" : "PUBLICATION_CURRENT_ABSENT";
       }
       else if (!current->IsStructurallyValid())
       {
         current.reset();
-        decision = 11;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::PUBLICATION_CURRENT_INVALID);
         reason = "PUBLICATION_CURRENT_INVALID";
       }
       else if (current->key.executionContext != m_composition->ExecutionContext())
       {
         current.reset();
-        decision = 12;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::PUBLICATION_CONTEXT_MISMATCH);
         reason = "PUBLICATION_CONTEXT_MISMATCH";
       }
       else if (current->extent.width != frame->geometry->compositionResourceExtent.width ||
                current->extent.height != frame->geometry->compositionResourceExtent.height)
       {
         current.reset();
-        decision = 13;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::COMPOSITION_RESOURCE_EXTENT_MISMATCH);
         reason = "COMPOSITION_RESOURCE_EXTENT_MISMATCH";
       }
       else if (current->key.targetGeneration !=
@@ -905,14 +940,14 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                    frame->geometry->compositionResourceIdentity.imageGeneration)
       {
         current.reset();
-        decision = 14;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::COMPOSITION_RESOURCE_IDENTITY_MISMATCH);
         reason = "COMPOSITION_RESOURCE_IDENTITY_MISMATCH";
       }
       else if (m_composition->Targets().Extent().width != frame->geometry->targetExtent.width ||
                m_composition->Targets().Extent().height != frame->geometry->targetExtent.height)
       {
         current.reset();
-        decision = 15;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::EXECUTION_TARGET_EXTENT_MISMATCH);
         reason = "EXECUTION_TARGET_EXTENT_MISMATCH";
       }
       else if (!(frame->fieldOperation
@@ -925,13 +960,13 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                                              current->key.imageGeneration)))
       {
         current.reset();
-        decision = 16;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::PUBLICATION_NOT_CURRENT);
         reason = "PUBLICATION_NOT_CURRENT";
       }
       else if (current->key.workTicket != frame->workTicket)
       {
         current.reset();
-        decision = 17;
+        decision = static_cast<int>(VulkanVideoAdmissionRejection::WORK_TICKET_MISMATCH);
         reason = "WORK_TICKET_MISMATCH";
       }
     }
@@ -962,6 +997,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
         // RenderManager supplies an exact current frame and completed T. Explicit GUI_ONLY
         // requests remain independent and continue through the normal path. No target, lease,
         // composition or presentation authority is acquired on this branch.
+        rejection = static_cast<VulkanVideoAdmissionRejection>(decision);
         return VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
       }
       compositionMode = VulkanCompositionMode::GUI_ONLY;
@@ -1055,6 +1091,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
   VulkanGuiCompletedTargetView guiView;
   VulkanGuiTargetSlotIdentity guiContentIdentity;
   uint64_t guiContentGeneration{};
+  std::optional<VulkanGuiPresentationDemandIdentity> ordinaryGuiDemand;
   if (HasGuiCompositionInput(compositionMode))
   {
     guiLease = m_gui->Frame().AcquireCurrentLease();
@@ -1074,6 +1111,29 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     guiContentGeneration = guiView.ContentGeneration();
     if (guiContentGeneration == 0)
       return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+    if (compositionMode == VulkanCompositionMode::GUI_ONLY && !input.videoExpected &&
+        input.ordinaryGuiDemandTarget)
+    {
+      const VulkanGuiCurrentContentIdentity content{
+          guiContentIdentity, guiContentGeneration, guiView.ImageGeneration(),
+          guiView.NavigationMutationIdentity(), guiView.InputIdentity(),
+          guiView.ApplicationIteration(), guiView.NavigationEventWatermark(),
+          guiView.WatermarkInputIdentity(), guiView.WatermarkApplicationIteration()};
+      const VulkanGuiPresentationDemandIdentity demand{
+          content, *input.ordinaryGuiDemandTarget, input.outputTransformGeneration,
+          input.realizationGeneration};
+      if (demand.IsValid())
+      {
+        if (m_guiPresentationDemand.Covers(demand))
+        {
+          const auto released = m_gui->Targets().ReleaseUnconsumed(*guiLease);
+          if (released != VulkanGuiTargetPoolStatus::ACQUIRED)
+            return m_state = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
+          return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+        }
+        ordinaryGuiDemand = demand;
+      }
+    }
   }
   if (IsVideoCompositionMode(compositionMode) && effectiveInput.videoFrame &&
       (effectiveInput.videoFrame->workTicket ||
@@ -1147,7 +1207,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
   if (IsVideoCompositionMode(compositionMode))
   {
     if (!current || !m_video)
+    {
+      rejection = VulkanVideoAdmissionRejection::EXACT_PUBLICATION_LOST;
       return m_state = VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
+    }
     exactVideoLease.emplace();
     const auto acquired = m_video->AcquireExactRead(
         *current, m_composition->CompletionAuthority(), *exactVideoLease);
@@ -1176,6 +1239,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
         // COMPLETE so the existing runtime owner retries this same exact snapshot.
         return VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY;
       }
+      rejection = VulkanVideoAdmissionRejection::READ_LEASE_REJECTED;
       return m_state = VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
     }
     videoView = exactVideoLease->View();
@@ -1204,6 +1268,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     {
       static_cast<void>(exactVideoLease->ReleaseUnconsumed());
       exactVideoLease.reset();
+      rejection = VulkanVideoAdmissionRejection::READ_LEASE_OWNERSHIP_OR_IDENTITY_MISMATCH;
       return m_state = VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
     }
   }
@@ -1333,6 +1398,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
       // Gate 22 is the executor's own observation of producer contention.
       if (reject->failedGate == 22)
         return VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY;
+      if (IsVideoCompositionMode(compositionMode))
+        rejection = VulkanVideoAdmissionRejection::EXECUTOR_REJECTED;
       return IsVideoCompositionMode(compositionMode)
                  ? VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE
                  : VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
@@ -1343,6 +1410,14 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                 : VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   if (compositionResult != VulkanCompositionFrameStatus::SUCCESS)
     return m_state;
+  // The executor has accepted the exact lease and composition target. Rejections above must
+  // never extinguish a demand, and the target identity must be captured before it is moved
+  // into the existing chained output transaction below.
+  if (ordinaryGuiDemand)
+  {
+    if (const auto target = m_composition->Executor().OutputTargetIdentity())
+      static_cast<void>(m_guiPresentationDemand.Accept(*ordinaryGuiDemand, *target));
+  }
   if (IsVideoCompositionMode(compositionMode) && m_pqOutput)
   {
     auto pending = m_composition->Executor().TakePendingVideoGui();
@@ -1515,6 +1590,93 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Reconcile(
          static_cast<uint64_t>(m_outputDescriptor != nullptr) |
              (static_cast<uint64_t>(outputBefore + 1) << 16U)});
   return result;
+}
+
+std::optional<VulkanCompletionToken>
+VulkanRuntimeFrameCoordinator::ObservePendingFrameExecutionCompletion() const noexcept
+{
+  if (!m_composition || m_pendingVideo || m_heldFirstCandidateSdr ||
+      m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
+      m_firstCandidateSdrCancellationRequested ||
+      (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING &&
+       !(m_state == VulkanRuntimeFrameCoordinatorStatus::COMPLETE && m_sdrOutputFlight)))
+    return std::nullopt;
+
+  // Executor PENDING states carry issued completion tokens for accepted work. Do not
+  // observe the separate preparation executor or derive a hypothetical timeline value.
+  const auto composition = m_composition->Executor().PendingCompletionToken();
+  std::optional<VulkanCompletionToken> output;
+  if (m_output && (m_sdrOutputFlight || m_pendingSdrSubmitted || m_outputDescriptor))
+  {
+    const auto& executor = m_output->Executor();
+    if (executor.State() == VulkanSdrOutputExecutorStatus::PENDING &&
+        executor.HasOutputLease() && executor.CompletionToken().IsValid())
+      output = executor.CompletionToken();
+  }
+  if (m_pqOutput && (m_pendingPqSubmitted || m_pendingGuiOnlyPqSubmitted))
+  {
+    const auto& executor = m_pqOutput->Executor();
+    if (executor.State() == VulkanPqOutputExecutorStatus::PENDING &&
+        executor.HasOutputLease() && executor.CompletionToken().IsValid())
+    {
+      // Simultaneous different output encodings are not an ordinary frame transaction.
+      if (output)
+        return std::nullopt;
+      output = executor.CompletionToken();
+    }
+  }
+  if (!composition)
+    return output;
+  if (!output)
+    return composition;
+  if (composition->executionContext != output->executionContext ||
+      composition->queue != output->queue || composition->semaphore != output->semaphore)
+    return std::nullopt;
+  return composition->timelineValue <= output->timelineValue ? composition : output;
+}
+
+bool VulkanRuntimeFrameCoordinator::CanReconcileAcceptedSdrVideo(
+    uint64_t runtimeGeneration) const noexcept
+{
+  if (!runtimeGeneration || !m_video || !m_composition || !m_output || m_pendingVideo ||
+      m_pendingCompositionTarget || m_retainedGuiOnlySdr || m_heldFirstCandidateSdr ||
+      m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
+      m_firstCandidateSdrCancellationRequested || m_pendingPqSubmitted ||
+      m_pendingGuiOnlyPqSubmitted || m_pendingSdrSubmitted)
+    return false;
+
+  const auto sourceBearingSdr = [runtimeGeneration](const VulkanRuntimeFrameInput& input)
+  {
+    return input.videoExpected && IsVideoCompositionMode(input.compositionMode) &&
+           input.videoFrame && input.videoFrame->IsValid() &&
+           input.videoFrame->runtimeGeneration == runtimeGeneration &&
+           input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  };
+
+  // An earlier output flight and the current composition can own different inputs.
+  // Qualify both independently; never retarget the earlier flight to CURRENT.
+  if (m_sdrOutputFlight &&
+      (!sourceBearingSdr(m_sdrOutputFlight->input) ||
+       m_sdrOutputFlight->videoSource != std::optional{m_sdrOutputFlight->input.videoFrame->source}))
+    return false;
+  if (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
+    return sourceBearingSdr(m_input);
+  return m_state == VulkanRuntimeFrameCoordinatorStatus::COMPLETE && m_sdrOutputFlight.has_value();
+}
+
+bool VulkanRuntimeFrameCoordinator::CanContinueAcceptedSdrComposition(
+    const VulkanRuntimeFrameInput::VideoFrame& current) const noexcept
+{
+  if (!current.IsValid() || !CanReconcileAcceptedSdrVideo(current.runtimeGeneration) ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || m_sdrOutputFlight ||
+      m_preparedVideoGui || !m_input.videoFrame)
+    return false;
+
+  const auto& accepted = *m_input.videoFrame;
+  return accepted.source == current.source && accepted.workTicket == current.workTicket &&
+         accepted.fieldOperation == current.fieldOperation &&
+         accepted.rendererExecutionGeneration == current.rendererExecutionGeneration &&
+         accepted.placement == current.placement && accepted.geometry == current.geometry;
 }
 
 bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlySdr() const noexcept

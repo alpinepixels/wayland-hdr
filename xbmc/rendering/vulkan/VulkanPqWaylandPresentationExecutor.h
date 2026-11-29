@@ -33,8 +33,15 @@ public:
   VulkanPqWaylandPresentationExecutor& operator=(const VulkanPqWaylandPresentationExecutor&) = delete;
 
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
-                                                        uint64_t timeout = 0) noexcept;
-  [[nodiscard]] VulkanWaylandPresentationStatus Reconcile() noexcept;
+      uint64_t timeout = 0,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
+  //! A deferred acquire can issue native presentation. Hooks belong to this call only.
+  [[nodiscard]] VulkanWaylandPresentationStatus Reconcile(
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {},
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
   [[nodiscard]] bool HasCompletedSource() const noexcept { return m_output.has_value(); }
   [[nodiscard]] const VulkanCompletedPqOutput* CompletedSource() const noexcept
   {
@@ -55,6 +62,14 @@ public:
   }
   [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
+  [[nodiscard]] bool HasNativeFeedbackOwner() const noexcept
+  {
+    return static_cast<bool>(m_feedbackOwner.beginIssue);
+  }
+  void SetNativeFeedbackOwner(const VulkanWaylandNativeFeedbackOwner& owner)
+  {
+    m_feedbackOwner = owner;
+  }
   void SetPresentationFeedbackIdentity(uint64_t identity) noexcept
   {
     m_presentationFeedbackIdentity = identity;
@@ -120,6 +135,7 @@ private:
   VulkanCommandRecording m_recording;
   VulkanCommandOrigin m_commandOrigin;
   uint64_t m_presentationFeedbackIdentity{};
+  VulkanWaylandNativeFeedbackOwner m_feedbackOwner;
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};

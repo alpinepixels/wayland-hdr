@@ -13,6 +13,7 @@
 #include "utils/ColorUtils.h"
 #include "utils/Geometry.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -105,6 +106,18 @@ public:
   //! Consume a one-shot request to force authoritative GUI reconstruction.
   //! Backends without retained GUI targets have no such request.
   virtual bool ConsumeGuiReconstructionRequest() noexcept { return false; }
+
+  //! Record a producer witness in the current GUI transaction, never a completed publication.
+  virtual bool RecordGuiSubtitleContent(uint64_t, uint64_t) noexcept
+  {
+    return false;
+  }
+
+  //! Observe completed subtitle content; this does not grant presentation authority.
+  [[nodiscard]] virtual bool HasCurrentGuiSubtitleContent(uint64_t, uint64_t) const noexcept
+  {
+    return false;
+  }
 
   virtual void ShowSplash(const std::string& message);
 

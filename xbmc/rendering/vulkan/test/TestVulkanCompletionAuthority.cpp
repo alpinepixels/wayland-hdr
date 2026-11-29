@@ -1,6 +1,8 @@
+#include "application/ApplicationWakeSignal.h"
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
 #include "rendering/vulkan/VulkanDeferredRetirement.h"
 
+#include <chrono>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -180,6 +182,105 @@ TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementWaitsForExactCompletion)
   EXPECT_EQ(abandoned, 0);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementSharesOneTimelineObservation)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second, third;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(third), VulkanCompletionIssueStatus::SUCCESS);
+  int destroyed{};
+  int abandoned{};
+  VulkanDeferredRetirement retirement(*completion);
+  ASSERT_TRUE(retirement.RetainWithoutCompletion(
+      std::make_unique<RetirementProbe>(destroyed, abandoned)));
+  // The first sampled token is pending; lower, completed tokens follow it.
+  for (const auto& token : {third, first, second})
+    ASSERT_TRUE(retirement.Retire(token, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+
+  state.queryCalls = 0;
+  state.counter = second.timelineValue;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(retirement.PendingCount(), 2U);
+  EXPECT_EQ(destroyed, 2);
+  EXPECT_EQ(abandoned, 0);
+
+  state.counter = third.timelineValue;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 2);
+  EXPECT_EQ(retirement.PendingCount(), 1U);
+  EXPECT_EQ(destroyed, 3);
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 2); // Unmarked resources cannot use a timeline observation.
+  EXPECT_EQ(destroyed, 3);
+  retirement.AbandonForDeviceTeardown();
+  EXPECT_EQ(abandoned, 1);
+  EXPECT_EQ(destroyed, 4);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementQueryFailureDoesNotProveCompletion)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  int destroyed{};
+  int abandoned{};
+  VulkanDeferredRetirement retirement(*completion);
+  for (const auto& token : {first, second})
+    ASSERT_TRUE(retirement.Retire(token, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+
+  state.counter = second.timelineValue;
+  for (const auto error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST})
+  {
+    state.queryResult = error;
+    retirement.Poll();
+    EXPECT_EQ(retirement.PendingCount(), 2U);
+    EXPECT_EQ(destroyed, 0);
+  }
+
+  state.queryResult = VK_SUCCESS;
+  state.queryCalls = 0;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(retirement.PendingCount(), 0U);
+  EXPECT_EQ(destroyed, 2);
+  EXPECT_EQ(abandoned, 0);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementRejectsReplacedCompletionDomain)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken oldToken;
+  ASSERT_EQ(completion->IssueMarker(oldToken), VulkanCompletionIssueStatus::SUCCESS);
+  int destroyed{};
+  int abandoned{};
+  VulkanQueueAuthority replacementQueue(
+      Identity(20), std::vector<VulkanQueueAuthority::QueueBinding>{{{{3, 0}, Queue}}});
+  VulkanDeferredRetirement retirement(*completion);
+  ASSERT_TRUE(retirement.Retire(oldToken, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+
+  // The fake API deliberately reuses the semaphore handle in a new domain.
+  *completion = VulkanCompletionAuthority(Device, replacementQueue, Identity(20),
+                                           VulkanQueueCoordinate{3, 0}, UINT64_MAX, Api());
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken newToken;
+  ASSERT_EQ(completion->IssueMarker(newToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_TRUE(retirement.Retire(newToken, std::make_unique<RetirementProbe>(destroyed, abandoned)));
+  state.counter = newToken.timelineValue;
+  state.queryCalls = 0;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(retirement.PendingCount(), 1U);
+  EXPECT_EQ(destroyed, 1);
+  retirement.AbandonForDeviceTeardown();
+  EXPECT_EQ(abandoned, 1);
+}
+
 TEST_F(VulkanCompletionAuthorityTest, DeviceTeardownAbandonsRetiredResources)
 {
   auto completion = Make();
@@ -214,6 +315,33 @@ TEST_F(VulkanCompletionAuthorityTest, GraphicsQueueCoordinate)
   auto completion = Make();
   EXPECT_EQ(completion->QueueCoordinate(), (VulkanQueueCoordinate{3, 0}));
   EXPECT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, ProgressWaitObservationUsesItsExistingCounterQuery)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  state.counter = 12;
+  VulkanCompletionProgressObservation observation;
+  EXPECT_EQ(completion->WaitForProgress(5000, &observation),
+            VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(state.waitCalls, 1);
+  EXPECT_EQ(state.waitedValue, 13);
+  EXPECT_TRUE(observation.counterObserved);
+  EXPECT_TRUE(observation.waitIssued);
+  EXPECT_EQ(observation.counterAtEntry, 12);
+  EXPECT_EQ(observation.awaitedCounter, 13);
+
+  state.waitResult = VK_TIMEOUT;
+  state.counter = 31;
+  EXPECT_EQ(completion->WaitForProgress(7000, &observation),
+            VulkanCompletionPollStatus::PENDING);
+  EXPECT_EQ(state.queryCalls, 2);
+  EXPECT_EQ(state.waitCalls, 2);
+  EXPECT_EQ(observation.counterAtEntry, 31);
+  EXPECT_EQ(observation.awaitedCounter, 32);
+  EXPECT_TRUE(observation.waitIssued);
 }
 
 TEST_F(VulkanCompletionAuthorityTest, MarkerSubmitZeroCommandBuffers)
@@ -402,6 +530,78 @@ TEST_F(VulkanCompletionAuthorityTest, WaitTimeoutIsPendingAndDoesNotChangeToken)
   EXPECT_EQ(token.timelineValue, originalValue);
   EXPECT_EQ(completion->LastAllocatedValue(), originalValue);
   EXPECT_EQ(completion->Poll(token), VulkanCompletionPollStatus::PENDING);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, ExactProgressAlreadyCompleteDoesNotWaitForNextMarker)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  state.counter = token.timelineValue + 2;
+  VulkanCompletionProgressObservation observation;
+  EXPECT_EQ(completion->WaitForExactProgress(token, 5000, &observation),
+            VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(state.waitCalls, 0);
+  EXPECT_TRUE(observation.counterObserved);
+  EXPECT_FALSE(observation.waitIssued);
+  EXPECT_EQ(observation.counterAtEntry, state.counter);
+  EXPECT_EQ(observation.awaitedCounter, token.timelineValue);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, ExactProgressWaitUsesIssuedMarkerAndPreservesErrors)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  state.waitResult = VK_TIMEOUT;
+  VulkanCompletionProgressObservation observation;
+  EXPECT_EQ(completion->WaitForExactProgress(second, 7000, &observation),
+            VulkanCompletionPollStatus::PENDING);
+  EXPECT_TRUE(observation.counterObserved);
+  EXPECT_TRUE(observation.waitIssued);
+  EXPECT_EQ(observation.awaitedCounter, second.timelineValue);
+  EXPECT_EQ(state.waitedValue, second.timelineValue);
+  EXPECT_EQ(state.waitTimeout, 7000U);
+  EXPECT_EQ(completion->LastAllocatedValue(), second.timelineValue);
+  state.waitResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(completion->WaitForExactProgress(second, 7000, &observation),
+            VulkanCompletionPollStatus::DEVICE_LOST);
+  const int waits = state.waitCalls;
+  state.queryResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+  EXPECT_EQ(completion->WaitForExactProgress(second, 7000, &observation),
+            VulkanCompletionPollStatus::QUERY_FAILED);
+  EXPECT_FALSE(observation.waitIssued);
+  EXPECT_FALSE(observation.counterObserved);
+  EXPECT_EQ(completion->WaitForExactProgress({}, 7000, &observation),
+            VulkanCompletionPollStatus::INVALID_TOKEN);
+  EXPECT_EQ(state.waitCalls, waits);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, ExactProgressWakeIsSingleUseUntilMarkerChanges)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  VulkanExactCompletionWakeState wake;
+  EXPECT_TRUE(wake.ShouldWaitForExact(first));
+  EXPECT_TRUE(wake.ShouldWaitForExact(first)); // A timeout does not consume the wake.
+  EXPECT_FALSE(wake.WasCompleted(first));
+  wake.MarkCompleted(first);
+  EXPECT_TRUE(wake.WasCompleted(first));
+  EXPECT_FALSE(wake.WasCompleted(second));
+  EXPECT_FALSE(wake.ShouldWaitForExact(first));
+  EXPECT_FALSE(wake.ShouldWaitForExact(first));
+  EXPECT_TRUE(wake.ShouldWaitForExact(second));
+  EXPECT_FALSE(wake.WasCompleted(first));
+  wake.MarkCompleted(second);
+  EXPECT_FALSE(wake.ShouldWaitForExact(second));
+  EXPECT_FALSE(wake.ShouldWaitForExact(std::nullopt));
+  EXPECT_TRUE(wake.ShouldWaitForExact(second));
 }
 
 TEST_F(VulkanCompletionAuthorityTest, WaitForProgressWaitsForTheValueAfterTheCurrentCounter)
@@ -605,4 +805,260 @@ TEST_F(VulkanCompletionAuthorityTest, NoSurfaceSwapchainPresentation)
   auto completion = Make();
   EXPECT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
   EXPECT_EQ(state.submitCalls, 0);
+}
+
+namespace
+{
+// Event-injected fake: no sleeps, no periodic polling. The test timeout is a
+// watchdog only; it never confers completion or ownership.
+struct ObserverTransport
+{
+  const VkSemaphore control = reinterpret_cast<VkSemaphore>(0x61);
+  std::mutex mutex;
+  std::condition_variable changed;
+  uint64_t execution{};
+  uint64_t controlValue{};
+  unsigned waits{};
+  unsigned destroys{};
+  bool lost{};
+  bool failSignal{};
+  bool failQuery{};
+  bool validWait{true};
+  std::vector<VulkanCompletionToken> notifications;
+
+  bool AwaitWaits(unsigned count)
+  {
+    std::unique_lock lock(mutex);
+    return changed.wait_for(lock, std::chrono::seconds(5), [&] { return waits >= count; });
+  }
+  bool AwaitNotifications(unsigned count)
+  {
+    std::unique_lock lock(mutex);
+    return changed.wait_for(lock, std::chrono::seconds(5), [&] { return notifications.size() >= count; });
+  }
+  void Complete(uint64_t value)
+  {
+    std::lock_guard lock(mutex);
+    execution = value;
+    changed.notify_all();
+  }
+  void LoseDevice()
+  {
+    std::lock_guard lock(mutex);
+    lost = true;
+    changed.notify_all();
+  }
+};
+ObserverTransport* g_observerTransport{};
+
+VKAPI_ATTR VkResult VKAPI_CALL ObserverCreate(VkDevice, const VkSemaphoreCreateInfo*,
+                                             const VkAllocationCallbacks*, VkSemaphore* semaphore)
+{
+  *semaphore = g_observerTransport->control;
+  return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL ObserverDestroy(VkDevice, VkSemaphore, const VkAllocationCallbacks*)
+{
+  auto& state = *g_observerTransport;
+  std::lock_guard lock(state.mutex);
+  ++state.destroys;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ObserverWait(VkDevice, const VkSemaphoreWaitInfo* info, uint64_t timeout)
+{
+  auto& state = *g_observerTransport;
+  std::unique_lock lock(state.mutex);
+  ++state.waits;
+  state.validWait &= info->flags == VK_SEMAPHORE_WAIT_ANY_BIT && info->semaphoreCount == 2 &&
+                     info->pSemaphores[0] == Semaphore && info->pSemaphores[1] == state.control &&
+                     timeout == UINT64_MAX;
+  state.changed.notify_all();
+  state.changed.wait(lock, [&] {
+    return state.lost || state.execution >= info->pValues[0] ||
+           state.controlValue >= info->pValues[1];
+  });
+  return state.lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ObserverCounter(VkDevice, VkSemaphore semaphore, uint64_t* value)
+{
+  auto& state = *g_observerTransport;
+  std::lock_guard lock(state.mutex);
+  if (state.lost)
+    return VK_ERROR_DEVICE_LOST;
+  if (state.failQuery)
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  if (semaphore != Semaphore)
+    return VK_ERROR_UNKNOWN;
+  *value = state.execution;
+  return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ObserverSignal(VkDevice, const VkSemaphoreSignalInfo* info)
+{
+  auto& state = *g_observerTransport;
+  std::lock_guard lock(state.mutex);
+  if (state.failSignal)
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  if (info->semaphore != state.control || info->value <= state.controlValue)
+    return VK_ERROR_UNKNOWN;
+  state.controlValue = info->value;
+  state.changed.notify_all();
+  return VK_SUCCESS;
+}
+
+class VulkanCompletionObserverTest : public testing::Test
+{
+protected:
+  ObserverTransport transport;
+  std::unique_ptr<VulkanCompletionObserver> observer;
+
+  void SetUp() override
+  {
+    g_observerTransport = &transport;
+    observer = std::make_unique<VulkanCompletionObserver>(Device, VulkanCompletionObserver::Api{
+        ObserverCreate, ObserverDestroy, ObserverWait, ObserverCounter, ObserverSignal});
+    ASSERT_TRUE(observer->Start());
+  }
+  void TearDown() override
+  {
+    // Ensure even a failed assertion cannot leave a fake native wait stranded.
+    {
+      std::lock_guard lock(transport.mutex);
+      transport.failSignal = false;
+    }
+    EXPECT_TRUE(observer->Stop());
+    EXPECT_EQ(transport.destroys, 1U);
+    EXPECT_TRUE(transport.validWait);
+    observer.reset();
+    g_observerTransport = nullptr;
+  }
+  static VulkanCompletionToken Token(uint64_t value, uint64_t generation = 1)
+  {
+    return {Identity(), {3, 0}, Semaphore, value, generation};
+  }
+  bool Register(const VulkanCompletionToken& token)
+  {
+    return observer->Register(token, [this](const auto& completed) {
+      std::lock_guard lock(transport.mutex);
+      transport.notifications.push_back(completed);
+      transport.changed.notify_all();
+    });
+  }
+};
+} // namespace
+
+TEST_F(VulkanCompletionObserverTest, ExactCompletionNotifiesOnce)
+{
+  const auto token = Token(2);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  ASSERT_TRUE(Register(token));
+  transport.Complete(2);
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::COMPLETE);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_EQ(transport.waits, 1U);
+  EXPECT_EQ(transport.notifications, std::vector<VulkanCompletionToken>{token});
+}
+
+TEST_F(VulkanCompletionObserverTest, CompletionBeforeRegistrationIsDelivered)
+{
+  const auto token = Token(2);
+  transport.Complete(2);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::COMPLETE);
+}
+
+TEST_F(VulkanCompletionObserverTest, ReplacementInterruptsOldWaitWithoutCompletingIt)
+{
+  const auto old = Token(9), replacement = Token(3, 2);
+  ASSERT_TRUE(Register(old));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  ASSERT_TRUE(Register(replacement));
+  ASSERT_TRUE(transport.AwaitWaits(2));
+  EXPECT_FALSE(observer->Result(old));
+  transport.Complete(3);
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(replacement), VulkanCompletionPollStatus::COMPLETE);
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_EQ(transport.notifications, std::vector<VulkanCompletionToken>{replacement});
+}
+
+TEST_F(VulkanCompletionObserverTest, CancelAndStopDoNotFabricateCompletion)
+{
+  const auto token = Token(9);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  ASSERT_TRUE(observer->Cancel());
+  EXPECT_FALSE(observer->Result(token));
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_TRUE(transport.notifications.empty());
+  EXPECT_EQ(transport.execution, 0U);
+}
+
+TEST_F(VulkanCompletionObserverTest, DeviceLossIsNotCompletion)
+{
+  const auto token = Token(9);
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  transport.LoseDevice();
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::DEVICE_LOST);
+}
+
+TEST_F(VulkanCompletionObserverTest, CounterFailureIsNotCompletion)
+{
+  const auto token = Token(9);
+  transport.failQuery = true;
+  ASSERT_TRUE(Register(token));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  transport.Complete(9);
+  ASSERT_TRUE(transport.AwaitNotifications(1));
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::QUERY_FAILED);
+}
+
+TEST_F(VulkanCompletionObserverTest, FailedControlSignalRetainsNativeWaitReferences)
+{
+  ASSERT_TRUE(Register(Token(9)));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  {
+    std::lock_guard lock(transport.mutex);
+    transport.failSignal = true;
+  }
+  EXPECT_FALSE(observer->Stop());
+  EXPECT_EQ(transport.destroys, 0U);
+  EXPECT_FALSE(Register(Token(10)));
+  {
+    std::lock_guard lock(transport.mutex);
+    transport.failSignal = false;
+  }
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_TRUE(transport.notifications.empty());
+}
+
+TEST_F(VulkanCompletionObserverTest, CompletionWakesIndependentPresentationReleaseWait)
+{
+  auto signal = std::make_shared<CApplicationWakeSignal>();
+  const auto observed = signal->Snapshot();
+  const auto token = Token(2);
+  const auto notify = [signal](const auto& completed)
+  {
+    signal->Notify(ApplicationWakeReason::GPU_COMPLETION, completed.timelineValue);
+  };
+  ASSERT_TRUE(observer->Register(token, notify));
+  ASSERT_TRUE(transport.AwaitWaits(1));
+  signal->Notify(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_EQ(signal->SnapshotGuiWork(), observed);
+  transport.Complete(2);
+  const auto wake = signal->WaitForPresentationReleaseUntil(
+      observed, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+  ASSERT_TRUE(wake.notified);
+  EXPECT_EQ(observer->Result(token), VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(signal->SnapshotGuiWork(), observed);
+  EXPECT_EQ(wake.generationAtReturn, observed + 2);
+  // A changed presentation wait category must not reissue the same completed wake.
+  ASSERT_TRUE(observer->Register(token, notify));
+  ASSERT_TRUE(observer->Stop());
+  EXPECT_EQ(signal->Snapshot(), wake.generationAtReturn);
+  EXPECT_EQ(transport.waits, 1U);
 }

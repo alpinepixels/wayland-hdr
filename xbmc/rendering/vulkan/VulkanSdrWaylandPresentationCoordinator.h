@@ -125,6 +125,7 @@ struct VulkanSdrWaylandPresentationRequest
   // platform owner. This never grants presentation authority.
   uint64_t presentationFeedbackId{};
   std::function<bool(const VulkanWaylandPresentOperationIdentity&)> beforeNativePresent;
+  VulkanWaylandNativeFeedbackOwner feedbackOwner;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -159,6 +160,8 @@ struct VulkanSdrWaylandPresentationReceipt
   bool successorRequested{};
   VulkanSdrPresentationBlocker diagnosticBlocker{VulkanSdrPresentationBlocker::NONE};
   uint64_t diagnosticOpportunityIdentity{};
+  // Per-invocation WSI result, independent of the command submission receipt.
+  std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
 };
 
 //! True only for the existing SDR source/swapchain representation and signal contract.
@@ -182,7 +185,9 @@ public:
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Present(
       const VulkanSdrWaylandPresentationRequest& request) noexcept;
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Reconcile(
-      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+      uint64_t diagnosticOpportunityIdentity = 0,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
   [[nodiscard]] bool IsPending() const noexcept
   {
     return m_executor != nullptr;
@@ -191,6 +196,15 @@ public:
   [[nodiscard]] bool HasSourceReadLease() const noexcept
   {
     return m_executor && m_executor->HasSourceReadLease();
+  }
+
+  //! An accepted WSI copy is distinct from an acquired image awaiting native issue.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObserveSubmittedCopyCompletion() const noexcept
+  {
+    if (!m_executor || m_executor->Status() != VulkanWaylandPresentationStatus::PENDING ||
+        m_executor->IsWaitingForPresentRelease() || !m_executor->CompletionToken().IsValid())
+      return std::nullopt;
+    return m_executor->CompletionToken();
   }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {

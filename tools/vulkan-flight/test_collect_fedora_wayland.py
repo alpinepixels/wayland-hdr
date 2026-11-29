@@ -37,7 +37,12 @@ class CollectorTest(unittest.TestCase):
             " print('Available window systems are: wayland-vulkan, wayland, x11'); sys.exit(0)\n"
             "profile=pathlib.Path(os.environ['KODI_DATA'])\n"
             "(profile/'temp').mkdir(parents=True, exist_ok=True)\n"
-            "(profile/'temp/kodi.log').write_text('Starting Kodi (stub) Git:stub-id\\nRENDERER-SELECTION selected=VULKAN result=ACCEPTED\\nVIDEO-DECODE selected=VULKAN\\nGUI-OUTPUT resolved=SDR result=ACCEPTED\\n')\n"
+            "backend='OPENGL' if '--renderer=gl' in sys.argv else 'VULKAN'\n"
+            "windowing='wayland' if backend=='OPENGL' else 'wayland-vulkan'\n"
+            "renderer='RENDERER-SELECTION requested='+backend+' source=COMMAND_LINE result=ACTIVE backend='+backend+' windowing='+windowing+' windowSystemName='+windowing+' identitySource=GetRenderSystem-after-full-initialization'\n"
+            "decoder='VIDEO-DECODE requested=AUTO effective=AUTO preferenceSource=0 renderer='+backend+' formatSelected='+('VAAPI' if backend=='OPENGL' else 'VULKAN_VIDEO')+' codec=172 profile=2'\n"
+            "if os.environ.get('KODI_STUB_PROVISIONAL_RENDERER')=='1': renderer='RENDERER-SELECTION candidate=wayland-vulkan backend=VULKAN qualification=PROVISIONAL'\n"
+            "(profile/'temp/kodi.log').write_text('Starting Kodi (stub) Git:stub-id\\n'+renderer+'\\n'+decoder+'\\nGUI-OUTPUT resolved=SDR result=ACCEPTED\\n')\n"
             "profile_name=os.environ.get('KODI_VULKAN_FLIGHT_PROFILE','FULL') # GUI_NAVIGATION\n"
             "profile_codes={'FULL':0,'CLOCK_CADENCE':1,'VULKAN_PRESENTATION':2,'SHUTDOWN_OWNERSHIP':3,'SLOT_ADMISSION':4,'OWNER_PROGRESS':5,'RENDERER_COMPARISON':6,'GUI_NAVIGATION':7,'VIDEO_QUALIFICATION':8,'AV_STARTUP_QUALIFICATION':9}\n"
             "records=[{'component':10,'event':1,'reason':0}]\n"
@@ -171,6 +176,11 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue((evidence / "kodi/vulkan-flight.jsonl.flightbin").is_file())
         self.assertIn("storage_mode=disk", (evidence / "kodi/flight-recorder-storage.txt").read_text())
         self.assertTrue((evidence / "system/recorder-metrics.jsonl").is_file())
+        self.assertTrue((evidence / "system/gpu-telemetry.jsonl").is_file())
+        gpu_status = json.loads((evidence / "system/gpu-telemetry-status.json").read_text())
+        self.assertEqual(gpu_status["provider"], "sample-gpu.py")
+        self.assertIn(gpu_status["status"], {"STOPPED", "FAILED"})
+        self.assertGreaterEqual(gpu_status["sample_count"], 0)
         self.assertIn("SKIPPED (KODI_FLIGHT_SKIP_BUILD=1", (evidence / "build/build.log").read_text())
         binary_identity = dict(
             line.split("=", 1) for line in (evidence / "binary-identity.txt").read_text().splitlines()
@@ -578,6 +588,14 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         evidence = self.evidence_dir(result.stdout)
         self.assertIn("SKIPPED (capture-only mode", (evidence / "build/build.log").read_text())
+
+    def test_provisional_renderer_does_not_satisfy_startup_evidence(self) -> None:
+        result = self.run_capture(KODI_FLIGHT_CAPTURE_ONLY="1",
+                                  KODI_STUB_PROVISIONAL_RENDERER="1")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        evidence = self.evidence_dir(result.stdout)
+        self.assertIn("reason=STARTUP_SELECTION_EVIDENCE",
+                      (evidence / "kodi/recorder-integrity.txt").read_text())
 
     def test_tmpfs_is_default_and_unavailable_storage_fails_before_launch(self) -> None:
         result = self.run_capture(KODI_FLIGHT_RECORDER_STORAGE="tmpfs", XDG_RUNTIME_DIR="")

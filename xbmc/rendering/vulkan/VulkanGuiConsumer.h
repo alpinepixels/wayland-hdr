@@ -11,6 +11,11 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+namespace TEST
+{
+class VulkanGuiConsumerTestAccess;
+}
+
 enum class VulkanGuiConsumerStatus
 {
   RECORDED,
@@ -46,11 +51,15 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus BeginInitialMaterializationFrame(
       VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus ConsumeDrawItem(const GUITextureDrawItem&) noexcept;
-  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb) noexcept
+  [[nodiscard]] VulkanGuiFrameStatus RecordClear(uint32_t argb, bool guiOnlyClearPolicy = false) noexcept
   {
-    return m_frame.RecordClear(argb);
+    return m_frame.RecordClear(argb, guiOnlyClearPolicy);
   }
   [[nodiscard]] bool HasRecordedClear() const noexcept { return m_frame.HasRecordedClear(); }
+  [[nodiscard]] bool RecordSubtitleContent(VulkanGuiSubtitleContentStamp stamp) noexcept
+  {
+    return m_frame.RecordSubtitleContent(stamp);
+  }
   [[nodiscard]] VulkanGuiFrameStatus EndFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
@@ -85,6 +94,8 @@ public:
   void SetAbortEmptyFrame(bool enabled) noexcept { m_frame.SetAbortEmptyFrame(enabled); }
 
 private:
+  friend class TEST::VulkanGuiConsumerTestAccess;
+
   [[nodiscard]] VulkanGuiFrameStatus BeginFrame(bool initialMaterialization) noexcept;
   struct RecordedItem
   {
@@ -94,7 +105,6 @@ private:
   struct PixelProbeCandidate
   {
     VulkanGuiPixelProbeSelection selection;
-    GUITextureDrawItem item;
   };
   void SelectPixelProbeCandidate() noexcept;
   VulkanGuiConsumerStatus ResolveStatus(VulkanGuiTextureResolveStatus) const noexcept;
@@ -111,6 +121,7 @@ private:
   std::vector<RecordedItem> m_recordedItems;
   std::vector<PixelProbeCandidate> m_pixelProbeCandidates;
   std::optional<VulkanGuiPixelProbeSelection> m_pixelProbeSelection;
+  bool m_capturePixelProbe{false};
   bool m_frameEnded{false};
   bool m_materializationComplete{true};
 };

@@ -102,6 +102,12 @@ public:
   }
 
   void SelectItemForTest(int item) { SelectItem(item); }
+
+  unsigned int AdvanceHeldForTest(int action, unsigned int holdTime, unsigned int frameTime)
+  {
+    unsigned int frameDuration = 0;
+    return AdvanceHeldNavigation(action, holdTime, frameTime, frameDuration);
+  }
   void SetPageControlForTest(int pageControl) { m_pageControl = pageControl; }
   void SetPageControlOffsetForTest(int offset) { m_lastPageControlOffset = offset; }
 
@@ -281,4 +287,40 @@ TEST(TestGUIFixedListContainer, PageControlUsesPreviousControlOffsetForRepeatedP
 
   EXPECT_TRUE(container.SendPageChangeForTest(20));
   EXPECT_EQ(container.GetSelectedItem(), 20);
+}
+
+TEST(TestGUIFixedListContainer, FirstHeldRepeatMovesBeforeFractionalCreditCompletes)
+{
+  TestGUIFixedListContainer container(0, 1000, 0, 1000, 100, 100, 2);
+  container.AddItems(30);
+  container.PrepareForAction();
+  container.SelectItemForTest(5);
+
+  // At 25 Hz the old accumulator suppressed the first two repeats.
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_RIGHT, 600, 600), 1u);
+  EXPECT_EQ(container.GetSelectedItem(), 6);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_RIGHT, 640, 640), 0u);
+  EXPECT_EQ(container.GetSelectedItem(), 6);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_RIGHT, 680, 680), 1u);
+  EXPECT_EQ(container.GetSelectedItem(), 7);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_RIGHT, 720, 720), 0u);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_RIGHT, 760, 760), 1u);
+  EXPECT_EQ(container.GetSelectedItem(), 8);
+}
+
+TEST(TestGUIFixedListContainer, HeldDirectionAndNewHoldDoNotReusePreviousCredit)
+{
+  TestGUIFixedListContainer container(0, 1000, 0, 1000, 100, 100, 2);
+  container.AddItems(30);
+  container.PrepareForAction();
+  container.SelectItemForTest(10);
+
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_RIGHT, 600, 600), 1u);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_RIGHT, 640, 640), 0u);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_LEFT, 600, 680), 1u);
+  EXPECT_EQ(container.GetSelectedItem(), 10);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_LEFT, 640, 720), 0u);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_LEFT, 200, 760), 1u);
+  EXPECT_EQ(container.GetSelectedItem(), 9);
+  EXPECT_EQ(container.AdvanceHeldForTest(ACTION_MOVE_LEFT, 240, 800), 0u);
 }

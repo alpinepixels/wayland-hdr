@@ -383,7 +383,15 @@ void CGUIWindowFullScreen::Process(unsigned int currentTime, CDirtyRegionList &d
   // Single-plane: MarkDirtyRegion every frame so the render pass keeps
   // running and draws the next video frame. D2P video plane updates
   // independently.
-  if (!appPlayer->IsRenderingVideoLayer())
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  const bool retainedComposite = !appPlayer->IsRenderingVideoLayer() &&
+                                 CGUIWindowManager::IsRetainedVideoOsdEnabled() &&
+                                 appPlayer->IsRenderingVideo() && !appPlayer->IsInMenu() &&
+                                 !appPlayer->IsRenderingGuiLayer() &&
+                                 !appPlayer->HasVisibleOverlay() && !appPlayer->GetSubtitleVisible() &&
+                                 CServiceBroker::GetGUI()->GetWindowManager().HasStableVideoOsd() &&
+                                 winSystem->CanRetainGuiForVideo();
+  if (!appPlayer->IsRenderingVideoLayer() && !retainedComposite)
     MarkDirtyRegion();
 
   m_controlStats->Reset();

@@ -193,7 +193,7 @@ void CGUITextureGL::End()
   m_renderSystem->DisableShader();
 }
 
-void CGUITextureGL::ConsumeDrawItem(const GUITextureDrawItem& item)
+void CGUITextureGL::ConsumeDrawItem(GUITextureDrawItem& item)
 {
   BeginForItem(item.color, item.blendPolicy);
   for (const auto& quad : item.quads)

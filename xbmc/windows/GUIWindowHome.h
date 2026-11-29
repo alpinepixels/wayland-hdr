@@ -20,6 +20,8 @@ class CGUIWindowHome :
       public IJobCallback
 {
 public:
+  bool SupportsGuiOnlyRetention() const override { return true; }
+
   CGUIWindowHome(void);
   ~CGUIWindowHome(void) override;
   void OnInitWindow() override;

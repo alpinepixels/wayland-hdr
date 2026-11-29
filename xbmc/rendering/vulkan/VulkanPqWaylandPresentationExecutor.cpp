@@ -192,6 +192,8 @@ VulkanPqWaylandPresentationExecutor::AdvanceAcquireCancellation() noexcept
     return m_state;
   }
   const auto released = m_lifecycle->AbandonAcquired(*m_swapchain, m_acquired);
+  if (released == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING)
+    return m_state; // Both the accepted acquire and its preceding native release must settle.
   if (released != VulkanWaylandFrameStatus::SUCCESS)
   {
     // Keep the lifecycle's exact ACQUIRED image record alive. Without the maintenance
@@ -210,8 +212,13 @@ VulkanPqWaylandPresentationExecutor::AdvanceAcquireCancellation() noexcept
 }
 
 VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
-    uint32_t semaphoreIndex, uint64_t timeout) noexcept
+    uint32_t semaphoreIndex, uint64_t timeout,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   if (m_state != VulkanWaylandPresentationStatus::COMPLETE &&
       m_state != VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::STATE);
@@ -370,7 +377,8 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
-  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin) !=
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::NATIVE_PRESENTATION) !=
       VulkanCommandBeginStatus::SUCCESS)
   {
     Contain(false);
@@ -560,9 +568,28 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
          static_cast<uint64_t>(m_presentQueue.index), acquireState,
          1}); // Native call is next; compositor feedback remains a separate later event.
   }
+  VulkanWaylandPresentOperationIdentity feedbackAttempt;
+  bool feedbackCreated{};
+  const auto issueHook = [&](const VulkanWaylandPresentOperationIdentity& operation)
+  {
+    if (m_feedbackOwner.beginIssue)
+    {
+      feedbackAttempt = operation;
+      if (!m_feedbackOwner.beginIssue(operation, feedbackCreated))
+        return false;
+    }
+    return !beforeNativePresent || beforeNativePresent(operation);
+  };
   const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
-                                            m_acquired, presentOperation);
+                                            m_acquired, presentOperation, 0,
+                                            issueHook);
   m_presentOperation = presentOperation;
+  if (feedbackCreated && m_feedbackOwner.finishIssue)
+    m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
+  if (feedbackAttempt.IsValid() && m_feedbackOwner.finishAttempt)
+    m_feedbackOwner.finishAttempt(feedbackAttempt, presentOperation);
+  if (nativePresentOperation)
+    *nativePresentOperation = presentOperation;
   // Bind the source-authorized attempt to the exact WSI image/operation returned by
   // vkQueuePresentKHR. This is a diagnostic join key, not a compositor commit ID: Vulkan does
   // not expose the Wayland wl_surface commit serial created inside the WSI implementation.
@@ -686,8 +713,13 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
              : VulkanWaylandPresentationStatus::SUCCESS;
 }
 
-VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile() noexcept
+VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile(
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
 {
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
   if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
     return AdvanceAcquireCancellation();
   if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED ||
@@ -695,7 +727,8 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile()
     return m_state;
   if (m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
   {
-    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout);
+    const auto status = Execute(m_pendingSemaphoreIndex, m_pendingAcquireTimeout,
+                                nativePresentOperation, beforeNativePresent);
     if (status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
         status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT)
       return status;

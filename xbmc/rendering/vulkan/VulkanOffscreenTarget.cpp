@@ -182,7 +182,8 @@ VulkanOffscreenTransitionStatus VulkanOffscreenTarget::BeginTransition(
     return VulkanOffscreenTransitionStatus::TRANSITION_NOT_SUPPORTED;
 
   VulkanCommandRecording recording;
-  if (m_commandPool->Begin(recording, m_executionContext, m_commandOrigin) !=
+  if (m_commandPool->Begin(recording, m_executionContext, m_commandOrigin,
+                           KODI::UTILS::FlightVulkanCommandStage::OFFSCREEN_TARGET) !=
       VulkanCommandBeginStatus::SUCCESS)
     return VulkanOffscreenTransitionStatus::COMMAND_BEGIN_FAILED;
 
