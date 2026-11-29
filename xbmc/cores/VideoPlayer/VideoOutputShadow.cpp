@@ -2910,25 +2910,56 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptPresentedGuiReplacement(
     const VideoOutputContracts& contracts,
     bool geometryOnly) noexcept
 {
+  const auto& predecessorOutput = predecessorTargetUse.targetIdentity.output;
+  const auto& successorOutput = successor.targetUse.targetIdentity.output;
   auto expectedSuccessorIdentity = predecessorTargetUse.targetIdentity;
   if (geometryOnly)
     expectedSuccessorIdentity.drawable = successor.targetUse.targetIdentity.drawable;
-  const bool exactTargetRelation =
-      geometryOnly
-          ? predecessorTargetUse.targetIdentity.drawable != successor.targetUse.targetIdentity.drawable &&
-                expectedSuccessorIdentity == successor.targetUse.targetIdentity
-          : predecessorTargetUse.targetIdentity == successor.targetUse.targetIdentity;
-
+  const bool exactGeometryRelation =
+      geometryOnly && predecessorTargetUse.targetIdentity.drawable !=
+                           successor.targetUse.targetIdentity.drawable &&
+      expectedSuccessorIdentity == successor.targetUse.targetIdentity;
+  const bool exactSdrRelation =
+      !geometryOnly && predecessorTargetUse.targetIdentity == successor.targetUse.targetIdentity &&
+      predecessorOutput.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+      predecessorOutput.targetEncoding == OutputEncoding::SDR_BT709;
+  const bool crossDomainVideo =
+      !geometryOnly &&
+      predecessorTargetUse.targetIdentity.surface == successor.targetUse.targetIdentity.surface &&
+      predecessorTargetUse.targetIdentity.drawable == successor.targetUse.targetIdentity.drawable &&
+      predecessorOutput.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+      predecessorOutput.primaries == OutputColorPrimaries::BT2020 &&
+      predecessorOutput.transfer == OutputColorTransfer::PQ &&
+      predecessorOutput.targetEncoding == OutputEncoding::PQ_BT2020 &&
+      successorOutput.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+      successorOutput.primaries == OutputColorPrimaries::BT709 &&
+      successorOutput.transfer == OutputColorTransfer::SDR &&
+      successorOutput.targetEncoding == OutputEncoding::SDR_BT709;
+  const bool successorContractValid =
+      contracts.surface.encoding == OutputSurfaceEncoding::SDR &&
+      contracts.surface.encoding == successor.surface.encoding &&
+      contracts.surface.channelDepth == successor.surface.channelDepth &&
+      contracts.surface.range == successor.surface.range &&
+      contracts.participants == OutputParticipantComposition::GUI_ONLY &&
+      !contracts.videoRenderTargetRequired &&
+      contracts.executionContextGeneration == successor.executionContextGeneration &&
+      successorOutput.surfaceEncoding == contracts.surface.encoding &&
+      successorOutput.primaries == contracts.metadata.primaries &&
+      successorOutput.transfer == contracts.metadata.transfer &&
+      successorOutput.range == contracts.surface.range &&
+      successorOutput.targetEncoding == OutputEncoding::SDR_BT709;
   if (!predecessorTargetUse.IsValid() || !predecessorRuntimeOwner.IsValid() ||
       predecessorRuntimeGeneration == 0 || predecessorSwapchainGeneration == 0 ||
-      !successor.IsValid() ||
-      predecessorRuntimeOwner == successor.runtimeOwner ||
-      predecessorSwapchainGeneration == successor.swapchainGeneration || !exactTargetRelation ||
+      !successor.IsValid() || predecessorRuntimeOwner == successor.runtimeOwner ||
+      predecessorSwapchainGeneration == successor.swapchainGeneration ||
       predecessorTargetUse.targetGeneration == successor.targetUse.targetGeneration ||
-      contracts.surface.encoding != OutputSurfaceEncoding::SDR ||
-      contracts.surface.encoding != successor.surface.encoding ||
-      contracts.surface.channelDepth != successor.surface.channelDepth ||
-      contracts.surface.range != successor.surface.range ||
+      !(exactGeometryRelation || exactSdrRelation || crossDomainVideo) ||
+      !successorContractValid ||
+      (crossDomainVideo &&
+       (successor.drawableWidth == 0 || successor.drawableHeight == 0 ||
+        contracts.outputWidth != successor.drawableWidth ||
+        contracts.outputHeight != successor.drawableHeight ||
+        contracts.executionContextGeneration != successor.executionContextGeneration)) ||
       (geometryOnly &&
        (successor.drawableWidth == 0 || successor.drawableHeight == 0 ||
         contracts.outputWidth != successor.drawableWidth ||
@@ -2954,19 +2985,88 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptPresentedGuiReplacement(
              binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
              binding.requirement.HasToken() && binding.requirement.token == token &&
              binding.ownerInstanceIdentity == predecessorRuntimeOwner &&
-             binding.ownerResourceGeneration == resourceGeneration &&
+             (!binding.ownerResourceGeneration ||
+              *binding.ownerResourceGeneration == resourceGeneration) &&
              binding.creationOwnerInstanceIdentity &&
              binding.creationOwnerInstanceIdentity->IsValid();
     }) == 1;
   };
-  if (!matching(OutputResourceKind::SURFACE, oldSurface,
-                predecessorSwapchainGeneration) ||
-      !matching(OutputResourceKind::RUNTIME_OUTPUT_TARGET, oldRuntimeTarget,
-                predecessorRuntimeGeneration) ||
+  const auto matchingRuntimeOutputTarget = [&]
+  {
+    return std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
+    {
+      return binding.kind == OutputResourceKind::RUNTIME_OUTPUT_TARGET &&
+             binding.currentOwner == oldOwner &&
+             binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
+             binding.requirement.HasToken() && binding.requirement.token == oldRuntimeTarget &&
+             binding.ownerInstanceIdentity == predecessorRuntimeOwner &&
+             (!binding.ownerResourceGeneration ||
+              *binding.ownerResourceGeneration == predecessorRuntimeGeneration) &&
+             binding.creationOwnerInstanceIdentity == predecessorRuntimeOwner;
+    }) == 1;
+  };
+  const auto matchingAdditional = [&](OutputResourceKind kind,
+                                      const OutputResourceRequirement& requirement)
+  {
+    const auto count = std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
+    {
+      return binding.kind == kind && binding.currentOwner == oldOwner &&
+             binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+    });
+    if (requirement.state == OutputResourceRequirementState::NOT_REQUIRED)
+      return count == 0;
+    if (!requirement.HasToken())
+      return false;
+    return count == 1 &&
+           std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
+           {
+             return binding.kind == kind && binding.currentOwner == oldOwner &&
+                    binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
+                    binding.requirement == requirement &&
+                    binding.ownerInstanceIdentity == predecessorRuntimeOwner &&
+                    binding.ownerResourceGeneration && *binding.ownerResourceGeneration != 0 &&
+                    binding.creationOwnerInstanceIdentity == predecessorRuntimeOwner;
+           }) == 1;
+  };
+  const size_t expectedActiveBindings =
+      2 + static_cast<size_t>(active->resources.metadata.HasToken()) +
+      static_cast<size_t>(active->resources.target.HasToken()) +
+      static_cast<size_t>(active->resources.gui.HasToken());
+  const auto activeBindingCount =
       std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
-      {
-        return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
-      }) != 2)
+  {
+    return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+  });
+  const bool exactCrossDomainPredecessorBindings =
+      !crossDomainVideo ||
+      (active->contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
+       active->contracts.videoRenderTargetRequired &&
+       active->contracts.surface.encoding == OutputSurfaceEncoding::PQ &&
+       active->contracts.metadata.encoding == OutputSurfaceEncoding::PQ &&
+       active->contracts.metadata.primaries == OutputColorPrimaries::BT2020 &&
+       active->contracts.metadata.transfer == OutputColorTransfer::PQ &&
+       active->contracts.target.encoding == OutputEncoding::PQ_BT2020 &&
+       active->contracts.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ &&
+       predecessorOutput.primaries == active->contracts.metadata.primaries &&
+       predecessorOutput.transfer == active->contracts.metadata.transfer &&
+       predecessorOutput.range == active->contracts.surface.range &&
+       predecessorOutput.targetEncoding == active->contracts.target.encoding &&
+       predecessorOutput.primaries == active->contracts.target.primaries &&
+       predecessorOutput.transfer == active->contracts.target.transfer &&
+       predecessorOutput.range == active->contracts.target.range &&
+       active->contracts.metadata.range == predecessorOutput.range &&
+       active->contracts.gui.range == predecessorOutput.range &&
+       active->contracts.outputWidth == contracts.outputWidth &&
+       active->contracts.outputHeight == contracts.outputHeight &&
+       active->contracts.executionContextGeneration == contracts.executionContextGeneration &&
+       matchingAdditional(OutputResourceKind::METADATA, active->resources.metadata) &&
+       matchingAdditional(OutputResourceKind::RENDER_TARGET, active->resources.target) &&
+       matchingAdditional(OutputResourceKind::GUI_COMPOSITE, active->resources.gui) &&
+       static_cast<size_t>(activeBindingCount) == expectedActiveBindings);
+  if (!matching(OutputResourceKind::SURFACE, oldSurface, predecessorSwapchainGeneration) ||
+      !matchingRuntimeOutputTarget() ||
+      (!crossDomainVideo && activeBindingCount != 2) ||
+      !exactCrossDomainPredecessorBindings)
     return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
 
   try
@@ -3924,7 +4024,8 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitRuntimeOutputCandi
   const auto& command = *event.command;
   const auto& scope = *command.runtimeOutputCandidateScope;
   const auto& pending = m_coordinator.GetPending();
-  if (pending && m_currentCommand && m_currentCommand->runtimeOutputCandidateScope == scope &&
+  if (pending && pending->state == PendingOutputState::READY &&
+      m_currentCommand && m_currentCommand->runtimeOutputCandidateScope == scope &&
       m_currentCommand->runtimeOutputContracts &&
       HasSameVideoOutputContracts(*m_currentCommand->runtimeOutputContracts, contracts) &&
       m_coordinator.Correlate(pending->transitionGeneration))
@@ -3948,6 +4049,36 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitRuntimeOutputCandi
   const auto previousCorrelation =
       previousPending ? m_coordinator.Correlate(previousPending->transitionGeneration)
                       : std::nullopt;
+  // Semantic request equality is not physical candidate equality.
+  // An environment-invalidated runtime may be replaced by another runtime
+  // carrying the same request and output contracts. Its prepared resources
+  // must never inherit the obsolete candidate's correlation.
+  const bool replacingRuntimeCandidateScope =
+      previousPending && previousCorrelation && m_currentCommand &&
+      m_currentCommand->runtimeOutputCandidateScope &&
+      *m_currentCommand->runtimeOutputCandidateScope != scope &&
+      (previousPending->state == PendingOutputState::REQUESTED ||
+       previousPending->state == PendingOutputState::READY) &&
+      !previousPending->destructiveActivation &&
+      !m_coordinator.HasPreparedActivation();
+
+  if (replacingRuntimeCandidateScope)
+  {
+    MarkCorrelationBindingsRetiring(*previousCorrelation);
+    m_coordinator.CancelPendingForReplacement();
+    if (m_cancelledRuntimeCandidate &&
+        m_cancelledRuntimeCandidate->correlation == *previousCorrelation)
+      m_cancelledRuntimeCandidate.reset();
+
+    CLog::Log(LOGINFO,
+              "RUNTIME-OUTPUT-CANDIDATE state=SCOPE_SUPERSEDED "
+              "correlation={}:{} previousOwner={} successorOwner={}",
+              previousCorrelation->coordinatorLifetimeIdentity.value,
+              previousCorrelation->transitionGeneration,
+              m_currentCommand->runtimeOutputCandidateScope->runtimeCandidateOwner.value,
+              scope.runtimeCandidateOwner.value);
+  }
+
   const auto requested = m_coordinator.Request(command.authorization, contracts, 0, true);
   const auto pendingAfterRequest = m_coordinator.GetPending();
   const auto activeAfterRequest = m_coordinator.GetActive();
@@ -4019,10 +4150,52 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitRuntimeOutputCandi
   }
   const auto& resultingPending = m_coordinator.GetPending();
   if ((status != OutputOwnerBindingStatus::BOUND &&
+       status != OutputOwnerBindingStatus::DUPLICATE &&
        status != OutputOwnerBindingStatus::NOT_REQUIRED) || !resultingPending ||
       m_coordinator.Correlate(resultingPending->transitionGeneration) != requested.correlation ||
       resultingPending->state != PendingOutputState::READY)
   {
+    CLog::Log(LOGWARNING,
+              "RUNTIME-OUTPUT-CANDIDATE state=ADMISSION_INCOMPLETE "
+              "owner={} correlation={}:{} bindingStatus={} pendingState={}",
+              scope.runtimeCandidateOwner.value,
+              requested.correlation->coordinatorLifetimeIdentity.value,
+              requested.correlation->transitionGeneration,
+              static_cast<int>(status),
+              resultingPending ? static_cast<int>(resultingPending->state) : -1);
+
+    // Admission has already acquired coordinator resources. A
+    // reversible rejected candidate must not leave its pending
+    // transaction available to a different physical runtime.
+    //
+    // Preserve active physical truth and any reserved or destructive
+    // activation. Native resource destruction remains independently
+    // qualified by the existing retirement machinery.
+    if (resultingPending &&
+        m_coordinator.Correlate(resultingPending->transitionGeneration) ==
+            requested.correlation &&
+        (resultingPending->state == PendingOutputState::REQUESTED ||
+         resultingPending->state == PendingOutputState::READY) &&
+        !resultingPending->destructiveActivation &&
+        !m_coordinator.HasPreparedActivation())
+    {
+      MarkCorrelationBindingsRetiring(*requested.correlation);
+      m_coordinator.CancelPendingForReplacement();
+
+      if (m_cancelledRuntimeCandidate &&
+          m_cancelledRuntimeCandidate->correlation == *requested.correlation)
+        m_cancelledRuntimeCandidate.reset();
+
+      m_requiresRequalification = true;
+
+      CLog::Log(LOGINFO,
+                "RUNTIME-OUTPUT-CANDIDATE state=REJECTED_ADMISSION_SETTLED "
+                "owner={} correlation={}:{}",
+                scope.runtimeCandidateOwner.value,
+                requested.correlation->coordinatorLifetimeIdentity.value,
+                requested.correlation->transitionGeneration);
+    }
+
     observation.classification = VideoOutputShadowClassification::REJECTED;
     observation.reason = VideoOutputShadowReason::COORDINATOR_REJECTED;
     observation.shouldLog = true;

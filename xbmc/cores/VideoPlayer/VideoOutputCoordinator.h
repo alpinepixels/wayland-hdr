@@ -642,8 +642,10 @@ public:
       PresentationTargetUseCorrelation targetUse,
       const VideoOutputContracts& contracts,
       const OutputResourceTokens& resources);
-  // Semantic mirror of an already-PRESENTED GUI-only SDR PTA replacement. Unlike
-  // startup adoption this preserves the old active output in normal retirement.
+  // Semantic mirror of an already-PRESENTED GUI-only SDR PTA replacement. The exact
+  // predecessor may be an SDR GUI baseline or a PQ VIDEO_GUI output; all predecessor
+  // resource bindings are retained in normal retirement. Unlike startup adoption this
+  // preserves the old active output in normal retirement.
   [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiSdrBaseline(
       PresentationTargetUseCorrelation predecessor,
       PresentationTargetUseCorrelation successor,
@@ -760,6 +762,7 @@ public:
 
 private:
   friend class VideoOutputShadowObserver;
+  friend class VideoOutputShadowTestAccess;
 
   [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiBaseline(
       PresentationTargetUseCorrelation predecessor,

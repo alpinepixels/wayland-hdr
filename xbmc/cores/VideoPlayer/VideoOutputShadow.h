@@ -433,8 +433,9 @@ struct OutputExistingPhysicalBaselineFacts
 };
 
 // The exact old physical output whose PTA role has already moved to RETIRING after
-// the new GUI-only SDR swapchain received its own PRESENTED acknowledgement. This
-// is a narrow semantic-replacement input, not a video-output transition ticket.
+// the new GUI-only SDR swapchain received its own PRESENTED acknowledgement. The old
+// output may be either an SDR GUI baseline or a PQ VIDEO_GUI runtime. This is a narrow
+// semantic-replacement input, not a video-output transition ticket.
 struct OutputPresentedGuiSdrPredecessor
 {
   PresentationTargetUseCorrelation targetUse;
@@ -868,8 +869,9 @@ public:
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
       const OutputExistingPhysicalBaselineFacts& facts,
       const VideoOutputContracts& contracts) noexcept;
-  // Called only for the exact GUI-only SDR predecessor -> successor handoff after
-  // successor PRESENTED. Old physical tokens enter normal owner retirement.
+  // Called only for the exact GUI-only SDR successor after successor PRESENTED. The
+  // retained predecessor may be an SDR GUI baseline or a PQ VIDEO_GUI runtime. All old
+  // physical tokens enter normal owner retirement.
   [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiSdrReplacement(
       const OutputPresentedGuiSdrPredecessor& predecessor,
       const OutputExistingPhysicalBaselineFacts& successor,

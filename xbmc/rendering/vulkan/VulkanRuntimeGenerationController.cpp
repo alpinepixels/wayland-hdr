@@ -5660,6 +5660,41 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       activeEnvironment && m_recipe.outputEnvironment.Identity().IsValid() &&
       activeEnvironment->Identity() != m_recipe.outputEnvironment.Identity() &&
       snapshot.outputEnvironmentIdentity == m_recipe.outputEnvironment.Identity();
+  const auto environmentRecoveryTargets = m_host.ObservePresentationTargets();
+  const bool awaitingFreshEnvironmentVideoPreparation =
+      publishedEnvironmentSuccessor &&
+      m_recipe.videoRequest &&
+      m_recipe.runtimeOutputRequest &&
+      m_recipe.runtimeOutputRequest->IsValid() &&
+      m_recipe.runtimeOutputRequest->participants ==
+          KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+      !m_recipe.videoOutputPreparationIntent &&
+      !m_recipe.outputTransitionCorrelation &&
+      !m_stagedSuccessor &&
+      environmentRecoveryTargets.active &&
+      !environmentRecoveryTargets.retiring &&
+      environmentRecoveryTargets.active->lifecycle ==
+          KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
+      environmentRecoveryTargets.active->generation.value ==
+          m_currentRuntime->OutputPresentationTargetGeneration() &&
+      environmentRecoveryTargets.active->identity ==
+          m_currentRuntime->OutputPresentationTargetIdentity() &&
+      environmentRecoveryTargets.active->identity.surface == snapshot.surfaceIdentity &&
+      environmentRecoveryTargets.active->identity.drawable == snapshot.drawableGeneration;
+
+  if (awaitingFreshEnvironmentVideoPreparation)
+  {
+    // Keep physical backing intact, but do not permit execution against
+    // the superseded environment. Fresh source preparation will nominate
+    // the successor through the ordinary video preparation owner.
+    ClearActiveExecutionWithDiagnostic(m_host, m_executionAuthority,
+                                       m_activeExecutionRecord,
+                                       "AWAITING_FRESH_ENVIRONMENT_VIDEO_PREPARATION");
+    m_lastProgressFailureReason =
+        "AWAITING_FRESH_ENVIRONMENT_VIDEO_PREPARATION";
+    return VulkanRuntimeGenerationProgress::WAITING;
+  }
+
   if (NativeSnapshotMatchesRuntime(snapshot, *m_currentRuntime) &&
       !publishedEnvironmentSuccessor && activeExecutionRouteCanRender())
   {
@@ -6975,11 +7010,22 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         }
       }
       // GUI_ONLY SDR after a stopped video is not a new display startup. PTA::active still
-      // belongs to the retained SDR predecessor; requiring INITIAL_NO_PREDECESSOR here leaves
-      // the menu rendering into a successor that the presenter can never select.
+      // belongs to the retained SDR GUI or PQ VIDEO_GUI predecessor; requiring
+      // INITIAL_NO_PREDECESSOR here leaves the menu rendering into a successor that the
+      // presenter can never select.
       // Build a separate, exact same-surface authority without a video transition reservation.
+      const bool supportedGuiSdrPredecessor =
+          targets.active &&
+          ((targets.active->identity.output.surfaceEncoding ==
+                KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+            targets.active->identity.output.targetEncoding ==
+                KODI::VIDEO::OutputEncoding::SDR_BT709) ||
+           (targets.active->identity.output.surfaceEncoding ==
+                KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+            targets.active->identity.output.targetEncoding ==
+                KODI::VIDEO::OutputEncoding::PQ_BT2020));
       bool exactGuiSdrReplacement = false;
-      if (!exactInitial && !m_pendingFirstPresentationAuthority && targets.active &&
+      if (!exactInitial && !m_pendingFirstPresentationAuthority && supportedGuiSdrPredecessor &&
           targets.preparing && !targets.retiring && m_retainedPredecessor &&
           m_nextFeedbackProvenanceIdentity != std::numeric_limits<uint64_t>::max() &&
           !m_activationTransaction && !m_stagedSuccessor &&
@@ -6995,12 +7041,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
               KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
           targets.preparing->useAdmission ==
               KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
-          targets.active->identity.output.surfaceEncoding ==
-              KODI::VIDEO::OutputSurfaceEncoding::SDR &&
           targets.preparing->identity.output.surfaceEncoding ==
               KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-          targets.active->identity.output.targetEncoding ==
-              KODI::VIDEO::OutputEncoding::SDR_BT709 &&
           targets.preparing->identity.output.targetEncoding ==
               KODI::VIDEO::OutputEncoding::SDR_BT709 &&
           targets.active->identity.surface == targets.preparing->identity.surface &&
@@ -7017,7 +7059,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
           candidate->OutputPolicy()->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
           m_retainedPredecessor->OutputPolicy() &&
           m_retainedPredecessor->OutputPolicy()->encoding ==
-              KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+              targets.active->identity.output.surfaceEncoding &&
           m_retainedPredecessor->OutputPresentationTargetGeneration() ==
               targets.active->generation.value &&
           m_retainedPredecessor->OutputPresentationTargetIdentity() == targets.active->identity &&
@@ -7390,6 +7432,9 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
             authority.predecessorTarget->generation.value ||
         m_retainedPredecessor->OutputPresentationTargetIdentity() !=
             authority.predecessorTarget->identity ||
+        !m_retainedPredecessor->OutputPolicy() ||
+        m_retainedPredecessor->OutputPolicy()->encoding !=
+            authority.predecessorTarget->identity.output.surfaceEncoding ||
         !m_host.IsPresentationActivationCurrent(*authority.hostTicket.presentation) ||
         !m_currentRuntime->RealizationKey() ||
         *m_currentRuntime->RealizationKey() != *authority.initialRealization ||

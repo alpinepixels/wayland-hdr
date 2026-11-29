@@ -238,6 +238,16 @@ public:
     system.m_pendingVideoOutputPreparation.reset();
   }
 
+  static void PublishCurrentVideoFrameForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.PublishCurrentVideoFrame();
+  }
+
+  static void ReconcileCompletedCandidateOutputForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.ReconcileCompletedCandidateOutput();
+  }
+
   static void ProgressRuntimeStateBeforeRenderForTesting(CWinSystemWaylandVulkan& system)
   {
     system.ProgressRuntimeStateBeforeRender();

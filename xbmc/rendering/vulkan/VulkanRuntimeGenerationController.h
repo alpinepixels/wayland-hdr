@@ -751,8 +751,8 @@ public:
     return false;
   }
   //! Commit an uncorrelated GUI_ONLY SDR successor only after its own PRESENTED feedback.
-  //! The exact retained SDR predecessor and shared native surface are required; this method
-  //! cannot be used for HDR, VIDEO_GUI, cross-surface or initial activations.
+  //! The exact retained SDR GUI or PQ VIDEO_GUI predecessor and shared native surface are
+  //! required; this method cannot be used for a cross-surface or initial activation.
   [[nodiscard]] virtual bool CommitPresentedGuiOnlySdrReplacement(
       VulkanRuntimeBundle&,
       VulkanRuntimeBundle&,
@@ -950,7 +950,7 @@ public:
     TRANSITION,
     INITIAL_NO_PREDECESSOR,
     // No video/coordinator transition exists after playback stops, but an exact
-    // ACTIVE SDR predecessor still owns the surface. This is never INITIAL.
+    // ACTIVE SDR or PQ predecessor still owns the surface. This is never INITIAL.
     GUI_ONLY_SDR_REPLACEMENT,
     // Same SDR output contract on a new native drawable, backed by the exact
     // retained ACTIVE predecessor until this successor is PRESENTED.
@@ -1016,8 +1016,19 @@ public:
 
       if (provenance == FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT)
       {
-        // Both the exact PTA predecessor and the candidate's native backing are retained.
-        // No output coordinator correlation is invented for a GUI-only SDR replacement.
+        // The successor is always GUI-only SDR. Its exact physical predecessor may be either
+        // an existing SDR GUI baseline or a PQ VIDEO_GUI runtime. No output coordinator
+        // correlation is invented for this uncorrelated GUI-only successor.
+        const bool predecessorOutputValid =
+            predecessorTarget &&
+            ((predecessorTarget->identity.output.surfaceEncoding ==
+                  KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+              predecessorTarget->identity.output.targetEncoding ==
+                  KODI::VIDEO::OutputEncoding::SDR_BT709) ||
+             (predecessorTarget->identity.output.surfaceEncoding ==
+                  KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+              predecessorTarget->identity.output.targetEncoding ==
+                  KODI::VIDEO::OutputEncoding::PQ_BT2020));
         return feedbackProvenanceIdentity != 0 && hostTicket.IsValid() &&
                hostTicket.presentation && hostTicket.presentation->IsValid() &&
                !hostTicket.presentation->reaffirmsActive &&
@@ -1039,10 +1050,7 @@ public:
                predecessorTarget->useAdmission ==
                    KODI::VIDEO::PresentationTargetUseAdmission::CLOSED &&
                predecessorTarget->generation == *hostTicket.presentation->expectedActive &&
-               predecessorTarget->identity.output.surfaceEncoding ==
-                   KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-               predecessorTarget->identity.output.targetEncoding ==
-                   KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+               predecessorOutputValid &&
                predecessorTarget->identity.surface == candidateTarget.identity.surface &&
                predecessorTarget->identity.drawable == candidateTarget.identity.drawable &&
                predecessorTarget->generation != candidateTarget.generation &&

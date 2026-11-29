@@ -432,6 +432,13 @@ public:
       const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease& inputRetention,
       const KODI::VIDEO::VideoPresentationOutputIdentity& completedOutput,
       KODI::VIDEO::VideoRenderTargetPreparationPublication target);
+  // Collect preparation evidence from an owner-validated completed candidate.
+  // The completed output need not yet have a native presentation publication.
+  [[nodiscard]] bool CollectRetainedCandidatePreparation(
+      const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease& inputRetention,
+      const KODI::VIDEO::VideoPresentationWorkTicket& completedTicket,
+      const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& fieldOutputOperation,
+      KODI::VIDEO::VideoRenderTargetPreparationPublication target);
   // Read-only source-bound geometry for authentic queued work. Acquisition
   // neither advances scheduler state nor creates output/presentation authority.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
@@ -513,6 +520,11 @@ public:
       const VideoPicture& picture, const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
   [[nodiscard]] bool IsRuntimeContentRequirementPublicationCurrent(
       const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) const;
+  //! Requalify intrinsic SDR source participation after a display-only policy
+  //! advance without requiring another decoded picture or backend submission.
+  //! This operation grants no frame, execution or presentation authority.
+  [[nodiscard]] std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
+  RequalifyIntrinsicSdrContentRequirementForDisplay();
   [[nodiscard]] bool IsVideoOutputPreparationRequestCurrent(
       const KODI::VIDEO::VideoOutputPreparationRequest& request) const;
   //! Stream-scoped variant: the request's preparation intent (VideoOutputPreparationRequest::
@@ -1087,6 +1099,8 @@ protected:
   uint64_t m_runtimeContentRequirementPublicationGeneration{}; // m_rendererLifecycleMutex
   std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
       m_lastRuntimeContentRequirementPublication; // m_rendererLifecycleMutex
+  std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
+      m_intrinsicSdrContentRequirementPublication; // m_rendererLifecycleMutex
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
       m_lastVideoOutputPreparationRequest; // m_rendererLifecycleMutex
   CEvent m_stateEvent;

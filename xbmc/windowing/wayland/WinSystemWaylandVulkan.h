@@ -904,6 +904,7 @@ private:
     KODI::WINDOWING::PresentationDrawableGeneration drawable;
   };
   std::optional<ParkedNativeSdrVideoPreparation> m_parkedNativeSdrVideoPreparation;
+  bool m_nativeSdrDisplayRequalificationPending{}; // runtime owner thread
   mutable std::mutex m_runtimeOutputRequestMutex;
   std::optional<KODI::WINDOWING::RuntimeOutputRequest> m_pendingRuntimeOutputRequest;
   mutable std::mutex m_runtimeContentRequirementMutex;

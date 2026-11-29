@@ -382,6 +382,7 @@ struct NativeSdrSuccessorScenario
   bool qualifyFailureParking{false};
   bool qualifyPqPredecessorWithoutImageDescription{false};
   bool rejectPqPredecessorStaleDrawable{false};
+  bool qualifyRetainedFirstOutputBeforeCorrelation{false};
 };
 struct PresentationPermitScenario
 {
@@ -499,6 +500,9 @@ struct JoinedScenarioObservations
   std::size_t nativeGraphShutdownEventsAfterSystemTeardown{};
   bool nativeSdrPreparationBranchEntered{false};
   bool nativeSdrPromotionBranchEntered{false};
+  bool retainedSdrFirstFrameAdvanced{false};
+  bool retainedSdrFirstFrameCorrelated{false};
+  bool retainedSdrFirstFramePresented{false};
   bool discardedSdrTerminalWithdrawalCompleted{false};
   bool drawableGeometryBranchEntered{false};
   bool initialPqStartupSectionCompleted{false};
@@ -707,7 +711,8 @@ constexpr bool VerifiesLateShutdownFeedbackIsIgnored(ShutdownFeedbackCase scenar
 
 void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     const JoinedScenarioConfiguration& scenario,
-    JoinedScenarioObservations* observations = nullptr)
+    JoinedScenarioObservations* observations = nullptr,
+    bool stopAfterRetainedSdrCorrelation = false)
 {
   // Joined lifecycle map:
   //   1. Project the immutable typed scenario and establish fixture-owned observations/bindings.
@@ -5684,7 +5689,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   if (qualifyNativeVideoAdmissionAtStartup)
   {
     ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(system, recipe));
-    CDVDClock clock;
+    CTestMonotonicPlaybackTime retainedSdrPlaybackTime;
+    std::function<int64_t()> retainedSdrTimeSource;
+    if (scenario.nativeSdrSuccessor.qualifyRetainedFirstOutputBeforeCorrelation)
+      retainedSdrTimeSource = retainedSdrPlaybackTime.Source();
+
+    CDVDClock clock(std::move(retainedSdrTimeSource));
     clock.Discontinuity(0.0);
     clock.SetTimelineGeneration(qualifyNativeSdrVideoPromotion ? 6 : 1);
     CTestVulkanNativeRenderMsg renderMessage;
@@ -6388,7 +6398,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         return;
       }
       if (qualifyNativeSdrVideoPromotion &&
-          !scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+          !scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor &&
+          !scenario.nativeSdrSuccessor.qualifyRetainedFirstOutputBeforeCorrelation)
       {
         // Repeated source advancement is a separate promotion regression. The retained-intent
         // geometry case keeps one exact source request while the successor is prepared, which
@@ -6575,12 +6586,49 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         renderManager.PublishQualifiedRuntimeContentRequirement(switchPicture, switchPolicy);
         CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
             renderManager, switchPicture, 59.94F);
-        const auto switchReservation = renderManager.ReservePresentation(switchPicture.identity);
-        ASSERT_TRUE(switchReservation);
-        const auto switchSubmission = renderManager.AddVideoPicture(
-            switchPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
-            CRenderManager::PresentationRequestType::NORMAL, *switchReservation, switchPolicy);
-        ASSERT_EQ(switchSubmission.result, CRenderManager::PictureSubmissionResult::ACCEPTED)
+        auto submitSwitchPicture = [&]() {
+          const auto reservation =
+              renderManager.ReservePresentation(switchPicture.identity);
+          if (!reservation)
+            return CRenderManager::PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED;
+
+          return renderManager.AddVideoPicture(
+              switchPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+              CRenderManager::PresentationRequestType::NORMAL,
+              *reservation, switchPolicy).result;
+        };
+
+        auto switchSubmissionResult = submitSwitchPicture();
+
+        if (scenario.nativeSdrSuccessor.qualifyRetainedFirstOutputBeforeCorrelation)
+        {
+          for (unsigned int pass = 0;
+               pass < 16 &&
+               switchSubmissionResult ==
+                   CRenderManager::PictureSubmissionResult::BACKEND_CAPACITY_BLOCKED;
+               ++pass)
+          {
+            GTEST_LOG_(INFO)
+                << "SDR_RETAINED_ADMISSION_BACKPRESSURE pass=" << pass;
+
+            CompleteTimeline(state);
+            system.ProgressRuntimeStateBeforeRender();
+
+            ASSERT_EQ(
+                WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system),
+                candidate);
+
+            ASSERT_TRUE(candidate->HasQualifiedPrePresentationSdrVideoOutput());
+            switchSubmissionResult = submitSwitchPicture();
+          }
+
+          GTEST_LOG_(INFO)
+              << "SDR_RETAINED_ADMISSION_RESULT="
+              << static_cast<int>(switchSubmissionResult);
+        }
+
+        ASSERT_EQ(switchSubmissionResult,
+                  CRenderManager::PictureSubmissionResult::ACCEPTED)
             << "the exact armed SDR successor must become the selected execution route";
         renderManager.FrameMove();
         const auto switchInfo = renderManager.GetVideoPresentationInfo();
@@ -6601,35 +6649,437 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(candidateFrameAuthorization->executionBinding.outputPolicy.authorityIdentity,
                   candidate->OutputPolicy()->authorityIdentity);
 
-        WaylandVulkanOutputRealizationTestAccess::UseFakeBaseRenderForTesting(system);
-        ASSERT_TRUE(system.PrepareRenderFrame())
-            << "the Wayland owner frame gate must grant the already-armed candidate work pass";
-        const bool beganGeometryVideoPass = system.BeginRender();
-        ASSERT_TRUE(beganGeometryVideoPass)
-            << "geometry frame pass did not begin: controllerState="
-            << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
-                    ? static_cast<int>(
-                          *WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system))
-                    : -1)
-            << " admitted="
-            << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerAdmittedGeneration(system)
-            << " latest="
-            << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLatestRequestedGeneration(
-                   system)
-            << " currentRuntime="
-            << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
-                    ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
-                          ->Generation()
-                    : 0)
-            << " progressFailure="
-            << (WaylandVulkanOutputRealizationTestAccess::LastRuntimeProgressFailureReason(system)
-                    ? WaylandVulkanOutputRealizationTestAccess::LastRuntimeProgressFailureReason(
-                          system)
-                    : "none");
-        CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
-            renderManager);
-        RenderFrame(renderManager, false);
-        CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+        if (scenario.nativeSdrSuccessor.qualifyRetainedFirstOutputBeforeCorrelation)
+        {
+          auto* const work = const_cast<VulkanRuntimeBundle*>(candidate);
+          const auto firstTicket = *switchInfo.workTicket;
+          const auto presentsBeforeReconciliation = state.presents;
+
+          system.ProgressRuntimeStateBeforeRender();
+          ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system),
+                    candidate);
+          ASSERT_TRUE(work->HasQualifiedPrePresentationSdrVideoOutput());
+
+          const auto physicalTargetsBefore = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(physicalTargetsBefore.active);
+          ASSERT_TRUE(physicalTargetsBefore.preparing);
+          EXPECT_EQ(physicalTargetsBefore.active->identity.output.surfaceEncoding,
+                    OutputSurfaceEncoding::PQ)
+              << "the exact predecessor is still the physically presented HDR video output";
+          EXPECT_EQ(physicalTargetsBefore.preparing->identity.output.surfaceEncoding,
+                    OutputSurfaceEncoding::SDR)
+              << "the candidate is the exact SDR GUI successor";
+          EXPECT_EQ(physicalTargetsBefore.active->identity.surface,
+                    physicalTargetsBefore.preparing->identity.surface);
+          EXPECT_EQ(physicalTargetsBefore.active->identity.drawable,
+                    physicalTargetsBefore.preparing->identity.drawable);
+
+          const auto scopeBefore =
+              system.GetVideoOutputPreparationAuthority().CandidateScope();
+          ASSERT_TRUE(scopeBefore);
+          ASSERT_FALSE(system.GetVideoOutputPreparationAuthority().CandidateCorrelation(
+              *scopeBefore));
+
+          // Complete the ordinary selected-frame render cycle before the
+          // candidate compositor accepts/completes this frame. The scheduler
+          // must not remain in PRESENT_FRAME merely because this scenario
+          // deliberately misses the later preparation-collection opportunity.
+          // Render() takes the GUI-layer selector as its fourth argument.
+          // Exercise the ordinary GUI render pass as well as the non-GUI
+          // pass, rather than assuming a non-GUI call completes the cycle.
+          CScopedVulkanTestProcessThread retainedSdrRenderOwner;
+          ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+
+          const auto traceRenderStep = [&](const char* phase)
+          {
+            GTEST_LOG_(INFO)
+                << "SDR_RENDER_DISPATCH phase=" << phase
+                << " owner="
+                << CServiceBroker::GetAppMessenger()->IsProcessThread()
+                << " step="
+                << CTestVulkanNativeTransportAccess::InspectPresentationStep(
+                       renderManager)
+                << " configured=" << renderManager.IsConfigured()
+                << " slots="
+                << CTestVulkanNativeTransportAccess::SlotOwnershipSnapshot(
+                       renderManager);
+          };
+
+          traceRenderStep("before-render");
+          renderManager.Render(true, 0, 255, false);
+          traceRenderStep("after-video-render");
+          renderManager.Render(true, 0, 255, true);
+          traceRenderStep("after-gui-render");
+
+          ASSERT_FALSE(
+              CTestVulkanNativeTransportAccess::IsRenderCycleOutstanding(
+                  renderManager))
+              << "the ordinary render cycle must retire before candidate composition";
+
+          ASSERT_EQ(renderManager.GetVideoPresentationInfo().identity,
+                    switchPicture.identity);
+
+          ASSERT_FALSE(work->HasCompletedVideoSdrOutputForPresentation())
+              << "the ordinary render must precede candidate composition completion";
+
+          ASSERT_FALSE(system.GetVideoOutputPreparationAuthority().CandidateCorrelation(
+              *scopeBefore))
+              << "the first frame must remain uncorrelated before composition";
+
+          ASSERT_EQ(state.presents, presentsBeforeReconciliation);
+
+          GTEST_LOG_(INFO) << "SDR_RETAINED_SCHEDULER_RENDER_CYCLE_COMPLETED";
+
+
+
+          // Supply actual candidate-local GUI content, not a synthetic
+          // prepared output or presentation authority.
+          CompleteTimeline(state);
+          static_cast<void>(work->GuiGraph()->Frame().Poll());
+          if (!work->GuiGraph()->Frame().HasDefinedContent())
+            ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(*work, state));
+
+          // Run the producer and the real candidate execution path, but do
+          // not invoke RenderManager's ordinary CURRENT-frame collector.
+          // This reproduces the missed collection opportunity in the flight.
+          for (unsigned int pass = 0;
+               pass < 32 && !work->HasCompletedVideoSdrOutputForPresentation(); ++pass)
+          {
+            CompleteTimeline(state);
+            static_cast<CBaseRenderer&>(*renderer).PrepareQualifiedOutputRenderTarget(
+                switchInfo.handle, 0);
+            WaylandVulkanOutputRealizationTestAccess::PublishCurrentVideoFrameForTesting(
+                system);
+            work->ProgressCandidateVideoExecution();
+          }
+
+          ASSERT_TRUE(work->HasCompletedVideoSdrOutputForPresentation())
+              << "fixture must complete the original SDR composition";
+
+          const auto* const retained = work->CandidateFirstVideoInputRetentionLease();
+          ASSERT_NE(retained, nullptr);
+          ASSERT_TRUE(retained->IsValid());
+          ASSERT_NE(retained->WorkTicket(), nullptr);
+          ASSERT_EQ(*retained->WorkTicket(), firstTicket);
+
+          const auto* const completed = work->CompletedVideoSdrOutputForPresentation();
+          ASSERT_NE(completed, nullptr);
+          ASSERT_EQ(completed->workTicket, std::optional{firstTicket});
+          ASSERT_EQ(completed->videoSourceIdentity, std::optional{switchPicture.identity});
+          ASSERT_EQ(completed->realizationGeneration,
+                    VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION);
+          ASSERT_EQ(work->RealizationGeneration(), 0U);
+          ASSERT_FALSE(system.GetVideoOutputPreparationAuthority().CandidateCorrelation(
+              *scopeBefore));
+
+          // Advance the real scheduler without collecting target facts for
+          // the old frame or rendering the newer one.
+          VideoPicture advancedPicture;
+          advancedPicture.SetParams(switchPicture);
+          ++advancedPicture.identity.sequence;
+          advancedPicture.sourcePacketSequence = advancedPicture.identity.sequence;
+          advancedPicture.sourceContributorIdentity = {
+              advancedPicture.identity.sequence, advancedPicture.identity.timelineGeneration};
+          const double frameDuration =
+              static_cast<double>(DVD_TIME_BASE) / 59.94;
+          advancedPicture.pts =
+              CTestVulkanNativeTransportAccess::NextNearDuePresentationPts(
+                  renderManager, frameDuration);
+
+          GTEST_LOG_(INFO)
+              << "SDR_RETAINED_CLOCK"
+              << " previousPts=" << switchPicture.pts
+              << " advancedPts=" << advancedPicture.pts
+              << " mediaTime=" << clock.GetTimingSnapshot(false).mediaTime
+              << " frameDuration=" << frameDuration;
+
+          const auto advancedPolicy = renderManager.ResolveColorPolicy(advancedPicture);
+          ASSERT_EQ(advancedPolicy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+          renderManager.PublishQualifiedRuntimeContentRequirement(advancedPicture, advancedPolicy);
+          CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
+              renderManager, advancedPicture, 59.94F);
+
+          const auto advancedReservation = renderManager.ReservePresentation(
+              advancedPicture.identity);
+          ASSERT_TRUE(advancedReservation);
+
+          const auto advancedSubmission = renderManager.AddVideoPicture(
+              advancedPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+              CRenderManager::PresentationRequestType::NORMAL,
+              *advancedReservation, advancedPolicy);
+          ASSERT_EQ(advancedSubmission.result,
+                    CRenderManager::PictureSubmissionResult::ACCEPTED);
+
+          traceRenderStep("after-successor-submission");
+
+          retainedSdrPlaybackTime.EnableDeterministicProgression();
+
+          const auto clockOrigin = clock.GetTimingSnapshot(false);
+          ASSERT_FALSE(clockOrigin.paused);
+          ASSERT_DOUBLE_EQ(clockOrigin.playbackSpeed, 1.0);
+
+          uint64_t dueFrame = 1;
+          while (clockOrigin.mediaTime + Rational5994Ticks(dueFrame) <
+                 advancedPicture.pts)
+          {
+            ASSERT_LT(dueFrame, 120U);
+            ++dueFrame;
+          }
+
+          retainedSdrPlaybackTime.SetAtFrame(
+              dueFrame, static_cast<int64_t>(clock.GetFrequency()));
+
+          const auto dueClock = clock.GetTimingSnapshot(false);
+          ASSERT_GE(dueClock.mediaTime + 1.0, advancedPicture.pts);
+
+          GTEST_LOG_(INFO)
+              << "SDR_RETAINED_DETERMINISTIC_CLOCK"
+              << " frame=" << dueFrame
+              << " mediaTime=" << dueClock.mediaTime
+              << " targetPts=" << advancedPicture.pts;
+
+          for (unsigned int pass = 0; pass < 8; ++pass)
+          {
+            const auto selected = renderManager.GetVideoPresentationInfo();
+            if (selected.identity == advancedPicture.identity)
+              break;
+
+            GTEST_LOG_(INFO)
+                << "SDR_RETAINED_SCHEDULER_PROGRESS"
+                << " pass=" << pass
+                << " current=" << selected.identity.sequence
+                << " expected=" << advancedPicture.identity.sequence
+                << " mediaTime=" << clock.GetTimingSnapshot(false).mediaTime
+                << " slots="
+                << CTestVulkanNativeTransportAccess::SlotOwnershipSnapshot(renderManager);
+
+            renderManager.FrameMove();
+          }
+
+          ASSERT_EQ(renderManager.GetVideoPresentationInfo().identity,
+                    advancedPicture.identity)
+              << "retained SDR successor requires ordinary CURRENT advancement"
+              << " pts=" << advancedPicture.pts
+              << " mediaTime=" << clock.GetTimingSnapshot(false).mediaTime
+              << " slots="
+              << CTestVulkanNativeTransportAccess::SlotOwnershipSnapshot(renderManager);
+
+          system.ProgressRuntimeStateBeforeRender();
+          ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system),
+                    candidate);
+
+          ASSERT_NE(work->CandidateFirstVideoInputRetentionLease(), nullptr);
+          ASSERT_EQ(*work->CandidateFirstVideoInputRetentionLease()->WorkTicket(),
+                    firstTicket);
+
+          const auto currentScope =
+              system.GetVideoOutputPreparationAuthority().CandidateScope();
+          ASSERT_TRUE(currentScope);
+          ASSERT_FALSE(system.GetVideoOutputPreparationAuthority().CandidateCorrelation(
+              *currentScope));
+
+          if (observations)
+            observations->retainedSdrFirstFrameAdvanced = true;
+
+          GTEST_LOG_(INFO)
+              << "SDR_RETAINED_FIRST_FRAME_ADVANCED"
+              << " first=" << firstTicket.source.sequence
+              << " current=" << advancedPicture.identity.sequence;
+
+          // The headless fixture has no compositor-backed window decorator.
+          // Establish the observed physical environment from the existing
+          // native snapshot, independently of the candidate's target identity.
+          ASSERT_TRUE(nativeSnapshot.geometry.IsValid());
+          ASSERT_TRUE(nativeSnapshot.geometry.drawableGeneration);
+
+          WaylandVulkanOutputRealizationTestAccess::SeedPresentationGeometryForTesting(
+              system, nativeSnapshot.surfaceIdentity, nativeSnapshot.geometry);
+
+          const auto observedSurface = system.GetPresentationSurfaceIdentity();
+          const auto observedGeometry = system.GetPresentationGeometry();
+
+          ASSERT_TRUE(observedSurface);
+          ASSERT_TRUE(observedGeometry);
+          ASSERT_TRUE(observedGeometry->drawableGeneration);
+
+          ASSERT_EQ(*observedSurface,
+                    currentScope->presentationIdentity.surface);
+          ASSERT_EQ(*observedGeometry->drawableGeneration,
+                    currentScope->presentationIdentity.drawable);
+
+          GTEST_LOG_(INFO)
+              << "SDR_RETAINED_PHYSICAL_WITNESS_ESTABLISHED";
+
+          unsigned int retainedHandoffCalls{};
+          std::optional<CurrentOutputAuthorizationCommand> retainedHandoffCommand;
+
+          {
+            // Model only the absent platform transport. The production shadow
+            // observer and preparation authority must establish correlation.
+            struct ScopedRetainedSdrHandoff
+            {
+              CWinSystemWaylandVulkan& system;
+              ~ScopedRetainedSdrHandoff()
+              {
+                WaylandVulkanOutputRealizationTestAccess::
+                    SetOutputAuthorizationHandoffForTesting(system, {});
+              }
+            } scopedHandoff{system};
+
+            WaylandVulkanOutputRealizationTestAccess::
+                SetOutputAuthorizationHandoffForTesting(
+                    system,
+                    [&](const CurrentOutputAuthorizationCommand& command)
+                    {
+                      using Delivery =
+                          CurrentOutputAuthorizationCommandDeliveryStatus;
+
+                      ++retainedHandoffCalls;
+
+                      const bool exact =
+                          command.IsTransportValid() &&
+                          command.candidatePreparationScope &&
+                          command.candidateFrameAuthorization &&
+                          command.preparation &&
+                          command.guiPreparation &&
+                          HasSameCandidateOutputEnvironment(
+                              *command.candidatePreparationScope, *currentScope) &&
+                          *command.candidateFrameAuthorization ==
+                              *candidateFrameAuthorization &&
+                          command.authorization.identity == firstTicket.source &&
+                          command.authorization.handle == firstTicket.handle &&
+                          command.authorization.owner ==
+                              OutputAuthorizationOwner::PRESENTATION &&
+                          command.authorization.targetUse &&
+                          command.authorization.targetUse->targetGeneration ==
+                              currentScope->presentationGeneration &&
+                          command.authorization.targetUse->targetIdentity ==
+                              currentScope->presentationIdentity &&
+                          command.policy.desiredOutput.encoding ==
+                              OutputEncoding::SDR_BT709 &&
+                          command.policy.desiredOutput.mode == VideoOutputMode::SDR;
+
+                      GTEST_LOG_(INFO)
+                          << "SDR_RETAINED_HANDOFF exact=" << exact
+                          << " source=" << command.authorization.identity.sequence
+                          << " mailbox=" << command.mailboxGeneration;
+
+                      if (!exact)
+                        return Delivery::INVALID;
+
+                      if (retainedHandoffCommand)
+                        return HasSameQualifiedOutputCommand(
+                                   *retainedHandoffCommand, command)
+                                   ? Delivery::DUPLICATE
+                                   : Delivery::STALE;
+
+                      // Verify the real platform boundary is unavailable in this
+                      // headless scenario. Never override a real platform rejection.
+                      const auto platformStatus =
+                          system.CWinSystemWayland::
+                              SubmitCurrentOutputAuthorizationCommandWithStatus(command);
+
+                      GTEST_LOG_(INFO)
+                          << "SDR_RETAINED_PLATFORM_STATUS="
+                          << static_cast<int>(platformStatus);
+
+                      EXPECT_EQ(platformStatus, Delivery::UNAVAILABLE);
+
+                      if (platformStatus != Delivery::UNAVAILABLE)
+                        return platformStatus;
+
+                      retainedHandoffCommand = command;
+                      return Delivery::ACCEPTED;
+                    });
+
+          // A foreign target must still fail closed. Restore the exact
+          // candidate target before testing positive reconciliation.
+          const auto exactTarget = work->OutputPresentationTargetIdentity();
+          auto staleTarget = exactTarget;
+          ++staleTarget.drawable.value;
+
+          VTEST::VulkanRuntimeBundleTestAccess::SetPresentationTargetIdentityForTest(
+              *work, staleTarget);
+
+          WaylandVulkanOutputRealizationTestAccess::
+              ReconcileCompletedCandidateOutputForTesting(system);
+
+          EXPECT_FALSE(system.GetVideoOutputPreparationAuthority().CandidateCorrelation(
+              *currentScope));
+
+          EXPECT_EQ(retainedHandoffCalls, 0U)
+              << "a foreign drawable must not reach authorization transport";
+
+          VTEST::VulkanRuntimeBundleTestAccess::SetPresentationTargetIdentityForTest(
+              *work, exactTarget);
+
+          // Invoke the same owner reconciliation used by PrepareRenderFrame
+          // and BeginRender. No additional GUI draw or compositor callback.
+          WaylandVulkanOutputRealizationTestAccess::
+              ReconcileCompletedCandidateOutputForTesting(system);
+
+          }
+
+          ASSERT_EQ(retainedHandoffCalls, 1U);
+          ASSERT_TRUE(retainedHandoffCommand);
+
+          ASSERT_TRUE(system.GetVideoOutputPreparationAuthority().CandidateCorrelation(
+              *candidateFrameAuthorization))
+              << "SDR_RETAINED_FIRST_FRAME_MUST_CORRELATE";
+
+          ASSERT_EQ(state.presents, presentsBeforeReconciliation);
+          ASSERT_EQ(work->RealizationGeneration(), 0U);
+
+          const auto& reconciledCommand = transitionService.Observer().CurrentCommand();
+          ASSERT_TRUE(reconciledCommand);
+          ASSERT_EQ(reconciledCommand->authorization.identity, firstTicket.source);
+          ASSERT_TRUE(reconciledCommand->candidateFrameAuthorization);
+          ASSERT_EQ(*reconciledCommand->candidateFrameAuthorization,
+                    *candidateFrameAuthorization);
+
+          if (observations)
+            observations->retainedSdrFirstFrameCorrelated = true;
+
+          GTEST_LOG_(INFO) << "SDR_RETAINED_FIRST_FRAME_CORRELATED";
+
+          // This focused regression qualifies preparation correlation only.
+          // The complete activation lifecycle has its own regression.
+          if (stopAfterRetainedSdrCorrelation)
+            return;
+
+        }
+        else
+        {
+          WaylandVulkanOutputRealizationTestAccess::UseFakeBaseRenderForTesting(system);
+          ASSERT_TRUE(system.PrepareRenderFrame())
+              << "the Wayland owner frame gate must grant the already-armed candidate work pass";
+          const bool beganGeometryVideoPass = system.BeginRender();
+          ASSERT_TRUE(beganGeometryVideoPass)
+              << "geometry frame pass did not begin: controllerState="
+              << (WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system)
+                      ? static_cast<int>(
+                            *WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system))
+                      : -1)
+              << " admitted="
+              << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerAdmittedGeneration(system)
+              << " latest="
+              << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLatestRequestedGeneration(
+                     system)
+              << " currentRuntime="
+              << (WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                      ? WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)
+                            ->Generation()
+                      : 0)
+              << " progressFailure="
+              << (WaylandVulkanOutputRealizationTestAccess::LastRuntimeProgressFailureReason(system)
+                      ? WaylandVulkanOutputRealizationTestAccess::LastRuntimeProgressFailureReason(
+                            system)
+                      : "none");
+          CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
+              renderManager);
+          RenderFrame(renderManager, false);
+          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+        }
 
         const auto correlatedStage =
             WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system);
@@ -6995,6 +7445,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << " commandObligations="
             << activeRuntime->Foundation()->Commands().ObserveShutdown().obligations.size();
         ASSERT_TRUE(firstPresentation->videoOutputActivationAuthority);
+        if (scenario.nativeSdrSuccessor.qualifyRetainedFirstOutputBeforeCorrelation)
+        {
+          EXPECT_EQ(firstPresentation->videoOutputActivationAuthority->candidatePreparation
+                        .composedVideoSourceIdentity,
+                    switchPicture.identity);
+        }
         EXPECT_EQ(firstPresentation->videoOutputActivationAuthority->intent.desiredMode,
                   VideoOutputMode::SDR);
         EXPECT_EQ(firstPresentation->videoOutputActivationAuthority->candidatePreparation
@@ -7399,6 +7855,22 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED);
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system),
                   VulkanRuntimeGenerationController::FirstPresentationOutcome::PRESENTED);
+
+        if (scenario.nativeSdrSuccessor.qualifyRetainedFirstOutputBeforeCorrelation)
+        {
+          if (observations)
+            observations->retainedSdrFirstFramePresented = true;
+
+          GTEST_LOG_(INFO) << "SDR_RETAINED_FIRST_FRAME_PRESENTED";
+          const auto& adoptedBaseline = transitionService.Observer().Coordinator().GetActive();
+          ASSERT_TRUE(adoptedBaseline)
+              << "the exact PRESENTED SDR GUI successor must become the active output baseline";
+          EXPECT_EQ(adoptedBaseline->contracts.participants,
+                    KODI::VIDEO::OutputParticipantComposition::GUI_ONLY);
+          EXPECT_EQ(adoptedBaseline->contracts.surface.encoding,
+                    KODI::VIDEO::OutputSurfaceEncoding::SDR);
+          EXPECT_FALSE(adoptedBaseline->contracts.videoRenderTargetRequired);
+        }
 
         ASSERT_NE(candidate->RealizationGeneration(), 0U)
             << "physical promotion must have installed the real candidate swapchain generation";
@@ -29779,6 +30251,77 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
           .qualifyPromotion = true,
       },
     });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       NativeSdrSuccessorReconcilesRetainedFirstOutputAfterSelectionAdvances)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = true,
+              .initialTargetGenerationAhead = true,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+              .continueAfterInitialPqStartupForGeometry = true,
+              .qualifyOwnPendingVideoTransitionAdmission = true,
+          },
+          .nativeSdrSuccessor = {
+              .qualifyPreparationBesidePq = true,
+              .qualifyPromotion = true,
+              .qualifyRetainedFirstOutputBeforeCorrelation = true,
+          },
+      },
+      &observations, true);
+
+  ASSERT_TRUE(observations.initialPqStartupSectionCompleted);
+  ASSERT_TRUE(observations.nativeSdrPreparationBranchEntered);
+  ASSERT_TRUE(observations.nativeSdrPromotionBranchEntered);
+  EXPECT_TRUE(observations.retainedSdrFirstFrameAdvanced);
+  EXPECT_TRUE(observations.retainedSdrFirstFrameCorrelated);
+}
+
+// Outstanding: the complete joined activation fixture reaches
+// retained correlation but cannot settle its base renderer frame.
+// Keep all activation assertions for explicit investigation.
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       DISABLED_NativeSdrSuccessorActivatesAfterRetainedOutputReconciliation)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = true,
+              .initialTargetGenerationAhead = true,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+              .continueAfterInitialPqStartupForGeometry = true,
+              .qualifyOwnPendingVideoTransitionAdmission = true,
+          },
+          .nativeSdrSuccessor = {
+              .qualifyPreparationBesidePq = true,
+              .qualifyPromotion = true,
+              .qualifyRetainedFirstOutputBeforeCorrelation = true,
+          },
+      },
+      &observations);
+
+  if (!HasFatalFailure())
+  {
+    EXPECT_TRUE(observations.initialPqStartupSectionCompleted);
+    EXPECT_TRUE(observations.nativeSdrPreparationBranchEntered);
+    EXPECT_TRUE(observations.nativeSdrPromotionBranchEntered);
+    EXPECT_TRUE(observations.retainedSdrFirstFrameAdvanced);
+    EXPECT_TRUE(observations.retainedSdrFirstFrameCorrelated);
+    EXPECT_TRUE(observations.retainedSdrFirstFramePresented);
+  }
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,

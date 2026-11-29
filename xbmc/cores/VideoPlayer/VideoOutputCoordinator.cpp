@@ -1183,25 +1183,80 @@ OutputCoordinatorResult VideoOutputCoordinator::ReplacePresentedGuiBaseline(
   if (m_physicalActivationPlan && !staleDiscardedPlan)
     return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
   const auto& oldOutput = predecessor.targetIdentity.output;
+  const auto& successorOutput = successor.targetIdentity.output;
   auto expectedSuccessorIdentity = predecessor.targetIdentity;
   if (geometryOnly)
     expectedSuccessorIdentity.drawable = successor.targetIdentity.drawable;
-  const bool exactTargetRelation =
-      geometryOnly
-          ? predecessor.targetIdentity.drawable != successor.targetIdentity.drawable &&
-                expectedSuccessorIdentity == successor.targetIdentity
-          : predecessor.targetIdentity == successor.targetIdentity;
+  const bool exactGeometryRelation =
+      geometryOnly && predecessor.targetIdentity.drawable !=
+                           successor.targetIdentity.drawable &&
+      expectedSuccessorIdentity == successor.targetIdentity;
+  const bool exactSdrReplacementRelation =
+      !geometryOnly && predecessor.targetIdentity == successor.targetIdentity &&
+      oldOutput.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+      oldOutput.targetEncoding == OutputEncoding::SDR_BT709;
+  // A VIDEO_GUI PQ predecessor may be replaced by a GUI_ONLY SDR successor on the same
+  // physical surface/drawable. This is a semantic output-domain replacement, not geometry-only
+  // replacement and not a same-contract SDR baseline refresh.
+  const bool exactPqVideoToSdrGuiRelation =
+      !geometryOnly &&
+      predecessor.targetIdentity.surface == successor.targetIdentity.surface &&
+      predecessor.targetIdentity.drawable == successor.targetIdentity.drawable &&
+      oldOutput.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+      oldOutput.primaries == OutputColorPrimaries::BT2020 &&
+      oldOutput.transfer == OutputColorTransfer::PQ &&
+      oldOutput.targetEncoding == OutputEncoding::PQ_BT2020 &&
+      successorOutput.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+      successorOutput.primaries == OutputColorPrimaries::BT709 &&
+      successorOutput.transfer == OutputColorTransfer::SDR &&
+      successorOutput.targetEncoding == OutputEncoding::SDR_BT709;
+  const bool crossDomainVideo = exactPqVideoToSdrGuiRelation;
+  const bool predecessorContractValid =
+      crossDomainVideo
+          ? ValidContracts(old.contracts) &&
+                old.contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
+                old.contracts.videoRenderTargetRequired &&
+                old.contracts.surface.encoding == OutputSurfaceEncoding::PQ &&
+                old.contracts.metadata.encoding == OutputSurfaceEncoding::PQ &&
+                old.contracts.metadata.primaries == OutputColorPrimaries::BT2020 &&
+                old.contracts.metadata.transfer == OutputColorTransfer::PQ &&
+                old.contracts.target.encoding == OutputEncoding::PQ_BT2020 &&
+                old.contracts.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ &&
+                oldOutput.primaries == old.contracts.metadata.primaries &&
+                oldOutput.transfer == old.contracts.metadata.transfer &&
+                oldOutput.range == old.contracts.surface.range &&
+                oldOutput.targetEncoding == old.contracts.target.encoding &&
+                oldOutput.primaries == old.contracts.target.primaries &&
+                oldOutput.transfer == old.contracts.target.transfer &&
+                oldOutput.range == old.contracts.target.range &&
+                old.contracts.metadata.range == oldOutput.range &&
+                old.contracts.gui.range == oldOutput.range &&
+                old.contracts.outputWidth == contracts.outputWidth &&
+                old.contracts.outputHeight == contracts.outputHeight &&
+                old.contracts.executionContextGeneration == contracts.executionContextGeneration
+          : old.contracts.participants == OutputParticipantComposition::GUI_ONLY &&
+                !old.contracts.videoRenderTargetRequired;
+  const bool successorContractValid =
+      contracts.participants == OutputParticipantComposition::GUI_ONLY &&
+      !contracts.videoRenderTargetRequired && ValidContracts(contracts) &&
+      contracts.surface.encoding == OutputSurfaceEncoding::SDR &&
+      contracts.metadata.encoding == OutputSurfaceEncoding::SDR &&
+      contracts.metadata.primaries == OutputColorPrimaries::BT709 &&
+      contracts.metadata.transfer == OutputColorTransfer::SDR &&
+      contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT &&
+      successorOutput.surfaceEncoding == contracts.surface.encoding &&
+      successorOutput.primaries == contracts.metadata.primaries &&
+      successorOutput.transfer == contracts.metadata.transfer &&
+      successorOutput.range == contracts.surface.range &&
+      successorOutput.targetEncoding == OutputEncoding::SDR_BT709;
+  const bool contractRelation =
+      crossDomainVideo ||
+      (geometryOnly ? HasSameGuiGeometryReplacementContracts(old.contracts, contracts)
+                    : HasSameVideoOutputContracts(old.contracts, contracts));
   if (!predecessor.IsValid() || !successor.IsValid() || predecessor == successor ||
       predecessor.targetGeneration == successor.targetGeneration ||
-      !exactTargetRelation ||
-      oldOutput.surfaceEncoding != OutputSurfaceEncoding::SDR ||
-      oldOutput.targetEncoding != OutputEncoding::SDR_BT709 ||
-      old.contracts.participants != OutputParticipantComposition::GUI_ONLY ||
-      old.contracts.videoRenderTargetRequired ||
-      contracts.participants != OutputParticipantComposition::GUI_ONLY ||
-      contracts.videoRenderTargetRequired || !ValidContracts(contracts) ||
-      !(geometryOnly ? HasSameGuiGeometryReplacementContracts(old.contracts, contracts)
-                     : HasSameVideoOutputContracts(old.contracts, contracts)))
+      !(exactGeometryRelation || exactSdrReplacementRelation || exactPqVideoToSdrGuiRelation) ||
+      !predecessorContractValid || !successorContractValid || !contractRelation)
     return {OutputCoordinatorResultCode::INVALID_CONTRACT};
 
   if (!resources.surface || !resources.surface->IsValid() ||

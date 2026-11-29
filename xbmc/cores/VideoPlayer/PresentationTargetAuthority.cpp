@@ -336,17 +336,23 @@ PresentationTargetAuthority::CloseActiveUseAdmissionForGuiSdrSuccessor(
   if (snapshot.active->identity != predecessorIdentity)
     return PresentationTargetCoordinatorResult::IDENTITY_MISMATCH;
 
-  // This exceptional closure cannot be used for PQ, an unrelated drawable/surface, an
-  // active reaffirmation, or a candidate that already acquired physical presentation.
+  // This exceptional closure authorizes a GUI-only SDR successor over either an existing
+  // SDR GUI baseline or a physically ACTIVE PQ VIDEO_GUI predecessor. It never accepts a
+  // PQ successor, a different drawable/surface, an active reaffirmation, or a candidate that
+  // already acquired physical presentation.
   const auto& active = *snapshot.active;
   const auto& preparing = *snapshot.preparing;
+  const bool activeSdr =
+      active.identity.output.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+      active.identity.output.targetEncoding == OutputEncoding::SDR_BT709;
+  const bool activePq =
+      active.identity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+      active.identity.output.targetEncoding == OutputEncoding::PQ_BT2020;
   if (active.lifecycle != PresentationTargetLifecycle::ACTIVE ||
       preparing.lifecycle != PresentationTargetLifecycle::PREPARING ||
       preparing.useAdmission != PresentationTargetUseAdmission::CLOSED ||
-      active.generation == preparing.generation ||
-      active.identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      active.generation == preparing.generation || (!activeSdr && !activePq) ||
       preparing.identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
-      active.identity.output.targetEncoding != OutputEncoding::SDR_BT709 ||
       preparing.identity.output.targetEncoding != OutputEncoding::SDR_BT709 ||
       active.identity.surface != preparing.identity.surface ||
       active.identity.drawable != preparing.identity.drawable)

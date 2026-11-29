@@ -781,6 +781,19 @@ public:
         manager.GetCurrentPresentation());
   }
 
+  static int InspectPresentationStep(const CRenderManager& manager)
+  {
+    return static_cast<int>(manager.GetPresentationSnapshot().step);
+  }
+
+  static bool IsRenderCycleOutstanding(const CRenderManager& manager)
+  {
+    const auto step = manager.GetPresentationSnapshot().step;
+    return step == CRenderManager::PRESENT_FRAME ||
+           step == CRenderManager::PRESENT_FRAME2 ||
+           step == CRenderManager::PRESENT_FLIP;
+  }
+
   struct RenderDispatchTrace
   {
     bool rendererMatches{};

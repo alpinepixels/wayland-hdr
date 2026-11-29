@@ -4868,10 +4868,29 @@ bool CRenderManager::CollectRetainedCompletedCandidateOutputPreparation(
       completedOutput.runtimeOwnerIdentity != ticket->runtimeOwnerIdentity ||
       completedOutput.runtimeGeneration != ticket->runtimeGeneration ||
       completedOutput.executionContextGeneration != ticket->executionContextGeneration ||
-      target.identity != ticket->source || target.handle != ticket->handle || target.systemNeutral ||
+      target.encoding != OutputEncoding::PQ_BT2020)
+    return false;
+
+  return CollectRetainedCandidatePreparation(
+      inputRetention, *ticket, completedOutput.fieldOutputOperation, std::move(target));
+}
+
+bool CRenderManager::CollectRetainedCandidatePreparation(
+    const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease& inputRetention,
+    const KODI::VIDEO::VideoPresentationWorkTicket& completedTicket,
+    const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& fieldOutputOperation,
+    KODI::VIDEO::VideoRenderTargetPreparationPublication target)
+{
+  using namespace KODI::VIDEO;
+  const auto* ticket = inputRetention.WorkTicket();
+  if (!ticket || !inputRetention.IsValid() || !completedTicket.IsValid() ||
+      completedTicket != *ticket ||
+      target.identity != ticket->source || target.handle != ticket->handle ||
+      target.systemNeutral ||
       target.rendererGeneration != ticket->rendererPolicyGeneration ||
       target.executionContextGeneration != ticket->executionContextGeneration ||
-      target.encoding != OutputEncoding::PQ_BT2020)
+      (target.encoding != OutputEncoding::PQ_BT2020 &&
+       target.encoding != OutputEncoding::SDR_BT709))
     return false;
 
   std::optional<VideoOutputPreparationRequest> latestRequest;
@@ -4905,10 +4924,10 @@ bool CRenderManager::CollectRetainedCompletedCandidateOutputPreparation(
           frame->fieldRequirement, frame->identity, ticket->rendererExecutionGeneration,
           ticket->runtimeGeneration, frame->selectedFieldSample->identity.ordinal);
       if (!expected || expected != frame->selectedFieldOutputOperation ||
-          completedOutput.fieldOutputOperation != expected)
+          fieldOutputOperation != expected)
         return false;
     }
-    else if (completedOutput.fieldOutputOperation)
+    else if (fieldOutputOperation)
       return false;
     authorization = frame->candidateFrameExecutionAuthorization;
     const auto& binding = authorization->executionBinding;
@@ -4931,8 +4950,20 @@ bool CRenderManager::CollectRetainedCompletedCandidateOutputPreparation(
 
     auto command = BuildCurrentOutputAuthorizationCommandLocked(
         *frame, m_dvdClock.GetTimingSnapshot().timelineGeneration, &inputRetention);
-    if (!command || scope->desiredOutputState.encoding != OutputEncoding::PQ_BT2020 ||
-        scope->desiredOutputState.mode != VideoOutputMode::HDR_PQ ||
+    const bool exactPqDomain =
+        target.encoding == OutputEncoding::PQ_BT2020 &&
+        scope->desiredOutputState.encoding == OutputEncoding::PQ_BT2020 &&
+        scope->desiredOutputState.mode == VideoOutputMode::HDR_PQ &&
+        frame->colorPolicy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+        frame->colorPolicy.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+    const bool exactSdrDomain =
+        target.encoding == OutputEncoding::SDR_BT709 &&
+        scope->desiredOutputState.encoding == OutputEncoding::SDR_BT709 &&
+        scope->desiredOutputState.mode == VideoOutputMode::SDR &&
+        frame->colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+        frame->colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
+        scope->imageDescriptionResourceGeneration == 0;
+    if (!command || !(exactPqDomain || exactSdrDomain) ||
         command->authorization.rendererGeneration != scope->rendererGeneration ||
         command->authorization.displayGeneration != scope->displayGeneration ||
         command->authorization.settingsGeneration != scope->settingsGeneration ||
@@ -13240,10 +13271,83 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
     if (!publication.IsValid())
       return;
     m_lastRuntimeContentRequirementPublication = publication;
+    if (picture.sourceColorState.classification == VideoSourceClassification::SDR)
+      m_intrinsicSdrContentRequirementPublication = publication;
+    else
+      m_intrinsicSdrContentRequirementPublication.reset();
   }
 
   if (auto* const winSystem = CServiceBroker::GetWinSystem())
     winSystem->OnRuntimeContentRequirementChanged(publication);
+}
+
+std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
+CRenderManager::RequalifyIntrinsicSdrContentRequirementForDisplay()
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+
+  std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
+  if (!m_lastRuntimeContentRequirementPublication ||
+      !m_intrinsicSdrContentRequirementPublication ||
+      *m_intrinsicSdrContentRequirementPublication !=
+          *m_lastRuntimeContentRequirementPublication)
+    return std::nullopt;
+
+  auto publication = *m_lastRuntimeContentRequirementPublication;
+  if (!publication.IsValid() ||
+      publication.requirement != RuntimeContentRequirement::SDR ||
+      !m_pRenderer || !m_acceptingPresentations || m_terminalShutdownPending ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
+      m_schedulerLifecycleGeneration != publication.rendererLifecycleGeneration ||
+      m_pRenderer->GetRendererExecutionGeneration() !=
+          publication.rendererExecutionGeneration ||
+      m_dvdClock.GetTimelineGeneration() != publication.timelineGeneration ||
+      m_sourceLifetimeAuthority !=
+          VideoSourceLifetimeIdentity{publication.sourceEpoch,
+                                      publication.timelineGeneration})
+    return std::nullopt;
+
+  const auto snapshots = m_colorPolicySnapshotOwner.GetPublished();
+  if (!snapshots || !snapshots->HasValidGenerations() ||
+      !snapshots->hasOutputEnvironment ||
+      snapshots->renderer.generation != publication.rendererPolicyGeneration ||
+      snapshots->settings.generation != publication.settingsPolicyGeneration ||
+      !snapshots->outputEnvironment.IsValidForDisplay(snapshots->display.generation) ||
+      !snapshots->outputEnvironment.HasAuthoritativeGuiFacts())
+    return std::nullopt;
+
+  if (snapshots->display.generation == publication.displayPolicyGeneration)
+    return publication;
+
+  if (snapshots->display.generation < publication.displayPolicyGeneration ||
+      m_runtimeContentRequirementPublicationGeneration ==
+          std::numeric_limits<uint64_t>::max())
+    return std::nullopt;
+
+  publication.displayPolicyGeneration = snapshots->display.generation;
+  ++m_runtimeContentRequirementPublicationGeneration;
+
+  // The second aggregate member is the immutable publication generation.
+  // Construct a fresh publication using the same layout as the producer.
+  publication = RuntimeContentRequirementPublication{
+      publication.requirement,
+      m_runtimeContentRequirementPublicationGeneration,
+      publication.sourceEpoch,
+      publication.sourceSequence,
+      publication.timelineGeneration,
+      publication.rendererLifecycleGeneration,
+      publication.rendererExecutionGeneration,
+      publication.rendererPolicyGeneration,
+      publication.displayPolicyGeneration,
+      publication.settingsPolicyGeneration};
+
+  if (!publication.IsValid())
+    return std::nullopt;
+
+  m_lastRuntimeContentRequirementPublication = publication;
+  m_intrinsicSdrContentRequirementPublication = publication;
+  return publication;
 }
 
 bool CRenderManager::IsRuntimeContentRequirementPublicationCurrent(

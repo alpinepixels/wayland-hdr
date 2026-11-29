@@ -9546,6 +9546,136 @@ TEST(TestRenderManagerColorTransport,
 }
 
 TEST(TestRenderManagerColorTransport,
+     IntrinsicSdrRequirementRequalifiesWithoutNewPicture)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  winSystem.displayQuery.capabilities.SetHDR10();
+  winSystem.displayQuery.peakLuminanceNits = 1000.0F;
+  winSystem.osHdrStatus = HDR_STATUS::HDR_ON;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.colorCapabilities.renderTargetMode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  VideoPicture picture;
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.identity = {1, 420, 1};
+  picture.sourceColorState =
+      CTestRenderManagerFlushAccess::SourceState(KODI::VIDEO::VideoSourceClassification::SDR);
+  picture.sourceColorState.encoding.primaries = AVCOL_PRI_BT709;
+  picture.sourceColorState.encoding.transfer = AVCOL_TRC_BT709;
+  picture.sourceColorState.encoding.matrix = AVCOL_SPC_BT709;
+  picture.sourceColorState.encoding.range = KODI::VIDEO::VideoColorRange::LIMITED;
+  picture.sourceColorState.encoding.chromaLocation = AVCHROMA_LOC_LEFT;
+  picture.sourceColorState.layout.pixelStructure.organization =
+      KODI::VIDEO::VideoSourcePixelOrganization::YUV;
+  auto sourcePolicy = manager.ResolveColorPolicy(picture);
+  sourcePolicy.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  sourcePolicy.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+  sourcePolicy.processing = {};
+  sourcePolicy.processing.path = KODI::VIDEO::ProcessingPath::DIRECT;
+  sourcePolicy.desiredOutput = {};
+  sourcePolicy.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  sourcePolicy.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  sourcePolicy.desiredOutput.outputSignal.decision =
+      KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
+  sourcePolicy.outputEnvironment = KODI::VIDEO::OutputEnvironmentSnapshot{};
+  sourcePolicy.outputEnvironment->rangeStatus =
+      KODI::VIDEO::OutputEnvironmentFactStatus::AVAILABLE;
+  sourcePolicy.outputEnvironment->range = KODI::VIDEO::OutputColorRange::FULL;
+  sourcePolicy.outputEnvironment->displayGeneration = sourcePolicy.displayGeneration;
+  sourcePolicy.outputEnvironment->settingsGeneration = 1;
+  ASSERT_EQ(KODI::VIDEO::ValidateColorPolicyTransport(picture.sourceColorState, sourcePolicy),
+            KODI::VIDEO::ColorPolicyTransportStatus::VALID_DIRECT);
+  ASSERT_EQ(sourcePolicy.desiredOutput.encoding, KODI::VIDEO::OutputEncoding::SDR_BT709);
+  ASSERT_EQ(picture.sourceColorState.encoding.transfer, AVCOL_TRC_BT709);
+
+  manager.UpdateSourceLifetimeEpoch(picture.identity.epoch, "TEST_SDR_TO_PQ_OUTPUT");
+  manager.PublishQualifiedRuntimeContentRequirement(picture, sourcePolicy);
+  ASSERT_EQ(winSystem.contentRequirementPublications.size(), 1U);
+  const auto publication = winSystem.contentRequirementPublications.front();
+  ASSERT_EQ(publication.requirement, KODI::WINDOWING::RuntimeContentRequirement::SDR);
+  ASSERT_TRUE(manager.IsRuntimeContentRequirementPublicationCurrent(publication));
+
+  // No subsequent picture or producer publication is permitted.
+  auto candidate =
+      CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
+
+  candidate.display.pqBt2020 = !candidate.display.pqBt2020;
+
+  const auto changed =
+      CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(
+          manager, candidate);
+
+  ASSERT_GT(changed.snapshots.display.generation,
+            publication.displayPolicyGeneration);
+
+  ASSERT_EQ(changed.snapshots.settings.generation,
+            publication.settingsPolicyGeneration);
+
+  ASSERT_EQ(changed.snapshots.renderer.generation,
+            publication.rendererPolicyGeneration);
+
+  EXPECT_FALSE(
+      manager.IsRuntimeContentRequirementPublicationCurrent(publication));
+
+  ASSERT_EQ(winSystem.contentRequirementPublications.size(), 1U);
+
+  const auto recovered =
+      manager.RequalifyIntrinsicSdrContentRequirementForDisplay();
+
+  ASSERT_TRUE(recovered);
+  EXPECT_TRUE(recovered->IsValid());
+
+  EXPECT_EQ(recovered->requirement,
+            KODI::WINDOWING::RuntimeContentRequirement::SDR);
+
+  EXPECT_EQ(recovered->sourceEpoch, publication.sourceEpoch);
+  EXPECT_EQ(recovered->sourceSequence, publication.sourceSequence);
+  EXPECT_EQ(recovered->timelineGeneration, publication.timelineGeneration);
+  EXPECT_EQ(recovered->rendererExecutionGeneration,
+            publication.rendererExecutionGeneration);
+
+  EXPECT_EQ(recovered->displayPolicyGeneration,
+            changed.snapshots.display.generation);
+
+  EXPECT_NE(*recovered, publication);
+
+  EXPECT_TRUE(
+      manager.IsRuntimeContentRequirementPublicationCurrent(*recovered));
+
+  EXPECT_EQ(winSystem.contentRequirementPublications.size(), 1U)
+      << "Recovery must not depend on another producer publication";
+
+  const auto duplicate =
+      manager.RequalifyIntrinsicSdrContentRequirementForDisplay();
+
+  ASSERT_TRUE(duplicate);
+  EXPECT_EQ(*duplicate, *recovered);
+
+  // A source lifetime advance must prevent resurrection of
+  // the old publication.
+  manager.UpdateSourceLifetimeEpoch(
+      picture.identity.epoch + 1, "TEST_RECOVERY_SOURCE_INVALIDATION");
+
+  EXPECT_FALSE(
+      manager.RequalifyIntrinsicSdrContentRequirementForDisplay());
+
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport,
      QualifiedSdrContentCanRequestIndependentPqOutputPreparation)
 {
   CDVDClock clock;
