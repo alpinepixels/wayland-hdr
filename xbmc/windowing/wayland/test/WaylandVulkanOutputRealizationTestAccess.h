@@ -271,6 +271,19 @@ public:
         std::move(clearCandidateAttachmentAuthority);
   }
 
+  // Change only protocol feedback hooks. Keep the existing frame-callback,
+  // first-candidate attachment and uncommitted-request cancellation seams.
+  static void SetOrdinaryPresentationFeedbackHooksForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<uint64_t(bool, bool)> prepareFeedback,
+      std::function<bool(uint64_t, uint64_t)> associateFeedback,
+      std::function<bool(uint64_t, uint64_t)> cancelFeedback)
+  {
+    system.m_prepareFramePresentationForTesting = std::move(prepareFeedback);
+    system.m_associatePresentationFeedbackForTesting = std::move(associateFeedback);
+    system.m_cancelPresentationFeedbackForTesting = std::move(cancelFeedback);
+  }
+
   static void SetFrameCallbackGateForTesting(CWinSystemWaylandVulkan& system,
                                              std::function<bool(uint64_t&)> gate)
   {

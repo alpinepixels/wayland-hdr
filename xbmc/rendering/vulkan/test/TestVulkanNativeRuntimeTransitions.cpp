@@ -1,6 +1,8 @@
 #include "VulkanNativeRuntimeTestSupport.h"
 #include "application/ApplicationRenderWaitPolicy.h"
 #include <array>
+#include <map>
+#include <memory>
 
 namespace
 {
@@ -98,6 +100,114 @@ void InstallExactStartupFeedbackAssociation(
         observation.clearedAttachmentIdentity = identity;
         return true;
       });
+}
+
+// Model only the feedback protocol boundary; this does not grant scheduler,
+// runtime, WSI, or physical presentation authority.
+class OrdinaryPresentationFeedbackFixture
+{
+public:
+  explicit OrdinaryPresentationFeedbackFixture(uint64_t firstIdentity)
+    : m_nextIdentity(firstIdentity)
+  {
+  }
+
+  uint64_t Request(bool requested)
+  {
+    if (!requested)
+      return 0;
+    // Leave room for the existing deliberately unknown feedback-id probe (+100).
+    const auto id = m_nextIdentity;
+    m_nextIdentity += 1024;
+    if (!id || !m_records.emplace(id, State::RESERVED).second)
+      return 0;
+    m_lastRequested = id;
+    return id;
+  }
+
+  bool Associate(uint64_t id, uint64_t authority)
+  {
+    auto it = m_records.find(id);
+    if (authority != 0 || it == m_records.end() || it->second != State::RESERVED)
+      return false;
+    it->second = State::ASSOCIATED;
+    ++m_associations;
+    return true;
+  }
+
+  bool Cancel(uint64_t id, uint64_t authority)
+  {
+    auto it = m_records.find(id);
+    if (authority != 0 || it == m_records.end() || it->second != State::ASSOCIATED)
+      return false;
+    it->second = State::CANCELLED;
+    return true;
+  }
+
+  bool WasRequested(uint64_t id) const { return m_records.count(id) != 0; }
+  bool IsAssociated(uint64_t id) const
+  {
+    const auto it = m_records.find(id);
+    return it != m_records.end() && it->second == State::ASSOCIATED;
+  }
+  uint64_t LastRequested() const { return m_lastRequested; }
+  unsigned int Associations() const { return m_associations; }
+
+private:
+  enum class State { RESERVED, ASSOCIATED, CANCELLED };
+  // Reserved identities remain distinguishable from actual protocol associations.
+  // An accepted permit may retain its reserved identity over a callback-only retry.
+  std::map<uint64_t, State> m_records;
+  uint64_t m_nextIdentity;
+  uint64_t m_lastRequested{};
+  unsigned int m_associations{};
+};
+
+std::shared_ptr<OrdinaryPresentationFeedbackFixture> InstallOrdinaryPresentationFeedback(
+    KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system, uint64_t firstIdentity)
+{
+  auto feedback = std::make_shared<OrdinaryPresentationFeedbackFixture>(firstIdentity);
+  KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess::
+      SetOrdinaryPresentationFeedbackHooksForTesting(
+          system,
+          [feedback](bool requested, bool) { return feedback->Request(requested); },
+          [feedback](uint64_t id, uint64_t authority) {
+            return feedback->Associate(id, authority);
+          },
+          [feedback](uint64_t id, uint64_t authority) {
+            return feedback->Cancel(id, authority);
+          });
+  return feedback;
+}
+
+TEST(OrdinaryPresentationFeedbackFixtureTest, ExactReservationAssociationAndCancellation)
+{
+  OrdinaryPresentationFeedbackFixture feedback(1000000);
+  EXPECT_EQ(feedback.Request(false), 0U);
+  const auto a = feedback.Request(true);
+  const auto b = feedback.Request(true);
+  ASSERT_NE(a, 0U);
+  ASSERT_NE(b, 0U);
+  EXPECT_NE(a, b);
+  EXPECT_TRUE(feedback.WasRequested(a));
+  EXPECT_TRUE(feedback.WasRequested(b));
+  EXPECT_FALSE(feedback.WasRequested(a + 100));
+  EXPECT_FALSE(feedback.IsAssociated(a));
+  EXPECT_FALSE(feedback.Associate(a + 100, 0));
+  EXPECT_FALSE(feedback.Associate(a, 1));
+  EXPECT_FALSE(feedback.Cancel(a, 0));
+  // A retained permit can associate its earlier reservation after B was reserved.
+  EXPECT_TRUE(feedback.Associate(a, 0));
+  EXPECT_FALSE(feedback.Associate(a, 0));
+  EXPECT_TRUE(feedback.IsAssociated(a));
+  EXPECT_FALSE(feedback.IsAssociated(b));
+  EXPECT_FALSE(feedback.Cancel(a, 1));
+  EXPECT_TRUE(feedback.Cancel(a, 0));
+  EXPECT_FALSE(feedback.Cancel(a, 0));
+  EXPECT_FALSE(feedback.IsAssociated(a));
+  EXPECT_FALSE(feedback.Associate(a, 0));
+  EXPECT_TRUE(feedback.Associate(b, 0));
+  EXPECT_EQ(feedback.Associations(), 2U);
 }
 
 void QueueNativePresentationFeedback(
@@ -7738,11 +7848,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
             system, blockedPta.active->generation, blockedPta.active->identity);
     ASSERT_EQ(exactActiveOwner, activeRuntime);
+    auto predecessorFeedback = InstallOrdinaryPresentationFeedback(system, 16999);
     if (qualifyAuthoritativeInvalidationCancellation)
       state.nextPresentFenceStatus = VK_NOT_READY;
     system.PresentRender(true, false);
     EXPECT_EQ(state.presents, startupPresentCount + 1)
         << "the physically ACTIVE SDR predecessor must submit another native GUI presentation";
+    EXPECT_EQ(predecessorFeedback->Associations(), 1U);
     const auto afterGuiPresent = system.GetPresentationTargetAuthority().Snapshot();
     ASSERT_TRUE(afterGuiPresent.active);
     EXPECT_EQ(afterGuiPresent.active->identity, blockedPta.active->identity);
@@ -13948,6 +14060,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                          ? 2
                                          : 3;
       std::vector<OrderedVideoIssue> issues(issueCount);
+      auto ordinaryFeedback = std::make_shared<OrdinaryPresentationFeedbackFixture>(1000000);
       std::optional<std::size_t> firstNativeSubmittedIssueIndex;
       std::optional<VideoPresentationOutputIdentity> supersededAOutput;
       std::optional<VulkanCompletionToken> outstandingAOutputCompletion;
@@ -14097,19 +14210,17 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         }
         issue.pts = frame.pts;
         issue.source = frame.identity;
-        issue.feedbackId = 9820 + index;
         WaylandVulkanOutputRealizationTestAccess::SetFirstPresentationPlatformHooksForTesting(
             system,
-            [&issue](bool requestFeedback, bool)
-            {
-              issue.requestedFeedback = requestFeedback ? issue.feedbackId : 0;
-              return issue.requestedFeedback;
+            [ordinaryFeedback](bool requested, bool) {
+              return ordinaryFeedback->Request(requested);
             },
-            [&issue](uint64_t id, uint64_t authority) {
-              return id != 0 && id == issue.requestedFeedback && id == issue.feedbackId &&
-                     authority == 0;
+            [ordinaryFeedback](uint64_t id, uint64_t authority) {
+              return ordinaryFeedback->Associate(id, authority);
             },
-            [](uint64_t, uint64_t) { return false; }, {}, {});
+            [ordinaryFeedback](uint64_t id, uint64_t authority) {
+              return ordinaryFeedback->Cancel(id, authority);
+            }, {}, {});
         const unsigned int nativePresentsBeforeSource = state.presents;
 
         if (qualifyTimelineReplacementWithOutstandingWsi && index == 1)
@@ -18728,7 +18839,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << " exactVideoTarget="
             << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                     issue.source) != nullptr)
-            << " requestedFeedback=" << issue.requestedFeedback
+            << " requestedFeedback=" << ordinaryFeedback->LastRequested()
             << " presentCount=" << state.presents
             << " rendererFrameRecord=" << progressedPreparation.frameRecord
             << " rendererExecLease=" << progressedPreparation.executionLease
@@ -19097,6 +19208,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         }
         EXPECT_EQ(issue.permit.source, issue.source);
         EXPECT_EQ(issue.permit.workTicket, issue.ticket);
+        // The permit, not the latest speculative reservation, owns the feedback id.
+        // Independently prove that the protocol fixture observed its request.
+        issue.feedbackId = issue.permit.feedbackId;
+        ASSERT_NE(issue.feedbackId, 0U);
+        issue.requestedFeedback = ordinaryFeedback->WasRequested(issue.feedbackId)
+                                      ? issue.feedbackId : 0;
+        ASSERT_EQ(issue.requestedFeedback, issue.feedbackId);
+        for (std::size_t previous = 0; previous < index; ++previous)
+        {
+          if (issues[previous].feedbackId != 0)
+            EXPECT_NE(issues[previous].feedbackId, issue.feedbackId);
+        }
+        EXPECT_EQ(ordinaryFeedback->IsAssociated(issue.feedbackId), nativeSubmitted);
         if (nativeSubmitted)
         {
           EXPECT_EQ(issue.requestedFeedback, issue.feedbackId);
@@ -19357,6 +19481,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_TRUE(system.EndRender());
           ASSERT_EQ(state.presents, presentCount + 1)
               << "the exact prior WSI operation release, not its feedback, enables this source";
+          EXPECT_TRUE(ordinaryFeedback->IsAssociated(issue.feedbackId));
           EXPECT_EQ(issue.requestedFeedback, issue.feedbackId);
           EXPECT_EQ(renderManager.GetVideoPresentationPermitState(issue.permit),
                     VideoPresentationPermitState::SUBMITTED);
