@@ -3686,7 +3686,29 @@ int CApplication::Run()
       // hints. Backend authority still validates the exact runtime and token.
       static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::EXECUTION));
       static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::VIDEO_PREPARATION));
-      pass = RenderFrame();
+      // Ready video presentation is an owner obligation, not GUI rendering. Use
+      // the same quiet-GUI qualification as the deadline dispatcher; leave the
+      // compatibility pass to observe the resulting callback and other work.
+      if (!m_bStop && ownerMaintenanceDeadline && m_pMsgHandling &&
+          ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline &&
+          m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart)
+      {
+        const auto& work = m_pMsgHandling->WorkAvailable();
+        const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+        auto* const eventServer = CEventServer::GetInstance();
+        const auto appPlayer = GetComponent<CApplicationPlayer>();
+        if (!work.IsClosed() &&
+            (!eventServer || !eventServer->Running() || !eventServer->HasPendingInput()) &&
+            !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingGuiPublication() &&
+            CanMaintainFullscreenGuiProcessing(*appPlayer) &&
+            KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
+                ownerMaintenanceDeadline, std::chrono::steady_clock::now(), true,
+                m_fullscreenGuiWorkGeneration, work.SnapshotGuiWork()))
+          static_cast<void>(DispatchOwnerNativeWork(
+              KODI::APPLICATION::OwnerNativeWork::PRESENTATION_RELEASE));
+      }
+      if (!m_bStop)
+        pass = RenderFrame();
       if (!m_bStop && appWakePort)
         CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
 

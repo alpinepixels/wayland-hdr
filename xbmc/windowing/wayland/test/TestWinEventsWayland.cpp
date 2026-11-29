@@ -975,15 +975,20 @@ TEST(TestWaylandFrameCallback, IndependentPresentationReleasePreservesCallbackWi
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;
   CWinSystemWaylandVulkan system;
+  unsigned int gateCalls = 0;
   for (const bool expected : {false, true})
   {
     WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
-        system, [expected](uint64_t& generation) {
+        system, [expected, &gateCalls](uint64_t& generation) {
+          ++gateCalls;
           generation = expected ? 43 : 0;
           return expected;
         });
     ASSERT_EQ(system.PrepareRenderFrame(), expected);
+    const auto before = gateCalls;
     EXPECT_FALSE(system.ProgressOwnerPresentationRelease());
+    EXPECT_FALSE(system.ProgressOwnerPresentationRelease());
+    EXPECT_EQ(gateCalls, before);
     bool ready = !expected;
     uint64_t generation = 999;
     ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(

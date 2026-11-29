@@ -7951,21 +7951,27 @@ void CWinSystemWaylandVulkan::ArmNativePresentationCallback()
 bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
 {
   if (!CheckRuntimeOwnerThread() || IsFrameOpen() || !m_runtimeController ||
-      !m_renderManager || !IsOwnerPresentationReleaseCurrent() ||
-      !m_ownerPresentationReadiness.QualifiedReleaseHold() ||
-      (!m_ownerPresentationRelease->pq && !CanDeferVideoQueueReplenishmentForRelease()) ||
-      m_pendingVideoGraphDetach ||
-      std::chrono::steady_clock::now() < m_ownerPresentationRelease->deadline ||
+      !m_renderManager || m_pendingVideoGraphDetach ||
       GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
       !m_runtimeController->IsActive() || m_runtimeController->ActivationPhase() ||
       m_runtimeController->IsFirstPresentationPending() ||
       m_runtimeController->PendingFirstPresentationAuthority() ||
       !m_runtimeController->FirstPresentationPromotionConsumed() ||
       m_runtimeController->StagedExecutionRuntime() || m_runtimeRecipeUpdatePending ||
-      m_pqSurfaceActivation.HasTransition() || HasFrameCallbackTraceRequest())
+      m_pqSurfaceActivation.HasTransition() ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      m_runtimeController->LatestRequestedGeneration() > m_runtimeController->AdmittedGeneration())
     return false;
 
-  const auto due = *m_ownerPresentationRelease;
+  // A current held release keeps its original deadline and qualification. With no
+  // held release, the same transaction may admit an already completed PQ output.
+  const auto due = IsOwnerPresentationReleaseCurrent() ? m_ownerPresentationRelease
+                                                       : std::nullopt;
+  if (due && (!m_ownerPresentationReadiness.QualifiedReleaseHold() ||
+              (!due->pq && (!CanDeferVideoQueueReplenishmentForRelease() ||
+                            HasFrameCallbackTraceRequest())) ||
+              std::chrono::steady_clock::now() < due->deadline))
+    return false;
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
   if (!presentation.active || presentation.preparing || presentation.retiring ||
       presentation.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE)
@@ -7994,31 +8000,40 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
       native.presentationGeneration != presentation.active->generation.value)
     return false;
   const auto policy = runtime->OutputPolicy();
-  const auto encoding = due.pq ? KODI::VIDEO::OutputSurfaceEncoding::PQ
-                               : KODI::VIDEO::OutputSurfaceEncoding::SDR;
-  if (!policy || policy->encoding != encoding ||
-      runtime->PqOutputContract().has_value() != due.pq)
-    return false;
-
-  const auto currentVideo = m_renderManager->GetVideoPresentationInfo();
-  if (!currentVideo.IsCurrent() || currentVideo.identity != due.output.source ||
-      !currentVideo.workTicket ||
-      !m_renderManager->ValidateVideoPresentationWorkTicket(*currentVideo.workTicket))
+  const bool pq = policy && policy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  if (!policy || (!pq && policy->encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR) ||
+      runtime->PqOutputContract().has_value() != pq || (due && due->pq != pq) || (!due && !pq))
     return false;
 
   PqFrameReadiness readiness = PqFrameReadiness::NOT_PQ;
-  if (due.pq)
+  std::optional<VulkanHeldVideoOutputIdentity> exactPqOutput;
+  std::optional<KODI::VIDEO::VideoPresentationPermit> reservedPermit;
+  if (pq)
   {
     auto* const graph = runtime->PqPresentationGraph();
     const auto* const output = graph ? graph->ReadyOutput() : nullptr;
     const auto outputIdentity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
-    // A held deadline never grants a new permit for an already accepted acquire.
-    // Retained-source and pending-permit progression remain with their existing path.
+    // Only exact completed output is admitted. CURRENT and retained near-due
+    // output share RenderManager eligibility; a wake is not a presentation permit.
     if (!runtime->PqOutputGraph() || !graph || graph->IsPending() || graph->HasPendingAcquire() ||
-        graph->ActivePermit() || !output || !output->workTicket || !outputIdentity ||
-        *output->workTicket != *currentVideo.workTicket ||
+        !output || !output->workTicket || !outputIdentity ||
+        !m_renderManager->ValidateVideoPresentationWorkTicket(*output->workTicket) ||
         m_renderManager->GetVideoPresentationOutputDisposition(*output->workTicket, *outputIdentity)
                 .state != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE)
+      return false;
+    exactPqOutput = ObserveHeldVideoOutput(output);
+    if (!exactPqOutput || (due && *exactPqOutput != due->output))
+      return false;
+    reservedPermit = graph->ActivePermit();
+    if (reservedPermit &&
+        (due || reservedPermit->workTicket != *output->workTicket ||
+         reservedPermit->output != *outputIdentity || reservedPermit->feedbackId == 0 ||
+         m_renderManager->GetVideoPresentationPermitState(*reservedPermit) !=
+             KODI::VIDEO::VideoPresentationPermitState::RESERVED))
+      return false;
+    // Leave unregistered future holds to the ordinary path which publishes their
+    // deadline. Never reserve feedback or arm a callback for such a hold here.
+    if (!due && ShouldHoldVideoOutputForLatchWindow(exactPqOutput->source))
       return false;
 
     // Only an already activated native description (or the certified Gamescope
@@ -8040,23 +8055,41 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
     if (!runtime->PresentationGraph() || runtime->PresentationGraph()->Coordinator().IsPending() ||
         !runtime->OutputGraph() || runtime->OutputGraph()->Executor().HasOutputLease())
       return false;
+    const auto currentVideo = m_renderManager->GetVideoPresentationInfo();
     const auto& output = runtime->OutputGraph()->Publication().Current();
-    if (!output || !output->workTicket || *output->workTicket != *currentVideo.workTicket)
+    if (!due || !currentVideo.IsCurrent() || currentVideo.identity != due->output.source ||
+        !currentVideo.workTicket || !output || !output->workTicket ||
+        *output->workTicket != *currentVideo.workTicket ||
+        !m_renderManager->ValidateVideoPresentationWorkTicket(*currentVideo.workTicket))
       return false;
   }
-  if (!IsOwnerPresentationReleaseCurrent())
+  const auto stillCurrent = [&]() {
+    if (due && (!IsOwnerPresentationReleaseCurrent() || m_ownerPresentationRelease != due))
+      return false;
+    if (!pq)
+      return true;
+    const auto* graph = runtime->PqPresentationGraph();
+    const auto* output = graph ? graph->ReadyOutput() : nullptr;
+    const auto identity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
+    return graph && !graph->IsPending() && !graph->HasPendingAcquire() &&
+           graph->ActivePermit() == reservedPermit && output && output->workTicket && identity &&
+           ObserveHeldVideoOutput(output) == exactPqOutput &&
+           m_renderManager->GetVideoPresentationOutputDisposition(*output->workTicket, *identity)
+                   .state == KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE &&
+           (!reservedPermit || m_renderManager->GetVideoPresentationPermitState(*reservedPermit) ==
+                                   KODI::VIDEO::VideoPresentationPermitState::RESERVED);
+  };
+  if (!stillCurrent())
     return false;
 
-  // The deadline grants a scheduling opportunity only. Observe the real callback
-  // gate and use the same reserved feedback, native attempt and surface settlement
-  // as the ordinary presentation pass. The exact held output is consumed once;
-  // a refused/held attempt returns to the existing compatibility servicing path.
+  // Readiness and deadlines grant a scheduling opportunity only. Observe the
+  // real callback gate and use the same native attempt and surface settlement as
+  // the ordinary presentation pass. Revalidate the exact output after the gate.
   uint64_t completedCallbackGeneration{};
   const bool frameCallbackReady = m_prepareFrameCallbackForTesting
       ? m_prepareFrameCallbackForTesting(completedCallbackGeneration)
       : QueryFrameCallbackForRender(completedCallbackGeneration);
-  if (!frameCallbackReady || !IsOwnerPresentationReleaseCurrent() ||
-      *m_ownerPresentationRelease != due ||
+  if (!frameCallbackReady || !stillCurrent() ||
       (m_prepareFramePresentationForTesting && !m_armFrameCallbackForTesting))
     return false;
 
@@ -8064,7 +8097,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   // Existing generic SDR release diagnostics remain SDR-specific; the shared
   // attempt records its ordinary PQ output, permit and native submission events.
-  const bool diagnostics = !due.pq && KODI::UTILS::FlightRecorderIsEnabled();
+  const bool diagnostics = !pq && KODI::UTILS::FlightRecorderIsEnabled();
   const uint64_t opportunity = diagnostics ? ++m_genericSdrPresentOpportunityIdentity : 0;
   KODI::UTILS::FlightDiagnosticOpportunityScope opportunityScope(opportunity);
   // Separate trace reason: this is not a new RenderFrame/PresentRender traversal.
@@ -8074,14 +8107,19 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
         1, static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
                                      OWNER_PRESENTATION_RELEASE),
         {opportunity, KODI::UTILS::CurrentFlightApplicationIteration(),
-                 due.runtimeOwner.value, due.runtimeGeneration, due.presentationGeneration.value,
-                 due.output.source.epoch, due.output.source.sequence,
-                 due.output.source.timelineGeneration, completedCallbackGeneration});
-  const auto feedback = PrepareRuntimeFramePresentation(true, false, opportunity, true);
+                 due->runtimeOwner.value, due->runtimeGeneration, due->presentationGeneration.value,
+                 due->output.source.epoch, due->output.source.sequence,
+                 due->output.source.timelineGeneration, completedCallbackGeneration});
+  // A NO_IMAGE retry retains its exact ordinary permit and feedback reservation.
+  // Do not allocate a second reservation for the same immutable output.
+  const auto feedback = reservedPermit ? reservedPermit->feedbackId
+                                       : PrepareRuntimeFramePresentation(true, false, opportunity, true);
+  if (pq && feedback == 0)
+    return false;
   const std::optional<VulkanFirstCandidateSdrBinding> noFirstCandidate;
   const NativePresentationAttemptInput input{
       runtime, presentation, presentation.active, readiness, true,
-      false, false, false, false, due.pq, noFirstCandidate, feedback, opportunity, diagnostics};
+      false, false, false, false, pq, noFirstCandidate, feedback, opportunity, diagnostics};
   ArmNativePresentationCallback();
   const auto attempt = AttemptNativePresentation(input);
   const auto closeout = CompleteNativePresentationAttempt(input, attempt, true, false, true);
@@ -8092,8 +8130,8 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
         static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
                                   OWNER_PRESENTATION_RELEASE),
         {opportunity, KODI::UTILS::CurrentFlightApplicationIteration(),
-         due.runtimeOwner.value, due.runtimeGeneration, due.presentationGeneration.value,
-         due.output.source.epoch, due.output.source.sequence, due.output.source.timelineGeneration,
+         due->runtimeOwner.value, due->runtimeGeneration, due->presentationGeneration.value,
+         due->output.source.epoch, due->output.source.sequence, due->output.source.timelineGeneration,
          attempt.presentationFeedbackId, static_cast<uint64_t>(attempt.latchWindowHeld)});
   CRenderSystemVulkan::PresentRender(false, true);
   FinishFramePresentation();
