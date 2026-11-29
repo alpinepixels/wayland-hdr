@@ -3722,7 +3722,12 @@ void VulkanRuntimeGenerationController::RevokeStagedSuccessor(const char* reason
     const bool unpresentedArmedCandidate =
         priorState == VulkanRuntimeState::PREPARING &&
         staged.presentationArm == VulkanRuntimePresentationArmState::ARMED &&
-        !staged.outputPlanPreflightComplete && !staged.candidate->PresentationCommitEntered();
+        !staged.candidate->PresentationCommitEntered() &&
+        (!staged.outputPlanPreflightComplete ||
+         (!staged.outputPreparation.videoOutputPreparation &&
+          !staged.outputReservation.IsValid() &&
+          !staged.executionHandedOff &&
+          m_currentRuntime && m_currentRuntime->IsActive()));
     const bool unpresentedCandidate = unpresentedHeldCandidate || unpresentedArmedCandidate;
     const bool retirementAuthorized =
         !unpresentedCandidate || staged.candidate->AuthorizeUnpresentedCandidateRetirement();
@@ -4600,6 +4605,21 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     RevokeStagedSuccessor("OUTPUT_AUTHORITY_CORRELATION_REVOKED");
   }
 
+  const auto revokedUnsealedCandidateWork = [this](const StagedSuccessor& staged) noexcept
+  {
+    return !staged.stale && staged.candidate && staged.preparationIntent &&
+           !staged.executionHandedOff &&
+           !staged.outputPreparation.videoOutputPreparation &&
+           !staged.outputReservation.IsValid() &&
+           !staged.candidate->PresentationCommitEntered() &&
+           m_currentRuntime && m_currentRuntime->IsActive() &&
+           m_state.CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
+           m_host.HasRevokedCandidateVideoWorkAuthority(*staged.candidate);
+  };
+
+  if (m_stagedSuccessor && revokedUnsealedCandidateWork(*m_stagedSuccessor))
+    RevokeStagedSuccessor("CANDIDATE_VIDEO_WORK_AUTHORITY_REVOKED");
+
   if (m_stagedSuccessor && m_stagedSuccessor->stale)
   {
     if (!ProgressStagedSuccessorRetirement())
@@ -5294,6 +5314,14 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
 
         if (staged.preparationIntent && staged.presentationCorrelation)
         {
+          if (revokedUnsealedCandidateWork(staged))
+          {
+            RevokeStagedSuccessor("CANDIDATE_VIDEO_WORK_AUTHORITY_REVOKED");
+            if (!ProgressStagedSuccessorRetirement())
+              return VulkanRuntimeGenerationProgress::WAITING;
+            return VulkanRuntimeGenerationProgress::CURRENT;
+          }
+
           const auto seal = m_host.PrepareOutputActivation(
               *staged.candidate, m_currentRuntime.get(), staged.outputPreparation,
               staged.outputReservation);

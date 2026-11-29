@@ -737,6 +737,14 @@ public:
   unsigned int outputActivationCommittedCalls{};
   unsigned int outputActivationCancellationCalls{};
   unsigned int outputDeferralFinishCalls{};
+  uint64_t revokedCandidateVideoWorkOwner{};
+  bool HasRevokedCandidateVideoWorkAuthority(
+      const VulkanRuntimeBundle& candidate) noexcept override
+  {
+    return revokedCandidateVideoWorkOwner != 0 &&
+           candidate.OwnerInstanceIdentity().value == revokedCandidateVideoWorkOwner;
+  }
+
   unsigned int outputPlanPreflightCalls{};
   bool outputPlanPreflightReady{true};
   uint64_t outputPlanPreflightRevision{1};
@@ -1606,6 +1614,65 @@ struct VulkanNativeGraphGenerationControllerTest : testing::Test
     return controller.IsActive() && controller.AdmittedGeneration() == generation;
   }
 };
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
+       RevokedCandidateVideoWorkAuthorityRetiresOnlyTheExactSuccessor)
+{
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  auto* const candidate = StageHeldPqVideoCandidate();
+  ASSERT_NE(predecessor, nullptr);
+  ASSERT_NE(candidate, nullptr);
+  const auto staleOwner = candidate->OwnerInstanceIdentity();
+  ASSERT_TRUE(controller.StagedPreparationObservation());
+
+  // Ordinary owner progression must preserve the exact candidate.
+  static_cast<void>(controller.Progress());
+  ASSERT_EQ(controller.StagedExecutionRuntime(), candidate);
+
+  // Model a material adapter revocation without changing the desired recipe,
+  // source epoch, timeline or physical output environment.
+  host.revokedCandidateVideoWorkOwner = staleOwner.value;
+  host.descriptionOwnerExecutor->nextEnqueueResult.reset();
+
+  const auto hostCommits = host.hostActivationCommits;
+
+  static_cast<void>(controller.Progress());
+
+  const auto observation = controller.StagedPreparationObservation();
+  EXPECT_TRUE(!observation || observation->candidateOwner != staleOwner)
+      << "revoked exact candidate must leave the preparation route";
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+  EXPECT_TRUE(predecessor->IsActive());
+  EXPECT_EQ(host.hostActivationCommits, hostCommits);
+  EXPECT_TRUE(host.recipe.videoOutputPreparationIntent);
+
+  // Allow accepted candidate-local work to drain. The pending desire remains
+  // available to the existing staging mechanism, without a new user request.
+  bool replacementObserved = false;
+  for (unsigned int i = 0; i < 24; ++i)
+  {
+    if (!host.states.empty())
+    {
+      auto& state = *host.states.back();
+      state.completedValue =
+          std::max(state.completedValue, state.lastTimelineSignalValue);
+    }
+
+    static_cast<void>(controller.Progress());
+    EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+    EXPECT_TRUE(predecessor->IsActive());
+
+    const auto replacement = controller.StagedPreparationObservation();
+    if (replacement && replacement->candidateOwner != staleOwner)
+    {
+      replacementObserved = true;
+      break;
+    }
+  }
+
+  EXPECT_TRUE(replacementObserved)
+      << "revoked exact candidate must permit a fresh preparation owner";
+}
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
        RevokedHeldVideoCandidateRetainsPredecessorAndPendingDesire)

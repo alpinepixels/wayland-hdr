@@ -23448,6 +23448,59 @@ TEST(TestRendererFallbackPolicy,
 }
 
 TEST(TestRenderManagerSuccessorWorkTicket,
+     MaterialAdapterReplacementRevokesWorkAuthorityButPictureAdvanceDoesNot)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+
+  const auto preparation =
+      CTestRenderManagerFlushAccess::OutputPreparation();
+
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::PublishOutputPreparationExecution(
+      manager, preparation));
+
+  auto frame = CTestRenderManagerFlushAccess::MakeFrame(1, 61);
+  const auto ticket =
+      CTestRenderManagerFlushAccess::AttachIssueTicket(manager, frame, 5);
+  ASSERT_TRUE(ticket.IsValid());
+  CTestRenderManagerFlushAccess::SetCurrent(manager, frame);
+
+  EXPECT_TRUE(manager.IsVideoPresentationWorkAuthorityCurrent(ticket));
+
+  CTestRenderManagerFlushAccess::SetSlotPresentCurrent(manager, frame.handle, false);
+  EXPECT_TRUE(manager.IsVideoPresentationWorkAuthorityCurrent(ticket))
+      << "ordinary scheduler advancement must not revoke generation authority";
+
+  CTestRenderManagerFlushAccess::SetSlotPresentCurrent(manager, frame.handle, true);
+
+  auto replacement = preparation;
+  ++replacement.surface.generation;
+
+  const auto revocation =
+      CTestRenderManagerFlushAccess::PublishOutputPreparationExecution(manager,
+                                                                     replacement);
+  ASSERT_TRUE(revocation);
+
+  EXPECT_FALSE(manager.IsVideoPresentationWorkAuthorityCurrent(ticket));
+  EXPECT_EQ(manager.GetVideoPresentationWorkTicketState(ticket),
+            VideoPresentationWorkTicketState::REVOKED);
+
+  auto freshFrame = CTestRenderManagerFlushAccess::MakeFrame(2, 62);
+  const auto freshTicket =
+      CTestRenderManagerFlushAccess::AttachIssueTicket(manager, freshFrame, 6);
+
+  ASSERT_TRUE(freshTicket.IsValid());
+  EXPECT_GT(freshTicket.identity.authorityGeneration,
+            ticket.identity.authorityGeneration);
+  EXPECT_TRUE(manager.IsVideoPresentationWorkAuthorityCurrent(freshTicket));
+  EXPECT_FALSE(manager.IsVideoPresentationWorkAuthorityCurrent(ticket));
+}
+
+TEST(TestRenderManagerSuccessorWorkTicket,
      SuccessorIsIssuedWhilePendingAndPromotionTerminatesThePredecessor)
 {
   using namespace KODI::VIDEO;

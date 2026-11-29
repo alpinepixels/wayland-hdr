@@ -1847,6 +1847,22 @@ CRenderManager::GetRetainedVideoPresentationInfo() const
   return info;
 }
 
+bool CRenderManager::IsVideoPresentationWorkAuthorityCurrentLocked(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const
+{
+  return ticket.IsValid() &&
+         ticket.identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration &&
+         ticket.schedulerLifecycleGeneration == m_schedulerLifecycleGeneration &&
+         ticket.timelineGeneration == m_dvdClock.GetTimelineGeneration();
+}
+
+bool CRenderManager::IsVideoPresentationWorkAuthorityCurrent(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const
+{
+  std::unique_lock lock(m_presentlock);
+  return IsVideoPresentationWorkAuthorityCurrentLocked(ticket);
+}
+
 KODI::VIDEO::VideoPresentationWorkTicketState CRenderManager::GetVideoPresentationWorkTicketState(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const
 {
@@ -1855,9 +1871,7 @@ KODI::VIDEO::VideoPresentationWorkTicketState CRenderManager::GetVideoPresentati
 
   std::unique_lock lock(m_presentlock);
   using State = KODI::VIDEO::VideoPresentationWorkTicketState;
-  if (ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
-      ticket.schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
-      ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration())
+  if (!IsVideoPresentationWorkAuthorityCurrentLocked(ticket))
     return State::REVOKED;
   if (ticket.identity.value > m_nextVideoWorkTicketIdentity)
     return State::UNKNOWN;
@@ -2285,11 +2299,9 @@ CRenderManager::RetainVideoPresentationOutput(
   if (candidateInputRetentionLease && candidateInputRetentionLease->IsValid() &&
       candidateInputRetentionLease->m_token &&
       candidateInputRetentionLease->WorkTicket() &&
-      *candidateInputRetentionLease->WorkTicket() == ticket && ticket.IsValid() &&
+      *candidateInputRetentionLease->WorkTicket() == ticket &&
       ticket.handle.index > 0 && ticket.handle.index < m_QueueSize &&
-      ticket.identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration &&
-      ticket.schedulerLifecycleGeneration == m_schedulerLifecycleGeneration &&
-      ticket.timelineGeneration == m_dvdClock.GetTimelineGeneration())
+      IsVideoPresentationWorkAuthorityCurrentLocked(ticket))
   {
     const auto& slot = m_slots[ticket.handle.index];
     const auto retained = slot.candidateInputRetentionLease.lock();
@@ -5424,9 +5436,13 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       const bool candidateCompositionAdmitted =
           frameAuthorizationValid && winSystem &&
           winSystem->IsOutputPreparationCandidateFrameCompositionAdmitted(*frameAuthorization);
+      const bool workAuthorityCurrent =
+          renderedFrame.workTicket &&
+          IsVideoPresentationWorkAuthorityCurrentLocked(*renderedFrame.workTicket);
       const bool candidateTargetJoinReady = candidateCurrent && frameCurrent && intentCurrent &&
                                             rendererCurrent && environmentCurrent && desiredDomain &&
-                                            targetMatchesDomain && candidateCompositionAdmitted;
+                                            targetMatchesDomain && candidateCompositionAdmitted &&
+                                            workAuthorityCurrent;
       if (candidateScope)
       {
         const char* reason = !winSystem                 ? "NO_WINDOW_SYSTEM"
@@ -5444,6 +5460,7 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
                                  ? "TARGET_FACTS_UNAVAILABLE"
                              : !targetMatchesDomain      ? "TARGET_DOMAIN_MISMATCH"
                              : !candidateCompositionAdmitted ? "CANDIDATE_COMPOSITION_PENDING"
+                             : !workAuthorityCurrent ? "CANDIDATE_WORK_AUTHORITY_REVOKED"
                                                         : "CANDIDATE_T_JOIN_READY";
         const std::string diagnosticKey =
             std::to_string(candidateScope->runtimeCandidateOwner.value) + ":" +
@@ -5668,7 +5685,10 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
     if (currentFrame.handle == renderedFrame.handle &&
         currentFrame.identity.epoch == renderedFrame.identity.epoch &&
         currentFrame.identity.sequence == renderedFrame.identity.sequence &&
-        currentFrame.identity.timelineGeneration == renderedFrame.identity.timelineGeneration)
+        currentFrame.identity.timelineGeneration == renderedFrame.identity.timelineGeneration &&
+        renderedFrame.workTicket &&
+        currentFrame.workTicket == renderedFrame.workTicket &&
+        IsVideoPresentationWorkAuthorityCurrentLocked(*renderedFrame.workTicket))
       successor = PublishOutputShadowCommandAndCopyLocked(*candidateCommandToPublish);
   }
 

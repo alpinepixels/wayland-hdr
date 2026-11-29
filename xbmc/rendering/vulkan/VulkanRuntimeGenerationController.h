@@ -564,6 +564,14 @@ public:
   {
     return CandidateBuildReadiness::READY;
   }
+  //! Read-only proof of generation-level revocation of the exact retained candidate work.
+  //! Ordinary scheduler advancement does not establish this condition.
+  [[nodiscard]] virtual bool HasRevokedCandidateVideoWorkAuthority(
+      const VulkanRuntimeBundle&) noexcept
+  {
+    return false;
+  }
+
   //! Read-only proof that the CURRENT completed VIDEO_GUI output has advanced beyond the
   //! candidate's immutable, correlated T on the same timeline. The host must check the
   //! candidate runtime, target, output environment and current coordinator correlation.

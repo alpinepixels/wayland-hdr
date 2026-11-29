@@ -16783,6 +16783,44 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
   return OutputActivationPreparation::FAILED;
 }
 
+bool CWinSystemWaylandVulkan::HasRevokedCandidateVideoWorkAuthority(
+    const VulkanRuntimeBundle& candidate) noexcept
+{
+  if (!CheckRuntimeOwnerThread() || !m_renderManager ||
+      candidate.State() != VulkanRuntimeState::PREPARING ||
+      candidate.PresentationCommitEntered())
+    return false;
+
+  const auto revoked = [&](const KODI::VIDEO::VideoPresentationWorkTicket* ticket)
+  {
+    return ticket && ticket->IsValid() &&
+           ticket->runtimeOwnerIdentity == candidate.OwnerInstanceIdentity().value &&
+           ticket->runtimeGeneration == candidate.Generation() &&
+           ticket->presentationTargetGeneration ==
+               candidate.OutputPresentationTargetGeneration() &&
+           ticket->presentationTargetIdentity ==
+               candidate.OutputPresentationTargetIdentity() &&
+           !m_renderManager->IsVideoPresentationWorkAuthorityCurrent(*ticket);
+  };
+
+  if (const auto* input = candidate.CandidateFirstVideoInputRetentionLease();
+      input && revoked(input->WorkTicket()))
+    return true;
+
+  if (const auto* graph = candidate.PqPresentationGraph())
+  {
+    const auto* output = graph->RetainedFirstCandidateVideoOutput();
+    if (output && output->workTicket && revoked(&*output->workTicket))
+      return true;
+  }
+
+  if (const auto* output = candidate.CandidateFirstVideoSdrOutput();
+      output && output->workTicket && revoked(&*output->workTicket))
+    return true;
+
+  return false;
+}
+
 bool CWinSystemWaylandVulkan::IsSealedCandidateVideoOutputOvertaken(
     const VulkanRuntimeBundle& candidate,
     KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept

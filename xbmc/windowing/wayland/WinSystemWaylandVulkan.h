@@ -298,6 +298,8 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override;
+  [[nodiscard]] bool HasRevokedCandidateVideoWorkAuthority(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate) noexcept override;
   [[nodiscard]] bool IsSealedCandidateVideoOutputOvertaken(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       KODI::VIDEO::OutputTransitionCorrelation correlation) noexcept override;

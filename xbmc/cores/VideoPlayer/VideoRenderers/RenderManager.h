@@ -419,6 +419,10 @@ public:
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
   [[nodiscard]] bool ValidateVideoPresentationWorkTicket(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
+  // Generation authority is independent of ordinary scheduler retirement.
+  // This observation is not a presentation permit or proof of eligibility.
+  [[nodiscard]] bool IsVideoPresentationWorkAuthorityCurrent(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
   // Reconcile output-preparation facts for one completed candidate output while the exact
   // candidate frame remains current. This publishes preparation only; it does not grant
   // presentation or physical-output authority.
@@ -1654,6 +1658,8 @@ protected:
       const KODI::VIDEO::VideoOutputPreparationRequest& previous,
       const KODI::VIDEO::VideoOutputPreparationRequest& next);
   [[nodiscard]] bool IsVideoQueueReplenishmentLocked(const RenderFrameHandle& admitted) const;
+  [[nodiscard]] bool IsVideoPresentationWorkAuthorityCurrentLocked(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
   PresentationFrame GetCurrentPresentation() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationOutputDisposition
   GetVideoPresentationOutputDispositionLocked(
