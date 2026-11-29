@@ -1155,49 +1155,30 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       feedback.feedbackId, feedback.authorityIdentity,
       feedback.result == NativePresentationFeedback::Result::PRESENTED ? "PRESENTED"
                                                                        : "DISCARDED");
-  // The owner thread consumes this queue from its render pass. A pass that is waiting for this
-  // feedback before it may submit again reports itself idle, so the handoff must wake it. Any
-  // other owner, in particular one gated on a frame callback, consumes the queue on its next
-  // pass and is not woken for it.
-  if (m_ownerAwaitingPresentationFeedback.load(std::memory_order_acquire))
-    if (const auto port = CServiceBroker::GetAppPort())
-      port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_FEEDBACK, feedback.feedbackId);
+  // The durable inbox is the obligation. Its notification is independent of the
+  // previous render classification, including when frame callback permission is absent.
+  // Only the owner may reconcile the exact queued feedback; a wake is never a permit.
+  if (const auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_FEEDBACK, feedback.feedbackId);
 }
 
-void CWinSystemWaylandVulkan::SetOwnerAwaitingPresentationFeedback(bool awaiting) noexcept
+bool CWinSystemWaylandVulkan::ProgressOwnerPresentationFeedback() noexcept
 {
-  if (!awaiting)
-  {
-    m_ownerAwaitingPresentationFeedback.store(false, std::memory_order_release);
-    return;
-  }
-
-  uint64_t queuedFeedbackId{};
-  {
-    // Serialize arming the wait with the callback's inbox insertion and wake decision.
-    // The application snapshots its wake generation before the pass, so a notification
-    // here also covers feedback queued after the last consume but before the wait was armed.
-    std::lock_guard lock(m_firstPresentationFeedbackMutex);
-    m_ownerAwaitingPresentationFeedback.store(true, std::memory_order_release);
-    if (!m_pendingNativePresentationFeedback.empty())
-      queuedFeedbackId = m_pendingNativePresentationFeedback.front().feedbackId;
-  }
-  // Wake only; consumption and all presentation authority remain on the runtime owner.
-  if (queuedFeedbackId != 0)
-    if (const auto port = CServiceBroker::GetAppPort())
-      port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_FEEDBACK, queuedFeedbackId);
+  return !IsFrameOpen() && ConsumeNativePresentationFeedback();
 }
 
-void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
+bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
-    return;
+    return false;
 
   std::deque<NativePresentationFeedback> feedbacks;
   {
     std::lock_guard lock(m_firstPresentationFeedbackMutex);
     feedbacks.swap(m_pendingNativePresentationFeedback);
   }
+  if (feedbacks.empty())
+    return false;
   size_t index{};
   const auto permitOutcome = [](NativePresentationFeedback::Result result)
   {
@@ -1343,6 +1324,7 @@ void CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
                                                                          : "DISCARDED",
         accepted, permitFeedbackMatched);
   }
+  return true;
 }
 
 void CWinSystemWaylandVulkan::PublishGamescopeHdrPolicyCandidate(
@@ -2534,7 +2516,6 @@ bool CWinSystemWaylandVulkan::BeginRender()
   if (steadyStateRefusal)
   {
     m_ownerPresentationReadiness.outputRetry = true;
-    m_ownerAwaitingPresentationFeedback.store(false, std::memory_order_release);
   }
   return false;
 }
@@ -2550,9 +2531,10 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
                          ? m_prepareFrameCallbackForTesting(completedCallbackGeneration)
                          : QueryFrameCallbackForRender(completedCallbackGeneration);
   static_cast<void>(RecordRenderFrameCallbackPermission(ready, completedCallbackGeneration));
-  // An owner gated on a frame callback waits for that callback, not for presentation feedback.
+  // Nested rendering loops may not use the main owner dispatcher. Reconcile
+  // feedback even when this gate refuses rendering, without changing its result.
   if (!ready)
-    m_ownerAwaitingPresentationFeedback.store(false, std::memory_order_release);
+    static_cast<void>(ProgressOwnerPresentationFeedback());
 
   // A previously committed frame callback may legitimately still be pending after a drawable
   // replacement request. Its draw hint cannot be a prerequisite for closing the obsolete
@@ -6413,8 +6395,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       runtime->FrameCoordinator() &&
       runtime->FrameCoordinator()->GuiPresentationDemand().CurrentState() ==
           VulkanGuiPresentationDemand::State::AWAITING_FEEDBACK;
-  // Preserve feedback delivery qualification independently of the application wait projection.
-  SetOwnerAwaitingPresentationFeedback(m_ownerPresentationReadiness.QualifiedFeedbackWake());
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.
@@ -8003,7 +7983,6 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
 
   m_ownerPresentationRelease.reset();
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
-  SetOwnerAwaitingPresentationFeedback(false);
   const bool diagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   const uint64_t opportunity = diagnostics ? ++m_genericSdrPresentOpportunityIdentity : 0;
   KODI::UTILS::FlightDiagnosticOpportunityScope opportunityScope(opportunity);
@@ -9272,8 +9251,8 @@ void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
   // subsequent controller progression can then observe any newer request without retargeting
   // that physical result.
   ProcessRuntimeWaylandState();
-  // wp_presentation callbacks run on CWinEventsWaylandThread. Preserve their exact feedback
-  // identity in the inbox and mutate runtime/output authority only here, on the runtime owner.
+  // Compatibility entry points may reach runtime progression without using the
+  // main owner dispatcher. Drain the same exact inbox before controller progression.
   ConsumeNativePresentationFeedback();
 #if defined(KODI_OUTPUT_TRANSITION_DIAGNOSTICS)
   {

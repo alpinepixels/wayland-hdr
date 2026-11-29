@@ -3651,6 +3651,11 @@ int CApplication::Run()
       processSpan.SetResult(m_bStop ? 0 : 1);
     }
 
+    // Feedback is an owner obligation, not rendering permission. Consume it
+    // before requesting another GUI or native rendering opportunity.
+    static_cast<void>(DispatchOwnerNativeWork(
+        KODI::APPLICATION::OwnerNativeWork::PRESENTATION_FEEDBACK));
+
     bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
     if (!m_bStop)
     {
@@ -3720,6 +3725,12 @@ int CApplication::Run()
                              collectPassBudget ? &idleCounters : nullptr,
                              collectPassBudget ? &outputWaitNs : nullptr, ownerObservation,
                              ownerMaintenanceDeadline);
+
+    // Reconcile newly queued compositor evidence at the wait boundary even
+    // when the prior rendering gate was closed. Other reasons retain their
+    // own generations and the subsequent compatibility pass.
+    static_cast<void>(DispatchOwnerNativeWork(
+        KODI::APPLICATION::OwnerNativeWork::PRESENTATION_FEEDBACK));
 
     // A due held output or media frontier can progress without another GUI
     // traversal. The ordinary pass retains all remaining compatibility duties.
@@ -4746,6 +4757,17 @@ bool CApplication::DispatchOwnerNativeWork(
               downstream = winSystem->ProgressOwnerExecutionCompletion();
           }, boundary);
       return downstream;
+    }
+    case OwnerNativeWork::PRESENTATION_FEEDBACK:
+    {
+      bool serviced = false;
+      work.DispatchExactReasonSince(
+          ApplicationWakeReason::PRESENTATION_FEEDBACK, m_lastOwnerFeedbackNotification,
+          [&] {
+            if (!m_bStop && !work.IsClosed())
+              serviced = winSystem->ProgressOwnerPresentationFeedback();
+          });
+      return serviced;
     }
     case OwnerNativeWork::VIDEO_SELECTION:
       return winSystem->ProgressOwnerVideoSelection();

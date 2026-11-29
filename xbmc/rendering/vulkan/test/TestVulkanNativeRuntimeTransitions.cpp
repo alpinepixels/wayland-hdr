@@ -5224,7 +5224,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             system, {sdrVideoFeedbackId, firstPresentation->feedbackProvenanceIdentity,
                      CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {},
                      16666667, 1});
-        WaylandVulkanOutputRealizationTestAccess::ConsumeNativePresentationFeedback(system);
+        EXPECT_TRUE(system.ProgressOwnerPresentationFeedback());
         ASSERT_TRUE(system.BeginRender());
         ASSERT_TRUE(system.EndRender());
         const auto promotedPta = system.GetPresentationTargetAuthority().Snapshot();
@@ -17524,9 +17524,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                            << " B=" << (futureBPreparationSnapshot
                                               ? futureBPreparationSnapshot->workTicket.identity.value
                                               : 0)
-                           << " BState="
-                           << static_cast<int>(renderManager.GetVideoPresentationWorkTicketState(
-                                  futureBPreparationSnapshot->workTicket));
+                           << " BState=" << (futureBPreparationSnapshot
+                               ? static_cast<int>(renderManager.GetVideoPresentationWorkTicketState(
+                                     futureBPreparationSnapshot->workTicket)) : -1);
           renderManager.FrameMove();
           const auto currentB = renderManager.GetVideoPresentationInfo();
           ASSERT_TRUE(currentB.valid);
@@ -17554,9 +17554,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                               ->PreparedCandidateTicket()
                               ->identity.value
                         : 0)
-                << " BState="
-                << static_cast<int>(
-                       renderManager.GetVideoPresentationWorkTicketState(*preadmittedBWorkTicket))
+                << " BState=" << (preadmittedBWorkTicket
+                    ? static_cast<int>(renderManager.GetVideoPresentationWorkTicketState(
+                          *preadmittedBWorkTicket)) : -1)
                 << " retirement="
                 << (bFrameMoveRetirement ? bFrameMoveRetirement->frame.identity.sequence : 0)
                 << " retirementHandle="

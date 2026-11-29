@@ -368,8 +368,6 @@ TEST(TestApplicationPresentationPolicy, OwnerPresentationReadinessPreservesCompa
               previous != Previous::NONE && previous != Previous::CALLBACK) << mask;
     EXPECT_EQ(r.QualifiedReleaseHold(),
               r.steadyStateIdle && !r.outputRetry && r.releaseHeld) << mask;
-    EXPECT_EQ(r.QualifiedFeedbackWake(), r.ordinaryGuiFeedbackPending ||
-              previous == Previous::FEEDBACK || previous == Previous::SELECTION) << mask;
     EXPECT_EQ(pass.readiness.sdrExecutionOutstanding, r.sdrExecutionOutstanding) << mask;
     EXPECT_EQ(pass.readiness.feedbackRequested, r.feedbackRequested) << mask;
     EXPECT_EQ(pass.readiness.releaseHeld, r.releaseHeld) << mask;

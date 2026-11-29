@@ -129,16 +129,6 @@ struct OwnerPresentationReadiness
   {
     return steadyStateIdle && !outputRetry && releaseHeld;
   }
-
-  //! Transitional feedback delivery qualification. Feedback requests alone do not
-  //! authorize a wait or prove presentation; preserve the prior wake policy.
-  [[nodiscard]] constexpr bool QualifiedFeedbackWake() const noexcept
-  {
-    return ordinaryGuiFeedbackPending ||
-           (!postPresentationCallback && !outputRetry && steadyStateIdle && !releaseHeld &&
-            !sdrExecutionOutstanding && !videoAdmissionIdle && !settledGui &&
-            (earlyVideoSelection || feedbackRequested));
-  }
 };
 
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
@@ -236,6 +226,10 @@ public:
   //! continue its existing bounded wait. Ordinary selection, publication, presentation
   //! and lifecycle remain independently authoritative.
   [[nodiscard]] virtual bool ProgressOwnerExecutionCompletion() noexcept { return false; }
+
+  //! Reconcile queued compositor feedback on the owner, outside rendering.
+  //! No callback permit, native issue or physical promotion is granted here.
+  virtual bool ProgressOwnerPresentationFeedback() noexcept { return false; }
 
   //! Evaluate a due, still-current media selection using its existing scheduler.
   //! No flip, rendering, retirement or native presentation permission is granted.

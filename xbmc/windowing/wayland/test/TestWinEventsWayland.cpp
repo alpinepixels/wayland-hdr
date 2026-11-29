@@ -810,7 +810,7 @@ TEST(TestWaylandFrameCallback, CompletionCannotCrossRequestOrSurfaceLifetime)
   EXPECT_FALSE(IsWaylandFrameCallbackCompletionCurrent(0, 0, 7, 7));
 }
 
-TEST(TestWaylandFrameCallback, NativeFeedbackInboxDoesNotWakeCallbackGatedOwner)
+TEST(TestWaylandFrameCallback, NativeFeedbackInboxWakesWithoutGrantingCallbackPermit)
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;
   struct AppPortScope
@@ -826,7 +826,6 @@ TEST(TestWaylandFrameCallback, NativeFeedbackInboxDoesNotWakeCallbackGatedOwner)
     }
   } app;
   CWinSystemWaylandVulkan system;
-  WaylandVulkanOutputRealizationTestAccess::SetOwnerAwaitingPresentationFeedback(system, true);
   WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
       system, [](uint64_t& generation)
       {
@@ -846,23 +845,36 @@ TEST(TestWaylandFrameCallback, NativeFeedbackInboxDoesNotWakeCallbackGatedOwner)
     feedback.feedbackId = result == CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED
                               ? 27776 : 27777;
     feedback.result = result;
+    const auto previous = app.port->WorkAvailable().Snapshot();
     WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(system, feedback);
-    EXPECT_EQ(app.port->WorkAvailable().Snapshot(), before);
-    EXPECT_FALSE(app.port->WorkAvailable().WaitForChangeFor(before, std::chrono::milliseconds{0}));
+    EXPECT_EQ(app.port->WorkAvailable().Snapshot(), previous + 1);
+    EXPECT_EQ(app.port->WorkAvailable().SnapshotFor(CApplicationWakeSignal::ReasonBit(
+                  ApplicationWakeReason::PRESENTATION_FEEDBACK)), previous + 1);
+    EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(previous, std::chrono::milliseconds{0}));
+    EXPECT_FALSE(system.ProgressOwnerPresentationFeedback()); // no controller installed
     EXPECT_FALSE(system.PrepareRenderFrame());
+    bool ready = true;
+    uint64_t generation = 1;
+    ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(
+        system, ready, generation));
+    EXPECT_FALSE(ready);
+    EXPECT_EQ(generation, 0U);
   }
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingNativePresentationFeedbackCount(system),
             2U);
 
   // The real cancellation path wakes maintenance, without turning the queued
   // presentation feedback into a frame callback or authorizing native issue.
+  const auto beforeCancellation = app.port->WorkAvailable().Snapshot();
+  EXPECT_EQ(beforeCancellation, before + 2);
   WaylandVulkanOutputRealizationTestAccess::InvalidateFrameCallback(system);
-  EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(before, std::chrono::milliseconds{0}));
+  EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(beforeCancellation,
+                                                          std::chrono::milliseconds{0}));
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingNativePresentationFeedbackCount(system),
             2U);
 }
 
-TEST(TestWaylandFrameCallback, NativeFeedbackWaitArmingCannotMissQueuedFeedback)
+TEST(TestWaylandFrameCallback, NativeFeedbackInboxWakesBeforeAndAfterWaitSnapshot)
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;
   struct AppPortScope
@@ -878,7 +890,7 @@ TEST(TestWaylandFrameCallback, NativeFeedbackWaitArmingCannotMissQueuedFeedback)
     }
   } app;
 
-  // Exercise both serializations of the real inbox/arm boundary for both terminal outcomes.
+  // Exercise the real inbox before and after entering a reason-specific wait.
   // No runtime controller is installed: a wake must not consume or authorize feedback.
   for (const bool feedbackFirst : {true, false})
   {
@@ -893,23 +905,24 @@ TEST(TestWaylandFrameCallback, NativeFeedbackWaitArmingCannotMissQueuedFeedback)
       feedback.feedbackId = 27778;
       feedback.result = result;
 
-      if (feedbackFirst)
-        WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
-            system, feedback);
-      else
-        WaylandVulkanOutputRealizationTestAccess::SetOwnerAwaitingPresentationFeedback(
-            system, true);
-      // Neither an unarmed callback nor arming an empty inbox should wake the owner.
-      ASSERT_EQ(app.port->WorkAvailable().Snapshot(), before);
-
-      if (feedbackFirst)
-        WaylandVulkanOutputRealizationTestAccess::SetOwnerAwaitingPresentationFeedback(
-            system, true);
-      else
-        WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
-            system, feedback);
-      EXPECT_EQ(app.port->WorkAvailable().Snapshot(), before + 1);
-      EXPECT_TRUE(app.port->WorkAvailable().WaitForChangeFor(before, std::chrono::milliseconds{0}));
+      auto& work = app.port->WorkAvailable();
+      const auto guiBefore = work.SnapshotGuiWork();
+      const auto feedbackReason = CApplicationWakeSignal::ReasonBit(
+          ApplicationWakeReason::PRESENTATION_FEEDBACK);
+      if (!feedbackFirst)
+        EXPECT_FALSE(work.WaitForChangeFor(before, std::chrono::milliseconds{0}));
+      WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(system, feedback);
+      EXPECT_EQ(work.Snapshot(), before + 1);
+      EXPECT_TRUE(work.WaitForChangeFor(before, std::chrono::milliseconds{0}));
+      EXPECT_EQ(work.SnapshotFor(feedbackReason), before + 1);
+      EXPECT_EQ(work.SnapshotGuiWork(), guiBefore);
+      uint64_t cursor = before;
+      int calls = 0;
+      EXPECT_TRUE(work.DispatchExactReasonSince(ApplicationWakeReason::PRESENTATION_FEEDBACK,
+          cursor, [&] { ++calls; EXPECT_FALSE(system.ProgressOwnerPresentationFeedback()); }));
+      EXPECT_FALSE(work.DispatchExactReasonSince(ApplicationWakeReason::PRESENTATION_FEEDBACK,
+          cursor, [&] { ++calls; }));
+      EXPECT_EQ(calls, 1);
       EXPECT_EQ(
           WaylandVulkanOutputRealizationTestAccess::PendingNativePresentationFeedbackCount(system),
           1U);
