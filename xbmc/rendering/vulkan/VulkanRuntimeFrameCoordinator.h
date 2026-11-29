@@ -172,9 +172,16 @@ struct VulkanRuntimeFrameInput
     [[nodiscard]] bool MatchesIndependentSelectedPublication(
         const KODI::VIDEO::VideoPresentationInfo& current,
         const KODI::VIDEO::VideoPresentationWorkTicket& requested,
-        const VulkanCompletedVideoTargetSnapshot& exact) const noexcept
+        const VulkanCompletedVideoTargetSnapshot& exact,
+        bool retainedNearDue = false) const noexcept
     {
-      return IsValid() && !fieldOperation && current.IsCurrent() && !current.selectedFieldSample &&
+      const bool selectedRole = retainedNearDue
+          ? current.IsValid() && !current.current &&
+                current.presentationEligibility == KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE &&
+                current.presentationEligibilityReason ==
+                    KODI::VIDEO::VideoPresentationEligibilityReason::SCHEDULER_RETAINED_NEAR_DUE
+          : current.IsCurrent();
+      return IsValid() && !fieldOperation && selectedRole && !current.selectedFieldSample &&
              current.fieldRequirement.deinterlace != KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
              current.workTicket == std::optional{requested} && workTicket == current.workTicket &&
              current.geometryPublication && current.geometryPublication->IsStructurallyValid() &&
