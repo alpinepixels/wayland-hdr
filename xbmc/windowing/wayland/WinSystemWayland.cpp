@@ -328,7 +328,8 @@ private:
       if (!m_reportedUnavailable)
       {
         m_reportedUnavailable = true;
-        CLog::Log(LOGDEBUG, "MUTTER-DISPLAY observation=UNAVAILABLE");
+        CLog::Log(LOGDEBUG, "MUTTER-DISPLAY observation=UNAVAILABLE reason={}",
+                  m_discovery.FailureDescription());
       }
       return;
     }

@@ -36,13 +36,13 @@ public:
     if (m_gate.Invalid() || !m_bus || !dbus_connection_get_is_connected(m_bus.get()) ||
         !dbus_bus_get_unique_name(m_bus.get()))
     {
-      Fail();
+      Fail("initial bus or association invalid");
       return;
     }
     dbus_connection_set_exit_on_disconnect(m_bus.get(), false);
     m_filter = dbus_connection_add_filter(m_bus.get(), Filter, this, nullptr);
     if (!m_filter)
-      Fail();
+      Fail("cannot install message filter");
   }
 
   ~MutterDisplayConfigDiscovery()
@@ -57,6 +57,10 @@ public:
 
   [[nodiscard]] const MutterAssociationGate& Gate() const { return m_gate; }
   [[nodiscard]] bool Invalid() const { return m_gate.Invalid(); }
+  [[nodiscard]] std::string FailureDescription() const
+  {
+    return m_failure.empty() ? "association invalidated" : m_failure;
+  }
   [[nodiscard]] bool Ready() const { return !Invalid() && m_step == Step::READY; }
   [[nodiscard]] bool Allowed() const { return Ready() && m_permission; }
   [[nodiscard]] std::uint64_t MonitorRevision() const { return m_monitorRevision; }
@@ -156,7 +160,7 @@ public:
   {
     m_gate.ObserveEnvironment(busLifetime, waylandLifetime, peer, kwinPresent);
     if (Invalid())
-      Fail();
+      Fail("environment association changed");
   }
 
   void Pump(Time now)
@@ -166,7 +170,7 @@ public:
     if (!dbus_connection_read_write(m_bus.get(), 0) ||
         !dbus_connection_get_is_connected(m_bus.get()))
     {
-      Fail();
+      Fail("bus disconnected");
       return;
     }
     for (unsigned i = 0; i < 32 &&
@@ -174,18 +178,18 @@ public:
     {
       if (dbus_connection_dispatch(m_bus.get()) == DBUS_DISPATCH_NEED_MEMORY)
       {
-        Fail();
+        Fail("dispatch out of memory");
         return;
       }
     }
     if (Invalid())
     {
-      Fail();
+      Fail("association invalidated during dispatch");
       return;
     }
     if (m_pending && now >= m_deadline)
     {
-      Fail();
+      Fail("discovery request deadline exceeded");
       return;
     }
     // Never qualify while queued owner-change signals remain undispatched.
@@ -259,8 +263,14 @@ private:
     m_pending.reset();
     m_serial = 0;
   }
-  void Fail()
+  void Fail(std::string reason)
   {
+    if (m_failure.empty())
+      m_failure = "step=" + std::to_string(static_cast<int>(m_step)) + " " + reason +
+                  " expected_pid=" + std::to_string(m_expectedPeer ? m_expectedPeer->pid : 0) +
+                  " expected_uid=" + std::to_string(m_expectedPeer ? m_expectedPeer->uid : 0) +
+                  " observed_pid=" + std::to_string(m_peer.pid) +
+                  " observed_uid=" + std::to_string(m_peer.uid);
     m_gate.OwnerChanged();
     m_step = Step::INVALID;
     m_permission = false;
@@ -346,7 +356,7 @@ private:
       case Step::UID: method = "GetConnectionUnixUser"; arg = m_firstOwner.c_str(); break;
       case Step::PERMISSION_READ: method = "Get"; arg = SERVICE; break;
       case Step::SNAPSHOT_READ: method = "GetCurrentState"; break;
-      default: Fail(); return;
+      default: Fail("invalid send stage"); return;
     }
     const bool property = m_step == Step::PERMISSION_READ;
     const bool snapshot = m_step == Step::SNAPSHOT_READ;
@@ -356,7 +366,7 @@ private:
         property ? PROPERTIES : snapshot ? SERVICE : DAEMON, method), dbus_message_unref);
     if (!message)
     {
-      Fail();
+      Fail("cannot allocate request");
       return;
     }
     dbus_message_set_auto_start(message.get(), false);
@@ -367,7 +377,7 @@ private:
         dbus_message_append_args(message.get(), DBUS_TYPE_STRING, &arg, DBUS_TYPE_INVALID));
     if (!encoded)
     {
-      Fail();
+      Fail("cannot encode request");
       return;
     }
     if (property)
@@ -384,7 +394,7 @@ private:
     m_serial = dbus_message_get_serial(message.get());
     m_deadline = now + std::chrono::seconds(2);
     if (!queued || !m_pending || !m_serial)
-      Fail();
+      Fail("cannot queue request");
   }
 
   void Complete(DBusMessage* reply, dbus_uint32_t serial)
@@ -394,14 +404,14 @@ private:
         dbus_message_get_type(reply) != DBUS_MESSAGE_TYPE_METHOD_RETURN ||
         !dbus_message_has_sender(reply, service ? m_firstOwner.c_str() : DAEMON))
     {
-      Fail();
+      Fail("invalid reply" + std::string(": ") + (reply && dbus_message_get_error_name(reply) ? dbus_message_get_error_name(reply) : "no D-Bus error name"));
       return;
     }
     switch (m_step)
     {
       case Step::OWNER_MATCH:
       case Step::DISPLAY_MATCH:
-        if (!dbus_message_has_signature(reply, "")) { Fail(); return; }
+        if (!dbus_message_has_signature(reply, "")) { Fail("invalid match reply"); return; }
         m_step = m_step == Step::OWNER_MATCH ? Step::DISPLAY_MATCH : Step::FIRST_OWNER;
         return;
       case Step::FIRST_OWNER:
@@ -410,14 +420,14 @@ private:
         const char* name = nullptr;
         if (!dbus_message_has_signature(reply, "s") ||
             !dbus_message_get_args(reply, nullptr, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID) ||
-            !IsUniqueOwner(name)) { Fail(); return; }
+            !IsUniqueOwner(name)) { Fail("invalid unique owner reply"); return; }
         if (m_step == Step::FIRST_OWNER)
         {
           m_firstOwner = name;
           m_step = Step::PID;
           return;
         }
-        if (m_firstOwner != name) { Fail(); return; }
+        if (m_firstOwner != name) { Fail("owner changed during discovery"); return; }
         if (m_readPermissionRevision != m_permissionRevision)
         {
           m_step = Step::PERMISSION_READ;
@@ -425,7 +435,7 @@ private:
         }
         if (!m_gate.Current() && !m_gate.Qualify({m_busLifetime, m_waylandLifetime,
                                                  m_firstOwner, name, m_peer}))
-        { Fail(); return; }
+        { Fail("association qualification failed"); return; }
         m_permission = m_observedPermission;
         m_step = Step::READY;
         return;
@@ -436,19 +446,19 @@ private:
         dbus_uint32_t value{};
         if (!dbus_message_has_signature(reply, "u") ||
             !dbus_message_get_args(reply, nullptr, DBUS_TYPE_UINT32, &value, DBUS_TYPE_INVALID))
-        { Fail(); return; }
+        { Fail("invalid credential reply"); return; }
         if (m_step == Step::PID) { m_peer.pid = value; m_step = Step::UID; }
         else
         {
           m_peer.uid = value;
-          if (!m_expectedPeer || m_peer != *m_expectedPeer) { Fail(); return; }
+          if (!m_expectedPeer || m_peer != *m_expectedPeer) { Fail("Wayland and D-Bus peer mismatch"); return; }
           m_step = Step::PERMISSION_READ;
         }
         return;
       }
       case Step::SNAPSHOT_READ:
       {
-        if (!m_gate.Current()) { Fail(); return; }
+        if (!m_gate.Current()) { Fail("snapshot without qualified owner"); return; }
         // A permission notification while reading must go through the full
         // permission requalification path before another observation is admitted.
         if (m_snapshotPermissionRevision != m_permissionRevision)
@@ -461,7 +471,7 @@ private:
           return;
         std::string error;
         auto state = DecodeCurrentState(reply, error);
-        if (!state) { Fail(); return; }
+        if (!state) { Fail("snapshot decoder rejected state" + std::string(": ") + error); return; }
         m_observation = Observation{*m_gate.Current(), std::move(*state), m_snapshotRequestedAt,
                                     m_monitorRevision, m_permissionRevision};
         return;
@@ -470,17 +480,17 @@ private:
       {
         DBusMessageIter outer{}, inner{};
         if (!dbus_message_has_signature(reply, "v") || !dbus_message_iter_init(reply, &outer))
-        { Fail(); return; }
+        { Fail("invalid permission reply"); return; }
         dbus_message_iter_recurse(&outer, &inner);
         if (dbus_message_iter_get_arg_type(&inner) != DBUS_TYPE_BOOLEAN)
-        { Fail(); return; }
+        { Fail("permission variant is not boolean"); return; }
         dbus_bool_t value{};
         dbus_message_iter_get_basic(&inner, &value);
         m_observedPermission = value;
         m_step = Step::FINAL_OWNER;
         return;
       }
-      default: Fail(); return;
+      default: Fail("invalid completion stage"); return;
     }
   }
 
@@ -494,6 +504,7 @@ private:
   dbus_uint32_t m_serial{};
   Time m_deadline{};
   std::string m_firstOwner;
+  std::string m_failure;
   PeerCredentials m_peer;
   std::uint64_t m_permissionRevision{}, m_readPermissionRevision{}, m_monitorRevision{1};
   std::uint64_t m_snapshotMonitorRevision{}, m_snapshotPermissionRevision{};
