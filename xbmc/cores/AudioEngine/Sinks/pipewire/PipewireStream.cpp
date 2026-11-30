@@ -112,6 +112,28 @@ pw_stream_flags PIPEWIRE::GetPipewireStreamFlags(bool passthrough)
   return static_cast<pw_stream_flags>(flags);
 }
 
+spa_data* PIPEWIRE::PreparePipewireOutputBuffer(pw_buffer& buffer)
+{
+  // The previous size belongs to the previous queue cycle. Only change it
+  // after dequeue, never while PipeWire owns the buffer.
+  buffer.size = 0;
+  if (!buffer.buffer || !buffer.buffer->datas || buffer.buffer->n_datas == 0)
+    return nullptr;
+
+  for (uint32_t i = 0; i < buffer.buffer->n_datas; ++i)
+  {
+    if (auto* chunk = buffer.buffer->datas[i].chunk)
+    {
+      chunk->offset = 0;
+      chunk->stride = 0;
+      chunk->size = 0;
+    }
+  }
+
+  auto& data = buffer.buffer->datas[0];
+  return data.data && data.chunk ? &data : nullptr;
+}
+
 void PIPEWIRE::PublishTransportCapacity(CEvent* wakeup)
 {
   if (wakeup)
@@ -270,6 +292,16 @@ PipewireTransportRange PipewireSpscTransport::ReadExactTracked(
     uint8_t* data,
     unsigned int frames)
 {
+  return ReadTracked(data, frames, true);
+}
+
+PipewireTransportRange PipewireSpscTransport::ReadUpToTracked(uint8_t* data, unsigned int frames)
+{
+  return ReadTracked(data, frames, false);
+}
+
+PipewireTransportRange PipewireSpscTransport::ReadTracked(uint8_t* data, unsigned int frames, bool exact)
+{
   PipewireTransportRange result;
 
   if (!IsConfigured() ||
@@ -304,8 +336,10 @@ PipewireTransportRange PipewireSpscTransport::ReadExactTracked(
       m_writeFrames.load(
           std::memory_order_acquire);
 
-  if (write - read < frames)
+  if (write <= read || (exact && write - read < frames))
     return result;
+
+  frames = static_cast<unsigned int>(std::min<uint64_t>(frames, write - read));
 
   const uint32_t startFrame =
       static_cast<uint32_t>(
@@ -484,6 +518,7 @@ uint64_t PipewireSpscTransport::QueuedFrames() const
 
 CPipewireStream::CPipewireStream(CPipewireCore& core, const PipewireStreamPolicy& policy)
   : m_core(core),
+    m_passthrough(policy.passthrough),
     m_streamEvents(CreateStreamEvents()),
     m_buffer(nullptr)
 {
@@ -614,8 +649,11 @@ pw_buffer* CPipewireStream::GetBuffer()
   if (!m_buffer)
   {
     m_buffer = pw_stream_dequeue_buffer(m_stream.get());
-    if (m_buffer)
-      m_buffer->size = 0;
+    if (m_buffer && !PreparePipewireOutputBuffer(*m_buffer))
+    {
+      QueueBuffer();
+      return nullptr;
+    }
   }
   return m_buffer;
 }
@@ -682,10 +720,7 @@ int CPipewireStream::DiscardQueued()
   // be queued by a later retry after logical revocation.
   if (m_buffer)
   {
-    spa_buffer* spaBuffer = m_buffer->buffer;
-    if (spaBuffer && spaBuffer->n_datas > 0)
-      spaBuffer->datas[0].chunk->size = 0;
-    m_buffer->size = 0;
+    PreparePipewireOutputBuffer(*m_buffer);
     QueueBuffer();
   }
 
@@ -817,23 +852,16 @@ void CPipewireStream::Process(void* userdata)
         pw_stream_dequeue_buffer(
             stream.m_stream.get());
 
-    if (!buffer ||
-        !buffer->buffer ||
-        buffer->buffer->n_datas == 0)
-    {
+    if (!buffer)
       return;
-    }
 
-    spa_data* spaData =
-        &buffer->buffer->datas[0];
-
-    if (!spaData->data ||
-        !spaData->chunk)
+    spa_data* spaData = PreparePipewireOutputBuffer(*buffer);
+    if (!spaData)
     {
-      pw_stream_queue_buffer(
-          stream.m_stream.get(),
-          buffer);
-
+      // Even unusable buffers must be returned, with no stale media count.
+      pw_stream_queue_buffer(stream.m_stream.get(), buffer);
+      stream.m_rtProcessCallbacks.fetch_add(1, std::memory_order_relaxed);
+      stream.m_rtUnderruns.fetch_add(1, std::memory_order_relaxed);
       return;
     }
 
@@ -857,12 +885,9 @@ void CPipewireStream::Process(void* userdata)
             maxFrames);
 
     const PipewireTransportRange physicalRange =
-        target
-            ? stream.m_realtimeTransport.ReadExactTracked(
-                  static_cast<uint8_t*>(
-                      spaData->data),
-                  target)
-            : PipewireTransportRange{};
+        stream.m_passthrough
+            ? stream.m_realtimeTransport.ReadExactTracked(static_cast<uint8_t*>(spaData->data), target)
+            : stream.m_realtimeTransport.ReadUpToTracked(static_cast<uint8_t*>(spaData->data), target);
 
     const unsigned int copied =
         physicalRange.frames;
@@ -875,6 +900,7 @@ void CPipewireStream::Process(void* userdata)
     spaData->chunk->stride = frameSize;
     spaData->chunk->size =
         copied * frameSize;
+    buffer->size = copied;
 
     const int queueResult =
         pw_stream_queue_buffer(
@@ -891,7 +917,7 @@ void CPipewireStream::Process(void* userdata)
           copied,
           std::memory_order_relaxed);
     }
-    else if (target)
+    if (target && (copied < target || queueResult < 0))
     {
       stream.m_rtUnderruns.fetch_add(
           1,

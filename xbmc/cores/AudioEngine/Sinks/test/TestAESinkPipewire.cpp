@@ -491,6 +491,29 @@ TEST(TestAESinkPipewire, RealtimeTransportTracksPreparedAbsoluteRanges)
   EXPECT_EQ(second.endFrame, 8U);
 }
 
+TEST(TestAESinkPipewire, RealtimePcmPartialRequestPreservesExactMediaReceipt)
+{
+  KODI::PIPEWIRE::PipewireSpscTransport transport;
+  transport.Configure(1, 2048);
+  std::array<uint8_t, 736> source{};
+  source.fill(42);
+  std::array<uint8_t, 1024> output{};
+  ASSERT_EQ(transport.Write(source.data(), source.size()), source.size());
+  EXPECT_FALSE(transport.ReadExactTracked(output.data(), output.size()).IsValid());
+  EXPECT_EQ(transport.QueuedFrames(), 736U);
+  const auto range = transport.ReadUpToTracked(output.data(), output.size());
+  ASSERT_TRUE(range.IsValid());
+  EXPECT_EQ(range.frames, 736U);
+  EXPECT_EQ(range.endFrame - range.beginFrame, 736U);
+  EXPECT_TRUE(std::equal(source.begin(), source.end(), output.begin()));
+  EXPECT_EQ(output[736], 0U);
+  EXPECT_EQ(transport.GetPhysicalCursor().submittedThroughFrame, 0U);
+  EXPECT_EQ(transport.QueuedFrames(), 0U);
+  transport.PublishPhysicalSubmission(range);
+  EXPECT_EQ(transport.GetPhysicalCursor().submittedThroughFrame, range.endFrame);
+  EXPECT_FALSE(transport.ReadUpToTracked(output.data(), output.size()).IsValid());
+}
+
 TEST(TestAESinkPipewire, RealtimeTransportPreparedReadIsNotPhysicalReceipt)
 {
   using KODI::PIPEWIRE::PipewireSpscTransport;
@@ -1216,4 +1239,66 @@ TEST(TestAESinkPipewire,
         cursor.submittedThroughFrame,
         consumed.endFrame);
   }
+}
+
+TEST(TestAESinkPipewire, RecycledOutputBufferClearsPreviousSubmission)
+{
+  using KODI::PIPEWIRE::PreparePipewireOutputBuffer;
+  std::array<uint8_t, 4096> storage{};
+  spa_chunk chunk{};
+  spa_data data{};
+  data.data = storage.data();
+  data.maxsize = storage.size();
+  data.chunk = &chunk;
+  spa_buffer spa{};
+  spa.n_datas = 1;
+  spa.datas = &data;
+  pw_buffer buffer{};
+  buffer.buffer = &spa;
+  buffer.requested = 1024;
+
+  for (const unsigned int previous : {1024U, 736U, 0U})
+  {
+    buffer.size = previous;
+    chunk.offset = 16;
+    chunk.stride = 4;
+    chunk.size = previous * 4;
+    EXPECT_EQ(PreparePipewireOutputBuffer(buffer), &data);
+    EXPECT_EQ(buffer.size, 0U);
+    EXPECT_EQ(chunk.offset, 0U);
+    EXPECT_EQ(chunk.stride, 0);
+    EXPECT_EQ(chunk.size, 0U);
+    EXPECT_EQ(buffer.requested, 1024U);
+  }
+}
+
+TEST(TestAESinkPipewire, UnusableOutputBufferClearsStaleFrameAccounting)
+{
+  using KODI::PIPEWIRE::PreparePipewireOutputBuffer;
+  spa_chunk chunk{};
+  spa_data data{};
+  spa_buffer spa{};
+  pw_buffer buffer{};
+  buffer.size = 1024;
+  EXPECT_EQ(PreparePipewireOutputBuffer(buffer), nullptr);
+  EXPECT_EQ(buffer.size, 0U);
+
+  buffer.buffer = &spa;
+  buffer.size = 736;
+  EXPECT_EQ(PreparePipewireOutputBuffer(buffer), nullptr);
+  EXPECT_EQ(buffer.size, 0U);
+
+  spa.n_datas = 1;
+  spa.datas = &data;
+  data.chunk = &chunk;
+  chunk.size = 4096;
+  buffer.size = 1024;
+  EXPECT_EQ(PreparePipewireOutputBuffer(buffer), nullptr);
+  EXPECT_EQ(buffer.size, 0U);
+  EXPECT_EQ(chunk.size, 0U);
+
+  data.chunk = nullptr;
+  buffer.size = 736;
+  EXPECT_EQ(PreparePipewireOutputBuffer(buffer), nullptr);
+  EXPECT_EQ(buffer.size, 0U);
 }

@@ -76,6 +76,10 @@ constexpr uint32_t GetPipewireConnectTargetId()
 pw_properties* CreatePipewireStreamProperties(const PipewireStreamPolicy& policy);
 pw_stream_flags GetPipewireStreamFlags(bool passthrough);
 
+//! Clear submission metadata only while the buffer is client-owned.
+//! Return the first writable data plane, or nullptr for an unusable buffer.
+spa_data* PreparePipewireOutputBuffer(pw_buffer& buffer);
+
 //! One-way actor retry hint.
 //!
 //! The RT SPSC process callback never calls Kodi CEvent directly. Capacity is
@@ -173,6 +177,9 @@ public:
   PipewireTransportRange ReadExactTracked(uint8_t* data,
                                           unsigned int frames);
 
+  // PCM may consume a shorter contiguous prepared range.
+  PipewireTransportRange ReadUpToTracked(uint8_t* data, unsigned int frames);
+
   // Compatibility wrapper for deterministic tests and any remaining caller.
   unsigned int ReadExact(uint8_t* data, unsigned int frames)
   {
@@ -200,6 +207,7 @@ public:
   uint64_t QueuedFrames() const;
 
 private:
+  PipewireTransportRange ReadTracked(uint8_t* data, unsigned int frames, bool exact);
   std::vector<uint8_t> m_storage;
 
   uint32_t m_frameSize{0};
@@ -394,6 +402,7 @@ private:
   static pw_stream_events CreateStreamEvents();
 
   CPipewireCore& m_core;
+  const bool m_passthrough;
 
   const pw_stream_events m_streamEvents;
 
