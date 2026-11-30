@@ -155,53 +155,7 @@ public:
     context.runtimeGeneration = generation;
   }
 
-  using OutputIdentity = Renderer::OutputPreparationPublicationIdentity;
-  static OutputIdentity PublishPreparation(Renderer& renderer,
-                                           VulkanRuntimeVideoGraph* graph,
-                                           uint64_t executionContextGeneration,
-                                           uint64_t targetGeneration,
-                                           uint64_t imageGeneration,
-                                           uint64_t publicationIdentity,
-                                           const VideoPictureIdentity& source,
-                                           uint64_t rendererGeneration,
-                                           uint64_t runtimeGeneration,
-                                           uint32_t width)
-  {
-    std::scoped_lock lock(renderer.m_outputPreparationMutex);
-    const auto begin = renderer.m_outputPreparationTargetProducer.BeginPhysicalLifetime(
-        executionContextGeneration, KODI::VIDEO::OutputEncoding::SDR_BT709);
-    if (begin.status != KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED &&
-        begin.status != KODI::VIDEO::OutputPreparationProducerPublicationStatus::UNCHANGED)
-      return {};
-    const auto available = renderer.m_outputPreparationTargetProducer.PublishAvailable(
-        executionContextGeneration, KODI::VIDEO::OutputEncoding::SDR_BT709,
-        KODI::VIDEO::OutputColorRange::FULL, width, 720);
-    if (available.status != KODI::VIDEO::OutputPreparationProducerPublicationStatus::PUBLISHED &&
-        available.status != KODI::VIDEO::OutputPreparationProducerPublicationStatus::UNCHANGED)
-      return {};
-    OutputIdentity identity{graph,
-                            {},
-                            targetGeneration,
-                            imageGeneration,
-                            publicationIdentity,
-                            source,
-                            rendererGeneration,
-                            runtimeGeneration,
-                            available.publicationGeneration,
-                            {},
-                            0,
-                            0,
-                            0,
-                            0,
-                            0};
-    renderer.m_outputPreparationPublicationIdentity = identity;
-    return identity;
-  }
 
-  static void RetirePreparationIfCurrent(Renderer& renderer, const OutputIdentity& expected)
-  {
-    renderer.RetireOutputPreparationTargetIfCurrent(expected, 0, "TEST", 1);
-  }
 };
 
 namespace
@@ -984,41 +938,6 @@ TEST_F(VulkanVideoRendererRecordTest,
   const auto after = producer.GetSnapshot();
   EXPECT_EQ(after.publicationGeneration, current.publicationGeneration);
   EXPECT_EQ(after.facts, current.facts);
-}
-
-TEST_F(VulkanVideoRendererRecordTest,
-     LateWorkerFailureCannotRetireNewRendererPreparationPublication)
-{
-  auto token = std::make_shared<std::atomic_bool>(true);
-  VulkanVideoRenderer renderer(*graph, token);
-  const auto oldIdentity = CVulkanVideoRendererRecordTestAccess::PublishPreparation(
-      renderer, graph, 18, 1, 1, 1, TestIdentity(10), 15, 18, 640);
-  ASSERT_NE(oldIdentity.producerPublicationGeneration, 0U);
-
-  std::promise<void> allowWorkerRetirementPromise;
-  auto allowWorkerRetirement = allowWorkerRetirementPromise.get_future();
-  std::promise<void> workerFinishedPromise;
-  auto workerFinished = workerFinishedPromise.get_future();
-  std::thread failingWorker([&]
-  {
-    allowWorkerRetirement.wait();
-    CVulkanVideoRendererRecordTestAccess::RetirePreparationIfCurrent(renderer, oldIdentity);
-    workerFinishedPromise.set_value();
-  });
-
-  const auto newIdentity = CVulkanVideoRendererRecordTestAccess::PublishPreparation(
-      renderer, graph, 19, 2, 2, 2, TestIdentity(11), 15, 19, 1920);
-  EXPECT_NE(newIdentity.producerPublicationGeneration, 0U);
-  allowWorkerRetirementPromise.set_value();
-  workerFinished.wait();
-  failingWorker.join();
-
-  const auto snapshot = renderer.GetOutputPreparationRenderTargetSnapshot();
-  EXPECT_EQ(snapshot.publicationGeneration, newIdentity.producerPublicationGeneration);
-  EXPECT_EQ(snapshot.facts.executionContextGeneration, 19U);
-  EXPECT_EQ(snapshot.facts.allocationWidth, 1920U);
-  EXPECT_EQ(snapshot.facts.availability,
-            KODI::VIDEO::OutputPreparationAvailability::AVAILABLE);
 }
 
 TEST_F(VulkanVideoRendererRecordTest, PendingOrFailedReleaseCannotDropExecutionRecord)

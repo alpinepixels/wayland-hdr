@@ -116,9 +116,6 @@ public:
   KODI::VIDEO::RendererColorCapabilities GetPlanningColorCapabilities() const override;
 
   KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
-  GetOutputPreparationRenderTargetSnapshot() const override;
-
-  KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
   ObserveOutputPreparationRenderTarget(
       const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
       const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& field) const override;
@@ -228,39 +225,6 @@ private:
     uint64_t runtimeGeneration{};
   };
 
-  struct OutputPreparationPublicationIdentity
-  {
-    const VulkanRuntimeVideoGraph* graph{};
-    GraphicsExecutionContextIdentity executionContext;
-    uint64_t targetGeneration{};
-    uint64_t imageGeneration{};
-    uint64_t publicationIdentity{};
-    ::VideoPictureIdentity source;
-    uint64_t rendererExecutionGeneration{};
-    uint64_t runtimeGeneration{};
-    uint64_t producerPublicationGeneration{};
-    // Diagnostic lineage copied from the exact completed target. These fields
-    // do not participate in retirement authority; the identity above remains
-    // the production equality contract.
-    KODI::VIDEO::GuiCompositionColorDomain targetColor;
-    uint64_t producerCompletionValue{};
-    uint64_t producerCompletionGeneration{};
-    uint64_t executionOwner{};
-    uint64_t authorityGeneration{};
-    uint8_t executionRoute{};
-
-    [[nodiscard]] bool operator==(
-        const OutputPreparationPublicationIdentity& other) const noexcept
-    {
-      return graph == other.graph && executionContext == other.executionContext &&
-             targetGeneration == other.targetGeneration && imageGeneration == other.imageGeneration &&
-             publicationIdentity == other.publicationIdentity && source == other.source &&
-             rendererExecutionGeneration == other.rendererExecutionGeneration &&
-             runtimeGeneration == other.runtimeGeneration &&
-             producerPublicationGeneration == other.producerPublicationGeneration;
-    }
-  };
-
   struct FrameExecutionRecord final
   {
     FrameExecutionRecord(
@@ -300,24 +264,6 @@ private:
       return true;
     }
 
-    [[nodiscard]] std::optional<OutputPreparationPublicationIdentity>
-    OutputPublicationIdentity() const
-    {
-      std::lock_guard lock(mutex);
-      return outputPublicationIdentity;
-    }
-
-    void SetOutputPublicationIdentity(
-        const OutputPreparationPublicationIdentity& identity)
-    {
-      if (identity.source != source ||
-          identity.rendererExecutionGeneration != rendererExecutionGeneration ||
-          identity.runtimeGeneration != runtimeGeneration)
-        return;
-      std::lock_guard lock(mutex);
-      outputPublicationIdentity = identity;
-    }
-
     [[nodiscard]] std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs>
     ReexecutionInputs() const
     {
@@ -351,7 +297,6 @@ private:
     {
       std::lock_guard lock(mutex);
       outputPreparation.reset();
-      outputPublicationIdentity.reset();
     }
 
     const RenderFrameHandle handle;
@@ -365,7 +310,6 @@ private:
   private:
     mutable std::mutex mutex;
     std::optional<FrameOutputPreparationRecord> outputPreparation;
-    std::optional<OutputPreparationPublicationIdentity> outputPublicationIdentity;
     // The executed operation's inputs, for a successor-ticket re-execution while this record
     // (the slot's backend retention) lives. Released with the record.
     std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs>
@@ -388,49 +332,8 @@ private:
       RendererReleaseStatus releaseStatus) noexcept;
   [[nodiscard]] std::vector<FrameExecutionRecordPtr> SnapshotFrameRecords() const;
 
-  void PublishOutputPreparationTarget(VulkanRuntimeVideoGraph& graph,
-                                      const FrameExecutionRecordPtr& record,
-                                      uint32_t fieldFlags) noexcept;
-
-  void RetireOutputPreparationTarget() noexcept;
-  void RetireOutputPreparationTargetIfCurrent(
-      const OutputPreparationPublicationIdentity& expected,
-      uint64_t owner,
-      const char* reason,
-      uint8_t reasonCode,
-      std::string_view frameHandle = "none") noexcept;
-  void RetireOutputPreparationTargetForFrame(
-      const FrameExecutionRecordPtr& record,
-      const char* reason,
-      uint8_t reasonCode) noexcept;
-  [[nodiscard]] bool ShouldLogOutputPreparationDiagnostic(uint64_t owner,
-                                                          uint64_t runtimeGeneration,
-                                                          uint8_t stage,
-                                                          uint8_t reason) noexcept;
-
-  KODI::VIDEO::VideoRenderTargetPreparationProducerOwner
-      m_outputPreparationTargetProducer;
-
   mutable std::mutex m_frameRecordsMutex;
   std::map<std::pair<int, uint64_t>, FrameExecutionRecordPtr> m_frameRecords;
-
-  // Protects the renderer's publication identity and the producer transaction as a unit.
-  // No graph, Vulkan, libplacebo or callback operation may be performed while held.
-  mutable std::mutex m_outputPreparationMutex;
-  std::optional<OutputPreparationPublicationIdentity>
-      m_outputPreparationPublicationIdentity;
-
-  struct OutputPreparationDiagnosticKey
-  {
-    uint64_t owner{};
-    uint64_t runtimeGeneration{};
-    uint8_t stage{};
-    uint8_t reason{};
-    bool valid{};
-  };
-  mutable std::mutex m_outputPreparationDiagnosticMutex;
-  std::array<OutputPreparationDiagnosticKey, 96> m_outputPreparationDiagnosticKeys{};
-  size_t m_outputPreparationDiagnosticKeyCount{};
 
   VulkanRuntimeVideoGraph* m_graph{};
   std::shared_ptr<std::atomic_bool> m_runtimeValid;

@@ -782,9 +782,7 @@ public:
     trace.targetContextGeneration = target->key.executionContext.contextGeneration;
     trace.targetGeneration = target->key.targetGeneration;
     trace.imageGeneration = target->key.imageGeneration;
-    const auto outputIdentity = record->OutputPublicationIdentity();
-    if (outputIdentity)
-      trace.producerPublicationGeneration = outputIdentity->producerPublicationGeneration;
+    trace.producerPublicationGeneration = target->key.publicationIdentity;
     trace.format = static_cast<int>(target->format);
     trace.colorModel = static_cast<int>(target->color.model);
     trace.colorPrimaries = static_cast<int>(target->color.primaries);
@@ -814,6 +812,14 @@ public:
   static void CollectOutputPreparationProducerSnapshotsForCurrentFrame(CRenderManager& manager)
   {
     manager.CollectOutputPreparationProducerSnapshotsAfterRender(manager.GetCurrentPresentation());
+  }
+
+  static KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot ObserveCurrentOutputTarget(
+      const CRenderManager& manager, const VulkanVideoRenderer& renderer)
+  {
+    const auto frame = manager.GetCurrentPresentation();
+    return renderer.ObserveOutputPreparationRenderTarget(frame.workTicket,
+                                                         frame.selectedFieldOutputOperation);
   }
 
   static void PrepareCurrentOutputTargetBeforePresentationAdmission(CRenderManager& manager)

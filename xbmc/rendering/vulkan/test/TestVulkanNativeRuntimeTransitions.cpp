@@ -9412,7 +9412,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
           renderManager);
       const auto targetAfterExplicitPreparation =
-          renderer->GetOutputPreparationRenderTargetSnapshot();
+          CTestVulkanNativeTransportAccess::ObserveCurrentOutputTarget(renderManager, *renderer);
       GTEST_LOG_(INFO) << "C2_PREPARE_RESULT valid="
                        << targetAfterExplicitPreparation.IsValid()
                        << " publication=" << targetAfterExplicitPreparation.publicationGeneration
@@ -9494,7 +9494,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           renderManager);
       CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
       const auto candidateOutputTarget =
-          renderer->GetOutputPreparationRenderTargetSnapshot();
+          CTestVulkanNativeTransportAccess::ObserveCurrentOutputTarget(renderManager, *renderer);
       const auto* const submittedExactTarget =
           KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutableHdrCandidate->VideoGraph()).Publication().FindExact(
               nextHdrPicture.identity);
@@ -21441,10 +21441,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       // and output-target publication; the GUI pass then collects the completed S/I/T/G facts.
       RenderFrame(renderManager, false);
       videoTargetValidAfterVideoPass |=
-          videoRenderer->GetOutputPreparationRenderTargetSnapshot().IsValid();
+          CTestVulkanNativeTransportAccess::ObserveCurrentOutputTarget(renderManager, *videoRenderer).IsValid();
       RenderFrame(renderManager, true);
       videoTargetValidAfterGuiPass |=
-          videoRenderer->GetOutputPreparationRenderTargetSnapshot().IsValid();
+          CTestVulkanNativeTransportAccess::ObserveCurrentOutputTarget(renderManager, *videoRenderer).IsValid();
       if (qualifyNativeVideoAdmissionAtStartup)
       {
         // The successor candidate is not yet presenting. Keep the physically ACTIVE
@@ -21837,7 +21837,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(videoPending->state, PendingOutputState::READY);
     EXPECT_EQ(pqVideoCandidate->PresentationEligibility(),
               VulkanRuntimePresentationEligibility::ELIGIBLE);
-    const auto videoTargetSnapshot = videoRenderer->GetOutputPreparationRenderTargetSnapshot();
+    const auto videoTargetSnapshot = CTestVulkanNativeTransportAccess::ObserveCurrentOutputTarget(renderManager, *videoRenderer);
     const auto videoTargetTrace = CTestVulkanNativeTransportAccess::InspectVideoOutputPreparation(
         *videoRenderer, selectedPresentation.handle);
     const auto renderDispatchTrace = CTestVulkanNativeTransportAccess::InspectRenderDispatch(
@@ -27963,7 +27963,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    renderManager, *videoRenderer, renderManager.GetVideoPresentationInfo().handle)
                    .renderState
             << " renderTargetValid="
-            << videoRenderer->GetOutputPreparationRenderTargetSnapshot().IsValid()
+            << CTestVulkanNativeTransportAccess::ObserveCurrentOutputTarget(renderManager, *videoRenderer).IsValid()
             << " exactVideoTarget="
             << (KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutablePqVideoCandidate->VideoGraph()).Publication().FindExact(
                     issue.source) != nullptr)
