@@ -3107,11 +3107,9 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
       pendingRequest->origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL;
   const bool requestPermission = isManualRequest
                                      ? KWinPhysicalModeRequestPermissionEnabled(
-                                           pendingRequest->origin, manualPermission,
-                                           getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"))
+                                           pendingRequest->origin, manualPermission)
                                      : KWinPlaybackModeRequestPermissionEnabled(
-                                           nativeExecutionAvailable,
-                                           getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+                                           nativeExecutionAvailable);
   const bool colourRequest =
       (pendingRequest->manualIngress && pendingRequest->manualIngress->HasColourConfiguration()) ||
       (pendingRequest->intent && !pendingRequest->intent->configuration.IsLegacyModeOnly());
@@ -3125,9 +3123,8 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
     return KWinPlaybackColourRequestPermissionEnabled(
         KWinPlaybackModeRequestPermissionEnabled(
             m_kwinNativeConfigurationOwner && m_kwinOutputObserver && m_kwinManagementObserver &&
-                m_kwinManagementObserver->CanCreateConfiguration(),
-            getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS")),
-        protocolSupported, getenv("KODI_W3_KWIN_INTERNAL_COLOUR_REQUESTS"));
+                m_kwinManagementObserver->CanCreateConfiguration()),
+        protocolSupported);
   };
   const auto rejectPending = [&](const char* reason)
   {
@@ -3691,11 +3688,9 @@ void CWinSystemWayland::ProgressKWinNativeModeTransactions(
             KWinNativeTransactionGateEnabled(getenv("KODI_W3_KWIN_TRANSACTION_ENABLE"));
         submitPermissionValid = isManualRequest
                                     ? KWinPhysicalModeRequestPermissionEnabled(
-                                          pendingRequest->origin, currentManualPermission,
-                                          getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"))
+                                          pendingRequest->origin, currentManualPermission)
                                     : KWinPlaybackModeRequestPermissionEnabled(
-                                          currentNativeExecutionAvailable,
-                                          getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+                                          currentNativeExecutionAvailable);
         if (colourRequest && !colourPermission())
           submitPermissionValid = false;
         if (!submitPermissionValid)
@@ -5671,8 +5666,8 @@ bool CWinSystemWayland::MessagePump()
         observed.device->completedAt != std::chrono::steady_clock::time_point{};
     sharedCapabilities.physicalModeVerification =
         m_kwinOutputObserver && m_kwinNativeConfigurationOwner;
-    // Physical observation is independent of permission. Both manual and playback routes
-    // require their own exact permission tokens before native colour submission.
+    // Physical observation is independent of permission. Playback requires native
+    // capability; experimental manual ingress retains its explicit permission tokens.
     sharedCapabilities.physicalHdrObservation = sharedCapabilities.physicalModeObservation;
     sharedCapabilities.physicalWcgObservation =
         sharedCapabilities.physicalModeObservation && observed.device->wcgEnabled.has_value();
@@ -5682,10 +5677,8 @@ bool CWinSystemWayland::MessagePump()
         sharedCapabilities.nativeModeSubmission && m_kwinManagementObserver->CanCreateConfiguration(4),
         getenv("KODI_W3_KWIN_COLOUR_TRANSACTION_ENABLE"));
     const bool internalColourPermission = KWinPlaybackColourRequestPermissionEnabled(
-        KWinPlaybackModeRequestPermissionEnabled(sharedCapabilities.CanRequestAndVerifyModes(),
-                                                 getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS")),
-        sharedCapabilities.nativeModeSubmission && m_kwinManagementObserver->CanCreateConfiguration(4),
-        getenv("KODI_W3_KWIN_INTERNAL_COLOUR_REQUESTS"));
+        KWinPlaybackModeRequestPermissionEnabled(sharedCapabilities.CanRequestAndVerifyModes()),
+        sharedCapabilities.nativeModeSubmission && m_kwinManagementObserver->CanCreateConfiguration(4));
     sharedCapabilities.nativeHdrSubmission = manualColourPermission || internalColourPermission;
     sharedCapabilities.nativeWcgSubmission = sharedCapabilities.nativeHdrSubmission;
     sharedCapabilities.physicalHdrVerification = sharedCapabilities.nativeHdrSubmission &&
@@ -5703,8 +5696,7 @@ bool CWinSystemWayland::MessagePump()
                                   m_kwinNativeConfigurationOwner && m_kwinOutputObserver &&
                                   m_kwinManagementObserver;
     const bool internalPermission = KWinPlaybackModeRequestPermissionEnabled(
-        sharedCapabilities.CanRequestAndVerifyModes(),
-        getenv("KODI_W3_KWIN_INTERNAL_MODE_REQUESTS"));
+        sharedCapabilities.CanRequestAndVerifyModes());
     KWinDisplayAdaptationAvailability sharedAvailability;
     sharedAvailability.capabilities = sharedCapabilities;
     sharedAvailability.physicalOutputAvailable = sharedSnapshot.has_value();

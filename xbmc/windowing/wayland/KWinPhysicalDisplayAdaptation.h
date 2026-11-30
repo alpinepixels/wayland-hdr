@@ -21,7 +21,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <string_view>
 
 namespace KODI::WINDOWING::WAYLAND
 {
@@ -48,41 +47,24 @@ using KODI::WINDOWING::QualifiedPhysicalModeInventory;
 
 inline constexpr auto KWIN_MAX_PHYSICAL_OBSERVATION_AGE = std::chrono::hours{24};
 
-[[nodiscard]] inline bool KWinInternalModeRequestGateEnabled(const char* value)
-{
-  return value && std::string_view(value) == "QUALIFIED_INTERNAL_REQUESTS";
-}
-
+//! Experimental manual ingress is independent of normal playback policy.
 [[nodiscard]] inline bool KWinPhysicalModeRequestPermissionEnabled(
-    DisplayModeRequestOrigin origin, bool manualPermission, const char* internalGate)
+    DisplayModeRequestOrigin origin, bool manualPermission)
 {
-  if (!manualPermission)
-    return false;
-  switch (origin)
-  {
-    case DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL:
-      return true;
-    case DisplayModeRequestOrigin::PLAYBACK_POLICY:
-    case DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION:
-      return KWinInternalModeRequestGateEnabled(internalGate);
-  }
-  return false;
+  return origin == DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL && manualPermission;
 }
 
-//! Playback policy permission is independent of the experimental manual request-file gate.
-//! The exact development token is still required; normal production actuation remains disabled.
-[[nodiscard]] inline bool KWinPlaybackModeRequestPermissionEnabled(
-    bool nativeExecutionAvailable, const char* internalGate)
+//! Normal playback requires native execution capability, not an experimental token.
+[[nodiscard]] inline bool KWinPlaybackModeRequestPermissionEnabled(bool nativeExecutionAvailable)
 {
-  return nativeExecutionAvailable && KWinInternalModeRequestGateEnabled(internalGate);
+  return nativeExecutionAvailable;
 }
 
-//! Separate automatic-colour qualification permission; the manual file gate grants none.
-[[nodiscard]] inline bool KWinPlaybackColourRequestPermissionEnabled(
-    bool playbackPermission, bool protocolSupported, const char* colourGate)
+//! Automatic colour requests additionally require native colour protocol support.
+[[nodiscard]] inline bool KWinPlaybackColourRequestPermissionEnabled(bool playbackPermission,
+                                                                     bool protocolSupported)
 {
-  return playbackPermission && protocolSupported && colourGate &&
-         std::string_view(colourGate) == "QUALIFIED_INTERNAL_COLOUR_REQUESTS";
+  return playbackPermission && protocolSupported;
 }
 
 //! Stable mapping from the completed KWin value snapshot into the shared contract.

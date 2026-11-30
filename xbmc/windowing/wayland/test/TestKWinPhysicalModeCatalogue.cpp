@@ -627,32 +627,24 @@ TEST(TestKWinManualModeRequest, ParsesExactRequestAndKeepsActuationExplicitlyGat
   EXPECT_FALSE(KWinRequestSequenceIsNew(*request, 17));
 }
 
-TEST(TestKWinManualModeRequest, InternalPermissionRequiresBothOptInGates)
+TEST(TestKWinManualModeRequest, ManualPermissionDoesNotAuthorizePlaybackOrigins)
 {
   EXPECT_FALSE(KWinPhysicalModeRequestPermissionEnabled(
-      DisplayModeRequestOrigin::PLAYBACK_POLICY, false, "QUALIFIED_INTERNAL_REQUESTS"));
+      DisplayModeRequestOrigin::PLAYBACK_POLICY, false));
   EXPECT_FALSE(KWinPhysicalModeRequestPermissionEnabled(
-      DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION, true, nullptr));
+      DisplayModeRequestOrigin::PLAYBACK_POLICY, true));
   EXPECT_FALSE(KWinPhysicalModeRequestPermissionEnabled(
-      DisplayModeRequestOrigin::PLAYBACK_POLICY, true, "1"));
+      DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION, true));
   EXPECT_TRUE(KWinPhysicalModeRequestPermissionEnabled(
-      DisplayModeRequestOrigin::PLAYBACK_POLICY, true, "QUALIFIED_INTERNAL_REQUESTS"));
-  EXPECT_TRUE(KWinPhysicalModeRequestPermissionEnabled(
-      DisplayModeRequestOrigin::PLAYBACK_SESSION_RESTORATION, true,
-      "QUALIFIED_INTERNAL_REQUESTS"));
-  EXPECT_TRUE(KWinPhysicalModeRequestPermissionEnabled(
-      DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL, true, nullptr));
+      DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL, true));
   EXPECT_FALSE(KWinPhysicalModeRequestPermissionEnabled(
-      DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL, false,
-      "QUALIFIED_INTERNAL_REQUESTS"));
+      DisplayModeRequestOrigin::EXPERIMENTAL_MANUAL, false));
 }
 
 TEST(TestKWinManualModeRequest, PlaybackPermissionIsIndependentOfManualRequestFileGate)
 {
-  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(false, "QUALIFIED_INTERNAL_REQUESTS"));
-  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(true, nullptr));
-  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(true, "1"));
-  EXPECT_TRUE(KWinPlaybackModeRequestPermissionEnabled(true, "QUALIFIED_INTERNAL_REQUESTS"));
+  EXPECT_FALSE(KWinPlaybackModeRequestPermissionEnabled(false));
+  EXPECT_TRUE(KWinPlaybackModeRequestPermissionEnabled(true));
 }
 
 TEST(TestKWinManualModeRequest, RequiresExactAuthorityAndNativeModeFacts)
@@ -2886,15 +2878,10 @@ TEST(TestKWinPhysicalDisplayAdaptation, R70ManualColourRevocationAndReplicationF
 
 TEST(TestKWinPhysicalDisplayAdaptation, R70PlaybackColourPermissionIndependentOfManual)
 {
-  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(true, true, nullptr));
-  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
-      true, true, "QUALIFIED_MANUAL_COLOUR_REQUESTS"));
-  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
-      false, true, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
-  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(
-      true, false, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
-  EXPECT_TRUE(KWinPlaybackColourRequestPermissionEnabled(
-      true, true, "QUALIFIED_INTERNAL_COLOUR_REQUESTS"));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(false, false));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(false, true));
+  EXPECT_FALSE(KWinPlaybackColourRequestPermissionEnabled(true, false));
+  EXPECT_TRUE(KWinPlaybackColourRequestPermissionEnabled(true, true));
   R70ConfigurationProjectionFixture f;
   const auto snapshot = f.ColourSnapshot();
   auto intent = MakePlaybackIntent(snapshot, {91, 1}, snapshot.inventory.modes[0]);
