@@ -1662,7 +1662,7 @@ AESinkPhysicalTiming CAESinkPipewire::GetPhysicalTiming()
 {
   AESinkPhysicalTiming timing;
 
-  // Cursor and physical-only delay are sampled under one PipeWire loop lock.
+  // The stream qualifies cursor and physical-only delay against RT submission.
   GetDelayInternal(
       timing.delay,
       false,
@@ -1695,32 +1695,26 @@ void CAESinkPipewire::GetDelayInternal(
   if (m_stream->GetState() != PW_STREAM_STATE_STREAMING)
     return;
 
-  // A6.5_RT02B2B3_PHYSICAL_FRONTIER
-  //
-  // The thread-loop lock above prevents PipeWire Process() from advancing
-  // physical receipt while cursor and timing are sampled.
+  // The main-loop lock does not serialize the RT callback. Obtain the
+  // receipt and timing through one submission-qualified stream observation.
+  if (physicalCursor && !m_stream->HasRealtimeTransport())
+    return;
+
+  PIPEWIRE::PipewirePhysicalCursor cursor{};
+  pw_time time{};
+  uint64_t preparedFrames = 0;
+  const int timeResult = m_stream->GetTime(
+      time, physicalCursor ? &cursor : nullptr, includePrepared ? &preparedFrames : nullptr);
+
+  // Receipt progress is independent of delay qualification. A rejected
+  // timing sample must not erase already accepted physical media.
   if (physicalCursor)
   {
-    if (!m_stream->HasRealtimeTransport())
-      return;
-
-    const auto cursor =
-        m_stream->GetRealtimePhysicalCursor();
-
-    physicalCursor->epoch =
-        cursor.epoch;
-
-    physicalCursor->submittedThroughFrame =
-        cursor.submittedThroughFrame;
-
+    physicalCursor->epoch = cursor.epoch;
+    physicalCursor->submittedThroughFrame = cursor.submittedThroughFrame;
     if (!physicalCursor->IsValid())
       return;
   }
-
-  pw_time time{};
-
-  const int timeResult =
-      m_stream->GetTime(time);
 
   if (timeResult < 0)
     return;
@@ -1839,13 +1833,8 @@ void CAESinkPipewire::GetDelayInternal(
   // Physical frontier timing deliberately excludes that inventory: its
   // acceptedEndPts is anchored at the physical cursor, so only graph/backend
   // inventory may be subtracted from that accepted physical head.
-  uint64_t preparedFrames = 0;
-
   if (includePrepared)
   {
-    preparedFrames =
-        m_stream->GetRealtimeQueuedFrames();
-
     if (preparedFrames >
         MAX_SIGNED_FRAME_VALUE -
             time.queued)

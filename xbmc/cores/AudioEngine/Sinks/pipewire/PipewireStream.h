@@ -234,6 +234,17 @@ private:
   std::atomic<uint64_t> m_physicalSubmittedThroughFrame{0};
 };
 
+// A timing sample must not span an RT submission or predate the last flush.
+// A physical cursor remains a valid receipt independently of timing validity.
+constexpr bool IsPipewireTimingSnapshotCurrent(uint64_t before,
+                                               uint64_t after,
+                                               int64_t snapshotNsec,
+                                               uint64_t notBeforeNsec)
+{
+  return !(before & 1U) && before == after && snapshotNsec > 0 &&
+         static_cast<uint64_t>(snapshotNsec) > notBeforeNsec;
+}
+
 struct PipewireRealtimeStats
 {
   uint64_t processCallbacks{0};
@@ -283,7 +294,9 @@ public:
   // Return PipeWire's timing-query status explicitly. The output snapshot
   // is zero-initialized and is authoritative only when the return value is
   // non-negative.
-  int GetTime(pw_time& time) const;
+  int GetTime(pw_time& time,
+              PipewirePhysicalCursor* cursor = nullptr,
+              uint64_t* preparedFrames = nullptr) const;
 
   // A6_DELAY_STATUS_VALIDITY
   // PipeWire clock directly comparable with pw_time::now.
@@ -415,6 +428,11 @@ private:
   // already-prepared frames at PipeWire graph cadence.
   std::atomic_bool m_needsData{false};
   std::atomic_bool m_running{false};
+  std::atomic_bool m_discarding{false};
+  // Main-loop owner only: invalidate graph timing across activation and flush.
+  uint64_t m_timingNotBeforeNsec{0};
+  // Sole RT writer. An odd version covers dequeue through physical receipt.
+  std::atomic<uint64_t> m_rtSubmissionVersion{0};
   std::atomic_bool m_terminalError{false};
   std::atomic_bool m_reachedStreaming{false};
 

@@ -15,6 +15,7 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 
@@ -615,6 +616,8 @@ bool CPipewireStream::SetActive(bool active)
 {
   if (!active)
     Stop();
+  else
+    m_timingNotBeforeNsec = GetNsec();
 
   // Publish running before activation so an immediately delivered process
   // callback cannot observe the previous lifecycle and lose the first request.
@@ -697,12 +700,15 @@ void CPipewireStream::Flush(bool drain)
 {
   Stop();
 
-  if (!drain)
-    m_realtimeTransport.Discard();
+  if (drain)
+  {
+    pw_stream_flush(m_stream.get(), true);
+    return;
+  }
 
-  pw_stream_flush(
-      m_stream.get(),
-      drain);
+  const int ret = DiscardQueued();
+  if (ret < 0)
+    CLog::Log(LOGERROR, "CPipewireStream: physical flush failed: {}", spa_strerror(ret));
 }
 
 // A6_PHYSICAL_DISCARD
@@ -711,8 +717,36 @@ void CPipewireStream::Flush(bool drain)
 // Do not Stop(), drain, or change m_running here.
 int CPipewireStream::DiscardQueued()
 {
-  // Revoke all prepared RT frames first. The RT consumer acknowledges the
-  // barrier before that storage can be reused.
+  // Close admission first, then synchronize with the actual processing loop.
+  // The ordinary PipeWire thread-loop lock does not settle an RT callback.
+  // No new callback may dequeue a buffer until the physical purge completes.
+  m_discarding.store(true, std::memory_order_release);
+  m_timingNotBeforeNsec = GetNsec();
+
+  auto fail = [this](int error)
+  {
+    // The physical queue is uncertain. Do not admit more media to this stream.
+    m_terminalError.store(true, std::memory_order_release);
+    Stop();
+    PublishTransportCapacity(m_transportWakeup.load(std::memory_order_acquire));
+    return error;
+  };
+
+  pw_loop* dataLoop = pw_stream_get_data_loop(m_stream.get());
+  if (!dataLoop)
+    return fail(-EIO);
+
+  // Use PipeWire's blocking loop invocation, including its idle-loop path.
+  // This barrier waits on the control thread only, not inside Process().
+  const int barrier = pw_loop_invoke(
+      dataLoop,
+      [](spa_loop*, bool, uint32_t, const void*, size_t, void*) -> int { return 0; },
+      0, nullptr, 0, true, nullptr);
+  if (barrier != 0)
+    return fail(barrier < 0 ? barrier : -EIO);
+
+  // Every pre-discard callback has now settled its physical submission.
+  // Revoke prepared inventory only after that boundary.
   m_realtimeTransport.Discard();
 
   // A partially filled dequeued buffer is backend-owned physical transport as
@@ -724,7 +758,16 @@ int CPipewireStream::DiscardQueued()
     QueueBuffer();
   }
 
-  return pw_stream_flush(m_stream.get(), false);
+  const int ret = pw_stream_flush(m_stream.get(), false);
+  if (ret < 0)
+    return fail(ret);
+
+  // PipeWire 1.6 resets queue counters independently of its cached graph
+  // position. Reject the old timing snapshot even if its arithmetic happens
+  // to be representable. A subsequent graph observation must establish time.
+  m_timingNotBeforeNsec = GetNsec();
+  m_discarding.store(false, std::memory_order_release);
+  return ret;
 }
 
 uint32_t CPipewireStream::GetNodeId()
@@ -738,16 +781,36 @@ void CPipewireStream::UpdateProperties(spa_dict* dict)
 }
 
 // A6_PIPEWIRE_TIMING_VALIDITY
-int CPipewireStream::GetTime(pw_time& time) const
+int CPipewireStream::GetTime(pw_time& time,
+                             PipewirePhysicalCursor* cursor,
+                             uint64_t* preparedFrames) const
 {
-  // Never let an unsuccessful PipeWire timing query expose uninitialized
-  // stack state as physical presentation timing.
   time = {};
+  // The main-loop owner serializes this query with lifecycle changes and the
+  // producer. RT submission remains independent. Sample optimistically and
+  // reject a collision rather than locking or waiting for the data loop.
+  const uint64_t before = m_rtSubmissionVersion.load();
+  if (cursor)
+    *cursor = m_realtimeTransport.GetPhysicalCursor();
 
-  return pw_stream_get_time_n(
-      m_stream.get(),
-      &time,
-      sizeof(time));
+  if (m_discarding.load(std::memory_order_acquire) || (before & 1U))
+    return -EAGAIN;
+
+  const int ret = pw_stream_get_time_n(m_stream.get(), &time, sizeof(time));
+  if (ret < 0)
+    return ret;
+
+  if (preparedFrames)
+    *preparedFrames = m_realtimeTransport.QueuedFrames();
+
+  // Keep the timing/inventory reads within the submission-version bracket.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  const uint64_t after = m_rtSubmissionVersion.load();
+  if (!IsPipewireTimingSnapshotCurrent(before, after, time.now, m_timingNotBeforeNsec) ||
+      (cursor && cursor->epoch != m_realtimeTransport.CurrentEpoch()))
+    return -EAGAIN;
+
+  return ret;
 }
 
 // A6_DELAY_STATUS_VALIDITY
@@ -831,8 +894,8 @@ void CPipewireStream::Process(void* userdata)
       *reinterpret_cast<CPipewireStream*>(
           userdata);
 
-  if (!stream.m_running.load(
-          std::memory_order_acquire))
+  if (!stream.m_running.load(std::memory_order_acquire) ||
+      stream.m_discarding.load(std::memory_order_acquire))
   {
     return;
   }
@@ -848,6 +911,19 @@ void CPipewireStream::Process(void* userdata)
     // No ActiveAE call.
     // No PipeWire thread-loop lock.
     // No wait for producer acknowledgement.
+    // Bracket every exit, including failed dequeue and empty submission.
+    // A timing reader can never associate the new queue count with the old
+    // physical receipt, or vice versa.
+    struct SubmissionScope
+    {
+      std::atomic<uint64_t>& version;
+      explicit SubmissionScope(std::atomic<uint64_t>& value) : version(value)
+      {
+        version.fetch_add(1);
+      }
+      ~SubmissionScope() { version.fetch_add(1); }
+    } submission(stream.m_rtSubmissionVersion);
+
     pw_buffer* buffer =
         pw_stream_dequeue_buffer(
             stream.m_stream.get());

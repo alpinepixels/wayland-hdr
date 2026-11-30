@@ -1302,3 +1302,22 @@ TEST(TestAESinkPipewire, UnusableOutputBufferClearsStaleFrameAccounting)
   EXPECT_EQ(PreparePipewireOutputBuffer(buffer), nullptr);
   EXPECT_EQ(buffer.size, 0U);
 }
+
+TEST(TestAESinkPipewire, TimingSnapshotRejectsPreFlushGraphPosition)
+{
+  using KODI::PIPEWIRE::IsPipewireTimingSnapshotCurrent;
+  EXPECT_FALSE(IsPipewireTimingSnapshotCurrent(2, 2, 999, 1000));
+  EXPECT_FALSE(IsPipewireTimingSnapshotCurrent(2, 2, 1000, 1000));
+  EXPECT_FALSE(IsPipewireTimingSnapshotCurrent(2, 2, -1, 0));
+  EXPECT_FALSE(IsPipewireTimingSnapshotCurrent(2, 2, 0, 0));
+  EXPECT_TRUE(IsPipewireTimingSnapshotCurrent(2, 2, 1001, 1000));
+}
+
+TEST(TestAESinkPipewire, TimingSnapshotRejectsOverlappingPhysicalSubmission)
+{
+  using KODI::PIPEWIRE::IsPipewireTimingSnapshotCurrent;
+  EXPECT_FALSE(IsPipewireTimingSnapshotCurrent(3, 3, 1001, 1000));
+  EXPECT_FALSE(IsPipewireTimingSnapshotCurrent(2, 3, 1001, 1000));
+  EXPECT_FALSE(IsPipewireTimingSnapshotCurrent(2, 4, 1001, 1000));
+  EXPECT_TRUE(IsPipewireTimingSnapshotCurrent(4, 4, 1001, 1000));
+}
