@@ -394,6 +394,23 @@ VulkanRuntimeVideoGraph::ObserveForOutputPreparation(
   return ObserveForOutputPreparationOwned(claim, source, rendererExecutionGeneration);
 }
 
+std::optional<VulkanCompletedVideoTargetSnapshot> VulkanRuntimeVideoGraph::ObserveCompletedWork(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& field) const noexcept
+{
+  OperationClaim claim;
+  if (!ticket.IsValid() || ticket.runtimeGeneration != m_runtimeGeneration ||
+      const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+          OperationClaimStatus::ACQUIRED || !m_producer)
+    return std::nullopt;
+  const auto* target = m_producer->Publication().FindExactForTicket(ticket.source, ticket, field);
+  if (!target)
+    return std::nullopt;
+  auto snapshot = MakeVulkanCompletedVideoTargetSnapshot(
+      *target, m_runtimeGeneration, ticket.rendererExecutionGeneration);
+  return snapshot.IsStructurallyValid() ? std::optional{std::move(snapshot)} : std::nullopt;
+}
+
 std::optional<VulkanCompletedVideoTargetSnapshot> VulkanRuntimeVideoGraph::ObserveExactCurrent(
     const KODI::VIDEO::VideoPresentationInfo& current) const noexcept
 {

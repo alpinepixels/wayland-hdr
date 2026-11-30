@@ -5,6 +5,8 @@
 
 #include "VideoOutputPreparationCollector.h"
 
+#include "PresentationTargetAuthority.h"
+
 #include "VideoColorRenderExecution.h"
 #include "utils/log.h"
 
@@ -525,10 +527,57 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishRende
   return result;
 }
 
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishFrameRenderTarget(
+      const PresentationTargetAuthority& targets,
+      const VideoPresentationWorkTicket& ticket,
+      const CandidateFrameExecutionAuthorization* candidate,
+      VideoRenderTargetPreparationPublication publication)
+{
+  std::scoped_lock lock(m_mutex);
+  // Sample physical roles while serialized with candidate publication and collector transfer.
+  // A copied completion cannot write through the transfer into the successor's collector.
+  const auto physical = targets.Snapshot();
+  const auto& destination = candidate ? physical.preparing : physical.active;
+  if (!ticket.IsValid() || !destination || destination->generation.value != ticket.presentationTargetGeneration ||
+      destination->identity != ticket.presentationTargetIdentity ||
+      publication.identity != ticket.source || publication.handle != ticket.handle ||
+      publication.rendererGeneration != ticket.rendererPolicyGeneration ||
+      publication.executionContextGeneration != ticket.executionContextGeneration ||
+      publication.systemNeutral)
+    return {OutputPreparationPublicationStatus::STALE, 0, 0};
+  if (candidate)
+  {
+    const auto& binding = candidate->executionBinding;
+    if (candidate->frameIdentity != ticket.source || candidate->frameHandle != ticket.handle ||
+        candidate->rendererExecutionGeneration != ticket.rendererExecutionGeneration ||
+        candidate->rendererLifecycleGeneration != ticket.rendererLifecycleGeneration ||
+        candidate->candidateScope.displayGeneration != ticket.displayPolicyGeneration ||
+        candidate->candidateScope.settingsGeneration != ticket.settingsPolicyGeneration ||
+        binding.owner.value != ticket.runtimeOwnerIdentity ||
+        binding.runtimeGeneration != ticket.runtimeGeneration ||
+        binding.presentationGeneration != destination->generation ||
+        binding.presentationIdentity != destination->identity ||
+        binding.outputPolicy.authorityIdentity != ticket.outputPolicyAuthorityIdentity ||
+        binding.outputPolicy.generation != ticket.outputPolicyGeneration)
+      return {OutputPreparationPublicationStatus::STALE, 0, 0};
+    return PublishCandidateRenderTargetLocked(*candidate, publication);
+  }
+  if (m_candidate && m_candidate->scope.presentationGeneration == destination->generation &&
+      m_candidate->scope.presentationIdentity == destination->identity)
+    return {OutputPreparationPublicationStatus::STALE, 0, 0};
+  return PublishNextRenderTargetLocked(publication);
+}
+
 OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishNextRenderTarget(
     VideoRenderTargetPreparationPublication publication)
 {
   std::scoped_lock lock(m_mutex);
+  return PublishNextRenderTargetLocked(publication);
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishNextRenderTargetLocked(
+    VideoRenderTargetPreparationPublication publication)
+{
   if (m_lastRenderTargetPublicationGeneration == std::numeric_limits<uint64_t>::max())
     return {OutputPreparationPublicationStatus::GENERATION_EXHAUSTED, 0,
             m_lastRenderTargetPublicationGeneration};
@@ -728,6 +777,13 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
     VideoRenderTargetPreparationPublication publication)
 {
   std::scoped_lock lock(m_mutex);
+  return PublishCandidateRenderTargetLocked(authorization, publication);
+}
+
+OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandidateRenderTargetLocked(
+    const CandidateFrameExecutionAuthorization& authorization,
+    VideoRenderTargetPreparationPublication publication)
+{
   if (!authorization.IsValid() || !m_candidate ||
       !HasSameCandidateOutputEnvironment(authorization.candidateScope, m_candidate->scope) ||
       authorization.frameIdentity.epoch != m_candidate->scope.sourceIdentity.epoch ||

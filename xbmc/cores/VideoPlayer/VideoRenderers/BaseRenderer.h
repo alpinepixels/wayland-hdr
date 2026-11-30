@@ -855,6 +855,14 @@ public:
     return {};
   }
 
+  virtual KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
+  ObserveOutputPreparationRenderTarget(
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& /*ticket*/,
+      const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& /*field*/) const
+  {
+    return GetOutputPreparationRenderTargetSnapshot();
+  }
+
   // Build an exact qualified render target without drawing it into the
   // physical presentation surface. This is the control-plane preparation
   // boundary used while video admission waits for native output activation.

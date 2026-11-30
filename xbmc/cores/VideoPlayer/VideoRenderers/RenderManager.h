@@ -1381,13 +1381,14 @@ protected:
       std::optional<AuthorityRevocationSnapshot>& revocation);
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
   PublishOutputAdapterPreparationLocked(
-      const KODI::VIDEO::VideoOutputAdapterPreparation& preparation);
+      const KODI::VIDEO::VideoOutputAdapterPreparation& preparation,
+      const char* origin = "TEST_OR_EXTERNAL_CALLER");
   [[nodiscard]]
   std::optional<KODI::VIDEO::OutputPreparationPublicationResult>
   ValidateOutputPreparationCollectorPublicationLocked(
       uint64_t expectedCollectorQualificationGeneration) const;
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot>
-  TryPromoteOutputAdapterPreparationLocked();
+  TryPromoteOutputAdapterPreparationLocked(const char* origin);
   void LogOutputPreparationTransitionLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& current,
       KODI::VIDEO::VideoOutputPreparationStatus status,
@@ -1395,6 +1396,11 @@ protected:
   // Phase 6: copy independently-owned S/T/G producer snapshots only after
   // renderer presentation work has returned. The overload taking snapshots is
   // the deterministic test seam; neither method transfers producer ownership.
+  bool CollectCandidateFramePreparation(
+      const KODI::VIDEO::VideoPresentationCandidateInputRetentionLease* retention,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& field,
+      KODI::VIDEO::VideoRenderTargetPreparationPublication target);
   void CollectOutputPreparationProducerSnapshotsAfterRender(
       const PresentationFrame& renderedFrame);
   // Prepare only the exact renderer target, then collect it without granting
@@ -1412,9 +1418,10 @@ protected:
       const KODI::VIDEO::PresentationTargetInstance& target);
 
   [[nodiscard]] std::optional<KODI::VIDEO::OutputImageDescriptionPreparationCommand>
-  BuildOutputImageDescriptionPreparationCommandLocked();
+  BuildOutputImageDescriptionPreparationCommandLocked(const char* origin);
   void DispatchOutputImageDescriptionPreparation(
-      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command);
+      const KODI::VIDEO::OutputImageDescriptionPreparationCommand& command,
+      const char* origin);
 
   KODI::VIDEO::VideoAuthorityDeferredTargetRegistry m_authorityDeferredTargets;
   bool m_admissionClosurePendingRevocation{false}; // m_presentlock

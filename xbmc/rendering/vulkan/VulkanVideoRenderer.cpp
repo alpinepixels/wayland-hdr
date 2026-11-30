@@ -1106,6 +1106,38 @@ VulkanVideoRenderer::GetOutputPreparationRenderTargetSnapshot() const
   return m_outputPreparationTargetProducer.GetSnapshot();
 }
 
+KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
+VulkanVideoRenderer::ObserveOutputPreparationRenderTarget(
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
+      const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& field) const
+{
+  if (!ticket || !ticket->IsValid())
+    return {};
+  const auto record = FindFrameRecord(ticket->handle, ticket->rendererExecutionGeneration);
+  if (!record || record->source != ticket->source || record->PresentedWorkTicket() != ticket)
+    return {};
+  const auto& lease = record->executionLease.Identity();
+  auto* graph = record->GraphForExecution();
+  const auto frame = record->OutputPreparation();
+  if (!lease || !graph || !frame || frame->graph != graph ||
+      lease->OwnerIdentity().value != ticket->runtimeOwnerIdentity ||
+      lease->RuntimeGeneration() != ticket->runtimeGeneration ||
+      lease->ExecutionContext() != graph->ExecutionContext() ||
+      lease->ExecutionContext().contextGeneration != ticket->executionContextGeneration)
+    return {};
+  const auto validity = graph->RuntimeValidityToken();
+  if (!validity || !validity->load(std::memory_order_acquire))
+    return {};
+  const auto target = graph->ObserveCompletedWork(*ticket, field);
+  if (!target)
+    return {};
+  const auto facts = ResolveVulkanVideoRenderTargetPreparationFacts(
+      *target, frame->source, lease->ExecutionContext(), frame->encoding, frame->outputRange);
+  if (!facts)
+    return {};
+  return {target->key.publicationIdentity, *facts};
+}
+
 VulkanRuntimeVideoGraph* VulkanVideoRenderer::FrameExecutionRecord::GraphForExecution() const noexcept
 {
   if (executionLease.Runtime())

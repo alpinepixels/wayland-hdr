@@ -23,6 +23,8 @@ class CRenderManager;
 namespace KODI::VIDEO
 {
 
+class PresentationTargetAuthority;
+
 class TestVideoOutputPreparationCollector_SemanticGenerationExhaustionIsFailureAtomic_Test;
 
 enum class OutputPreparationAvailability
@@ -582,6 +584,7 @@ public:
 private:
   friend class TestVideoOutputPreparationCollector_SemanticGenerationExhaustionIsFailureAtomic_Test;
   friend class ::CTestRenderManagerFlushAccess;
+  friend class ::CTestVulkanNativeTransportAccess;
 
   template<typename Publication>
   struct Record
@@ -633,6 +636,11 @@ public:
   // Assigns the next application-lifetime render-target publication generation atomically with
   // publication. Gaps are permitted: a candidate may be published for preparation and later
   // fail output realization without reusing its ordering value.
+  [[nodiscard]] OutputPreparationPublicationResult PublishFrameRenderTarget(
+      const PresentationTargetAuthority& targets,
+      const VideoPresentationWorkTicket& ticket,
+      const CandidateFrameExecutionAuthorization* candidate,
+      VideoRenderTargetPreparationPublication publication);
   [[nodiscard]] OutputPreparationPublicationResult PublishNextRenderTarget(
       VideoRenderTargetPreparationPublication publication);
   [[nodiscard]] OutputPreparationPublicationResult PublishGui(
@@ -731,6 +739,11 @@ private:
     m_qualificationGeneration = generation;
   }
 
+  OutputPreparationPublicationResult PublishNextRenderTargetLocked(
+      VideoRenderTargetPreparationPublication publication);
+  OutputPreparationPublicationResult PublishCandidateRenderTargetLocked(
+      const CandidateFrameExecutionAuthorization& authorization,
+      VideoRenderTargetPreparationPublication publication);
   mutable std::mutex m_mutex;
   VideoOutputPreparationCollector m_collector;
   struct CandidateRecord

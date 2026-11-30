@@ -587,13 +587,14 @@ const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindExa
 
 const VulkanCompletedVideoTarget* VulkanCompletedVideoTargetPublication::FindExactForTicket(
     const VideoPictureIdentity& source,
-    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket) const noexcept
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
+    const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& field) const noexcept
 {
   const auto retained = std::find_if(m_retained.crbegin(), m_retained.crend(),
                                      [&](const RetainedPublication& entry)
                                      {
                                        return SameSource(entry.target.source, source) &&
-                                              !entry.target.fieldOutputOperation &&
+                                              entry.target.fieldOutputOperation == field &&
                                               entry.target.workTicket == ticket;
                                      });
   return retained == m_retained.crend() ? nullptr : &retained->target;

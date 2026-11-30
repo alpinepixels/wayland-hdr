@@ -2509,6 +2509,18 @@ bool CWinSystemWaylandVulkan::UpdateRuntimeRecipeForVideoOutputTransition(
     m_abandonedVideoPreparationTarget = abandoned;
     desiredRecipe.videoOutputPreparationIntent.reset();
   }
+  // A preparation recipe can acquire a correlation only through exact candidate arming.
+  // Retrying this generic handoff with both identities would always fail SetRecipe.
+  if (desiredRecipe.videoOutputPreparationIntent)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGDEBUG,
+        "WAYLAND-VULKAN output transition recipe rejected reason=EXACT_CANDIDATE_REQUIRED "
+        "coordinator_lifetime={} transition={}",
+        correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration);
+    return false;
+  }
+
   desiredRecipe.outputTransitionCorrelation = correlation;
 
   if (desiredOutput && IsVideoColorOutputStateValid(*desiredOutput))
@@ -2939,9 +2951,7 @@ void CWinSystemWaylandVulkan::ReconcileCompletedCandidateOutput()
         !IsOutputPreparationCandidateCurrent(*candidateScope))
       return;
 
-    const auto target = graph->ObserveExactPublication(
-        ticket->source, output->fieldOutputOperation,
-        ticket->rendererExecutionGeneration);
+    const auto target = graph->ObserveCompletedWork(*ticket, output->fieldOutputOperation);
     if (!target || target->key.workTicket != std::optional{*ticket})
       return;
 
@@ -2994,9 +3004,7 @@ void CWinSystemWaylandVulkan::ReconcileCompletedCandidateOutput()
 
       // Qualify T from the candidate's exact linear video publication, not from the rolling
       // renderer snapshot (which can already describe a newer picture or another runtime).
-      const auto target = graph->ObserveExactPublication(
-          ticket->source, completedCandidateOutput->fieldOutputOperation,
-          ticket->rendererExecutionGeneration);
+      const auto target = graph->ObserveCompletedWork(*ticket, completedCandidateOutput->fieldOutputOperation);
       if (!target || target->key.workTicket != std::optional{*ticket} ||
           (completedCandidateOutput->videoPublicationKey &&
            target->key != *completedCandidateOutput->videoPublicationKey))
@@ -21996,12 +22004,7 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
       return;
   }
 
-  if (!UpdateRuntimeRecipeForVideoOutputTransition(correlation, desiredOutput,
-                                                   authorization.identity))
-    KODI_VIDEO_DIAGNOSTIC_LOG(
-        LOGDEBUG,
-        "WAYLAND-VULKAN output transition recipe remains pending coordinator_lifetime={} "
-        "transition={}",
-        correlation.coordinatorLifetimeIdentity.value, correlation.transitionGeneration);
+  static_cast<void>(UpdateRuntimeRecipeForVideoOutputTransition(
+      correlation, desiredOutput, authorization.identity));
 }
 } // namespace KODI::WINDOWING::WAYLAND

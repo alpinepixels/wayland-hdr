@@ -22,6 +22,7 @@
 #include <vector>
 
 class CTestRenderManagerFlushAccess;
+class CTestVulkanNativeTransportAccess;
 
 namespace KODI::VIDEO
 {
@@ -934,6 +935,10 @@ public:
       const OutputCoordinatorActivationReservation& reservation,
       OutputOwnerInstanceIdentity ownerIdentity,
       OutputSurfaceEncoding expectedEncoding = OutputSurfaceEncoding::PQ) noexcept;
+  //! Whether the exact current physical output already owns the requested description.
+  [[nodiscard]] bool HasActiveRuntimeMetadataFor(
+      const CurrentOutputAuthorizationCommand& command,
+      const OutputImageDescriptionContract& description) const noexcept;
   [[nodiscard]] const OutputOwnerResourceBinding* MetadataOwnerBinding() const
   {
     return FindOwnerBinding(OutputResourceKind::METADATA);
@@ -995,6 +1000,7 @@ private:
   friend class VideoOutputTransitionService;
   friend class VideoOutputShadowTestAccess;
   friend class ::CTestRenderManagerFlushAccess;
+  friend class ::CTestVulkanNativeTransportAccess;
 
   [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiReplacement(
       const PresentationTargetUseCorrelation& predecessorTargetUse,

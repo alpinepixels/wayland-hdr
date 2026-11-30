@@ -403,6 +403,9 @@ public:
   void RequestSupersededProcessingRetirement(
       const VideoPictureIdentity& source,
       const KODI::VIDEO::VideoPresentationWorkTicket& successor) noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveCompletedWork(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& field) const noexcept;
   [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrent(
       const KODI::VIDEO::VideoPresentationInfo& current) const noexcept;
   [[nodiscard]] std::optional<VulkanCompletedVideoTargetSnapshot> ObserveExactCurrent(

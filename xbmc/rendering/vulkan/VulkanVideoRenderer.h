@@ -118,6 +118,11 @@ public:
   KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
   GetOutputPreparationRenderTargetSnapshot() const override;
 
+  KODI::VIDEO::VideoRenderTargetPreparationProducerSnapshot
+  ObserveOutputPreparationRenderTarget(
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
+      const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& field) const override;
+
   void PrepareQualifiedOutputRenderTarget(const RenderFrameHandle& handle) override
   {
     PrepareQualifiedOutputRenderTarget(handle, 0);

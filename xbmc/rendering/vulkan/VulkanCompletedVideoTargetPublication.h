@@ -242,10 +242,11 @@ public:
   [[nodiscard]] bool RetireSupersededSourceWork(
       const VideoPictureIdentity& source,
       const KODI::VIDEO::VideoPresentationWorkTicket& retainedTicket);
-  // Progressive publication of source made under exactly ticket (newest first).
+  // Newest retained publication of this exact work ticket and field (or progressive frame).
   [[nodiscard]] const VulkanCompletedVideoTarget* FindExactForTicket(
       const VideoPictureIdentity& source,
-      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket) const noexcept;
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
+      const std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity>& field = {}) const noexcept;
 
   [[nodiscard]] const VulkanCompletedVideoTarget* FindExact(
       const VideoPictureIdentity& source) const noexcept;

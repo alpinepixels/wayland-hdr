@@ -1396,6 +1396,73 @@ bool VideoOutputShadowObserver::RequiresGuiCompositeOwnerReplacement(
          binding->ownerInstanceIdentity != candidateOwner;
 }
 
+bool VideoOutputShadowObserver::HasActiveRuntimeMetadataFor(
+    const CurrentOutputAuthorizationCommand& command,
+    const OutputImageDescriptionContract& description) const noexcept
+{
+  const auto* active = m_coordinator.GetDrawableActive();
+  const auto activeCorrelation = active ? m_coordinator.Correlate(active->transitionGeneration)
+                                       : std::nullopt;
+  if (!active || !active->transitionProvenance || !m_authorization || !m_currentCommand ||
+      !activeCorrelation || activeCorrelation != active->transitionProvenance ||
+      m_requiresRequalification || m_coordinator.GetPending() ||
+      !active->targetUse || command.authorization.targetUse != active->targetUse ||
+      m_currentCommand->authorization.targetUse != active->targetUse ||
+      !HasSameQualifiedPhysicalAuthorization(command.authorization, *m_authorization) ||
+      !HasSameQualifiedPhysicalAuthorization(command.authorization,
+                                             m_currentCommand->authorization) ||
+      command.mailboxGeneration != m_currentCommand->mailboxGeneration ||
+      command.qualificationGeneration != m_currentCommand->qualificationGeneration ||
+      !HasSameOutputImageDescriptionContract(active->contracts.metadata, description))
+    return false;
+
+  const auto binding = std::find_if(
+      m_ownerBindings.rbegin(), m_ownerBindings.rend(),
+      [active, &activeCorrelation](const auto& candidate)
+      {
+        return candidate.kind == OutputResourceKind::METADATA &&
+               candidate.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
+               candidate.currentOwner == active->ownerIdentity &&
+               candidate.correlation == activeCorrelation &&
+               candidate.ownerInstanceIdentity &&
+               candidate.creationOwnerInstanceIdentity == candidate.ownerInstanceIdentity &&
+               candidate.ownerResourceGeneration &&
+               candidate.requirement.HasToken() &&
+               candidate.requirement.state == OutputResourceRequirementState::READY &&
+               candidate.requirement == active->resources.metadata &&
+               candidate.requirement.token == active->resources.metadata.token;
+      });
+  if (binding == m_ownerBindings.rend())
+    return false;
+
+  // The metadata token and its creation owner are distinct from the output contract and the
+  // coordinator's opaque active-owner token. Reuse is valid only when the current command still
+  // names the exact runtime/target scope that created the active physical description.
+  if (command.candidatePreparationScope)
+  {
+    const auto& scope = *command.candidatePreparationScope;
+    return scope.IsValid() && scope.presentationGeneration == active->targetUse->targetGeneration &&
+           scope.presentationIdentity == active->targetUse->targetIdentity &&
+           scope.runtimeCandidateOwner == *binding->ownerInstanceIdentity &&
+           scope.imageDescriptionResourceGeneration == *binding->ownerResourceGeneration &&
+           scope.rendererGeneration == command.authorization.rendererGeneration &&
+           scope.displayGeneration == command.authorization.displayGeneration &&
+           scope.settingsGeneration == command.authorization.settingsGeneration &&
+           HasSameQualifiedPhysicalOutput(scope.desiredOutputState, command.policy.desiredOutput);
+  }
+  if (command.runtimeOutputCandidateScope)
+  {
+    const auto& scope = *command.runtimeOutputCandidateScope;
+    return scope.IsValid() && scope.presentationGeneration == active->targetUse->targetGeneration &&
+           scope.presentationIdentity == active->targetUse->targetIdentity &&
+           scope.runtimeCandidateOwner == *binding->ownerInstanceIdentity &&
+           scope.imageDescriptionResourceGeneration == *binding->ownerResourceGeneration &&
+           command.authorization.runtimeOutputRequest &&
+           scope.request == *command.authorization.runtimeOutputRequest;
+  }
+  return false;
+}
+
 bool VideoOutputShadowObserver::MetadataPhysicalPreparationMatchesActive(
     const OutputImageDescriptionPreparation& requested) const noexcept
 {
