@@ -15410,6 +15410,224 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)->
                       OwnerInstanceIdentity(), settledOwner);
         EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+        // The ordinary dispatch boundary must recognize the promoted metadata owner.
+        // The external platform records any redundant requests.
+        struct OrdinaryDescriptionPlatform final
+          : IOutputImageDescriptionPreparationPlatform
+        {
+          void SetCommitter(
+              std::weak_ptr<IOutputImageDescriptionPreparationCommitter> value) override
+          {
+            committer = std::move(value);
+          }
+          OutputImageDescriptionPreparationSubmissionStatus Submit(
+              const OutputImageDescriptionPreparationCommand& value) override
+          {
+            ++submissions;
+            command = value;
+            submissionResult = OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED;
+            return *submissionResult;
+          }
+          size_t ProcessEvents(size_t) override { return 0; }
+          OutputImageDescriptionPreparationLivenessSnapshot GetLivenessSnapshot(
+              std::chrono::steady_clock::time_point,
+              const OutputImageDescriptionPreparationLivenessThresholds&) const override
+          {
+            return {};
+          }
+
+          OutputImageDescriptionPreparationCommitResult Complete(
+              const OutputImageDescriptionPreparationPublication& publication)
+          {
+            if (!command)
+              return {};
+            const auto callback = committer.lock();
+            if (!callback)
+              return {};
+            return callback->Commit(
+                {OutputImageDescriptionPreparationEventKind::READY, *command,
+                 publication.preparedResourceGeneration,
+                 OutputImageDescriptionPreparationFailureDisposition::CLEANUP_REQUIRED},
+                publication);
+          }
+
+          std::weak_ptr<IOutputImageDescriptionPreparationCommitter> committer;
+          std::optional<OutputImageDescriptionPreparationCommand> command;
+          std::optional<OutputImageDescriptionPreparationSubmissionStatus> submissionResult;
+          size_t submissions{};
+        };
+        struct DescriptionPreparationCommitter final
+          : IOutputImageDescriptionPreparationCommitter
+        {
+          explicit DescriptionPreparationCommitter(CRenderManager& value) : manager(value) {}
+          OutputImageDescriptionPreparationCommitResult Commit(
+              const OutputImageDescriptionPreparationEvent& event,
+              const OutputImageDescriptionPreparationPublication& publication) override
+          {
+            return manager.CommitOutputImageDescriptionPreparation(event, publication);
+          }
+          CRenderManager& manager;
+        };
+        const auto& shadow = transitionService.Observer();
+        const auto beforeDescription = shadow.CurrentCommand();
+        ASSERT_TRUE(beforeDescription);
+        const auto* metadata = shadow.MetadataOwnerBinding();
+        ASSERT_NE(metadata, nullptr);
+        ASSERT_EQ(metadata->ownerInstanceIdentity, settledOwner);
+        const auto promotedMetadata = *metadata;
+        auto ordinaryDescription = std::make_shared<OrdinaryDescriptionPlatform>();
+        auto descriptionCommitter =
+            std::make_shared<DescriptionPreparationCommitter>(renderManager);
+        ordinaryDescription->SetCommitter(descriptionCommitter);
+        renderManager.SetOutputImageDescriptionPreparationPlatform(ordinaryDescription);
+        EXPECT_FALSE(ordinaryDescription->command)
+            << "the promoted runtime already owns the exact description";
+        // The physical A10/MiZAPo sequence requests ordinary metadata after promotion while the
+        // post-render collector is refreshing its producer snapshots. Exercise that production
+        // collection path explicitly: it must not turn the promoted runtime's exact metadata
+        // binding into a redundant platform request.
+        CTestVulkanNativeTransportAccess::CollectOutputPreparationProducerSnapshotsForCurrentFrame(
+            renderManager);
+        EXPECT_FALSE(ordinaryDescription->command)
+            << "post-promotion producer collection must reuse the exact active metadata owner";
+        EXPECT_LE(ordinaryDescription->submissions, 1U);
+        if (ordinaryDescription->command)
+        {
+          EXPECT_EQ(ordinaryDescription->submissionResult,
+                    OutputImageDescriptionPreparationSubmissionStatus::ACCEPTED);
+          const auto existingMetadata =
+              CTestVulkanNativeTransportAccess::StoredOutputImageDescriptionPreparation(
+                  renderManager);
+          ASSERT_TRUE(existingMetadata)
+              << "an accepted post-promotion request must have existing qualified facts for an "
+                 "UNCHANGED completion";
+          auto replacementMetadata = *existingMetadata;
+          ASSERT_LT(replacementMetadata.publicationGeneration,
+                    std::numeric_limits<uint64_t>::max());
+          ASSERT_LT(replacementMetadata.preparedResourceGeneration,
+                    std::numeric_limits<uint64_t>::max());
+          ++replacementMetadata.publicationGeneration;
+          ++replacementMetadata.preparedResourceGeneration;
+          EXPECT_EQ(replacementMetadata.encoding, existingMetadata->encoding);
+          EXPECT_EQ(replacementMetadata.primaries, existingMetadata->primaries);
+          EXPECT_EQ(replacementMetadata.transfer, existingMetadata->transfer);
+          EXPECT_EQ(replacementMetadata.range, existingMetadata->range);
+          EXPECT_EQ(replacementMetadata.staticMetadata, existingMetadata->staticMetadata);
+          const auto completion = ordinaryDescription->Complete(replacementMetadata);
+          EXPECT_EQ(completion.status, OutputImageDescriptionPreparationCommitStatus::UNCHANGED)
+              << "same image-description semantics with a new prepared-resource generation must "
+                 "traverse the production UNCHANGED commit path";
+          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+        }
+        CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+        ASSERT_TRUE(shadow.CurrentCommand())
+            << "ordinary description completion for the promoted contract must preserve "
+               "the exact active shadow authorization";
+        EXPECT_EQ(shadow.CurrentCommand()->authorization.identity,
+                  beforeDescription->authorization.identity);
+        EXPECT_EQ(shadow.CurrentCommand()->authorization.handle,
+                  beforeDescription->authorization.handle);
+        EXPECT_EQ(shadow.CurrentCommand()->authorization.targetUse,
+                  beforeDescription->authorization.targetUse);
+        EXPECT_EQ(shadow.CurrentCommand()->qualificationGeneration,
+                  beforeDescription->qualificationGeneration);
+        EXPECT_FALSE(shadow.Coordinator().GetPending());
+        ASSERT_NE(shadow.MetadataOwnerBinding(), nullptr);
+        EXPECT_EQ(shadow.MetadataOwnerBinding()->requirement.token,
+                  promotedMetadata.requirement.token);
+        EXPECT_EQ(shadow.MetadataOwnerBinding()->ownerInstanceIdentity, settledOwner);
+        EXPECT_TRUE(pqGeometrySuccessor->PqPresentationGraph()->CanPresent());
+        EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsSteadyPqPresentationReady(
+            system, *pqGeometrySuccessor));
+
+        const auto& exactCommand = *shadow.CurrentCommand();
+        const auto description = shadow.Coordinator().GetActive()->contracts.metadata;
+        EXPECT_TRUE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, exactCommand, description));
+        auto changedDescription = description;
+        changedDescription.range = description.range == OutputColorRange::FULL
+                                       ? OutputColorRange::LIMITED
+                                       : OutputColorRange::FULL;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, exactCommand, changedDescription));
+        auto otherTarget = exactCommand;
+        ASSERT_TRUE(otherTarget.authorization.targetUse);
+        ++otherTarget.authorization.targetUse->targetGeneration.value;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, otherTarget, description));
+        auto otherLease = exactCommand;
+        ASSERT_TRUE(otherLease.authorization.targetUse);
+        ++otherLease.authorization.targetUse->targetIdentity.drawable.value;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, otherLease, description));
+        auto otherRendererAuthority = exactCommand;
+        ++otherRendererAuthority.authorization.rendererGeneration;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, otherRendererAuthority, description));
+        auto otherDisplayAuthority = exactCommand;
+        ++otherDisplayAuthority.authorization.displayGeneration;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, otherDisplayAuthority, description));
+        auto otherSettingsAuthority = exactCommand;
+        ++otherSettingsAuthority.authorization.settingsGeneration;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, otherSettingsAuthority, description));
+        auto otherMailboxCommand = exactCommand;
+        ++otherMailboxCommand.mailboxGeneration;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, otherMailboxCommand, description));
+        auto otherQualificationCommand = exactCommand;
+        ++otherQualificationCommand.qualificationGeneration;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, otherQualificationCommand, description));
+        ASSERT_TRUE(exactCommand.candidatePreparationScope);
+        auto otherRuntimeOwnerCommand = exactCommand;
+        ++otherRuntimeOwnerCommand.candidatePreparationScope->runtimeCandidateOwner.value;
+        EXPECT_FALSE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
+            renderManager, otherRuntimeOwnerCommand, description));
+        EXPECT_TRUE(CTestVulkanNativeTransportAccess::RejectsMutatedActiveMetadataBinding(
+            renderManager, exactCommand, description,
+            [](auto& binding) { ++binding.correlation->transitionGeneration; }))
+            << "the active binding must retain the exact promoted transaction correlation";
+        EXPECT_TRUE(CTestVulkanNativeTransportAccess::RejectsMutatedActiveMetadataBinding(
+            renderManager, exactCommand, description,
+            [](auto& binding) { ++binding.currentOwner.value; }))
+            << "the metadata resource token cannot be reused under a different logical owner";
+        EXPECT_TRUE(CTestVulkanNativeTransportAccess::RejectsMutatedActiveMetadataBinding(
+            renderManager, exactCommand, description,
+            [](auto& binding) { ++binding.requirement.token->generation; }))
+            << "the exact coordinator metadata token is part of reuse authority";
+        EXPECT_TRUE(CTestVulkanNativeTransportAccess::RejectsMutatedActiveMetadataBinding(
+            renderManager, exactCommand, description,
+            [](auto& binding) { ++binding.ownerInstanceIdentity->value; }))
+            << "runtime resource owner identity must match the scoped execution owner";
+        EXPECT_TRUE(CTestVulkanNativeTransportAccess::RejectsMutatedActiveMetadataBinding(
+            renderManager, exactCommand, description,
+            [](auto& binding) { ++binding.creationOwnerInstanceIdentity->value; }))
+            << "resource creation owner cannot be inferred from a live pointer or token";
+        EXPECT_TRUE(CTestVulkanNativeTransportAccess::RejectsMutatedActiveMetadataBinding(
+            renderManager, exactCommand, description,
+            [](auto& binding) { ++*binding.ownerResourceGeneration; }))
+            << "the description resource generation is distinct from semantic contract identity";
+
+        const auto recipeAfterPromotion =
+            WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+        ASSERT_TRUE(recipeAfterPromotion.videoOutputPreparationIntent);
+        const bool refreshPending =
+            WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeUpdatePending(system);
+        auto unrelatedCorrelation = *successorCorrelation;
+        ++unrelatedCorrelation.transitionGeneration;
+        EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ApplyVideoOutputTransition(
+            system, unrelatedCorrelation, &postPromotionPolicy.desiredOutput,
+            postPromotionPicture.identity));
+        const auto& unchangedRecipe =
+            WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+        EXPECT_EQ(unchangedRecipe.videoOutputPreparationIntent,
+                  recipeAfterPromotion.videoOutputPreparationIntent);
+        EXPECT_EQ(unchangedRecipe.outputTransitionCorrelation,
+                  recipeAfterPromotion.outputTransitionCorrelation);
+        EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RuntimeRecipeUpdatePending(system),
+                  refreshPending);
         return;
       }
 

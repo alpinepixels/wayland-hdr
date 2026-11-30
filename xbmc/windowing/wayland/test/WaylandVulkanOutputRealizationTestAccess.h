@@ -903,6 +903,14 @@ public:
     system.m_pqSurfaceActivation = {};
   }
 
+  static bool IsSteadyPqPresentationReady(
+      CWinSystemWaylandVulkan& system,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime)
+  {
+    return system.PreparePqSurfaceActivation(runtime, nullptr) ==
+           CWinSystemWaylandVulkan::PqFrameReadiness::STEADY_STATE;
+  }
+
   static uint16_t ObservePqReadinessForTesting(
       CWinSystemWaylandVulkan& system,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,

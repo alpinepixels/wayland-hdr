@@ -395,6 +395,47 @@ private:
 class CTestVulkanNativeTransportAccess final
 {
 public:
+  static std::optional<KODI::VIDEO::OutputImageDescriptionPreparationPublication>
+  StoredOutputImageDescriptionPreparation(CRenderManager& manager)
+  {
+    std::lock_guard presentationLock(manager.m_presentlock);
+    std::lock_guard authorityLock(manager.m_outputPreparationAuthority.m_mutex);
+    const auto& metadata = manager.m_outputPreparationAuthority.m_collector.m_metadata;
+    return metadata ? std::optional{metadata->publication} : std::nullopt;
+  }
+
+  static bool ActiveRuntimeMetadataFor(
+      CRenderManager& manager,
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      const KODI::VIDEO::OutputImageDescriptionContract& description)
+  {
+    std::lock_guard lock(manager.m_outputShadowMutex);
+    return manager.m_outputShadowObserver.HasActiveRuntimeMetadataFor(command, description);
+  }
+
+  template<typename Mutator>
+  static bool RejectsMutatedActiveMetadataBinding(
+      CRenderManager& manager,
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      const KODI::VIDEO::OutputImageDescriptionContract& description,
+      Mutator&& mutate)
+  {
+    std::lock_guard lock(manager.m_outputShadowMutex);
+    auto& observer = manager.m_outputShadowObserver;
+    auto& bindings = observer.m_ownerBindings;
+    const auto* const activeBinding = observer.MetadataOwnerBinding();
+    const auto binding = std::find_if(bindings.begin(), bindings.end(),
+                                      [activeBinding](const auto& candidate)
+                                      { return &candidate == activeBinding; });
+    if (binding == bindings.end())
+      return false;
+    const auto saved = *binding;
+    std::forward<Mutator>(mutate)(*binding);
+    const bool stillReused = observer.HasActiveRuntimeMetadataFor(command, description);
+    *binding = saved;
+    return !stillReused;
+  }
+
   static bool UnInit(CRenderManager& manager)
   {
     return manager.UnInit(CRenderManager::ProducersQuiesced{});
