@@ -272,6 +272,8 @@ public:
     // Exact receipt of this invocation's lifecycle Present call, if reached.
     // A missing receipt is not an asynchronous completion or presentation permit.
     std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
+    // Exact source-bearing output ticket, only on accepted native submission.
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> submittedVideoWorkTicket;
   };
 
   enum class NativeCreateStatus
@@ -504,6 +506,10 @@ public:
   //! Observe accepted commands across the runtime's execution stages, independent of encoding.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency>
   ObservePendingExecutionCompletion() const noexcept;
+  //! Observe an accepted submitted copy that has an independent settlement consumer.
+  //! Acquired/contained/unsubmitted work is not an accepted copy dependency.
+  [[nodiscard]] std::optional<VulkanCompletionToken>
+  ObserveSubmittedNativePresentationCopyCompletion() const noexcept;
   //! Settle only an accepted native presentation copy after exact GPU completion.
   //! Does not acquire an image, issue a present, or prove compositor release/presentation.
   //! True means the existing transaction was serviced, not that every dependency is settled.
@@ -527,6 +533,12 @@ public:
   [[nodiscard]] VulkanOwnerFrameProgress ProgressCompletedFrameForOwner(
       const VulkanCompletionToken& completion,
       std::optional<::VideoPictureIdentity> requiredSource = std::nullopt) noexcept;
+  //! Admit fresh exact ordinary VIDEO_GUI work without broad runtime progression or WSI issue.
+  //! The caller must first validate the current RenderManager ticket and physical target.
+  [[nodiscard]] bool ProgressOwnerVideoComposition(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
+  //! Read-only exact baseline for ordinary owner wait admission, not native issue authority.
+  [[nodiscard]] bool HasCurrentOwnerVideoComposition() const noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
   [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept
@@ -1075,6 +1087,9 @@ public:
   [[nodiscard]] bool HasCompletedVideoPqOutputForPresentation() const noexcept;
   [[nodiscard]] bool HasCompletedSdrOutputForPresentation() const noexcept;
   [[nodiscard]] bool HasCompletedVideoSdrOutputForPresentation() const noexcept;
+  //! Ordinary completed SDR publication; observation grants neither a read lease nor issue authority.
+  [[nodiscard]] std::optional<VulkanHeldVideoOutputIdentity> ObserveOwnerSdrVideoOutput(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   [[nodiscard]] const VulkanCompletedSdrOutput* CompletedVideoSdrOutputForPresentation() const noexcept;
   //! The candidate's exact first realized SDR output. The read lease pins the original
   //! publication so activation sealing cannot drift to a later completed output.
@@ -1145,6 +1160,10 @@ public:
   //! Does not admit work or touch WSI; PresentRender retains callback and native-issue authority.
   [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
   ReconcilePendingGuiOnlySdrForPresentRender(uint64_t diagnosticOpportunityIdentity) noexcept;
+  //! Settle an already-submitted ordinary GUI-only PQ transaction, without advancing producers,
+  //! admitting a replacement composition or invoking native presentation.
+  [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
+  ReconcilePendingGuiOnlyPqForPresentRender(uint64_t diagnosticOpportunityIdentity) noexcept;
   //! Candidate-only completion observation/finalization. The caller must supply the exact
   //! currently claimed FPA binding; these methods never create that authority.
   [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
@@ -1278,6 +1297,8 @@ private:
     CANDIDATE_EXECUTION,
     PRESENTATION_OWNER,
   };
+  [[nodiscard]] VulkanRuntimeFrameInput MakeRuntimeFrameInput() const;
+
   struct VideoGuiCompositionDiagnosticState
   {
     uint8_t phase{0xff};

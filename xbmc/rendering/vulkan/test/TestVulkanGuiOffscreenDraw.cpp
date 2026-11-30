@@ -1998,6 +1998,80 @@ TEST_F(VulkanGuiOffscreenDrawTest,
   EXPECT_TRUE(pooledBridge.HasDefinedContent());
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, OwnerGuiRecordingAndExactCompletionPreservePredecessor)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto first = consumer->TakeCompletedTarget();
+  ASSERT_TRUE(first && first->target);
+  auto second = MakeTarget(Identity(), VulkanGuiWorkingTargetContract::FORMAT);
+  ASSERT_TRUE(second);
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::move(first->target));
+  targets.emplace_back(std::move(second));
+  VulkanGuiTargetPool targetPool(std::move(targets), *completion, Identity(), {64, 32}, 93);
+  VulkanGuiFrameBridge pooledBridge(*consumer, targetPool);
+
+  VulkanRuntimeBundle bundle;
+  VulkanRuntimeCapabilities capabilities;
+  capabilities.vendor = "test-vendor";
+  capabilities.renderer = "test-renderer";
+  capabilities.version = "1.3-test";
+  capabilities.versionMajor = 1;
+  capabilities.versionMinor = 3;
+  capabilities.maxTextureSize = 8192;
+  ASSERT_TRUE(bundle.MarkReady(capabilities));
+  CRenderSystemVulkan renderSystem;
+  ASSERT_TRUE(renderSystem.AttachRuntimeBundle(bundle));
+  ASSERT_TRUE(renderSystem.InitRenderSystem());
+  ASSERT_TRUE(renderSystem.AttachGuiFrameBridge(pooledBridge));
+
+  EXPECT_FALSE(renderSystem.BeginOwnerGuiRecording());
+  EXPECT_FALSE(renderSystem.IsFrameOpen());
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(pooledBridge.MaterializeInitialContent(), VulkanGuiFrameStatus::SUCCESS);
+  const auto initialToken = consumer->Transaction().completionToken;
+  ASSERT_TRUE(initialToken.IsValid());
+  auto stale = initialToken;
+  ++stale.timelineValue;
+  EXPECT_FALSE(pooledBridge.ReconcileCompletedFrame(stale));
+  EXPECT_FALSE(pooledBridge.ReconcileCompletedFrame(initialToken));
+  EXPECT_FALSE(pooledBridge.HasDefinedContent());
+  state->command.counter = UINT64_MAX;
+  ASSERT_TRUE(pooledBridge.ReconcileCompletedFrame(initialToken));
+  const auto predecessor = pooledBridge.ObserveCurrentContent();
+  ASSERT_TRUE(predecessor);
+  EXPECT_FALSE(pooledBridge.ReconcileCompletedFrame(initialToken));
+
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_TRUE(renderSystem.BeginOwnerGuiRecording());
+  EXPECT_FALSE(renderSystem.BeginOwnerGuiRecording());
+  ASSERT_EQ(renderSystem.BeginGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.ClearBuffers(0xff112233));
+  ASSERT_EQ(renderSystem.EndGuiFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_TRUE(renderSystem.EndRender());
+  const auto successorToken = consumer->Transaction().completionToken;
+  ASSERT_TRUE(successorToken.IsValid());
+  ASSERT_NE(successorToken, initialToken);
+  EXPECT_EQ(pooledBridge.ObserveCurrentContent(), predecessor);
+  EXPECT_FALSE(pooledBridge.ReconcileCompletedFrame(initialToken));
+  EXPECT_FALSE(pooledBridge.ReconcileCompletedFrame(successorToken));
+  EXPECT_EQ(pooledBridge.ObserveCurrentContent(), predecessor);
+  state->command.counter = UINT64_MAX;
+  ASSERT_TRUE(pooledBridge.ReconcileCompletedFrame(successorToken));
+  const auto successor = pooledBridge.ObserveCurrentContent();
+  ASSERT_TRUE(successor);
+  EXPECT_NE(successor, predecessor);
+  EXPECT_FALSE(pooledBridge.ReconcileCompletedFrame(successorToken));
+  auto lease = pooledBridge.AcquireCurrentLease();
+  ASSERT_TRUE(lease);
+  EXPECT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+  renderSystem.DetachGuiFrameBridge();
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest,
        InitialClearMaterializationIsReplacedByNextRealGuiPoolFrame)
 {

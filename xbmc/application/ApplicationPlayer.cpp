@@ -9,6 +9,7 @@
 #include "ApplicationPlayer.h"
 
 #include "ServiceBroker.h"
+#include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/DataCacheCore.h"
 #include "cores/IPlayer.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
@@ -1976,6 +1977,58 @@ void CApplicationPlayer::FrameMove()
       // CApplicationMessenger would be overhead because we are already in gui thread
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_STATE_CHANGED);
   }
+}
+
+bool CApplicationPlayer::UsesNativeOwnerMediaExecution() const
+{
+  const auto player = GetInternal();
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  return KODI::APPLICATION::ShouldUseNativeOwnerMediaExecution(
+      winSystem && winSystem->UsesNativeOwnerMediaExecution(),
+      static_cast<bool>(std::dynamic_pointer_cast<const CVideoPlayer>(player)));
+}
+
+bool CApplicationPlayer::ProgressOwnerReadyVideoSelection()
+{
+  const auto player = GetInternal();
+  if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player))
+    return video->ProgressOwnerReadyVideoSelection();
+  return false;
+}
+
+void CApplicationPlayer::ProgressOwnerVideoAdmission()
+{
+  const auto player = GetInternal();
+  if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player))
+    video->ProgressOwnerVideoAdmission();
+}
+
+void CApplicationPlayer::ProgressOwnerVideoConfiguration()
+{
+  const auto player = GetInternal();
+  if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player))
+    video->ProgressOwnerVideoConfiguration();
+}
+
+void CApplicationPlayer::ProgressOwnerMediaMaintenance()
+{
+  const auto player = GetInternal();
+  if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player))
+    video->ProgressOwnerMediaMaintenance();
+}
+
+void CApplicationPlayer::ProgressOwnerProcessingReexecution()
+{
+  const auto player = GetInternal();
+  if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player))
+    video->ProgressOwnerProcessingReexecution();
+}
+
+void CApplicationPlayer::ProgressOwnerRendererRetirement()
+{
+  const auto player = GetInternal();
+  if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player))
+    video->ProgressOwnerRendererRetirement();
 }
 
 KODI::WINDOWING::PlaybackDisplayShutdownAssessment

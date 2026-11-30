@@ -424,6 +424,9 @@ private:
   float m_timestampPeriod{};
   bool m_gpuTimestampCapture{};
   std::vector<Slot> m_slots;
+  // Capacity is reserved with the pool. Only successfully accepted submissions
+  // enter this list; slot reclamation removes the exact entry before reuse.
+  std::vector<std::size_t> m_pendingCompletionSlots;
   bool m_abandonedForDeviceTeardown{};
   bool m_lastSubmitAttempted{};
   VkResult m_lastSubmitResult{VK_SUCCESS};

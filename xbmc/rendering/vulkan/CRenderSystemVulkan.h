@@ -52,6 +52,8 @@ public:
   bool DestroyRenderSystem() override;
   bool ResetRenderSystem(int width, int height) override;
   bool BeginRender() override;
+  //! Open a settled offscreen GUI recording scope without progressing native presentation.
+  [[nodiscard]] bool BeginOwnerGuiRecording();
   bool EndRender() override;
   [[nodiscard]] VulkanGuiFrameStatus BeginGuiFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus EndGuiFrame() noexcept;
@@ -108,6 +110,7 @@ public:
   [[nodiscard]] bool IsFrameOpen() const noexcept { return m_state.frameOpen; }
 
 private:
+  [[nodiscard]] bool BeginRenderScope();
   [[nodiscard]] bool CanReuseCurrentGuiPublicationForMode(
       bool videoExpected) const noexcept;
   [[nodiscard]] bool FlushPendingGuiClear() noexcept;

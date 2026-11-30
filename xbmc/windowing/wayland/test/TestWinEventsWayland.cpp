@@ -936,7 +936,9 @@ TEST(TestWaylandFrameCallback, NativeFeedbackInboxWakesBeforeAndAfterWaitSnapsho
       const auto feedbackReason = CApplicationWakeSignal::ReasonBit(
           ApplicationWakeReason::PRESENTATION_FEEDBACK);
       if (!feedbackFirst)
+      {
         EXPECT_FALSE(work.WaitForChangeFor(before, std::chrono::milliseconds{0}));
+      }
       WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(system, feedback);
       EXPECT_EQ(work.Snapshot(), before + 1);
       EXPECT_TRUE(work.WaitForChangeFor(before, std::chrono::milliseconds{0}));
@@ -1012,8 +1014,14 @@ TEST(TestWaylandFrameCallback, IndependentPresentationReleasePreservesCallbackWi
         });
     ASSERT_EQ(system.PrepareRenderFrame(), expected);
     const auto before = gateCalls;
+    bool submittedStepAdvanced = true;
+    EXPECT_FALSE(system.ProgressOwnerPresentationRelease(&submittedStepAdvanced));
+    EXPECT_FALSE(submittedStepAdvanced);
+    submittedStepAdvanced = true;
+    EXPECT_FALSE(system.ProgressOwnerAcceptedVideoAcquire(&submittedStepAdvanced));
+    EXPECT_FALSE(submittedStepAdvanced);
     EXPECT_FALSE(system.ProgressOwnerPresentationRelease());
-    EXPECT_FALSE(system.ProgressOwnerPresentationRelease());
+    EXPECT_EQ(system.ObserveOwnerVideoCallbackWait(), 0U);
     EXPECT_EQ(gateCalls, before);
     bool ready = !expected;
     uint64_t generation = 999;

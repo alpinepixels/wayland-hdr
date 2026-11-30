@@ -2749,6 +2749,20 @@ TEST(TestVideoOutputShadow, SameContractVideoGuiGeometryCandidateRequiresCorrela
             std::optional<PresentationTargetUseCorrelation>{activeTargetUse});
 
   auto candidate = SdrVideoGuiCandidateCommand();
+  const auto frameScope = *candidate.candidatePreparationScope;
+  candidate.candidateFrameAuthorization = CandidateFrameExecutionAuthorization{
+      frameScope,
+      {frameScope.runtimeCandidateOwner, frameScope.runtimeGeneration, frameScope.outputPolicy,
+       frameScope.outputEnvironment, frameScope.executionContextGeneration,
+       frameScope.presentationGeneration, frameScope.presentationIdentity,
+       frameScope.imageDescriptionResourceGeneration},
+      candidate.authorization.identity, candidate.authorization.handle, 1,
+      frameScope.rendererGeneration, 1, std::nullopt};
+  ASSERT_TRUE(candidate.candidateFrameAuthorization->IsValid());
+  // The accepted first frame must remain protected when the collector's preparation
+  // frontier is newer than the immutable frame authorization.
+  ++candidate.candidatePreparationScope->sourceIdentity.sequence;
+  ++candidate.candidatePreparationScope->intentGeneration;
   CurrentOutputAuthorizationMailbox mailbox;
   ASSERT_EQ(mailbox.Publish(candidate), CurrentOutputMailboxResult::PUBLISHED);
   const auto event = mailbox.Take();

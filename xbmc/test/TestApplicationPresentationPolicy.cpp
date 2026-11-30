@@ -41,6 +41,25 @@ KODI::VIDEO::CurrentOutputAuthorizationCommand SystemNeutralCommand(uint64_t mai
 }
 } // namespace
 
+TEST(TestApplicationPresentationPolicy, NativeOwnerMediaLoopIsReservedForCompatibilityScopes)
+{
+  EXPECT_FALSE(KODI::APPLICATION::ShouldDriveOwnerMediaLoop(true, true));
+
+  // OpenGL/other compatibility backends and nested or closed-port callers retain
+  // their original registered media-loop servicing contract.
+  EXPECT_TRUE(KODI::APPLICATION::ShouldDriveOwnerMediaLoop(false, true));
+  EXPECT_TRUE(KODI::APPLICATION::ShouldDriveOwnerMediaLoop(true, false));
+  EXPECT_TRUE(KODI::APPLICATION::ShouldDriveOwnerMediaLoop(false, false));
+}
+
+TEST(TestApplicationPresentationPolicy, NativeOwnerMediaExecutionRequiresActiveVideoPlayer)
+{
+  EXPECT_TRUE(KODI::APPLICATION::ShouldUseNativeOwnerMediaExecution(true, true));
+  EXPECT_FALSE(KODI::APPLICATION::ShouldUseNativeOwnerMediaExecution(false, true));
+  EXPECT_FALSE(KODI::APPLICATION::ShouldUseNativeOwnerMediaExecution(true, false));
+  EXPECT_FALSE(KODI::APPLICATION::ShouldUseNativeOwnerMediaExecution(false, false));
+}
+
 TEST(TestApplicationPresentationPolicy, ResolvesGuiAndContentPreferences)
 {
   struct Case
@@ -424,110 +443,29 @@ TEST(TestApplicationPresentationPolicy, NonRenderingOwnerRetainsCadenceButHonour
 }
 
 
-TEST(TestApplicationPresentationPolicy, DueOwnerSelectionDoesNotConsumeCompetingObligations)
+TEST(TestApplicationPresentationPolicy, CurrentOwnerPresentationObligations)
 {
   using namespace std::chrono_literals;
   using namespace KODI::APPLICATION;
   const auto now = std::chrono::steady_clock::time_point{} + 100ms;
-  OwnerPresentationReadiness ready;
-  ready.steadyStateIdle = true;
-  ready.earlyVideoSelection = true;
-  const auto pass = DescribeOwnerRenderPass(ready, true);
-  const auto app = now + 5ms;
-  const auto gui = now + 10ms;
-  OwnerPresentationDeadlines deadlines{now, std::nullopt};
-  const auto CanDispatchOwnerVideoSelection = [](const OwnerRenderPassOpportunity& pass,
-      const OwnerPresentationDeadlines& deadlines,
-      std::optional<std::chrono::steady_clock::time_point> app,
-      std::optional<std::chrono::steady_clock::time_point> gui,
-      std::chrono::steady_clock::time_point now, uint64_t observed, uint64_t current, bool closed)
+  const auto choose = [&](OwnerPresentationDeadlines d, bool ready = false,
+                          bool unchanged = true)
   {
-    return SelectDueOwnerNativeWork(pass, deadlines, app, gui, now, observed, current, closed) ==
-           OwnerNativeWork::VIDEO_SELECTION;
+    return SelectCurrentOwnerPresentationWork(d, now + 5ms, now, ready, unchanged);
   };
-  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
-  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now + 1ms, 7, 7, false));
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now - 1ms, 7, 7, false));
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 8, false));
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, true));
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, now, now, 7, 7, false));
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, std::nullopt, now, 7, 7, false));
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, now, gui, now, 7, 7, false));
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection({}, deadlines, app, gui, now, 7, 7, false));
-  deadlines.presentationRelease = now;
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
-  deadlines.presentationRelease = now + 1ms;
-  EXPECT_TRUE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
-  deadlines.videoSelection.reset();
-  EXPECT_FALSE(CanDispatchOwnerVideoSelection(pass, deadlines, app, gui, now, 7, 7, false));
-}
-
-TEST(TestApplicationPresentationPolicy, DueOwnerReleaseDoesNotConsumeCompetingObligations)
-{
-  using namespace std::chrono_literals;
-  using namespace KODI::APPLICATION;
-  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
-  OwnerPresentationReadiness ready;
-  ready.steadyStateIdle = true;
-  ready.releaseHeld = true;
-  const auto app = now + 5ms;
-  const auto gui = now + 10ms;
-  OwnerPresentationDeadlines deadlines{std::nullopt, now};
-  const auto eligible = [&](const OwnerRenderPassOpportunity& pass,
-                            const OwnerPresentationDeadlines& observations,
-                            std::optional<std::chrono::steady_clock::time_point> appDeadline,
-                            std::optional<std::chrono::steady_clock::time_point> guiDeadline,
-                            std::chrono::steady_clock::time_point sample,
-                            uint64_t generation = 7, bool closed = false)
-  {
-    return SelectDueOwnerNativeWork(pass, observations, appDeadline, guiDeadline,
-                                    sample, 7, generation, closed) ==
-           OwnerNativeWork::PRESENTATION_RELEASE;
-  };
-  const auto pass = DescribeOwnerRenderPass(ready);
-  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now));
-  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now + 1ms));
-  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now - 1ms));
-  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now, 8));
-  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now, 7, true));
-  EXPECT_FALSE(eligible(pass, deadlines, now, gui, now));
-  EXPECT_FALSE(eligible(pass, deadlines, app, now, now));
-  EXPECT_FALSE(eligible(pass, deadlines, app, std::nullopt, now));
-  EXPECT_FALSE(eligible({}, deadlines, app, gui, now));
-  deadlines.videoSelection = now;
-  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now));
-  deadlines.videoSelection = now + 1ms;
-  EXPECT_TRUE(eligible(pass, deadlines, app, gui, now));
-  ready.sdrExecutionOutstanding = true;
-  EXPECT_FALSE(eligible(DescribeOwnerRenderPass(ready), deadlines, app, gui, now));
-  ready.sdrExecutionOutstanding = false;
-  EXPECT_FALSE(eligible(DescribeOwnerRenderPass(ready, false, OwnerRenderBoundary::CALLBACK_GATE),
-                        deadlines, app, gui, now));
-  deadlines.presentationRelease.reset();
-  EXPECT_FALSE(eligible(pass, deadlines, app, gui, now));
-}
-
-TEST(TestApplicationPresentationPolicy, NativeDeadlineDispatchPreservesConcurrentObligations)
-{
-  using namespace std::chrono_literals;
-  using namespace KODI::APPLICATION;
-  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
-  OwnerPresentationReadiness ready;
-  ready.steadyStateIdle = true;
-  ready.releaseHeld = true;
-  ready.earlyVideoSelection = true;
-  const auto release = DescribeOwnerRenderPass(ready, true);
-  const auto choose = [&](const OwnerRenderPassOpportunity& pass, OwnerPresentationDeadlines d)
-  {
-    return SelectDueOwnerNativeWork(pass, d, now + 5ms, now + 10ms, now, 7, 7, false);
-  };
-  EXPECT_EQ(choose(release, {now, now}), OwnerNativeWork::NONE);
-  EXPECT_EQ(choose(release, {now + 1ms, now}), OwnerNativeWork::PRESENTATION_RELEASE);
-  ready.releaseHeld = false;
-  const auto select = DescribeOwnerRenderPass(ready, true);
-  EXPECT_EQ(choose(select, {now, now}), OwnerNativeWork::NONE);
-  EXPECT_EQ(choose(select, {now, now + 1ms}), OwnerNativeWork::VIDEO_SELECTION);
-  EXPECT_EQ(choose(select, {now + 1ms, now + 1ms}), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose({now, std::nullopt}), OwnerNativeWork::VIDEO_SELECTION);
+  EXPECT_EQ(choose({now, std::nullopt}, true, false), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose({now + 1ms, std::nullopt}), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose({now, now}), OwnerNativeWork::PRESENTATION_RELEASE);
+  EXPECT_EQ(choose({now, now + 1ms}, true), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose({std::nullopt, now}, true, false), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose({std::nullopt, now}), OwnerNativeWork::PRESENTATION_RELEASE);
+  EXPECT_EQ(choose({}), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose({}, true), OwnerNativeWork::PRESENTATION_RELEASE);
+  EXPECT_EQ(choose({}, true, false), OwnerNativeWork::NONE);
+  EXPECT_EQ(choose({now + 1ms, std::nullopt}, true, false), OwnerNativeWork::NONE);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork({now, now}, now, now, true, true),
+            OwnerNativeWork::NONE);
   // Reobserved deadlines can shorten but cannot replenish the previous budget.
   EXPECT_EQ(BoundOwnerWaitDeadline(now + 4ms, now + 1ms, now + 8ms), now + 1ms);
   EXPECT_EQ(BoundOwnerWaitDeadline(now + 1ms, now + 7ms, std::nullopt), now + 1ms);

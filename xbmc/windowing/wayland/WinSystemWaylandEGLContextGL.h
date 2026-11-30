@@ -157,6 +157,7 @@ private:
 class CWinSystemWaylandEGLContextGL : public CWinSystemWaylandEGLContext, public CRenderSystemGL
 {
 public:
+  using CWinSystemWaylandEGLContext::Register;
   static void Register();
   static std::unique_ptr<CWinSystemBase> CreateWinSystem();
   bool InitRenderSystem() override;

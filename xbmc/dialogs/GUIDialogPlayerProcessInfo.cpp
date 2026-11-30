@@ -101,29 +101,6 @@ bool CaptureAuthorityMatches(const KODI::VIDEO::VideoPresentationInfo& presentat
            current.presentationTargetGeneration == authority.presentationTargetGeneration));
 }
 
-// Localisation IDs describe only the exact evidence in FelCaptureSnapshot.
-int FelVerificationStatusId(const KODI::VIDEO::FelCaptureSnapshot* capture)
-{
-  if (!capture || capture->outcome == KODI::VIDEO::FelCaptureOutcome::PENDING)
-    return 39283; // Pending
-  if (capture->outcome == KODI::VIDEO::FelCaptureOutcome::INVALIDATED)
-    return 39284; // Capture invalidated
-  const bool exactFelInputsBound =
-      capture->libplaceboInputStatus == "BOUND_TO_EXACT_PRODUCTION_FRAME";
-  const bool exactProductionSubmission =
-      capture->productionTargetStatus == "EXACT_PRODUCTION_TARGET_CONTENT_SUBMISSION_ACCEPTED";
-  if (capture->presentationStatus == "CONFIRMED_EXACT_PRESENTED_FEEDBACK")
-    return exactFelInputsBound && exactProductionSubmission
-               ? 39293 // Exact FEL path reached the presented frame; pixels unverified
-               : 39285; // P7 frame presented; FEL path unverified
-  if (capture->presentationStatus == "DISCARDED_EXACT_FEEDBACK")
-    return 39286; // P7 frame discarded; FEL path unverified
-  if (exactFelInputsBound)
-    return exactProductionSubmission ? 39287 // Submitted, presentation unverified
-                                     : 39288; // Inputs bound, presentation unverified
-  return 39289; // Partial, presentation unverified
-}
-
 std::uint64_t AddFingerprint(std::uint64_t result, std::uint64_t value)
 {
   for (unsigned int i = 0; i < sizeof(value); ++i)
@@ -203,37 +180,12 @@ void AddFelRow(std::vector<PlayerInfoVideoSectionModel>& sections,
   found->rows.push_back({field, PlayerInfoVideoValueState::VALUE, std::move(value)});
 }
 
-std::string CaptureContributorValue(const KODI::VIDEO::FelCaptureContributor& contributor,
-                                    const std::string& status)
-{
-  std::string value = status;
-  value += " • source=" + std::to_string(contributor.identity.packetSequence) + ":" +
-           std::to_string(contributor.identity.timelineGeneration) +
-           " decoderEpoch=" + std::to_string(contributor.decoderEpoch);
-  value += " • " + contributor.pixelFormat + " " + std::to_string(contributor.width) + "x" +
-           std::to_string(contributor.height) + " " + std::to_string(contributor.sampleDepth) +
-           "-bit planes=" + std::to_string(contributor.planeCount) + " • codec/backend=" +
-           (contributor.codec.empty() ? "UNVERIFIED" : contributor.codec);
-  value += " • " + contributor.measurementStatus;
-  if (!contributor.pixelSha256.empty())
-    value += " • SHA-256 " + contributor.pixelSha256;
-  return value;
-}
-
 void AppendFelCaptureRows(PlayerInfoVideoViewModel& view,
                           const KODI::VIDEO::FelCaptureSnapshot* capture)
 {
-  using KODI::VIDEO::FelCaptureOutcome;
   if (!capture)
   {
     return;
-  }
-
-  const std::string source = capture->sourceStatus == "UNVERIFIED"
-                                 ? "UNVERIFIED • " + capture->terminalReason
-                                 : capture->sourceStatus;
-  if (capture->outcome == FelCaptureOutcome::INVALIDATED)
-  {
   }
 
   // Human-readable FEL capture facts. A capture is a historical exact-frame

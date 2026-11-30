@@ -1117,3 +1117,35 @@ TEST_F(VulkanCommandPoolTest, RuntimeCompletionObservationRejectsUnacceptedSubmi
             VulkanCommandShutdownResolveStatus::RESOLVED);
   EXPECT_TRUE(pool->IsQuiescent());
 }
+
+TEST_F(VulkanCommandPoolTest, RuntimeCompletionObservationSurvivesMoveAndExactSlotReuse)
+{
+  auto pool = Make(2);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin origin{21, 7, Identity(), true};
+  VulkanCommandRecording first, second;
+  VulkanCompletionToken firstToken, secondToken;
+  ASSERT_EQ(pool->Begin(first, Identity(), origin), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(first, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(first, Identity(), *completion, firstToken),
+            VulkanCommandSubmitStatus::SUCCESS);
+  VulkanCommandPool moved(std::move(*pool));
+  ASSERT_TRUE(moved.ObservePendingRuntimeCompletion(origin));
+  EXPECT_EQ(moved.ObservePendingRuntimeCompletion(origin)->Token(), firstToken);
+  completionState.counter = firstToken.timelineValue;
+  ASSERT_EQ(moved.Poll(first, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(moved.ObservePendingRuntimeCompletion(origin));
+  ASSERT_EQ(moved.Begin(second, Identity(), origin), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(second.slot, first.slot);
+  ASSERT_NE(second.instance, first.instance);
+  ASSERT_EQ(moved.End(second, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(moved.Submit(second, Identity(), *completion, VulkanCommandSubmitSynchronization{},
+                         secondToken), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_TRUE(moved.ObservePendingRuntimeCompletion(origin));
+  EXPECT_EQ(moved.ObservePendingRuntimeCompletion(origin)->Token(), secondToken);
+  EXPECT_EQ(moved.Poll(first, Identity()), VulkanCommandPollStatus::INVALID_COMMAND);
+  completionState.counter = secondToken.timelineValue;
+  EXPECT_EQ(moved.Poll(second, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(moved.ObservePendingRuntimeCompletion(origin));
+  EXPECT_TRUE(moved.IsQuiescent());
+}

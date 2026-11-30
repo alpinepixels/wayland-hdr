@@ -328,9 +328,8 @@ public:
   float GetAspectRatio() const;
   unsigned int GetOrientation() const;
   void FrameMove();
-  // Called by the platform application owner after its event dispatch unwinds. This services
-  // retained output-shadow mailbox work without requiring a configured video renderer or frame.
-  void ServiceOutputShadowMailbox();
+  // Fast no-op unless a publication or deferred diagnostic has made the mailbox actionable.
+  bool ServiceOutputShadowMailbox();
   // Read-only Phase-9 observation API. It never polls a backend, changes
   // authority, or completes a retiring frame.
   [[nodiscard]] RetirementLivenessSnapshot GetRetirementLivenessSnapshot(
@@ -397,19 +396,51 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
-  // Owner-local scheduling witness from an accepted EARLY decision. Initial
-  // delivery is single-use; a delivered witness can be revalidated without
-  // advancing selection or granting resource authority.
+  // Owner-local scheduling witness from an accepted EARLY decision. The native
+  // owner observes and commits the exact witness only after runtime qualification;
+  // ordinary media servicing preserves a committed witness until it is due or stale.
   using EarlyVideoSelectionWindow = KODI::VIDEO::EarlyVideoSelectionWindow;
   [[nodiscard]] std::optional<EarlyVideoSelectionWindow> ConsumeEarlyVideoSelectionWindow(
       const VideoPictureIdentity& presentedSource);
+  [[nodiscard]] std::optional<EarlyVideoSelectionWindow> ObserveEarlyVideoSelectionWindow(
+      const VideoPictureIdentity& presentedSource) const;
+  [[nodiscard]] bool CommitOwnerVideoSelectionWindow(const EarlyVideoSelectionWindow& observed);
+  void CancelOwnerVideoSelectionWindow(const EarlyVideoSelectionWindow& observed) noexcept;
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrent(
       const EarlyVideoSelectionWindow& observed) const;
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
-  GetCurrentEarlyVideoSelectionDeadline(const KODI::VIDEO::VideoSelectionDeadline& observed) const;
+  GetCurrentEarlyVideoSelectionDeadline(const KODI::VIDEO::VideoSelectionDeadline& observed);
   // Selection only, on the registered application owner. A successful call
   // means the scheduler evaluated the exact due frontier, not that it selected.
   [[nodiscard]] bool ProgressOwnerVideoSelection(const KODI::VIDEO::VideoSelectionDeadline& observed);
+  //! Evaluate a fresh ready queue frontier without entering FrameMove.
+  bool ProgressOwnerReadyVideoSelection();
+  //! Reconcile only exact renderer-retirement obligations on the application owner.
+  void ProgressOwnerRendererRetirement();
+  //! Restore video GUI admission on an explicit queue-replenishment notification.
+  void ProgressOwnerVideoAdmission();
+  //! Progress a decoder-published renderer configuration on the application owner.
+  void ProgressOwnerVideoConfiguration();
+  //! Service explicit resolution, capture, subtitle and processing maintenance notifications.
+  void ProgressOwnerMediaMaintenance();
+  //! Reconcile processing-only reexecution after a settings or GPU-completion notification.
+  void ProgressOwnerProcessingReexecution();
+  //! Consume a scheduler-selected PRESENT_FLIP without entering compatibility FrameMove.
+  bool ProgressOwnerPresentationFlip();
+  //! Consume the single-step CURRENT frame after exact native output submission.
+  //! The caller must supply the ticket carried by the accepted output, not a fresh observation.
+  bool ProgressOwnerSubmittedVideoStep(const KODI::VIDEO::VideoPresentationWorkTicket& ticket);
+  enum class OwnerSubmittedVideoStep
+  {
+    UNQUALIFIED,
+    PRODUCER_IDLE,
+    SELECTION_READY,
+  };
+  //! Observe the current single-step scheduler after exact native submission.
+  //! A ready queue still requires an exact selection deadline; only an empty idle queue
+  //! can wait on the producer alone.
+  [[nodiscard]] OwnerSubmittedVideoStep ObserveOwnerSubmittedVideoStep(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>
@@ -880,6 +911,7 @@ protected:
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrentLocked(
       const EarlyVideoSelectionWindow& observed) const;
   void ServiceFrameMoveSelectionLocked();
+  void InvalidateEarlyVideoSelectionForFrameMove();
   void PrepareNextRender();
   std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> BuildPresentationSchedulerSnapshot(
       const DVDClockTimingSnapshot& clock,
@@ -909,6 +941,10 @@ protected:
   bool IsGuiLayer();
 
   bool Configure();
+  //! Prepare overlay pixels for the exact current presentation outside legacy FrameMove.
+  bool PrepareSubtitleContent(bool allowIndependentGui);
+  //! Update ProcessInfo's GUI-render observation after owner-side content changes.
+  void UpdateOwnerGuiRenderState();
   CBaseRenderer* CreateRenderer(CVideoBuffer* buffer,
                                 std::string* selectedRendererId = nullptr);
   bool DeleteRenderer();
@@ -919,6 +955,7 @@ protected:
   }
   void PollRetiringRendererResourcesOnce(
       CBaseRenderer* renderer, const char* terminalizationSource);
+  void NotifyOwnerRendererRetirement() noexcept;
   bool ReconcileRendererForReplacement(const RendererFlushResult& result);
   bool ReconcileRendererShutdown(
       size_t maxAttempts,
@@ -1056,6 +1093,7 @@ protected:
       const KODI::VIDEO::VideoColorPolicyResult* successorColorPolicy = nullptr);
   // Owner-thread (FrameMove) progression of a paused processing-preference repaint.
   void ProgressProcessingReexecution();
+  void NotifyOwnerMediaMaintenance();
   // A processing-preference change was published; FrameMove decides whether it repaints.
   std::atomic_bool m_processingReexecutionRequested{false};
   [[nodiscard]] bool PromoteSuccessorVideoPresentationWorkTicket(
@@ -1604,9 +1642,10 @@ protected:
   double m_lastNextFramePts{DVD_NOPTS_VALUE};
   CadenceHoldDiagnostic m_cadenceHoldDiagnostic;
   EPRESENTSTEP m_presentstep = PRESENT_IDLE; // m_presentlock
-  // Owner-local. A new frame move invalidates a delivered scheduling witness
-  // even if no subsequent EARLY decision is produced.
+  // Owner-local selection witness. Once the native owner commits the exact
+  // observation, ordinary media servicing must not invalidate or resample it.
   uint64_t m_earlyVideoSelectionGeneration{};
+  uint64_t m_ownerVideoSelectionGeneration{};
   std::optional<EarlyVideoSelectionWindow> m_earlyVideoSelection;
   uint64_t m_frameMoveCount{0};
   uint64_t m_prepareNextRenderCount{0};
@@ -1615,6 +1654,10 @@ protected:
   uint64_t m_renderCount{0};
   uint64_t m_retirementReaperHeartbeatSequence{0};
   std::chrono::steady_clock::time_point m_lastRetirementReaperHeartbeat{};
+  // Exact generation-qualified retirement obligations; protected by m_presentlock.
+  std::vector<RenderFrameHandle> m_ownerRetirementHandles;
+  std::atomic<bool> m_ownerRetirementPending{false};
+  std::atomic<bool> m_ownerConfigurationWaitingForRetirement{false};
   uint64_t m_retirementCompletionSequence{0};
   std::chrono::steady_clock::time_point m_lastExactRetirementCompletion{};
   RendererReleaseStatus m_lastExactRetirementCompletionStatus{RendererReleaseStatus::PENDING};
@@ -1804,6 +1847,7 @@ protected:
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
   void DrainOutputShadowMailbox(const std::function<void()>& afterPreparation = {},
                                 const std::function<void()>& beforeDiagnostic = {});
+  void NotifyOwnerOutputShadowMailbox();
   std::string GetRenderBufferState() const;
   void ObserveVideoRuntimeQualification(
       const KODI::VIDEO::VideoPresentationInfo& presentation,
@@ -1815,7 +1859,7 @@ protected:
   std::map<unsigned int, CRenderCapture*> m_captures;
   static unsigned int m_nextCaptureId;
   unsigned int m_captureWaitCounter{0};
-  bool m_hasCaptures{false};
+  std::atomic_bool m_hasCaptures{false};
   XbmcThreads::ConditionVariable m_presentevent;
   std::atomic_uint64_t m_nextFlushRequestId{1};
   CEvent m_initEvent;
@@ -1833,6 +1877,10 @@ protected:
   KODI::VIDEO::CurrentOutputAuthorizationMailbox& m_outputAuthorizationMailbox;
   KODI::VIDEO::VideoOutputShadowObserver& m_outputShadowObserver;
   std::mutex& m_outputShadowMutex;
+  // Fast summaries refreshed at publication/drain boundaries; idle owner passes avoid mailbox locks.
+  std::atomic<bool> m_outputShadowMailboxServicePending{false};
+  // An activation-deferred FIFO head is retried only when its deferral is explicitly settled.
+  std::atomic<bool> m_outputShadowMailboxActivationDeferred{false};
   const uint64_t m_runtimeQualificationSessionId;
 
   CClockSync m_clockSync;

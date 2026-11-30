@@ -25,6 +25,9 @@ struct GUIProcessingObservation
   bool skippedOrNestedTraversal{false};
   std::optional<Clock::time_point> animationDeadline;
   bool requiresUnscheduledCadence{false};
+  // Default observations are partial. Only an explicitly qualified traversal
+  // can retire the conservative information/visibility refresh deadline.
+  bool informationDependenciesComplete{false};
 
   // Only explicitly timed animation observations can relax traversal cadence.
   // A generic cadence producer or an incomplete observation remains conservative.
@@ -42,9 +45,11 @@ class GUIProcessingObservationScope
 {
 public:
   explicit GUIProcessingObservationScope(
-      std::optional<GUIProcessingObservation::Clock::time_point> nextAnimationDeadline = std::nullopt)
+      std::optional<GUIProcessingObservation::Clock::time_point> nextAnimationDeadline = std::nullopt,
+      bool observeCompleteInformationDependencies = false)
     : m_previous(m_current), m_nextAnimationDeadline(nextAnimationDeadline)
   {
+    m_observation.informationDependenciesComplete = observeCompleteInformationDependencies;
     if (m_previous)
     {
       m_previous->m_observation.skippedOrNestedTraversal = true;
@@ -81,6 +86,14 @@ public:
   // A dirty transition discovered by the active traversal is already being
   // serviced. It must not manufacture a second owner notification.
   static bool IsCollecting() noexcept { return m_current != nullptr; }
+
+  // Unknown providers, skin expressions and opaque dialog processing retain a
+  // bounded refresh obligation. This is not animation/display cadence.
+  static void ObserveUnnotifiedInformation() noexcept
+  {
+    if (m_current)
+      m_current->m_observation.informationDependenciesComplete = false;
+  }
 
   static void ObserveCadence()
   {

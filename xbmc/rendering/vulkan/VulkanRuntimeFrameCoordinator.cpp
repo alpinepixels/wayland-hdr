@@ -754,6 +754,33 @@ bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
          candidate.workTicket != accepted.workTicket;
 }
 
+bool VulkanRuntimeFrameCoordinator::HasCurrentVideoGuiComposition(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui ||
+      m_pendingVideo || m_preparedVideoGui || !m_lastVideoGuiTransaction ||
+      m_lastAcceptedCompositionMode != VulkanCompositionMode::VIDEO_GUI ||
+      input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoExpected ||
+      !input.videoFrame || !input.videoFrame->IsValid() || !input.videoFrame->workTicket ||
+      !input.outputTransform.IsValid())
+    return false;
+
+  const auto& frame = *input.videoFrame;
+  const auto& previous = *m_lastVideoGuiTransaction;
+  const auto gui = m_gui->Targets().CurrentContentIdentity();
+  return gui && gui->target.poolGeneration == previous.guiTarget.poolGeneration &&
+         gui->target.slot == previous.guiTarget.slot &&
+         gui->target.executionContext == previous.guiTarget.executionContext &&
+         gui->target.targetGeneration == previous.guiTarget.targetGeneration &&
+         gui->contentGeneration == previous.guiContentGeneration &&
+         frame.source == previous.source && frame.workTicket == previous.workTicket &&
+         frame.fieldOperation == previous.fieldOutputOperation && frame.placement == previous.placement &&
+         frame.rendererExecutionGeneration == previous.rendererExecutionGeneration &&
+         frame.runtimeGeneration == previous.runtimeGeneration &&
+         input.outputTransformGeneration == previous.outputTransformGeneration &&
+         input.realizationGeneration == previous.realizationGeneration;
+}
+
 bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
     const VulkanRuntimeFrameInput& input) const noexcept
 {
@@ -1691,6 +1718,40 @@ bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlySdr() const noexcept
          m_output && m_composition;
 }
 
+bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlyPq() const noexcept
+{
+  return m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING &&
+         m_pendingGuiOnlyPqSubmitted && m_pendingCompositionTarget &&
+         m_pendingCompositionTarget->IsValid() && !m_pendingCompositionTarget->videoSourceIdentity &&
+         !m_pendingCompositionTarget->workTicket && !m_input.videoExpected && !m_input.videoFrame &&
+         m_input.compositionMode == VulkanCompositionMode::GUI_ONLY &&
+         m_input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+         !m_pendingVideo && !HasPendingVideoGraphAttachment() && !m_sdrOutputFlight &&
+         m_pqOutput && m_composition;
+}
+
+bool VulkanRuntimeFrameCoordinator::OwnsSubmittedVideoPqOutput() const noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !m_pendingPqSubmitted ||
+      !m_pqOutput || !m_pendingCompositionTarget || !m_pendingCompositionTarget->IsValid() ||
+      !IsVideoCompositionMode(m_input.compositionMode) || !m_input.videoFrame ||
+      !m_input.videoFrame->workTicket ||
+      m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    return false;
+
+  const auto& pending = *m_pendingCompositionTarget;
+  const auto& executor = m_pqOutput->Executor();
+  return pending.videoSourceIdentity == std::optional{m_input.videoFrame->source} &&
+         pending.workTicket == m_input.videoFrame->workTicket &&
+         pending.executionContext == m_pqOutput->ExecutionContext() &&
+         executor.CurrentSourceIdentity() == pending.videoSourceIdentity &&
+         executor.CurrentWorkTicket() == pending.workTicket &&
+         executor.CurrentSourceTargetIdentity() == pending.view.identity &&
+         ((executor.State() == VulkanPqOutputExecutorStatus::PENDING &&
+           executor.HasOutputLease() && executor.CompletionToken().IsValid()) ||
+          executor.HasCompletedResult());
+}
+
 bool VulkanRuntimeFrameCoordinator::CancelRetainedGuiOnlySdr() noexcept
 {
   if (!m_retainedGuiOnlySdr || !m_retainedGuiOnlySdr->IsValid() ||
@@ -2352,6 +2413,24 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui(
           capacity ? 0 : m_pendingCompositionTarget->producerDependency.Token().timelineValue,
           static_cast<uint64_t>(compositionPending), 0, 0, 0, 0});
     return m_state;
+  }
+
+  // The coordinator already owns this submitted PQ transaction. Previously it could only
+  // observe a publication produced by the broad runtime sweep, even on an exact GPU wake.
+  // Settle the exact executor here. An older publication can occupy the mailbox while this
+  // transaction executes; retain the completed successor until that capacity is released.
+  if (OwnsSubmittedVideoPqOutput())
+  {
+    if (m_pqOutput->Executor().HasCompletedResult() && !m_pqOutput->HasPublicationCapacity())
+      return m_state;
+    const auto outputStatus = m_pqOutput->Reconcile();
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-FRAME-DISPATCH PQ_OUTPUT_RECONCILE status={} published={}",
+        static_cast<int>(outputStatus), m_pqOutput->Publication().HasCurrent());
+    // Preserve the existing containment/retry contract on a nonterminal or failed observation.
+    // Neither an occupied mailbox nor failed GPU observation proves publication or retirement.
+    if (outputStatus != VulkanRuntimePqOutputProgressStatus::COMPLETE)
+      return m_state;
   }
 
   const auto* const output = m_pqOutput->Publication().Current()

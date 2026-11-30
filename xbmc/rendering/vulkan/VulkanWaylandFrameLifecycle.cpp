@@ -2,13 +2,15 @@
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace KODI::RENDERING::VULKAN
 {
 
 VulkanWaylandFrameLifecycle::VulkanWaylandFrameLifecycle(
     const VulkanWaylandSwapchain& swapchain) noexcept
-  : m_generation(swapchain.Generation()),
+  : m_ownerWsiObservations(swapchain.ImageCount()),
+    m_generation(swapchain.Generation()),
     m_swapchainIdentity(swapchain.Swapchain()),
     m_surfaceGeneration(swapchain.SurfaceGeneration()),
     m_executionContext(swapchain.ExecutionContext())
@@ -101,6 +103,8 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Acquire(
   record->renderFinishedSemaphore = swapchain.RenderFinishedSemaphore(acquired.index);
   const auto priorState = record->state;
   record->state = VulkanWaylandImageState::ACQUIRED;
+  if (swapchain.HostObservableAcquireEnabled() || record->presentOperation)
+    TrackOwnerWsiObservation(record->index);
   if (priorState == VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN &&
       (!record->presentOperation || !record->presentOperation->releaseFenceRequired))
     return VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
@@ -180,6 +184,9 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
   nativePresentResult = status;
   record->presentEnqueue = operation.enqueue;
   record->presentOperation = operation;
+  if (operation.enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED &&
+      operation.releaseFenceRequired)
+    TrackOwnerWsiObservation(record->index);
   switch (status)
   {
     case VulkanWaylandPresentStatus::SUCCESS:
@@ -530,51 +537,74 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::CompleteSubmission(
   return VulkanWaylandFrameStatus::SUCCESS;
 }
 
+void VulkanWaylandFrameLifecycle::TrackOwnerWsiObservation(uint32_t index) noexcept
+{
+  if (index >= m_records.size() || m_ownerWsiObservationCount >= m_ownerWsiObservations.size())
+    return;
+  const auto end = m_ownerWsiObservations.begin() + m_ownerWsiObservationCount;
+  if (std::find(m_ownerWsiObservations.begin(), end, index) == end)
+    m_ownerWsiObservations[m_ownerWsiObservationCount++] = index;
+}
+
 void VulkanWaylandFrameLifecycle::ProgressAcceptedWsi(
     VulkanWaylandSwapchain& swapchain) noexcept
 {
-  if (!MatchesSwapchain(swapchain))
+  if (!MatchesSwapchain(swapchain) || !HasOwnerWsiObservationWork())
     return;
 
-  // The live record owns the native operation. A compositor hint is only a reason
-  // to check it; it is neither an acquire nor present-release proof.
-  for (auto& record : m_records)
-  {
-    if (record.swapchainGeneration != m_generation ||
-        swapchain.ImageGeneration(record.index) != record.imageGeneration)
-      continue;
-    const bool acquired = record.state == VulkanWaylandImageState::ACQUIRED;
-    const bool knownPresent =
-        (acquired || record.state == VulkanWaylandImageState::PRESENT_QUEUED) &&
-        record.presentEnqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED &&
-        record.presentOperation && record.presentOperation->releaseFenceRequired &&
-        record.presentOperation->enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED &&
-        record.presentOperation->identity.imageGeneration == record.imageGeneration &&
-        record.presentOperation->identity.swapchainGeneration == m_generation &&
-        record.presentOperation->identity.surfaceGeneration == m_surfaceGeneration &&
-        record.presentOperation->identity.executionContext == m_executionContext;
-    if (acquired && swapchain.HostObservableAcquireEnabled() &&
-        record.acquireFence != VK_NULL_HANDLE)
-    {
-      const VulkanWaylandAcquiredImage image{
-          record.index, record.acquireSemaphore, record.swapchainGeneration,
-          record.imageGeneration, record.acquireFence, record.acquireFenceIndex};
-      if (!record.completion.IsValid() && (!record.presentOperation || knownPresent))
-      {
-        // Resume the accepted acquisition, not vkAcquireNextImageKHR. This shares
-        // the ordinary acquisition transaction, including exact predecessor fence
-        // reset. A later submission still needs its existing presentation authority.
-        if (ResumeAcquiredImage(swapchain, image) != VulkanWaylandFrameStatus::ACQUIRE_PENDING)
-          continue;
-      }
-      else
-        static_cast<void>(swapchain.PollAcquireReady(image));
-    }
-    // If only the prior release has signaled, preserve that evidence independently.
-    // Queued presents and outcome-unknown ownership retain their existing drain policy.
-    if (knownPresent)
-      static_cast<void>(swapchain.PollPresentRelease(record.presentOperation->identity));
-  }
+  // Work is registered by accepted operations, not rediscovered by scanning the
+  // image registry. Remove observations only when their work has settled; a
+  // queued present still owns its image until the normal release boundary.
+  const auto end = m_ownerWsiObservations.begin() + m_ownerWsiObservationCount;
+  const auto remaining = std::remove_if(
+      m_ownerWsiObservations.begin(), end, [&](uint32_t index) {
+        auto& record = m_records[index];
+        if (record.swapchainGeneration != m_generation ||
+            swapchain.ImageGeneration(record.index) != record.imageGeneration)
+          return false; // preserve unresolved identity; never authorize release
+        const bool acquired = record.state == VulkanWaylandImageState::ACQUIRED;
+        const bool knownPresent =
+            (acquired || record.state == VulkanWaylandImageState::PRESENT_QUEUED) &&
+            record.presentEnqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED &&
+            record.presentOperation && record.presentOperation->releaseFenceRequired &&
+            record.presentOperation->enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED &&
+            record.presentOperation->identity.imageGeneration == record.imageGeneration &&
+            record.presentOperation->identity.swapchainGeneration == m_generation &&
+            record.presentOperation->identity.surfaceGeneration == m_surfaceGeneration &&
+            record.presentOperation->identity.executionContext == m_executionContext;
+        bool acquireSettled = true;
+        if (acquired && swapchain.HostObservableAcquireEnabled() &&
+            record.acquireFence != VK_NULL_HANDLE)
+        {
+          const VulkanWaylandAcquiredImage image{
+              record.index, record.acquireSemaphore, record.swapchainGeneration,
+              record.imageGeneration, record.acquireFence, record.acquireFenceIndex};
+          if (!record.completion.IsValid() && (!record.presentOperation || knownPresent))
+          {
+            const auto status = ResumeAcquiredImage(swapchain, image);
+            if (status != VulkanWaylandFrameStatus::ACQUIRE_PENDING)
+              return status == VulkanWaylandFrameStatus::SUCCESS;
+            acquireSettled = false;
+          }
+          else
+          {
+            acquireSettled = swapchain.PollAcquireReady(image) ==
+                             VulkanWaylandAcquireStatus::ACQUIRED;
+          }
+        }
+        if (knownPresent)
+        {
+          const auto released = swapchain.PollPresentRelease(record.presentOperation->identity);
+          // A reacquired image with a predecessor needs the ordinary resume
+          // transaction even if both individual fence signals are now cached.
+          return released == VulkanWaylandPresentReleaseStatus::RELEASED &&
+                 (!acquired || !swapchain.HostObservableAcquireEnabled() ||
+                  record.acquireFence == VK_NULL_HANDLE);
+        }
+        return acquireSettled;
+      });
+  m_ownerWsiObservationCount = static_cast<std::size_t>(
+      std::distance(m_ownerWsiObservations.begin(), remaining));
 }
 
 bool VulkanWaylandFrameLifecycle::CanDestroyForDestructiveActivation(

@@ -49,6 +49,8 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
   void PrepareForTerminalTeardown() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
+  //! Reconcile only the exact accepted GUI producer transaction. No new draw or native output.
+  [[nodiscard]] bool ReconcileCompletedFrame(const VulkanCompletionToken& completion) noexcept;
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> TakeCompletedLease() noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus ReleaseUnpresentedContentLease(

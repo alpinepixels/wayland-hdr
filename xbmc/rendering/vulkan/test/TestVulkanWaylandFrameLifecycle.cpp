@@ -579,9 +579,11 @@ TEST(TestVulkanWaylandFrameLifecycle, OwnerFenceObservationLatchesAcceptedAcquir
   acquireFenceStatus = VK_NOT_READY;
   auto swapchain = MakeSwapchain(501, true, true);
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  EXPECT_FALSE(lifecycle.HasOwnerWsiObservationWork());
   VulkanWaylandAcquiredImage acquired{};
   ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired),
             VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  EXPECT_TRUE(lifecycle.HasOwnerWsiObservationWork());
   const auto acquires = acquireImageCalls;
   const auto presents = nativePresentCalls;
   const auto releases = releaseImageCalls;
@@ -598,6 +600,7 @@ TEST(TestVulkanWaylandFrameLifecycle, OwnerFenceObservationLatchesAcceptedAcquir
   EXPECT_EQ(acquireFenceStatusCalls, queries + 2);
   lifecycle.ProgressAcceptedWsi(swapchain);
   EXPECT_EQ(acquireFenceStatusCalls, queries + 2) << "already observed signal is cached";
+  EXPECT_FALSE(lifecycle.HasOwnerWsiObservationWork());
   EXPECT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::ACQUIRED);
   EXPECT_EQ(acquireImageCalls, acquires);
   EXPECT_EQ(nativePresentCalls, presents);
@@ -642,6 +645,7 @@ TEST(TestVulkanWaylandFrameLifecycle, OwnerFenceObservationDoesNotRetireOrResetQ
   ASSERT_EQ(lifecycle.Present(swapchain, authority, {0, 0}, acquired, operation),
             VulkanWaylandFrameStatus::SUCCESS);
   ASSERT_TRUE(operation.releaseFenceRequired);
+  EXPECT_TRUE(lifecycle.HasOwnerWsiObservationWork());
   // GPU settlement is independent; neither the fence observation nor reacquisition below
   // is being used as a substitute for completion of the prior copy.
   ASSERT_EQ(lifecycle.CompleteSubmission(swapchain, acquired), VulkanWaylandFrameStatus::SUCCESS);
@@ -658,6 +662,7 @@ TEST(TestVulkanWaylandFrameLifecycle, OwnerFenceObservationDoesNotRetireOrResetQ
   lifecycle.ProgressAcceptedWsi(swapchain);
   lifecycle.ProgressAcceptedWsi(swapchain);
   EXPECT_EQ(presentFenceStatusCalls, queries + 2);
+  EXPECT_FALSE(lifecycle.HasOwnerWsiObservationWork());
   EXPECT_EQ(presentFenceResetCalls, resets);
   EXPECT_EQ(presentFenceWaitCalls, waits);
   EXPECT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::PRESENT_QUEUED);
@@ -703,6 +708,7 @@ TEST(TestVulkanWaylandFrameLifecycle, OwnerFenceObservationSeparatesReacquireFro
   acquireFenceStatus = VK_NOT_READY;
   VulkanWaylandAcquiredImage pending{};
   ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, pending), VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  EXPECT_TRUE(lifecycle.HasOwnerWsiObservationWork());
   const auto resets = presentFenceResetCalls;
   const auto acquires = acquireImageCalls;
   const auto presents = nativePresentCalls;
@@ -710,6 +716,7 @@ TEST(TestVulkanWaylandFrameLifecycle, OwnerFenceObservationSeparatesReacquireFro
   lifecycle.ProgressAcceptedWsi(swapchain);
   EXPECT_EQ(lifecycle.State(pending.index), VulkanWaylandImageState::ACQUIRED);
   EXPECT_EQ(presentFenceResetCalls, resets);
+  EXPECT_TRUE(lifecycle.HasOwnerWsiObservationWork());
   VulkanWaylandAcquiredImage retry{};
   EXPECT_EQ(lifecycle.Acquire(swapchain, 0, 0, retry), VulkanWaylandFrameStatus::ACQUIRE_PENDING);
   acquireFenceStatus = VK_SUCCESS;
@@ -719,6 +726,7 @@ TEST(TestVulkanWaylandFrameLifecycle, OwnerFenceObservationSeparatesReacquireFro
   EXPECT_EQ(lifecycle.State(pending.index), VulkanWaylandImageState::ACQUIRED);
   ASSERT_NE(lifecycle.Record(pending.index), nullptr);
   EXPECT_FALSE(lifecycle.Record(pending.index)->presentOperation);
+  EXPECT_FALSE(lifecycle.HasOwnerWsiObservationWork());
   lifecycle.ProgressAcceptedWsi(swapchain);
   EXPECT_EQ(presentFenceResetCalls, resets + 1);
   EXPECT_EQ(lifecycle.Acquire(swapchain, 0, 0, retry), VulkanWaylandFrameStatus::SUCCESS);

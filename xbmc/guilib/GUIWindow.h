@@ -88,6 +88,10 @@ public:
    */
   virtual void FrameMove() {}
 
+  //! Unknown windows retain their frame-move contract even when control processing is deferred.
+  //! Opt out only if the implementation has no work, or an exact pending-work observation.
+  virtual bool NeedsFrameMoveDuringDeferredProcessing() const { return true; }
+
   void Close(bool forceClose = false, int nextWindowID = 0, bool enableSound = true, bool bWait = true);
 
   // OnAction() is called by our window manager.  We should process any messages

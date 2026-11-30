@@ -25,7 +25,7 @@ public:
   bool OnEvent(const XBMC_Event& newEvent);
   void SetRenderGUI(bool renderGUI);
   void Close();
-  void NotifyWorkAvailable(ApplicationWakeReason reason = ApplicationWakeReason::UNSPECIFIED,
+  void NotifyWorkAvailable(ApplicationWakeReason reason,
                            uint64_t relatedIdentity = 0)
   {
     m_workAvailable.Notify(reason, relatedIdentity);

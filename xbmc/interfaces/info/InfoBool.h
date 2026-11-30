@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -16,6 +18,35 @@ class CGUIInfoManager;
 
 namespace INFO
 {
+// Consecutive invalidations with no intervening cache read are equivalent.
+// The low bit records reads of the current generation. Update both together
+// so a reader racing Reset cannot publish an untracked current generation.
+class InfoCacheEpoch
+{
+public:
+  uint64_t ObserveRead() noexcept
+  {
+    auto state = m_state.load();
+    if ((state & 1) == 0)
+      state = m_state.fetch_or(1);
+    return state >> 1;
+  }
+
+  void Reset() noexcept
+  {
+    auto state = m_state.load();
+    // Generation zero retains the historical uncached initial state.
+    while (state == 0 || (state & 1) != 0)
+    {
+      if (m_state.compare_exchange_weak(state, (state | 1) + 1))
+        return;
+    }
+  }
+
+private:
+  std::atomic<uint64_t> m_state{0};
+};
+
 /*!
  \ingroup info
  \brief Base class, wrapping boolean conditions and expressions
@@ -23,7 +54,7 @@ namespace INFO
 class InfoBool
 {
 public:
-  InfoBool(const std::string &expression, int context, unsigned int &refreshCounter);
+  InfoBool(const std::string &expression, int context, InfoCacheEpoch& refreshCounter);
   virtual ~InfoBool() = default;
 
   virtual void Initialize(CGUIInfoManager* infoMgr) { m_infoMgr = infoMgr; }
@@ -33,17 +64,7 @@ public:
    \param contextWindow the context (window id) where this condition is being evaluated
    \param item the item used to evaluate the bool
    */
-  inline bool Get(int contextWindow, const CGUIListItem* item = nullptr)
-  {
-    if (item && m_listItemDependent)
-      Update(contextWindow, item);
-    else if (m_refreshCounter != m_parentRefreshCounter || m_refreshCounter == 0)
-    {
-      Update(contextWindow, nullptr);
-      m_refreshCounter = m_parentRefreshCounter;
-    }
-    return m_value;
-  }
+  bool Get(int contextWindow, const CGUIListItem* item = nullptr);
 
   bool operator==(const InfoBool &right) const
   {
@@ -76,8 +97,8 @@ protected:
   CGUIInfoManager* m_infoMgr;
 
 private:
-  unsigned int m_refreshCounter = 0;
-  unsigned int &m_parentRefreshCounter;
+  uint64_t m_refreshCounter{0};
+  InfoCacheEpoch& m_parentRefreshCounter;
 };
 
 typedef std::shared_ptr<InfoBool> InfoPtr;

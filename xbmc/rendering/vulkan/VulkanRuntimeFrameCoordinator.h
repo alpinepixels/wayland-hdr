@@ -373,6 +373,11 @@ public:
   //! an admission token.
   [[nodiscard]] bool HasUnconsumedAcceptedVideoInput(
       const VulkanRuntimeFrameInput& input) const noexcept;
+  //! Positive certificate that the current video and GUI content tuple has already
+  //! been composed. Unlike a failed refresh-admission predicate, this proves an
+  //! exact completed baseline; it does not prove native presentation.
+  [[nodiscard]] bool HasCurrentVideoGuiComposition(
+      const VulkanRuntimeFrameInput& input) const noexcept;
   //! A GUI-content change is not a new decoded video input. This separate, read-only
   //! gate recognizes a refresh of the *same* exact current video target/ticket when the
   //! coordinator is idle and new immutable GUI content is available. The runtime owner
@@ -418,6 +423,11 @@ public:
     return m_sdrOutputFlight.has_value();
   }
   [[nodiscard]] bool HasPendingGuiOnlySdr() const noexcept;
+  //! Exact coordinator-owned GUI-only PQ composition with an already submitted output.
+  [[nodiscard]] bool HasPendingGuiOnlyPq() const noexcept;
+  //! True only while the PQ executor owns the exact submitted source-bearing transaction.
+  //! A completed result waiting for publication is still owned by that transaction.
+  [[nodiscard]] bool OwnsSubmittedVideoPqOutput() const noexcept;
   //! Retire only the exact completed, unpublished ordinary SDR result after runtime revocation.
   [[nodiscard]] bool CancelRetainedGuiOnlySdr() noexcept;
   [[nodiscard]] std::optional<VulkanOutputTargetHandle>

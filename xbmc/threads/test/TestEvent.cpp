@@ -1066,7 +1066,7 @@ TEST(TestApplicationWakePort, InputWakeDoesNotGrantPresentationAndCallbackWakeAd
       attemptIfPermitted();
   });
   callbackReady = true;
-  port.NotifyWorkAvailable(); // the exact callback completion uses this same wake channel
+  port.NotifyWorkAvailable(ApplicationWakeReason::FRAME_CALLBACK);
   owner.join();
 
   EXPECT_TRUE(ownerWoke.load());

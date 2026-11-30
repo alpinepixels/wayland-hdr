@@ -5,11 +5,13 @@
 
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "application/ApplicationWakeSignal.h"
+#include "cores/DataCacheCore.h"
+#include "interfaces/info/InfoBool.h"
 
 #include <gtest/gtest.h>
 
 using namespace std::chrono_literals;
-using KODI::APPLICATION::CanDeferFullscreenGuiTraversal;
+using KODI::APPLICATION::CanReuseFullscreenGuiObservation;
 using KODI::APPLICATION::FullscreenGuiMaintenanceDeadline;
 using KODI::GUILIB::GUIProcessingObservation;
 
@@ -19,19 +21,26 @@ TEST(TestFullscreenGuiMaintenance, DeadlineIsBoundedAndDoesNotSlideOnSkippedPass
   const auto deadline = FullscreenGuiMaintenanceDeadline({}, now);
   ASSERT_TRUE(deadline);
   EXPECT_EQ(*deadline, now + 32ms);
-  EXPECT_TRUE(CanDeferFullscreenGuiTraversal(deadline, now + 1ms, true, 4, 4));
-  EXPECT_TRUE(CanDeferFullscreenGuiTraversal(deadline, now + 31ms, true, 4, 4));
-  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(deadline, now + 32ms, true, 4, 4));
-  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(deadline, now + 33ms, true, 4, 4));
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(GUIProcessingObservation{}, deadline, now + 1ms,
+                                                true, 4, 4));
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(GUIProcessingObservation{}, deadline, now + 31ms,
+                                                true, 4, 4));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(GUIProcessingObservation{}, deadline, now + 32ms,
+                                                 true, 4, 4));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(GUIProcessingObservation{}, deadline, now + 33ms,
+                                                 true, 4, 4));
 }
 
 TEST(TestFullscreenGuiMaintenance, CurrentWorkAndUnknownObservationsRequireTraversal)
 {
   const auto now = GUIProcessingObservation::Clock::time_point{};
   const auto deadline = FullscreenGuiMaintenanceDeadline({}, now);
-  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(deadline, now, false, 4, 4));
-  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(deadline, now, true, 4, 5));
-  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(std::nullopt, now, true, 4, 4));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(GUIProcessingObservation{}, deadline, now, false,
+                                                 4, 4));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(GUIProcessingObservation{}, deadline, now, true,
+                                                 4, 5));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(GUIProcessingObservation{}, std::nullopt, now, true,
+                                                 4, 4));
   GUIProcessingObservation observation;
   observation.requiresCadence = true;
   EXPECT_FALSE(FullscreenGuiMaintenanceDeadline(observation, now));
@@ -48,218 +57,509 @@ TEST(TestFullscreenGuiMaintenance, KnownDeadlineCanOnlyShortenMaintenance)
   const auto early = FullscreenGuiMaintenanceDeadline(observation, now);
   ASSERT_TRUE(early);
   EXPECT_EQ(*early, now + 5ms);
-  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(early, now + 5ms, true, 4, 4));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, early, now + 5ms, true, 4, 4));
   observation.earliestDeadline = now + 50ms;
   EXPECT_EQ(FullscreenGuiMaintenanceDeadline(observation, now), now + 32ms);
   observation.earliestDeadline = now - 1ms;
   const auto expired = FullscreenGuiMaintenanceDeadline(observation, now);
-  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(expired, now, true, 4, 4));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, expired, now, true, 4, 4));
 }
 
-TEST(TestFullscreenGuiMaintenance, DeferredTraversalSharesPresentationWaitWithoutNewObservation)
+TEST(TestFullscreenGuiMaintenance, RetainedObservationSurvivesOnlyUnrelatedOwnerWakes)
 {
-  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
-  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
+  using namespace KODI::APPLICATION;
   const auto now = GUIProcessingObservation::Clock::time_point{};
-  const auto deadline = FullscreenGuiMaintenanceDeadline({}, now);
-  ASSERT_TRUE(deadline);
-
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, true, std::nullopt, now),
-                  1.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now), 0.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, true, std::nullopt, now,
-                                                deadline),
-                  32.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now, deadline),
-                  1000.0f / 144.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 4'000'000, true, std::nullopt, now,
-                                                deadline),
-                  4.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now + 30ms,
-                                                       deadline),
-                  2.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, true, std::nullopt, now + 30ms,
-                                                deadline),
-                  2.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now + 32ms,
-                                                       deadline),
-                  0.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, true, std::nullopt, now + 33ms,
-                                                deadline),
-                  0.0f);
+  CApplicationWakeSignal work;
+  GUIProcessingObservation observation;
+  observation.earliestDeadline = now + 20ms;
+  const auto deadline = FullscreenGuiMaintenanceDeadline(observation, now);
+  const auto generation = work.SnapshotGuiWork();
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(observation, deadline, now, true, generation,
+                                                generation));
+  work.Notify(ApplicationWakeReason::GPU_COMPLETION);
+  work.Notify(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(observation, deadline, now + 19ms, true,
+                                                generation, work.SnapshotGuiWork()));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now + 20ms, true,
+                                                 generation, work.SnapshotGuiWork()));
+  work.Notify(ApplicationWakeReason::GUI_STATE);
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now + 1ms, true,
+                                                 generation, work.SnapshotGuiWork()));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now, false, generation,
+                                                 generation));
+  const auto newGeneration = work.SnapshotGuiWork();
+  work.Close();
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now, !work.IsClosed(),
+                                                 newGeneration, work.SnapshotGuiWork()));
 }
 
-TEST(TestFullscreenGuiMaintenance, DeferredWaitCannotOverrideCurrentWorkOrIncompleteObservation)
+TEST(TestFullscreenGuiMaintenance, DeferredAnimationNeverBecomesQuiet)
 {
-  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
-  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
-  const auto now = GUIProcessingObservation::Clock::time_point{};
-  const auto deadline = FullscreenGuiMaintenanceDeadline({}, now);
-  ASSERT_TRUE(deadline);
-  for (const bool eligible : {false, true})
-  {
-    EXPECT_FALSE(CanDeferFullscreenGuiTraversal(deadline, now, eligible, 4, 5));
-    EXPECT_FALSE(CanDeferFullscreenGuiTraversal(deadline, now + 32ms, eligible, 4, 4));
-  }
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, false, std::nullopt, now,
-                                                deadline),
-                  1.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, false, std::nullopt, now, deadline),
-                  0.0f);
-  for (const bool cadence : {false, true})
-  {
-    GUIProcessingObservation observation;
-    observation.requiresCadence = cadence;
-    observation.skippedOrNestedTraversal = !cadence;
-    EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, true, observation, now,
-                                                  deadline),
-                    1.0f);
-    EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now, deadline),
-                    0.0f);
-  }
-}
-
-TEST(TestFullscreenGuiMaintenance, EarlierGuiDeadlineStillBoundsPresentationWaits)
-{
-  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
-  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
-
+  using namespace KODI::APPLICATION;
   const auto now = GUIProcessingObservation::Clock::time_point{};
   GUIProcessingObservation observation;
-  observation.earliestDeadline = now + 5ms;
-
+  observation.requiresCadence = true;
+  observation.animationDeadline = now + 8ms;
+  observation.earliestDeadline = observation.animationDeadline;
   const auto deadline = FullscreenGuiMaintenanceDeadline(observation, now);
-  ASSERT_TRUE(deadline);
-  EXPECT_EQ(*deadline, now + 5ms);
-
-  EXPECT_FLOAT_EQ(
-      EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, true,
-                                     observation, now),
-      5.0f);
-
-  EXPECT_FLOAT_EQ(
-      EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, true,
-                                     std::nullopt, now + 3ms, deadline),
-      2.0f);
-
-  EXPECT_FLOAT_EQ(
-      PostPresentationCallbackWaitBoundMs(144.0f, true,
-                                          std::nullopt, now + 3ms, deadline),
-      2.0f);
-
-  EXPECT_FALSE(
-      CanDeferFullscreenGuiTraversal(deadline, now + 5ms, true, 4, 4));
-
-  EXPECT_FALSE(
-      CanDeferFullscreenGuiTraversal(deadline, now + 1ms, true, 4, 5));
-
-  EXPECT_FLOAT_EQ(
-      EarlyVideoSelectionWaitBoundMs(1.0f, 40'000'000, true,
-                                     std::nullopt, now + 6ms, deadline),
-      0.0f);
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(observation, deadline, now + 1ms, true, 7, 7));
+  EXPECT_FALSE(HasCurrentQuietGuiWaitObservation(observation, deadline, now + 1ms, true));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now + 8ms, true, 7, 7));
+  observation.requiresUnscheduledCadence = true;
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now, true, 7, 7));
+  observation.requiresUnscheduledCadence = false;
+  observation.skippedOrNestedTraversal = true;
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now, true, 7, 7));
 }
 
-TEST(TestFullscreenGuiMaintenance, DeferredWaitDistinguishesExtensionDenialFromNewWork)
+TEST(TestFullscreenGuiMaintenance, MaintenanceBoundaryAloneCannotCertifyQuietGui)
 {
-  using KODI::APPLICATION::ClassifyDeferredGuiWait;
-  using KODI::APPLICATION::DeferredGuiWaitAction;
-  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
-  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
+  using namespace KODI::APPLICATION;
   const auto now = GUIProcessingObservation::Clock::time_point{};
-  const auto deadline = FullscreenGuiMaintenanceDeadline({}, now);
-  ASSERT_TRUE(deadline);
+  GUIProcessingObservation observation;
+  const auto deadline = FullscreenGuiMaintenanceDeadline(observation, now);
+  EXPECT_TRUE(HasCurrentQuietGuiWaitObservation(observation, deadline, now + 31ms, true));
+  EXPECT_FALSE(HasCurrentQuietGuiWaitObservation(observation, deadline, now + 32ms, true));
+  EXPECT_FALSE(HasCurrentQuietGuiWaitObservation(observation, deadline, now, false));
+  EXPECT_FALSE(HasCurrentQuietGuiWaitObservation(std::nullopt, deadline, now, true));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(std::nullopt, deadline, now, true, 4, 4));
+}
 
-  EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now, true, true, 4, 4),
-            DeferredGuiWaitAction::EXTENDED);
-  EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now, true, false, 4, 4),
-            DeferredGuiWaitAction::CONSERVATIVE);
-  // A denied extension may use a short selection wait, but must not grant
-  // post-presentation callback waiting or overrun either deadline.
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 20'000'000, false, std::nullopt,
-                                                now, deadline),
-                  1.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 500'000, false, std::nullopt,
-                                                now, deadline),
-                  0.5f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 20'000'000, false, std::nullopt,
-                                                now + 31ms + 500us, deadline),
-                  0.5f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, false, std::nullopt,
-                                                       now, deadline),
-                  0.0f);
+TEST(TestFullscreenGuiMaintenance, NativeWaitUsesCurrentAbsoluteDeadlineWithoutGuiWitness)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.presentationRelease = now + 20ms;
+  const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+  ASSERT_TRUE(pass);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, deadlines, now, false), now + 20ms);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, deadlines, now + 2ms, false), now + 20ms);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, deadlines, now + 20ms, false), now + 20ms);
+  deadlines.presentationRelease = now + 30ms;
+  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, deadlines, now, false), now);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, {}, now, false), now);
+}
 
-  for (const bool extended : {false, true})
+TEST(TestFullscreenGuiMaintenance, NativeCallbackWaitPreservesIndependentDeadlines)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  EXPECT_FALSE(DescribeOwnerCallbackWait(0, deadlines, now, true));
+  EXPECT_FALSE(DescribeOwnerCallbackWait(41, deadlines, now, false));
+  deadlines.videoSelection = now + 5ms;
+  const auto pass = DescribeOwnerCallbackWait(41, deadlines, now, true);
+  ASSERT_TRUE(pass);
+  EXPECT_TRUE(pass->frameCallbackPending);
+  EXPECT_TRUE(pass->postPresentationCallback);
+  EXPECT_EQ(pass->pendingFrameCallbackIdentity, 41U);
+  EXPECT_FALSE(pass->idleAwaitingOutput);
+  EXPECT_EQ(BoundOwnerWaitDeadline(*NativeOwnerWaitDeadline(*pass, deadlines, now, false),
+                                    deadlines.videoSelection, deadlines.presentationRelease),
+            now + 5ms);
+  EXPECT_FALSE(DescribeOwnerCallbackWait(41, deadlines, now + 5ms, true));
+  deadlines.videoSelection.reset();
+  deadlines.presentationRelease = now;
+  EXPECT_FALSE(DescribeOwnerCallbackWait(41, deadlines, now, true));
+}
+
+TEST(TestFullscreenGuiMaintenance, NativeProducerIdleWaitRequiresPositiveCurrentObservation)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerVideoWaitObservation observation;
+  EXPECT_FALSE(DescribeOwnerVideoWait(observation, now, true));
+  observation.producerIdle = true;
+  EXPECT_FALSE(DescribeOwnerVideoWait(observation, now, false));
+  const auto idle = DescribeOwnerVideoWait(observation, now, true);
+  ASSERT_TRUE(idle);
+  EXPECT_TRUE(idle->ownerProducerIdle);
+  EXPECT_TRUE(idle->idleAwaitingVideoAdmission);
+  EXPECT_FALSE(idle->idleAwaitingOutput);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*idle, {}, now, false), now + 15ms);
+  observation.deadlines.videoSelection = now;
+  EXPECT_FALSE(DescribeOwnerVideoWait(observation, now, true));
+  EXPECT_EQ(NativeOwnerWaitDeadline(*idle, observation.deadlines, now, false), now);
+  observation.deadlines.videoSelection = now + 4ms;
+  const auto selection = DescribeOwnerVideoWait(observation, now, true);
+  ASSERT_TRUE(selection);
+  EXPECT_FALSE(selection->ownerProducerIdle);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*selection, observation.deadlines, now, false), now + 4ms);
+}
+
+TEST(TestFullscreenGuiMaintenance, NativeReobservationRequiresQualifiedScopeAndExactWork)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  EXPECT_FALSE(DescribeOwnerReobserve(false, std::nullopt, false, true, true));
+  EXPECT_FALSE(DescribeOwnerReobserve(true, true, false, true, true));
+  EXPECT_FALSE(DescribeOwnerReobserve(true, false, false, true, true));
+  EXPECT_FALSE(DescribeOwnerReobserve(true, std::nullopt, true, true, false));
+  EXPECT_FALSE(DescribeOwnerReobserve(true, std::nullopt, false, false, false));
+
+  const auto generation = DescribeOwnerReobserve(true, std::nullopt, false, true, false);
+  const auto submission = DescribeOwnerReobserve(true, std::nullopt, true, false, true);
+  for (const auto& pass : {generation, submission})
   {
-    EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now, false, extended, 4, 4),
-              DeferredGuiWaitAction::REPROCESS);
-    EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now, true, extended, 4, 5),
-              DeferredGuiWaitAction::REPROCESS);
-    EXPECT_EQ(ClassifyDeferredGuiWait(deadline, now + 32ms, true, extended, 4, 4),
-              DeferredGuiWaitAction::REPROCESS);
-    EXPECT_EQ(ClassifyDeferredGuiWait(std::nullopt, now, true, extended, 4, 4),
-              DeferredGuiWaitAction::REPROCESS);
+    ASSERT_TRUE(pass);
+    EXPECT_TRUE(pass->ownerReobserve);
+    EXPECT_TRUE(pass->idlePresentPass);
+    EXPECT_FALSE(pass->idleAwaitingOutput);
+    EXPECT_FALSE(pass->frameCallbackPending);
+    EXPECT_FALSE(pass->ownerDeadline);
+    EXPECT_EQ(NativeOwnerWaitDeadline(*pass, {}, now, false), now);
+    OwnerPresentationDeadlines deadlines;
+    deadlines.presentationRelease = now + 5ms;
+    EXPECT_EQ(NativeOwnerWaitDeadline(*pass, deadlines, now, false), now);
   }
 }
 
-TEST(TestFullscreenGuiMaintenance, OwnerContinuationNeverRenewsWaitOrIgnoresWork)
+TEST(TestFullscreenGuiMaintenance, CompatibilityRequiresAnExplicitCollectorObligation)
 {
-  using KODI::APPLICATION::RemainingOwnerContinuationNs;
+  using namespace KODI::APPLICATION;
+  EXPECT_FALSE(ShouldDispatchOwnerCompatibility(OwnerCompatibilityWork::NONE, std::nullopt));
+  for (const auto work : {OwnerCompatibilityWork::SCOPED_RENDERING,
+                          OwnerCompatibilityWork::GUI_PUBLICATION,
+                          OwnerCompatibilityWork::RUNTIME_LIFECYCLE,
+                          OwnerCompatibilityWork::TARGET_OR_MODE,
+                          OwnerCompatibilityWork::FRAME_GRAPH,
+                          OwnerCompatibilityWork::OUTPUT_TRANSACTION,
+                          OwnerCompatibilityWork::VIDEO_PRODUCER,
+                          OwnerCompatibilityWork::FIRST_VIDEO_PUBLICATION,
+                          OwnerCompatibilityWork::VIDEO_SCHEDULER})
+  {
+    EXPECT_TRUE(ShouldDispatchOwnerCompatibility(work, std::nullopt));
+    EXPECT_FALSE(ShouldDispatchOwnerCompatibility(work, false));
+    EXPECT_TRUE(ShouldDispatchOwnerCompatibility(work, true));
+  }
+  EXPECT_TRUE(ShouldDispatchOwnerCompatibility(OwnerCompatibilityWork::NONE, true));
+}
+
+TEST(TestFullscreenGuiMaintenance, NativeSchedulerRetryDoesNotAdmitCompatibilityRendering)
+{
+  using namespace KODI::APPLICATION;
   const auto now = GUIProcessingObservation::Clock::time_point{};
-  const auto deadline = now + 2ms;
-  EXPECT_EQ(RemainingOwnerContinuationNs(now + 1ms, deadline, now + 32ms, true, 7, 7),
-            1'000'000u);
-  EXPECT_EQ(RemainingOwnerContinuationNs(now + 1ms, deadline, now + 1500us, true, 7, 7),
-            500'000u);
-  EXPECT_EQ(RemainingOwnerContinuationNs(deadline, deadline, now + 32ms, true, 7, 7), 0u);
-  EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, now, true, 7, 7), 0u);
-  EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, std::nullopt, true, 7, 7), 0u);
-  EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, now + 32ms, false, 7, 7), 0u);
-  EXPECT_EQ(RemainingOwnerContinuationNs(now, deadline, now + 32ms, true, 7, 8), 0u);
+  OwnerVideoWaitObservation observation;
+  EXPECT_FALSE(DescribeOwnerVideoRetry(observation, true));
+  observation.retry = OwnerVideoRetry::SELECTION;
+  EXPECT_FALSE(DescribeOwnerVideoRetry(observation, false));
+  const auto selection = DescribeOwnerVideoRetry(observation, true);
+  ASSERT_TRUE(selection);
+  EXPECT_TRUE(selection->idleAwaitingVideoSelection);
+  EXPECT_FALSE(selection->idleAwaitingRelease);
+  EXPECT_FALSE(selection->ownerDeadline);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*selection, {}, now, false), now + 1ms);
+  OwnerPresentationDeadlines future;
+  future.videoSelection = now + 9ms;
+  EXPECT_EQ(NativeOwnerWaitDeadline(*selection, future, now, false), now + 9ms);
+  observation.compatibilityWork = OwnerCompatibilityWork::VIDEO_SCHEDULER;
+  EXPECT_FALSE(DescribeOwnerVideoRetry(observation, true));
+  observation.compatibilityWork = OwnerCompatibilityWork::NONE;
+  observation.retry = OwnerVideoRetry::RELEASE;
+  const auto release = DescribeOwnerVideoRetry(observation, true);
+  ASSERT_TRUE(release);
+  EXPECT_TRUE(release->idleAwaitingRelease);
+  EXPECT_FALSE(release->idleAwaitingVideoSelection);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*release, {}, now, false), now + 1ms);
 }
 
-TEST(TestFullscreenGuiMaintenance, IndependentExecutionNotificationPreservesOtherWork)
+TEST(TestFullscreenGuiMaintenance, HeldReleaseRetainsPriorityOverExpiredSelection)
 {
-  using KODI::APPLICATION::CanProgressOwnerExecutionNotification;
-  EXPECT_TRUE(CanProgressOwnerExecutionNotification(10, 10, 11, 11, 10, true, false));
-  EXPECT_TRUE(CanProgressOwnerExecutionNotification(10, 11, 12, 12, 10, true, false));
-  // Work preceding or concurrent with either wait is not acknowledged by GPU progress.
-  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 11, 12, 12, 11, true, false));
-  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 10, 12, 11, 12, true, false));
-  // A newer notification must not be mistaken for the returned wake.
-  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 10, 11, 12, 10, true, false));
-  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 11, 11, 11, 10, true, false));
-  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 10, 11, 11, 10, false, false));
-  EXPECT_FALSE(CanProgressOwnerExecutionNotification(10, 10, 11, 11, 11, true, true));
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = now - 1ms;
+  deadlines.presentationRelease = now + 7ms;
+  const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+  ASSERT_TRUE(pass);
+  EXPECT_TRUE(pass->idleAwaitingRelease);
+  EXPECT_FALSE(pass->idleAwaitingVideoSelection);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, deadlines, now, false), now + 7ms);
+  EXPECT_FALSE(DescribeOwnerDeadlineWait(deadlines, now + 7ms, true));
 }
 
-TEST(TestFullscreenGuiMaintenance, ExecutionContinuationDoesNotAcknowledgeLaterNotifications)
+TEST(TestFullscreenGuiMaintenance, NativeProducerCertificateDoesNotPollUnresolvedAdmission)
 {
-  using KODI::APPLICATION::CanProgressOwnerExecutionNotification;
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  readiness.videoAdmissionIdle = true;
+  const auto pass = DescribeOwnerRenderPass(readiness);
+  ASSERT_TRUE(pass.idleAwaitingVideoAdmission);
+  EXPECT_FALSE(pass.ownerProducerIdle);
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false), now + 15ms);
+
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = now + 8ms;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, deadlines, now, false), now + 8ms);
+  deadlines.videoSelection = now + 40ms;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, deadlines, now, false), now + 15ms);
+  deadlines.videoSelection = now;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, deadlines, now, false), now + 1ms);
+  deadlines.videoSelection.reset();
+  deadlines.presentationRelease = now;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, deadlines, now, false), now + 1ms);
+
+  // A refusal or a raw admission classification without the positive certificate
+  // must retain the unresolved fallback. Output retry takes priority, too.
+  OwnerRenderPassOpportunity unresolved;
+  unresolved.idleAwaitingVideoAdmission = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(unresolved, {}, now, false), now + 1ms);
+  readiness.outputRetry = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(DescribeOwnerRenderPass(readiness), {}, now, false),
+            now + 2ms);
+}
+
+TEST(TestFullscreenGuiMaintenance, NativeWaitDistinguishesAcceptedExecutionFromUnknownRetry)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  readiness.sdrExecutionOutstanding = true;
+  const auto pass = DescribeOwnerRenderPass(readiness);
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, true), now + 15ms);
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false), now + 2ms);
+  readiness.sdrExecutionOutstanding = false;
+  readiness.feedbackRequested = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(DescribeOwnerRenderPass(readiness), {}, now, false),
+            now + 15ms);
+  EXPECT_FALSE(NativeOwnerWaitDeadline({}, {}, now, false));
+}
+
+TEST(TestFullscreenGuiMaintenance, OwnerOutputWaitCannotExtendCurrentDeadline)
+{
+  using KODI::APPLICATION::BoundOwnerWaitDeadline;
+  using KODI::APPLICATION::RemainingOwnerDeadlineNs;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  const auto deadline = BoundOwnerWaitDeadline(now + 2ms, std::nullopt, std::nullopt,
+                                               now + 1500us, now + 32ms);
+  EXPECT_EQ(deadline, now + 1500us);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(deadline, now + 1ms), 500'000u);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(deadline, now + 1500us), 0u);
+  EXPECT_EQ(RemainingOwnerDeadlineNs(deadline, now + 2ms), 0u);
+}
+
+TEST(TestFullscreenGuiMaintenance, OwnerExecutionDispatchPreservesOtherWork)
+{
   using Reason = ApplicationWakeReason;
-  constexpr auto execution = CApplicationWakeSignal::ReasonBit(Reason::GPU_COMPLETION);
-  constexpr auto others = ~execution;
+  constexpr auto all = ~CApplicationWakeSignal::ReasonMask{0};
   const auto now = GUIProcessingObservation::Clock::time_point{};
   CApplicationWakeSignal wake;
+  uint64_t execution = 0;
+  uint64_t messages = 0;
+  const auto initial = wake.Snapshot();
+  wake.Notify(Reason::MESSAGE);
+  wake.Notify(Reason::GPU_COMPLETION);
+  const auto returned = wake.WaitForReasonsUntil(initial, all, now);
+  ASSERT_TRUE(returned.notified);
+  EXPECT_TRUE(wake.DispatchExactReasonSince(Reason::GPU_COMPLETION, execution, [] {}));
+  EXPECT_FALSE(wake.DispatchExactReasonSince(Reason::GPU_COMPLETION, execution, [] {}));
+  EXPECT_TRUE(wake.DispatchExactReasonSince(Reason::MESSAGE, messages, [] {}));
+  EXPECT_FALSE(wake.DispatchExactReasonSince(Reason::MESSAGE, messages, [] {}));
+}
+
+TEST(TestFullscreenGuiMaintenance, NativeOwnerMediaReasonsRemainIndependent)
+{
+  using Reason = ApplicationWakeReason;
+  constexpr auto admission = KODI::APPLICATION::NativeOwnerVideoAdmissionReasons();
+  EXPECT_NE(admission & CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION), 0U);
+  EXPECT_EQ(admission & CApplicationWakeSignal::ReasonBit(Reason::VIDEO_QUEUE_REPLENISHMENT), 0U);
+  constexpr auto replenishment = KODI::APPLICATION::NativeOwnerVideoReplenishmentReasons();
+  EXPECT_NE(replenishment & CApplicationWakeSignal::ReasonBit(Reason::VIDEO_QUEUE_REPLENISHMENT),
+            0U);
+  constexpr auto maintenance = KODI::APPLICATION::NativeOwnerMediaMaintenanceReasons();
+  EXPECT_NE(maintenance & CApplicationWakeSignal::ReasonBit(Reason::RENDER_MANAGER_MAINTENANCE),
+            0U);
+
+  CApplicationWakeSignal wake;
+  const auto generation = wake.Snapshot();
+  const auto guiWork = wake.SnapshotGuiWork();
+  wake.Notify(Reason::OUTPUT_SHADOW_MAILBOX);
+  EXPECT_NE(wake.Snapshot(), generation);
+  EXPECT_EQ(wake.SnapshotGuiWork(), guiWork);
+}
+
+TEST(TestFullscreenGuiMaintenance, NativeOwnerMediaMaintenanceConsumesOnlyItsOwnReasons)
+{
+  CApplicationWakeSignal wake;
+  uint64_t admission = 0;
+  uint64_t maintenance = 0;
+
+  wake.Notify(ApplicationWakeReason::GUI_STATE);
+  EXPECT_FALSE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerVideoAdmissionReasons(), admission, [] {}));
+  EXPECT_FALSE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerMediaMaintenanceReasons(), maintenance, [] {}));
+
+  wake.Notify(ApplicationWakeReason::VIDEO_ADMISSION);
+  EXPECT_TRUE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerVideoAdmissionReasons(), admission, [] {}));
+  EXPECT_FALSE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerVideoAdmissionReasons(), admission, [] {}));
+  EXPECT_FALSE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerMediaMaintenanceReasons(), maintenance, [] {}));
+
+  uint64_t replenishment = 0;
+  wake.Notify(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_TRUE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerVideoReplenishmentReasons(), replenishment, [] {}));
+  EXPECT_FALSE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerVideoAdmissionReasons(), admission, [] {}));
+
+  wake.Notify(ApplicationWakeReason::RENDER_MANAGER_MAINTENANCE);
+  EXPECT_TRUE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerMediaMaintenanceReasons(), maintenance, [] {}));
+  EXPECT_FALSE(wake.DispatchReasonsSince(
+      KODI::APPLICATION::NativeOwnerMediaMaintenanceReasons(), maintenance, [] {}));
+}
+
+TEST(TestFullscreenGuiMaintenance, RendererRetirementDoesNotInvalidateGuiWork)
+{
+  CApplicationWakeSignal wake;
+  uint64_t retirement = 0;
+  const auto guiWork = wake.SnapshotGuiWork();
+
+  wake.Notify(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT);
+
+  EXPECT_EQ(wake.SnapshotGuiWork(), guiWork);
+  EXPECT_TRUE(wake.DispatchExactReasonSince(
+      ApplicationWakeReason::RENDER_MANAGER_RETIREMENT, retirement, [] {}));
+  EXPECT_FALSE(wake.DispatchExactReasonSince(
+      ApplicationWakeReason::RENDER_MANAGER_RETIREMENT, retirement, [] {}));
+}
+
+TEST(TestFullscreenGuiMaintenance, OwnerDispatchDoesNotAcknowledgeLaterNotifications)
+{
+  using Reason = ApplicationWakeReason;
+  constexpr auto all = ~CApplicationWakeSignal::ReasonMask{0};
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  CApplicationWakeSignal wake;
+  uint64_t execution = 0;
+  uint64_t messages = 0;
   const auto initial = wake.Snapshot();
   wake.Notify(Reason::GPU_COMPLETION, 1);
-  const auto first = wake.WaitForReasonsUntil(initial, execution, now);
-  ASSERT_TRUE(CanProgressOwnerExecutionNotification(
-      initial, initial, first.generationAtReturn, wake.SnapshotFor(execution),
-      wake.SnapshotFor(others), first.notified, first.closedAtReturn));
+  const auto first = wake.WaitForReasonsUntil(initial, all, now);
+  ASSERT_TRUE(first.notified);
 
-  // Both notifications arrive while the owner reconciles the first marker. The
-  // earlier returned generation must remain the next wait's observation.
-  wake.Notify(Reason::GPU_COMPLETION, 2);
-  wake.Notify(Reason::MESSAGE);
-  const auto second = wake.WaitForReasonsUntil(first.generationAtReturn, ~uint32_t{0}, now);
-  EXPECT_TRUE(second.notified);
-  EXPECT_FALSE(CanProgressOwnerExecutionNotification(
-      initial, first.generationAtReturn, second.generationAtReturn, wake.SnapshotFor(execution),
-      wake.SnapshotFor(others), second.notified, second.closedAtReturn));
+  // Notifications during owner dispatch remain pending for the next iteration.
+  ASSERT_TRUE(wake.DispatchExactReasonSince(Reason::GPU_COMPLETION, execution, [&] {
+    wake.Notify(Reason::GPU_COMPLETION, 2);
+    wake.Notify(Reason::MESSAGE);
+  }));
+  EXPECT_TRUE(wake.WaitForReasonsUntil(first.generationAtReturn, all, now).notified);
+  EXPECT_TRUE(wake.DispatchExactReasonSince(Reason::GPU_COMPLETION, execution, [] {}));
+  EXPECT_FALSE(wake.DispatchExactReasonSince(Reason::GPU_COMPLETION, execution, [] {}));
+  EXPECT_TRUE(wake.DispatchExactReasonSince(Reason::MESSAGE, messages, [] {}));
   wake.Close();
-  const auto closed = wake.WaitForReasonsUntil(wake.Snapshot(), execution, now);
-  EXPECT_TRUE(closed.closedAtReturn);
-  EXPECT_FALSE(CanProgressOwnerExecutionNotification(
-      initial, second.generationAtReturn, closed.generationAtReturn, wake.SnapshotFor(execution),
-      wake.SnapshotFor(others), closed.notified, closed.closedAtReturn));
+  EXPECT_TRUE(wake.WaitForReasonsUntil(wake.Snapshot(), all, now).closedAtReturn);
+  EXPECT_FALSE(wake.DispatchExactReasonSince(Reason::GPU_COMPLETION, execution, [] {}));
+}
+
+TEST(TestFullscreenGuiMaintenance, CompleteStaticObservationHasNoPeriodicDeadline)
+{
+  using namespace KODI::APPLICATION;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  CApplicationWakeSignal work;
+  GUIProcessingObservationScope scope(std::nullopt, true);
+  const auto observation = scope.GetObservation();
+  const auto generation = work.SnapshotGuiWork();
+  const auto deadline = FullscreenGuiMaintenanceDeadline(observation, now);
+  EXPECT_FALSE(deadline);
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now, true,
+                                                std::nullopt, generation));
+  work.Notify(ApplicationWakeReason::GPU_COMPLETION);
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(observation, deadline, now + 1s, true,
+                                               generation, work.SnapshotGuiWork()));
+  work.Notify(ApplicationWakeReason::GUI_STATE);
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now + 1s, true,
+                                                generation, work.SnapshotGuiWork()));
+  GUIProcessingObservationScope::ObserveDeadline(now + 80ms);
+  const auto timed = scope.GetObservation();
+  const auto timedDeadline = FullscreenGuiMaintenanceDeadline(timed, now);
+  EXPECT_EQ(timedDeadline, now + 80ms);
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(timed, timedDeadline, now + 79ms, true, 7, 7));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(timed, timedDeadline, now + 80ms, true, 7, 7));
+  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  const auto incomplete = scope.GetObservation();
+  EXPECT_EQ(FullscreenGuiMaintenanceDeadline(incomplete, now), now + 32ms);
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(incomplete, std::nullopt, now, true, 7, 7));
+}
+
+TEST(TestFullscreenGuiMaintenance, InformationCacheCoalescesOnlyUnreadInvalidations)
+{
+  class CCountingInfo : public INFO::InfoBool
+  {
+  public:
+    explicit CCountingInfo(INFO::InfoCacheEpoch& epoch)
+      : InfoBool("player.caching", 0, epoch), m_epoch(epoch)
+    {
+    }
+    void Update(int, const CGUIListItem*) override
+    {
+      ++updates;
+      m_value = !m_value;
+      if (invalidateDuringUpdate)
+      {
+        invalidateDuringUpdate = false;
+        m_epoch.Reset();
+      }
+    }
+    unsigned int updates{0};
+    bool invalidateDuringUpdate{false};
+  private:
+    INFO::InfoCacheEpoch& m_epoch;
+  };
+  INFO::InfoCacheEpoch epoch;
+  epoch.Reset();
+  epoch.Reset();
+  EXPECT_EQ(epoch.ObserveRead(), 1u);
+  CCountingInfo info(epoch);
+  EXPECT_TRUE(info.Get(0));
+  EXPECT_TRUE(info.Get(0));
+  EXPECT_EQ(info.updates, 1u);
+  epoch.Reset();
+  epoch.Reset();
+  EXPECT_EQ(epoch.ObserveRead(), 2u);
+  EXPECT_FALSE(info.Get(0));
+  EXPECT_EQ(info.updates, 2u);
+  epoch.Reset();
+  info.invalidateDuringUpdate = true;
+  EXPECT_TRUE(info.Get(0));
+  EXPECT_FALSE(info.Get(0));
+  EXPECT_EQ(info.updates, 4u);
+}
+
+TEST(TestFullscreenGuiMaintenance, CachedSkinExpressionRetainsInformationRefresh)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  INFO::InfoCacheEpoch epoch;
+  epoch.Reset();
+  INFO::InfoBool condition("player.caching", 0, epoch);
+  condition.Get(0); // Prime the cache outside the traversal.
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservationScope scope(std::nullopt, true);
+  EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  condition.Get(0); // No provider evaluation is required, but it is a dependency.
+  EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  EXPECT_EQ(FullscreenGuiMaintenanceDeadline(scope.GetObservation(), now), now + 32ms);
+}
+
+TEST(TestFullscreenGuiMaintenance, AVInformationPeekDoesNotConsumePendingWork)
+{
+  CDataCacheCore cache;
+  EXPECT_FALSE(cache.HasPendingAVInfoChanges());
+  cache.SignalVideoInfoChange();
+  cache.SignalAudioInfoChange();
+  EXPECT_TRUE(cache.HasPendingAVInfoChanges());
+  EXPECT_TRUE(cache.HasPendingAVInfoChanges());
+  EXPECT_TRUE(cache.HasAVInfoChanges());
+  EXPECT_FALSE(cache.HasPendingAVInfoChanges());
+  cache.SignalSubtitleInfoChange();
+  EXPECT_TRUE(cache.HasPendingAVInfoChanges());
+  EXPECT_TRUE(cache.HasAVInfoChanges());
+  EXPECT_FALSE(cache.HasAVInfoChanges());
 }

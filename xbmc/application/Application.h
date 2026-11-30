@@ -24,6 +24,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <string>
@@ -47,6 +50,48 @@ namespace KODI::APPLICATION
 {
 struct OwnerRenderPassOpportunity;
 enum class OwnerNativeWork;
+
+// Acknowledgement of one external guard acquisition (or withdrawal), not a
+// grant to access graphics. The existing frame-move guard still owns that grant.
+class ExternalFrameMoveAdmission
+{
+public:
+  void Register()
+  {
+    std::lock_guard lock(m_mutex);
+    ++m_pending;
+  }
+
+  void Settle()
+  {
+    {
+      std::lock_guard lock(m_mutex);
+      --m_pending;
+      ++m_generation;
+    }
+    m_changed.notify_all();
+  }
+
+  [[nodiscard]] std::optional<std::uint64_t> ObservePending()
+  {
+    std::lock_guard lock(m_mutex);
+    if (m_pending == 0)
+      return std::nullopt;
+    return m_generation;
+  }
+
+  void WaitForAdmission(std::uint64_t observed)
+  {
+    std::unique_lock lock(m_mutex);
+    m_changed.wait(lock, [&] { return m_generation != observed; });
+  }
+
+private:
+  std::mutex m_mutex;
+  std::condition_variable m_changed;
+  unsigned int m_pending{0};
+  std::uint64_t m_generation{0};
+};
 }
 namespace KODI::UTILS
 {
@@ -250,24 +295,32 @@ protected:
   bool m_cancelPlayback{false};
 
   std::chrono::time_point<std::chrono::steady_clock> m_lastRenderTime;
-  //! When a render pass last drew GUI content. While the GUI keeps changing, the owner loop must
-  //! keep running passes during a presentation-feedback wait: they produce its next frame.
-  std::chrono::time_point<std::chrono::steady_clock> m_lastGuiRenderExecutionTime;
   //! The active window when the window manager last processed the GUI; see RenderFrame().
   int m_lastProcessedActiveWindow{-1};
   std::optional<KODI::GUILIB::GUIProcessingObservation> m_guiProcessingObservation;
-  // A previous complete traversal may bound maintenance, but is never reused
-  // as the current pass's GUI processing observation.
+  // The observation and its absolute maintenance boundary belong to the same
+  // completed traversal. Unrelated owner wakes do not renew that boundary.
+  bool m_guiProcessingDeferred{false};
   std::optional<std::chrono::steady_clock::time_point> m_fullscreenGuiProcessDeadline;
-  uint64_t m_fullscreenGuiWorkGeneration{0};
+  std::optional<uint64_t> m_fullscreenGuiWorkGeneration;
   uint64_t m_guiWorkAtPassStart{0};
   // Owner-local cursor for execution hints, independent of the all-work wait snapshot.
   uint64_t m_lastOwnerExecutionNotification{0};
+  uint64_t m_lastOwnerRendererRetirementNotification{0};
   uint64_t m_lastOwnerFeedbackNotification{0};
-  uint64_t m_lastOwnerWsiNotification{0};
   uint64_t m_lastOwnerVideoPreparationNotification{0};
+  uint64_t m_lastOwnerVideoAdmissionNotification{0};
+  uint64_t m_lastOwnerVideoReplenishmentNotification{0};
+  uint64_t m_lastOwnerMediaMaintenanceNotification{0};
+  // Independent queue witnesses; window and application message queues may
+  // publish to one another while their dispatch is in progress.
+  std::optional<uint64_t> m_ownerWindowMessagesServiced;
+  std::optional<uint64_t> m_ownerMessagesServiced;
+  std::optional<uint64_t> m_ownerInputServiced;
+  std::optional<int> m_ownerInputWindow;
   //! GUI frame time of the last executed GUI render; see the same-frame-time skip in FrameMove.
   std::optional<unsigned int> m_lastGuiRenderedFrameTime;
+  std::optional<uint64_t> m_lastOwnerGuiPublicationWork;
   bool m_skipGuiRender = false;
   bool m_lastGuiRenderHadVideoGuiWork{true};
 
@@ -284,29 +337,37 @@ public:
 
 private:
   void StartDeferredStartupVideoPlaybackIfReady();
-  void ProcessImmediateOwnerWork();
+  void DispatchOwnerProcessWork(bool notificationDriven);
+  void ProcessImmediateOwnerWork(bool notificationDriven);
   void ServiceApplicationMaintenance();
   bool DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork operation,
-                               std::optional<uint64_t> returnedGeneration = std::nullopt,
-                               uint64_t passGeneration = 0);
-  void ResetOwnerFrameMoveObservation(bool processEvents, bool processGUI);
-  void DispatchOwnerInputWork(bool processEvents, bool processGUI);
+                               bool* nativeProgressed = nullptr);
+  bool DispatchOwnerFrameWork(bool processEvents, bool processGUI, bool notificationDriven,
+                              bool* nativeProgressed = nullptr);
+  void ResetOwnerGuiProcessingObservation();
+  std::optional<KODI::GUILIB::GUIProcessingObservation> CurrentOwnerGuiObservation() const;
+  void DispatchOwnerInputWork(bool processEvents, bool processGUI,
+                              bool notificationDriven = false);
   void DispatchOwnerGuiWork(bool processEvents,
                             bool processGUI,
+                            bool notificationDriven,
                             KODI::UTILS::FlightDiagnosticSpan& frameMoveSpan);
-  void DispatchOwnerGuiPublication();
-  void DispatchOwnerMediaWork();
+  // True means the owner considered a qualified scope, not GPU completion.
+  bool DispatchOwnerGuiPublication();
+  void DispatchOwnerMediaWork(bool notificationDriven, bool deadlineWorkAttempted,
+                              bool* nativeProgressed);
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
   GetApplicationMaintenanceDeadline() const;
-  void WaitForNonRenderingWork(std::chrono::steady_clock::time_point passStart,
-                               uint64_t wakeGeneration);
 
   using RenderPassOpportunity = KODI::APPLICATION::OwnerRenderPassOpportunity;
-  [[nodiscard]] RenderPassOpportunity RenderFrame();
-  void DispatchDueOwnerNativeWork(
-      const RenderPassOpportunity& pass,
-      uint64_t wakeGeneration,
-      std::optional<std::chrono::steady_clock::time_point> ownerMaintenanceDeadline);
+  [[nodiscard]] RenderPassOpportunity DispatchOwnerRenderWork(
+      bool notificationDriven, bool deadlineWorkAttempted, bool nativeProgressed);
+  void ResetOwnerGuiInfoCache();
+  [[nodiscard]] RenderPassOpportunity DispatchCompatibilityRender(
+      bool ownerGuiConsidered = false, std::optional<bool> ownerPermission = std::nullopt);
+  [[nodiscard]] RenderPassOpportunity RenderFrame(bool ownerGuiConsidered);
+  bool DispatchOwnerPresentationWork(bool allowReadyRelease,
+                                     bool* nativeProgressed = nullptr);
 
   //! Idle-wait counters reported by the owner loop's periodic summary.
   struct RenderPassIdleCounters
@@ -325,21 +386,20 @@ private:
     uint64_t idleVideoSelectionWaits{0};
     uint64_t idleVideoSelectionWaitsNotified{0};
   };
-  //! The single owner of the wait after a render pass: GPU progress for a held output, then the
-  //! application work signal (input, messages, frame callback, presentation feedback). Used by
-  //! Run() and by every ProcessRenderLoop() pass, so a pass that presented nothing never re-runs
-  //! the render path before the event it is waiting for.
-  void WaitForRenderOpportunity(const RenderPassOpportunity& pass,
-                                uint64_t appIteration,
-                                uint64_t wakeGeneration,
-                                RenderPassIdleCounters* counters,
-                                KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
-                                const std::optional<KODI::GUILIB::GUIProcessingObservation>&
-                                    ownerObservation = std::nullopt,
-                                std::optional<std::chrono::steady_clock::time_point>
-                                    ownerMaintenanceDeadline = std::nullopt);
-  bool CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer,
-                                         bool requireProcessInfo = false);
+  //! Common owner wait boundary. A null render pass retains non-rendering compatibility
+  //! servicing; nested render loops retain their existing exact backend wait scope.
+  void WaitForOwnerOpportunity(const RenderPassOpportunity* renderPass,
+                               std::chrono::steady_clock::time_point passStart,
+                               uint64_t appIteration,
+                               uint64_t wakeGeneration,
+                               RenderPassIdleCounters* counters,
+                               KODI::UTILS::CRefreshPassBudgetSamples* outputWaitNs,
+                               const std::optional<KODI::GUILIB::GUIProcessingObservation>&
+                                   ownerObservation = std::nullopt,
+                               std::optional<std::chrono::steady_clock::time_point>
+                                   ownerMaintenanceDeadline = std::nullopt,
+                               bool scopedRenderLoop = false);
+  bool CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer);
   void RetireGraphicsSessionAuthority();
   void PrintStartupLog();
   void ResetCurrentItem();
@@ -353,10 +413,7 @@ private:
       m_frameMoveGuard; /*!< critical section for synchronizing GUI actions from inside and outside (python) */
   std::atomic_uint
       m_WaitingExternalCalls; /*!< counts threads which are waiting to be processed in FrameMove */
-  unsigned int m_ProcessedExternalCalls =
-      0; /*!< counts calls which are processed during one "door open" cycle in FrameMove */
-  unsigned int m_ProcessedExternalDecay =
-      0; /*!< counts to close door after a few frames of no python activity */
+  KODI::APPLICATION::ExternalFrameMoveAdmission m_externalFrameMoveAdmission;
   int m_ExitCode{EXITCODE_QUIT};
   std::shared_ptr<CFileItem> m_itemCurrentFile; //!< Currently playing file
   CEvent m_playerEvent;

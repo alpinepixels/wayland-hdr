@@ -805,7 +805,13 @@ void CGUIWindowManager::Delete(int id)
   {
     std::shared_ptr<CGUIWindow> pWindow = it->second;
     Remove(id);
+    const bool firstPendingDeletion = m_deleteWindows.empty();
     m_deleteWindows.emplace_back(std::move(pWindow));
+    if (firstPendingDeletion)
+    {
+      if (auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+    }
   }
 }
 
@@ -1539,6 +1545,16 @@ bool CGUIWindowManager::HasUnrenderedGuiChanges() const
 
 bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
 {
+  return CanUseGuiOnlyWindow(false);
+}
+
+bool CGUIWindowManager::HasQualifiedGuiOnlyPublicationWork() const
+{
+  return CanUseGuiOnlyWindow(true);
+}
+
+bool CGUIWindowManager::CanUseGuiOnlyWindow(bool requirePublicationWork) const
+{
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   // Window rendering capability and the current control tree replace the ID allowlist.
@@ -1548,15 +1564,21 @@ bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
       CGUIControlProfiler::IsRunning())
     return false;
 
-  if (HasPendingGuiPublication() || m_unrenderedGuiChanges.load(std::memory_order_acquire) ||
-      !m_dirtyregions.empty() || HasPendingInvalidation())
+  const bool publicationWork = HasPendingGuiPublication() ||
+      m_unrenderedGuiChanges.load(std::memory_order_acquire) || !m_dirtyregions.empty() ||
+      HasPendingInvalidation();
+  if (!requirePublicationWork && publicationWork)
     return false;
 
   auto* window = GetWindow(activeWindow);
   if (!window || window->IsDialog() || window->IsCustom() ||
       !window->SupportsGuiOnlyRetention() || !window->HasProcessed() ||
-      window->IsControlDirty() || window->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+      window->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
       window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+    return false;
+
+  const bool controlDirty = window->IsControlDirty();
+  if (requirePublicationWork ? !(publicationWork || controlDirty) : controlDirty)
     return false;
 
   // Inactive dialogs do not participate in the current composition.
@@ -1570,7 +1592,7 @@ bool CGUIWindowManager::CanRetainGuiOnlyWindow() const
   return window->CanRetainGuiOnlyControl();
 }
 
-bool CGUIWindowManager::HasStableVideoOsd() const
+bool CGUIWindowManager::HasStableVideoOsd(bool allowEmpty) const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || m_waitingForWindowClose ||
@@ -1583,7 +1605,7 @@ bool CGUIWindowManager::HasStableVideoOsd() const
       fullscreen->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
     return false;
 
-  return HasQualifiedVideoDialogs(false);
+  return (allowEmpty && m_activeDialogs.empty()) || HasQualifiedVideoDialogs(false);
 }
 
 bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing) const
@@ -1734,7 +1756,14 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
       nextAnimationDeadline = now +
           std::chrono::nanoseconds(phase->refreshNs - phase->sinceVblankNs);
   }
-  KODI::GUILIB::GUIProcessingObservationScope processingObservation(nextAnimationDeadline);
+  // Only the built-in fullscreen window is eligible for a complete static
+  // observation. Providers and opaque dialog processing below can revoke it.
+  const bool observeCompleteInformationDependencies =
+      winSystem->UsesNativeOwnerMediaExecution() &&
+      GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
+      dynamic_cast<CGUIWindowFullScreen*>(GetWindow(WINDOW_FULLSCREEN_VIDEO)) != nullptr;
+  KODI::GUILIB::GUIProcessingObservationScope processingObservation(
+      nextAnimationDeadline, observeCompleteInformationDependencies);
   m_dirtyregions.clear();
   const bool recordDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   uint64_t inactiveDialogCalls = 0;
@@ -1819,6 +1848,10 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
     // snapshot: an earlier dialog may open or close another dialog.
     if (window && window->IsDialog() && window->NeedsDialogProcessing())
     {
+      // An admitted dialog may have custom DoProcess/visibility/timer work
+      // outside the info providers. Do not certify notification-only sleep
+      // merely because it contributes no dirty region on this pass.
+      KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
       window->DoProcess(currentTime, m_dirtyregions);
       // IsDialogRunning may dispatch into an add-on implementation. Only
@@ -2107,6 +2140,14 @@ bool CGUIWindowManager::Render()
 
   const bool previouslyUnrendered =
       m_unrenderedGuiChanges.exchange(false, std::memory_order_acq_rel);
+  // A zero-age native producer redraws the entire target. The Process list
+  // has already been copied into the tracker and its obligation was just
+  // consumed. Do not expose that old list as new work to the next owner
+  // dispatch. Clear before callbacks so new processing or invalidation
+  // remains visible. Partial-redraw and nested paths retain their contract.
+  if (bufferAge == 0 && !IsNested() &&
+      CServiceBroker::GetWinSystem()->GetName() == "wayland-vulkan")
+    m_dirtyregions.clear();
   bool hasRendered = false;
   const auto renderPreparedPass = [&]()
   {
@@ -2213,7 +2254,12 @@ void CGUIWindowManager::AfterRender()
     if (m_waitingForWindowClose && !m_pendingWindowTransitions.empty() &&
         m_pendingWindowTransitions.front().closingWindowID == pWindow->GetID() &&
         !pWindow->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+    {
       m_waitingForWindowClose = false;
+      // The exact close completion makes the queued continuation actionable.
+      if (auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+    }
   }
 
   // make copy of vector as we may remove items from it as we go
@@ -2257,41 +2303,65 @@ void CGUIWindowManager::AfterRender()
 
 void CGUIWindowManager::FrameMove()
 {
+  ServiceOwnerFrameMove(false);
+}
+
+void CGUIWindowManager::ServiceOwnerFrameMove(bool retainedProcessing)
+{
+  assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  std::unique_lock lock(winSystem->GetGfxContext());
   KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
       KODI::UTILS::FlightGuiPathReason::GUI_WINDOW_FRAME_MOVE,
       {static_cast<uint64_t>(GetActiveWindow()), m_activeDialogs.size(), 0, 0, 0, 0, 0, 0, 0});
-  assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
-  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
-  if(m_iNested == 0)
+  // Deferred deletions belong to the outer GUI owner, not to a control traversal.
+  // Detach the accepted batch before invoking window code; any later enqueue keeps
+  // its own wake and remains pending for another outer pass.
+  if (m_iNested == 0 && !m_deleteWindows.empty())
   {
-    // delete any windows queued for deletion
-    for (const auto& window : m_deleteWindows)
-    {
-      // Free any window resources
+    auto deletions = std::exchange(m_deleteWindows, {});
+    for (const auto& window : deletions)
       window->FreeResources(true);
-    }
-    m_deleteWindows.clear();
   }
 
-  CGUIWindow* pWindow = GetWindow(GetActiveWindow());
-  if (pWindow)
-    pWindow->FrameMove();
-  // update any dialogs - we take a copy of the vector as some dialogs may close themselves
-  // during this call
-  auto dialogs = m_activeDialogs;
-  for (const auto& window : dialogs)
-  {
+  // Recheck the scope after servicing deletions. A nested caller, transition or
+  // unqualified backend must retain the established per-frame window contract.
+  const bool deferred = retainedProcessing && winSystem->UsesNativeOwnerMediaExecution() &&
+                        m_iNested == 0 && GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
+                        !m_waitingForWindowClose && m_pendingWindowTransitions.empty();
+  CGUIWindow* const window = GetWindow(GetActiveWindow());
+  const bool moveWindow = window && (!deferred || window->NeedsFrameMoveDuringDeferredProcessing());
+
+  frameMoveSpan.SetFact(2, deferred);
+  frameMoveSpan.SetFact(3, moveWindow);
+  if (moveWindow)
     window->FrameMove();
-  }
 
-  // Window-close animations are progressed by the ordinary application owner and rendered only
-  // when the normal Wayland callback gate permits it. Do not pump a nested render loop while an
-  // activation/back action is waiting for the close transition to finish.
-  if (m_iNested == 0)
+  // Preserve a lifetime snapshot for callbacks that can close or open dialogs.
+  // Do not copy retained no-op dialogs merely to call their empty FrameMove.
+  std::vector<std::shared_ptr<CGUIWindow>> dialogs;
+  if (deferred && m_iNested == 0 && GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
+      !m_waitingForWindowClose && m_pendingWindowTransitions.empty())
+  {
+    for (const auto& dialog : m_activeDialogs)
+    {
+      if (dialog->NeedsFrameMoveDuringDeferredProcessing())
+        dialogs.emplace_back(dialog);
+    }
+  }
+  else
+    dialogs = m_activeDialogs;
+  frameMoveSpan.SetFact(4, dialogs.size());
+  for (const auto& dialog : dialogs)
+    dialog->FrameMove();
+
+  // Close continuation is a separate lifecycle obligation. Retain exact close
+  // completion and history validation; never advance it from a nested GUI pass.
+  if (m_iNested == 0 && (m_waitingForWindowClose || !m_pendingWindowTransitions.empty()))
     AdvancePendingWindowTransitions();
 
-  if (CServiceBroker::GetWinSystem()->GetName() != "wayland-vulkan")
+  if (winSystem->GetName() != "wayland-vulkan")
     CServiceBroker::GetGUI()->GetInfoManager().UpdateAVInfo();
 }
 

@@ -23,6 +23,7 @@ public:
   bool OnAction(const CAction &action) override;
   void ClearBackground() override;
   void FrameMove() override;
+  bool NeedsFrameMoveDuringDeferredProcessing() const override;
   void Process(unsigned int currentTime, CDirtyRegionList &dirtyregion) override;
   void Render() override;
   void RenderEx() override;

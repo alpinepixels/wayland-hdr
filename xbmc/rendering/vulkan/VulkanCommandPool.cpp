@@ -129,6 +129,7 @@ VulkanCommandPool::VulkanCommandPool(VkDevice device,
     m_api(api),
     m_slots(capacity)
 {
+  m_pendingCompletionSlots.reserve(capacity);
 }
 
 VulkanCommandPool::~VulkanCommandPool()
@@ -149,6 +150,7 @@ VulkanCommandPool::VulkanCommandPool(VulkanCommandPool&& other) noexcept
     m_timestampPeriod(other.m_timestampPeriod),
     m_gpuTimestampCapture(std::exchange(other.m_gpuTimestampCapture, false)),
     m_slots(std::move(other.m_slots)),
+    m_pendingCompletionSlots(std::move(other.m_pendingCompletionSlots)),
     m_abandonedForDeviceTeardown(std::exchange(other.m_abandonedForDeviceTeardown, false)),
     m_lastSubmitAttempted(std::exchange(other.m_lastSubmitAttempted, false)),
     m_lastSubmitResult(std::exchange(other.m_lastSubmitResult, VK_SUCCESS))
@@ -180,6 +182,7 @@ VulkanCommandPool& VulkanCommandPool::operator=(VulkanCommandPool&& other) noexc
     m_timestampPeriod = other.m_timestampPeriod;
     m_gpuTimestampCapture = std::exchange(other.m_gpuTimestampCapture, false);
     m_slots = std::move(other.m_slots);
+    m_pendingCompletionSlots = std::move(other.m_pendingCompletionSlots);
     m_abandonedForDeviceTeardown =
         std::exchange(other.m_abandonedForDeviceTeardown, false);
     m_lastSubmitAttempted = std::exchange(other.m_lastSubmitAttempted, false);
@@ -478,6 +481,7 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
                      VulkanCommandSubmissionDisposition::SUBMITTED, VK_SUCCESS};
     return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
   }
+  m_pendingCompletionSlots.push_back(recording.slot);
   acceptedSubmission = *dependency;
   return VulkanCommandSubmitStatus::SUCCESS;
 }
@@ -657,6 +661,7 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
                      VulkanCommandSubmissionDisposition::SUBMITTED, VK_SUCCESS};
     return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
   }
+  m_pendingCompletionSlots.push_back(recording.slot);
   acceptedSubmission = *dependency;
   return VulkanCommandSubmitStatus::SUCCESS;
 }
@@ -841,8 +846,9 @@ std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingRu
     return std::nullopt;
 
   const Slot* earliest = nullptr;
-  for (const auto& slot : m_slots)
+  for (const auto index : m_pendingCompletionSlots)
   {
+    const auto& slot = m_slots[index];
     // SUBMITTED_PENDING is established only after accepted submission and marker issue.
     // Unknown, foreign and evidence-unavailable commands retain their own obligations.
     if (slot.state != VulkanCommandSlotState::SUBMITTED_PENDING || slot.origin != origin ||
@@ -1037,6 +1043,17 @@ bool VulkanCommandPool::MatchesObligation(
 
 void VulkanCommandPool::ReleaseSlot(Slot& slot) noexcept
 {
+  if (slot.state == VulkanCommandSlotState::SUBMITTED_PENDING)
+  {
+    const auto index = static_cast<std::size_t>(&slot - m_slots.data());
+    const auto pending = std::find(m_pendingCompletionSlots.begin(),
+                                   m_pendingCompletionSlots.end(), index);
+    if (pending != m_pendingCompletionSlots.end())
+    {
+      *pending = m_pendingCompletionSlots.back();
+      m_pendingCompletionSlots.pop_back();
+    }
+  }
   slot.state = VulkanCommandSlotState::FREE;
   slot.instance = {};
   slot.origin = {};
@@ -1092,6 +1109,7 @@ void VulkanCommandPool::DestroyAfterTerminalAuthority() noexcept
       m_device != VK_NULL_HANDLE)
     m_api.destroyCommandPool(m_device, m_pool, nullptr);
   m_abandonedForDeviceTeardown = true;
+  m_pendingCompletionSlots.clear();
   m_pool = VK_NULL_HANDLE;
   m_completionAuthority = nullptr;
   m_device = VK_NULL_HANDLE;

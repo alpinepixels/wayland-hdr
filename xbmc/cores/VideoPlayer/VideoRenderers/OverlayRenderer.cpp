@@ -11,8 +11,10 @@
 
 #include "OverlayRendererUtil.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
+#include "application/ApplicationWakeSignal.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayLibass.h"
@@ -35,6 +37,19 @@
 
 using namespace KODI;
 using namespace OVERLAY;
+
+namespace
+{
+void NotifyNativeSubtitleMaintenance()
+{
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->UsesNativeOwnerMediaExecution())
+    return;
+
+  if (const auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::RENDER_MANAGER_MAINTENANCE);
+}
+} // namespace
 
 COverlay::COverlay()
 {
@@ -913,24 +928,32 @@ std::shared_ptr<COverlay> CRenderer::Convert(SElement& e)
 
 void CRenderer::Notify(const Observable& obs, const ObservableMessage msg)
 {
+  bool ownerMaintenanceRequired = false;
   switch (msg)
   {
     case ObservableMessageSettingsChanged:
     {
       m_isSettingsChanged = true;
+      ownerMaintenanceRequired = true;
       break;
     }
     case ObservableMessagePositionChanged:
     {
-      std::unique_lock lock(m_section);
-      m_contentState.Invalidate();
-      m_subtitlePositionReference.reset();
-      m_subtitlePositionSavePending = false;
+      {
+        std::unique_lock lock(m_section);
+        m_contentState.Invalidate();
+        m_subtitlePositionReference.reset();
+        m_subtitlePositionSavePending = false;
+      }
+      ownerMaintenanceRequired = true;
       break;
     }
     default:
       break;
   }
+
+  if (ownerMaintenanceRequired)
+    NotifyNativeSubtitleMaintenance();
 }
 
 void CRenderer::LoadSettings(const RESOLUTION_INFO& resInfo)

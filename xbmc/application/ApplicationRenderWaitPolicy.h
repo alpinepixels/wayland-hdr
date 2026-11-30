@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "application/ApplicationWakeSignal.h"
 #include "guilib/GUIProcessingObservation.h"
 #include "windowing/WinSystem.h"
 
@@ -34,6 +35,10 @@ struct OwnerRenderPassOpportunity
   bool idleAwaitingVideoSelection{false};
   bool postPresentationCallback{false};
   bool idleAwaitingFeedback{false};
+  bool ownerExecutionBlocked{false};
+  bool ownerProducerIdle{false};
+  bool ownerReobserve{false};
+  std::optional<std::chrono::steady_clock::time_point> ownerDeadline;
 };
 
 enum class OwnerRenderBoundary
@@ -106,6 +111,24 @@ inline constexpr OwnerRenderPassOpportunity DescribeOwnerRenderPass(
   return pass;
 }
 
+//! Compatibility admission is explicit. A consumed lifecycle refusal cannot be
+//! turned into a second query, even if a collector has outstanding work.
+inline bool ShouldDispatchOwnerCompatibility(OwnerCompatibilityWork work,
+                                              std::optional<bool> lifecyclePermission) noexcept
+{
+  return lifecyclePermission.has_value() ? *lifecyclePermission
+                                         : work != OwnerCompatibilityWork::NONE;
+}
+
+//! A previously observed lifecycle permission is consumed exactly once. Do not
+//! use optional::value_or here: its argument would query the gate eagerly.
+template<class QueryGate>
+inline bool ResolveOwnerRenderPermission(std::optional<bool> lifecyclePermission,
+                                         QueryGate&& queryGate)
+{
+  return lifecyclePermission ? *lifecyclePermission : queryGate();
+}
+
 //! Absolute owner deadlines remain distinct from absent obligations and may only shorten
 //! an existing wait. Reusing an observation must not restart its time budget.
 inline std::chrono::steady_clock::time_point BoundOwnerWaitDeadline(
@@ -123,6 +146,18 @@ inline std::chrono::steady_clock::time_point BoundOwnerWaitDeadline(
   return existing;
 }
 
+//! Independently armed maintenance services contribute their earliest deadline.
+inline std::optional<std::chrono::steady_clock::time_point> EarliestOwnerDeadline(
+    std::optional<std::chrono::steady_clock::time_point> first,
+    std::optional<std::chrono::steady_clock::time_point> second) noexcept
+{
+  if (!first)
+    return second;
+  if (!second)
+    return first;
+  return std::min(*first, *second);
+}
+
 //! An unarmed service has no obligation. An expired deadline remains due until serviced.
 inline bool OwnerMaintenanceDue(std::optional<std::chrono::steady_clock::time_point> deadline,
                                 std::chrono::steady_clock::time_point now) noexcept
@@ -130,10 +165,45 @@ inline bool OwnerMaintenanceDue(std::optional<std::chrono::steady_clock::time_po
   return deadline && now >= *deadline;
 }
 
+//! Native VideoPlayer uses the classified owner services in the ordinary open-port scope.
+//! Registry traversal belongs to compatibility players/backends and non-owner callers.
+inline constexpr bool ShouldDriveOwnerMediaLoop(bool nativeOwnerExecution,
+                                                 bool openNotificationScope) noexcept
+{
+  return !nativeOwnerExecution || !openNotificationScope;
+}
+
+//! A native owner admission can publish a renderer configuration request from the decoder.
+inline constexpr CApplicationWakeSignal::ReasonMask NativeOwnerVideoAdmissionReasons() noexcept
+{
+  return CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION);
+}
+
+//! Queue replenishment restores GUI admission state without retrying renderer configuration.
+inline constexpr CApplicationWakeSignal::ReasonMask NativeOwnerVideoReplenishmentReasons() noexcept
+{
+  return CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+}
+
+//! RenderManager maintenance is a separate owner obligation, not a compatibility render pass.
+inline constexpr CApplicationWakeSignal::ReasonMask NativeOwnerMediaMaintenanceReasons() noexcept
+{
+  return CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::RENDER_MANAGER_MAINTENANCE);
+}
+
+//! The native owner path is available only when the window system supports it and the active
+//! player is the video player. RetroPlayer and other clients keep DriveRenderLoop servicing.
+inline constexpr bool ShouldUseNativeOwnerMediaExecution(bool windowSystemCapability,
+                                                          bool activeVideoPlayer) noexcept
+{
+  return windowSystemCapability && activeVideoPlayer;
+}
+
 enum class OwnerNativeWork
 {
   NONE,
   EXECUTION,
+  RENDERER_RETIREMENT,
   PRESENTATION_FEEDBACK,
   WSI_FENCE_READINESS,
   VIDEO_PREPARATION,
@@ -141,32 +211,201 @@ enum class OwnerNativeWork
   PRESENTATION_RELEASE,
 };
 
-//! Decide one native deadline obligation from a single observation. Concurrent
-//! due deadlines, unknown GUI authority or competing notifications still require
-//! the ordinary owner pass; this decision grants no backend resource authority.
-inline OwnerNativeWork SelectDueOwnerNativeWork(
-    const OwnerRenderPassOpportunity& pass,
+//! Choose from current backend obligations, not a preceding render classification.
+//! A held output keeps priority over selection until its release is reconciled.
+//! Only the ordinary owner boundary may probe an unheld ready output; the
+//! deadline boundary must not speculate. Neither boundary consumes a stale observation.
+inline OwnerNativeWork SelectCurrentOwnerPresentationWork(
     const OwnerPresentationDeadlines& deadlines,
     std::optional<std::chrono::steady_clock::time_point> applicationMaintenance,
-    std::optional<std::chrono::steady_clock::time_point> guiMaintenance,
     std::chrono::steady_clock::time_point now,
-    uint64_t observedGeneration,
-    uint64_t currentGeneration,
-    bool closed) noexcept
+    bool allowReadyRelease,
+    bool unchangedWork) noexcept
 {
-  if (pass.frameCallbackPending || closed || observedGeneration != currentGeneration ||
-      OwnerMaintenanceDue(applicationMaintenance, now) || !guiMaintenance || now >= *guiMaintenance)
+  if (!unchangedWork || OwnerMaintenanceDue(applicationMaintenance, now))
     return OwnerNativeWork::NONE;
-
-  const bool releaseDue = OwnerMaintenanceDue(deadlines.presentationRelease, now);
-  const bool selectionDue = OwnerMaintenanceDue(deadlines.videoSelection, now);
-  if (releaseDue && !selectionDue && pass.idleAwaitingRelease &&
-      pass.readiness.QualifiedReleaseHold() && !pass.readiness.sdrExecutionOutstanding &&
-      !pass.readiness.videoAdmissionIdle && !pass.readiness.settledGui)
-    return OwnerNativeWork::PRESENTATION_RELEASE;
-  if (selectionDue && !releaseDue && pass.idleAwaitingVideoSelection)
+  if (deadlines.presentationRelease)
+    return OwnerMaintenanceDue(deadlines.presentationRelease, now)
+               ? OwnerNativeWork::PRESENTATION_RELEASE
+               : OwnerNativeWork::NONE;
+  if (OwnerMaintenanceDue(deadlines.videoSelection, now))
     return OwnerNativeWork::VIDEO_SELECTION;
-  return OwnerNativeWork::NONE;
+  return allowReadyRelease ? OwnerNativeWork::PRESENTATION_RELEASE : OwnerNativeWork::NONE;
+}
+
+//! Project a fresh backend-certified future obligation onto the existing wait
+//! boundary, without inventing a render pass or extending its deadline.
+inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerDeadlineWait(
+    const OwnerPresentationDeadlines& deadlines,
+    std::chrono::steady_clock::time_point now,
+    bool unchangedWork) noexcept
+{
+  if (!unchangedWork)
+    return std::nullopt;
+  // A held release owns the dispatch frontier. An expired selection behind it
+  // cannot turn the still-current release into an immediate retry loop.
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  if (deadlines.presentationRelease)
+  {
+    if (*deadlines.presentationRelease <= now)
+      return std::nullopt;
+    readiness.releaseHeld = true;
+  }
+  else if (deadlines.videoSelection && *deadlines.videoSelection > now)
+    readiness.earlyVideoSelection = true;
+  else
+    return std::nullopt;
+  auto pass = DescribeOwnerRenderPass(readiness);
+  pass.ownerDeadline = readiness.releaseHeld ? deadlines.presentationRelease : deadlines.videoSelection;
+  return pass;
+}
+
+//! An exact submitted current frame with an empty scheduler waits on producer
+//! notification, not another compatibility draw or unresolved admission retry.
+inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerVideoWait(
+    const OwnerVideoWaitObservation& observation,
+    std::chrono::steady_clock::time_point now,
+    bool unchangedWork) noexcept
+{
+  if (!unchangedWork || observation.compatibilityWork != OwnerCompatibilityWork::NONE)
+    return std::nullopt;
+  if (observation.deadlines.presentationRelease || observation.deadlines.videoSelection)
+    return DescribeOwnerDeadlineWait(observation.deadlines, now, true);
+  if (!observation.producerIdle)
+    return std::nullopt;
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  readiness.videoAdmissionIdle = true;
+  auto pass = DescribeOwnerRenderPass(readiness);
+  pass.ownerProducerIdle = true;
+  return pass;
+}
+
+//! A retry is independent only when the backend has identified its actual owner.
+//! In particular, a default/unknown observation cannot suppress compatibility.
+inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerVideoRetry(
+    const OwnerVideoWaitObservation& observation, bool unchangedWork) noexcept
+{
+  if (!unchangedWork || observation.compatibilityWork != OwnerCompatibilityWork::NONE ||
+      observation.retry == OwnerVideoRetry::NONE)
+    return std::nullopt;
+  OwnerRenderPassOpportunity pass;
+  pass.idlePresentPass = true;
+  pass.idleAwaitingVideoSelection = observation.retry == OwnerVideoRetry::SELECTION;
+  pass.idleAwaitingRelease = observation.retry == OwnerVideoRetry::RELEASE;
+  return pass;
+}
+
+//! A current native callback is an existing scheduling obligation, not a request to
+//! query PrepareRenderFrame again. A due independent operation retains priority.
+inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerCallbackWait(
+    uint64_t callbackIdentity,
+    const OwnerPresentationDeadlines& deadlines,
+    std::chrono::steady_clock::time_point now,
+    bool unchangedWork) noexcept
+{
+  if (!callbackIdentity || !unchangedWork || OwnerMaintenanceDue(deadlines.videoSelection, now) ||
+      OwnerMaintenanceDue(deadlines.presentationRelease, now))
+    return std::nullopt;
+  OwnerPresentationReadiness readiness;
+  readiness.postPresentationCallback = true;
+  auto pass = DescribeOwnerRenderPass(readiness);
+  pass.pendingFrameCallbackIdentity = callbackIdentity;
+  return pass;
+}
+
+//! A superseded positive observation or exact native progression (selected publication,
+//! accepted composition, submitted-step advancement) requires a fresh owner pass,
+//! not a second rendering collector. Never discard
+//! an observed lifecycle/callback permission (including a refusal), and never
+//! apply this to an unqualified GUI or playback scope.
+inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerReobserve(
+    bool qualifiedScope,
+    std::optional<bool> lifecyclePermission,
+    bool unchangedWork,
+    bool backendObligationObserved,
+    bool nativeProgressed) noexcept
+{
+  if (!qualifiedScope || lifecyclePermission.has_value() ||
+      (!nativeProgressed && (unchangedWork || !backendObligationObserved)))
+    return std::nullopt;
+  OwnerRenderPassOpportunity pass;
+  pass.idlePresentPass = true;
+  pass.ownerReobserve = true;
+  return pass;
+}
+
+//! Native owner waits use the current absolute obligation. An expired or replaced
+//! independently admitted deadline returns to dispatch, never to legacy pacing.
+inline std::optional<std::chrono::steady_clock::time_point> NativeOwnerWaitDeadline(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now,
+    bool exactExecution) noexcept
+{
+  if (pass.ownerReobserve)
+    return now;
+  const auto exact = DescribeOwnerDeadlineWait(current, now, true);
+  if (pass.ownerDeadline)
+    return exact && exact->ownerDeadline == pass.ownerDeadline &&
+                   exact->idleAwaitingRelease == pass.idleAwaitingRelease &&
+                   exact->idleAwaitingVideoSelection == pass.idleAwaitingVideoSelection
+               ? exact->ownerDeadline : std::optional{now};
+  if (exact && (pass.idleAwaitingRelease || pass.idleAwaitingVideoSelection))
+    return exact->ownerDeadline;
+  if (exact && pass.idleAwaitingVideoAdmission && pass.readiness.videoAdmissionIdle)
+    return std::min(*exact->ownerDeadline, now + std::chrono::milliseconds(15));
+  if (pass.idleAwaitingOutput && !exactExecution)
+    return now + std::chrono::milliseconds(2); // unnotified WSI/lifecycle fallback
+  if (pass.ownerProducerIdle)
+  {
+    if (OwnerMaintenanceDue(current.videoSelection, now) ||
+        OwnerMaintenanceDue(current.presentationRelease, now))
+      return now;
+    // Reuse the existing unnotified-input bound, never the unresolved 1 ms
+    // admission retry. The outer owner wait still bounds all real deadlines.
+    return now + std::chrono::milliseconds(15);
+  }
+  // A compatibility pass can also positively certify an empty running producer.
+  // The native owner consumes the same certificate instead of polling admission.
+  // Do not mask an unresolved independent deadline with this classification.
+  if (pass.idleAwaitingVideoAdmission && pass.readiness.videoAdmissionIdle &&
+      !current.videoSelection && !current.presentationRelease)
+    return now + std::chrono::milliseconds(15);
+  if (pass.idleAwaitingVideoAdmission || pass.idleAwaitingRelease ||
+      pass.idleAwaitingVideoSelection)
+    return now + std::chrono::milliseconds(1); // unresolved admission/deadline
+  if (pass.frameCallbackPending || pass.idleAwaitingFeedback || pass.settledGui ||
+      (pass.idleAwaitingOutput && exactExecution))
+    return now + std::chrono::milliseconds(15); // existing unnotified input bound
+  return std::nullopt;
+}
+
+//! A clean control traversal and a current physically settled GUI publication are
+//! separate obligations. Neither a producer attempt nor a retained-content hint is enough.
+inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerSettledGuiWait(
+    bool backendSettled, bool currentGuiObservation, bool unchangedWork) noexcept
+{
+  if (!backendSettled || !currentGuiObservation || !unchangedWork)
+    return std::nullopt;
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  readiness.settledGui = true;
+  return DescribeOwnerRenderPass(readiness);
+}
+
+//! Consume only the observed generation before dispatch, never a snapshot taken
+//! after servicing. A notification published during service must remain pending.
+//! An empty witness forces initial service (including queues predating the port).
+inline bool AdmitOwnerQueueService(std::optional<uint64_t>& serviced,
+                                   uint64_t observed,
+                                   bool force = false) noexcept
+{
+  if (!force && serviced && *serviced == observed)
+    return false;
+  serviced = observed;
+  return true;
 }
 
 //! Retain the legacy cadence for unnotified non-rendering input sources, but never
@@ -200,167 +439,56 @@ FullscreenGuiMaintenanceDeadline(
       (observation.requiresCadence && !observation.HasOnlyScheduledCadence()))
     return std::nullopt;
 
-  // Settled fullscreen video retains a bounded maintenance interval
-  // for skin dependencies without explicit scheduling observations.
-  // Real deadlines and newly admitted GUI work remain authoritative.
-  constexpr auto MAINTENANCE_INTERVAL = std::chrono::milliseconds(32);
-  auto deadline = traversalStart + MAINTENANCE_INTERVAL;
-  if (observation.earliestDeadline)
-    deadline = std::min(deadline, *observation.earliestDeadline);
+  // Only unknown information/visibility dependencies retain the historical
+  // bounded refresh obligation. A complete traversal waits for actual work
+  // or its exact observed deadline, which need not exist for static content.
+  auto deadline = observation.earliestDeadline;
+  const auto bound = [&](auto candidate)
+  {
+    if (!deadline || candidate < *deadline)
+      deadline = candidate;
+  };
+  if (!observation.informationDependenciesComplete)
+    bound(traversalStart + std::chrono::milliseconds(32));
   if (observation.HasOnlyScheduledCadence())
-    deadline = std::min(deadline, *observation.animationDeadline);
+    bound(*observation.animationDeadline);
   return deadline;
 }
 
-inline bool CanDeferFullscreenGuiTraversal(
+//! A retained observation must still belong to the same eligible traversal.
+inline bool CanReuseFullscreenGuiObservation(
+    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
     const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& deadline,
     KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
     bool eligible,
-    uint64_t processedGuiWork,
+    std::optional<uint64_t> processedGuiWork,
     uint64_t currentGuiWork)
 {
-  return eligible && deadline && now < *deadline && processedGuiWork == currentGuiWork;
+  if (!eligible || !processedGuiWork || *processedGuiWork != currentGuiWork || !observation ||
+      observation->skippedOrNestedTraversal ||
+      (observation->requiresCadence && !observation->HasOnlyScheduledCadence()) ||
+      (observation->earliestDeadline && *observation->earliestDeadline <= now) ||
+      (observation->animationDeadline && *observation->animationDeadline <= now))
+    return false;
+  if (deadline)
+    return now < *deadline;
+  return observation->informationDependenciesComplete && !observation->earliestDeadline &&
+         !observation->animationDeadline && !observation->requiresCadence;
 }
 
-//! A deferred traversal is not itself a certificate for extended presentation
-//! waiting. Distinguish stale processing authority from a denied wait extension.
-enum class DeferredGuiWaitAction
-{
-  REPROCESS,
-  CONSERVATIVE,
-  EXTENDED,
-};
-
-inline DeferredGuiWaitAction ClassifyDeferredGuiWait(
-    const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& deadline,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
-    bool processingEligible,
-    bool extendedWaitEligible,
-    uint64_t processedGuiWork,
-    uint64_t currentGuiWork)
-{
-  if (!CanDeferFullscreenGuiTraversal(deadline, now, processingEligible, processedGuiWork,
-                                     currentGuiWork))
-    return DeferredGuiWaitAction::REPROCESS;
-
-  return extendedWaitEligible ? DeferredGuiWaitAction::EXTENDED
-                              : DeferredGuiWaitAction::CONSERVATIVE;
-}
-
-//! A qualified, stable built-in Process Info dialog can share the already
-//! certified video-selection wait. Other dialogs and recent ordinary GUI
-//! activity keep the historical path. The caller must independently verify
-//! the current GUI observation and absence of unrendered work.
-inline bool EarlyVideoSelectionGuiEligible(bool guiActive,
-                                          bool visibleModal,
-                                          bool processInfoActive,
-                                          bool stableProcessInfo)
-{
-  return processInfoActive ? stableProcessInfo : !guiActive && !visibleModal;
-}
-
-//! A continuation is a remainder of the original owner wait, never a new latency budget.
-inline uint64_t RemainingOwnerContinuationNs(
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point waitDeadline,
-    const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& maintenanceDeadline,
-    bool eligible,
-    uint64_t observedWake,
-    uint64_t currentWake)
-{
-  if (!eligible || !maintenanceDeadline || observedWake != currentWake)
-    return 0;
-  const auto deadline = std::min(waitDeadline, *maintenanceDeadline);
-  if (now >= deadline)
-    return 0;
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
-}
-
-//! A notification-only continuation must not consume competing work or a notification
-//! newer than the actual wait return. The original pass snapshot remains the authority
-//! for all non-execution domains, including routine queue replenishment and closure.
-inline bool CanProgressOwnerExecutionNotification(uint64_t passGeneration,
-                                                  uint64_t waitGeneration,
-                                                  uint64_t returnedGeneration,
-                                                  uint64_t executionGeneration,
-                                                  uint64_t otherGeneration,
-                                                  bool notified,
-                                                  bool closed) noexcept
-{
-  return notified && !closed && returnedGeneration > waitGeneration &&
-         executionGeneration == returnedGeneration && otherGeneration <= passGeneration;
-}
-
-//! A fresh observation takes precedence over a deferred maintenance witness.
-inline bool HasQuietGuiWaitObservation(
+//! Relax a fallback only from a current positive quiet observation. A maintenance
+//! boundary by itself does not describe the cadence of the retained controls.
+inline bool HasCurrentQuietGuiWaitObservation(
     const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
-    bool hasMaintenanceDeadline)
-{
-  return observation ? !observation->requiresCadence && !observation->skippedOrNestedTraversal
-                     : hasMaintenanceDeadline;
-}
-
-//! A known deadline can shorten a wait, never extend it.
-inline float BoundGuiWaitByDeadlineMs(
-    float boundMs,
-    const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& deadline,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
-{
-  if (!deadline)
-    return boundMs;
-  return std::min(boundMs, std::max(0.0f, std::chrono::duration<float, std::milli>(
-                                             *deadline - now).count()));
-}
-
-//! An early-selection wake is also bounded by currently observed GUI work.
-//! Unknown providers retain a 33 ms maintenance ceiling; active
-//! or incomplete observations retain the historical bound unless traversal
-//! was deliberately deferred under a separately revalidated maintenance deadline.
-inline float EarlyVideoSelectionWaitBoundMs(
-    float historicalBoundMs,
-    uint64_t selectionDelayNs,
-    bool eligible,
-    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
+    std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point> deferredDeadline,
     KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
-    std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>
-        maintenanceDeadline = std::nullopt)
+    bool currentWork)
 {
-  float remainingMs = static_cast<float>(selectionDelayNs) / 1'000'000.0f;
-  const bool quietGui = HasQuietGuiWaitObservation(observation, maintenanceDeadline.has_value());
-  if (!eligible || !quietGui)
-    remainingMs = std::min(historicalBoundMs, remainingMs);
-  else
-    remainingMs = std::min(remainingMs, 33.0f);
-  // Even a cadence-limited wait must not overrun a known GUI deadline.
-  // A positive deadline may shorten a conservative wait, never extend it.
-  if (observation)
-    return observation->skippedOrNestedTraversal
-               ? remainingMs
-               : BoundGuiWaitByDeadlineMs(remainingMs, observation->earliestDeadline, now);
-  return BoundGuiWaitByDeadlineMs(remainingMs, maintenanceDeadline, now);
-}
-
-//! A just-committed native callback can replace the otherwise immediate
-//! closed-gate probe. Limit this first wait to one refresh (at most 20 ms),
-//! not the longer maintenance bound used after an actual gate evaluation.
-//! Unknown/active GUI work must keep the immediate owner pass; an explicitly
-//! revalidated deferred traversal can use only its remaining maintenance time.
-inline float PostPresentationCallbackWaitBoundMs(
-    float refreshHz,
-    bool eligible,
-    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
-    std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>
-        maintenanceDeadline = std::nullopt)
-{
-  const bool quietGui = HasQuietGuiWaitObservation(observation, maintenanceDeadline.has_value());
-  if (!eligible || !quietGui || !std::isfinite(refreshHz) || refreshHz <= 0.0f)
-    return 0.0f;
-
-  const float bound = std::min(1000.0f / refreshHz, 20.0f);
-  return BoundGuiWaitByDeadlineMs(
-      bound, observation ? observation->earliestDeadline : maintenanceDeadline, now);
+  return currentWork && observation && !observation->requiresCadence &&
+         !observation->skippedOrNestedTraversal &&
+         (!deferredDeadline || *deferredDeadline > now) &&
+         (!observation->earliestDeadline || *observation->earliestDeadline > now) &&
+         (!observation->animationDeadline || *observation->animationDeadline > now);
 }
 
 //! Scheduling bound only; does not grant rendering or presentation authority.
@@ -376,7 +504,7 @@ inline float RetainedGuiFeedbackWaitBoundMs(float ordinaryBoundMs,
   return std::min({1000.0f / refreshHz, maximumBoundMs,
                    static_cast<float>(*selectionStepDelayNs) / 1'000'000.0f});
 }
-//! Only a currently certified clean GUI pass may relax the historical activity hold.
+//! Only a currently certified clean GUI pass may relax the conservative bound.
 inline float SettledGuiWaitBoundMs(float ordinaryBoundMs,
                                    bool cleanWindow,
                                    bool guiActive,
@@ -389,33 +517,10 @@ inline float SettledGuiWaitBoundMs(float ordinaryBoundMs,
   if (!guiActive)
     return MAINTENANCE_BOUND_MS;
 
-  // Recent rendering can signal intermittent animation. Recheck within one
-  // refresh, without imposing a one-millisecond poll on already settled work.
+  // Active or unknown GUI work is checked within a refresh when settled.
   if (!std::isfinite(refreshHz) || refreshHz <= 0.0f)
     return ordinaryBoundMs;
 
   return std::max(ordinaryBoundMs, std::min(1000.0f / refreshHz, MAINTENANCE_BOUND_MS));
-}
-//! The collector reports positive obligations only. Keep bounded polling for
-//! skin conditions and other unqualified producers; absence of an observed
-//! deadline does not certify deadline completeness.
-inline float SettledGuiDeadlineWaitBoundMs(
-    float historicalBoundMs,
-    bool eligible,
-    bool pendingWork,
-    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
-    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now)
-{
-  if (!eligible || pendingWork || !observation || observation->requiresCadence ||
-      observation->skippedOrNestedTraversal)
-    return historicalBoundMs;
-
-  constexpr float pollBoundMs = 500.0f;
-  if (!observation->earliestDeadline)
-    return pollBoundMs;
-
-  const float remainingMs = std::chrono::duration<float, std::milli>(
-                                *observation->earliestDeadline - now).count();
-  return std::clamp(remainingMs, 0.0f, pollBoundMs);
 }
 } // namespace KODI::APPLICATION

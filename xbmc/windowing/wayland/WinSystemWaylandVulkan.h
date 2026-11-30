@@ -150,6 +150,7 @@ public:
       const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) override;
   bool InitRenderSystem() override;
   [[nodiscard]] bool PrepareRenderFrame() override;
+  [[nodiscard]] std::optional<bool> DispatchOwnerRuntimeLifecycle() override;
   float GetFrameLatencyAdjustment() override;
   //! The GUI is drawn into pooled offscreen targets, not a swapchain whose previous frames are
   //! known to be intact, so no earlier content can be relied on: a partial redraw would leave
@@ -168,20 +169,28 @@ public:
   {
     return m_idlePresentReleaseMayDeferQueueReplenishment && IsOwnerPresentationReleaseCurrent();
   }
+  [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait() override;
+  [[nodiscard]] bool ObserveOwnerSettledGui() override;
+  [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
+  [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
+  [[nodiscard]] uint64_t ObserveOwnerVideoCallbackWait() override;
   void ArmOwnerExecutionCompletion() noexcept override;
+  [[nodiscard]] bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   bool ProgressOwnerPresentationFeedback() noexcept override;
   void ObserveOwnerWsiFenceReadiness() noexcept override;
   bool ProgressOwnerVideoPreparation() noexcept override;
   bool ProgressOwnerSelectedVideoPublication() noexcept override;
+  bool ProgressOwnerVideoComposition() noexcept override;
   [[nodiscard]] bool ProgressOwnerVideoSelection() override;
-  [[nodiscard]] bool ProgressOwnerPresentationRelease() override;
+  [[nodiscard]] bool ProgressOwnerPresentationFlip() override;
+  [[nodiscard]] bool ProgressOwnerPresentationRelease(bool* submittedStepAdvanced = nullptr) override;
+  [[nodiscard]] bool ProgressOwnerAcceptedVideoAcquire(
+      bool* submittedStepAdvanced = nullptr) override;
   [[nodiscard]] IdlePresentProgressWait WaitForIdlePresentProgress(
       uint64_t boundNanoseconds,
       IdlePresentProgressObservation* observation = nullptr,
       uint64_t observedWorkGeneration = 0) noexcept override;
-  [[nodiscard]] bool ContinueIdlePresentProgress(
-      const IdlePresentProgressObservation& observation) noexcept override;
   [[nodiscard]] OwnerPresentationReadiness ConsumeOwnerPresentationReadiness() noexcept override
   {
     const auto readiness = m_ownerPresentationReadiness;
@@ -201,7 +210,7 @@ public:
   GuiCompositeRenderDisposition BeginGuiComposite(bool guiWillRender) override;
   bool TryBeginRetainedGuiComposite() override;
   bool TryBeginRetainedGuiOnlyComposite() override;
-  bool BeginOwnerGuiPublication() override;
+  bool BeginOwnerGuiPublication(bool videoExpected) override;
   void EndGuiComposite() override;
   void ObserveGuiRenderExecution(bool executed) override;
   void PresentRender(bool rendered, bool videoLayer) override;
@@ -463,11 +472,17 @@ public:
 private:
   friend class TEST::WaylandVulkanOutputRealizationTestAccess;
 
+  //! Reconcile exact accepted native execution on the owner, without granting presentation.
+  [[nodiscard]] bool ContinueIdlePresentProgress(
+      const IdlePresentProgressObservation& observation) noexcept;
+
   [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
   PendingOwnerExecutionCompletion(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
 
   bool CanUseSteadyStateGuiRuntime();
+  bool IsOrdinaryGuiPresentationSettled(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime);
   bool TryBeginRetainedGuiCompositeForMode(bool videoExpected);
 
   enum class PqFrameReadiness
@@ -520,6 +535,12 @@ private:
       noexcept;
   // Owner-thread preparation only; grants no render or WSI authority.
   void ReconcileCompletedCandidateOutput();
+  [[nodiscard]] bool ProgressOwnerPresentationRelease(bool acceptedAcquireOnly,
+                                                       bool* submittedStepAdvanced);
+  [[nodiscard]] bool HasPendingOwnerRuntimeRequests() const;
+  [[nodiscard]] bool ObserveNativeRenderOpportunity();
+  [[nodiscard]] bool ProgressNativeRenderLifecycle(bool callbackReady,
+                                                    uint64_t completedCallbackGeneration);
 
   void RequalifyPersistentPreparationForPendingEnvironmentSuccessor() noexcept;
   [[nodiscard]] bool IsExactTransferredSurfaceBindingForActiveSuccessor(
@@ -785,6 +806,12 @@ private:
     KODI::VIDEO::VideoSelectionDeadline observation;
   };
   std::optional<OwnerVideoSelectionDeadline> m_ownerVideoSelectionDeadline;
+  bool CommitOwnerEarlyVideoSelection(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::VIDEO::EarlyVideoSelectionWindow& timing,
+      KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
+      KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure);
+  void ResetOwnerVideoSelectionDeadline() noexcept;
   [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};
   KODI::RENDERING::VULKAN::VulkanExactCompletionWakeState m_idleExactCompletionWake;
