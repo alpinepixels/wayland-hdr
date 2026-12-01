@@ -19516,21 +19516,85 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
                               binding.creationOwnerInstanceIdentity ==
                                   runtime.OwnerInstanceIdentity() &&
                               binding.correlation == guiCorrelation;
-      const auto participant = GetGuiCompositeParticipantSnapshot();
-      const bool participantStillOwns = resource && participant &&
+      if (!exactOwner || !guiCorrelation ||
+          runtime.State() != VulkanRuntimeState::QUIESCENT ||
+          !runtime.IsLocallyQuiescent() ||
+          runtime.PresentationCommitEntered() ||
+          runtime.HasOutputOwnerBindingsPublished() ||
+          RuntimeRequiredByPresentationAuthority(runtime) || !graph ||
+          graph->Targets().HasOutstandingOwnership())
+      {
+        reportPendingBinding("ABANDONED_GUI_RETIREMENT_NOT_ADMITTED", &binding);
+        return Progress::PENDING;
+      }
+
+      auto participant = GetGuiCompositeParticipantSnapshot();
+
+      // Revocation can move an independently registered GUI candidate
+      // from READY to RETIRING while its output binding remains PENDING.
+      // Complete that exact participant from the drained runtime evidence
+      // before attempting abandoned-binding cancellation.
+      if (participant)
+      {
+        const bool exactActive =
+            participant->active && participant->active->resource == *resource;
+        const bool exactReady =
+            participant->ready && participant->ready->resource == *resource;
+        const bool exactConsumer =
+            participant->consumerUse &&
+            participant->consumerUse->resource == *resource;
+
+        if (exactActive || exactReady || exactConsumer)
+        {
+          reportPendingBinding("ABANDONED_GUI_PARTICIPANT_IN_USE", &binding);
+          return Progress::PENDING;
+        }
+
+        const bool exactRetiring = std::any_of(
+            participant->retiring.begin(), participant->retiring.end(),
+            [&resource](const auto& record)
+            { return record.candidate.resource == *resource; });
+
+        if (exactRetiring)
+        {
+          const auto completion = CompleteGuiCompositeRetirement(
+              *resource, KODI::VIDEO::GuiCompositeRetirementCompletion::COMPLETE);
+
+          if (completion != KODI::VIDEO::GuiCompositeParticipantStatus::COMPLETE ||
+              !IsGuiCompositeResourceTerminal(*resource))
+          {
+            reportPendingBinding(
+                "ABANDONED_GUI_PARTICIPANT_COMPLETION_PENDING", &binding);
+            return Progress::PENDING;
+          }
+
+          participant = GetGuiCompositeParticipantSnapshot();
+
+          if (!participant)
+          {
+            reportPendingBinding(
+                "ABANDONED_GUI_PARTICIPANT_OBSERVATION_UNAVAILABLE", &binding);
+            return Progress::PENDING;
+          }
+
+          KODI_VIDEO_DIAGNOSTIC_LOG(
+              LOGINFO,
+              "VULKAN-CANDIDATE-RETIREMENT guiParticipant=TERMINAL "
+              "owner={} runtime={} resourceGeneration={}",
+              runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+              resource->generation);
+        }
+      }
+
+      const bool participantStillOwns = participant &&
           ((participant->active && participant->active->resource == *resource) ||
            (participant->ready && participant->ready->resource == *resource) ||
            (participant->consumerUse && participant->consumerUse->resource == *resource) ||
            std::any_of(participant->retiring.begin(), participant->retiring.end(),
                        [&resource](const auto& record)
                        { return record.candidate.resource == *resource; }));
-      // A separately managed participant may be absent for a native runtime graph.
-      // Its absence is not evidence of Vulkan quiescence: that is checked below.
-      const bool guiTerminal = exactOwner && !participantStillOwns;
-      if (!exactOwner || !guiCorrelation || runtime.State() != VulkanRuntimeState::QUIESCENT ||
-          runtime.PresentationCommitEntered() || runtime.HasOutputOwnerBindingsPublished() ||
-          RuntimeRequiredByPresentationAuthority(runtime) || !graph ||
-          graph->Targets().HasOutstandingOwnership() || !guiTerminal)
+
+      if (participantStillOwns)
       {
         reportPendingBinding("ABANDONED_GUI_NOT_TERMINAL", &binding);
         return Progress::PENDING;
@@ -19540,7 +19604,10 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
                                      *guiCorrelation, runtime.OwnerInstanceIdentity(), *resource,
                                      *binding.requirement.token);
       if (cancelled != KODI::VIDEO::OutputOwnerBindingStatus::BOUND)
+      {
+        reportPendingBinding("ABANDONED_GUI_BINDING_CANCELLATION_PENDING", &binding);
         return Progress::PENDING;
+      }
       KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
           "VULKAN-CANDIDATE-RETIREMENT guiCandidateCancellation=TERMINAL "
