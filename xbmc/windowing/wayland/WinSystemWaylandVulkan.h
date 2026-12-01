@@ -174,7 +174,7 @@ public:
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
   [[nodiscard]] uint64_t ObserveOwnerVideoCallbackWait() override;
-  void ArmOwnerExecutionCompletion() noexcept override;
+  void ArmOwnerExecutionCompletion(bool allowCallbackCopySettlement = false) noexcept override;
   [[nodiscard]] bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   bool ProgressOwnerPresentationFeedback() noexcept override;

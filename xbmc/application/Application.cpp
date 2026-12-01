@@ -4066,7 +4066,8 @@ int CApplication::Run()
         static_cast<void>(
             DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::RENDERER_RETIREMENT));
       if (!m_bStop && appWakePort && !pass.ownerExecutionBlocked)
-        CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
+        CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion(
+            notificationDriven && !pass.idleAwaitingOutput);
 
       const auto* const budgetWinSystem =
           collectPassBudget ? CServiceBroker::GetWinSystem() : nullptr;

@@ -510,6 +510,15 @@ public:
   //! Acquired/contained/unsubmitted work is not an accepted copy dependency.
   [[nodiscard]] std::optional<VulkanCompletionToken>
   ObserveSubmittedNativePresentationCopyCompletion() const noexcept;
+  //! Translate the earliest accepted runtime command into its exact current SDR
+  //! WSI copy token. The command token has no presentation-generation decoration.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObserveSubmittedSdrCopyForExecutionCompletion(
+      const VulkanCompletionToken& completion) const noexcept;
+  //! Owner-only observation: the exact submitted SDR copy is the remaining frame
+  //! execution obligation. The caller must independently qualify a callback wake.
+  //! Accepts the canonical runtime command token, not the WSI-decorated token.
+  [[nodiscard]] bool CanDeferSubmittedSdrCopyCompletion(
+      const VulkanCompletionToken& completion) const noexcept;
   //! Settle only an accepted native presentation copy after exact GPU completion.
   //! Does not acquire an image, issue a present, or prove compositor release/presentation.
   //! True means the existing transaction was serviced, not that every dependency is settled.

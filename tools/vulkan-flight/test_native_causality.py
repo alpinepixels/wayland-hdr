@@ -18,6 +18,16 @@ def report(*rows, overwritten=0):
 
 
 class NativeCausalityTest(unittest.TestCase):
+    def test_copy_callback_deferral_is_not_gpu_completion(self):
+        token = [2,3,4,5,6,7,8]
+        r = report(event(10,82,13,[1,0,0,2,5]),
+                   event(11,85,6,[1,0,*token,47],4),
+                   event(15,82,14,[1,0,0,2,8,1]))
+        dep = r['gpu_dependencies'][0]
+        self.assertEqual(dep['observations'][0]['callback_generation'],47)
+        self.assertEqual(dep['observations'][0]['registration'],0)
+        self.assertEqual(r['classifications'], {'no_progress_witnessed': 1})
+
     def test_callback_return_is_not_progress(self):
         r = report(event(10,82,13,[1,0,0,2,5]),
                    event(11,40,12,[0,1,8,11,2,1],16),

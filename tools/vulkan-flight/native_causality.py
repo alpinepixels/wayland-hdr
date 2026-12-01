@@ -137,7 +137,8 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
             key = tuple(f[2:9])
             dep = gpu.setdefault(key, {"token": key, "observations": []})
             dep["observations"].append({"event": op, "consumer": e["result"],
-                                        "registration": f[1], "iteration": i, "ns": t})
+                                        "registration": f[1], "iteration": i, "ns": t,
+                                        "callback_generation": f[9] if e["result"] == 4 else None})
             if op == 9 and i:
                 owner(i)["progress"].append("gpu_resource_reconciled")
         elif r in (99, 102):

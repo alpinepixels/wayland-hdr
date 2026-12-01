@@ -4159,14 +4159,15 @@ CWinSystemWaylandVulkan::PendingOwnerExecutionCompletion(const VulkanRuntimeBund
 namespace
 {
 void RecordGpuDependency(const VulkanCompletionToken& token, uint64_t registration,
-                         KODI::UTILS::FlightEvent event, uint16_t consumer)
+                         KODI::UTILS::FlightEvent event, uint16_t consumer,
+                         uint64_t callbackIdentity = 0)
 {
   if (KODI::UTILS::CAUSAL::Enabled())
     KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GPU_OBSERVER, event, consumer,
         {KODI::UTILS::CurrentFlightApplicationIteration(), registration,
          token.executionContext.physicalDevice.value, token.executionContext.contextGeneration,
          token.queue.family, token.queue.index, std::bit_cast<uint64_t>(token.semaphore),
-         token.timelineValue, token.presentationGeneration});
+         token.timelineValue, token.presentationGeneration, callbackIdentity});
 }
 
 VulkanCompletionObserver* RegisterOwnerExecutionCompletion(
@@ -4290,7 +4291,7 @@ bool CWinSystemWaylandVulkan::ObserveOwnerFrameExecutionBlocked()
   return observer && !observer->Result(*pending);
 }
 
-void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion() noexcept
+void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(bool allowCallbackCopySettlement) noexcept
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return;
@@ -4305,6 +4306,24 @@ void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion() noexcept
   {
     foundation->CancelCompletionObservation();
     return;
+  }
+
+  // The top-level owner already receives a target-qualified callback for this
+  // submitted SDR frame. Its existing consumer attempts exact copy reconciliation.
+  // A callback is not GPU completion: if it arrives early (or becomes invalid),
+  // the next pass observes the copy again and restores the independent observer.
+  // Never defer an output-progress wait, candidate, PQ or other accepted command.
+  if (allowCallbackCopySettlement && runtime == RuntimeBundle() &&
+      !m_callbackIndependentFirstPresentationPermit &&
+      runtime->CanDeferSubmittedSdrCopyCompletion(*exact))
+  {
+    const auto callback = ObserveOwnerVideoCallbackWait();
+    if (callback != 0)
+    {
+      RecordGpuDependency(*exact, 0, KODI::UTILS::FlightEvent::DEFER, 4, callback);
+      foundation->CancelCompletionObservation();
+      return;
+    }
   }
 
   // Registration is idempotent for an unchanged token, including one that has already
@@ -4353,7 +4372,8 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
         !m_runtimeRecipeUpdatePending && !m_runtimeController->PendingFirstPresentationAuthority() &&
         m_runtimeController->FirstPresentationPromotionConsumed() &&
         m_idleExactCompletionWake.ShouldWaitForExact(std::optional{token}) &&
-        runtime->ReconcileCompletedNativePresentationCopy(token))
+        runtime->ReconcileCompletedNativePresentationCopy(
+            runtime->ObserveSubmittedSdrCopyForExecutionCompletion(token).value_or(token)))
     {
       RecordGpuDependency(token, 0, KODI::UTILS::FlightEvent::TRANSFER, 2);
       m_idleExactCompletionWake.MarkCompleted(token);

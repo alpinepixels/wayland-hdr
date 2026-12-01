@@ -812,6 +812,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   ASSERT_TRUE(pending);
   EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
   ASSERT_TRUE(coordinator->CanReconcileAcceptedSdrVideo(bundle.Generation()));
+  EXPECT_FALSE(bundle.CanDeferSubmittedSdrCopyCompletion(*pending));
   const auto before = state.lastTimelineSignalValue;
   EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(*pending), VulkanOwnerFrameProgress::REJECTED);
   EXPECT_EQ(state.lastTimelineSignalValue, before);
@@ -832,6 +833,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   const auto output = bundle.ObservePendingSdrFrameCompletion();
   ASSERT_TRUE(output);
   EXPECT_EQ(*output, bundle.OutputGraph()->Executor().CompletionToken());
+  EXPECT_FALSE(bundle.CanDeferSubmittedSdrCopyCompletion(*output));
   EXPECT_GT(output->timelineValue, pending->timelineValue);
   EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
   EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
@@ -961,13 +963,42 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   const auto copy = bundle.PresentationGraph()->Coordinator().ObserveSubmittedCopyCompletion();
   ASSERT_TRUE(copy);
   EXPECT_EQ(bundle.ObserveSubmittedNativePresentationCopyCompletion(), copy);
+  const auto dependency = bundle.ObservePendingExecutionCompletion();
+  ASSERT_TRUE(dependency);
+  const auto marker = dependency->Token();
+  ASSERT_NE(copy->presentationGeneration, 0U);
+  EXPECT_EQ(marker.presentationGeneration, 0U);
+  auto projectedCopy = *copy;
+  projectedCopy.presentationGeneration = 0;
+  ASSERT_EQ(marker, projectedCopy);
+  EXPECT_EQ(bundle.ObserveSubmittedSdrCopyForExecutionCompletion(marker), copy);
+  EXPECT_TRUE(bundle.CanDeferSubmittedSdrCopyCompletion(marker));
+  EXPECT_FALSE(bundle.CanDeferSubmittedSdrCopyCompletion(*copy));
+  EXPECT_FALSE(bundle.CanDeferSubmittedSdrCopyCompletion(*output));
+  EXPECT_FALSE(bundle.CanDeferSubmittedSdrCopyCompletion(VulkanCompletionToken{}));
+  auto foreign = marker;
+  ++foreign.timelineValue;
+  EXPECT_FALSE(bundle.ObserveSubmittedSdrCopyForExecutionCompletion(foreign));
+  ++foreign.queue.index;
+  foreign.timelineValue = marker.timelineValue;
+  EXPECT_FALSE(bundle.ObserveSubmittedSdrCopyForExecutionCompletion(foreign));
+  foreign = *copy;
+  ++foreign.presentationGeneration;
+  EXPECT_FALSE(bundle.ObserveSubmittedSdrCopyForExecutionCompletion(foreign));
   EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(*copy));
+  // Early callback settlement must preserve the exact accepted dependency.
+  EXPECT_TRUE(bundle.CanDeferSubmittedSdrCopyCompletion(marker));
   CompleteTimeline(state);
-  ASSERT_TRUE(bundle.ReconcileCompletedNativePresentationCopy(*copy));
+  const auto settlement = bundle.ObserveSubmittedSdrCopyForExecutionCompletion(marker);
+  ASSERT_EQ(settlement, copy);
+  EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(marker));
+  ASSERT_TRUE(bundle.ReconcileCompletedNativePresentationCopy(*settlement));
   EXPECT_FALSE(bundle.PresentationGraph()->Coordinator().IsPending());
   EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
   EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
   EXPECT_FALSE(bundle.ObserveSubmittedNativePresentationCopyCompletion());
+  EXPECT_FALSE(bundle.CanDeferSubmittedSdrCopyCompletion(marker));
+  EXPECT_FALSE(bundle.ObserveSubmittedSdrCopyForExecutionCompletion(marker));
   ASSERT_TRUE(bundle.WaylandTarget()->HasOutstandingPresentationOwnership());
 
   // A new immutable SDR GUI publication can compose the same exact video

@@ -365,7 +365,9 @@ public:
 
   //! Register accepted GPU execution for asynchronous notification independently of the
   //! last presentation wait classification. No admission or presentation authority is granted.
-  virtual void ArmOwnerExecutionCompletion() noexcept {}
+  //! The top-level native owner may share an already submitted copy's settlement
+  //! with a qualified callback. Nested/compatibility waits retain the exact observer.
+  virtual void ArmOwnerExecutionCompletion(bool = false) noexcept {}
 
   //! Owner-side, nonblocking reconciliation of accepted execution after a notification.
   //! May be dispatched before a new render attempt, independently of the wait class.

@@ -916,6 +916,42 @@ VulkanRuntimeBundle::ObserveSubmittedNativePresentationCopyCompletion() const no
   return token && token->IsValid() ? token : std::nullopt;
 }
 
+std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveSubmittedSdrCopyForExecutionCompletion(
+    const VulkanCompletionToken& completion) const noexcept
+{
+  if (m_pqOutputContract || !completion.IsValid() || completion.presentationGeneration != 0)
+    return std::nullopt;
+  const auto copy = ObserveSubmittedNativePresentationCopyCompletion();
+  if (!copy || copy->presentationGeneration == 0)
+    return std::nullopt;
+
+  // The command pool records the accepted marker before the WSI executor
+  // decorates its copy with the swapchain generation. Project only that
+  // decoration away when matching the GPU marker; retain the exact WSI token
+  // for settlement. Never displace an earlier accepted runtime command.
+  auto marker = *copy;
+  marker.presentationGeneration = 0;
+  if (marker != completion)
+    return std::nullopt;
+  const auto dependency = ObservePendingExecutionCompletion();
+  return dependency && dependency->Token() == completion ? copy : std::nullopt;
+}
+
+bool VulkanRuntimeBundle::CanDeferSubmittedSdrCopyCompletion(
+    const VulkanCompletionToken& completion) const noexcept
+{
+  if (m_pqOutputContract || !m_videoFrameExpected || !HasPresentedVideoFrame() ||
+      !PresentedVideoWorkTicket() || !m_frameCoordinator ||
+      m_frameCoordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      m_frameCoordinator->HasQueuedVideoGuiTransaction() ||
+      m_frameCoordinator->HasPendingSdrOutputFlight() ||
+      m_frameCoordinator->ObservePendingFrameExecutionCompletion() ||
+      !HasCurrentOwnerVideoComposition())
+    return false;
+
+  return ObserveSubmittedSdrCopyForExecutionCompletion(completion).has_value();
+}
+
 bool VulkanRuntimeBundle::ReconcileCompletedNativePresentationCopy(
     const VulkanCompletionToken& completion) noexcept
 {
