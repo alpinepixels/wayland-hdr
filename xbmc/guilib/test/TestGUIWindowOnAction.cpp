@@ -32,9 +32,12 @@
 #include "guilib/WindowIDs.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
+#include "jobs/JobManager.h"
 #include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
 #include "settings/AdvancedSettings.h"
+#include "settings/dialogs/GUIDialogSettingsBase.h"
+#include "cores/DataCacheCore.h"
 #include "settings/SettingsComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "threads/Thread.h"
@@ -2070,6 +2073,32 @@ public:
 
 namespace
 {
+// Keep the event job service alive until all local GUI information sources
+// and their queues have been destroyed. Do not replace an existing service.
+class CScopedGuiJobManagerRegistration
+{
+public:
+  CScopedGuiJobManagerRegistration()
+  {
+    if (!CServiceBroker::GetJobManager())
+    {
+      CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
+      m_registered = true;
+    }
+  }
+  ~CScopedGuiJobManagerRegistration()
+  {
+    if (m_registered)
+    {
+      CServiceBroker::GetJobManager()->CancelJobs();
+      CServiceBroker::UnregisterJobManager();
+    }
+  }
+
+private:
+  bool m_registered{false};
+};
+
 class CScopedImageWakePort
 {
 public:
@@ -2824,4 +2853,83 @@ TEST(TestGUIWindowTransition, BusyDialogRetainsOnlyActiveOrCleanupProcessing)
   EXPECT_TRUE(dialog.NeedsDialogProcessing());
   dialog.SetClosingForTest(false);
   EXPECT_FALSE(dialog.NeedsDialogProcessing());
+}
+
+TEST(TestGUIWindowTransition, DormantSettingsDialogRetainsVisibilityAndCleanup)
+{
+  class CTestSettingsDialog final : public CGUIDialogSettingsBase
+  {
+  public:
+    CTestSettingsDialog() : CGUIDialogSettingsBase(5493, "") {}
+    void SetActiveForTest(bool value) { m_active = value; }
+    void SetPreviouslyRunning(bool value) { m_wasRunning = value; }
+    void SetClosingForTest(bool value) { m_closing = value; }
+  protected:
+    std::shared_ptr<CSettingSection> GetSection() override { return {}; }
+    std::shared_ptr<CSetting> GetSetting(const std::string&) override { return {}; }
+  };
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CTestSettingsDialog dialog;
+  EXPECT_FALSE(dialog.NeedsDialogProcessing());
+  dialog.SetActiveForTest(true);
+  EXPECT_TRUE(dialog.NeedsDialogProcessing());
+  dialog.SetActiveForTest(false);
+  dialog.SetPreviouslyRunning(true);
+  EXPECT_TRUE(dialog.NeedsDialogProcessing());
+  dialog.SetPreviouslyRunning(false);
+  dialog.SetClosingForTest(true);
+  EXPECT_TRUE(dialog.NeedsDialogProcessing());
+  dialog.SetClosingForTest(false);
+  dialog.SetAutoClose(100);
+  EXPECT_TRUE(dialog.NeedsDialogProcessing());
+  dialog.CancelAutoClose();
+  EXPECT_FALSE(dialog.NeedsDialogProcessing());
+}
+
+TEST(TestGUIProcessingObservation, QualifiedPlayerExpressionAndWakeGeneration)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CScopedImageWakePort port;
+  CScopedGuiJobManagerRegistration jobs;
+  CGUIInfoManager info;
+  auto& player = info.GetInfoProviders().GetPlayerInfoProvider();
+  auto expression = info.Register("Player.ShowInfo+Player.ShowTime", WINDOW_ID);
+  ASSERT_TRUE(expression);
+  auto& work = port.current->WorkAvailable();
+  const auto before = work.SnapshotGuiWork();
+  player.SetShowInfo(true);
+  EXPECT_GT(work.SnapshotGuiWork(), before);
+  const auto afterInfo = work.SnapshotGuiWork();
+  player.SetShowInfo(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), afterInfo);
+  player.SetShowTime(true);
+  EXPECT_GT(work.SnapshotGuiWork(), afterInfo);
+  info.ResetCache();
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(expression->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(expression->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  const auto afterTime = work.SnapshotGuiWork();
+  player.SetShowTime(false);
+  EXPECT_GT(work.SnapshotGuiWork(), afterTime);
+  info.ResetCache();
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(expression->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  CDataCacheCore cache;
+  const auto beforeSeek = work.SnapshotGuiWork();
+  cache.SeekFinished(42);
+  EXPECT_GT(work.SnapshotGuiWork(), beforeSeek);
+  const auto afterSeek = work.SnapshotGuiWork();
+  cache.Reset();
+  EXPECT_GT(work.SnapshotGuiWork(), afterSeek);
 }

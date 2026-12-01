@@ -23,6 +23,11 @@ void InfoSingle::Initialize(CGUIInfoManager* infoMgr)
   m_condition = m_infoMgr->TranslateSingleString(m_expression, m_listItemDependent);
 }
 
+bool InfoSingle::CanObserveInformationDependencies() const
+{
+  return m_infoMgr && m_infoMgr->CanObserveBooleanInformationDependency(m_condition);
+}
+
 void InfoSingle::Update(int contextWindow, const CGUIListItem* item)
 {
   // use propagated context in case this info has the default context (i.e. if not tied to a specific window)

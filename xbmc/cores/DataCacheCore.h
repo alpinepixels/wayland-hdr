@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -179,6 +180,9 @@ public:
    * @return true if a seek was performed in the lastSecondInterval, false otherwise
   */
   bool HasPerformedSeek(int64_t lastSecondInterval) const;
+  // Return the active predicate's exact monotonic expiry, or no active seek.
+  std::optional<std::chrono::steady_clock::time_point> RecentSeekDeadline(
+      int64_t lastSecondInterval) const;
 
   /*!
    * @brief Gets the last seek offset
@@ -396,8 +400,7 @@ protected:
     float m_speed{1.0f};
     bool m_frameAdvance{false};
     /*! Time point of the last seek operation */
-    std::chrono::time_point<std::chrono::system_clock> m_lastSeekTime{
-        std::chrono::time_point<std::chrono::system_clock>{}};
+    std::chrono::steady_clock::time_point m_lastSeekTime{};
     /*! Last seek offset */
     int64_t m_lastSeekOffset{0};
   } m_stateInfo;

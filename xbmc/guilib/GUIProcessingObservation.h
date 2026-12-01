@@ -38,6 +38,14 @@ struct GUIProcessingObservation
   }
 };
 
+// The dependency witness belongs to one evaluated boolean value. Nested reads
+// replay their witnesses into the parent, including short-circuit operands.
+struct GUIInformationDependency
+{
+  bool complete{false};
+  std::optional<GUIProcessingObservation::Clock::time_point> deadline;
+};
+
 // Collect from the controls actually processed, including materialised list items.
 // A nested traversal has its own observations and invalidates the outer traversal
 // as a scheduling witness. No control retains a pointer to a collector.
@@ -66,8 +74,36 @@ public:
 
   GUIProcessingObservation GetObservation() const { return m_observation; }
 
+  class InformationReadScope
+  {
+  public:
+    explicit InformationReadScope(bool complete) : m_previous(m_read)
+    {
+      m_dependency.complete = complete;
+      m_read = &m_dependency;
+    }
+    ~InformationReadScope() { m_read = m_previous; }
+    InformationReadScope(const InformationReadScope&) = delete;
+    InformationReadScope& operator=(const InformationReadScope&) = delete;
+    GUIInformationDependency GetDependency() const { return m_dependency; }
+
+  private:
+    GUIInformationDependency* const m_previous;
+    GUIInformationDependency m_dependency;
+  };
+
+  static void ReplayInformationDependency(const GUIInformationDependency& dependency)
+  {
+    if (!dependency.complete)
+      ObserveUnnotifiedInformation();
+    if (dependency.deadline)
+      ObserveDeadline(*dependency.deadline);
+  }
+
   static void ObserveDeadline(GUIProcessingObservation::Clock::time_point deadline)
   {
+    if (m_read && (!m_read->deadline || deadline < *m_read->deadline))
+      m_read->deadline = deadline;
     if (m_current)
     {
       auto& earliest = m_current->m_observation.earliestDeadline;
@@ -93,6 +129,8 @@ public:
   // bounded refresh obligation. This is not animation/display cadence.
   static void ObserveUnnotifiedInformation() noexcept
   {
+    if (m_read)
+      m_read->complete = false;
     if (m_current)
       m_current->m_observation.informationDependenciesComplete = false;
   }
@@ -136,6 +174,7 @@ public:
 
 private:
   inline static thread_local GUIProcessingObservationScope* m_current{nullptr};
+  inline static thread_local GUIInformationDependency* m_read{nullptr};
   GUIProcessingObservationScope* const m_previous;
   const std::optional<GUIProcessingObservation::Clock::time_point> m_nextAnimationDeadline;
   const bool m_informationCandidate;

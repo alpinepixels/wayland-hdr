@@ -22,27 +22,46 @@ InfoBool::InfoBool(const std::string& expression, int context, InfoCacheEpoch& r
 
 bool InfoBool::Get(int contextWindow, const CGUIListItem* item)
 {
-  // A cached read is still an information dependency, even when no provider
-  // is invoked. Unknown skin expressions retain the bounded refresh contract.
-  if (m_expression != "true" && m_expression != "false")
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  const bool candidate = GUIProcessingObservationScope::IsInformationCandidate();
+  const int dependencyContext = m_context == 0 ? contextWindow : m_context;
+  const auto update = [&](const CGUIListItem* updateItem)
   {
-    using KODI::GUILIB::GUIProcessingObservationScope;
-    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
-    if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
-      KODI::UTILS::CAUSAL::RecordGuiInformationExpression(contextWindow, m_expression);
-  }
+    m_informationDependency = {};
+    if (!candidate)
+    {
+      Update(contextWindow, updateItem);
+      return;
+    }
+    GUIProcessingObservationScope::InformationReadScope read(
+        !m_listItemDependent && CanObserveInformationDependencies());
+    Update(contextWindow, updateItem);
+    m_informationDependency = read.GetDependency();
+    m_dependencyContext = dependencyContext;
+  };
   if (item && m_listItemDependent)
-    Update(contextWindow, item);
+    update(item);
   else
   {
     const auto generation = m_parentRefreshCounter.ObserveRead();
     if (m_refreshCounter != generation || m_refreshCounter == 0)
     {
-      Update(contextWindow, nullptr);
+      update(nullptr);
       // A reset during evaluation must invalidate this result, not be
       // acknowledged by assigning the newer generation after Update.
       m_refreshCounter = generation;
     }
+  }
+  if (candidate)
+  {
+    // A cached value evaluated outside this contract or in another context
+    // cannot authorize sleep. A past deadline forces a fresh traversal.
+    const auto dependency = m_dependencyContext == dependencyContext
+                                ? m_informationDependency
+                                : KODI::GUILIB::GUIInformationDependency{};
+    GUIProcessingObservationScope::ReplayInformationDependency(dependency);
+    if (!dependency.complete && KODI::UTILS::CAUSAL::Enabled())
+      KODI::UTILS::CAUSAL::RecordGuiInformationExpression(contextWindow, m_expression);
   }
   return m_value;
 }

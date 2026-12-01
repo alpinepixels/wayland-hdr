@@ -30,11 +30,18 @@ CDataCacheCore& CDataCacheCore::GetInstance()
 
 void CDataCacheCore::Reset()
 {
+  bool hadSeek = false;
   {
     std::unique_lock lock(m_stateSection);
+    hadSeek = m_stateInfo.m_lastSeekTime != std::chrono::steady_clock::time_point{};
     m_stateInfo = {};
     m_timeInfo = {};
     m_playerStateChanged = false;
+  }
+  if (hadSeek)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
   {
     std::unique_lock lock(m_videoPlayerSection);
@@ -453,9 +460,13 @@ bool CDataCacheCore::IsRenderClockSync()
 // player states
 void CDataCacheCore::SeekFinished(int64_t offset)
 {
-  std::unique_lock lock(m_stateSection);
-  m_stateInfo.m_lastSeekTime = std::chrono::system_clock::now();
-  m_stateInfo.m_lastSeekOffset = offset;
+  {
+    std::unique_lock lock(m_stateSection);
+    m_stateInfo.m_lastSeekTime = std::chrono::steady_clock::now();
+    m_stateInfo.m_lastSeekOffset = offset;
+  }
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 int64_t CDataCacheCore::GetSeekOffSet() const
@@ -466,14 +477,22 @@ int64_t CDataCacheCore::GetSeekOffSet() const
 
 bool CDataCacheCore::HasPerformedSeek(int64_t lastSecondInterval) const
 {
+  return RecentSeekDeadline(lastSecondInterval).has_value();
+}
+
+std::optional<std::chrono::steady_clock::time_point> CDataCacheCore::RecentSeekDeadline(
+    int64_t lastSecondInterval) const
+{
+  using Clock = std::chrono::steady_clock;
   std::unique_lock lock(m_stateSection);
-  if (m_stateInfo.m_lastSeekTime == std::chrono::time_point<std::chrono::system_clock>{})
-  {
-    return false;
-  }
-  return (std::chrono::system_clock::now() - m_stateInfo.m_lastSeekTime) <
-         std::chrono::duration_cast<std::chrono::seconds>(
-             std::chrono::duration<int64_t>(lastSecondInterval));
+  if (lastSecondInterval <= 0 || m_stateInfo.m_lastSeekTime == Clock::time_point{})
+    return std::nullopt;
+  const auto maximum = std::chrono::duration_cast<std::chrono::seconds>(
+      Clock::time_point::max() - m_stateInfo.m_lastSeekTime).count();
+  const auto deadline = lastSecondInterval > maximum
+                            ? Clock::time_point::max()
+                            : m_stateInfo.m_lastSeekTime + std::chrono::seconds(lastSecondInterval);
+  return Clock::now() < deadline ? std::optional<Clock::time_point>{deadline} : std::nullopt;
 }
 
 void CDataCacheCore::SetStateSeeking(bool active)

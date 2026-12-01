@@ -12,6 +12,7 @@
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "Util.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "cores/DataCacheCore.h"
@@ -12138,6 +12139,15 @@ bool CGUIInfoManager::EvaluateBool(const std::string& expression,
   return false;
 }
 
+bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) const
+{
+  condition = std::abs(condition);
+  if (condition >= MULTI_INFO_START && condition <= MULTI_INFO_END)
+    return GetMultiInfoValue(condition) == PLAYER_HASPERFORMEDSEEK;
+  return condition == PLAYER_SHOWINFO || condition == PLAYER_SHOWTIME ||
+         condition == SYSTEM_ALWAYS_TRUE || condition == SYSTEM_ALWAYS_FALSE;
+}
+
 bool CGUIInfoManager::GetBool(int condition1, int contextWindow, const CGUIListItem* item)
 {
   bool bReturn = false;
@@ -12932,6 +12942,9 @@ void CGUIInfoManager::RegisterInfoProvider(IGUIInfoProvider* provider)
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   m_infoProviders.RegisterProvider(provider, false);
+  ResetCache();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CGUIInfoManager::UnregisterInfoProvider(IGUIInfoProvider* provider)
@@ -12942,4 +12955,7 @@ void CGUIInfoManager::UnregisterInfoProvider(IGUIInfoProvider* provider)
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   m_infoProviders.UnregisterProvider(provider);
+  ResetCache();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }

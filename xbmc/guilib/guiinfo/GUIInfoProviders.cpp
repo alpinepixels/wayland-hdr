@@ -12,6 +12,7 @@
 
 #include "guilib/guiinfo/IGUIInfoProvider.h"
 #include "guilib/guiinfo/GUIInfo.h"
+#include "guilib/guiinfo/GUIInfoLabels.h"
 #include "utils/FlightOwnerCausality.h"
 
 #include <algorithm>
@@ -132,17 +133,31 @@ bool CGUIInfoProviders::GetBool(bool& value,
                                 int contextWindow,
                                 const CGUIInfo& info) const
 {
-  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
-  if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
-    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
-        KODI::UTILS::FlightEvent::STATE, 4,
-        {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
-         static_cast<uint64_t>(info.GetInfo())});
+  const auto unknown = [&]()
+  {
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+          KODI::UTILS::FlightEvent::STATE, 4,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
+           static_cast<uint64_t>(info.GetInfo())});
+  };
   for (const auto& provider : m_providers)
   {
     if (provider->GetBool(value, item, contextWindow, info))
+    {
+      const auto id = info.GetInfo();
+      const bool qualified =
+          (provider == &m_playerGUIInfo &&
+           (id == PLAYER_SHOWINFO || id == PLAYER_SHOWTIME || id == PLAYER_HASPERFORMEDSEEK)) ||
+          (provider == &m_systemGUIInfo &&
+           (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE));
+      if (!qualified)
+        unknown();
       return true;
+    }
   }
+  unknown();
   return false;
 }
 
