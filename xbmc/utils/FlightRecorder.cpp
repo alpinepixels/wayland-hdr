@@ -1,4 +1,5 @@
 #include "FlightRecorder.h"
+#include "FlightOwnerCausality.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1640,6 +1641,20 @@ void RecordFlightEventDeduplicated(FlightRecorderTransitionDeduplicator& dedupli
   RecordFlightEvent(component, event, result, reason, facts);
 }
 
+namespace
+{
+void RecordFrameCpu(FlightVideoStage stage, FlightEvent event, const FlightVideoWorkIdentity& work)
+{
+  // Select two disjoint host operations. Nested executor spans must not charge CPU twice.
+  if ((stage == FlightVideoStage::RENDERER_GRAPH_SUBMIT || stage == FlightVideoStage::PQ_GRAPH_EXECUTE) &&
+      work.ticketAuthorityGeneration && work.ticketValue && CAUSAL::Enabled())
+    CAUSAL::Record(CAUSAL::FRAME_CPU, event, static_cast<uint16_t>(stage),
+        {CurrentFlightApplicationIteration(), work.sourceEpoch, work.sourceSequence,
+         work.timelineGeneration, work.ticketAuthorityGeneration, work.ticketValue,
+         work.slotIndex, work.slotGeneration, CAUSAL::CpuNs()});
+}
+} // namespace
+
 FlightVideoSpan::FlightVideoSpan(FlightVideoStage stage, FlightVideoWorkIdentity identity) noexcept
   : FlightVideoSpan(stage, std::optional<FlightVideoWorkIdentity>{identity})
 {
@@ -1652,8 +1667,11 @@ FlightVideoSpan::FlightVideoSpan(FlightVideoStage stage,
     m_active(identity.has_value() && FlightRecorderIsEnabled())
 {
   if (m_active)
+  {
     RecordFlightEvent(FlightComponent::VIDEO_PRODUCER, FlightEvent::SPAN_BEGIN, 0,
                       static_cast<uint16_t>(m_stage), m_identity.Facts());
+    RecordFrameCpu(m_stage, FlightEvent::SPAN_BEGIN, m_identity);
+  }
 }
 
 FlightVideoSpan::~FlightVideoSpan()
@@ -1665,6 +1683,7 @@ void FlightVideoSpan::Finish() noexcept
 {
   if (!m_active)
     return;
+  RecordFrameCpu(m_stage, FlightEvent::SPAN_END, m_identity);
   RecordFlightEvent(FlightComponent::VIDEO_PRODUCER, FlightEvent::SPAN_END, m_result,
                     static_cast<uint16_t>(m_stage), m_identity.Facts());
   m_active = false;

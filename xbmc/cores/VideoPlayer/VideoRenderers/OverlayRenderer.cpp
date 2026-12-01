@@ -8,6 +8,7 @@
  */
 
 #include "OverlayRenderer.h"
+#include "utils/FlightOwnerCausality.h"
 
 #include "OverlayRendererUtil.h"
 #include "ServiceBroker.h"
@@ -270,7 +271,12 @@ std::optional<COverlayContentState::Stamp> CRenderer::RenderGuiWithProvenance(in
   }
 
   ReleaseUnused();
-  return m_contentState.StampIfComplete(complete);
+  const auto stamp = m_contentState.StampIfComplete(complete);
+  if (KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SUBTITLE_DRAW, KODI::UTILS::FlightEvent::COMPLETE,
+        stamp.has_value(), {KODI::UTILS::CurrentFlightApplicationIteration(), uint64_t(idx),
+                            stamp ? stamp->epoch : 0, stamp ? stamp->revision : 0, list.size()});
+  return stamp;
 }
 
 // drawn onto the back buffer right after the video, bypassing the GUI
@@ -806,6 +812,15 @@ bool CRenderer::PrepareOverlays(int idx)
   if (m_contentState.FinishObservation(pixelsChanged))
     publicationRequired = true;
 
+  if (KODI::UTILS::CAUSAL::Enabled())
+  {
+    const auto stamp = m_contentState.StampIfComplete(true);
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SUBTITLE_PREPARATION,
+        KODI::UTILS::FlightEvent::COMPLETE, publicationRequired,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), uint64_t(idx),
+         stamp ? stamp->epoch : 0, stamp ? stamp->revision : 0, m_buffers[idx].size(),
+         pixelsChanged, hasImageSpu});
+  }
   // Subtitle diagnostic category: log each change in what the renderer holds for the slot.
   if (::KODI::UTILS::VideoDiagnosticControl::IsEnabled(
           ::KODI::UTILS::VideoDiagnosticCategory::SUBTITLE))
@@ -876,6 +891,11 @@ std::shared_ptr<COverlay> CRenderer::ConvertLibass(SElement& e)
   m_textureCache[m_textureid] = overlay;
   o.m_textureid = m_textureid;
   m_textureid++;
+  if (KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GLYPH_TEXTURE,
+        KODI::UTILS::FlightEvent::COMPLETE, overlay != nullptr,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), o.m_textureid,
+         uint64_t(e.renderedFrameWidth), uint64_t(e.renderedFrameHeight)});
   o.m_pendingChange = 0; // consume
   return overlay;
 }

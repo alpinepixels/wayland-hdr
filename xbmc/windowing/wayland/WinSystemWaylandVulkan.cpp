@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -90,6 +91,39 @@ namespace KODI::WINDOWING::WAYLAND
 {
 namespace
 {
+template<typename Release>
+void TraceReleaseDeadline(const Release& release, KODI::UTILS::FlightEvent event)
+{
+  if (KODI::UTILS::CAUSAL::Enabled() && release)
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RELEASE_DEADLINE, event, release->pq,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), KODI::UTILS::CAUSAL::Ns(release->deadline),
+         release->runtimeOwner.value, release->runtimeGeneration, release->presentationGeneration.value,
+         release->output.source.epoch, release->output.source.sequence,
+         release->output.source.timelineGeneration, release->output.target.poolGeneration,
+         release->output.target.slotGeneration, release->output.target.targetGeneration,
+         release->output.target.imageGeneration});
+}
+
+template<typename Release>
+void ClearReleaseDeadline(Release& release, KODI::UTILS::FlightEvent event)
+{
+  TraceReleaseDeadline(release, event);
+  release.reset();
+}
+
+template<typename Selection>
+void TraceSelectionDeadline(const Selection& selection, KODI::UTILS::FlightEvent event)
+{
+  if (!KODI::UTILS::CAUSAL::Enabled() || !selection)
+    return;
+  const auto& witness = selection->observation.witness;
+  KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SELECTION_DEADLINE, event, 0,
+      {KODI::UTILS::CurrentFlightApplicationIteration(), KODI::UTILS::CAUSAL::Ns(selection->observation.deadline),
+       selection->runtimeOwner.value, selection->runtimeGeneration, witness.observationGeneration,
+       witness.presentedSource.epoch, witness.presentedSource.sequence, witness.timelineGeneration,
+       witness.lifecycleGeneration, witness.playbackGeneration, uint64_t(witness.next.index), witness.next.generation});
+}
+
 uint16_t PreparationPredicateCode(const char* stage, const char* reason) noexcept
 {
   using P = KODI::UTILS::FlightPreparationPredicate;
@@ -2789,7 +2823,7 @@ bool CWinSystemWaylandVulkan::BeginRender()
   // A refused begin is a pass of its own: PresentRender() does not run for it, so this report
   // is the pass's only statement of what it was left waiting for.
   m_ownerPresentationReadiness = {};
-  m_ownerPresentationRelease.reset();
+  ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   ResetOwnerVideoSelectionDeadline();
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
@@ -3468,6 +3502,7 @@ void CWinSystemWaylandVulkan::ResetOwnerVideoSelectionDeadline() noexcept
       m_renderManager == m_ownerVideoSelectionDeadline->manager)
     m_renderManager->CancelOwnerVideoSelectionWindow(
         m_ownerVideoSelectionDeadline->observation.witness);
+  TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::REVOKE);
   m_ownerVideoSelectionDeadline.reset();
 }
 
@@ -3710,9 +3745,11 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
     selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
     return false;
   }
+  TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::SUPERSEDE);
   m_ownerVideoSelectionDeadline = OwnerVideoSelectionDeadline{
       m_renderManager, runtime.OwnerInstanceIdentity(), runtime.Generation(),
       {timing, monotonicBeforeSample + std::chrono::nanoseconds(*delay)}};
+  TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::ADMIT);
   selectionQualification = SelectionQualification::QUALIFIED;
   return true;
 }
@@ -3958,6 +3995,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerVideoSelection()
 
   // The runtime deadline is consumed once. The registered player independently
   // revalidates its media frontier under the selection transaction's locks.
+  TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::SELECT);
   const auto due = *m_ownerVideoSelectionDeadline;
   m_ownerVideoSelectionDeadline.reset();
   const bool progressed = ProgressRegisteredVideoSelection(due.manager, due.observation);
@@ -4120,6 +4158,17 @@ CWinSystemWaylandVulkan::PendingOwnerExecutionCompletion(const VulkanRuntimeBund
 
 namespace
 {
+void RecordGpuDependency(const VulkanCompletionToken& token, uint64_t registration,
+                         KODI::UTILS::FlightEvent event, uint16_t consumer)
+{
+  if (KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GPU_OBSERVER, event, consumer,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), registration,
+         token.executionContext.physicalDevice.value, token.executionContext.contextGeneration,
+         token.queue.family, token.queue.index, std::bit_cast<uint64_t>(token.semaphore),
+         token.timelineValue, token.presentationGeneration});
+}
+
 VulkanCompletionObserver* RegisterOwnerExecutionCompletion(
     VulkanRuntimeFoundation& foundation,
     const VulkanGpuCompletionDependency& dependency,
@@ -4129,11 +4178,16 @@ VulkanCompletionObserver* RegisterOwnerExecutionCompletion(
     return nullptr;
   try
   {
+    const auto trace = KODI::UTILS::CAUSAL::Enabled() ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+    RecordGpuDependency(dependency.Token(), trace, KODI::UTILS::FlightEvent::STATE, 0);
     return foundation.ObserveAcceptedCompletion(
-        dependency, [weak = std::weak_ptr<CAppInboundProtocol>{port}](const auto& token)
+        dependency, [weak = std::weak_ptr<CAppInboundProtocol>{port}, trace](const auto& token)
         {
           if (const auto target = weak.lock())
-            target->NotifyWorkAvailable(ApplicationWakeReason::GPU_COMPLETION, token.timelineValue);
+          {
+            RecordGpuDependency(token, trace, KODI::UTILS::FlightEvent::COMPLETE, 0);
+            target->NotifyWorkAvailable(ApplicationWakeReason::GPU_COMPLETION, token.timelineValue, trace);
+          }
         });
   }
   catch (...)
@@ -4291,6 +4345,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
         m_idleExactCompletionWake.ShouldWaitForExact(std::optional{token}) &&
         runtime->GuiGraph()->Frame().ReconcileCompletedFrame(token))
     {
+      RecordGpuDependency(token, 0, KODI::UTILS::FlightEvent::TRANSFER, 1);
       m_idleExactCompletionWake.MarkCompleted(token);
       return false;
     }
@@ -4299,7 +4354,10 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
         m_runtimeController->FirstPresentationPromotionConsumed() &&
         m_idleExactCompletionWake.ShouldWaitForExact(std::optional{token}) &&
         runtime->ReconcileCompletedNativePresentationCopy(token))
+    {
+      RecordGpuDependency(token, 0, KODI::UTILS::FlightEvent::TRANSFER, 2);
       m_idleExactCompletionWake.MarkCompleted(token);
+    }
     return false; // Copy settlement alone does not prove the downstream wait contract.
   }
   if (!dependency || !pending || dependency->Token() != *pending ||
@@ -4315,6 +4373,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
   observation.queueIndex = pending->queue.index;
   observation.awaitedCompletionCounter = pending->timelineValue;
   observation.exactCompletion = true;
+  RecordGpuDependency(*pending, 0, KODI::UTILS::FlightEvent::SELECT, 3);
   m_idleExactCompletionWake.MarkCompleted(*pending);
   if (!ContinueIdlePresentProgress(observation))
     return false;
@@ -4507,6 +4566,14 @@ bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
   if (requiredSource && runtime->PresentedVideoSourceIdentity() != requiredSource)
     return finish(Outcome::LATCH_SOURCE_MISMATCH);
   const auto progress = runtime->ProgressCompletedFrameForOwner(*pending, requiredSource);
+  if (KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GPU_CONTINUATION,
+        KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(progress),
+        {KODI::UTILS::CurrentFlightApplicationIteration(), 0,
+         pending->executionContext.physicalDevice.value, pending->executionContext.contextGeneration,
+         pending->queue.family, pending->queue.index, std::bit_cast<uint64_t>(pending->semaphore),
+         pending->timelineValue, pending->presentationGeneration,
+         runtime->OwnerInstanceIdentity().value, runtime->Generation()});
   if (progress == VulkanOwnerFrameProgress::REJECTED)
     return finish(Outcome::COMPOSITION_OR_OUTPUT);
   if (progress == VulkanOwnerFrameProgress::DOWNSTREAM_PENDING)
@@ -6411,7 +6478,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // A callback-blocked compatibility pass must not discard an exact PQ release
   // already registered by the owner. SDR retains its existing idle-pass contract.
   if (!IsOwnerPresentationReleaseCurrent() || !m_ownerPresentationRelease->pq)
-    m_ownerPresentationRelease.reset();
+    ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   ResetOwnerVideoSelectionDeadline();
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   const bool genericSdrDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
@@ -8165,9 +8232,11 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // Keep the established steady-state and first-candidate qualification.
   if (steadyStateIdlePass && latchWindowHeld && !retryFirstCandidateAfterFrameCallback)
   {
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::SUPERSEDE);
     m_ownerPresentationRelease = heldRelease;
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::ADMIT);
     if (!IsOwnerPresentationReleaseCurrent())
-      m_ownerPresentationRelease.reset();
+      ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   }
 
   // Keep simultaneous observations instead of collapsing them into a single wait reason.
@@ -9442,6 +9511,17 @@ CWinSystemWaylandVulkan::CompleteNativePresentationAttempt(
   const bool retryFirstCandidateAfterFrameCallback = input.retryFirstCandidateAfterFrameCallback;
   const bool genericSdrDiagnostics = input.genericSdrDiagnostics;
   const auto presentOpportunityIdentity = input.presentOpportunityIdentity;
+  if (KODI::UTILS::CAUSAL::Enabled() && attempt.submittedVideoWorkTicket &&
+      attempt.disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
+  {
+    const auto& t = *attempt.submittedVideoWorkTicket;
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::NATIVE_SUBMISSION,
+        KODI::UTILS::FlightEvent::SUBMIT, 0,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), t.source.epoch, t.source.sequence,
+         t.source.timelineGeneration, t.identity.authorityGeneration, t.identity.value,
+         uint64_t(t.handle.index), t.handle.generation, t.runtimeOwnerIdentity,
+         t.runtimeGeneration, t.presentationTargetGeneration, attempt.presentationFeedbackId});
+  }
   auto disposition = attempt.disposition;
   const auto presentationFeedbackId = attempt.presentationFeedbackId;
   const bool firstFeedbackAssociatedForTrace = attempt.firstFeedbackAssociatedForTrace;
@@ -9981,13 +10061,15 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
   {
     if (reservedPermit)
       return false; // A reserved retry retains its existing presentation contract.
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::SUPERSEDE);
     m_ownerPresentationRelease = OwnerPresentationRelease{
         m_renderManager, runtime->OwnerInstanceIdentity(), runtime->Generation(),
         presentation.active->generation, presentation.active->identity, exactOutput,
         m_latchWindowTarget->targetVblankNs, pq, m_latchWindowReleaseDeadline};
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::ADMIT);
     const bool held = IsOwnerPresentationReleaseCurrent();
     if (!held)
-      m_ownerPresentationRelease.reset();
+      ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
     // This is the same exact completed SDR output previously qualified only
     // by the compatibility pass. Preserve the existing queue-tail wait contract.
     m_idlePresentReleaseMayDeferQueueReplenishment = held && !pq;
@@ -10005,7 +10087,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
       (m_prepareFramePresentationForTesting && !m_armFrameCallbackForTesting))
     return false;
 
-  m_ownerPresentationRelease.reset();
+  ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::SELECT);
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   // Existing generic SDR release diagnostics remain SDR-specific; the shared
   // attempt records its ordinary PQ output, permit and native submission events.
@@ -10051,10 +10133,12 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
   }
   if (attempt.latchWindowHeld && attempt.heldRelease)
   {
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::SUPERSEDE);
     m_ownerPresentationRelease = attempt.heldRelease;
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::ADMIT);
     const bool held = IsOwnerPresentationReleaseCurrent();
     if (!held)
-      m_ownerPresentationRelease.reset();
+      ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
     m_idlePresentReleaseMayDeferQueueReplenishment = held && !pq;
   }
   if (diagnostics)
@@ -11457,7 +11541,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   const auto selectedSource = videoFrame ? std::optional{videoFrame->source} : std::nullopt;
   if (previousRuntimeSource != selectedSource)
   {
-    m_ownerPresentationRelease.reset();
+    ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
     // The vblank this selection targeted belongs to the newly selected frame. A retained near-due
     // frame is already late, and an unanchored selection has no target: neither is held.
     const int64_t selectedTargetVblankNs = m_selectedTargetVblankNs.load(std::memory_order_relaxed);
@@ -21919,7 +22003,7 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
     if (m_renderManager != &renderManager)
     {
       ResetOwnerVideoSelectionDeadline();
-      m_ownerPresentationRelease.reset();
+      ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
     }
     m_renderManager = &renderManager;
     KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -21981,7 +22065,7 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
   if (m_renderManager != &renderManager)
   {
     ResetOwnerVideoSelectionDeadline();
-    m_ownerPresentationRelease.reset();
+    ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   }
   m_renderManager = &renderManager;
   const auto context = runtime->RendererContext();
@@ -22117,7 +22201,7 @@ void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderMan
   }
 
   ResetOwnerVideoSelectionDeadline();
-  m_ownerPresentationRelease.reset();
+  ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   m_renderManager = nullptr;
   {
     std::unique_lock lock(m_videoOutputPreparationMutex);
@@ -22369,7 +22453,7 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
   if (m_renderManager != &renderManager)
   {
     ResetOwnerVideoSelectionDeadline();
-    m_ownerPresentationRelease.reset();
+    ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   }
   m_renderManager = &renderManager;
 

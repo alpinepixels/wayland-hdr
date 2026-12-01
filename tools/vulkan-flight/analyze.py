@@ -9,6 +9,8 @@ import struct
 from collections import defaultdict, deque
 from pathlib import Path
 
+import native_causality
+
 COMPONENTS = {1: "render_manager", 2: "video_renderer", 3: "libplacebo",
               4: "vulkan_command", 5: "vulkan_output", 6: "wayland_present",
               7: "video_output_authority", 8: "audio_clock", 9: "runtime", 10: "decoder",
@@ -9519,6 +9521,9 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
                "repetition_count", "last_seq", "last_mono_ns"])
 
     pipeline_rows, pipeline_summary = build_frame_pipeline(events)
+    if any(e["component"] == 21 and e["reason"] == 82 for e in events):
+        native_causality.write_report(outdir, native_causality.reconstruct(
+            header, events, pipeline_rows, _percentiles))
     physical_rows, physical_summary = build_physical_presentation(
         events, presentation_start_ns, presentation_end_ns)
     wayland_output_route_rows = build_wayland_output_routes(events)
@@ -10718,7 +10723,21 @@ def main():
                         help="include this application iteration in the GUI causal timeline; repeatable")
     parser.add_argument("--gui-timeline-rejection-reason",
                         help="select GUI causal iterations rejected by predicate name or numeric ID")
+    parser.add_argument("--native-causality-only", action="store_true")
+    parser.add_argument("--phase-markers", type=Path,
+                        help="operator markers, each line MONOTONIC_NS PHASE_NAME")
     args = parser.parse_args()
+    if args.native_causality_only:
+        header, events = read_trace(args.trace)
+        intervals = []
+        if args.phase_markers:
+            for line in args.phase_markers.read_text().splitlines():
+                stamp, name = line.split(maxsplit=1)
+                intervals.append((int(stamp), name))
+        pipeline, _ = build_frame_pipeline(events)
+        report = native_causality.reconstruct(header, events, pipeline, _percentiles, intervals)
+        native_causality.write_report(args.out, report)
+        return
     result = analyze(args.trace, args.out, args.presentation_start_ns,
                      args.presentation_end_ns, args.gui_timeline_iterations,
                      args.gui_timeline_rejection_reason)

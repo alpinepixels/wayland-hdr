@@ -2,6 +2,7 @@
 
 #include "utils/log.h"
 #include "utils/FlightRecorder.h"
+#include "utils/FlightOwnerCausality.h"
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,23 @@ uint64_t HandleValue(Handle handle) noexcept
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
   else
     return static_cast<uint64_t>(handle);
+}
+
+// Record the accepted completion token, not a reserved marker or queue-submit attempt.
+void TraceAcceptedCommand(const VulkanCompletionToken& token,
+                          const VulkanCommandRecordingIdentity& instance,
+                          const VulkanCommandOrigin& origin,
+                          KODI::UTILS::FlightVulkanCommandStage stage,
+                          KODI::UTILS::FlightEvent event) noexcept
+{
+  if (KODI::UTILS::CAUSAL::Enabled() && token.IsValid())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::COMMAND_COMPLETION, event,
+        static_cast<uint16_t>(stage),
+        {KODI::UTILS::CurrentFlightApplicationIteration(), instance.value,
+         token.executionContext.physicalDevice.value, token.executionContext.contextGeneration,
+         token.queue.family, token.queue.index, HandleValue(token.semaphore),
+         token.timelineValue, token.presentationGeneration,
+         origin.ownerIdentity, origin.runtimeGeneration, origin.runtimeLocalDependenciesQualified});
 }
 
 std::optional<VulkanCommandRecordingIdentity> NextRecordingIdentity() noexcept
@@ -483,6 +501,8 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   }
   m_pendingCompletionSlots.push_back(recording.slot);
   acceptedSubmission = *dependency;
+  TraceAcceptedCommand(token, slot->instance, slot->origin, slot->stage,
+                       KODI::UTILS::FlightEvent::SUBMIT);
   return VulkanCommandSubmitStatus::SUCCESS;
 }
 
@@ -663,6 +683,8 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   }
   m_pendingCompletionSlots.push_back(recording.slot);
   acceptedSubmission = *dependency;
+  TraceAcceptedCommand(token, slot->instance, slot->origin, slot->stage,
+                       KODI::UTILS::FlightEvent::SUBMIT);
   return VulkanCommandSubmitStatus::SUCCESS;
 }
 
@@ -943,6 +965,8 @@ VulkanCommandPollStatus VulkanCommandPool::ApplyCompletion(
         {slot.instance.value, slot.origin.ownerIdentity, slot.origin.runtimeGeneration,
          slot.completion.timelineValue, slot.completion.presentationGeneration,
          slot.origin.executionContext.contextGeneration, 0, 0});
+    TraceAcceptedCommand(slot.completion, slot.instance, slot.origin, slot.stage,
+                         KODI::UTILS::FlightEvent::COMPLETE);
     ReleaseSlot(slot);
     return VulkanCommandPollStatus::COMPLETE;
   }

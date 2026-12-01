@@ -1,0 +1,149 @@
+"""Synthetic evidence: exact joins, incomplete records, and dispatch versus settlement."""
+import unittest
+
+from analyze import _percentiles
+from native_causality import reconstruct
+
+
+def event(t, reason, op, facts, result=0, thread=1, component=21):
+    return dict(seq=t, mono_ns=t, thread=thread, component=component, reason=reason,
+                event=op, result=result, facts=list(facts) + [0] * (12-len(facts)))
+
+
+def report(*rows, overwritten=0):
+    rows = sorted(rows, key=lambda e: (e['mono_ns'], e['seq']))
+    return reconstruct(dict(session=1, selected=len(rows)+overwritten, recorded=len(rows),
+                            overwritten=overwritten, uncommitted=0, write_failures=0),
+                       rows, [], _percentiles)
+
+
+class NativeCausalityTest(unittest.TestCase):
+    def test_callback_return_is_not_progress(self):
+        r = report(event(10,82,13,[1,0,0,2,5]),
+                   event(11,40,12,[0,1,8,11,2,1],16),
+                   event(12,83,1,[1,2,0,1,1<<16,9]),
+                   event(13,83,4,[1,2,0,1,1<<16,9]),
+                   event(14,93,4,[1,6,12,14],1),
+                   event(15,82,14,[1,0,0,2,8,1]))
+        self.assertEqual(r['classifications'], {'no_progress_witnessed': 1})
+        self.assertTrue(r['notifications'][0]['consumed_during_issuing_iteration'])
+        self.assertTrue(r['notifications'][0]['callback_returned'])
+        self.assertEqual(r['owner_iterations'][0]['cpu_ns'],3)
+
+    def test_exact_wait_candidates_do_not_imply_cause(self):
+        r = report(event(10,97,1,[1,2,0,10,30,1,0]),
+                   event(20,40,12,[0,1,8,20,2],11),
+                   event(31,97,4,[1,2,0,10,30,1,0,1,31,0,0]))
+        w = r['absolute_waits'][0]
+        self.assertEqual(w['outcome'],'deadline_expired')
+        self.assertEqual(w['candidate_reasons'],[11])
+        self.assertEqual(w['expiry_offset_ns'],1)
+        self.assertTrue(w['generation_range_complete'])
+
+    def test_slot_residence_and_generation_qualified_ticket(self):
+        r = report(event(10,82,13,[1,0,0,2,5]),
+                   event(11,96,4,[1,1,2,3,0,4,2,3,1,0,7,8]),
+                   event(12,96,4,[1,1,2,3,0,4,3,4,0,0,7,8]),
+                   event(13,82,14,[1,0,0,2,9]),
+                   event(20,96,4,[0,1,2,3,0,5,2,3,1,0,7,9]))
+        self.assertEqual(r['classifications'],{'progress_witnessed':1})
+        self.assertEqual(len(r['frames']),2)
+        f = next(f for f in r['frames'] if f['identity'][-1]==4)
+        self.assertEqual(f['slot_residence_ns'],[{'state':3,'duration_ns':1}])
+        self.assertEqual(f['iterations'],[1])
+
+    def test_partial_capture_stays_unknown(self):
+        r=report(event(10,82,14,[1,0,0,2,5,1]),
+                 event(11,97,1,[1,2,0,11,30]),overwritten=1)
+        self.assertEqual(r['classifications'],{'unknown':1})
+        self.assertFalse(r['complete_retention'])
+        self.assertEqual(r['coverage']['unpaired_absolute_waits'],1)
+
+    def test_distinct_signal_and_unobserved_generations(self):
+        r=report(event(10,40,12,[0,1,0,10,2],12),
+                 event(11,40,12,[0,1,0,11,3],12),
+                 event(12,83,1,[1,2,0,1,1<<12,9]),
+                 event(13,83,4,[1,2,0,1,1<<12,9]))
+        self.assertEqual(r['unknown_notification_service'],1)
+        self.assertEqual(r['notifications'][1]['dispatches'],[])
+
+    def test_subtitle_and_gui_overlap_not_progress_proof(self):
+        r=report(event(10,82,13,[1,0,0,2,5]),
+                 event(11,98,4,[1,1,2,3,0,4],1),
+                 event(12,25,12,[8,1,0,1,0,2,3,4]),
+                 event(13,82,14,[1,0,0,2,9]))
+        self.assertEqual(len(r['subtitle_events']),1)
+        self.assertEqual(len(r['gui_publications']),1)
+        self.assertEqual(r['classifications'],{'no_progress_witnessed':1})
+
+
+    def test_gpu_command_stage_exact_registration(self):
+        token = [7, 8, 0, 0, 9, 10, 11]
+        other = [7, 8, 0, 0, 99, 10, 11]
+        r = report(event(1,99,3,[1,42]+token+[5,6],6),
+                   event(2,99,3,[1,43]+other+[5,6],8),
+                   event(3,85,4,[0,50]+token),
+                   event(4,40,12,[0,1,10,4,2,0,50],3),
+                   event(5,82,13,[2,1,0,2,5]),
+                   event(6,99,4,[2,42]+token+[5,6],6),
+                   event(7,102,4,[2,0]+token+[5,6],1),
+                   event(8,82,14,[2,1,0,2,10]))
+        self.assertEqual(r['notifications'][0]['gpu_command_stage'], 6)
+        self.assertEqual(r['gpu_notification_stages'], {'6': 1})
+        self.assertEqual(r['owner_iterations'][-1]['progress'], ['command_slot_reconciled'])
+
+    def test_retirement_attempt_distinct_from_slot_release(self):
+        r = report(event(1,82,13,[1,0,0,2,5]),
+                   event(2,100,4,[1,1],0),
+                   event(3,101,4,[1,1,2,3,0,4,2,3,7,8],2),
+                   event(4,100,4,[1,1,2,4,1,2],2),
+                   event(5,82,14,[1,0,0,2,10]))
+        self.assertEqual(r['retirement_service_outcomes'], {0: 1, 2: 1})
+        self.assertEqual(r['retirement_services'][1]['lock_hold_ns'], 2)
+        self.assertEqual(r['classifications'], {'no_progress_witnessed': 1})
+
+    def test_deadline_terminal_consumes_exact_arm(self):
+        r = report(event(1,90,1,[1,10,3,4]),
+                   event(2,90,7,[1,10,3,4]),
+                   event(3,90,1,[1,20,3,4]),
+                   event(4,90,8,[1,10,3,4]),
+                   event(5,90,2,[1,20,3,4]),
+                   event(6,90,1,[1,20,3,4]))
+        self.assertEqual(r['deadline_terminal_without_matching_arm'], 1)
+        self.assertEqual(r['deadline_unsettled_at_end'], 1)
+        self.assertFalse(r['deadlines'][-1]['repeated_same_deadline'])
+
+
+    def test_subtitle_exact_publication_to_native_feedback(self):
+        r = report(event(10,103,4,[1,7,0,9,11,13,15,17,0,19],1),
+                   event(11,313,12,[1,2,3,4,5,6,7,13,7,0,9,11],component=13),
+                   event(12,103,3,[0,1,0,2,3,4,21,7,0,9,11,13],1,component=22),
+                   event(20,0,4,[21,0,0,18,0,0,0,1,1,1,1,1],component=6))
+        self.assertEqual(r['subtitle_composition_admissions'][0]['stamp'], [17,0])
+        receipt = r['subtitle_native_receipts'][0]
+        self.assertEqual(receipt['stamp'], [17,0])
+        self.assertEqual(receipt['publication_to_present_ns'], 8)
+        self.assertEqual(r['subtitle_receipt_coverage']['feedback_matches'], 1)
+
+    def test_subtitle_generation_mismatch_and_clock_mismatch(self):
+        r = report(event(10,103,4,[1,7,0,9,11,13,15,17,1,19],1),
+                   event(11,103,3,[0,1,0,2,3,4,21,7,0,10,11,13],1,component=22),
+                   event(12,104,3,[0,1,0,2,3,4,22,7,0,9,11,13],1,component=22),
+                   event(20,0,4,[22,0,0,18,0,0,0,2,1,1,1,1],component=6))
+        a,b = r['subtitle_native_receipts']
+        self.assertFalse(a['publication_match'])
+        self.assertTrue(b['publication_match'])
+        self.assertIsNone(b['publication_to_present_ns'])
+
+    def test_subtitle_ambiguous_feedback_and_publication_stay_unknown(self):
+        r = report(event(10,103,4,[1,7,0,9,11,13,15,17,1],1),
+                   event(11,103,4,[1,7,0,9,11,13,15,18,1],1),
+                   event(12,103,3,[0,1,0,2,3,4,21,7,0,9,11,13],1,component=22),
+                   event(13,103,3,[0,1,0,2,3,4,21,7,0,9,11,13],1,component=22),
+                   event(20,0,4,[21,0,0,18,0,0,0,1,1,1,1,1],component=6))
+        self.assertTrue(all(not a['publication_match'] and a['feedback'] is None
+                            for a in r['subtitle_native_receipts']))
+
+
+if __name__ == '__main__':
+    unittest.main()

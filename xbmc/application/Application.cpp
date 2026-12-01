@@ -7,6 +7,7 @@
  */
 
 #include "Application.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/RenderEligibilityDiagnostics.h"
 
 #include "Autorun.h"
@@ -1731,6 +1732,12 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
            static_cast<uint64_t>(m_bStop), 1,
            appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
            pendingFrameCallbackIdentity});
+    if (waitStartNs && KODI::UTILS::CAUSAL::Enabled())
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::WAIT_DEADLINE,
+          KODI::UTILS::FlightEvent::ADMIT, 0,
+          {appIteration, appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
+           observedGeneration, waitStartNs, KODI::UTILS::CAUSAL::Ns(deadline),
+           deferQueueTail, exactExecution});
     const auto wakeResult = waitOnOwnerPort(observedGeneration, deadline, deferQueueTail);
     const bool workNotified = wakeResult.notified;
     if (counters && idlePresentPass)
@@ -1769,6 +1776,13 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     {
       const uint64_t waitEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
       const auto returnedGeneration = wakeResult.generationAtReturn;
+      if (KODI::UTILS::CAUSAL::Enabled())
+        KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::WAIT_DEADLINE,
+            KODI::UTILS::FlightEvent::COMPLETE, 0,
+            {appIteration, appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
+             observedGeneration, waitStartNs, KODI::UTILS::CAUSAL::Ns(deadline),
+             deferQueueTail, exactExecution, returnedGeneration, waitEndNs,
+             workNotified, wakeResult.closedAtReturn});
       const uint64_t waitFlags = static_cast<uint64_t>(idleAwaitingVideoAdmission) |
                                  (static_cast<uint64_t>(idleAwaitingOutput) << 1) |
                                  (static_cast<uint64_t>(idleAwaitingRelease) << 2) |
@@ -1879,6 +1893,19 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
         appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration &&
         currentWinSystem->CanDeferVideoQueueReplenishmentForRelease();
+    if (KODI::UTILS::CAUSAL::Enabled())
+    {
+      const auto ns = [](const auto& time) {
+        return time ? KODI::UTILS::CAUSAL::Ns(*time) : uint64_t{};
+      };
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::DEADLINES, KODI::UTILS::FlightEvent::STATE,
+          0, {appIteration, wakeGeneration, KODI::UTILS::CAUSAL::Ns(until),
+              ns(current.videoSelection), ns(current.presentationRelease), ns(maintenanceDeadline),
+              ns(m_fullscreenGuiProcessDeadline), ns(displayAdaptationPollDeadline),
+              ownerObservation ? ns(ownerObservation->earliestDeadline) : 0,
+              ownerObservation ? ns(ownerObservation->animationDeadline) : 0,
+              exactExecution, pendingFrameCallbackIdentity});
+    }
     if (until > now)
     {
       const float boundMs = std::chrono::duration<float, std::milli>(until - now).count();
@@ -3968,6 +3995,13 @@ int CApplication::Run()
         KODI::UTILS::FlightGuiPathReason::APPLICATION_LOOP,
         {appIteration, m_bStop, 0, 0, 0, 0, 0, 0, 0});
     const auto passStartTime = std::chrono::steady_clock::now();
+    const bool traceOwner = KODI::UTILS::CAUSAL::Enabled();
+    const auto cpuStart = traceOwner ? KODI::UTILS::CAUSAL::CpuNs() : 0;
+    if (traceOwner)
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::ITERATION,
+          KODI::UTILS::FlightEvent::SPAN_BEGIN, 0,
+          {appIteration, wakeGeneration, m_guiWorkAtPassStart,
+           appWakePort ? appWakePort->WorkAvailable().DiagnosticInstanceIdentity() : 0, cpuStart});
     // Feedback is an owner obligation, not rendering permission. Consume it
     // before requesting another GUI or native rendering opportunity.
     static_cast<void>(DispatchOwnerNativeWork(
@@ -4027,6 +4061,14 @@ int CApplication::Run()
         }
       }
     }
+    if (traceOwner)
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::ITERATION,
+          KODI::UTILS::FlightEvent::SPAN_END, 0,
+          {appIteration, wakeGeneration, m_guiWorkAtPassStart,
+           appWakePort ? appWakePort->WorkAvailable().DiagnosticInstanceIdentity() : 0,
+           KODI::UTILS::CAUSAL::CpuNs(), nativeProgressed, deadlineWorkAttempted,
+           pass.ownerExecutionBlocked, pass.idleAwaitingRelease, pass.idleAwaitingAdmission,
+           pass.frameCallbackPending, pass.idleAwaitingFeedback});
     if (!m_bStop)
     {
       const auto ownerObservation = CurrentOwnerGuiObservation();
@@ -5192,6 +5234,15 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
   auto& work = m_pMsgHandling->WorkAvailable();
   if (work.IsClosed())
     return false;
+  const auto start = KODI::UTILS::CAUSAL::Enabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  const auto finish = [&](bool result) {
+    if (start)
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::OWNER_OPERATION,
+          KODI::UTILS::FlightEvent::COMPLETE, result,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(operation),
+           start, KODI::UTILS::FlightRecorderMonotonicNowNs()});
+    return result;
+  };
   switch (operation)
   {
     case OwnerNativeWork::EXECUTION:
@@ -5223,7 +5274,7 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
               }
             }
           });
-      return downstream;
+      return finish(downstream);
     }
     case OwnerNativeWork::RENDERER_RETIREMENT:
     {
@@ -5243,7 +5294,7 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
           serviced = true;
         }
       });
-      return serviced;
+      return finish(serviced);
     }
     case OwnerNativeWork::PRESENTATION_FEEDBACK:
     {
@@ -5254,7 +5305,7 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
             if (!m_bStop && !work.IsClosed())
               serviced = winSystem->ProgressOwnerPresentationFeedback();
           });
-      return serviced;
+      return finish(serviced);
     }
     case OwnerNativeWork::WSI_FENCE_READINESS:
     {
@@ -5262,7 +5313,7 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
       // This also services a fence that signalled without a compositor callback.
       if (!m_bStop && !work.IsClosed())
         winSystem->ObserveOwnerWsiFenceReadiness();
-      return false; // A status observation does not authorize skipping other obligations.
+      return finish(false); // A status observation does not authorize skipping other obligations.
     }
     case OwnerNativeWork::VIDEO_PREPARATION:
     {
@@ -5283,7 +5334,7 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
           }
         }
       });
-      return serviced;
+      return finish(serviced);
     }
     case OwnerNativeWork::VIDEO_SELECTION:
     {
@@ -5297,14 +5348,14 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
         if (nativeProgressed)
           *nativeProgressed = published;
       }
-      return selected;
+      return finish(selected);
     }
     case OwnerNativeWork::PRESENTATION_RELEASE:
-      return winSystem->ProgressOwnerPresentationRelease(nativeProgressed);
+      return finish(winSystem->ProgressOwnerPresentationRelease(nativeProgressed));
     case OwnerNativeWork::NONE:
-      return false;
+      return finish(false);
   }
-  return false;
+  return finish(false);
 }
 
 bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,

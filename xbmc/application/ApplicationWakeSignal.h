@@ -15,6 +15,7 @@
 #include <optional>
 
 #include "utils/FlightRecorder.h"
+#include "utils/FlightOwnerCausality.h"
 
 enum class ApplicationWakeReason : std::uint16_t
 {
@@ -140,6 +141,8 @@ public:
                                 Dispatch&& dispatch,
                                 std::optional<ExactDispatchBoundary> boundary = std::nullopt) const
   {
+    Generation before;
+    Generation through;
     {
       std::lock_guard lock(m_mutex);
       const auto index = static_cast<std::size_t>(reason);
@@ -151,9 +154,10 @@ public:
            (generation != boundary->returnedGeneration ||
             LatestGenerationLocked(~ReasonBit(reason)) > boundary->passGeneration)))
         return false;
-      lastObserved = generation;
+      before = lastObserved;
+      through = lastObserved = generation;
     }
-    dispatch();
+    TraceDispatch(before, through, ReasonBit(reason), dispatch);
     return true;
   }
 
@@ -163,6 +167,8 @@ public:
   template<typename Dispatch>
   bool DispatchReasonsSince(ReasonMask reasons, Generation& lastObserved, Dispatch&& dispatch) const
   {
+    Generation before;
+    Generation through;
     {
       std::lock_guard lock(m_mutex);
       if (m_closed)
@@ -175,14 +181,15 @@ public:
       }
       if (latest <= lastObserved)
         return false;
-      lastObserved = latest;
+      before = lastObserved;
+      through = lastObserved = latest;
     }
-    dispatch();
+    TraceDispatch(before, through, reasons, dispatch);
     return true;
   }
 
   void Notify(ApplicationWakeReason reason = ApplicationWakeReason::UNSPECIFIED,
-              std::uint64_t relatedIdentity = 0)
+              std::uint64_t relatedIdentity = 0, std::uint64_t dependencyTrace = 0)
   {
     Generation before;
     Generation after;
@@ -203,7 +210,8 @@ public:
         KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
         static_cast<uint16_t>(reason),
         static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::OWNER_WAKE_NOTIFICATION),
-        {before, after, relatedIdentity, issuedNs, DiagnosticInstanceIdentity()});
+        {before, after, relatedIdentity, issuedNs, DiagnosticInstanceIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), dependencyTrace});
   }
 
   // A closed application port must never strand an indefinite future waiter.
@@ -288,6 +296,22 @@ public:
   }
 
 private:
+  template<typename Dispatch>
+  void TraceDispatch(Generation before, Generation through, ReasonMask reasons, Dispatch& dispatch) const
+  {
+    if (!KODI::UTILS::CAUSAL::Enabled())
+    {
+      dispatch();
+      return;
+    }
+    const std::array<uint64_t, 12> facts{
+        KODI::UTILS::CurrentFlightApplicationIteration(), DiagnosticInstanceIdentity(),
+        before, through, reasons, KODI::UTILS::NextFlightDiagnosticIdentity()};
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::DISPATCH, KODI::UTILS::FlightEvent::ADMIT, 0, facts);
+    dispatch();
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::DISPATCH, KODI::UTILS::FlightEvent::COMPLETE, 0, facts);
+  }
+
   static constexpr std::size_t REASON_COUNT =
       static_cast<std::size_t>(ApplicationWakeReason::COUNT);
   static_assert(REASON_COUNT <= sizeof(ReasonMask) * 8);

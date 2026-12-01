@@ -7,6 +7,7 @@
  */
 
 #include "RenderManager.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/RenderEligibilityDiagnostics.h"
 
 #include "RenderFlushTransaction.h"
@@ -7278,11 +7279,22 @@ bool CRenderManager::Configure()
 
 void CRenderManager::ProgressOwnerRendererRetirement()
 {
+  const bool traceRetirement = KODI::UTILS::CAUSAL::Enabled();
+  const auto traceStart = traceRetirement ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
   if (!m_ownerRetirementPending.load(std::memory_order_acquire))
+  {
+    if (traceRetirement)
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RETIREMENT_SERVICE,
+          KODI::UTILS::FlightEvent::COMPLETE, 0,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), traceStart});
     return;
+  }
 
   const auto reaperNow = std::chrono::steady_clock::now();
   std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+  const auto traceAcquired = traceRetirement ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  uint64_t traceRetiring = 0;
+  uint64_t traceQueued = 0;
 
   CBaseRenderer* renderer{nullptr};
   {
@@ -7294,6 +7306,11 @@ void CRenderManager::ProgressOwnerRendererRetirement()
     std::unique_lock presentationLock(m_presentlock);
     ++m_retirementReaperHeartbeatSequence;
     m_lastRetirementReaperHeartbeat = reaperNow;
+    if (traceRetirement)
+    {
+      traceRetiring = m_ownerRetirementHandles.size();
+      traceQueued = m_queued.size();
+    }
   }
 
   // Acknowledge logical retirement before attempting physical release. Both operations retain
@@ -7309,7 +7326,13 @@ void CRenderManager::ProgressOwnerRendererRetirement()
   const bool retirementDrained =
       !m_ownerRetirementPending.load(std::memory_order_acquire);
 
+  const auto traceEnd = traceRetirement ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
   lifecycleLock.unlock();
+  if (traceRetirement)
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RETIREMENT_SERVICE,
+        KODI::UTILS::FlightEvent::COMPLETE, retirementDrained ? 2 : 1,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), traceStart, traceAcquired,
+         traceEnd, traceRetiring, traceQueued, configurationPending});
   if (configurationPending && retirementDrained)
     NotifyOwnerMediaMaintenance();
 }
@@ -7514,9 +7537,20 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
     if (!releaseAuthorized)
       continue;
 
+    const bool traceRelease = KODI::UTILS::CAUSAL::Enabled();
+    const auto releaseStart = traceRelease ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     const RendererReleaseStatus status =
         renderer ? renderer->TryReleaseBuffer(frame.handle)
                  : RendererReleaseStatus::BACKEND_ERROR;
+    if (traceRelease)
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RETIREMENT_RELEASE,
+          KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(status),
+          {KODI::UTILS::CurrentFlightApplicationIteration(), frame.identity.epoch,
+           frame.identity.sequence, frame.identity.timelineGeneration,
+           uint64_t(frame.handle.index), frame.handle.generation, releaseStart,
+           KODI::UTILS::FlightRecorderMonotonicNowNs(),
+           frame.workTicket ? frame.workTicket->identity.authorityGeneration : 0,
+           frame.workTicket ? frame.workTicket->identity.value : 0});
 
     backendReleaseAttempts.push_back({frame, status});
   }
@@ -8170,15 +8204,23 @@ bool CRenderManager::PrepareSubtitleContent(bool allowIndependentGui)
   // paths. Complete native observations have an independent publication obligation, including
   // an empty subtitle image.
   const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
-  if (independentGui && renderer->HasVideoPlane() && !renderer->IsGuiLayer() &&
+  const bool publishIndependently =
+      independentGui && renderer->HasVideoPlane() && !renderer->IsGuiLayer() &&
       winSystem->GetGfxContext().IsFullScreenVideo() &&
       winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
       CGUIWindowManager::IsRetainedVideoOsdEnabled() && !settings->m_guiSmartRedraw &&
       !settings->m_guiVisualizeDirtyRegions &&
-      m_overlays.ObservedGuiContent(overlayIndex, src, dst, view))
+      m_overlays.ObservedGuiContent(overlayIndex, src, dst, view);
+  if (publishIndependently)
     windowManager.RequestGuiPublication();
   else
     windowManager.MarkDirty();
+  if (KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SUBTITLE_INVALIDATION,
+        KODI::UTILS::FlightEvent::COMPLETE, publishIndependently,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), snapshot.current.identity.epoch,
+         snapshot.current.identity.sequence, snapshot.current.identity.timelineGeneration,
+         uint64_t(snapshot.current.handle.index), snapshot.current.handle.generation});
 
   return true;
 }
@@ -8290,7 +8332,11 @@ void CRenderManager::FrameMove()
   // Revalidate after those state changes and before servicing PRESENT_READY.
   InvalidateEarlyVideoSelectionForFrameMove();
   {
+    const bool traceLock = KODI::UTILS::CAUSAL::Enabled();
+    const auto requestNs = traceLock ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     std::unique_lock lock2(m_presentlock);
+    const auto acquiredNs = traceLock ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+    const auto queuedBefore = m_queued.size();
     ++m_frameMoveCount;
     ServiceFrameMoveSelectionLocked();
 
@@ -8307,6 +8353,18 @@ void CRenderManager::FrameMove()
         m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
         CountSlots(RenderSlotState::FREE));
     m_bRenderGUI = true;
+    if (traceLock)
+    {
+      const auto queuedAfter = m_queued.size();
+      const auto retirementCount = m_ownerRetirementHandles.size();
+      const auto move = m_frameMoveCount;
+      const auto endNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+      lock2.unlock();
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SELECTION_LOCK,
+          KODI::UTILS::FlightEvent::COMPLETE, 0,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), move, requestNs, acquiredNs,
+           endNs, queuedBefore, queuedAfter, retirementCount});
+    }
   }
 
   // Compatibility renderers retain their historical per-pass retirement service. Native Vulkan
@@ -18717,6 +18775,15 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   RenderSlotRecord& slot = m_slots[frame.handle.index];
   const RenderSlotState previous = slot.state;
   const RenderFrameHandle handle = frame.handle;
+  const bool traceTransition = KODI::UTILS::CAUSAL::Enabled();
+  std::array<uint64_t, 12> transitionFacts{};
+  if (traceTransition)
+    transitionFacts = {KODI::UTILS::CurrentFlightApplicationIteration(), frame.identity.epoch,
+                       frame.identity.sequence, frame.identity.timelineGeneration,
+                       uint64_t(handle.index), handle.generation,
+                       static_cast<uint64_t>(previous), static_cast<uint64_t>(next), 0, 0,
+                       frame.workTicket ? frame.workTicket->identity.authorityGeneration : 0,
+                       frame.workTicket ? frame.workTicket->identity.value : 0};
 
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::RENDER_MANAGER,
@@ -18875,6 +18942,14 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
       if (m_past == handle)
         m_past = {};
       break;
+  }
+
+  if (traceTransition)
+  {
+    transitionFacts[8] = m_queued.size();
+    transitionFacts[9] = m_ownerRetirementHandles.size();
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SLOT_TRANSITION,
+        KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(next), transitionFacts);
   }
 
   CLog::LogF(LOGDEBUG,
