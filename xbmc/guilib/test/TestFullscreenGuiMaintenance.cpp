@@ -279,6 +279,31 @@ TEST(TestFullscreenGuiMaintenance, HeldReleaseRetainsPriorityOverExpiredSelectio
   EXPECT_FALSE(DescribeOwnerDeadlineWait(deadlines, now + 7ms, true));
 }
 
+TEST(TestFullscreenGuiMaintenance, NativeWaitBoundsOnlyActionablePresentationFrontier)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = now + 3ms;
+  deadlines.presentationRelease = now + 9ms;
+  const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+  ASSERT_TRUE(pass);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, deadlines, now, false), now + 9ms);
+  EXPECT_EQ(BoundNativeOwnerPresentationWait(now + 15ms, deadlines, now), now + 9ms);
+  EXPECT_EQ(BoundNativeOwnerPresentationWait(now + 4ms, deadlines, now), now + 4ms);
+  EXPECT_EQ(BoundNativeOwnerPresentationWait(now + 15ms, deadlines, now + 4ms), now + 9ms);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now + 4ms, true, true),
+            OwnerNativeWork::NONE);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now + 9ms, true, true),
+            OwnerNativeWork::PRESENTATION_RELEASE);
+  // An expired release retains the existing retry bound rather than spinning.
+  EXPECT_EQ(BoundNativeOwnerPresentationWait(now + 10ms, deadlines, now + 9ms), now + 10ms);
+  deadlines.presentationRelease.reset();
+  EXPECT_EQ(BoundNativeOwnerPresentationWait(now + 15ms, deadlines, now), now + 3ms);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now + 4ms, true, true),
+            OwnerNativeWork::VIDEO_SELECTION);
+}
+
 TEST(TestFullscreenGuiMaintenance, NativeProducerCertificateDoesNotPollUnresolvedAdmission)
 {
   using namespace KODI::APPLICATION;

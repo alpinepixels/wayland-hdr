@@ -233,6 +233,20 @@ inline OwnerNativeWork SelectCurrentOwnerPresentationWork(
   return allowReadyRelease ? OwnerNativeWork::PRESENTATION_RELEASE : OwnerNativeWork::NONE;
 }
 
+//! Bound the native wait by the actionable presentation frontier. While an
+//! exact release is held, selection (including an earlier future selection
+//! deadline) cannot dispatch. Keep that witness for reobservation after release.
+//! Due work has already been offered to dispatch; never spin on an expired bound.
+inline std::chrono::steady_clock::time_point BoundNativeOwnerPresentationWait(
+    std::chrono::steady_clock::time_point existing,
+    const OwnerPresentationDeadlines& deadlines,
+    std::chrono::steady_clock::time_point now) noexcept
+{
+  const auto& next = deadlines.presentationRelease ? deadlines.presentationRelease
+                                                   : deadlines.videoSelection;
+  return next && *next > now ? std::min(existing, *next) : existing;
+}
+
 //! Project a fresh backend-certified future obligation onto the existing wait
 //! boundary, without inventing a render pass or extending its deadline.
 inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerDeadlineWait(

@@ -1840,12 +1840,9 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
           !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0)
         until = now + 500ms;
     }
-    // Only future independent deadlines constrain this wait. A due operation
-    // was already offered to dispatch; an unresolved operation retains its
-    // bounded fallback rather than creating an expired-deadline busy loop.
-    for (const auto& future : {current.presentationRelease, current.videoSelection})
-      if (future && *future > now)
-        until = std::min(until, *future);
+    // Match the dispatch frontier: selection cannot progress behind a held
+    // presentation release. Keep all other independent maintenance bounds.
+    until = KODI::APPLICATION::BoundNativeOwnerPresentationWait(until, current, now);
     until = KODI::APPLICATION::BoundOwnerWaitDeadline(
         until, std::nullopt, std::nullopt, maintenanceDeadline, m_fullscreenGuiProcessDeadline);
     if (displayAdaptationPollDeadline)
@@ -1869,23 +1866,19 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         until = std::min(until, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                        std::chrono::duration<float>{1.0f / fps}));
     }
-    bool deferQueueTail = false;
-    if (pass.idleAwaitingRelease && current.presentationRelease &&
+    // The backend has certified an exact held SDR release, and queue-tail
+    // replenishment cannot supersede its selection frontier. Its notification
+    // can be deferred to the already bounded release wait, not a speculative
+    // display-grid step. All other work reasons still interrupt the wait.
+    const bool deferQueueTail =
+        pass.idleAwaitingRelease && current.presentationRelease &&
         *current.presentationRelease > now && ownerMaintenanceDeadline && ownerObservation &&
         KODI::APPLICATION::HasCurrentQuietGuiWaitObservation(
             ownerObservation, ownerMaintenanceDeadline, now, true) &&
         ownerMaintenanceDeadline == m_fullscreenGuiProcessDeadline &&
         m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
         appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration &&
-        currentWinSystem->CanDeferVideoQueueReplenishmentForRelease())
-    {
-      const auto selectionSample = std::chrono::steady_clock::now();
-      if (const auto selection = currentWinSystem->NextSelectionStepDelayNs())
-      {
-        until = std::min(until, selectionSample + std::chrono::nanoseconds(*selection));
-        deferQueueTail = true;
-      }
-    }
+        currentWinSystem->CanDeferVideoQueueReplenishmentForRelease();
     if (until > now)
     {
       const float boundMs = std::chrono::duration<float, std::milli>(until - now).count();

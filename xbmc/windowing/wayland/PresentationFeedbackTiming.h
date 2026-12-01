@@ -234,17 +234,16 @@ inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
   if (!step || *step <= nowNs)
     return reject(EarlyVideoSelectionDelayFailure::STEP_UNAVAILABLE);
   // HoldCadencePhase can add at most half a period (two quarter-period margins).
-  // Wake one step earlier in the uncertain boundary region, never later.
+  // Reserve that uncertainty before skipping any grid steps. The caller has
+  // already observed an accepted EARLY decision on this exact target; even
+  // inside the guard region, the next grid step is an actionable reobservation
+  // boundary. Do not skip any further steps there or poll within the same grid.
   const double safeDistance = std::min(
       distanceToNearDueUs * 1000.0 -
           0.5 * std::max(periodNs, static_cast<double>(sample.refreshNs)) - CLOCK_GUARD_NS,
       static_cast<double>(MAXIMUM_WAIT_NS + sample.refreshNs));
-  if (safeDistance <= 0.0)
-    return reject(EarlyVideoSelectionDelayFailure::CADENCE_GUARD);
-  // The current target is still definitely early, even if the next grid step
-  // might make it eligible. Zero skipped steps is a useful deadline, not a
-  // failed qualification. Do not replace it with an arbitrary refresh poll.
-  const auto skippedSteps = static_cast<int64_t>(safeDistance / sample.refreshNs);
+  const auto skippedSteps =
+      static_cast<int64_t>(std::max(0.0, safeDistance) / sample.refreshNs);
   const int64_t delay = *step - nowNs + skippedSteps * sample.refreshNs;
   const int64_t freshness = maximumSampleAgeNs - std::max<int64_t>(sampleAgeNs, 0);
   const int64_t bounded = std::min({delay, MAXIMUM_WAIT_NS, freshness});
