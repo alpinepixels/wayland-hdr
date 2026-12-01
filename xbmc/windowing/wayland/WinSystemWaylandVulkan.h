@@ -311,6 +311,8 @@ public:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   void CancelCandidatePublication(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
+  void RetireRevokedCandidateFrames(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;
   [[nodiscard]] bool CancelUnsubmittedPqVideoGuiGeometryCandidate(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::RENDERING::VULKAN::VulkanVideoOutputActivationAuthority& authority,

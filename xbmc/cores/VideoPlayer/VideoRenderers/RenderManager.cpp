@@ -4139,6 +4139,65 @@ KODI::VIDEO::OutputOwnerBindingStatus CRenderManager::CancelVulkanRuntimeOutputO
                                                                        ownerIdentity);
 }
 
+unsigned int CRenderManager::RetireRevokedCandidateFrames(
+    KODI::VIDEO::OutputOwnerInstanceIdentity owner,
+    uint64_t runtimeGeneration,
+    uint64_t targetGeneration,
+    const KODI::VIDEO::PresentationTargetIdentity& targetIdentity)
+{
+  if (!owner.IsValid() || runtimeGeneration == 0 || targetGeneration == 0 ||
+      !targetIdentity.IsValid())
+    return 0;
+
+  unsigned int retired = 0;
+  {
+    std::unique_lock lock(m_presentlock);
+    const auto previousCurrent = m_current;
+    for (int index = 1; index < m_QueueSize; ++index)
+    {
+      const auto& slot = m_slots[index];
+      // A concurrent submission reconciles its own result. Revisit on the next
+      // candidate retirement pass if it commits to the queue.
+      if ((slot.state != RenderSlotState::QUEUED &&
+           slot.state != RenderSlotState::PRESENT_CURRENT &&
+           slot.state != RenderSlotState::PRESENT_PAST) || !slot.presentation)
+        continue;
+      const auto frame = *slot.presentation;
+      const auto& ticket = frame.workTicket;
+      if (!ticket || !ticket->IsValid() || ticket->handle != frame.handle ||
+          ticket->source != frame.identity ||
+          ticket->runtimeOwnerIdentity != owner.value ||
+          ticket->runtimeGeneration != runtimeGeneration ||
+          ticket->presentationTargetGeneration != targetGeneration ||
+          ticket->presentationTargetIdentity != targetIdentity)
+        continue;
+
+      // This is explicit runtime cancellation, not ordinary frame advancement.
+      // In particular it must not preserve a superseded candidate input lease.
+      if (RetirePresentationFrame(frame, RendererRetirementReason::PRESENTATION_RESET))
+        ++retired;
+    }
+    if (retired != 0)
+    {
+      if (m_current != previousCurrent ||
+          (m_presentstep == PRESENT_READY && m_queued.empty()))
+        m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
+      m_presentevent.notifyAll();
+    }
+  }
+  if (retired != 0)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO,
+        "VULKAN-CANDIDATE-RETIREMENT revokedFrames={} owner={} runtime={} target={}",
+        retired, owner.value, runtimeGeneration, targetGeneration);
+    // Wake ordinary media servicing after releasing presentation synchronization.
+    if (const auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_CANDIDATE, owner.value);
+  }
+  return retired;
+}
+
 bool CRenderManager::CancelUnsubmittedVideoGuiCandidate(
     const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
     KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity,

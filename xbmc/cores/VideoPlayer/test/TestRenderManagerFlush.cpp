@@ -18934,6 +18934,44 @@ TEST(TestRenderManagerSchedulerBoundary, HeldCurrentFrameSurvivesOrdinarySelecti
   Access::SetForceNext(manager, false);
 }
 
+TEST(TestRenderManagerSchedulerBoundary, RevokedCandidateRetiresExactCurrentAndQueuedFrames)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 5);
+  auto current = Access::MakeFrame(1, 51);
+  auto queued = Access::MakeFrame(2, 52);
+  auto predecessor = Access::MakeFrame(3, 50);
+  auto otherTarget = Access::MakeFrame(4, 53);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 51);
+  Access::AttachIssueTicket(manager, queued, 52);
+  Access::AttachIssueTicket(manager, predecessor, 50);
+  Access::AttachIssueTicket(manager, otherTarget, 53);
+  ASSERT_TRUE(ticket.IsValid());
+  predecessor.workTicket->runtimeOwnerIdentity = 2;
+  otherTarget.workTicket->presentationTargetGeneration = 2;
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, queued);
+  Access::SetPast(manager, predecessor);
+  Access::SetQueued(manager, otherTarget);
+
+  const auto retire = [&](uint64_t generation) {
+    return manager.RetireRevokedCandidateFrames(
+        {ticket.runtimeOwnerIdentity}, ticket.runtimeGeneration, generation,
+        ticket.presentationTargetIdentity);
+  };
+  EXPECT_EQ(retire(3), 0u);
+  EXPECT_EQ(retire(ticket.presentationTargetGeneration), 2u);
+  EXPECT_TRUE(Access::IsRetiring(manager, current.handle));
+  EXPECT_TRUE(Access::IsRetiring(manager, queued.handle));
+  EXPECT_FALSE(Access::IsRetiring(manager, predecessor.handle));
+  EXPECT_TRUE(Access::IsQueued(manager, otherTarget.handle));
+  EXPECT_EQ(Access::PresentStep(manager), Access::PresentReadyStep());
+  EXPECT_EQ(retire(ticket.presentationTargetGeneration), 0u);
+}
+
 TEST(TestRenderManagerSchedulerBoundary, IndependentlySelectedLastFrameRetainsItsFlip)
 {
   CDVDClock clock;

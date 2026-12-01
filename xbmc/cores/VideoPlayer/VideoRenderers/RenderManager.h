@@ -605,6 +605,13 @@ public:
   [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus CancelVulkanRuntimeOutputOwnersCandidate(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity);
+  // Logical retirement only, after the exact unpresented candidate route is revoked.
+  // Renderer notifications and physical buffer release remain with the normal reaper.
+  unsigned int RetireRevokedCandidateFrames(
+      KODI::VIDEO::OutputOwnerInstanceIdentity owner,
+      uint64_t runtimeGeneration,
+      uint64_t targetGeneration,
+      const KODI::VIDEO::PresentationTargetIdentity& targetIdentity);
   [[nodiscard]] bool CancelUnsubmittedVideoGuiCandidate(
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity,

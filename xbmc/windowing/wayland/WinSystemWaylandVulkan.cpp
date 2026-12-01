@@ -15788,6 +15788,19 @@ void CWinSystemWaylandVulkan::CancelCandidatePublication(VulkanRuntimeBundle& ru
     runtime.SetOutputOwnerBindingsPublished(false);
 }
 
+void CWinSystemWaylandVulkan::RetireRevokedCandidateFrames(
+    const VulkanRuntimeBundle& runtime) noexcept
+{
+  if (!CheckRuntimeOwnerThread() || !m_renderManager ||
+      runtime.State() != VulkanRuntimeState::QUIESCENT ||
+      !runtime.IsLocallyQuiescent() || runtime.PresentationCommitEntered())
+    return;
+
+  static_cast<void>(m_renderManager->RetireRevokedCandidateFrames(
+      runtime.OwnerInstanceIdentity(), runtime.Generation(),
+      runtime.OutputPresentationTargetGeneration(), runtime.OutputPresentationTargetIdentity()));
+}
+
 bool CWinSystemWaylandVulkan::CancelUnsubmittedPqVideoGuiGeometryCandidate(
     VulkanRuntimeBundle& runtime,
     const VulkanVideoOutputActivationAuthority& authority,

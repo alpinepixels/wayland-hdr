@@ -607,6 +607,9 @@ public:
   }
   //! Release unpublished candidate bindings after any later host/controller failure.
   virtual void CancelCandidatePublication(VulkanRuntimeBundle&) noexcept {}
+  //! Revoke scheduler references to a drained, unpresented candidate before the
+  //! execution-lifetime barrier. This does not complete physical retirement.
+  virtual void RetireRevokedCandidateFrames(const VulkanRuntimeBundle&) noexcept {}
   //! Exact pre-submit PQ VIDEO_GUI geometry supersession. The host invalidates the queued
   //! description completion and cancels only the matching coordinator reservation/correlation.
   [[nodiscard]] virtual bool CancelUnsubmittedPqVideoGuiGeometryCandidate(

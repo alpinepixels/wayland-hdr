@@ -3788,6 +3788,8 @@ bool VulkanRuntimeGenerationController::ProgressStagedSuccessorRetirement() noex
   // resource retirement or runtime destruction may cross that barrier.
   if (staged.executionRecord && staged.executionRecord->OutstandingLeases() != 0)
   {
+    if (candidate.IsLocallyQuiescent() && !candidate.PresentationCommitEntered())
+      m_host.RetireRevokedCandidateFrames(candidate);
     ReportStagedSuccessorRetirement(staged, "EXECUTION_LEASES");
     return false;
   }
