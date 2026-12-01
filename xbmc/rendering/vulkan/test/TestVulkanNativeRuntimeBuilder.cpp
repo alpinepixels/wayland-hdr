@@ -863,11 +863,97 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   EXPECT_EQ(bundle.ObserveOwnerSdrVideoOutput(ticket), exact);
   EXPECT_EQ(state.presents, 0U); // observation never issues a native transaction
   EXPECT_FALSE(bundle.ObserveSubmittedNativePresentationCopyCompletion());
+  using namespace KODI::VIDEO;
+  struct PermitProbe
+  {
+    std::optional<VideoPresentationPermit> reserved;
+    unsigned int begun{};
+    unsigned int finished{};
+    unsigned int cancelled{};
+    VideoPresentationIssueResult result{VideoPresentationIssueResult::UNCERTAIN};
+    VideoPresentationNativeAttemptIdentity attempt;
+  } probe;
+  VideoPresentationPermitCallbacks callbacks;
+  callbacks.context = &probe;
+  callbacks.reserveIssue = [](void* context, const VideoPresentationWorkTicket& work,
+                              const VideoPresentationOutputIdentity& identity,
+                              uint64_t feedback) -> std::optional<VideoPresentationPermit>
+  {
+    auto& p = *static_cast<PermitProbe*>(context);
+    VideoPresentationPermit permit;
+    permit.identity = {work.identity.authorityGeneration, 100};
+    permit.workTicket = work;
+    permit.workTicketIdentity = work.identity;
+    permit.source = work.source;
+    permit.handle = work.handle;
+    permit.timelineGeneration = work.timelineGeneration;
+    permit.schedulerLifecycleGeneration = work.schedulerLifecycleGeneration;
+    permit.workTicketAuthorityGeneration = work.identity.authorityGeneration;
+    permit.rendererLifecycleGeneration = work.rendererLifecycleGeneration;
+    permit.rendererExecutionGeneration = work.rendererExecutionGeneration;
+    permit.runtimeOwnerIdentity = work.runtimeOwnerIdentity;
+    permit.runtimeGeneration = work.runtimeGeneration;
+    permit.executionContextGeneration = work.executionContextGeneration;
+    permit.presentationTargetGeneration = work.presentationTargetGeneration;
+    permit.presentationTargetIdentity = work.presentationTargetIdentity;
+    permit.output = identity;
+    permit.feedbackId = feedback;
+    p.reserved = permit;
+    return permit;
+  };
+  callbacks.beginIssue = [](void* context, const VideoPresentationPermit& permit) noexcept
+  {
+    auto& p = *static_cast<PermitProbe*>(context);
+    ++p.begun;
+    return p.reserved == std::optional{permit};
+  };
+  callbacks.finishIssue = [](void* context, const VideoPresentationPermit&,
+                             VideoPresentationIssueResult result,
+                             const VideoPresentationNativeAttemptIdentity& attempt) noexcept
+  {
+    auto& p = *static_cast<PermitProbe*>(context);
+    ++p.finished;
+    p.result = result;
+    p.attempt = attempt;
+  };
+  callbacks.cancelIssue = [](void* context, const VideoPresentationPermit&) noexcept
+  {
+    ++static_cast<PermitProbe*>(context)->cancelled;
+  };
+  VulkanWaylandNativeFeedbackOwner feedback;
+  feedback.beginIssue = [](const VulkanWaylandPresentOperationIdentity&, bool& created)
+  {
+    created = true;
+    return true;
+  };
+  const auto expectedPermitOutput =
+      MakeSdrVideoPresentationOutputIdentity(*bundle.OutputGraph()->Publication().Current());
+  ASSERT_TRUE(expectedPermitOutput);
+  state.acquireResult = VK_NOT_READY;
+  const auto deferred = bundle.PresentCompletedOutputForPresentationTarget(
+      {bundle.OutputPresentationTargetGeneration()}, bundle.OutputPresentationTargetIdentity(),
+      4401, {}, callbacks, 0, nullptr, {}, {}, feedback);
+  EXPECT_EQ(deferred.presentation,
+            VulkanRuntimeBundle::VulkanNativePresentationDisposition::WAITING_FOR_FRAME_CALLBACK);
+  EXPECT_FALSE(probe.reserved);
+  EXPECT_EQ(probe.begun, 0U);
+  EXPECT_EQ(probe.finished, 0U);
+  EXPECT_EQ(state.presents, 0U);
+  state.acquireResult = VK_SUCCESS;
   const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
       {bundle.OutputPresentationTargetGeneration()}, bundle.OutputPresentationTargetIdentity(),
-      0, {}, {}, 0);
+      4401, {}, callbacks, 0, nullptr, {}, {}, feedback);
   ASSERT_EQ(receipt.presentation, VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
   EXPECT_EQ(receipt.submittedVideoWorkTicket, std::optional{ticket});
+  ASSERT_TRUE(probe.reserved);
+  EXPECT_EQ(probe.reserved->workTicket, ticket);
+  EXPECT_EQ(probe.reserved->output, *expectedPermitOutput);
+  EXPECT_EQ(probe.reserved->feedbackId, 4401U);
+  EXPECT_EQ(probe.begun, 1U);
+  EXPECT_EQ(probe.finished, 1U);
+  EXPECT_EQ(probe.cancelled, 0U);
+  EXPECT_EQ(probe.result, VideoPresentationIssueResult::ACCEPTED);
+  EXPECT_TRUE(probe.attempt.IsValid());
   EXPECT_EQ(state.presents, 1U);
   const auto duplicate = bundle.PresentCompletedNativeFrame();
   EXPECT_NE(duplicate.presentation, VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);

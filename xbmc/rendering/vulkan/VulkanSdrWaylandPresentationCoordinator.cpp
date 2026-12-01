@@ -348,6 +348,8 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
   m_executor->SetDiagnosticOpportunityIdentity(request.diagnosticOpportunityIdentity);
   m_executor->SetPresentationFeedbackIdentity(request.presentationFeedbackId);
   m_executor->SetNativeFeedbackOwner(request.feedbackOwner);
+  m_executor->SetVideoPresentationAuthority(request.videoPermitOutput,
+                                           request.videoPermitCallbacks);
   executeCalled = true;
   const auto status = m_executor->Execute(request.semaphoreIndex, 0,
                                           request.beforeNativePresent,

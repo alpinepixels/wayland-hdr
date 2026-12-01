@@ -5296,6 +5296,18 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   request.presentationFeedbackId = presentationFeedbackId;
   request.beforeNativePresent = beforeNativePresent;
   request.feedbackOwner = feedbackOwner;
+  if (!candidateSdrPublication && IsActive() && presentationFeedbackId != 0 &&
+      permitCallbacks.reserveIssue && output.workTicket && !output.fieldOutputOperation)
+  {
+    request.videoPermitOutput = MakeSdrVideoPresentationOutputIdentity(output);
+    if (!request.videoPermitOutput ||
+        output.workTicket->runtimeOwnerIdentity != m_ownerInstanceIdentity.value ||
+        output.workTicket->runtimeGeneration != m_generation ||
+        output.workTicket->presentationTargetGeneration != targetIdentity.presentationGeneration ||
+        output.workTicket->presentationTargetIdentity != m_presentationTargetIdentity)
+      return result;
+    request.videoPermitCallbacks = permitCallbacks;
+  }
   const auto sdrOutputHandle = output.view.handle;
   const auto sdrOutputTransformGeneration = output.outputTransformGeneration;
   const auto submittedVideoTicket = output.videoSourceIdentity && output.workTicket &&

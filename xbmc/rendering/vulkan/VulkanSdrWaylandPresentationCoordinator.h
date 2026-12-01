@@ -126,6 +126,8 @@ struct VulkanSdrWaylandPresentationRequest
   uint64_t presentationFeedbackId{};
   std::function<bool(const VulkanWaylandPresentOperationIdentity&)> beforeNativePresent;
   VulkanWaylandNativeFeedbackOwner feedbackOwner;
+  std::optional<KODI::VIDEO::VideoPresentationOutputIdentity> videoPermitOutput;
+  KODI::VIDEO::VideoPresentationPermitCallbacks videoPermitCallbacks;
 
   [[nodiscard]] bool IsValid() const noexcept
   {

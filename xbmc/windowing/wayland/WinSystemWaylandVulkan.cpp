@@ -9043,7 +9043,20 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                &CWinSystemWaylandVulkan::FinishVideoPresentationIssue,
                                &CWinSystemWaylandVulkan::ValidateVideoPresentationIssue,
                                &CWinSystemWaylandVulkan::CancelVideoPresentationIssue,
-                               decisionIdentity, static_cast<uint16_t>(pqReadiness)},
+                               decisionIdentity, static_cast<uint16_t>(pqReadiness),
+                               firstCandidatePresentation ? nullptr :
+                                   +[](void* context,
+                                       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+                                       const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+                                       uint64_t feedback) -> std::optional<KODI::VIDEO::VideoPresentationPermit>
+                                   {
+                                     auto* system = static_cast<CWinSystemWaylandVulkan*>(context);
+                                     if (!system || !system->CheckRuntimeOwnerThread() ||
+                                         !system->m_renderManager)
+                                       return std::nullopt;
+                                     return system->m_renderManager->ReserveVideoPresentationPermit(
+                                         ticket, output, feedback);
+                                   }},
                               presentOpportunityIdentity,
                               firstCandidatePresentation && firstCandidateSdrBinding
                                   ? &*firstCandidateSdrBinding

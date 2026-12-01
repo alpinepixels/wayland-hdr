@@ -345,7 +345,7 @@ struct VideoPresentationNativeAttemptIdentity
   bool operator==(const VideoPresentationNativeAttemptIdentity&) const = default;
 };
 
-// A one-shot live permission for one completed, source-bearing PQ publication. The work ticket
+// A one-shot live permission for one completed, source-bearing output publication. The work ticket
 // remains immutable provenance; this separate value can be revoked/reserved/consumed by the
 // RenderManager without changing that provenance.
 struct VideoPresentationPermit
@@ -424,6 +424,10 @@ struct VideoPresentationPermitCallbacks
   uint64_t diagnosticWsiDecisionIdentity{};
   //! Snapshot of the already-computed caller PQ readiness enum; diagnostic only.
   uint16_t diagnosticPqReadiness{};
+  //! SDR reserves only when its exact completed source is ready for native issue.
+  std::optional<VideoPresentationPermit> (*reserveIssue)(
+      void*, const VideoPresentationWorkTicket&, const VideoPresentationOutputIdentity&,
+      uint64_t){};
 };
 
 } // namespace KODI::VIDEO
