@@ -58,6 +58,18 @@ public:
   void FrameAdvance(int frames);
 
   void FrameMove();
+  //! True only when the active VideoPlayer can use the native Vulkan owner execution path.
+  [[nodiscard]] bool UsesNativeOwnerMediaExecution() const;
+  //! Restore video GUI admission on an explicit queue-replenishment notification.
+  void ProgressOwnerVideoAdmission();
+  bool ProgressOwnerReadyVideoSelection();
+  //! Progress renderer configuration and media-maintenance obligations on the application owner.
+  void ProgressOwnerVideoConfiguration();
+  void ProgressOwnerMediaMaintenance();
+  //! Reconcile paused processing-only reexecution after a settings or GPU-completion event.
+  void ProgressOwnerProcessingReexecution();
+  //! Progress exact renderer-retirement obligations on the application owner.
+  void ProgressOwnerRendererRetirement();
   //! Shutdown-only progression on the application owner, followed by an exact drain assessment.
   [[nodiscard]] KODI::WINDOWING::PlaybackDisplayShutdownAssessment
   ProgressPlaybackDisplayAdaptationForShutdown();

@@ -936,7 +936,9 @@ TEST(TestWaylandFrameCallback, NativeFeedbackInboxWakesBeforeAndAfterWaitSnapsho
       const auto feedbackReason = CApplicationWakeSignal::ReasonBit(
           ApplicationWakeReason::PRESENTATION_FEEDBACK);
       if (!feedbackFirst)
+      {
         EXPECT_FALSE(work.WaitForChangeFor(before, std::chrono::milliseconds{0}));
+      }
       WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(system, feedback);
       EXPECT_EQ(work.Snapshot(), before + 1);
       EXPECT_TRUE(work.WaitForChangeFor(before, std::chrono::milliseconds{0}));
@@ -954,6 +956,57 @@ TEST(TestWaylandFrameCallback, NativeFeedbackInboxWakesBeforeAndAfterWaitSnapsho
           1U);
     }
   }
+}
+
+TEST(TestWaylandFrameCallback, CompletedOwnerPacingHintDoesNotGrantRenderPermission)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  int sockets[2]{};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+  wayland::display_t display{sockets[0]};
+  CCompletingWaylandWindowSystem system;
+  WaylandVulkanOutputRealizationTestAccess::SeedOwnerFrameCallbackForTesting(system,
+                                                                            display.sync());
+  const auto reconcile = [&] {
+    return WaylandVulkanOutputRealizationTestAccess::ReconcileCompletedOwnerFrameCallbackForTesting(
+        system);
+  };
+  EXPECT_FALSE(reconcile());
+  EXPECT_EQ(system.PendingFrameCallbackDiagnosticIdentity(), 47U);
+  // The timestamp can become zero before the exact completion event is published.
+  WaylandVulkanOutputRealizationTestAccess::PublishOwnerFrameCallbackCompletionForTesting(system,
+                                                                                         false);
+  EXPECT_FALSE(reconcile());
+  EXPECT_EQ(system.PendingFrameCallbackDiagnosticIdentity(), 47U);
+  WaylandVulkanOutputRealizationTestAccess::PublishOwnerFrameCallbackCompletionForTesting(system,
+                                                                                         true);
+  EXPECT_TRUE(reconcile());
+  EXPECT_EQ(system.PendingFrameCallbackDiagnosticIdentity(), 0U);
+  EXPECT_FALSE(reconcile());
+  bool ready{};
+  uint64_t generation{};
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(
+      system, ready, generation));
+  close(sockets[1]);
+}
+
+TEST(TestWaylandFrameCallback, IndependentLifecycleWithoutRuntimePreservesPendingPublication)
+{
+  using TEST::WaylandVulkanOutputRealizationTestAccess;
+  using KODI::WINDOWING::RuntimeContentRequirement;
+  using KODI::WINDOWING::RuntimeContentRequirementPublication;
+  CWinSystemWaylandVulkan system;
+  const RuntimeContentRequirementPublication publication{
+      RuntimeContentRequirement::SDR, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  ASSERT_TRUE(publication.IsValid());
+  system.OnRuntimeContentRequirementChanged(publication);
+  EXPECT_FALSE(system.DispatchOwnerRuntimeLifecycle().has_value());
+  EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::PendingRuntimeContentRequirement(system),
+            std::optional{publication});
+  bool ready{};
+  uint64_t generation{};
+  EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(
+      system, ready, generation));
 }
 
 TEST(TestWaylandFrameCallback, IndependentPreparationCannotGrantCallbackPermission)
@@ -1012,8 +1065,14 @@ TEST(TestWaylandFrameCallback, IndependentPresentationReleasePreservesCallbackWi
         });
     ASSERT_EQ(system.PrepareRenderFrame(), expected);
     const auto before = gateCalls;
+    bool submittedStepAdvanced = true;
+    EXPECT_FALSE(system.ProgressOwnerPresentationRelease(&submittedStepAdvanced));
+    EXPECT_FALSE(submittedStepAdvanced);
+    submittedStepAdvanced = true;
+    EXPECT_FALSE(system.ProgressOwnerAcceptedVideoAcquire(&submittedStepAdvanced));
+    EXPECT_FALSE(submittedStepAdvanced);
     EXPECT_FALSE(system.ProgressOwnerPresentationRelease());
-    EXPECT_FALSE(system.ProgressOwnerPresentationRelease());
+    EXPECT_EQ(system.ObserveOwnerVideoCallbackWait(), 0U);
     EXPECT_EQ(gateCalls, before);
     bool ready = !expected;
     uint64_t generation = 999;

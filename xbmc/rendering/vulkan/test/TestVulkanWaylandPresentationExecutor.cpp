@@ -67,3 +67,28 @@ TEST(VulkanWaylandPresentationExecutorTest,
   output.videoSourceIdentity.reset(); // GUI-only output cannot masquerade as a video submission.
   EXPECT_FALSE(MakeSdrVideoWsiSubmissionFacts(output, 4401, acquired, operation));
 }
+
+TEST(VulkanWaylandPresentationExecutorTest, SdrPermitSettlementRequiresExactNativeReceipt)
+{
+  using Result = KODI::VIDEO::VideoPresentationIssueResult;
+  const VulkanWaylandPresentOperationIdentity attempted{Identity, 5, 7, 31, 901};
+  VulkanWaylandPresentOperation operation;
+  operation.identity = attempted;
+  operation.enqueue = VulkanWaylandPresentEnqueueDisposition::ENQUEUED;
+  operation.result = VK_SUCCESS;
+  EXPECT_EQ(ClassifySdrVideoPresentationIssue(attempted, operation), Result::ACCEPTED);
+  operation.result = VK_SUBOPTIMAL_KHR;
+  EXPECT_EQ(ClassifySdrVideoPresentationIssue(attempted, operation), Result::ACCEPTED);
+  operation.result = VK_ERROR_OUT_OF_DATE_KHR;
+  EXPECT_EQ(ClassifySdrVideoPresentationIssue(attempted, operation), Result::UNCERTAIN);
+  operation.enqueue = VulkanWaylandPresentEnqueueDisposition::UNKNOWN;
+  EXPECT_EQ(ClassifySdrVideoPresentationIssue(attempted, operation), Result::UNCERTAIN);
+  operation.enqueue = VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED;
+  EXPECT_EQ(ClassifySdrVideoPresentationIssue(attempted, operation),
+            Result::DEFINITIVELY_NOT_SUBMITTED);
+  EXPECT_EQ(ClassifySdrVideoPresentationIssue({}, {}), Result::DEFINITIVELY_NOT_SUBMITTED);
+  operation.enqueue = VulkanWaylandPresentEnqueueDisposition::ENQUEUED;
+  operation.result = VK_SUCCESS;
+  ++operation.identity.serial;
+  EXPECT_EQ(ClassifySdrVideoPresentationIssue(attempted, operation), Result::UNCERTAIN);
+}

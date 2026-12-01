@@ -254,6 +254,22 @@ VulkanGuiConsumerStatus VulkanGuiFrameBridge::Poll() noexcept
   return status;
 }
 
+bool VulkanGuiFrameBridge::ReconcileCompletedFrame(
+    const VulkanCompletionToken& completion) noexcept
+{
+  if (!m_pool || !m_consumer || !completion.IsValid() ||
+      State() != VulkanGuiFrameExecutorState::FRAME_PENDING ||
+      m_consumer->Transaction().completionToken != completion)
+    return false;
+
+  // Poll owns the actual completion check and exact pool publication. A notification alone
+  // cannot publish content. Incomplete content follows the normal reconstruction contract.
+  const auto status = Poll();
+  return State() == VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE &&
+         (status == VulkanGuiConsumerStatus::RECORDED ||
+          status == VulkanGuiConsumerStatus::INCOMPLETE);
+}
+
 std::optional<VulkanGuiCompletedTargetLease> VulkanGuiFrameBridge::TakeCompletedLease() noexcept
 {
   if (!m_completedLease)

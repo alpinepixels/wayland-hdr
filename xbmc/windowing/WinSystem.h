@@ -111,6 +111,39 @@ struct OwnerPresentationDeadlines
   std::optional<Clock::time_point> presentationRelease;
 };
 
+//! Concrete obligations that still require the compatibility collector. A failed
+//! wait projection is not itself a render obligation.
+enum class OwnerCompatibilityWork
+{
+  NONE,
+  SCOPED_RENDERING,
+  GUI_PUBLICATION,
+  RUNTIME_LIFECYCLE,
+  TARGET_OR_MODE,
+  FRAME_GRAPH,
+  OUTPUT_TRANSACTION,
+  VIDEO_PRODUCER,
+  FIRST_VIDEO_PUBLICATION,
+  VIDEO_SCHEDULER,
+};
+
+//! A current native scheduling obligation. The retry classifications are reserved
+//! for exact independently owned work whose absolute timing is not yet available.
+enum class OwnerVideoRetry
+{
+  NONE,
+  SELECTION,
+  RELEASE,
+};
+
+struct OwnerVideoWaitObservation
+{
+  OwnerPresentationDeadlines deadlines;
+  bool producerIdle{false};
+  OwnerVideoRetry retry{OwnerVideoRetry::NONE};
+  OwnerCompatibilityWork compatibilityWork{OwnerCompatibilityWork::NONE};
+};
+
 //! Independent observations from one backend pass. They describe scheduling facts, not
 //! authorization to admit, publish, present or retire resources. A feedback request ID
 //! does not establish physical presentation or even a committed native submission.
@@ -131,6 +164,16 @@ struct OwnerPresentationReadiness
   {
     return steadyStateIdle && !outputRetry && releaseHeld;
   }
+};
+
+//! Independent GUI presentation either leaves the gate untouched, returns its
+//! observed permission to compatibility rendering, or consumes it in Flip.
+enum class OwnerGuiPresentationResult
+{
+  NOT_APPLICABLE,
+  CALLBACK_REFUSED,
+  RENDER_ADMITTED,
+  PRESENTED,
 };
 
 //! Outcome of CWinSystemBase::WaitForIdlePresentProgress().
@@ -270,6 +313,12 @@ public:
   //! subject to its independent output and ownership authorities.
   [[nodiscard]] virtual bool PrepareRenderFrame() { return true; }
 
+  //! Dispatch outstanding native lifecycle work before ordinary rendering admission.
+  //! Empty: no independent lifecycle opportunity. False: callback gate remains closed.
+  //! True: the existing render gate is granted for immediate compatibility rendering only.
+  //! The result is owner-local and must not survive another presentation or dispatch.
+  [[nodiscard]] virtual std::optional<bool> DispatchOwnerRuntimeLifecycle() { return std::nullopt; }
+
   //! Independent scheduling observations for the most recent backend pass. Reading consumes
   //! the report. PrepareRenderFrame remains the rendering permission gate.
   [[nodiscard]] virtual OwnerPresentationReadiness ConsumeOwnerPresentationReadiness() noexcept
@@ -294,9 +343,39 @@ public:
     return false;
   }
 
+  //! Fresh owner observation of independently serviced video work. A deadline or
+  //! exact producer-idle certificate may replace ordinary compatibility rendering.
+  //! This is not a rendering, resource-use or presentation permit.
+  [[nodiscard]] virtual OwnerVideoWaitObservation ObserveOwnerVideoWait()
+  {
+    return {{}, false, OwnerVideoRetry::NONE, OwnerCompatibilityWork::TARGET_OR_MODE};
+  }
+
+  //! Fresh owner-local certificate of physically settled ordinary GUI content.
+  //! False requires compatibility progression; no resource or presentation permit is granted.
+  [[nodiscard]] virtual bool ObserveOwnerSettledGui() { return false; }
+
+  //! Attempt presentation of an exact completed GUI-only output on the owner.
+  //! PRESENTED means the native presenter was entered, not physical settlement.
+  [[nodiscard]] virtual OwnerGuiPresentationResult ProgressOwnerGuiPresentation()
+  {
+    return OwnerGuiPresentationResult::NOT_APPLICABLE;
+  }
+
+  //! Observe an outstanding exact native video callback without consuming its permission.
+  //! Zero retains ordinary admission, including lifecycle and unsupported backend paths.
+  [[nodiscard]] virtual uint64_t ObserveOwnerVideoCallbackWait() { return 0; }
+
+  //! True only for a current accepted frame execution with a registered completion
+  //! notification and an independently callable owner continuation.
+  [[nodiscard]] virtual bool ObserveOwnerFrameExecutionBlocked() { return false; }
+
   //! Register accepted GPU execution for asynchronous notification independently of the
   //! last presentation wait classification. No admission or presentation authority is granted.
-  virtual void ArmOwnerExecutionCompletion() noexcept {}
+  //! The top-level native owner may share an already submitted copy's settlement
+  //! with a qualified callback. Nested/compatibility waits retain the exact observer.
+  virtual void ArmOwnerExecutionCompletion(
+      bool = false, std::optional<std::chrono::steady_clock::time_point> = std::nullopt) noexcept {}
 
   //! Owner-side, nonblocking reconciliation of accepted execution after a notification.
   //! May be dispatched before a new render attempt, independently of the wait class.
@@ -322,13 +401,36 @@ public:
   //! False retains compatibility progression, including first-frame and replacement recovery.
   virtual bool ProgressOwnerSelectedVideoPublication() noexcept { return false; }
 
+  //! Admit only fresh current native video composition, without WSI or legacy rendering.
+  virtual bool ProgressOwnerVideoComposition() noexcept { return false; }
+
   //! Evaluate a due, still-current media selection using its existing scheduler.
   //! No flip, rendering, retirement or native presentation permission is granted.
   [[nodiscard]] virtual bool ProgressOwnerVideoSelection() { return false; }
+  //! Consume the exact presentation flip committed by owner video selection.
+  [[nodiscard]] virtual bool ProgressOwnerPresentationFlip() { return false; }
 
   //! Service an exact due native release, without a fresh rendering traversal.
   //! True means the attempt was serviced, not that a frame was physically presented.
-  [[nodiscard]] virtual bool ProgressOwnerPresentationRelease() { return false; }
+  //! The optional result reports only exact logical single-step advancement.
+  [[nodiscard]] virtual bool ProgressOwnerPresentationRelease(bool* submittedStepAdvanced = nullptr)
+  {
+    if (submittedStepAdvanced)
+      *submittedStepAdvanced = false;
+    return false;
+  }
+
+  //! Continue only an already accepted native video acquisition, never select fresh output.
+  [[nodiscard]] virtual bool ProgressOwnerAcceptedVideoAcquire(bool* submittedStepAdvanced = nullptr)
+  {
+    if (submittedStepAdvanced)
+      *submittedStepAdvanced = false;
+    return false;
+  }
+
+  //! True when the backend has an independent native media owner and does not require the
+  //! compatibility render-loop traversal for ordinary steady-state media servicing.
+  [[nodiscard]] virtual bool UsesNativeOwnerMediaExecution() const noexcept { return false; }
 
   //! Blocks the application owner until GPU work accepted by the backend makes progress, or the
   //! bound expires. Use only after a pass qualified an output wait: every step that
@@ -340,15 +442,6 @@ public:
       uint64_t /*observedWorkGeneration*/ = 0) noexcept
   {
     return IdlePresentProgressWait::UNAVAILABLE;
-  }
-
-  //! Owner thread, after reacquiring the application guards. Reconcile exact accepted frame
-  //! execution witnessed by the preceding wait. True permits another bounded GPU wait only.
-  //! False may include reconciliation; neither result grants presentation authority.
-  [[nodiscard]] virtual bool ContinueIdlePresentProgress(
-      const IdlePresentProgressObservation& /*observation*/) noexcept
-  {
-    return false;
   }
 
   //! Position within the display refresh: nanoseconds since the most recent vblank on the
@@ -1000,6 +1093,8 @@ public:
   virtual bool CanRetainGuiForVideo() const { return false; }
   virtual bool TryBeginRetainedGuiComposite() { return false; }
   virtual bool TryBeginRetainedGuiOnlyComposite() { return false; }
+  // Open an offscreen GUI producer scope without granting native presentation permission.
+  virtual bool BeginOwnerGuiPublication(bool /*videoExpected*/) { return false; }
   virtual void EndGuiComposite() {}
   virtual void CompositeGui() {}
   // Observational GUI frame fact. Implementations must not use it to alter

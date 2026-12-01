@@ -244,6 +244,33 @@ bool CRenderSystemVulkan::BeginRender()
 {
   if (m_bRenderCreated && m_bundle)
     m_bundle->ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN);
+  return BeginRenderScope();
+}
+
+bool CRenderSystemVulkan::BeginOwnerGuiRecording()
+{
+  if (!m_bRenderCreated || !m_bundle || !m_bundle->IsActive() || m_state.frameOpen ||
+      !m_guiBridge || ShouldSuppressGuiRendering() || !m_guiBridge->HasDefinedContent())
+    return false;
+
+  // Only the producer's own texture, target and completion obligations belong here.
+  // Initial materialization, output composition and WSI retain their existing consumers.
+  const auto status = m_guiBridge->Poll();
+  const auto state = m_guiBridge->State();
+  if (status == VulkanGuiConsumerStatus::FAILED || status == VulkanGuiConsumerStatus::CONTAINED ||
+      (state != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE &&
+       state != VulkanGuiFrameExecutorState::READY))
+    return false;
+
+  SetGuiAdmissionDeferred(true);
+  if (BeginRenderScope())
+    return true;
+  SetGuiAdmissionDeferred(false);
+  return false;
+}
+
+bool CRenderSystemVulkan::BeginRenderScope()
+{
   m_guiFrameSuppressed = ShouldSuppressGuiRendering();
   RecordGuiSuppressionTransition(m_guiFrameSuppressed);
   const bool baseReady = m_bRenderCreated && m_bundle && !m_state.frameOpen;
@@ -302,9 +329,11 @@ VulkanGuiFrameStatus CRenderSystemVulkan::EndGuiFrame() noexcept
   if (!m_guiBridge)
     return VulkanGuiFrameStatus::INVALID_EXECUTOR;
   const auto status = m_guiBridge->EndFrame();
-  // A cancelled frame left the GUI unchanged on screen; redraw it on the next pass.
+  // The window manager consumed publication demand when recording began.
+  // A failed producer must return that obligation, even when the outer render
+  // scope closes successfully. GPU completion still owns actual publication.
   if (!m_guiBridge->MaterializationComplete() ||
-      status == VulkanGuiFrameStatus::DEPENDENCY_REVOKED)
+      (status != VulkanGuiFrameStatus::SUCCESS && status != VulkanGuiFrameStatus::NO_WORK))
     m_guiReconstructionRequested.store(true, std::memory_order_release);
   return status;
 }
@@ -451,15 +480,21 @@ bool CRenderSystemVulkan::CanReuseCurrentGuiPublicationForMode(
     return false;
 
   auto* gui = m_bundle->GuiGraph();
-  if (!gui || &gui->Frame() != m_guiBridge ||
-      // A completed native GUI target has returned to the pool.
-      // The producer no longer owns a target in this steady state.
-      m_guiBridge->State() != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE ||
-      !m_guiBridge->MaterializationComplete())
+  if (!gui || &gui->Frame() != m_guiBridge || !m_guiBridge->MaterializationComplete())
     return false;
 
-  // The existing pool validates the exact completed content identity.
-  // Existing composition readers do not prevent reuse.
+  // An accepted producer can be pending while the pool still has readable
+  // completed predecessor content. Skipping another producer does not acquire
+  // a lease or authorize composition of the pending target. The exact content
+  // identity and consumer acquisition remain independently qualified by the pool.
+  const auto producerState = m_guiBridge->State();
+  if (producerState != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE &&
+      producerState != VulkanGuiFrameExecutorState::FRAME_PENDING)
+    return false;
+
+  // Existing composition readers do not prevent reuse. No completed readable
+  // publication, a revoked reconstruction witness or a mismatched mode still
+  // fails closed.
   return gui->Targets().CurrentContentIdentity().has_value() &&
          (videoExpected || gui->Targets().HasQualifiedGuiOnlyContent());
 }

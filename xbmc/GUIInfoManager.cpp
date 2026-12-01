@@ -12771,9 +12771,9 @@ bool CGUIInfoManager::GetItemBool(const CGUIListItem* item, int contextWindow, i
 
 void CGUIInfoManager::ResetCache()
 {
-  // mark our infobools as dirty
-  std::unique_lock lock(m_critInfo);
-  ++m_refreshCounter;
+  // No structural mutation: the shared epoch coalesces invalidations only
+  // when no cacheable information read could have observed the prior reset.
+  m_refreshCounter.Reset();
 }
 
 void CGUIInfoManager::SetCurrentVideoTag(const CVideoInfoTag& tag)

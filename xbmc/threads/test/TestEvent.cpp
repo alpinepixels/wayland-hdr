@@ -943,6 +943,124 @@ TEST(TestApplicationWakeSignal, ClosedPortCannotAccumulateNewNotifications)
 }
 
 
+TEST(TestApplicationWakeSignal, ReconciledRetirementDoesNotWakeAgain)
+{
+  using Reason = ApplicationWakeReason;
+  using Hints = CApplicationWakeSignal::NativeMediaWaitHints;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  CApplicationWakeSignal::Generation retirement{};
+  signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::RENDER_MANAGER_RETIREMENT, retirement,
+                                             [] {}));
+  const auto deadline = std::chrono::steady_clock::now();
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, false,
+                                             Hints::FromServicedGenerations(retirement, 0, 0))
+                   .notified);
+  // The ordinary wait still sees the original notification.
+  EXPECT_TRUE(signal.WaitForReasonsUntil(pass, ~CApplicationWakeSignal::ReasonMask{0}, deadline)
+                  .notified);
+  signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, {retirement, 0}).notified);
+}
+
+TEST(TestApplicationWakeSignal, LateRenderRetirementPreservesNewWork)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  CApplicationWakeSignal::Generation retired{};
+  const auto deadline = std::chrono::steady_clock::now();
+  // The early media reaper observes no outstanding hint. Compatibility rendering
+  // creates one later in the same owner pass.
+  EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::RENDER_MANAGER_RETIREMENT, retired, [] {}));
+  signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  EXPECT_GT(signal.ObserveExactReason(Reason::RENDER_MANAGER_RETIREMENT).generation, retired);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::RENDER_MANAGER_RETIREMENT, retired, [] {}));
+  EXPECT_EQ(signal.ObserveExactReason(Reason::RENDER_MANAGER_RETIREMENT).generation, retired);
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, false, {retired, 0}).notified);
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, {retired, 0}).notified);
+  signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::RENDER_MANAGER_RETIREMENT, retired, [&] {
+    signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+    signal.Notify(Reason::GPU_COMPLETION);
+  }));
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {retired, 0}).notified);
+}
+
+TEST(TestApplicationWakeSignal, NativeMediaWaitPreservesUnrelatedAndLaterWork)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::APP_INPUT, Reason::MESSAGE, Reason::GPU_COMPLETION,
+                            Reason::FRAME_CALLBACK, Reason::PRESENTATION_FEEDBACK,
+                            Reason::VIDEO_ADMISSION, Reason::RENDER_MANAGER_MAINTENANCE,
+                            Reason::UNSPECIFIED})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    signal.Notify(reason);
+    signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+    const auto serviced = signal.Snapshot();
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(), false,
+                                              {serviced, serviced}).notified);
+  }
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  CApplicationWakeSignal::Generation serviced{};
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::RENDER_MANAGER_RETIREMENT, serviced, [&] {
+    signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  }));
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(), false,
+                                            {serviced, 0}).notified);
+}
+
+TEST(TestApplicationWakeSignal, ReplenishmentRequiresAllNativeMediaConsumers)
+{
+  using Reason = ApplicationWakeReason;
+  using Hints = CApplicationWakeSignal::NativeMediaWaitHints;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  const auto generation = signal.Snapshot();
+  const auto deadline = std::chrono::steady_clock::now();
+  for (const auto hints : {Hints::FromServicedGenerations(0, generation, generation),
+                           Hints::FromServicedGenerations(generation, 0, generation),
+                           Hints::FromServicedGenerations(generation, generation, 0)})
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, hints).notified);
+  const auto all = Hints::FromServicedGenerations(generation, generation, generation);
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, false, all).notified);
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, all).notified);
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, true, all).notified);
+  signal.Notify(Reason::VIDEO_ADMISSION);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, all).notified);
+}
+
+TEST(TestApplicationWakeSignal, NativeMediaWaitRemainsInterruptibleAndTerminal)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  const auto serviced = signal.Snapshot();
+  CApplicationWakeSignal::WaitResult result;
+  std::thread waiter([&] {
+    result = signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now() + 5s,
+                                            false, {serviced, 0});
+  });
+  signal.Notify(Reason::GPU_COMPLETION);
+  waiter.join();
+  EXPECT_TRUE(result.notified);
+  EXPECT_EQ(result.generationAtReturn, serviced + 1);
+  signal.Close();
+  const auto closed = signal.WaitForNativeMediaUntil(signal.Snapshot(),
+      std::chrono::steady_clock::now(), true, {serviced, serviced});
+  EXPECT_TRUE(closed.notified);
+  EXPECT_TRUE(closed.closedAtReturn);
+}
+
 TEST(TestApplicationWakeSignal, IndependentReasonSetsPreserveEarlierWork)
 {
   using Reason = ApplicationWakeReason;
@@ -1066,7 +1184,7 @@ TEST(TestApplicationWakePort, InputWakeDoesNotGrantPresentationAndCallbackWakeAd
       attemptIfPermitted();
   });
   callbackReady = true;
-  port.NotifyWorkAvailable(); // the exact callback completion uses this same wake channel
+  port.NotifyWorkAvailable(ApplicationWakeReason::FRAME_CALLBACK);
   owner.join();
 
   EXPECT_TRUE(ownerWoke.load());

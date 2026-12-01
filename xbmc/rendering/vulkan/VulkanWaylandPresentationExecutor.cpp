@@ -83,8 +83,8 @@ std::optional<std::array<uint64_t, 12>> MakeSdrVideoWsiSubmissionFacts(
   return std::array<uint64_t, 12>{source.epoch,
                                   source.sequence,
                                   source.timelineGeneration,
-                                  0, // Generic SDR publication has no work-ticket field.
-                                  0,
+                                  output.workTicket ? output.workTicket->identity.authorityGeneration : 0,
+                                  output.workTicket ? output.workTicket->identity.value : 0,
                                   feedbackIdentity,
                                   operation.identity.serial,
                                   operation.identity.surfaceGeneration,
@@ -92,6 +92,42 @@ std::optional<std::array<uint64_t, 12>> MakeSdrVideoWsiSubmissionFacts(
                                   acquired.index,
                                   operation.identity.imageGeneration,
                                   resultAndFenceFacts};
+}
+
+std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+MakeSdrVideoPresentationOutputIdentity(const VulkanCompletedSdrOutput& output) noexcept
+{
+  if (!output.IsValid() || !output.videoSourceIdentity || !output.workTicket ||
+      output.fieldOutputOperation || output.workTicket->source != *output.videoSourceIdentity ||
+      output.workTicket->executionContextGeneration != output.executionContext.contextGeneration)
+    return std::nullopt;
+  const auto& ticket = *output.workTicket;
+  const auto& handle = output.view.handle;
+  // SDR publications use their transform generation together with the exact output handle
+  // and completion token (the same publication identity used by the SDR coordinator).
+  KODI::VIDEO::VideoPresentationOutputIdentity identity{
+      ticket.identity, ticket.source, output.outputTransformGeneration, handle.poolGeneration,
+      static_cast<uint64_t>(handle.slot), handle.slotGeneration, handle.targetGeneration,
+      handle.imageGeneration, handle.executionContext.contextGeneration,
+      ticket.runtimeOwnerIdentity, ticket.runtimeGeneration, std::nullopt,
+      output.completion.timelineValue, output.outputTransformGeneration};
+  return identity.IsValid() ? std::optional{identity} : std::nullopt;
+}
+
+KODI::VIDEO::VideoPresentationIssueResult ClassifySdrVideoPresentationIssue(
+    const VulkanWaylandPresentOperationIdentity& attempted,
+    const VulkanWaylandPresentOperation& operation) noexcept
+{
+  using Result = KODI::VIDEO::VideoPresentationIssueResult;
+  // The pre-present hook is the only route to queuePresent. Without it, no native issue occurred.
+  if (!attempted.IsValid() ||
+      operation.enqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED)
+    return Result::DEFINITIVELY_NOT_SUBMITTED;
+  if (operation.identity == attempted &&
+      operation.enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED &&
+      (operation.result == VK_SUCCESS || operation.result == VK_SUBOPTIMAL_KHR))
+    return Result::ACCEPTED;
+  return Result::UNCERTAIN;
 }
 
 VulkanWaylandPresentationExecutor::VulkanWaylandPresentationExecutor(
@@ -280,6 +316,17 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
 
+  // A deferred acquire must not substitute a newer publication for the one whose feedback
+  // identity was reserved by the caller. No permit has been reserved at this point.
+  const auto* exactOutput = m_publication->Current() ? &*m_publication->Current() : nullptr;
+  if (m_videoPermitOutput &&
+      (!exactOutput || exactOutput->view.handle != m_read.Handle() ||
+       MakeSdrVideoPresentationOutputIdentity(*exactOutput) != m_videoPermitOutput))
+  {
+    Contain(false);
+    return VulkanWaylandPresentationStatus::AUTHORIZATION_REJECTED;
+  }
+
   if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin,
                            KODI::UTILS::FlightVulkanCommandStage::NATIVE_PRESENTATION) !=
       VulkanCommandBeginStatus::SUCCESS)
@@ -399,14 +446,39 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     Contain(true);
     return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
   }
+  std::optional<KODI::VIDEO::VideoPresentationPermit> videoPermit;
+  if (m_videoPermitOutput)
+  {
+    const auto& callbacks = m_videoPermitCallbacks;
+    // Reserve and begin outside the native queue lock, just as the PQ executor does.
+    // All acquire and copy failures above this edge have no permit to settle.
+    if (callbacks.reserveIssue && callbacks.beginIssue && callbacks.finishIssue &&
+        callbacks.cancelIssue && exactOutput && exactOutput->workTicket &&
+        m_presentationFeedbackIdentity != 0 && m_feedbackOwner.beginIssue)
+      videoPermit = callbacks.reserveIssue(callbacks.context, *exactOutput->workTicket,
+                                           *m_videoPermitOutput, m_presentationFeedbackIdentity);
+    if (!videoPermit || !videoPermit->IsValid() ||
+        videoPermit->workTicket != *exactOutput->workTicket ||
+        videoPermit->output != *m_videoPermitOutput ||
+        videoPermit->feedbackId != m_presentationFeedbackIdentity ||
+        !callbacks.beginIssue(callbacks.context, *videoPermit))
+    {
+      if (videoPermit && callbacks.cancelIssue)
+        callbacks.cancelIssue(callbacks.context, *videoPermit);
+      // The GPU copy was already accepted. Keep its read and WSI image owned until settlement.
+      Contain(true);
+      return VulkanWaylandPresentationStatus::PRESENT_FAILED;
+    }
+  }
   VulkanWaylandPresentOperation presentOperation{};
   VulkanWaylandPresentOperationIdentity feedbackAttempt;
   bool feedbackCreated{};
   const auto issueHook = [&](const VulkanWaylandPresentOperationIdentity& operation)
   {
+    if (videoPermit || m_feedbackOwner.beginIssue)
+      feedbackAttempt = operation;
     if (m_feedbackOwner.beginIssue)
     {
-      feedbackAttempt = operation;
       if (!m_feedbackOwner.beginIssue(operation, feedbackCreated))
         return false;
     }
@@ -416,6 +488,15 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
                                             m_acquired, presentOperation,
                                             m_diagnosticOpportunityIdentity,
                                             issueHook);
+  if (videoPermit)
+  {
+    const auto issueResult = ClassifySdrVideoPresentationIssue(feedbackAttempt, presentOperation);
+    const KODI::VIDEO::VideoPresentationNativeAttemptIdentity attempt{
+        feedbackAttempt.executionContext.contextGeneration, feedbackAttempt.surfaceGeneration,
+        feedbackAttempt.swapchainGeneration, feedbackAttempt.imageGeneration, feedbackAttempt.serial};
+    m_videoPermitCallbacks.finishIssue(m_videoPermitCallbacks.context, *videoPermit,
+                                      issueResult, attempt);
+  }
   if (feedbackCreated && m_feedbackOwner.finishIssue)
     m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
   if (feedbackAttempt.IsValid() && m_feedbackOwner.finishAttempt)

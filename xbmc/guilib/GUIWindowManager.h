@@ -122,7 +122,7 @@ public:
   // Owner-thread-only retained OSD scheduling. The dirty latch
   // survives multiple Process calls while the backend declines admission.
   static bool IsRetainedVideoOsdEnabled();
-  bool HasStableVideoOsd() const;
+  bool HasStableVideoOsd(bool allowEmpty = false) const;
   //! Current clean fullscreen lifecycle gate for bounded processing deferral.
   //! Publication demand and render history are not control-processing obligations.
   //! When Process Info is required, an empty dialog set cannot qualify.
@@ -130,6 +130,8 @@ public:
   //! Owner-thread eligibility for retaining a settled, qualified GUI-only publication.
   //! Does not establish backend publication or presentation authority.
   bool CanRetainGuiOnlyWindow() const;
+  //! Qualified ordinary window with actual offscreen reconstruction demand.
+  bool HasQualifiedGuiOnlyPublicationWork() const;
   bool HasUnrenderedGuiChanges() const;
   bool HasDirtyRegions() const
   {
@@ -163,6 +165,10 @@ public:
    on screen. It should only be called from the application thread.
    */
   void FrameMove();
+
+  //! Service lifecycle work independently of a retained fullscreen processing observation.
+  //! Only the ordinary notification-driven owner may supply a retained observation.
+  void ServiceOwnerFrameMove(bool retainedProcessing);
 
   /*! \brief Return whether the window manager is initialized.
    The window manager is initialized on skin load - if the skin isn't yet loaded,
@@ -286,6 +292,7 @@ public:
   void DumpTextureUse();
 #endif
 private:
+  bool CanUseGuiOnlyWindow(bool requirePublicationWork) const;
   bool HasQualifiedVideoDialogs(bool forProcessing) const;
   bool CanDeferRenderDepth(const CGUIWindow* window) const;
   void AssignRenderDepth(CGUIWindow* window);

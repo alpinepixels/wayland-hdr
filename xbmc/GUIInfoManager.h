@@ -262,7 +262,7 @@ private:
   }
 
   INFOBOOLTYPE m_bools{&CGUIInfoManager::InfoBoolComparator};
-  unsigned int m_refreshCounter = 0;
+  INFO::InfoCacheEpoch m_refreshCounter;
   std::vector<INFO::CSkinVariableString> m_skinVariableStrings;
 
   mutable CCriticalSection m_critInfo;

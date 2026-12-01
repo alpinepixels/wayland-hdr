@@ -3,6 +3,7 @@
 #include "VulkanCompletionAuthority.h"
 #include "VulkanWaylandSwapchain.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -112,6 +113,11 @@ public:
   //! readiness. A queued present retains its ownership until reacquisition or terminal drain.
   //! Never acquire another image or grant a native presentation permit here.
   void ProgressAcceptedWsi(VulkanWaylandSwapchain& swapchain) noexcept;
+  [[nodiscard]] bool HasOwnerWsiObservationWork() const noexcept
+  {
+    return m_ownerWsiObservationCount != 0 &&
+           m_ownerWsiObservationCount <= m_ownerWsiObservations.size();
+  }
 
   [[nodiscard]] bool CanDestroyForDestructiveActivation(
       VulkanWaylandSwapchain& swapchain) noexcept;
@@ -141,7 +147,13 @@ private:
   [[nodiscard]] bool MatchesSwapchain(const VulkanWaylandSwapchain& swapchain) const noexcept;
   [[nodiscard]] VulkanWaylandFrameRecord* Find(uint32_t index) noexcept;
   [[nodiscard]] const VulkanWaylandFrameRecord* Find(uint32_t index) const noexcept;
+  void TrackOwnerWsiObservation(uint32_t index) noexcept;
   std::vector<VulkanWaylandFrameRecord> m_records;
+  // One entry per live image, populated only by accepted acquire/present operations.
+  // Fixed storage avoids allocation at the native submission boundary. The record
+  // remains the exact authority; this list only identifies work to observe.
+  std::vector<uint32_t> m_ownerWsiObservations;
+  std::size_t m_ownerWsiObservationCount{};
   uint64_t m_generation{};
   VkSwapchainKHR m_swapchainIdentity{};
   uint64_t m_surfaceGeneration{};

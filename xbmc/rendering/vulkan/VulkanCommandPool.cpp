@@ -2,6 +2,7 @@
 
 #include "utils/log.h"
 #include "utils/FlightRecorder.h"
+#include "utils/FlightOwnerCausality.h"
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,23 @@ uint64_t HandleValue(Handle handle) noexcept
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
   else
     return static_cast<uint64_t>(handle);
+}
+
+// Record the accepted completion token, not a reserved marker or queue-submit attempt.
+void TraceAcceptedCommand(const VulkanCompletionToken& token,
+                          const VulkanCommandRecordingIdentity& instance,
+                          const VulkanCommandOrigin& origin,
+                          KODI::UTILS::FlightVulkanCommandStage stage,
+                          KODI::UTILS::FlightEvent event) noexcept
+{
+  if (KODI::UTILS::CAUSAL::Enabled() && token.IsValid())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::COMMAND_COMPLETION, event,
+        static_cast<uint16_t>(stage),
+        {KODI::UTILS::CurrentFlightApplicationIteration(), instance.value,
+         token.executionContext.physicalDevice.value, token.executionContext.contextGeneration,
+         token.queue.family, token.queue.index, HandleValue(token.semaphore),
+         token.timelineValue, token.presentationGeneration,
+         origin.ownerIdentity, origin.runtimeGeneration, origin.runtimeLocalDependenciesQualified});
 }
 
 std::optional<VulkanCommandRecordingIdentity> NextRecordingIdentity() noexcept
@@ -129,6 +147,7 @@ VulkanCommandPool::VulkanCommandPool(VkDevice device,
     m_api(api),
     m_slots(capacity)
 {
+  m_pendingCompletionSlots.reserve(capacity);
 }
 
 VulkanCommandPool::~VulkanCommandPool()
@@ -149,6 +168,7 @@ VulkanCommandPool::VulkanCommandPool(VulkanCommandPool&& other) noexcept
     m_timestampPeriod(other.m_timestampPeriod),
     m_gpuTimestampCapture(std::exchange(other.m_gpuTimestampCapture, false)),
     m_slots(std::move(other.m_slots)),
+    m_pendingCompletionSlots(std::move(other.m_pendingCompletionSlots)),
     m_abandonedForDeviceTeardown(std::exchange(other.m_abandonedForDeviceTeardown, false)),
     m_lastSubmitAttempted(std::exchange(other.m_lastSubmitAttempted, false)),
     m_lastSubmitResult(std::exchange(other.m_lastSubmitResult, VK_SUCCESS))
@@ -180,6 +200,7 @@ VulkanCommandPool& VulkanCommandPool::operator=(VulkanCommandPool&& other) noexc
     m_timestampPeriod = other.m_timestampPeriod;
     m_gpuTimestampCapture = std::exchange(other.m_gpuTimestampCapture, false);
     m_slots = std::move(other.m_slots);
+    m_pendingCompletionSlots = std::move(other.m_pendingCompletionSlots);
     m_abandonedForDeviceTeardown =
         std::exchange(other.m_abandonedForDeviceTeardown, false);
     m_lastSubmitAttempted = std::exchange(other.m_lastSubmitAttempted, false);
@@ -478,7 +499,10 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
                      VulkanCommandSubmissionDisposition::SUBMITTED, VK_SUCCESS};
     return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
   }
+  m_pendingCompletionSlots.push_back(recording.slot);
   acceptedSubmission = *dependency;
+  TraceAcceptedCommand(token, slot->instance, slot->origin, slot->stage,
+                       KODI::UTILS::FlightEvent::SUBMIT);
   return VulkanCommandSubmitStatus::SUCCESS;
 }
 
@@ -657,7 +681,10 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
                      VulkanCommandSubmissionDisposition::SUBMITTED, VK_SUCCESS};
     return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
   }
+  m_pendingCompletionSlots.push_back(recording.slot);
   acceptedSubmission = *dependency;
+  TraceAcceptedCommand(token, slot->instance, slot->origin, slot->stage,
+                       KODI::UTILS::FlightEvent::SUBMIT);
   return VulkanCommandSubmitStatus::SUCCESS;
 }
 
@@ -841,8 +868,9 @@ std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingRu
     return std::nullopt;
 
   const Slot* earliest = nullptr;
-  for (const auto& slot : m_slots)
+  for (const auto index : m_pendingCompletionSlots)
   {
+    const auto& slot = m_slots[index];
     // SUBMITTED_PENDING is established only after accepted submission and marker issue.
     // Unknown, foreign and evidence-unavailable commands retain their own obligations.
     if (slot.state != VulkanCommandSlotState::SUBMITTED_PENDING || slot.origin != origin ||
@@ -853,6 +881,41 @@ std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingRu
   }
   return earliest ? m_completionAuthority->AcceptedSubmissionDependency(earliest->completion)
                   : std::nullopt;
+}
+
+std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingSdrContinuation(
+    const VulkanCommandOrigin& origin,
+    const VulkanCompletionToken& producer,
+    const VulkanCompletionToken& consumer) const noexcept
+{
+  if (!origin.IsValid() || !origin.runtimeLocalDependenciesQualified || !m_completionAuthority ||
+      origin.executionContext != m_identity || !producer.IsValid() || !consumer.IsValid() ||
+      producer.executionContext != m_identity || consumer.executionContext != m_identity ||
+      producer.queue != m_queue || consumer.queue != m_queue ||
+      producer.semaphore != m_completionAuthority->Semaphore() ||
+      consumer.semaphore != producer.semaphore || producer.presentationGeneration != 0 ||
+      consumer.presentationGeneration != 0 || producer.timelineValue >= consumer.timelineValue)
+    return std::nullopt;
+
+  bool producerAccepted = false;
+  bool consumerAccepted = false;
+  for (const auto index : m_pendingCompletionSlots)
+  {
+    const auto& slot = m_slots[index];
+    if (slot.state != VulkanCommandSlotState::SUBMITTED_PENDING || !slot.completion.IsValid())
+      return std::nullopt;
+    if (slot.completion == producer && slot.origin == origin &&
+        slot.stage == KODI::UTILS::FlightVulkanCommandStage::COMPOSITION)
+      producerAccepted = true;
+    else if (slot.completion == consumer && slot.origin == origin &&
+             slot.stage == KODI::UTILS::FlightVulkanCommandStage::SDR_OUTPUT)
+      consumerAccepted = true;
+    else if (slot.completion.timelineValue <= consumer.timelineValue)
+      return std::nullopt;
+  }
+  if (!producerAccepted || !consumerAccepted)
+    return std::nullopt;
+  return m_completionAuthority->AcceptedSubmissionDependency(consumer);
 }
 
 VulkanCommandShutdownResolveStatus VulkanCommandPool::ResolveShutdownObligation(
@@ -937,6 +1000,8 @@ VulkanCommandPollStatus VulkanCommandPool::ApplyCompletion(
         {slot.instance.value, slot.origin.ownerIdentity, slot.origin.runtimeGeneration,
          slot.completion.timelineValue, slot.completion.presentationGeneration,
          slot.origin.executionContext.contextGeneration, 0, 0});
+    TraceAcceptedCommand(slot.completion, slot.instance, slot.origin, slot.stage,
+                         KODI::UTILS::FlightEvent::COMPLETE);
     ReleaseSlot(slot);
     return VulkanCommandPollStatus::COMPLETE;
   }
@@ -1037,6 +1102,17 @@ bool VulkanCommandPool::MatchesObligation(
 
 void VulkanCommandPool::ReleaseSlot(Slot& slot) noexcept
 {
+  if (slot.state == VulkanCommandSlotState::SUBMITTED_PENDING)
+  {
+    const auto index = static_cast<std::size_t>(&slot - m_slots.data());
+    const auto pending = std::find(m_pendingCompletionSlots.begin(),
+                                   m_pendingCompletionSlots.end(), index);
+    if (pending != m_pendingCompletionSlots.end())
+    {
+      *pending = m_pendingCompletionSlots.back();
+      m_pendingCompletionSlots.pop_back();
+    }
+  }
   slot.state = VulkanCommandSlotState::FREE;
   slot.instance = {};
   slot.origin = {};
@@ -1092,6 +1168,7 @@ void VulkanCommandPool::DestroyAfterTerminalAuthority() noexcept
       m_device != VK_NULL_HANDLE)
     m_api.destroyCommandPool(m_device, m_pool, nullptr);
   m_abandonedForDeviceTeardown = true;
+  m_pendingCompletionSlots.clear();
   m_pool = VK_NULL_HANDLE;
   m_completionAuthority = nullptr;
   m_device = VK_NULL_HANDLE;

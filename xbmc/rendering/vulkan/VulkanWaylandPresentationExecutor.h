@@ -7,6 +7,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <utility>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -78,13 +79,22 @@ struct VulkanWaylandPresentationNativeApi
 };
 
 //! Build the reason-112 source-to-WSI facts for the generic SDR presenter.
-//! The completed SDR publication has exact source identity but does not carry a work ticket;
-//! ticket fields are therefore intentionally zero. A null result means the operation cannot
+//! Ticket fields are zero only for publications without a work ticket. A null result means
+//! the operation cannot
 //! establish an exact source-correlated native submission.
 [[nodiscard]] std::optional<std::array<uint64_t, 12>> MakeSdrVideoWsiSubmissionFacts(
     const VulkanCompletedSdrOutput& output,
     uint64_t feedbackIdentity,
     const VulkanWaylandAcquiredImage& acquired,
+    const VulkanWaylandPresentOperation& operation) noexcept;
+
+//! Exact identity of a progressive SDR publication; no reservation or ownership transfer.
+[[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+MakeSdrVideoPresentationOutputIdentity(const VulkanCompletedSdrOutput& output) noexcept;
+
+//! Classify an actual native issue receipt, not a GPU copy or an acquire result.
+[[nodiscard]] KODI::VIDEO::VideoPresentationIssueResult ClassifySdrVideoPresentationIssue(
+    const VulkanWaylandPresentOperationIdentity& attempted,
     const VulkanWaylandPresentOperation& operation) noexcept;
 
 //! Exact encoded-output copy and presentation transaction for one WSI image.
@@ -152,6 +162,13 @@ public:
   {
     m_presentationFeedbackIdentity = identity;
   }
+  void SetVideoPresentationAuthority(
+      std::optional<KODI::VIDEO::VideoPresentationOutputIdentity> output,
+      KODI::VIDEO::VideoPresentationPermitCallbacks callbacks) noexcept
+  {
+    m_videoPermitOutput = std::move(output);
+    m_videoPermitCallbacks = callbacks;
+  }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
   [[nodiscard]] VulkanWaylandPresentationInvalidInput InvalidInputReason() const noexcept
   {
@@ -183,6 +200,8 @@ private:
   uint64_t m_diagnosticOpportunityIdentity{};
   uint64_t m_presentationFeedbackIdentity{};
   VulkanWaylandNativeFeedbackOwner m_feedbackOwner;
+  std::optional<KODI::VIDEO::VideoPresentationOutputIdentity> m_videoPermitOutput;
+  KODI::VIDEO::VideoPresentationPermitCallbacks m_videoPermitCallbacks;
   bool m_acquireAttempted{};
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};

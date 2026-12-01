@@ -15,6 +15,7 @@
 #include <optional>
 
 #include "utils/FlightRecorder.h"
+#include "utils/FlightOwnerCausality.h"
 
 enum class ApplicationWakeReason : std::uint16_t
 {
@@ -33,6 +34,9 @@ enum class ApplicationWakeReason : std::uint16_t
   GPU_COMPLETION = 12,
   SCRIPT_WORK = 13,
   PRESENTATION_CANDIDATE = 14,
+  RENDER_MANAGER_MAINTENANCE = 15,
+  RENDER_MANAGER_RETIREMENT = 16,
+  OUTPUT_SHADOW_MAILBOX = 17, // Wake-only: drain after platform callbacks, not GUI/media work.
   COUNT,
 };
 
@@ -137,6 +141,8 @@ public:
                                 Dispatch&& dispatch,
                                 std::optional<ExactDispatchBoundary> boundary = std::nullopt) const
   {
+    Generation before;
+    Generation through;
     {
       std::lock_guard lock(m_mutex);
       const auto index = static_cast<std::size_t>(reason);
@@ -148,9 +154,10 @@ public:
            (generation != boundary->returnedGeneration ||
             LatestGenerationLocked(~ReasonBit(reason)) > boundary->passGeneration)))
         return false;
-      lastObserved = generation;
+      before = lastObserved;
+      through = lastObserved = generation;
     }
-    dispatch();
+    TraceDispatch(before, through, ReasonBit(reason), dispatch);
     return true;
   }
 
@@ -160,6 +167,8 @@ public:
   template<typename Dispatch>
   bool DispatchReasonsSince(ReasonMask reasons, Generation& lastObserved, Dispatch&& dispatch) const
   {
+    Generation before;
+    Generation through;
     {
       std::lock_guard lock(m_mutex);
       if (m_closed)
@@ -172,14 +181,15 @@ public:
       }
       if (latest <= lastObserved)
         return false;
-      lastObserved = latest;
+      before = lastObserved;
+      through = lastObserved = latest;
     }
-    dispatch();
+    TraceDispatch(before, through, reasons, dispatch);
     return true;
   }
 
   void Notify(ApplicationWakeReason reason = ApplicationWakeReason::UNSPECIFIED,
-              std::uint64_t relatedIdentity = 0)
+              std::uint64_t relatedIdentity = 0, std::uint64_t dependencyTrace = 0)
   {
     Generation before;
     Generation after;
@@ -200,7 +210,8 @@ public:
         KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
         static_cast<uint16_t>(reason),
         static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::OWNER_WAKE_NOTIFICATION),
-        {before, after, relatedIdentity, issuedNs, DiagnosticInstanceIdentity()});
+        {before, after, relatedIdentity, issuedNs, DiagnosticInstanceIdentity(),
+         KODI::UTILS::CurrentFlightApplicationIteration(), dependencyTrace});
   }
 
   // A closed application port must never strand an indefinite future waiter.
@@ -284,7 +295,62 @@ public:
     return {notified, m_closed, m_generation};
   }
 
+  //! Hints already observed by their existing native media consumers. These are
+  //! not completion receipts: pending GPU/resource dependencies retain their
+  //! own notifications and deadlines. Replenishment has three consumers and
+  //! can only be reconciled through the oldest of their observed generations.
+  struct NativeMediaWaitHints
+  {
+    Generation retirement{};
+    Generation replenishment{};
+
+    static constexpr NativeMediaWaitHints FromServicedGenerations(
+        Generation retirement, Generation replenishmentAdmission, Generation preparation) noexcept
+    {
+      return {retirement, std::min({retirement, replenishmentAdmission, preparation})};
+    }
+  };
+
+  // Retain the original pass boundary for every other reason. Do not take a
+  // fresh global snapshot: that could hide concurrent input, feedback or GPU
+  // completion. A later media hint remains visible under the same mutex used
+  // by Notify. Queue-tail deferral retains its existing qualified semantics.
+  WaitResult WaitForNativeMediaUntil(Generation observed,
+                                     std::chrono::steady_clock::time_point deadline,
+                                     bool deferQueueTail,
+                                     NativeMediaWaitHints reconciled)
+  {
+    constexpr auto retirement = ReasonBit(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT);
+    constexpr auto replenishment = ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+    std::unique_lock lock(m_mutex);
+    const bool notified = m_changed.wait_until(lock, deadline, [&] {
+      return m_closed || LatestGenerationLocked(~(retirement | replenishment)) > observed ||
+             m_reasonGenerations[ReasonIndex(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT)] >
+                 std::max(observed, reconciled.retirement) ||
+             (!deferQueueTail &&
+              m_reasonGenerations[ReasonIndex(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT)] >
+                  std::max(observed, reconciled.replenishment));
+    });
+    return {notified, m_closed, m_generation};
+  }
+
 private:
+  template<typename Dispatch>
+  void TraceDispatch(Generation before, Generation through, ReasonMask reasons, Dispatch& dispatch) const
+  {
+    if (!KODI::UTILS::CAUSAL::Enabled())
+    {
+      dispatch();
+      return;
+    }
+    const std::array<uint64_t, 12> facts{
+        KODI::UTILS::CurrentFlightApplicationIteration(), DiagnosticInstanceIdentity(),
+        before, through, reasons, KODI::UTILS::NextFlightDiagnosticIdentity()};
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::DISPATCH, KODI::UTILS::FlightEvent::ADMIT, 0, facts);
+    dispatch();
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::DISPATCH, KODI::UTILS::FlightEvent::COMPLETE, 0, facts);
+  }
+
   static constexpr std::size_t REASON_COUNT =
       static_cast<std::size_t>(ApplicationWakeReason::COUNT);
   static_assert(REASON_COUNT <= sizeof(ReasonMask) * 8);
@@ -301,7 +367,10 @@ private:
              ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK) |
              ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
              ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT) |
-             ReasonBit(ApplicationWakeReason::GPU_COMPLETION));
+             ReasonBit(ApplicationWakeReason::GPU_COMPLETION) |
+             ReasonBit(ApplicationWakeReason::RENDER_MANAGER_MAINTENANCE) |
+             ReasonBit(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT) |
+             ReasonBit(ApplicationWakeReason::OUTPUT_SHADOW_MAILBOX));
   }
 
   Generation LatestGenerationLocked(ReasonMask reasons) const noexcept

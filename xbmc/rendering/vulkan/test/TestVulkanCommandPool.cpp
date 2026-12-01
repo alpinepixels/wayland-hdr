@@ -1024,6 +1024,43 @@ TEST_F(VulkanCommandPoolTest, IndependentTimestampSlotsRetainQueriesUntilTheirOw
   EXPECT_EQ(completionState.waitCalls, 0);
 }
 
+TEST_F(VulkanCommandPoolTest, SdrContinuationObservationPreservesIndependentMarkers)
+{
+  auto pool = Make(3);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin origin{21, 7, Identity(), true};
+  const VulkanCommandOrigin foreign{21, 6, Identity(), true};
+  using Stage = KODI::UTILS::FlightVulkanCommandStage;
+  VulkanCommandRecording producer, independent, consumer;
+  ASSERT_EQ(pool->Begin(producer, Identity(), origin, Stage::COMPOSITION), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(independent, Identity(), foreign), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(consumer, Identity(), origin, Stage::SDR_OUTPUT), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(producer, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->End(independent, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->End(consumer, Identity()), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken a, b, c;
+  ASSERT_EQ(pool->Submit(producer, Identity(), *completion, a), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(independent, Identity(), *completion, b), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(consumer, Identity(), *completion, c), VulkanCommandSubmitStatus::SUCCESS);
+  EXPECT_FALSE(pool->ObservePendingSdrContinuation(origin, a, c));
+  EXPECT_EQ(pool->ObservePendingRuntimeCompletion(origin)->Token(), a);
+  completionState.counter = b.timelineValue;
+  ASSERT_EQ(pool->Poll(independent, Identity()), VulkanCommandPollStatus::COMPLETE);
+  const auto continuation = pool->ObservePendingSdrContinuation(origin, a, c);
+  ASSERT_TRUE(continuation);
+  EXPECT_EQ(continuation->Token(), c);
+  EXPECT_FALSE(pool->ObservePendingSdrContinuation(foreign, a, c));
+  EXPECT_FALSE(pool->ObservePendingSdrContinuation(origin, c, a));
+  auto decorated = c;
+  ++decorated.presentationGeneration;
+  EXPECT_FALSE(pool->ObservePendingSdrContinuation(origin, a, decorated));
+  ASSERT_EQ(pool->Poll(producer, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(pool->ObservePendingSdrContinuation(origin, a, c));
+  completionState.counter = c.timelineValue;
+  ASSERT_EQ(pool->Poll(consumer, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_TRUE(pool->IsQuiescent());
+}
+
 TEST_F(VulkanCommandPoolTest, RuntimeCompletionObservationUsesAcceptedMarkersInTimelineOrder)
 {
   auto pool = Make(4);
@@ -1116,4 +1153,36 @@ TEST_F(VulkanCommandPoolTest, RuntimeCompletionObservationRejectsUnacceptedSubmi
   EXPECT_EQ(pool->ResolveShutdownObligation(shutdown.obligations[0], 0),
             VulkanCommandShutdownResolveStatus::RESOLVED);
   EXPECT_TRUE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, RuntimeCompletionObservationSurvivesMoveAndExactSlotReuse)
+{
+  auto pool = Make(2);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin origin{21, 7, Identity(), true};
+  VulkanCommandRecording first, second;
+  VulkanCompletionToken firstToken, secondToken;
+  ASSERT_EQ(pool->Begin(first, Identity(), origin), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(first, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(first, Identity(), *completion, firstToken),
+            VulkanCommandSubmitStatus::SUCCESS);
+  VulkanCommandPool moved(std::move(*pool));
+  ASSERT_TRUE(moved.ObservePendingRuntimeCompletion(origin));
+  EXPECT_EQ(moved.ObservePendingRuntimeCompletion(origin)->Token(), firstToken);
+  completionState.counter = firstToken.timelineValue;
+  ASSERT_EQ(moved.Poll(first, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(moved.ObservePendingRuntimeCompletion(origin));
+  ASSERT_EQ(moved.Begin(second, Identity(), origin), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(second.slot, first.slot);
+  ASSERT_NE(second.instance, first.instance);
+  ASSERT_EQ(moved.End(second, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(moved.Submit(second, Identity(), *completion, VulkanCommandSubmitSynchronization{},
+                         secondToken), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_TRUE(moved.ObservePendingRuntimeCompletion(origin));
+  EXPECT_EQ(moved.ObservePendingRuntimeCompletion(origin)->Token(), secondToken);
+  EXPECT_EQ(moved.Poll(first, Identity()), VulkanCommandPollStatus::INVALID_COMMAND);
+  completionState.counter = secondToken.timelineValue;
+  EXPECT_EQ(moved.Poll(second, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(moved.ObservePendingRuntimeCompletion(origin));
+  EXPECT_TRUE(moved.IsQuiescent());
 }

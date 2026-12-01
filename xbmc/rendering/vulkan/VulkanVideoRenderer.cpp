@@ -683,10 +683,10 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   {
     // A direct frame on a staged successor needs a binding to qualify its first output. After
     // exact physical activation, direct PQ frames need the same binding so RenderManager can
-    // issue the immutable work ticket required by the PQ composition chain. Ordinary active SDR
-    // direct frames stay on the base contract, except centrally qualified Bob frames: the graph
-    // needs the exact pair's work identity before it can submit FIELD0. The resulting ticket is
-    // issued while the slot is SUBMITTING and grants no presentation or activation authority.
+    // issue the immutable work ticket required by the PQ composition chain. Ordinary progressive
+    // SDR also needs that identity for independent selection, composition and presentation.
+    // Bob needs the exact pair's work identity before FIELD0. The resulting ticket is issued
+    // while the slot is SUBMITTING and grants no presentation or activation authority.
     const auto route = acknowledgement.executionLease
                            ? acknowledgement.executionLease.SelectedRoute()
                            : VulkanRuntimeExecutionAuthority::Route::ACTIVE;
@@ -701,7 +701,14 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
         acknowledgement.output.encoding == OutputEncoding::SDR_BT709 &&
         acknowledgement.output.mode == VideoOutputMode::SDR &&
         direct->fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB;
-    if (!stagedCandidate && !activePqRuntime && !activeSdrBobRuntime)
+    const bool activeSdrProgressiveRuntime =
+        acknowledgement.executionLease && route == VulkanRuntimeExecutionAuthority::Route::ACTIVE &&
+        acknowledgement.output.encoding == OutputEncoding::SDR_BT709 &&
+        acknowledgement.output.mode == VideoOutputMode::SDR &&
+        direct->scanMode == SourceScanMode::PROGRESSIVE &&
+        direct->fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::NONE;
+    if (!stagedCandidate && !activePqRuntime && !activeSdrBobRuntime &&
+        !activeSdrProgressiveRuntime)
       return AttachAdmissionContext(execution, std::move(admission), acknowledgement,
                                     std::move(graphOperationClaim));
 

@@ -274,8 +274,17 @@ EVENT_RESULT CGUIWindowFullScreen::OnMouseEvent(const CPoint& point,
   return EVENT_RESULT_UNHANDLED;
 }
 
+bool CGUIWindowFullScreen::NeedsFrameMoveDuringDeferredProcessing() const
+{
+  return m_viewModeChanged || m_dwShowViewModeTimeout != std::chrono::steady_clock::time_point{};
+}
+
 void CGUIWindowFullScreen::FrameMove()
 {
+  // No per-frame work exists outside the view-mode overlay's lifetime.
+  if (!NeedsFrameMoveDuringDeferredProcessing())
+    return;
+
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
   if (!appPlayer->HasPlayer())

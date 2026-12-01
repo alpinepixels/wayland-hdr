@@ -7019,6 +7019,37 @@ bool CVideoPlayer::ProgressOwnerVideoSelection(
   return manager == &m_renderManager && m_renderManager.ProgressOwnerVideoSelection(observation);
 }
 
+bool CVideoPlayer::ProgressOwnerReadyVideoSelection()
+{
+  m_renderManager.ProgressOwnerReadyVideoSelection();
+  return m_renderManager.ProgressOwnerPresentationFlip();
+}
+
+void CVideoPlayer::ProgressOwnerVideoAdmission()
+{
+  m_renderManager.ProgressOwnerVideoAdmission();
+}
+
+void CVideoPlayer::ProgressOwnerVideoConfiguration()
+{
+  m_renderManager.ProgressOwnerVideoConfiguration();
+}
+
+void CVideoPlayer::ProgressOwnerMediaMaintenance()
+{
+  m_renderManager.ProgressOwnerMediaMaintenance();
+}
+
+void CVideoPlayer::ProgressOwnerProcessingReexecution()
+{
+  m_renderManager.ProgressOwnerProcessingReexecution();
+}
+
+void CVideoPlayer::ProgressOwnerRendererRetirement()
+{
+  m_renderManager.ProgressOwnerRendererRetirement();
+}
+
 void CVideoPlayer::Render(bool clear, uint32_t alpha, bool gui)
 {
   m_renderManager.Render(clear, 0, alpha, gui);

@@ -9,6 +9,7 @@
 #include "DataCacheCore.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "cores/EdlEdit.h"
 
 #include <chrono>
@@ -58,26 +59,38 @@ void CDataCacheCore::ResetAudioCache()
   }
 }
 
+namespace
+{
+void PublishAVInfoChange(std::atomic_bool& pending)
+{
+  // Coalesce until the GUI owner consumes the obligation. Publish before waking;
+  // a change racing with consumption must remain pending for the next pass.
+  if (!pending.exchange(true))
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+} // namespace
+
 bool CDataCacheCore::HasAVInfoChanges()
 {
-  bool ret = m_hasAVInfoChanges;
-  m_hasAVInfoChanges = false;
-  return ret;
+  return m_hasAVInfoChanges.exchange(false);
 }
 
 void CDataCacheCore::SignalVideoInfoChange()
 {
-  m_hasAVInfoChanges = true;
+  PublishAVInfoChange(m_hasAVInfoChanges);
 }
 
 void CDataCacheCore::SignalAudioInfoChange()
 {
-  m_hasAVInfoChanges = true;
+  PublishAVInfoChange(m_hasAVInfoChanges);
 }
 
 void CDataCacheCore::SignalSubtitleInfoChange()
 {
-  m_hasAVInfoChanges = true;
+  PublishAVInfoChange(m_hasAVInfoChanges);
 }
 
 void CDataCacheCore::SetVideoDecoderName(std::string name, bool isHw)

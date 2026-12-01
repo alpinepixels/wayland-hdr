@@ -3,6 +3,7 @@
 #include "VulkanGuiNavigationTrace.h"
 #include "VulkanGuiWorkingTargetContract.h"
 #include "utils/FlightRecorder.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
@@ -1042,6 +1043,20 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
         slot.target->ImageGeneration(), previousCurrent ? *previousCurrent : m_slots.size(), i,
         slot.identity.poolGeneration, m_extent.width, m_extent.height, consumerIdentity,
         slot.consumers.size());
+    if (KODI::UTILS::CAUSAL::Enabled())
+    {
+      // Record immutable completed provenance, after successful publication/lease admission.
+      // A missing stamp means unknown provenance, not proof that subtitles are absent.
+      const auto& stamp = slot.subtitleContent;
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SUBTITLE_PUBLICATION,
+          KODI::UTILS::FlightEvent::COMPLETE, stamp.has_value(),
+          {KODI::UTILS::CurrentFlightApplicationIteration(), slot.identity.poolGeneration,
+           slot.identity.slot, slot.identity.slotGeneration, slot.identity.targetGeneration,
+           slot.contentGeneration, slot.target->ImageGeneration(),
+           stamp ? stamp->playbackEpoch : 0, stamp ? stamp->revision : 0,
+           slot.identity.executionContext.contextGeneration, slot.applicationIteration,
+           slot.guiSequence});
+    }
     m_fullReconstructionRequest = false;
     return returnAt(213, VulkanGuiTargetPoolStatus::ACQUIRED, &slot, slotStateBefore,
                     213, 1, 1, 6, 2, false);

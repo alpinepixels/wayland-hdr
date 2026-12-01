@@ -92,6 +92,28 @@ public:
     return system.ConsumeRenderFrameCallbackPermission(ready, generation);
   }
 
+  static void SeedOwnerFrameCallbackForTesting(CWinSystemWayland& system,
+                                               wayland::callback_t callback)
+  {
+    system.m_frameCallback = std::move(callback);
+    system.m_frameCallbackGeneration.store(47, std::memory_order_relaxed);
+    system.m_frameCallbackOutstandingSinceNs.store(1, std::memory_order_release);
+    system.m_frameCallbackEvent.Reset();
+  }
+
+  static void PublishOwnerFrameCallbackCompletionForTesting(CWinSystemWayland& system,
+                                                           bool signalEvent)
+  {
+    system.m_frameCallbackOutstandingSinceNs.store(0, std::memory_order_release);
+    if (signalEvent)
+      system.m_frameCallbackEvent.Set();
+  }
+
+  static bool ReconcileCompletedOwnerFrameCallbackForTesting(CWinSystemWayland& system)
+  {
+    return system.ReconcileCompletedOwnerFrameCallback();
+  }
+
   static void InvalidateFrameCallback(CWinSystemWayland& system)
   {
     system.InvalidateFrameCallback(2);

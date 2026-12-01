@@ -24,7 +24,7 @@ namespace INFO
 class InfoSingle : public InfoBool
 {
 public:
-  InfoSingle(const std::string& expression, int context, unsigned int& refreshCounter)
+  InfoSingle(const std::string& expression, int context, InfoCacheEpoch& refreshCounter)
     : InfoBool(expression, context, refreshCounter)
   {
   }
@@ -41,7 +41,7 @@ private:
 class InfoExpression : public InfoBool
 {
 public:
-  InfoExpression(const std::string& expression, int context, unsigned int& refreshCounter)
+  InfoExpression(const std::string& expression, int context, InfoCacheEpoch& refreshCounter)
     : InfoBool(expression, context, refreshCounter)
   {
   }

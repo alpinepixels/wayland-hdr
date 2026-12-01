@@ -261,6 +261,9 @@ struct VulkanRuntimeFrameInput
   // Only the ordinary ACTIVE owner supplies this exact native target. Candidate, video and
   // drain progression retain their existing admission contracts.
   std::optional<VulkanWaylandPresentationTargetIdentity> ordinaryGuiDemandTarget;
+  // Exact ticket supplied only by the independently qualified selected progressive owner.
+  // Compatibility, candidate, GUI refresh and drain admissions do not supply this witness.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> selectedSdrDependencyContinuation;
 };
 
 //! Immutable identity of the controller-owned candidate for first-present SDR completion.
@@ -373,6 +376,11 @@ public:
   //! an admission token.
   [[nodiscard]] bool HasUnconsumedAcceptedVideoInput(
       const VulkanRuntimeFrameInput& input) const noexcept;
+  //! Positive certificate that the current video and GUI content tuple has already
+  //! been composed. Unlike a failed refresh-admission predicate, this proves an
+  //! exact completed baseline; it does not prove native presentation.
+  [[nodiscard]] bool HasCurrentVideoGuiComposition(
+      const VulkanRuntimeFrameInput& input) const noexcept;
   //! A GUI-content change is not a new decoded video input. This separate, read-only
   //! gate recognizes a refresh of the *same* exact current video target/ticket when the
   //! coordinator is idle and new immutable GUI content is available. The runtime owner
@@ -400,6 +408,12 @@ public:
   //! Queued preparation, first-candidate and graph attachment have separate authority.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingFrameExecutionCompletion()
       const noexcept;
+  //! Exact accepted downstream dependency, or no consolidation authority.
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingSdrVideoContinuation()
+      const noexcept;
+  //! The accepted chained output must belong to this exact selected work ticket.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingSdrOutputForTicket(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   //! Qualification for ordinary source-bearing SDR reconciliation only. Does not grant
   //! new input admission, completion, or native presentation authority.
   [[nodiscard]] bool CanReconcileAcceptedSdrVideo(uint64_t runtimeGeneration) const noexcept;
@@ -418,6 +432,11 @@ public:
     return m_sdrOutputFlight.has_value();
   }
   [[nodiscard]] bool HasPendingGuiOnlySdr() const noexcept;
+  //! Exact coordinator-owned GUI-only PQ composition with an already submitted output.
+  [[nodiscard]] bool HasPendingGuiOnlyPq() const noexcept;
+  //! True only while the PQ executor owns the exact submitted source-bearing transaction.
+  //! A completed result waiting for publication is still owned by that transaction.
+  [[nodiscard]] bool OwnsSubmittedVideoPqOutput() const noexcept;
   //! Retire only the exact completed, unpublished ordinary SDR result after runtime revocation.
   [[nodiscard]] bool CancelRetainedGuiOnlySdr() noexcept;
   [[nodiscard]] std::optional<VulkanOutputTargetHandle>
@@ -681,7 +700,10 @@ private:
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingGuiOnlyPq(
       uint64_t diagnosticOpportunityIdentity) noexcept;
-  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus SubmitPendingGuiOnlySdr(
+  [[nodiscard]] bool IsExactPendingSdrVideo() const noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingVideoSdr(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus SubmitPendingSdr(
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] bool ActivatePendingVideoGraph() noexcept;
   [[nodiscard]] bool HasValidPendingTransaction() const noexcept;

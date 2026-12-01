@@ -1,4 +1,6 @@
 #include "VulkanRuntimeFrameCoordinator.h"
+#include "utils/FlightOwnerCausality.h"
+#include <type_traits>
 
 #include "VulkanCompositionColor.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
@@ -754,6 +756,33 @@ bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
          candidate.workTicket != accepted.workTicket;
 }
 
+bool VulkanRuntimeFrameCoordinator::HasCurrentVideoGuiComposition(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui ||
+      m_pendingVideo || m_preparedVideoGui || !m_lastVideoGuiTransaction ||
+      m_lastAcceptedCompositionMode != VulkanCompositionMode::VIDEO_GUI ||
+      input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoExpected ||
+      !input.videoFrame || !input.videoFrame->IsValid() || !input.videoFrame->workTicket ||
+      !input.outputTransform.IsValid())
+    return false;
+
+  const auto& frame = *input.videoFrame;
+  const auto& previous = *m_lastVideoGuiTransaction;
+  const auto gui = m_gui->Targets().CurrentContentIdentity();
+  return gui && gui->target.poolGeneration == previous.guiTarget.poolGeneration &&
+         gui->target.slot == previous.guiTarget.slot &&
+         gui->target.executionContext == previous.guiTarget.executionContext &&
+         gui->target.targetGeneration == previous.guiTarget.targetGeneration &&
+         gui->contentGeneration == previous.guiContentGeneration &&
+         frame.source == previous.source && frame.workTicket == previous.workTicket &&
+         frame.fieldOperation == previous.fieldOutputOperation && frame.placement == previous.placement &&
+         frame.rendererExecutionGeneration == previous.rendererExecutionGeneration &&
+         frame.runtimeGeneration == previous.runtimeGeneration &&
+         input.outputTransformGeneration == previous.outputTransformGeneration &&
+         input.realizationGeneration == previous.realizationGeneration;
+}
+
 bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
     const VulkanRuntimeFrameInput& input) const noexcept
 {
@@ -1495,6 +1524,32 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
       m_pendingPqSubmitted = true;
     }
   }
+  else if (IsVideoCompositionMode(compositionMode) && m_output && !m_pqOutput &&
+           m_input.selectedSdrDependencyContinuation && m_input.videoExpected &&
+           m_input.videoFrame && m_input.videoFrame->IsValid() &&
+           m_input.videoFrame->workTicket == m_input.selectedSdrDependencyContinuation &&
+           !m_input.videoFrame->fieldOperation && !m_input.videoFrame->candidateAuthorization &&
+           !m_input.videoFrame->candidateInputRetentionLease && !m_pendingVideo &&
+           !m_preparedVideoGui && !m_sdrOutputFlight && !m_firstCandidateSdrObservationBinding &&
+           !m_firstCandidateSdrPublishedBinding && !m_heldFirstCandidateSdr &&
+           !m_firstCandidateSdrCancellationRequested &&
+           m_input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+           m_composition->WorkingDomain().mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+           m_output->ExecutionContext() == m_composition->ExecutionContext() &&
+           m_output->Targets().HasFreeTarget() && !m_output->Publication().Current() &&
+           m_output->Publication().ReaderCount() == 0 &&
+           m_output->Executor().State() == VulkanSdrOutputExecutorStatus::COMPLETE &&
+           !m_output->Executor().HasOutputLease() && !m_output->Executor().HasCompletedResult() &&
+           m_composition->Executor().HasDependentCommandCapacity())
+  {
+    auto pending = m_composition->Executor().TakePendingVideoGui();
+    if (!pending || !pending->IsValid())
+      return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+    m_pendingCompositionTarget.emplace(std::move(*pending));
+    const auto outputStatus = SubmitPendingSdr(diagnosticOpportunityIdentity);
+    if (outputStatus != VulkanRuntimeFrameCoordinatorStatus::PENDING)
+      return m_state = outputStatus;
+  }
   else if (compositionMode == VulkanCompositionMode::GUI_ONLY && m_output &&
            m_input.compositionMode == VulkanCompositionMode::GUI_ONLY &&
            m_input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR)
@@ -1508,7 +1563,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
       return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
     }
     m_pendingCompositionTarget.emplace(std::move(*pending));
-    const auto outputStatus = SubmitPendingGuiOnlySdr(diagnosticOpportunityIdentity);
+    const auto outputStatus = SubmitPendingSdr(diagnosticOpportunityIdentity);
     if (outputStatus != VulkanRuntimeFrameCoordinatorStatus::PENDING)
       return m_state = outputStatus;
   }
@@ -1592,6 +1647,51 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Reconcile(
   return result;
 }
 
+bool VulkanRuntimeFrameCoordinator::IsExactPendingSdrVideo() const noexcept
+{
+  if (!m_composition || !m_output || m_pqOutput || !m_pendingCompositionTarget ||
+      !m_pendingCompositionTarget->IsValid() || !m_input.videoExpected ||
+      !IsVideoCompositionMode(m_input.compositionMode) || !m_input.videoFrame ||
+      !m_input.videoFrame->IsValid() || !m_input.selectedSdrDependencyContinuation ||
+      m_input.videoFrame->workTicket != m_input.selectedSdrDependencyContinuation ||
+      m_input.videoFrame->fieldOperation || m_input.videoFrame->candidateAuthorization ||
+      m_input.videoFrame->candidateInputRetentionLease ||
+      m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
+    return false;
+  const auto& pending = *m_pendingCompositionTarget;
+  return pending.videoSourceIdentity == std::optional{m_input.videoFrame->source} &&
+         pending.workTicket == m_input.videoFrame->workTicket && !pending.fieldOutputOperation &&
+         pending.mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+         pending.executionContext == m_composition->ExecutionContext() &&
+         pending.executionContext == m_output->ExecutionContext();
+}
+
+std::optional<VulkanGpuCompletionDependency>
+VulkanRuntimeFrameCoordinator::ObservePendingSdrVideoContinuation() const noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !m_pendingSdrSubmitted ||
+      m_sdrOutputFlight || m_pendingVideo || m_preparedVideoGui ||
+      m_heldFirstCandidateSdr || m_firstCandidateSdrObservationBinding ||
+      m_firstCandidateSdrPublishedBinding || m_firstCandidateSdrCancellationRequested ||
+      !IsExactPendingSdrVideo())
+    return std::nullopt;
+  const auto& pending = *m_pendingCompositionTarget;
+  const auto& output = m_output->Executor();
+  if (!output.OwnsAcceptedDependentRead(pending.view.identity, pending.producerDependency))
+    return std::nullopt;
+  return m_composition->Executor().ObservePendingSdrContinuation(
+      pending.producerCompletion, output.CompletionToken());
+}
+
+std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendingSdrOutputForTicket(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  if (!ticket.IsValid() || m_input.selectedSdrDependencyContinuation != std::optional{ticket})
+    return std::nullopt;
+  const auto dependency = ObservePendingSdrVideoContinuation();
+  return dependency ? std::optional{dependency->Token()} : std::nullopt;
+}
+
 std::optional<VulkanCompletionToken>
 VulkanRuntimeFrameCoordinator::ObservePendingFrameExecutionCompletion() const noexcept
 {
@@ -1601,6 +1701,9 @@ VulkanRuntimeFrameCoordinator::ObservePendingFrameExecutionCompletion() const no
       (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING &&
        !(m_state == VulkanRuntimeFrameCoordinatorStatus::COMPLETE && m_sdrOutputFlight)))
     return std::nullopt;
+
+  if (const auto continuation = ObservePendingSdrVideoContinuation())
+    return continuation->Token();
 
   // Executor PENDING states carry issued completion tokens for accepted work. Do not
   // observe the separate preparation executor or derive a hypothetical timeline value.
@@ -1639,10 +1742,11 @@ bool VulkanRuntimeFrameCoordinator::CanReconcileAcceptedSdrVideo(
     uint64_t runtimeGeneration) const noexcept
 {
   if (!runtimeGeneration || !m_video || !m_composition || !m_output || m_pendingVideo ||
-      m_pendingCompositionTarget || m_retainedGuiOnlySdr || m_heldFirstCandidateSdr ||
+      m_retainedGuiOnlySdr || m_heldFirstCandidateSdr ||
       m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
       m_firstCandidateSdrCancellationRequested || m_pendingPqSubmitted ||
-      m_pendingGuiOnlyPqSubmitted || m_pendingSdrSubmitted)
+      m_pendingGuiOnlyPqSubmitted ||
+      ((m_pendingCompositionTarget || m_pendingSdrSubmitted) && !IsExactPendingSdrVideo()))
     return false;
 
   const auto sourceBearingSdr = [runtimeGeneration](const VulkanRuntimeFrameInput& input)
@@ -1669,7 +1773,7 @@ bool VulkanRuntimeFrameCoordinator::CanContinueAcceptedSdrComposition(
 {
   if (!current.IsValid() || !CanReconcileAcceptedSdrVideo(current.runtimeGeneration) ||
       m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || m_sdrOutputFlight ||
-      m_preparedVideoGui || !m_input.videoFrame)
+      m_pendingCompositionTarget || m_preparedVideoGui || !m_input.videoFrame)
     return false;
 
   const auto& accepted = *m_input.videoFrame;
@@ -1689,6 +1793,40 @@ bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlySdr() const noexcept
          m_input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
          !HasPendingVideoGraphAttachment() &&
          m_output && m_composition;
+}
+
+bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlyPq() const noexcept
+{
+  return m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING &&
+         m_pendingGuiOnlyPqSubmitted && m_pendingCompositionTarget &&
+         m_pendingCompositionTarget->IsValid() && !m_pendingCompositionTarget->videoSourceIdentity &&
+         !m_pendingCompositionTarget->workTicket && !m_input.videoExpected && !m_input.videoFrame &&
+         m_input.compositionMode == VulkanCompositionMode::GUI_ONLY &&
+         m_input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+         !m_pendingVideo && !HasPendingVideoGraphAttachment() && !m_sdrOutputFlight &&
+         m_pqOutput && m_composition;
+}
+
+bool VulkanRuntimeFrameCoordinator::OwnsSubmittedVideoPqOutput() const noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !m_pendingPqSubmitted ||
+      !m_pqOutput || !m_pendingCompositionTarget || !m_pendingCompositionTarget->IsValid() ||
+      !IsVideoCompositionMode(m_input.compositionMode) || !m_input.videoFrame ||
+      !m_input.videoFrame->workTicket ||
+      m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    return false;
+
+  const auto& pending = *m_pendingCompositionTarget;
+  const auto& executor = m_pqOutput->Executor();
+  return pending.videoSourceIdentity == std::optional{m_input.videoFrame->source} &&
+         pending.workTicket == m_input.videoFrame->workTicket &&
+         pending.executionContext == m_pqOutput->ExecutionContext() &&
+         executor.CurrentSourceIdentity() == pending.videoSourceIdentity &&
+         executor.CurrentWorkTicket() == pending.workTicket &&
+         executor.CurrentSourceTargetIdentity() == pending.view.identity &&
+         ((executor.State() == VulkanPqOutputExecutorStatus::PENDING &&
+           executor.HasOutputLease() && executor.CompletionToken().IsValid()) ||
+          executor.HasCompletedResult());
 }
 
 bool VulkanRuntimeFrameCoordinator::CancelRetainedGuiOnlySdr() noexcept
@@ -1741,7 +1879,7 @@ VulkanRuntimeFrameCoordinator::ObserveFirstCandidateGuiOnlySdr(
                : VulkanRuntimeFrameCoordinatorStatus::PENDING;
 
   // This path observes only commands already submitted by StartImpl. In particular, it must
-  // never call SubmitPendingGuiOnlySdr(), publish, reset/rearm, or activate a video graph.
+  // never call SubmitPendingSdr(), publish, reset/rearm, or activate a video graph.
   const bool transactionExact = binding.IsValid() && m_state ==
           VulkanRuntimeFrameCoordinatorStatus::PENDING && m_pendingSdrSubmitted &&
       m_pendingCompositionTarget && m_pendingCompositionTarget->IsValid() &&
@@ -2145,6 +2283,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
     }
     return m_state;
   }
+  if (IsExactPendingSdrVideo())
+    return ReconcilePendingVideoSdr(diagnosticOpportunityIdentity);
   if (m_pendingCompositionTarget)
     return m_input.compositionMode == VulkanCompositionMode::GUI_ONLY
                ? (m_input.outputTransform.surfaceEncoding ==
@@ -2354,6 +2494,24 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui(
     return m_state;
   }
 
+  // The coordinator already owns this submitted PQ transaction. Previously it could only
+  // observe a publication produced by the broad runtime sweep, even on an exact GPU wake.
+  // Settle the exact executor here. An older publication can occupy the mailbox while this
+  // transaction executes; retain the completed successor until that capacity is released.
+  if (OwnsSubmittedVideoPqOutput())
+  {
+    if (m_pqOutput->Executor().HasCompletedResult() && !m_pqOutput->HasPublicationCapacity())
+      return m_state;
+    const auto outputStatus = m_pqOutput->Reconcile();
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-FRAME-DISPATCH PQ_OUTPUT_RECONCILE status={} published={}",
+        static_cast<int>(outputStatus), m_pqOutput->Publication().HasCurrent());
+    // Preserve the existing containment/retry contract on a nonterminal or failed observation.
+    // Neither an occupied mailbox nor failed GPU observation proves publication or retirement.
+    if (outputStatus != VulkanRuntimePqOutputProgressStatus::COMPLETE)
+      return m_state;
+  }
+
   const auto* const output = m_pqOutput->Publication().Current()
                                  ? &*m_pqOutput->Publication().Current()
                                  : nullptr;
@@ -2480,7 +2638,7 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui(
 }
 
 VulkanRuntimeFrameCoordinatorStatus
-VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
+VulkanRuntimeFrameCoordinator::SubmitPendingSdr(
     uint64_t diagnosticOpportunityIdentity) noexcept
 {
   const auto* const entryTarget = m_pendingCompositionTarget
@@ -2509,8 +2667,9 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
          static_cast<uint64_t>(outputTargetAvailable),
          static_cast<uint64_t>(m_pendingSdrSubmitted),
          static_cast<uint64_t>(m_output && m_output->Publication().Current().has_value())});
+  const bool videoContinuation = IsExactPendingSdrVideo();
   if (!m_pendingCompositionTarget || !m_pendingCompositionTarget->IsValid() || !m_output ||
-      !m_composition || m_input.compositionMode != VulkanCompositionMode::GUI_ONLY ||
+      !m_composition || (!videoContinuation && m_input.compositionMode != VulkanCompositionMode::GUI_ONLY) ||
       m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
   {
     KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -2587,7 +2746,8 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
         source.producerCompletion.timelineValue, source.view.identity.poolGeneration,
         source.view.identity.slot, source.view.identity.slotGeneration,
         source.view.identity.targetGeneration);
-    return VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+    return videoContinuation ? VulkanRuntimeFrameCoordinatorStatus::PENDING
+                             : VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   }
   m_outputDescriptor = m_output->CreateDescriptorSet(
       source.view.imageView, source.view.layout, source.view.identity.targetGeneration);
@@ -2604,6 +2764,11 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
         source.view.identity.poolGeneration, source.view.identity.slot,
         source.view.identity.slotGeneration, source.view.identity.targetGeneration,
         source.producerCompletion.timelineValue, m_outputDescriptor != nullptr);
+    if (videoContinuation)
+    {
+      m_outputDescriptor.reset();
+      return VulkanRuntimeFrameCoordinatorStatus::PENDING;
+    }
     return VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   }
   KODI::UTILS::RecordFlightEvent(
@@ -2635,10 +2800,39 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
         static_cast<int>(outputStatus), source.producerCompletion.timelineValue,
         source.view.identity.poolGeneration, source.view.identity.slot,
         source.view.identity.slotGeneration, source.view.identity.targetGeneration);
-    m_outputDescriptor.reset();
+    // A contained downstream issue may still reference both descriptors and the
+    // producer target. Keep the exact video transaction for terminal drain.
+    if (!videoContinuation ||
+        m_output->Executor().State() != VulkanSdrOutputExecutorStatus::CONTAINED)
+      m_outputDescriptor.reset();
+    if (videoContinuation &&
+        (outputStatus == VulkanSdrOutputExecutorStatus::OUTPUT_NOT_AVAILABLE ||
+         outputStatus == VulkanSdrOutputExecutorStatus::COMMAND_BEGIN_FAILED) &&
+        m_output->Executor().State() == VulkanSdrOutputExecutorStatus::COMPLETE &&
+        !m_output->Executor().HasPendingSourceRead() && !m_output->Executor().HasOutputLease())
+      return VulkanRuntimeFrameCoordinatorStatus::PENDING;
     return VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   }
   m_pendingSdrSubmitted = true;
+  if (videoContinuation && KODI::UTILS::CAUSAL::Enabled())
+  {
+    const auto& producer = source.producerCompletion;
+    const auto& consumer = m_output->Executor().CompletionToken();
+    const auto handleValue = []<typename T>(T handle) -> uint64_t
+    {
+      if constexpr (std::is_pointer_v<T>)
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+      else
+        return static_cast<uint64_t>(handle);
+    };
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GPU_DEPENDENCY_CHAIN,
+        KODI::UTILS::FlightEvent::TRANSFER, 0,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), 0,
+         producer.executionContext.physicalDevice.value, producer.executionContext.contextGeneration,
+         producer.queue.family, producer.queue.index, handleValue(producer.semaphore),
+         producer.timelineValue, producer.presentationGeneration, consumer.timelineValue,
+         source.workTicket->runtimeOwnerIdentity, source.workTicket->runtimeGeneration});
+  }
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::SDR_OUTPUT_LIFECYCLE,
@@ -2655,15 +2849,50 @@ VulkanRuntimeFrameCoordinator::SubmitPendingGuiOnlySdr(
          static_cast<uint64_t>(m_pendingSdrSubmitted)});
   KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG,
-      "VULKAN-SDR-PENDING-COMPOSITION result=SUBMITTED mode=GUI_ONLY "
+      "VULKAN-SDR-PENDING-COMPOSITION result=SUBMITTED mode={} "
       "producerToken={} dependentRead=true timelineWaitStage=FRAGMENT_SHADER "
       "outputToken={} sourceTarget={}:{}:{}:{} hostProducerState={}",
-      source.producerCompletion.timelineValue, m_output->Executor().CompletionToken().timelineValue,
-      source.view.identity.poolGeneration, source.view.identity.slot,
+      videoContinuation ? "VIDEO_GUI" : "GUI_ONLY", source.producerCompletion.timelineValue,
+      m_output->Executor().CompletionToken().timelineValue, source.view.identity.poolGeneration, source.view.identity.slot,
       source.view.identity.slotGeneration, source.view.identity.targetGeneration,
       m_composition->Executor().State() == VulkanCompositionFrameStatus::COMPLETE ? "HOST_COMPLETE"
                                                                                   : "PENDING");
   return VulkanRuntimeFrameCoordinatorStatus::PENDING;
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcilePendingVideoSdr(
+    uint64_t diagnosticOpportunityIdentity) noexcept
+{
+  if (!IsExactPendingSdrVideo() || m_sdrOutputFlight)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+
+  const auto composition = m_composition->Executor().Reconcile();
+  if (composition == VulkanCompositionFrameStatus::PENDING)
+    return m_state;
+  if (composition != VulkanCompositionFrameStatus::COMPLETE)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+
+  if (m_pendingSdrSubmitted)
+    return ReconcileOutput(diagnosticOpportunityIdentity);
+
+  // No downstream issue was accepted. Recover the exact completed producer lease
+  // and its original provenance, then use ordinary completed-source SDR admission.
+  auto& pending = *m_pendingCompositionTarget;
+  if (m_output->Executor().State() != VulkanSdrOutputExecutorStatus::COMPLETE ||
+      m_output->Executor().HasPendingSourceRead() || m_output->Executor().HasOutputLease() ||
+      m_output->Executor().HasCompletedResult() ||
+      m_composition->Targets().State(pending.view.identity.slot) !=
+          VulkanCompositionTargetSlotState::COMPLETE)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+  m_compositionTarget.emplace(VulkanCompletedCompositionTarget{
+      std::move(pending.lease), pending.view, pending.executionContext, pending.mode,
+      pending.referenceWhiteIsSdr, pending.alphaPremultiplied, pending.signalEnvelope,
+      pending.videoSourceIdentity, pending.workTicket, pending.producerCompletion,
+      pending.producerDependency, pending.guiContentIdentity, pending.fieldOutputOperation,
+      pending.videoPublicationKey, pending.qualifiedRpuRenderInputAttached});
+  m_pendingCompositionTarget.reset();
+  m_outputDescriptor.reset();
+  return ReconcileComposition();
 }
 
 VulkanRuntimeFrameCoordinatorStatus
@@ -2717,7 +2946,7 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingGuiOnlySdr(
 
   if (!m_pendingSdrSubmitted)
   {
-    const auto submitStatus = SubmitPendingGuiOnlySdr(diagnosticOpportunityIdentity);
+    const auto submitStatus = SubmitPendingSdr(diagnosticOpportunityIdentity);
     if (submitStatus != VulkanRuntimeFrameCoordinatorStatus::PENDING)
       return m_state = submitStatus;
     if (!m_pendingSdrSubmitted)
@@ -3375,8 +3604,13 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevo
   const bool failedCoordinator =
       m_state == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED ||
       m_state == VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+  const bool failedUnsubmittedSdr =
+      failedCoordinator && !m_pendingSdrSubmitted && IsExactPendingSdrVideo() &&
+      m_output->Executor().State() == VulkanSdrOutputExecutorStatus::COMPLETE &&
+      !m_output->Executor().HasPendingSourceRead() && !m_output->Executor().HasOutputLease() &&
+      !m_output->Executor().HasCompletedResult();
   const bool failedUnsubmittedVideoComposition =
-      failedCoordinator && !m_sdrOutputFlight && m_pendingCompositionTarget &&
+      failedUnsubmittedSdr || (failedCoordinator && !m_sdrOutputFlight && m_pendingCompositionTarget &&
       m_pendingCompositionTarget->IsValid() && IsVideoCompositionMode(m_input.compositionMode) &&
       m_input.videoFrame && m_input.videoFrame->workTicket && m_pqOutput && m_composition &&
       m_pendingCompositionTarget->videoSourceIdentity ==
@@ -3388,7 +3622,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevo
       m_pqOutput->Executor().State() != VulkanPqOutputExecutorStatus::CONTAINED &&
       !m_pqOutput->Executor().HasPendingSourceRead() &&
       !m_pqOutput->Executor().HasOutputLease() &&
-      !m_pqOutput->Executor().HasCompletedResult();
+      !m_pqOutput->Executor().HasCompletedResult());
   const auto compositionState = m_composition
                                     ? m_composition->Executor().State()
                                     : VulkanCompositionFrameStatus::INVALID_STATE;
@@ -3603,14 +3837,16 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
     uint64_t diagnosticOpportunityIdentity) noexcept
 {
   const auto* flight = m_sdrOutputFlight ? &*m_sdrOutputFlight : nullptr;
+  const bool pendingVideo = !flight && m_pendingSdrSubmitted && IsExactPendingSdrVideo();
   const auto& outputInput = flight ? flight->input : m_input;
   const auto outputSource = flight ? flight->videoSource
-                                   : (m_compositionTarget
-                                          ? m_compositionTarget->videoSourceIdentity
-                                          : std::optional<VideoPictureIdentity>{});
+                           : pendingVideo ? m_pendingCompositionTarget->videoSourceIdentity
+                           : m_compositionTarget ? m_compositionTarget->videoSourceIdentity
+                                                 : std::optional<VideoPictureIdentity>{};
   const uint64_t outputCompositionGeneration =
       flight ? flight->compositionTargetGeneration
-             : (m_compositionTarget ? m_compositionTarget->view.identity.targetGeneration : 0);
+      : pendingVideo ? m_pendingCompositionTarget->view.identity.targetGeneration
+      : m_compositionTarget ? m_compositionTarget->view.identity.targetGeneration : 0;
   const uint64_t outputTransactionIdentity =
       flight ? flight->diagnosticTransactionIdentity : m_diagnosticTransactionIdentity;
   const int outputCompositionDecision =
@@ -3646,7 +3882,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
         "output_reconcile", static_cast<int>(status), m_output,
         outputCompositionGeneration,
         publicationGeneration, (flight != nullptr || m_compositionTarget.has_value()), m_state);
-    if (!flight)
+    if (!flight && !pendingVideo)
       ResetTransient();
     return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   }
@@ -3681,7 +3917,30 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileOutp
     completed->workTicket = expectedWorkTicket;
     completed->fieldOutputOperation = expectedFieldOperation;
   }
-  const bool completedValid = completed && completed->IsValid() && compositionSourceMatches;
+  const bool exactPendingOutput = !pendingVideo ||
+      (completed && completed->source == m_pendingCompositionTarget->view.identity &&
+       completed->executionContext == m_pendingCompositionTarget->executionContext &&
+       completed->outputTransformGeneration == outputInput.outputTransformGeneration &&
+       completed->realizationGeneration == outputInput.realizationGeneration &&
+       !m_output->Executor().HasPendingSourceRead());
+  const bool completedValid = completed && completed->IsValid() && compositionSourceMatches &&
+                              exactPendingOutput;
+  if (pendingVideo)
+  {
+    // Neither the upstream command nor the dependent read may be inferred complete.
+    // ReconcilePendingVideoSdr has reconciled the producer, and the SDR executor
+    // has now reconciled and released its accepted consumer read.
+    if (!completedValid || m_composition->Executor().State() != VulkanCompositionFrameStatus::COMPLETE ||
+        m_pendingCompositionTarget->lease.ReleaseCompleted() !=
+            VulkanCompositionTargetPoolStatus::ACQUIRED)
+    {
+      if (completed && completed->lease.IsValid())
+        static_cast<void>(completed->lease.RetireComplete());
+      return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+    }
+    m_pendingCompositionTarget.reset();
+    m_pendingSdrSubmitted = false;
+  }
   const auto completedTargetGeneration = completed ? completed->view.handle.targetGeneration : 0;
   const auto compositionSourceTargetGeneration = completed ? completed->source.targetGeneration : 0;
   const bool publicationBefore = m_output->Publication().Current().has_value();

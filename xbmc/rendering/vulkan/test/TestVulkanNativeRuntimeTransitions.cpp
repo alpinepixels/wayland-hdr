@@ -6856,6 +6856,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             renderManager.FrameMove();
           }
 
+          // Native FrameMove no longer services the output shadow mailbox.
+          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+
           ASSERT_EQ(renderManager.GetVideoPresentationInfo().identity,
                     advancedPicture.identity)
               << "retained SDR successor requires ordinary CURRENT advancement"
@@ -7012,6 +7015,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
           VTEST::VulkanRuntimeBundleTestAccess::SetPresentationTargetIdentityForTest(
               *work, exactTarget);
+
+          ASSERT_EQ(renderManager.GetVideoPresentationWorkTicketState(firstTicket),
+                    VideoPresentationWorkTicketState::REVOKED)
+              << "ordinary presentation must remain revoked during retained preparation";
 
           // Invoke the same owner reconciliation used by PrepareRenderFrame
           // and BeginRender. No additional GUI draw or compositor callback.
@@ -12285,10 +12292,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   for (unsigned int pass = 0; pass < 96; ++pass)
                   {
                     CompleteTimeline(state);
-                    // FrameMove is the production RenderManager retirement owner. It delivers
-                    // the exact renderer retirement notification and releases the source record
-                    // only after the completed producer work is observable.
+                    // Service the independent native renderer retirement obligation
+                    // after the completed producer work is observable.
                     renderManager.FrameMove();
+                    renderManager.ProgressOwnerRendererRetirement();
                     if (pass == 0)
                     {
                       detachedLeasesAfterFirstFrameMove =
@@ -12534,6 +12541,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       static_cast<void>(descriptionHarness->executor->Drain());
                     }
                     CompleteTimeline(state);
+                    renderManager.ProgressOwnerRendererRetirement();
                     const auto stateBefore =
                         WaylandVulkanOutputRealizationTestAccess::RuntimeControllerState(system);
                     const bool transactionBefore =
@@ -13797,6 +13805,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               state.presentFenceStatus = VK_SUCCESS;
               descriptionHarness->executor->Drain();
               renderManager.FrameMove();
+              // Renderer retirement is serviced independently of rendering.
+              renderManager.ProgressOwnerRendererRetirement();
 
               // This is the normal application boundary preceding render.
               // No BeginRender, direct refresh or controller accessor.
@@ -14507,6 +14517,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               state.presentFenceStatus = VK_SUCCESS;
               renderManager.FrameMove();
               descriptionHarness->executor->Drain();
+              renderManager.ProgressOwnerRendererRetirement();
               const auto result =
                   WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
               ASSERT_EQ(result, VulkanRuntimeGenerationProgress::WAITING);
@@ -15327,6 +15338,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                                                   postPromotionPolicy);
         CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
             renderManager, postPromotionPicture, 59.94F);
+        renderManager.ProgressOwnerRendererRetirement();
+
         const auto postPromotionReservation =
             renderManager.ReservePresentation(postPromotionPicture.identity);
         ASSERT_TRUE(postPromotionReservation);
@@ -19884,6 +19897,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           CTestVulkanNativeTransportAccess::RetirementNotificationAcknowledgementSequence(
               renderManager);
       renderManager.FrameMove();
+      // Native retirement is an independent owner obligation.
+      renderManager.ProgressOwnerRendererRetirement();
       const auto after = CTestVulkanNativeTransportAccess::SlotSnapshots(renderManager);
       const uint64_t completionSequenceAfter =
           CTestVulkanNativeTransportAccess::RetirementCompletionSequence(renderManager);
@@ -26858,10 +26873,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           }
           if (qualifyClockedLatePqRevocation)
           {
+            renderManager.ProgressOwnerRendererRetirement();
             EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(issue.ticket),
                       VideoPresentationWorkTicketState::TERMINAL)
-                << "the clock-qualified FrameMove consumed A's exact renderer-retirement "
-                   "notification before returning";
+                << "native owner retirement consumed A's exact renderer-retirement "
+                   "notification";
             const auto aSlotSnapshots =
                 CTestVulkanNativeTransportAccess::SlotSnapshots(renderManager);
             const auto aSlot = std::find_if(

@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -90,6 +91,39 @@ namespace KODI::WINDOWING::WAYLAND
 {
 namespace
 {
+template<typename Release>
+void TraceReleaseDeadline(const Release& release, KODI::UTILS::FlightEvent event)
+{
+  if (KODI::UTILS::CAUSAL::Enabled() && release)
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RELEASE_DEADLINE, event, release->pq,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), KODI::UTILS::CAUSAL::Ns(release->deadline),
+         release->runtimeOwner.value, release->runtimeGeneration, release->presentationGeneration.value,
+         release->output.source.epoch, release->output.source.sequence,
+         release->output.source.timelineGeneration, release->output.target.poolGeneration,
+         release->output.target.slotGeneration, release->output.target.targetGeneration,
+         release->output.target.imageGeneration});
+}
+
+template<typename Release>
+void ClearReleaseDeadline(Release& release, KODI::UTILS::FlightEvent event)
+{
+  TraceReleaseDeadline(release, event);
+  release.reset();
+}
+
+template<typename Selection>
+void TraceSelectionDeadline(const Selection& selection, KODI::UTILS::FlightEvent event)
+{
+  if (!KODI::UTILS::CAUSAL::Enabled() || !selection)
+    return;
+  const auto& witness = selection->observation.witness;
+  KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SELECTION_DEADLINE, event, 0,
+      {KODI::UTILS::CurrentFlightApplicationIteration(), KODI::UTILS::CAUSAL::Ns(selection->observation.deadline),
+       selection->runtimeOwner.value, selection->runtimeGeneration, witness.observationGeneration,
+       witness.presentedSource.epoch, witness.presentedSource.sequence, witness.timelineGeneration,
+       witness.lifecycleGeneration, witness.playbackGeneration, uint64_t(witness.next.index), witness.next.generation});
+}
+
 uint16_t PreparationPredicateCode(const char* stage, const char* reason) noexcept
 {
   using P = KODI::UTILS::FlightPreparationPredicate;
@@ -343,9 +377,9 @@ bool CWinSystemWaylandVulkan::NativeDisplayMutationInProgress() const noexcept
 
 bool CWinSystemWaylandVulkan::MessagePump()
 {
-  // Finish dispatching compositor/runtime events before asking RenderManager to consume any
-  // activation-deferred mailbox head. In particular, do not drain from an invalidation or
-  // activation callback while its platform transaction is still on the stack.
+  // Drain only after platform callbacks have unwound; never from an invalidation or activation
+  // callback while its platform transaction is still on the stack. The pending bit makes idle
+  // MessagePump passes a single atomic check rather than a mailbox traversal.
   const bool result = CWinSystemWayland::MessagePump();
   if (!result)
   {
@@ -358,8 +392,7 @@ bool CWinSystemWaylandVulkan::MessagePump()
     PublishGamescopeHdrPolicyCandidate(std::nullopt);
   }
   if (m_renderManager && CheckRuntimeOwnerThread())
-    m_renderManager->ServiceOutputShadowMailbox();
-
+    static_cast<void>(m_renderManager->ServiceOutputShadowMailbox());
   // Observation only: do not change the selected output route or video eligibility.
   // No Vulkan surface query unless an event or an owned runtime/surface identity changed.
   if (result && CheckRuntimeOwnerThread())
@@ -1364,18 +1397,40 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationFeedback() noexcept
 
 void CWinSystemWaylandVulkan::ObserveOwnerWsiFenceReadiness() noexcept
 {
-  if (IsFrameOpen() || !CheckRuntimeOwnerThread())
+  if (IsFrameOpen() || !CheckRuntimeOwnerThread() || !m_runtimeController)
     return;
-  auto* const runtime = RuntimeBundle();
-  auto* const wayland = runtime && runtime->IsActive() ? runtime->WaylandTarget() : nullptr;
-  if (!wayland || !wayland->Target().IsReady())
-    return;
-  auto& target = wayland->Target();
-  target.Lifecycle()->ProgressAcceptedWsi(*target.Swapchain());
-  // Cancellation has its own admitted ownership. Do not call the general PQ
-  // reconciliation path here: it can issue a new native presentation.
-  if (auto* const pq = runtime->PqPresentationGraph())
-    pq->ProgressAcceptedAcquireCancellation();
+
+  // Execution selection and physical presentation ownership may differ during replacement.
+  // Resolve committed targets by their exact identity, and visit each live runtime once.
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  const auto resolve = [this](const auto& target) -> VulkanRuntimeBundle*
+  {
+    return target ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+                        target->generation, target->identity)
+                  : nullptr;
+  };
+  const std::array<VulkanRuntimeBundle*, 5> runtimes{
+      RuntimeBundle(), m_runtimeController->CurrentExecutionRuntime(),
+      m_runtimeController->StagedExecutionRuntime(), resolve(targets.active),
+      resolve(targets.retiring)};
+  for (auto it = runtimes.begin(); it != runtimes.end(); ++it)
+  {
+    auto* const runtime = *it;
+    if (!runtime || std::find(runtimes.begin(), it, runtime) != it)
+      continue;
+    auto* const wayland = runtime->WaylandTarget();
+    if (!wayland || !wayland->Target().IsReady())
+      continue;
+    auto& target = wayland->Target();
+    if (!target.Lifecycle() || !target.Swapchain())
+      continue;
+    if (target.Lifecycle()->HasOwnerWsiObservationWork())
+      target.Lifecycle()->ProgressAcceptedWsi(*target.Swapchain());
+    // Cancellation has its own admitted ownership. Do not call general PQ reconciliation:
+    // it can issue a new native presentation. No borrowed fence escapes the owner sequence.
+    if (auto* const pq = runtime->PqPresentationGraph())
+      pq->ProgressAcceptedAcquireCancellation();
+  }
 }
 
 bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
@@ -2830,15 +2885,16 @@ bool CWinSystemWaylandVulkan::BeginRender()
   // A refused begin is a pass of its own: PresentRender() does not run for it, so this report
   // is the pass's only statement of what it was left waiting for.
   m_ownerPresentationReadiness = {};
-  m_ownerPresentationRelease.reset();
-  m_ownerVideoSelectionDeadline.reset();
+  ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
+  ResetOwnerVideoSelectionDeadline();
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return false;
   PublishCurrentVideoFrame();
   ProgressPresentationTargetRetirement();
   CRenderSystemVulkan::SetGuiAdmissionDeferred(true);
-  if (m_runtimeController->BeginRender())
+  const auto progress = m_runtimeController->ProgressBeforeRender();
+  if (m_runtimeController->BeginRenderAfterProgress(progress))
   {
     AdmitStagedRuntimeOutputCandidate();
     beginRenderSpan.SetResult(1);
@@ -3070,18 +3126,169 @@ void CWinSystemWaylandVulkan::ReconcileCompletedCandidateOutput()
   }
 }
 
+bool CWinSystemWaylandVulkan::HasPendingOwnerRuntimeRequests(const char** blocker,
+                                                           bool includeVideoPublications) const
+{
+  const auto report = [blocker](const char* reason) {
+    if (blocker)
+      *blocker = reason;
+    return true;
+  };
+  if (m_outputEnvironmentRefreshRequested.load(std::memory_order_acquire))
+    return report("output_environment_refresh");
+  {
+    std::scoped_lock lock(m_runtimeOutputRequestMutex);
+    if (m_pendingRuntimeOutputRequest)
+      return report("runtime_output_request");
+  }
+  if (!includeVideoPublications)
+    return false;
+  {
+    std::scoped_lock lock(m_runtimeContentRequirementMutex);
+    if (m_pendingRuntimeContentRequirement)
+      return report("runtime_content_requirement");
+  }
+  {
+    std::scoped_lock lock(m_videoOutputPreparationMutex);
+    return m_pendingVideoOutputPreparation.has_value() && report("video_output_preparation");
+  }
+}
+
+std::optional<bool> CWinSystemWaylandVulkan::DispatchOwnerRuntimeLifecycle()
+{
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController || IsFrameOpen())
+    return std::nullopt;
+
+  // Only outstanding native lifecycle obligations enter this lane. A steady
+  // state video or GUI publication keeps its existing independent deadlines.
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  const auto geometry = GetPresentationGeometry();
+  const auto surface = GetPresentationSurfaceIdentity();
+  const auto admitted = m_runtimeController->AdmittedGeneration();
+  const bool drawableChanged = geometry && geometry->drawableGeneration &&
+      geometry->drawableGeneration->IsValid() && admitted != 0 &&
+      geometry->drawableGeneration->value != admitted;
+  const bool targetChanged = targets.active && geometry && geometry->drawableGeneration &&
+      surface && (targets.active->identity.surface != *surface ||
+                  targets.active->identity.drawable != *geometry->drawableGeneration);
+  const char* blocker = nullptr;
+  const auto blocked = [&blocker](const auto& value, const char* reason) {
+    const bool isBlocked = static_cast<bool>(value);
+    if (isBlocked)
+      blocker = reason;
+    return isBlocked;
+  };
+  const bool lifecycleRequired =
+      blocked(m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE,
+              "runtime_state") ||
+      blocked(drawableChanged, "drawable_changed") ||
+      blocked(targetChanged, "target_changed") ||
+      blocked(targets.preparing, "target_preparing") ||
+      blocked(targets.retiring, "target_retiring") ||
+      blocked(m_runtimeController->LatestRequestedGeneration() > admitted, "generation_requested") ||
+      blocked(m_runtimeController->ActivationPhase(), "activation_phase") ||
+      blocked(m_runtimeController->IsFirstPresentationPending(), "first_presentation") ||
+      blocked(m_runtimeController->StagedExecutionRuntime(), "staged_execution") ||
+      blocked(m_pendingArmedCandidateOwnerWake, "armed_candidate_wake") ||
+      blocked(m_pendingVideoGraphDetach, "video_graph_detach") ||
+      blocked(m_runtimeRecipeUpdatePending, "runtime_recipe_update") ||
+      blocked(HasPendingOutputTransition(), "output_transition") ||
+      blocked(m_runtimeController->HasRetainedPredecessorAwaitingRetirement(), "retained_predecessor") ||
+      blocked(m_runtimeController->NeedsTerminalVideoActivationProgress(), "terminal_video_activation");
+  if (!lifecycleRequired)
+  {
+    const bool pending = HasPendingOwnerRuntimeRequests(&blocker);
+    if (!pending && !HasFrameCallbackTraceRequest())
+      return std::nullopt;
+
+    // Ordinary producer publications and completed pacing hints are not physical
+    // runtime changes. Consume only the existing exact steady-state obligations;
+    // do not open a render scope or progress a replacement transaction here.
+    if (m_renderManager && CanUseSteadyStateGuiRuntime() &&
+        GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
+        !m_runtimeController->HasPendingPqVideoGuiGeometrySupersession() &&
+        !HasPendingOwnerRuntimeRequests(nullptr, false) && targets.active && surface &&
+        targets.active->AdmitsNewUse() && !HasOpenVulkanSdrReservation(*surface))
+    {
+      auto* const runtime = RuntimeBundle();
+      if (runtime && runtime->IsVideoFrameExpected() && runtime->HasPresentedVideoFrame())
+      {
+        // Keep the same ordering as ProgressRuntimeStateBeforeRender. The
+        // restricted consumers leave real policy/environment changes queued.
+        if (pending)
+        {
+          ConsumeRuntimeContentRequirement(true);
+          bool contentPending;
+          {
+            std::scoped_lock lock(m_runtimeContentRequirementMutex);
+            contentPending = m_pendingRuntimeContentRequirement.has_value();
+          }
+          if (!contentPending && !HasPendingOwnerRuntimeRequests(nullptr, false))
+            ConsumeVideoOutputPreparationRequest(true);
+        }
+        if (!HasPendingOwnerRuntimeRequests() &&
+            !m_callbackIndependentFirstPresentationPermit && m_frameCallbackPacingTargetIdentity &&
+            m_frameCallbackPacingTargetIdentity->generation == targets.active->generation &&
+            m_frameCallbackPacingTargetIdentity->identity == targets.active->identity &&
+            ReconcileCompletedOwnerFrameCallback())
+        {
+          m_frameCallbackPacingTargetIdentity.reset();
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "VULKAN-FRAME-DISPATCH OWNER_STEADY_RECONCILE iteration={} cause=callback",
+              KODI::UTILS::CurrentFlightApplicationIteration());
+          // A callback is an existing owner opportunity, not proof of GPU completion.
+          // Settle only the exact already-submitted SDR copy if its own timeline
+          // has completed; the GPU/WSI ownership split remains with the runtime.
+          if (runtime == RuntimeBundle() && CanUseSteadyStateGuiRuntime() &&
+              !runtime->PqOutputContract())
+          {
+            const auto copy = runtime->ObserveSubmittedNativePresentationCopyCompletion();
+            if (copy && runtime->ReconcileCompletedNativePresentationCopy(*copy))
+              KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                  "VULKAN-FRAME-DISPATCH OWNER_STEADY_RECONCILE iteration={} cause=callback_copy",
+                  KODI::UTILS::CurrentFlightApplicationIteration());
+          }
+        }
+      }
+    }
+    // A newer publication, refused exact claim or real transition retains its
+    // original collector. Reobserve rather than treating an attempted drain as proof.
+    if (!HasPendingOwnerRuntimeRequests(&blocker))
+      return std::nullopt;
+  }
+
+  // Run the exact existing lifecycle/permission transaction on the owner.
+  // A closed callback no longer requires entering CApplication::RenderFrame.
+  // An open gate is consumed immediately by compatibility rendering; no
+  // independent presenter may intervene between this result and that consumer.
+  const bool ready = ObserveNativeRenderOpportunity();
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+      "VULKAN-FRAME-DISPATCH OWNER_LIFECYCLE_CAUSE iteration={} blocker={} ready={}",
+      KODI::UTILS::CurrentFlightApplicationIteration(), blocker, ready);
+  return ready;
+}
+
 bool CWinSystemWaylandVulkan::PrepareRenderFrame()
 {
-  // A callback refusal does not enter BeginRender or PresentRender.
-  m_ownerPresentationRelease.reset();
-  m_ownerVideoSelectionDeadline.reset();
-  m_idlePresentReleaseMayDeferQueueReplenishment = false;
+  // Compatibility callers (including nested rendering) share the same gate.
+  return ObserveNativeRenderOpportunity();
+}
+
+bool CWinSystemWaylandVulkan::ObserveNativeRenderOpportunity()
+{
+  // A callback refusal is not a new render transaction. Keep accepted deadline
+  // identities until actual BeginRender, dispatch consumption or invalidation.
   uint64_t completedCallbackGeneration{};
   const bool ready = m_prepareFrameCallbackForTesting
                          ? m_prepareFrameCallbackForTesting(completedCallbackGeneration)
                          : QueryFrameCallbackForRender(completedCallbackGeneration);
   static_cast<void>(RecordRenderFrameCallbackPermission(ready, completedCallbackGeneration));
+  return ProgressNativeRenderLifecycle(ready, completedCallbackGeneration);
+}
 
+bool CWinSystemWaylandVulkan::ProgressNativeRenderLifecycle(bool ready,
+                                                          uint64_t completedCallbackGeneration)
+{
   // Output preparation is owner work, not compositor frame pacing.
   ReconcileCompletedCandidateOutput();
 
@@ -3177,8 +3384,7 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
     // a compositor frame callback or a new video picture.
     if (m_runtimeController->NeedsTerminalVideoActivationProgress())
     {
-      ProgressRuntimeStateBeforeRender();
-      static_cast<void>(m_runtimeController->Progress());
+      static_cast<void>(m_runtimeController->ProgressBeforeRender());
       return false;
     }
     const bool replacementPending =
@@ -3186,7 +3392,12 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
         m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::QUIESCING ||
         m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::REALIZING ||
         m_runtimeController->LatestRequestedGeneration() >
-            m_runtimeController->AdmittedGeneration() || m_pendingArmedCandidateOwnerWake;
+            m_runtimeController->AdmittedGeneration() || m_pendingArmedCandidateOwnerWake ||
+        targets.preparing || m_runtimeController->ActivationPhase() ||
+        m_runtimeController->IsFirstPresentationPending() ||
+        m_runtimeController->StagedExecutionRuntime() || m_pendingVideoGraphDetach ||
+        m_runtimeRecipeUpdatePending || HasPendingOutputTransition() ||
+        HasPendingOwnerRuntimeRequests();
     // The physical target can become terminal before its retained runtime
     // finishes resource retirement. Continue ordinary controller progression
     // while either exact retirement obligation remains.
@@ -3208,8 +3419,7 @@ bool CWinSystemWaylandVulkan::PrepareRenderFrame()
             authority ? authority->feedbackProvenanceIdentity : 0};
       };
       const auto pendingBeforeKey = firstPresentationKey(pendingBefore);
-      ProgressRuntimeStateBeforeRender();
-      const auto progress = m_runtimeController->Progress();
+      const auto progress = m_runtimeController->ProgressBeforeRender();
       if (m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::REALIZING)
         AdmitStagedRuntimeOutputCandidate();
       const auto staged = m_pendingArmedCandidateOwnerWake;
@@ -3409,10 +3619,30 @@ int64_t CWinSystemWaylandVulkan::SelectionLatchLeadNs(int64_t refreshNs) const n
                            : std::min(SELECTION_DEFAULT_LATCH_LEAD_NS, refreshNs * 3 / 4);
 }
 
+void CWinSystemWaylandVulkan::ResetOwnerVideoSelectionDeadline() noexcept
+{
+  if (m_ownerVideoSelectionDeadline && m_ownerVideoSelectionDeadline->manager &&
+      m_renderManager == m_ownerVideoSelectionDeadline->manager)
+    m_renderManager->CancelOwnerVideoSelectionWindow(
+        m_ownerVideoSelectionDeadline->observation.witness);
+  TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::REVOKE);
+  m_ownerVideoSelectionDeadline.reset();
+}
+
 bool CWinSystemWaylandVulkan::IsOwnerVideoSelectionRuntimeCurrent() const noexcept
 {
   const auto* runtime = RuntimeBundle();
   return m_ownerVideoSelectionDeadline && m_renderManager && runtime &&
+         m_runtimeController && m_runtimeController->IsActive() &&
+         !m_runtimeController->ActivationPhase() &&
+         !m_runtimeController->IsFirstPresentationPending() &&
+         !m_runtimeController->PendingFirstPresentationAuthority() &&
+         m_runtimeController->FirstPresentationPromotionConsumed() &&
+         !m_runtimeController->StagedExecutionRuntime() && !m_runtimeRecipeUpdatePending &&
+         !m_pqSurfaceActivation.HasTransition() &&
+         m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
+         m_runtimeController->LatestRequestedGeneration() <=
+             m_runtimeController->AdmittedGeneration() &&
          m_ownerVideoSelectionDeadline->manager == m_renderManager &&
          runtime->IsActive() &&
          runtime->OwnerInstanceIdentity() == m_ownerVideoSelectionDeadline->runtimeOwner &&
@@ -3476,16 +3706,511 @@ CWinSystemWaylandVulkan::GetOwnerVideoSelectionHold(const CRenderManager* manage
       held.output.source, sampled + std::chrono::nanoseconds(held.targetVblankNs - nowNs)};
 }
 
+bool CWinSystemWaylandVulkan::IsOwnerPendingSdrReleaseCurrent() const noexcept
+{
+  const auto* runtime = RuntimeBundle();
+  if (!m_ownerPendingSdrRelease || !runtime || !m_renderManager || !m_latchWindowTarget ||
+      m_latchWindowTarget->submitted || !m_runtimeController ||
+      m_runtimeController->CurrentExecutionRuntime() != runtime ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      m_runtimeController->LatestRequestedGeneration() != m_runtimeController->AdmittedGeneration() ||
+      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending || m_pendingArmedCandidateOwnerWake ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_runtimeController->ActivationPhase() || m_runtimeController->IsFirstPresentationPending() ||
+      m_runtimeController->PendingFirstPresentationAuthority() ||
+      !m_runtimeController->FirstPresentationPromotionConsumed() ||
+      m_runtimeController->StagedExecutionRuntime() || m_pqSurfaceActivation.HasTransition() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession() ||
+      IsVideoOutputPresentationBlocked() || HasFrameCallbackTraceRequest() ||
+      HasPendingOutputTransition() || HasPendingOwnerRuntimeRequests())
+    return false;
+  const auto& held = *m_ownerPendingSdrRelease;
+  if (held.manager != m_renderManager || held.ticket.source != m_latchWindowTarget->source ||
+      held.targetVblankNs != m_latchWindowTarget->targetVblankNs)
+    return false;
+  const auto target = GetPresentationTargetAuthority().Snapshot();
+  const auto surface = GetPresentationSurfaceIdentity();
+  const auto geometry = GetPresentationGeometry();
+  if (!target.active || !target.active->AdmitsNewUse() || target.preparing || target.retiring ||
+      target.active->generation.value != held.ticket.presentationTargetGeneration ||
+      target.active->identity != held.ticket.presentationTargetIdentity || !surface ||
+      *surface != target.active->identity.surface || HasOpenVulkanSdrReservation(*surface) ||
+      !geometry || !geometry->drawableGeneration ||
+      *geometry->drawableGeneration != target.active->identity.drawable ||
+      !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady())
+    return false;
+  const auto current = m_renderManager->GetVideoPresentationInfo();
+  return current.IsCurrent() && current.identity == held.ticket.source &&
+         current.workTicket == std::optional{held.ticket} &&
+         m_renderManager->ValidateVideoPresentationWorkTicket(held.ticket) &&
+         runtime->ObserveOwnerPendingSdrOutput(held.ticket) == std::optional{held.completion};
+}
+
+bool CWinSystemWaylandVulkan::AdmitOwnerPendingSdrRelease()
+{
+  if (IsOwnerPendingSdrReleaseCurrent())
+    return true;
+  m_ownerPendingSdrRelease.reset();
+  auto* runtime = RuntimeBundle();
+  if (!runtime || !m_renderManager || !m_latchWindowTarget || m_latchWindowTarget->submitted ||
+      m_latchWindowTarget->preparationSampled || m_latchWindowTarget->preparationObservationDeferred ||
+      IsOwnerPresentationReleaseCurrent() ||
+      m_selectionPreparationNs.load(std::memory_order_acquire) <= 0)
+    return false;
+  const auto current = m_renderManager->GetVideoPresentationInfo();
+  if (!current.IsCurrent() || !current.workTicket || current.identity != m_latchWindowTarget->source ||
+      !m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket))
+    return false;
+  // Keep ordinary completion observations periodically so release-time observation
+  // cannot replace the scheduler's preparation-latency estimator. The existing
+  // fast-rise/slow-decay estimator remains unchanged for those samples.
+  if (current.identity.sequence % 32 == 0)
+    return false;
+  const auto completion = runtime->ObserveOwnerPendingSdrOutput(*current.workTicket);
+  if (!completion || !ShouldHoldVideoOutputForLatchWindow(current.identity, false))
+    return false;
+  m_ownerPendingSdrRelease = OwnerPendingSdrRelease{m_renderManager, *current.workTicket,
+      *completion, m_latchWindowTarget->targetVblankNs, m_latchWindowReleaseDeadline};
+  if (IsOwnerPendingSdrReleaseCurrent())
+    return true;
+  m_ownerPendingSdrRelease.reset();
+  return false;
+}
+
 OwnerPresentationDeadlines CWinSystemWaylandVulkan::GetOwnerPresentationDeadlines() const noexcept
 {
   OwnerPresentationDeadlines deadlines;
   if (IsOwnerPresentationReleaseCurrent())
     deadlines.presentationRelease = m_ownerPresentationRelease->deadline;
+  else if (IsOwnerPendingSdrReleaseCurrent())
+    deadlines.presentationRelease = m_ownerPendingSdrRelease->deadline;
   // Keep presentation release independent of an invalidated media frontier.
   if (IsOwnerVideoSelectionRuntimeCurrent())
     deadlines.videoSelection = m_renderManager->GetCurrentEarlyVideoSelectionDeadline(
         m_ownerVideoSelectionDeadline->observation);
   return deadlines;
+}
+
+bool CWinSystemWaylandVulkan::IsOrdinaryGuiPresentationSettled(VulkanRuntimeBundle& runtime)
+{
+  // Share the exact publication and resource certificate with compatibility presentation.
+  if (!runtime.IsCurrentOrdinaryGuiDemandSettled() || !runtime.WaylandTarget() ||
+      !runtime.WaylandTarget()->Target().IsReady())
+    return false;
+
+  const auto* coordinator = runtime.FrameCoordinator();
+  auto* gui = runtime.GuiGraph();
+  auto* presenter = runtime.PresentationGraph();
+  const auto* lifecycle = runtime.WaylandTarget()->Target().Lifecycle();
+  if (!coordinator || !gui || !presenter || !lifecycle ||
+      coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      coordinator->LastAcceptedCompositionMode() != VulkanCompositionMode::GUI_ONLY ||
+      coordinator->HasQueuedVideoGuiTransaction() || coordinator->HasPendingSdrOutputFlight() ||
+      coordinator->HasPendingVideoGraphAttachment() ||
+      coordinator->RetainedGuiOnlySdrHandleForDiagnostics() ||
+      gui->Frame().State() != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE ||
+      !gui->Frame().MaterializationComplete() ||
+      !gui->Targets().HasQualifiedGuiOnlyContent() || presenter->Coordinator().IsPending() ||
+      !runtime.IsSharedFoundationQuiescent())
+    return false;
+
+  const auto ownership = runtime.ObserveOutstandingOwnership();
+  // Retained GUI content and exact already-enqueued WSI release ownership are not new
+  // presentation demand. Do not suppress any unissued or uncertain native operation.
+  return !ownership.composition && !ownership.output && !ownership.video &&
+         (!ownership.presentation || lifecycle->HasOnlyKnownQueuedPresentReleases());
+}
+
+bool CWinSystemWaylandVulkan::ObserveOwnerSettledGui()
+{
+  // No ordinary traversal is needed only if there is no unserviced transition,
+  // native callback, feedback or video attachment requiring its compatibility path.
+  if (IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || m_renderManager ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
+      m_pendingArmedCandidateOwnerWake || HasPendingOutputTransition() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession() ||
+      HasFrameCallbackTraceRequest() || OutstandingNativePresentationFeedbackCount() != 0)
+    return false;
+
+  auto* const runtime = RuntimeBundle();
+  const auto surface = GetPresentationSurfaceIdentity();
+  return runtime && surface && !HasOpenVulkanSdrReservation(*surface) &&
+         !runtime->IsVideoOnlyDiagnosticActive() &&
+         runtime->OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+         IsOrdinaryGuiPresentationSettled(*runtime);
+}
+
+OwnerGuiPresentationResult CWinSystemWaylandVulkan::ProgressOwnerGuiPresentation()
+{
+  // This is ordinary GUI-only presentation, not a new GUI producer or first
+  // presentation lane. Keep activation, replacement and accepted WSI retries
+  // with their existing authorities until those obligations are independent.
+  const auto readyRuntime = [this]() -> VulkanRuntimeBundle*
+  {
+    if (IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || m_renderManager ||
+        GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+        m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
+        m_pendingArmedCandidateOwnerWake || HasPendingOutputTransition() ||
+        m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+        m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+        m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
+      return nullptr;
+
+    auto* const runtime = RuntimeBundle();
+    const auto surface = GetPresentationSurfaceIdentity();
+    if (!runtime || !surface || HasOpenVulkanSdrReservation(*surface) ||
+        runtime->IsVideoFrameExpected() || runtime->IsVideoOnlyDiagnosticActive() ||
+        !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady() ||
+        !runtime->FrameCoordinator() || !runtime->GuiGraph() || !runtime->Foundation() ||
+        runtime->FrameCoordinator()->LastAcceptedCompositionMode() !=
+            VulkanCompositionMode::GUI_ONLY ||
+        runtime->FrameCoordinator()->HasPendingVideoGraphAttachment())
+      return nullptr;
+    const auto content = runtime->GuiGraph()->Frame().ObserveCurrentContent();
+    if (!content || !runtime->GuiGraph()->Frame().MaterializationComplete())
+      return nullptr;
+
+    // Admit only the latest completed publication, not a producer attempt.
+    // The native presenter still validates the lease, demand, output contract,
+    // feedback identity and native acquisition before submitting anything.
+    const auto exactGuiOutput = [&](const auto* output)
+    {
+      return output && output->IsValid() && !output->videoSourceIdentity &&
+             !output->workTicket && output->guiContentIdentity == content &&
+             output->executionContext == runtime->Foundation()->Device().ExecutionContext() &&
+             output->outputTransformGeneration == runtime->OutputTransformGeneration();
+    };
+    if (runtime->PqOutputContract())
+    {
+      auto* const graph = runtime->PqPresentationGraph();
+      const auto* const output = graph ? graph->ReadyOutput() : nullptr;
+      if (!graph || graph->IsPending() || graph->HasPendingAcquire() || graph->ActivePermit() ||
+          !exactGuiOutput(output) || output->candidate != runtime->OwnerInstanceIdentity() ||
+          output->runtimeGeneration != runtime->Generation())
+        return nullptr;
+    }
+    else
+    {
+      if (runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+          runtime->IsCurrentOrdinaryGuiDemandSettled() || !runtime->OutputGraph() ||
+          !runtime->PresentationGraph() || runtime->PresentationGraph()->Coordinator().IsPending())
+        return nullptr;
+      const auto& output = runtime->OutputGraph()->Publication().Current();
+      if (!exactGuiOutput(output ? &*output : nullptr) ||
+          output->realizationGeneration != runtime->RealizationGeneration())
+        return nullptr;
+    }
+    return runtime;
+  };
+
+  auto* const runtime = readyRuntime();
+  if (!runtime)
+    return OwnerGuiPresentationResult::NOT_APPLICABLE;
+
+  // Use the same lifecycle/permission transaction as compatibility rendering.
+  // Preserve candidate and target reconciliation even when the callback is closed.
+  if (!ObserveNativeRenderOpportunity())
+    return OwnerGuiPresentationResult::CALLBACK_REFUSED;
+  if (readyRuntime() != runtime)
+    return OwnerGuiPresentationResult::RENDER_ADMITTED;
+
+  // Flip consumes the granted permission and retains graphics-context closeout.
+  // No BeginRender, GUI recording, RenderEx or second gate query is needed.
+  GetGfxContext().Flip(false, false);
+  return OwnerGuiPresentationResult::PRESENTED;
+}
+
+bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
+    VulkanRuntimeBundle& runtime,
+    const KODI::VIDEO::EarlyVideoSelectionWindow& timing,
+    KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
+    KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure)
+{
+  using SelectionQualification = KODI::UTILS::FlightVideoSelectionWaitQualification;
+  selectionQualification = SelectionQualification::CLOCK_UNQUALIFIED;
+  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
+  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
+  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto monotonicBeforeSample = std::chrono::steady_clock::now();
+  timespec now{};
+  if (!m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) || refreshNs <= 0 ||
+      clock_gettime(clockId, &now) != 0)
+    return false;
+  const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+  selectionQualification = SelectionQualification::DEADLINE_UNQUALIFIED;
+  const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
+      {presentedNs, refreshNs}, nowNs,
+      m_selectedTargetVblankNs.load(std::memory_order_relaxed),
+      SelectionLatchLeadNs(refreshNs), SelectionSubmitMarginNs(refreshNs),
+      SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing.distanceToNearDueUs, timing.displayPeriodUs,
+      &selectionDeadlineFailure);
+  if (!delay)
+    return false;
+  // The exact queue frontier may have changed while the runtime and timing
+  // predicates were evaluated. Do not publish a deadline for that old witness.
+  if (!m_renderManager->IsEarlyVideoSelectionWindowCurrent(timing))
+  {
+    selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
+    return false;
+  }
+  if (!m_renderManager->CommitOwnerVideoSelectionWindow(timing))
+  {
+    selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
+    return false;
+  }
+  TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::SUPERSEDE);
+  m_ownerVideoSelectionDeadline = OwnerVideoSelectionDeadline{
+      m_renderManager, runtime.OwnerInstanceIdentity(), runtime.Generation(),
+      {timing, monotonicBeforeSample + std::chrono::nanoseconds(*delay)}};
+  TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::ADMIT);
+  selectionQualification = SelectionQualification::QUALIFIED;
+  return true;
+}
+
+OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait()
+{
+  const char* blocker = nullptr;
+  const auto blocked = [&blocker](const auto& value, const char* reason) {
+    const bool isBlocked = static_cast<bool>(value);
+    if (isBlocked)
+      blocker = reason;
+    return isBlocked;
+  };
+  const auto compatibility = [&blocker](OwnerCompatibilityWork work) {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_VIDEO_WAIT_CAUSE iteration={} work={} blocker={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<int>(work),
+        blocker ? blocker : "unclassified");
+    return OwnerVideoWaitObservation{{}, false, OwnerVideoRetry::NONE, work};
+  };
+  // A deadline alone is not sufficient: PrepareRenderFrame and BeginRender
+  // still service lifecycle work. Never bypass those paths during recovery.
+  if (blocked(IsFrameOpen(), "frame_open") ||
+      !CanUseSteadyStateGuiRuntime(&blocker) ||
+      blocked(!m_renderManager, "no_render_manager") ||
+      blocked(GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL, "diagnostic_mode") ||
+      blocked(m_pendingVideoGraphDetach, "video_graph_detach") ||
+      blocked(m_runtimeRecipeUpdatePending, "runtime_recipe_update") ||
+      blocked(m_pendingArmedCandidateOwnerWake, "armed_candidate_wake") ||
+      blocked(HasPendingOutputTransition(), "output_transition") ||
+      blocked(m_runtimeController->NeedsTerminalVideoActivationProgress(), "terminal_video_activation") ||
+      blocked(m_runtimeController->HasRetainedPredecessorAwaitingRetirement(), "retained_predecessor") ||
+      blocked(m_runtimeController->HasPendingPqVideoGuiGeometrySupersession(), "pq_geometry_supersession") ||
+      HasPendingOwnerRuntimeRequests(&blocker) ||
+      blocked(HasFrameCallbackTraceRequest(), "callback_object_present"))
+    return compatibility(OwnerCompatibilityWork::RUNTIME_LIFECYCLE);
+
+  auto* const runtime = RuntimeBundle();
+  const auto surface = GetPresentationSurfaceIdentity();
+  if (blocked(!runtime, "no_runtime") ||
+      blocked(!surface, "no_surface") ||
+      blocked(HasOpenVulkanSdrReservation(*surface), "sdr_reservation") ||
+      blocked(!runtime->IsVideoFrameExpected(), "video_not_expected") ||
+      blocked(runtime->IsVideoOnlyDiagnosticActive(), "video_diagnostic") ||
+      blocked(!runtime->WaylandTarget(), "no_wayland_target") ||
+      blocked(!runtime->WaylandTarget()->Target().IsReady(), "target_not_ready"))
+    return compatibility(OwnerCompatibilityWork::TARGET_OR_MODE);
+  const bool hasVideoFrame = runtime->HasPresentedVideoFrame();
+  // The accepted chained output has a separate, exact future scheduling witness.
+  // Do not route it through the completed-publication readiness checks below.
+  if (hasVideoFrame && AdmitOwnerPendingSdrRelease())
+  {
+    const auto deadlines = GetOwnerPresentationDeadlines();
+    if (deadlines.presentationRelease)
+      return {deadlines, false, *deadlines.presentationRelease <= std::chrono::steady_clock::now()
+                                    ? OwnerVideoRetry::RELEASE : OwnerVideoRetry::NONE};
+  }
+  const auto* const coordinator = runtime->FrameCoordinator();
+  auto* const gui = runtime->GuiGraph();
+  const auto* const lifecycle = runtime->WaylandTarget()->Target().Lifecycle();
+  if (blocked(!coordinator, "no_coordinator") ||
+      blocked(!gui, "no_gui") ||
+      blocked(!lifecycle, "no_target_lifecycle") ||
+      blocked(coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE, "coordinator_incomplete") ||
+      blocked(coordinator->HasQueuedVideoGuiTransaction(), "queued_composition") ||
+      blocked(coordinator->HasPendingSdrOutputFlight(), "sdr_output_flight") ||
+      blocked(coordinator->HasPendingVideoGraphAttachment(), "video_graph_attachment") ||
+      blocked(!runtime->CompositionGraph(), "no_composition_graph") ||
+      blocked(runtime->CompositionGraph()->Executor().HasPendingCompletionToken(), "composition_completion"))
+    return compatibility(OwnerCompatibilityWork::FRAME_GRAPH);
+
+  const auto deadlines = GetOwnerPresentationDeadlines();
+  const auto now = std::chrono::steady_clock::now();
+  // Held releases take priority. Keep their immutable publication and original
+  // deadline; do not enter PrepareRenderFrame just to discard and recreate it.
+  if (deadlines.presentationRelease)
+  {
+    if (blocked(!hasVideoFrame, "release_no_video") ||
+        blocked(!IsOwnerPresentationReleaseCurrent(), "release_not_current"))
+      return compatibility(OwnerCompatibilityWork::OUTPUT_TRANSACTION);
+    const auto& held = *m_ownerPresentationRelease;
+    if (held.pq)
+    {
+      const auto* const graph = runtime->PqPresentationGraph();
+      const auto* const output = graph ? graph->ReadyOutput() : nullptr;
+      const auto identity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
+      if (blocked(!graph, "release_no_pq_graph") ||
+          blocked(graph->IsPending(), "release_pq_pending") ||
+          blocked(graph->HasPendingAcquire(), "release_pq_acquire") ||
+          blocked(graph->ActivePermit(), "release_pq_permit") ||
+          blocked(!output, "release_no_output") ||
+          blocked(!output->workTicket, "release_no_ticket") ||
+          blocked(!identity, "release_no_identity") ||
+          blocked(!m_renderManager->ValidateVideoPresentationWorkTicket(*output->workTicket), "release_ticket_invalid") ||
+          blocked(m_renderManager->GetVideoPresentationOutputDisposition(*output->workTicket, *identity)
+                  .state != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE, "release_output_ineligible"))
+        return compatibility(OwnerCompatibilityWork::OUTPUT_TRANSACTION);
+    }
+    else
+    {
+      const auto current = m_renderManager->GetVideoPresentationInfo();
+      if (blocked(!CanDeferVideoQueueReplenishmentForRelease(), "release_replenishment") ||
+          blocked(!current.IsCurrent(), "release_current_frame_invalid") ||
+          blocked(current.identity != held.output.source, "release_source_mismatch") ||
+          blocked(!current.workTicket, "release_current_ticket_missing") ||
+          blocked(!m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket), "release_current_ticket_invalid") ||
+          blocked(runtime->ObserveOwnerSdrVideoOutput(*current.workTicket) != std::optional{held.output}, "release_sdr_output_mismatch"))
+        return compatibility(OwnerCompatibilityWork::OUTPUT_TRANSACTION);
+    }
+    return {deadlines, false, *deadlines.presentationRelease <= now
+                                  ? OwnerVideoRetry::RELEASE : OwnerVideoRetry::NONE};
+  }
+
+  // Early selection is not runtime retirement. A readable publication may
+  // have normal concurrent consumers; it need not own the sole GUI lease.
+  // Keep producer/output quiescence for this lane, unlike a held exact output.
+  if (blocked(!runtime->IsSharedFoundationQuiescent(), "foundation_busy") ||
+      blocked(gui->Frame().State() != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE, "gui_frame_busy") ||
+      blocked(!gui->Targets().CurrentContentIdentity(), "gui_content_missing") ||
+      blocked((m_latchWindowTarget && !m_latchWindowTarget->submitted), "latch_unsubmitted") ||
+      blocked(!runtime->VideoGraph(), "no_video_graph"))
+    return compatibility(OwnerCompatibilityWork::FRAME_GRAPH);
+  const bool pq = runtime->PqOutputContract().has_value();
+  if (pq)
+  {
+    const auto* graph = runtime->PqPresentationGraph();
+    const auto* output = runtime->PqOutputGraph();
+    // Unlike SDR, PQ can own an accepted acquire, permit or executor independently
+    // of the rolling output mailbox. Do not mistake an empty mailbox for idleness.
+    if (blocked(!graph, "no_pq_presentation_graph") ||
+        blocked(!output, "no_pq_output_graph") ||
+        blocked(output->HasOutstandingOwnership(), "pq_output_owned") ||
+        blocked(graph->HasOutstandingOwnership(), "pq_presentation_owned") ||
+        blocked(graph->IsPending(), "pq_pending") ||
+        blocked(graph->HasPendingAcquire(), "pq_acquire") ||
+        blocked(graph->ActivePermit(), "pq_permit") ||
+        blocked(graph->ReadyOutput(), "pq_ready_output") ||
+        blocked(graph->IsWaitingForPresentRelease(), "pq_release_wait"))
+      return compatibility(OwnerCompatibilityWork::OUTPUT_TRANSACTION);
+  }
+  else if (blocked(!runtime->OutputGraph(), "no_sdr_output_graph") ||
+  blocked(runtime->OutputGraph()->Publication().Current(), "sdr_output_published") ||
+           blocked(!runtime->PresentationGraph(), "no_sdr_presentation_graph") ||
+           blocked(runtime->PresentationGraph()->Coordinator().IsPending(), "sdr_presentation_pending"))
+    return compatibility(OwnerCompatibilityWork::OUTPUT_TRANSACTION);
+  const auto ownership = runtime->ObserveOutstandingOwnership();
+  if (blocked(ownership.composition, "composition_owned") ||
+      blocked(ownership.output, "output_owned") ||
+      blocked(ownership.video, "video_owned") ||
+      blocked((ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()), "presentation_owned"))
+    return compatibility(OwnerCompatibilityWork::FRAME_GRAPH);
+  const auto producer = runtime->VideoGraph()->ObserveProducerState();
+  if (blocked(producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED, "producer_claim") ||
+      blocked(!producer.facts, "producer_facts_missing") ||
+      blocked(producer.facts->pendingWorkTicket, "producer_pending_ticket"))
+    return compatibility(OwnerCompatibilityWork::VIDEO_PRODUCER);
+
+  const auto ticket = runtime->PresentedVideoWorkTicket();
+  const bool currentComposition = ticket && runtime->HasCurrentOwnerVideoComposition();
+  using SubmittedStep = CRenderManager::OwnerSubmittedVideoStep;
+  const auto& prepared = producer.facts->preparedCandidateTicket;
+  const auto submittedStep = currentComposition
+      ? m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, pq ? std::nullopt : prepared)
+      : SubmittedStep::UNQUALIFIED;
+  // A completed SDR producer candidate for a live queued successor is retained
+  // input to selection, not work for the compatibility collector. Actual read,
+  // submission and preparation ownership below still require their own service.
+  if (blocked(prepared && (pq || submittedStep != SubmittedStep::SELECTION_READY),
+              "producer_candidate_ticket") ||
+      blocked(producer.facts->preparedRead, "producer_prepared_read") ||
+      blocked(producer.facts->producerTransactionActive, "producer_active") ||
+      blocked(producer.facts->pendingSubmission, "producer_pending_submission") ||
+      blocked(producer.facts->pendingBobOperation, "producer_bob") ||
+      blocked(producer.facts->outstandingReadOwnership, "producer_read_owned") ||
+      blocked(producer.facts->outstandingPreparationResource, "producer_preparation_owned"))
+    return compatibility(OwnerCompatibilityWork::VIDEO_PRODUCER);
+  // Before the first video publication, the existing empty-scheduler contract
+  // also proves producer idleness. Qualify it before BeginRender/PresentRender,
+  // rather than drawing merely to rediscover the absence of a video source.
+  // Keep this lane restricted to ordinary SDR with no outstanding ownership,
+  // no feedback, and an already materialized GUI publication.
+  if (!hasVideoFrame)
+  {
+    if (!pq && !deadlines.videoSelection && ownership.Empty() &&
+        OutstandingNativePresentationFeedbackCount() == 0 &&
+        runtime->OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+        gui->Frame().MaterializationComplete() &&
+        !runtime->OutputGraph()->Executor().HasOutputLease() &&
+        m_renderManager->CanWaitForVideoProducer())
+      return {{}, true};
+    blocker = "first_video_publication";
+    return compatibility(OwnerCompatibilityWork::FIRST_VIDEO_PUBLICATION);
+  }
+
+  // A completed composition is not necessarily a submitted frame. The scheduler
+  // separately proves exact native submission and an empty queue. No compatibility
+  // draw is needed merely to rediscover a producer-idle current frame.
+  if (!deadlines.videoSelection && submittedStep == SubmittedStep::PRODUCER_IDLE)
+    return {{}, true};
+
+  // A submitted single-step frame with a settled composition and a queued
+  // successor has no render-step obligation. Fresh selection is independently
+  // serviced at the media boundary. If a timing witness cannot yet be committed,
+  // retry that scheduler obligation, not BeginRender/PresentRender.
+  const bool independentSelection = submittedStep == SubmittedStep::SELECTION_READY;
+  const auto selectionUnavailable = [&](const char* reason) {
+    blocker = reason;
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_SELECTION_CAUSE iteration={} blocker={} step={} composition={} independent={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(), reason,
+        static_cast<int>(submittedStep), currentComposition, independentSelection);
+    return independentSelection
+               ? OwnerVideoWaitObservation{deadlines, false, OwnerVideoRetry::SELECTION}
+               : compatibility(OwnerCompatibilityWork::VIDEO_SCHEDULER);
+  };
+  // Preserve the phase/feedback guards for timed selection. A missing witness
+  // does not authorize a new deadline, a draw, or an unbounded wait.
+  if (OutstandingNativePresentationFeedbackCount() != 0)
+    return selectionUnavailable("presentation_feedback_pending");
+  if (pq && !independentSelection)
+    return selectionUnavailable("pq_selection_not_independent");
+  if (deadlines.videoSelection)
+    return *deadlines.videoSelection > now ? OwnerVideoWaitObservation{deadlines, false}
+                                          : selectionUnavailable("selection_deadline_due");
+  const auto source = runtime->PresentedVideoSourceIdentity();
+  const auto timing = source ? m_renderManager->ObserveEarlyVideoSelectionWindow(*source)
+                             : std::nullopt;
+  if (!timing)
+    return selectionUnavailable("selection_witness_missing");
+  auto qualification = KODI::UTILS::FlightVideoSelectionWaitQualification::NOT_ELIGIBLE_PASS;
+  auto failure = KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::NONE;
+  if (!CommitOwnerEarlyVideoSelection(*runtime, *timing, qualification, failure))
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_SELECTION_TIMING_CAUSE iteration={} qualification={} failure={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<int>(qualification),
+        static_cast<int>(failure));
+    return selectionUnavailable("selection_commit_failed");
+  }
+  const auto committed = GetOwnerPresentationDeadlines();
+  if (!committed.videoSelection)
+    return selectionUnavailable("selection_deadline_missing");
+  return {committed, false};
 }
 
 bool CWinSystemWaylandVulkan::ProgressOwnerVideoSelection()
@@ -3497,9 +4222,13 @@ bool CWinSystemWaylandVulkan::ProgressOwnerVideoSelection()
 
   // The runtime deadline is consumed once. The registered player independently
   // revalidates its media frontier under the selection transaction's locks.
+  TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::SELECT);
   const auto due = *m_ownerVideoSelectionDeadline;
   m_ownerVideoSelectionDeadline.reset();
-  return ProgressRegisteredVideoSelection(due.manager, due.observation);
+  const bool progressed = ProgressRegisteredVideoSelection(due.manager, due.observation);
+  if (!progressed && m_renderManager == due.manager)
+    m_renderManager->CancelOwnerVideoSelectionWindow(due.observation.witness);
+  return progressed;
 }
 
 std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() const noexcept
@@ -3558,7 +4287,7 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
 }
 
 bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
-    const VideoPictureIdentity& source) noexcept
+    const VideoPictureIdentity& source, bool samplePreparation) noexcept
 {
   // Selection chose this frame for a target vblank. Without a commit-time request the compositor
   // shows a submission on the first vblank whose latch it precedes, and its latch moves by a
@@ -3581,7 +4310,8 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
     return false;
   const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
   // The first time this target's output is presentable measures how long preparation took.
-  if (!m_latchWindowTarget->preparationSampled && m_latchWindowTarget->selectedNs > 0)
+  if (samplePreparation && !m_latchWindowTarget->preparationSampled &&
+      !m_latchWindowTarget->preparationObservationDeferred && m_latchWindowTarget->selectedNs > 0)
   {
     m_latchWindowTarget->preparationSampled = true;
     const int64_t sampleNs = nowNs - m_latchWindowTarget->selectedNs;
@@ -3656,6 +4386,18 @@ CWinSystemWaylandVulkan::PendingOwnerExecutionCompletion(const VulkanRuntimeBund
 
 namespace
 {
+void RecordGpuDependency(const VulkanCompletionToken& token, uint64_t registration,
+                         KODI::UTILS::FlightEvent event, uint16_t consumer,
+                         uint64_t callbackIdentity = 0)
+{
+  if (KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GPU_OBSERVER, event, consumer,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), registration,
+         token.executionContext.physicalDevice.value, token.executionContext.contextGeneration,
+         token.queue.family, token.queue.index, std::bit_cast<uint64_t>(token.semaphore),
+         token.timelineValue, token.presentationGeneration, callbackIdentity});
+}
+
 VulkanCompletionObserver* RegisterOwnerExecutionCompletion(
     VulkanRuntimeFoundation& foundation,
     const VulkanGpuCompletionDependency& dependency,
@@ -3665,11 +4407,16 @@ VulkanCompletionObserver* RegisterOwnerExecutionCompletion(
     return nullptr;
   try
   {
+    const auto trace = KODI::UTILS::CAUSAL::Enabled() ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+    RecordGpuDependency(dependency.Token(), trace, KODI::UTILS::FlightEvent::STATE, 0);
     return foundation.ObserveAcceptedCompletion(
-        dependency, [weak = std::weak_ptr<CAppInboundProtocol>{port}](const auto& token)
+        dependency, [weak = std::weak_ptr<CAppInboundProtocol>{port}, trace](const auto& token)
         {
           if (const auto target = weak.lock())
-            target->NotifyWorkAvailable(ApplicationWakeReason::GPU_COMPLETION, token.timelineValue);
+          {
+            RecordGpuDependency(token, trace, KODI::UTILS::FlightEvent::COMPLETE, 0);
+            target->NotifyWorkAvailable(ApplicationWakeReason::GPU_COMPLETION, token.timelineValue, trace);
+          }
         });
   }
   catch (...)
@@ -3679,7 +4426,102 @@ VulkanCompletionObserver* RegisterOwnerExecutionCompletion(
 }
 } // namespace
 
-void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion() noexcept
+uint64_t CWinSystemWaylandVulkan::ObserveOwnerVideoCallbackWait()
+{
+  // A live callback for the committed target may pace native issue. It must not
+  // suppress lifecycle work, first presentation, or diagnostic admission.
+  if (IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || !m_renderManager ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
+      m_pendingArmedCandidateOwnerWake || HasPendingOutputTransition() ||
+      HasPendingOwnerRuntimeRequests() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession() ||
+      !m_frameCallbackPacingTargetIdentity || !IsFrameCallbackWakeImminent())
+    return 0;
+
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  const auto surface = GetPresentationSurfaceIdentity();
+  auto* const runtime = RuntimeBundle();
+  if (!targets.active || targets.active->identity != m_frameCallbackPacingTargetIdentity->identity ||
+      targets.active->generation != m_frameCallbackPacingTargetIdentity->generation ||
+      !surface || HasOpenVulkanSdrReservation(*surface) || !runtime ||
+      !runtime->IsVideoFrameExpected() || !runtime->HasPresentedVideoFrame() ||
+      runtime->IsVideoOnlyDiagnosticActive() || !runtime->WaylandTarget() ||
+      !runtime->WaylandTarget()->Target().IsReady() || !runtime->FrameCoordinator() ||
+      runtime->FrameCoordinator()->HasPendingVideoGraphAttachment())
+    return 0;
+
+  // The completion callback clears the outstanding timestamp before notifying the
+  // owner. Observe again after checking target identity; a later completion wakes
+  // the original application work generation, never grants permission here.
+  return IsFrameCallbackWakeImminent() ? PendingFrameCallbackDiagnosticIdentity() : 0;
+}
+
+bool CWinSystemWaylandVulkan::ObserveOwnerFrameExecutionBlocked()
+{
+  // Match the independent continuation's runtime, target and graph guards. A
+  // timeline notification is not sufficient if only compatibility can consume it.
+  if (IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || !m_renderManager ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
+      m_pendingArmedCandidateOwnerWake || HasPendingOutputTransition() ||
+      HasPendingOwnerRuntimeRequests() || HasFrameCallbackTraceRequest() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
+    return false;
+  auto* const runtime = RuntimeBundle();
+  const auto surface = GetPresentationSurfaceIdentity();
+  if (!runtime || !surface || HasOpenVulkanSdrReservation(*surface) ||
+      !runtime->IsVideoFrameExpected() || !runtime->HasPresentedVideoFrame() ||
+      runtime->IsVideoOnlyDiagnosticActive() || !runtime->FrameCoordinator() ||
+      runtime->FrameCoordinator()->HasPendingVideoGraphAttachment() ||
+      !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady())
+    return false;
+  if (m_latchWindowTarget && !m_latchWindowTarget->submitted &&
+      runtime->PresentedVideoSourceIdentity() != std::optional{m_latchWindowTarget->source})
+    return false;
+  auto* const foundation = runtime->Foundation();
+  const auto* const authority = foundation ? foundation->CompletionIfPresent() : nullptr;
+  const auto* const coordinator = runtime->FrameCoordinator();
+  auto pending = coordinator->ObservePendingFrameExecutionCompletion();
+  const bool presentationBusy = runtime->PqOutputContract()
+      ? (!runtime->PqPresentationGraph() || runtime->PqPresentationGraph()->IsPending() ||
+         runtime->PqPresentationGraph()->HasPendingAcquire() ||
+         runtime->PqPresentationGraph()->ActivePermit() ||
+         runtime->PqPresentationGraph()->ReadyOutput())
+      : (!runtime->PresentationGraph() || runtime->PresentationGraph()->Coordinator().IsPending());
+  if (presentationBusy)
+  {
+    // Do not wait on a generic presentation-pending flag. The accepted copy
+    // must be the exact remaining execution dependency of an already submitted
+    // single-step frame, with no other unfinished composition obligation.
+    const auto ticket = runtime->PresentedVideoWorkTicket();
+    if (pending || coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+        coordinator->HasQueuedVideoGuiTransaction() || coordinator->HasPendingSdrOutputFlight() ||
+        !ticket || !runtime->HasCurrentOwnerVideoComposition() ||
+        m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket) ==
+            CRenderManager::OwnerSubmittedVideoStep::UNQUALIFIED)
+      return false;
+    pending = runtime->ObserveSubmittedNativePresentationCopyCompletion();
+  }
+  const auto dependency = PendingOwnerExecutionCompletion(*runtime);
+  if (!authority || !pending || !dependency || dependency->Token() != *pending ||
+      !m_idleExactCompletionWake.ShouldWaitForExact(pending) ||
+      authority->Poll(*pending) != VulkanCompletionPollStatus::PENDING)
+    return false;
+  // Register is idempotent. Failure or an already resolved observer cannot
+  // authorize suppressing the remaining compatibility consumer.
+  auto* const observer = RegisterOwnerExecutionCompletion(*foundation, *dependency,
+                                                          CServiceBroker::GetAppPort());
+  return observer && !observer->Result(*pending);
+}
+
+void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(
+    bool allowCallbackCopySettlement,
+    std::optional<std::chrono::steady_clock::time_point> releaseDeadline) noexcept
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return;
@@ -3692,8 +4534,54 @@ void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion() noexcept
   const auto exact = dependency ? std::optional{dependency->Token()} : std::nullopt;
   if (!m_idleExactCompletionWake.ShouldWaitForExact(exact))
   {
+    m_ownerPendingSdrRelease.reset();
     foundation->CancelCompletionObservation();
     return;
+  }
+
+  // Only the top-level wait that actually admitted this exact absolute release
+  // can take over observation. Nested and compatibility callers cannot do so.
+  if (releaseDeadline && runtime == RuntimeBundle() && IsOwnerPendingSdrReleaseCurrent() &&
+      *releaseDeadline == m_ownerPendingSdrRelease->deadline &&
+      *releaseDeadline > std::chrono::steady_clock::now() &&
+      *exact == m_ownerPendingSdrRelease->completion && CanUseSteadyStateGuiRuntime() &&
+      !HasPendingOwnerRuntimeRequests() && !HasPendingOutputTransition())
+  {
+    auto& held = *m_ownerPendingSdrRelease;
+    if (!held.observationDeferred)
+    {
+      RecordGpuDependency(*exact, 0, KODI::UTILS::FlightEvent::DEFER, 5,
+                          KODI::UTILS::CAUSAL::Ns(held.deadline));
+      held.observationDeferred = true;
+      // This frame will not provide an unbiased preparation sample. A missed
+      // release restores sampling, and periodic frames retain the ordinary observer.
+      m_latchWindowTarget->preparationObservationDeferred = true;
+    }
+    foundation->CancelCompletionObservation();
+    return;
+  }
+  // A different owner pass cannot retain the deferred observation obligation.
+  if (m_ownerPendingSdrRelease && m_ownerPendingSdrRelease->observationDeferred)
+    RecordGpuDependency(m_ownerPendingSdrRelease->completion, 0, KODI::UTILS::FlightEvent::REVOKE,
+                        5, KODI::UTILS::CAUSAL::Ns(m_ownerPendingSdrRelease->deadline));
+  m_ownerPendingSdrRelease.reset();
+
+  // The top-level owner already receives a target-qualified callback for this
+  // submitted SDR frame. Its existing consumer attempts exact copy reconciliation.
+  // A callback is not GPU completion: if it arrives early (or becomes invalid),
+  // the next pass observes the copy again and restores the independent observer.
+  // Never defer an output-progress wait, candidate, PQ or other accepted command.
+  if (allowCallbackCopySettlement && runtime == RuntimeBundle() &&
+      !m_callbackIndependentFirstPresentationPermit &&
+      runtime->CanDeferSubmittedSdrCopyCompletion(*exact))
+  {
+    const auto callback = ObserveOwnerVideoCallbackWait();
+    if (callback != 0)
+    {
+      RecordGpuDependency(*exact, 0, KODI::UTILS::FlightEvent::DEFER, 4, callback);
+      foundation->CancelCompletionObservation();
+      return;
+    }
   }
 
   // Registration is idempotent for an unchanged token, including one that has already
@@ -3726,12 +4614,28 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
     // render pass. Do not turn an acquire-pending request or a feedback hint into
     // a native present. Lifecycle and first-presentation work retain compatibility.
     const auto& token = dependency->Token();
+    // An accepted GUI submission is an independent execution obligation, including GUI-only
+    // operation. Reconcile it without a render scope or any presentation permission. Do not
+    // suppress subsequent composition, video preparation or compatibility consumers.
+    if (runtime == RuntimeBundle() && !m_pendingVideoGraphDetach &&
+        !m_runtimeRecipeUpdatePending && CanUseSteadyStateGuiRuntime() && runtime->GuiGraph() &&
+        m_idleExactCompletionWake.ShouldWaitForExact(std::optional{token}) &&
+        runtime->GuiGraph()->Frame().ReconcileCompletedFrame(token))
+    {
+      RecordGpuDependency(token, 0, KODI::UTILS::FlightEvent::TRANSFER, 1);
+      m_idleExactCompletionWake.MarkCompleted(token);
+      return false;
+    }
     if (runtime == RuntimeBundle() && !m_pendingVideoGraphDetach &&
         !m_runtimeRecipeUpdatePending && !m_runtimeController->PendingFirstPresentationAuthority() &&
         m_runtimeController->FirstPresentationPromotionConsumed() &&
         m_idleExactCompletionWake.ShouldWaitForExact(std::optional{token}) &&
-        runtime->ReconcileCompletedNativePresentationCopy(token))
+        runtime->ReconcileCompletedNativePresentationCopy(
+            runtime->ObserveSubmittedSdrCopyForExecutionCompletion(token).value_or(token)))
+    {
+      RecordGpuDependency(token, 0, KODI::UTILS::FlightEvent::TRANSFER, 2);
       m_idleExactCompletionWake.MarkCompleted(token);
+    }
     return false; // Copy settlement alone does not prove the downstream wait contract.
   }
   if (!dependency || !pending || dependency->Token() != *pending ||
@@ -3747,6 +4651,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
   observation.queueIndex = pending->queue.index;
   observation.awaitedCompletionCounter = pending->timelineValue;
   observation.exactCompletion = true;
+  RecordGpuDependency(*pending, 0, KODI::UTILS::FlightEvent::SELECT, 3);
   m_idleExactCompletionWake.MarkCompleted(*pending);
   if (!ContinueIdlePresentProgress(observation))
     return false;
@@ -3932,6 +4837,14 @@ bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
   if (requiredSource && runtime->PresentedVideoSourceIdentity() != requiredSource)
     return finish(Outcome::LATCH_SOURCE_MISMATCH);
   const auto progress = runtime->ProgressCompletedFrameForOwner(*pending, requiredSource);
+  if (KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GPU_CONTINUATION,
+        KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(progress),
+        {KODI::UTILS::CurrentFlightApplicationIteration(), 0,
+         pending->executionContext.physicalDevice.value, pending->executionContext.contextGeneration,
+         pending->queue.family, pending->queue.index, std::bit_cast<uint64_t>(pending->semaphore),
+         pending->timelineValue, pending->presentationGeneration,
+         runtime->OwnerInstanceIdentity().value, runtime->Generation()});
   if (progress == VulkanOwnerFrameProgress::REJECTED)
     return finish(Outcome::COMPOSITION_OR_OUTPUT);
   if (progress == VulkanOwnerFrameProgress::DOWNSTREAM_PENDING)
@@ -5627,50 +6540,83 @@ bool CWinSystemWaylandVulkan::TryBeginRetainedGuiOnlyComposite()
   return TryBeginRetainedGuiCompositeForMode(false);
 }
 
-bool CWinSystemWaylandVulkan::TryBeginRetainedGuiCompositeForMode(
-    bool videoExpected)
+bool CWinSystemWaylandVulkan::CanUseSteadyStateGuiRuntime(const char** blocker)
 {
-  if (!CheckRuntimeOwnerThread() || !m_runtimeController ||
-      m_guiCompositeAdmitted ||
-      IsVideoOutputPresentationBlocked() ||
-      m_runtimeController->CurrentState() !=
-          VulkanRuntimeGenerationState::State::ACTIVE ||
-      !m_runtimeController->IsActive() ||
-      m_runtimeController->ActivationPhase() ||
-      m_runtimeController->IsFirstPresentationPending() ||
-      m_runtimeController->StagedExecutionRuntime() ||
-      m_pqSurfaceActivation.HasTransition() ||
-      m_runtimeController->PendingFirstPresentationAuthority() ||
-      !m_runtimeController->FirstPresentationPromotionConsumed() ||
-      m_runtimeController->LatestRequestedGeneration() !=
-          m_runtimeController->AdmittedGeneration())
+  const auto blocked = [blocker](const auto& value, const char* reason) {
+    const bool isBlocked = static_cast<bool>(value);
+    if (isBlocked && blocker)
+      *blocker = reason;
+    return isBlocked;
+  };
+  if (blocked(!CheckRuntimeOwnerThread(), "owner_thread") ||
+      blocked(!m_runtimeController, "no_runtime_controller") ||
+      blocked(m_guiCompositeAdmitted, "gui_composite_admitted") ||
+      blocked(IsVideoOutputPresentationBlocked(), "video_output_blocked") ||
+      blocked(m_runtimeController->CurrentState() !=
+          VulkanRuntimeGenerationState::State::ACTIVE, "runtime_state") ||
+      blocked(!m_runtimeController->IsActive(), "runtime_inactive") ||
+      blocked(m_runtimeController->ActivationPhase(), "activation_phase") ||
+      blocked(m_runtimeController->IsFirstPresentationPending(), "first_presentation") ||
+      blocked(m_runtimeController->StagedExecutionRuntime(), "staged_execution") ||
+      blocked(m_pqSurfaceActivation.HasTransition(), "pq_surface_transition") ||
+      blocked(m_runtimeController->PendingFirstPresentationAuthority(), "first_presentation_authority") ||
+      blocked(!m_runtimeController->FirstPresentationPromotionConsumed(), "promotion_not_consumed") ||
+      blocked(m_runtimeController->LatestRequestedGeneration() !=
+          m_runtimeController->AdmittedGeneration(), "generation_mismatch"))
     return false;
 
   auto* runtime = m_runtimeController->CurrentExecutionRuntime();
-  if (!runtime || runtime != CRenderSystemVulkan::RuntimeBundle())
+  if (blocked(!runtime || runtime != CRenderSystemVulkan::RuntimeBundle(), "runtime_bundle_mismatch"))
     return false;
 
   const auto targets = GetPresentationTargetAuthority().Snapshot();
-  if (!targets.active || targets.preparing || targets.retiring ||
-      targets.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
-      targets.active->identity != runtime->OutputPresentationTargetIdentity() ||
-      targets.active->generation.value !=
-          runtime->OutputPresentationTargetGeneration())
+  if (blocked(!targets.active, "no_active_target") ||
+      blocked(targets.preparing, "target_preparing") ||
+      blocked(targets.retiring, "target_retiring") ||
+      blocked(targets.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE, "target_lifecycle") ||
+      blocked(targets.active->identity != runtime->OutputPresentationTargetIdentity(), "target_identity") ||
+      blocked(targets.active->generation.value !=
+          runtime->OutputPresentationTargetGeneration(), "target_generation"))
     return false;
 
-  if (m_runtimeController->FindCommittedRuntimeForPresentationTarget(
-          targets.active->generation, targets.active->identity) != runtime)
+  if (blocked(m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+          targets.active->generation, targets.active->identity) != runtime, "committed_runtime_mismatch"))
     return false;
 
   const auto surface = GetPresentationSurfaceIdentity();
-  if (!surface || *surface != targets.active->identity.surface)
+  if (blocked(!surface || *surface != targets.active->identity.surface, "surface_mismatch"))
     return false;
 
   const auto geometry = GetPresentationGeometry();
-  if (!geometry || !geometry->drawableGeneration ||
-      *geometry->drawableGeneration != targets.active->identity.drawable)
+  if (blocked(!geometry || !geometry->drawableGeneration ||
+      *geometry->drawableGeneration != targets.active->identity.drawable, "drawable_mismatch"))
     return false;
 
+  return true;
+}
+
+bool CWinSystemWaylandVulkan::BeginOwnerGuiPublication(bool videoExpected)
+{
+  // The callback gates native submission, not offscreen production. Only the
+  // same exact active runtime and drawable admitted for retention may produce
+  // here. Activation, replacement and nested scopes retain ordinary servicing.
+  if (CRenderSystemVulkan::IsFrameOpen() || m_runtimeRecipeUpdatePending ||
+      !CanUseSteadyStateGuiRuntime())
+    return false;
+  auto* runtime = CRenderSystemVulkan::RuntimeBundle();
+  if (runtime->IsVideoFrameExpected() != videoExpected || runtime->IsVideoOnlyDiagnosticActive())
+    return false;
+
+  // Offscreen recording must not advance the video, composition or presentation graphs.
+  // Keep initial materialization and exceptional runtime progression with compatibility.
+  return CRenderSystemVulkan::BeginOwnerGuiRecording();
+}
+
+bool CWinSystemWaylandVulkan::TryBeginRetainedGuiCompositeForMode(
+    bool videoExpected)
+{
+  if (!CanUseSteadyStateGuiRuntime())
+    return false;
   const bool reusable = videoExpected
                             ? CRenderSystemVulkan::CanReuseCurrentGuiPublication()
                             : CRenderSystemVulkan::CanReuseCurrentGuiOnlyPublication();
@@ -5782,6 +6728,7 @@ struct CWinSystemWaylandVulkan::NativePresentationAttemptResult
     std::array<uint64_t, 12> facts{};
     uint64_t ticketIdentity{};
   } selectedPqOutput;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> submittedVideoWorkTicket;
 };
 
 struct CWinSystemWaylandVulkan::NativePresentationCloseoutResult
@@ -5802,8 +6749,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // A callback-blocked compatibility pass must not discard an exact PQ release
   // already registered by the owner. SDR retains its existing idle-pass contract.
   if (!IsOwnerPresentationReleaseCurrent() || !m_ownerPresentationRelease->pq)
-    m_ownerPresentationRelease.reset();
-  m_ownerVideoSelectionDeadline.reset();
+    ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
+  ResetOwnerVideoSelectionDeadline();
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   const bool genericSdrDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   const uint64_t presentOpportunityIdentity = genericSdrDiagnostics
@@ -6207,9 +7154,12 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 
     const auto runtimeOwner = runtime->OwnerInstanceIdentity();
     const uint64_t runtimeGeneration = runtime->Generation();
-    static_cast<void>(runtime->ProgressNativeFrameWork(
-        KODI::RENDERING::VULKAN::VulkanNativeProgressOrigin::WAYLAND_PRESENT_GUI_ONLY_PQ,
-        presentOpportunityIdentity));
+    // An accepted GUI-only PQ transaction has its own coordinator consumer. Keep the broad
+    // path only for cases outside that exact settlement contract (including exceptional modes).
+    if (!runtime->ReconcilePendingGuiOnlyPqForPresentRender(presentOpportunityIdentity))
+      static_cast<void>(runtime->ProgressNativeFrameWork(
+          KODI::RENDERING::VULKAN::VulkanNativeProgressOrigin::WAYLAND_PRESENT_GUI_ONLY_PQ,
+          presentOpportunityIdentity));
     const auto* const publication = runtime->PqOutputGraph()->Publication().Current()
                                         ? &*runtime->PqOutputGraph()->Publication().Current()
                                         : nullptr;
@@ -7123,7 +8073,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         runtime->OutputPresentationTargetIdentity() != presentation.active->identity ||
         runtime->OutputPresentationTargetGeneration() != presentation.active->generation.value ||
         runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
-        !runtime->IsCurrentOrdinaryGuiDemandSettled() ||
         OutstandingNativePresentationFeedbackCount() != 0 || HasFrameCallbackTraceRequest())
       return false;
 
@@ -7135,27 +8084,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         HasOpenVulkanSdrReservation(*surface))
       return false;
 
-    const auto* coordinator = runtime->FrameCoordinator();
-    auto* gui = runtime->GuiGraph();
-    auto* presenter = runtime->PresentationGraph();
-    const auto* lifecycle = runtime->WaylandTarget()->Target().Lifecycle();
-    if (!coordinator || !gui || !presenter || !lifecycle ||
-        coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
-        coordinator->LastAcceptedCompositionMode() != VulkanCompositionMode::GUI_ONLY ||
-        coordinator->HasQueuedVideoGuiTransaction() || coordinator->HasPendingSdrOutputFlight() ||
-        coordinator->HasPendingVideoGraphAttachment() ||
-        coordinator->RetainedGuiOnlySdrHandleForDiagnostics() ||
-        gui->Frame().State() != VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE ||
-        !gui->Frame().MaterializationComplete() ||
-        !gui->Targets().HasQualifiedGuiOnlyContent() || presenter->Coordinator().IsPending() ||
-        !runtime->IsSharedFoundationQuiescent())
-      return false;
-
-    const auto ownership = runtime->ObserveOutstandingOwnership();
-    // Retained GUI content and exact already-enqueued WSI release ownership are not new
-    // presentation demand. Do not suppress any unissued or uncertain native operation.
-    return !ownership.composition && !ownership.output && !ownership.video &&
-           (!ownership.presentation || lifecycle->HasOnlyKnownQueuedPresentReleases());
+    return IsOrdinaryGuiPresentationSettled(*runtime);
   }();
 
   if (!runtime)
@@ -7359,6 +8288,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   {
     using Predicate = KODI::UTILS::FlightProducerWaitPredicate;
     if (!probe.Check(steadyStateIdlePass, "not-steady-idle", Predicate::STEADY_STATE_RUNTIME) ||
+        !probe.Check(!runtime->HasPresentedVideoFrame(), "video-already-presented",
+                     Predicate::VIDEO_NOT_ALREADY_PRESENTED) ||
         !probe.Check(!rendered, "rendered-this-pass", Predicate::NO_GUI_RENDER) ||
         !probe.Check(videoLayer, "no-video-layer", Predicate::VIDEO_LAYER) ||
         !probe.Check(!latchWindowHeld, "latch-held", Predicate::NO_RELEASE_LATCH) ||
@@ -7372,9 +8303,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         !probe.Check(steadyStateNormalVideoGuiRuntime() == runtime, "runtime-mismatch",
                      Predicate::QUALIFIED_RUNTIME_MATCH) ||
         !probe.Check(m_renderManager->CanWaitForVideoProducer(), "scheduler-refused",
-                     Predicate::SCHEDULER_PERMITS_WAIT) ||
-        !probe.Check(!runtime->HasPresentedVideoFrame(), "video-already-presented",
-                     Predicate::VIDEO_NOT_ALREADY_PRESENTED))
+                     Predicate::SCHEDULER_PERMITS_WAIT))
       return false;
 
     const auto targets = GetPresentationTargetAuthority().Snapshot();
@@ -7508,9 +8437,20 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     const auto source = runtime->PresentedVideoSourceIdentity();
     if (!source)
       return false;
-    const auto timing = m_renderManager->ConsumeEarlyVideoSelectionWindow(*source);
+    const auto timing = m_renderManager->ObserveEarlyVideoSelectionWindow(*source);
     if (!timing)
       return false;
+    // Preserve the original absolute deadline for an already committed witness.
+    // Unrelated owner notifications must not re-sample and slide its selection time.
+    if (m_ownerVideoSelectionDeadline &&
+        m_ownerVideoSelectionDeadline->manager == m_renderManager &&
+        m_ownerVideoSelectionDeadline->observation.witness.observationGeneration ==
+            timing->observationGeneration &&
+        IsOwnerVideoSelectionRuntimeCurrent())
+    {
+      selectionQualification = SelectionQualification::QUALIFIED;
+      return true;
+    }
     selectionQualification = SelectionQualification::COORDINATOR_OR_FOUNDATION_BUSY;
     const auto* coordinator = runtime->FrameCoordinator();
     const auto* lifecycle = runtime->WaylandTarget()
@@ -7527,7 +8467,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     const auto ownership = runtime->ObserveOutstandingOwnership();
     if (ownership.composition || ownership.output || ownership.video ||
         (ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()) ||
-        (ownership.gui && !runtime->GuiGraph()->ObserveRetainableCurrentContent()))
+        (ownership.gui && !runtime->GuiGraph()->Targets().CurrentContentIdentity()))
       return false;
     selectionQualification = SelectionQualification::PRODUCER_BUSY;
     const auto producer = runtime->VideoGraph()->ObserveProducerState();
@@ -7539,37 +8479,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         producer.facts->outstandingPreparationResource)
       return false;
 
-    selectionQualification = SelectionQualification::CLOCK_UNQUALIFIED;
-    const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
-    const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
-    const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
-    const auto monotonicBeforeSample = std::chrono::steady_clock::now();
-    timespec now{};
-    if (!m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) || refreshNs <= 0 ||
-        clock_gettime(clockId, &now) != 0)
-      return false;
-    const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
-    selectionQualification = SelectionQualification::DEADLINE_UNQUALIFIED;
-    const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
-        {presentedNs, refreshNs}, nowNs,
-        m_selectedTargetVblankNs.load(std::memory_order_relaxed),
-        SelectionLatchLeadNs(refreshNs), SelectionSubmitMarginNs(refreshNs),
-        SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing->distanceToNearDueUs, timing->displayPeriodUs,
-        &selectionDeadlineFailure);
-    if (!delay)
-      return false;
-    // The exact queue frontier may have changed while the runtime and timing
-    // predicates were evaluated. Do not publish a deadline for that old witness.
-    if (!m_renderManager->IsEarlyVideoSelectionWindowCurrent(*timing))
-    {
-      selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
-      return false;
-    }
-    m_ownerVideoSelectionDeadline = OwnerVideoSelectionDeadline{
-        m_renderManager, runtime->OwnerInstanceIdentity(), runtime->Generation(),
-        {*timing, monotonicBeforeSample + std::chrono::nanoseconds(*delay)}};
-    selectionQualification = SelectionQualification::QUALIFIED;
-    return true;
+    return CommitOwnerEarlyVideoSelection(*runtime, *timing, selectionQualification,
+                                          selectionDeadlineFailure);
   }();
   if (steadyStateIdlePass && videoLayer && !rendered &&
       KODI::UTILS::FlightRecorderIsEnabled())
@@ -7592,9 +8503,11 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // Keep the established steady-state and first-candidate qualification.
   if (steadyStateIdlePass && latchWindowHeld && !retryFirstCandidateAfterFrameCallback)
   {
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::SUPERSEDE);
     m_ownerPresentationRelease = heldRelease;
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::ADMIT);
     if (!IsOwnerPresentationReleaseCurrent())
-      m_ownerPresentationRelease.reset();
+      ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   }
 
   // Keep simultaneous observations instead of collapsing them into a single wait reason.
@@ -7869,6 +8782,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
       input.callbackIndependentFirstPresentation && firstCandidatePresentation;
   bool callbackIndependentNativeAttemptResolved{};
   NativePresentationAttemptResult::SelectedPqOutputLineage selectedPqOutput;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> submittedVideoWorkTicket;
   const auto selectedPq = [&]() -> const VulkanCompletedPqOutput* {
     const auto* graph = runtime ? runtime->PqPresentationGraph() : nullptr;
     if (!graph)
@@ -8469,12 +9383,26 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                &CWinSystemWaylandVulkan::FinishVideoPresentationIssue,
                                &CWinSystemWaylandVulkan::ValidateVideoPresentationIssue,
                                &CWinSystemWaylandVulkan::CancelVideoPresentationIssue,
-                               decisionIdentity, static_cast<uint16_t>(pqReadiness)},
+                               decisionIdentity, static_cast<uint16_t>(pqReadiness),
+                               firstCandidatePresentation ? nullptr :
+                                   +[](void* context,
+                                       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+                                       const KODI::VIDEO::VideoPresentationOutputIdentity& output,
+                                       uint64_t feedback) -> std::optional<KODI::VIDEO::VideoPresentationPermit>
+                                   {
+                                     auto* system = static_cast<CWinSystemWaylandVulkan*>(context);
+                                     if (!system || !system->CheckRuntimeOwnerThread() ||
+                                         !system->m_renderManager)
+                                       return std::nullopt;
+                                     return system->m_renderManager->ReserveVideoPresentationPermit(
+                                         ticket, output, feedback);
+                                   }},
                               presentOpportunityIdentity,
                               firstCandidatePresentation && firstCandidateSdrBinding
                                   ? &*firstCandidateSdrBinding
                                   : nullptr,
                               beforeNativePresent, {}, feedbackOwner, !firstCandidatePresentation);
+                            submittedVideoWorkTicket = outcome.submittedVideoWorkTicket;
                             callbackIndependentNativeAttemptResolved =
                                 callbackIndependentFirstPresentation &&
                                 (outcome.presentation ==
@@ -8835,7 +9763,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
     m_callbackIndependentFirstPresentationPermit.reset();
 
   return {disposition, presentationFeedbackId, firstFeedbackAssociatedForTrace,
-          latchWindowHeld, heldRelease, selectedPqOutput};
+          latchWindowHeld, heldRelease, selectedPqOutput, submittedVideoWorkTicket};
 }
 
 CWinSystemWaylandVulkan::NativePresentationCloseoutResult
@@ -8854,6 +9782,17 @@ CWinSystemWaylandVulkan::CompleteNativePresentationAttempt(
   const bool retryFirstCandidateAfterFrameCallback = input.retryFirstCandidateAfterFrameCallback;
   const bool genericSdrDiagnostics = input.genericSdrDiagnostics;
   const auto presentOpportunityIdentity = input.presentOpportunityIdentity;
+  if (KODI::UTILS::CAUSAL::Enabled() && attempt.submittedVideoWorkTicket &&
+      attempt.disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
+  {
+    const auto& t = *attempt.submittedVideoWorkTicket;
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::NATIVE_SUBMISSION,
+        KODI::UTILS::FlightEvent::SUBMIT, 0,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), t.source.epoch, t.source.sequence,
+         t.source.timelineGeneration, t.identity.authorityGeneration, t.identity.value,
+         uint64_t(t.handle.index), t.handle.generation, t.runtimeOwnerIdentity,
+         t.runtimeGeneration, t.presentationTargetGeneration, attempt.presentationFeedbackId});
+  }
   auto disposition = attempt.disposition;
   const auto presentationFeedbackId = attempt.presentationFeedbackId;
   const bool firstFeedbackAssociatedForTrace = attempt.firstFeedbackAssociatedForTrace;
@@ -9193,8 +10132,36 @@ void CWinSystemWaylandVulkan::ArmNativePresentationCallback(
     ArmFrameCallbackForNativePresentation();
 }
 
-bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
+bool CWinSystemWaylandVulkan::ProgressOwnerPresentationFlip()
 {
+  if (!CheckRuntimeOwnerThread() || !m_renderManager)
+    return false;
+  return m_renderManager->ProgressOwnerPresentationFlip();
+}
+
+bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool* submittedStepAdvanced)
+{
+  return ProgressOwnerPresentationRelease(false, submittedStepAdvanced);
+}
+
+bool CWinSystemWaylandVulkan::ProgressOwnerAcceptedVideoAcquire(bool* submittedStepAdvanced)
+{
+  if (submittedStepAdvanced)
+    *submittedStepAdvanced = false;
+  // Fast reject ordinary SDR/PQ passes before the shared exact target and media checks.
+  if (!CheckRuntimeOwnerThread() || IsFrameOpen() || !m_runtimeController)
+    return false;
+  const auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
+  const auto* const graph = runtime ? runtime->PqPresentationGraph() : nullptr;
+  return graph && graph->AcceptedVideoAcquireOutput() &&
+         ProgressOwnerPresentationRelease(true, submittedStepAdvanced);
+}
+
+bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcquireOnly,
+                                                               bool* submittedStepAdvanced)
+{
+  if (submittedStepAdvanced)
+    *submittedStepAdvanced = false;
   if (!CheckRuntimeOwnerThread() || IsFrameOpen() || !m_runtimeController ||
       !m_renderManager || m_pendingVideoGraphDetach ||
       GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
@@ -9208,12 +10175,50 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
       m_runtimeController->LatestRequestedGeneration() > m_runtimeController->AdmittedGeneration())
     return false;
 
+  // Reconcile the exact accepted SDR chain at its release opportunity. A pending
+  // dependency is not a publication; restore ordinary completion observation if
+  // it has not completed or its exact authority has been superseded.
+  if (IsOwnerPendingSdrReleaseCurrent())
+  {
+    const auto held = *m_ownerPendingSdrRelease;
+    if (acceptedAcquireOnly || std::chrono::steady_clock::now() < held.deadline)
+      return false;
+    m_ownerPendingSdrRelease.reset();
+    auto* runtime = RuntimeBundle();
+    const auto status = CanUseSteadyStateGuiRuntime() && !HasPendingOwnerRuntimeRequests() &&
+                                !HasPendingOutputTransition()
+                            ? runtime->ReconcileCompletedSdrVideoForOwnerWait(held.completion)
+                            : std::nullopt;
+    if (!status || *status != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+        !runtime->ObserveOwnerSdrVideoOutput(held.ticket))
+    {
+      if (held.observationDeferred && m_latchWindowTarget &&
+          m_latchWindowTarget->source == held.ticket.source)
+        m_latchWindowTarget->preparationObservationDeferred = false;
+      RecordGpuDependency(held.completion, 0, KODI::UTILS::FlightEvent::REVOKE, 5,
+                          KODI::UTILS::CAUSAL::Ns(held.deadline));
+      ArmOwnerExecutionCompletion();
+      return false;
+    }
+    m_idleExactCompletionWake.MarkCompleted(held.completion);
+    RecordGpuDependency(held.completion, 0, KODI::UTILS::FlightEvent::TRANSFER, 5,
+                        KODI::UTILS::CAUSAL::Ns(held.deadline));
+    // Fall through to the ordinary completed-output presenter. No acquire,
+    // callback permission, or native presentation permit has been consumed.
+  }
+  else if (m_ownerPendingSdrRelease)
+  {
+    m_ownerPendingSdrRelease.reset();
+    ArmOwnerExecutionCompletion();
+  }
+
   // A current held release keeps its original deadline and qualification. With no
-  // held release, the same transaction may admit an already completed PQ output.
+  // held release, the same native presenter may admit an exact completed output.
   const auto due = IsOwnerPresentationReleaseCurrent() ? m_ownerPresentationRelease
                                                        : std::nullopt;
-  if (due && ((!due->pq && (!m_ownerPresentationReadiness.QualifiedReleaseHold() ||
-                            !CanDeferVideoQueueReplenishmentForRelease() ||
+  if (acceptedAcquireOnly && due)
+    return false;
+  if (due && ((!due->pq && (!CanDeferVideoQueueReplenishmentForRelease() ||
                             HasFrameCallbackTraceRequest())) ||
               std::chrono::steady_clock::now() < due->deadline))
     return false;
@@ -9247,18 +10252,32 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
   const auto policy = runtime->OutputPolicy();
   const bool pq = policy && policy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
   if (!policy || (!pq && policy->encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR) ||
-      runtime->PqOutputContract().has_value() != pq || (due && due->pq != pq) || (!due && !pq))
+      runtime->PqOutputContract().has_value() != pq || (due && due->pq != pq) ||
+      (acceptedAcquireOnly && !pq))
     return false;
 
   PqFrameReadiness readiness = PqFrameReadiness::NOT_PQ;
   std::optional<VulkanHeldVideoOutputIdentity> exactPqOutput;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> exactPqTicket;
+  std::optional<VulkanHeldVideoOutputIdentity> exactSdrOutput;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> exactSdrTicket;
   std::optional<KODI::VIDEO::VideoPresentationPermit> reservedPermit;
   bool continueAccepted = false;
+  const auto ordinarySdrRuntimeCurrent = [&]() {
+    return CanUseSteadyStateGuiRuntime() && runtime == RuntimeBundle() &&
+           !m_pendingArmedCandidateOwnerWake && !HasPendingOutputTransition() &&
+           !HasPendingOwnerRuntimeRequests() &&
+           !m_runtimeController->NeedsTerminalVideoActivationProgress() &&
+           !m_runtimeController->HasRetainedPredecessorAwaitingRetirement() &&
+           !m_runtimeController->HasPendingPqVideoGuiGeometrySupersession();
+  };
   if (pq)
   {
     auto* const graph = runtime->PqPresentationGraph();
     const auto* const accepted = graph ? graph->AcceptedVideoAcquireOutput() : nullptr;
     continueAccepted = accepted != nullptr;
+    if (acceptedAcquireOnly && !continueAccepted)
+      return false;
     const auto* const output = accepted ? accepted : graph ? graph->ReadyOutput() : nullptr;
     const auto outputIdentity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
     // Only exact completed output is admitted. CURRENT and retained near-due
@@ -9272,6 +10291,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
                 .state != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE)
       return false;
     exactPqOutput = ObserveHeldVideoOutput(output);
+    exactPqTicket = output->workTicket;
     if (!exactPqOutput || (due && *exactPqOutput != due->output))
       return false;
     reservedPermit = graph->ActivePermit();
@@ -9297,22 +10317,35 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
   }
   else
   {
-    if (!runtime->PresentationGraph() || runtime->PresentationGraph()->Coordinator().IsPending() ||
-        !runtime->OutputGraph() || runtime->OutputGraph()->Executor().HasOutputLease())
+    // Do not use the ordinary presenter to progress activation, recovery or a
+    // pending geometry/recipe change. Those have their own lifecycle consumer.
+    if (!ordinarySdrRuntimeCurrent())
       return false;
     const auto currentVideo = m_renderManager->GetVideoPresentationInfo();
-    const auto& output = runtime->OutputGraph()->Publication().Current();
-    if (!due || !currentVideo.IsCurrent() || currentVideo.identity != due->output.source ||
-        !currentVideo.workTicket || !output || !output->workTicket ||
-        *output->workTicket != *currentVideo.workTicket ||
+    if (!currentVideo.IsCurrent() || !currentVideo.workTicket ||
         !m_renderManager->ValidateVideoPresentationWorkTicket(*currentVideo.workTicket))
+      return false;
+    exactSdrTicket = currentVideo.workTicket;
+    exactSdrOutput = runtime->ObserveOwnerSdrVideoOutput(*exactSdrTicket);
+    if (!exactSdrOutput || currentVideo.identity != exactSdrOutput->source ||
+        (due && *exactSdrOutput != due->output))
       return false;
   }
   const auto stillCurrent = [&]() {
     if (due && (!IsOwnerPresentationReleaseCurrent() || m_ownerPresentationRelease != due))
       return false;
     if (!pq)
-      return true;
+    {
+      // The callback gate may consume an old draw hint. It does not make a
+      // replaced publication, invalid ticket or superseded target current.
+      if (!ordinarySdrRuntimeCurrent() || !m_renderManager)
+        return false;
+      const auto current = m_renderManager->GetVideoPresentationInfo();
+      return current.IsCurrent() && current.identity == exactSdrOutput->source &&
+             current.workTicket == exactSdrTicket &&
+             m_renderManager->ValidateVideoPresentationWorkTicket(*exactSdrTicket) &&
+             runtime->ObserveOwnerSdrVideoOutput(*exactSdrTicket) == exactSdrOutput;
+    }
     auto* graph = runtime->PqPresentationGraph();
     const auto* output = graph ? (continueAccepted ? graph->AcceptedVideoAcquireOutput()
                                                    : graph->ReadyOutput()) : nullptr;
@@ -9320,7 +10353,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
     return graph && (continueAccepted ? graph->ObserveAcceptedVideoAcquireReady()
                                       : !graph->IsPending() && !graph->HasPendingAcquire()) &&
            graph->ActivePermit() == reservedPermit && output && output->workTicket && identity &&
-           ObserveHeldVideoOutput(output) == exactPqOutput &&
+           output->workTicket == exactPqTicket && ObserveHeldVideoOutput(output) == exactPqOutput &&
            m_renderManager->GetVideoPresentationOutputDisposition(*output->workTicket, *identity)
                    .state == KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE &&
            (!reservedPermit || m_renderManager->GetVideoPresentationPermitState(*reservedPermit) ==
@@ -9331,16 +10364,23 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
 
   // Register the exact future release before requesting feedback or callback
   // permission. The deadline is a scheduling witness, not a presentation permit.
-  if (pq && !due && !continueAccepted && ShouldHoldVideoOutputForLatchWindow(exactPqOutput->source))
+  const auto& exactOutput = pq ? *exactPqOutput : *exactSdrOutput;
+  if (!due && !continueAccepted && ShouldHoldVideoOutputForLatchWindow(exactOutput.source))
   {
     if (reservedPermit)
       return false; // A reserved retry retains its existing presentation contract.
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::SUPERSEDE);
     m_ownerPresentationRelease = OwnerPresentationRelease{
         m_renderManager, runtime->OwnerInstanceIdentity(), runtime->Generation(),
-        presentation.active->generation, presentation.active->identity, *exactPqOutput,
-        m_latchWindowTarget->targetVblankNs, true, m_latchWindowReleaseDeadline};
-    if (!IsOwnerPresentationReleaseCurrent())
-      m_ownerPresentationRelease.reset();
+        presentation.active->generation, presentation.active->identity, exactOutput,
+        m_latchWindowTarget->targetVblankNs, pq, m_latchWindowReleaseDeadline};
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::ADMIT);
+    const bool held = IsOwnerPresentationReleaseCurrent();
+    if (!held)
+      ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
+    // This is the same exact completed SDR output previously qualified only
+    // by the compatibility pass. Preserve the existing queue-tail wait contract.
+    m_idlePresentReleaseMayDeferQueueReplenishment = held && !pq;
     return false; // No native attempt and no callback permission consumed.
   }
 
@@ -9355,12 +10395,15 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
       (m_prepareFramePresentationForTesting && !m_armFrameCallbackForTesting))
     return false;
 
-  m_ownerPresentationRelease.reset();
+  ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::SELECT);
   m_idlePresentReleaseMayDeferQueueReplenishment = false;
   // Existing generic SDR release diagnostics remain SDR-specific; the shared
   // attempt records its ordinary PQ output, permit and native submission events.
   const bool diagnostics = !pq && KODI::UTILS::FlightRecorderIsEnabled();
   const uint64_t opportunity = diagnostics ? ++m_genericSdrPresentOpportunityIdentity : 0;
+  const auto runtimeOwner = runtime->OwnerInstanceIdentity().value;
+  const auto runtimeGeneration = runtime->Generation();
+  const auto targetGeneration = presentation.active->generation.value;
   KODI::UTILS::FlightDiagnosticOpportunityScope opportunityScope(opportunity);
   // Separate trace reason: this is not a new RenderFrame/PresentRender traversal.
   if (diagnostics)
@@ -9369,9 +10412,9 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
         1, static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
                                      OWNER_PRESENTATION_RELEASE),
         {opportunity, KODI::UTILS::CurrentFlightApplicationIteration(),
-                 due->runtimeOwner.value, due->runtimeGeneration, due->presentationGeneration.value,
-                 due->output.source.epoch, due->output.source.sequence,
-                 due->output.source.timelineGeneration, completedCallbackGeneration});
+                 runtimeOwner, runtimeGeneration, targetGeneration, exactOutput.source.epoch,
+                 exactOutput.source.sequence, exactOutput.source.timelineGeneration,
+                 completedCallbackGeneration});
   // A NO_IMAGE retry retains its exact ordinary permit and feedback reservation.
   // Do not allocate a second reservation for the same immutable output.
   const auto feedback = reservedPermit ? reservedPermit->feedbackId
@@ -9386,11 +10429,25 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
   ArmNativePresentationCallback(presentation.active);
   const auto attempt = AttemptNativePresentation(input);
   const auto closeout = CompleteNativePresentationAttempt(input, attempt, true, false, true);
-  if (pq && attempt.latchWindowHeld && attempt.heldRelease)
+  if (closeout.disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+      attempt.submittedVideoWorkTicket && m_renderManager &&
+      attempt.submittedVideoWorkTicket->source == exactOutput.source &&
+      attempt.submittedVideoWorkTicket == (pq ? exactPqTicket : exactSdrTicket))
   {
+    const bool advanced = m_renderManager->ProgressOwnerSubmittedVideoStep(
+        *attempt.submittedVideoWorkTicket);
+    if (submittedStepAdvanced)
+      *submittedStepAdvanced = advanced;
+  }
+  if (attempt.latchWindowHeld && attempt.heldRelease)
+  {
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::SUPERSEDE);
     m_ownerPresentationRelease = attempt.heldRelease;
-    if (!IsOwnerPresentationReleaseCurrent())
-      m_ownerPresentationRelease.reset();
+    TraceReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::ADMIT);
+    const bool held = IsOwnerPresentationReleaseCurrent();
+    if (!held)
+      ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
+    m_idlePresentReleaseMayDeferQueueReplenishment = held && !pq;
   }
   if (diagnostics)
     KODI::UTILS::RecordFlightEvent(
@@ -9399,8 +10456,8 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease()
         static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
                                   OWNER_PRESENTATION_RELEASE),
         {opportunity, KODI::UTILS::CurrentFlightApplicationIteration(),
-         due->runtimeOwner.value, due->runtimeGeneration, due->presentationGeneration.value,
-         due->output.source.epoch, due->output.source.sequence, due->output.source.timelineGeneration,
+         runtimeOwner, runtimeGeneration, targetGeneration, exactOutput.source.epoch,
+         exactOutput.source.sequence, exactOutput.source.timelineGeneration,
          attempt.presentationFeedbackId, static_cast<uint64_t>(attempt.latchWindowHeld)});
   CRenderSystemVulkan::PresentRender(false, true);
   FinishFramePresentation();
@@ -9462,7 +10519,21 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
   if (runtime->FrameCoordinator())
     static_cast<void>(runtime->FrameCoordinator()->ProgressQueuedVideoGuiPreparation(
         *m_renderManager));
-  const auto producerTicket = videoGraph ? videoGraph->PreparationCandidateTicket() : std::nullopt;
+  const auto producer = videoGraph ? videoGraph->ObserveProducerState()
+                                   : VulkanRuntimeVideoGraph::ProducerStateObservation{};
+  const auto producerTicket = !producer.facts ? std::nullopt
+      : producer.facts->preparedCandidateTicket ? producer.facts->preparedCandidateTicket
+      : producer.facts->producerTransactionActive ? producer.facts->pendingWorkTicket : std::nullopt;
+  // SDR cannot adopt a queued VIDEO_GUI composition. A completed, unborrowed
+  // candidate is retained for the selected-source adoption path; do not acquire
+  // and release the same read on every unrelated wake just to reject composition.
+  if (!runtime->PqOutputGraph() && producerTicket && producer.facts &&
+      producer.facts->preparedCandidateTicket == producerTicket &&
+      !producer.facts->pendingSubmission && !producer.facts->pendingWorkTicket &&
+      !producer.facts->producerTransactionActive && !producer.facts->pendingBobOperation &&
+      !producer.facts->preparedRead && !producer.facts->outstandingReadOwnership &&
+      !producer.facts->outstandingPreparationResource)
+    return;
   if (!producerTicket)
   {
     if (KODI::UTILS::FlightRecorderIsEnabled())
@@ -9608,6 +10679,11 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
           else
           {
             auto preparedLease = std::move(transfer.lease);
+            // Reconcile and release the preparation read, but do not construct a
+            // composition that the SDR coordinator has no adoption handoff for.
+            // Destruction returns the unconsumed read, as on the old rejection path.
+            if (!runtime->PqOutputGraph())
+              return;
             const auto* const composition = runtime->CompositionGraph();
             const auto preparedView =
                 preparedLease ? preparedLease->View()
@@ -9695,6 +10771,54 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
       }
     }
   }
+}
+
+bool CWinSystemWaylandVulkan::ProgressOwnerVideoComposition() noexcept
+{
+  if (IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || !m_renderManager ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
+      m_pendingArmedCandidateOwnerWake || HasPendingOutputTransition() ||
+      HasPendingOwnerRuntimeRequests() || HasFrameCallbackTraceRequest() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession() ||
+      IsOwnerPresentationReleaseCurrent())
+    return false;
+  auto* const runtime = RuntimeBundle();
+  const auto surface = GetPresentationSurfaceIdentity();
+  if (!runtime || !surface || HasOpenVulkanSdrReservation(*surface) ||
+      !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady())
+    return false;
+  // An already completed PQ output has presentation priority. Keep any held or
+  // accepted native operation with the existing presenter.
+  if (const auto* graph = runtime->PqPresentationGraph();
+      graph && (graph->ReadyOutput() || graph->ActivePermit() || graph->IsWaitingForPresentRelease()))
+    return false;
+  const auto current = m_renderManager->GetVideoPresentationInfo();
+  if (!current.IsCurrent() || !current.workTicket || current.selectedFieldSample ||
+      current.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB ||
+      !m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket) ||
+      !runtime->HasPresentedVideoFrameExact(current.identity, *current.workTicket))
+    return false;
+  // A latch holds native presentation, not production of the output that will
+  // satisfy it. Preserve the exact source just as the accepted-completion lane
+  // does. PQ retains its existing admission until separately qualified.
+  const auto requiredSource = m_latchWindowTarget && !m_latchWindowTarget->submitted
+                                  ? std::optional{m_latchWindowTarget->source}
+                                  : std::nullopt;
+  if (requiredSource && runtime->PqOutputContract())
+    return false;
+  // The existing frame coordinator decides whether this source or completed GUI
+  // publication requires new work. Neither this call nor a wake grants native issue.
+  return runtime->ProgressOwnerVideoComposition(*current.workTicket, requiredSource,
+                                                 !runtime->PqOutputContract() &&
+                                                     current.fieldRequirement.sourceScan.scan ==
+                                                         KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
+                                                     current.fieldRequirement.executionScan.scan ==
+                                                         KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
+                                                     current.fieldRequirement.deinterlace ==
+                                                         KODI::VIDEO::VideoScanDeinterlaceIntent::NONE);
 }
 
 bool CWinSystemWaylandVulkan::ProgressOwnerVideoPreparation() noexcept
@@ -10732,7 +11856,8 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   const auto selectedSource = videoFrame ? std::optional{videoFrame->source} : std::nullopt;
   if (previousRuntimeSource != selectedSource)
   {
-    m_ownerPresentationRelease.reset();
+    ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
+    m_ownerPendingSdrRelease.reset();
     // The vblank this selection targeted belongs to the newly selected frame. A retained near-due
     // frame is already late, and an unanchored selection has no target: neither is held.
     const int64_t selectedTargetVblankNs = m_selectedTargetVblankNs.load(std::memory_order_relaxed);
@@ -10945,8 +12070,8 @@ void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
               "WAYLAND_RUNTIME_STATE progression=invoked boundary=VULKAN_BEGIN_RENDER");
     m_loggedRuntimeStateProgression = true;
   }
-  // Consume owner-thread inputs before the controller's single Progress() call in
-  // VulkanRuntimeGenerationController::BeginRender(). In particular, a GUI output request must
+  // Consume owner-thread inputs before the controller's lifecycle progression, independently
+  // of render-scope admission. In particular, a GUI output request must
   // publish its exact PTA target and recipe before generic runtime replacement is considered.
   // PRESENTED feedback is still consumed first and resolves only its sealed transaction; the
   // subsequent controller progression can then observe any newer request without retargeting
@@ -11591,12 +12716,13 @@ void CWinSystemWaylandVulkan::OnOutputPreparationReady() noexcept
   // callback only posts the message; all exact candidate reconciliation remains owner-thread work.
   if (!CheckRuntimeOwnerThread())
     return;
-  ProgressRuntimeStateBeforeRender();
   // This is also the owner wake after renderer reconfiguration. Progress the accepted recipe
   // immediately after its persistent S/I/GUI facts have been revalidated; candidate construction
   // must not wait for a video picture or GUI redraw to call BeginRender().
   if (m_runtimeController)
-    static_cast<void>(m_runtimeController->Progress());
+    static_cast<void>(m_runtimeController->ProgressBeforeRender());
+  else
+    ProgressRuntimeStateBeforeRender();
 }
 
 void CWinSystemWaylandVulkan::RequalifyPersistentPreparationForPendingEnvironmentSuccessor()
@@ -11893,7 +13019,7 @@ void CWinSystemWaylandVulkan::ProgressTerminalVideoProducerBaseline() noexcept
             handoff.runtimeGeneration, m_outputPreparationFactsDiagnostic.reason);
 }
 
-void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement() noexcept
+void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement(bool steadyStateOnly) noexcept
 {
   if (!CheckRuntimeOwnerThread())
     return;
@@ -11939,11 +13065,35 @@ void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement() noexcept
   if (!policy)
     return;
 
+  if (steadyStateOnly)
+  {
+    using namespace KODI::WINDOWING;
+    const auto request = policy->CurrentRequest();
+    const auto* runtime = RuntimeBundle();
+    const auto outputPolicy = runtime ? runtime->OutputPolicy() : std::nullopt;
+    // Only the measured native SDR reuse case is retired here. An SDR source
+    // under a PQ GUI preference may still derive a real preparation request.
+    if (publication.requirement != RuntimeContentRequirement::SDR ||
+        policy->GetContentRequirement() != publication.requirement ||
+        !request || !request->IsValid() || request->domain != RuntimeOutputDomain::SDR ||
+        request->participants != RuntimeOutputParticipants::VIDEO_GUI ||
+        !runtime || !outputPolicy || outputPolicy->encoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+        m_runtimeRecipe.runtimeOutputRequest != request)
+      return;
+  }
+
   const auto update = policy->SetContentRequirement(publication.requirement);
   if (m_pendingRuntimeContentRequirement == publication)
     m_pendingRuntimeContentRequirement.reset();
   if (update.changed)
     OnRuntimeOutputRequestChanged(update.request);
+  else if (steadyStateOnly)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_STEADY_RECONCILE iteration={} cause=runtime_content_requirement",
+        KODI::UTILS::CurrentFlightApplicationIteration());
+    return;
+  }
 
   // An SDR source can participate in a PQ composite when the persistent GUI preference is HDR.
   // Its source ColorPolicy correctly remains SDR, so it will not emit the HDR-source preparation
@@ -12626,7 +13776,7 @@ bool CWinSystemWaylandVulkan::IsRoutineSuccessorOfArmedVideoCandidate(
 }
 
 
-void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
+void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest(bool steadyStateOnly) noexcept
 {
   using namespace KODI::VIDEO;
   using namespace KODI::WINDOWING;
@@ -12643,11 +13793,13 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   const auto consumeExactPendingRequest = [this, &request]()
   {
     std::lock_guard lock(m_videoOutputPreparationMutex);
-    if (m_pendingVideoOutputPreparation && request &&
-        m_pendingVideoOutputPreparation->sourceIdentity == request->sourceIdentity &&
-        m_pendingVideoOutputPreparation->intentGeneration == request->intentGeneration &&
-        *m_pendingVideoOutputPreparation == *request)
-      m_pendingVideoOutputPreparation.reset();
+    if (!m_pendingVideoOutputPreparation || !request ||
+        m_pendingVideoOutputPreparation->sourceIdentity != request->sourceIdentity ||
+        m_pendingVideoOutputPreparation->intentGeneration != request->intentGeneration ||
+        *m_pendingVideoOutputPreparation != *request)
+      return false;
+    m_pendingVideoOutputPreparation.reset();
+    return true;
   };
   const auto retainExactPendingRequest = [this, &request]()
   {
@@ -12752,18 +13904,17 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
           retiringPreparationTarget->generation, retiringPreparationTarget->identity))
     return;
 
-  // This request is no longer deferred behind the armed transaction. Claim only the exact
-  // mailbox value inspected above: a newer source arriving concurrently remains for the next
-  // owner pass instead of being cleared by this older reconciliation.
+  // The compatibility collector keeps its established claim boundary. The
+  // independent lane must first prove REUSE_ACTIVE_DOMAIN; a request needing a
+  // successor must stay queued for the original lifecycle consumer.
+  if (steadyStateOnly)
   {
-    std::lock_guard lock(m_videoOutputPreparationMutex);
-    if (!m_pendingVideoOutputPreparation ||
-        m_pendingVideoOutputPreparation->sourceIdentity != request->sourceIdentity ||
-        m_pendingVideoOutputPreparation->intentGeneration != request->intentGeneration ||
-        *m_pendingVideoOutputPreparation != *request)
+    if (request->desiredEncoding != OutputEncoding::SDR_BT709 ||
+        request->desiredMode != VideoOutputMode::SDR || m_parkedNativeSdrVideoPreparation)
       return;
-    m_pendingVideoOutputPreparation.reset();
   }
+  else if (!consumeExactPendingRequest())
+    return;
 
   const auto policySnapshots = GetVideoColorPolicyAuthority().GetPublished();
   if (!policySnapshots || request->rendererPolicyGeneration != policySnapshots->renderer.generation ||
@@ -12800,6 +13951,9 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
     return;
 
   const bool nativeSdrRequest = !domain->imageDescriptionResourceRequired;
+  if (steadyStateOnly && (!nativeSdrRequest ||
+                          m_runtimeRecipe.runtimeOutputRequest != runtimeOutputRequest))
+    return;
   if (!nativeSdrRequest)
   {
     m_currentNativeSdrVideoPreparationRequest.reset();
@@ -12859,10 +14013,13 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest() noexcept
   // target for the native-SDR VIDEO_GUI successor.
   if (targetNomination == VideoGuiTargetNomination::REUSE_ACTIVE_DOMAIN)
   {
-    consumeExactPendingRequest();
+    if (consumeExactPendingRequest() && steadyStateOnly)
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_STEADY_RECONCILE iteration={} cause=video_output_preparation",
+          KODI::UTILS::CurrentFlightApplicationIteration());
     return;
   }
-  if (targetNomination != VideoGuiTargetNomination::NOMINATE_SUCCESSOR)
+  if (steadyStateOnly || targetNomination != VideoGuiTargetNomination::NOMINATE_SUCCESSOR)
     return;
 
   const auto policy = m_outputPolicyAuthority.RequestSystemNeutral(domain->surfaceEncoding,
@@ -15004,8 +16161,25 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
       }
       return std::nullopt;
     }();
+    // The preparation intent is a rolling frontier, not the accepted frame.
+    // A different picture may own this correlation only with the exact retained
+    // candidate authorization and its existing collector binding.
+    const auto& preparationAuthority = GetVideoOutputPreparationAuthority();
+    const auto retainedFrame = preparationAuthority.PreparedCandidateFrameAuthorization();
+    const bool retainedFrameOwnsTransition =
+        retainedFrame && retainedFrame->IsValid() &&
+        retainedFrame->frameIdentity == authorization.identity &&
+        retainedFrame->frameHandle == authorization.handle &&
+        retainedFrame->candidateScope.presentationGeneration == expectedTarget.targetGeneration &&
+        retainedFrame->candidateScope.presentationIdentity == expectedTarget.targetIdentity &&
+        retainedFrame->candidateScope.outputPolicy == OutputPolicyGenerationIdentity{
+            intent.outputPolicyAuthorityIdentity, intent.outputPolicyGeneration} &&
+        authorization.identity.epoch == intent.sourceIdentity.epoch &&
+        authorization.identity.timelineGeneration == intent.sourceIdentity.timelineGeneration &&
+        retainedFrame->candidateScope.sourceIdentity.sequence <= intent.sourceIdentity.sequence &&
+        preparationAuthority.CandidateCorrelation(*retainedFrame) == coordinatorPendingCorrelation;
     ownsPendingVideoTransition =
-        authorization.identity == intent.sourceIdentity &&
+        (authorization.identity == intent.sourceIdentity || retainedFrameOwnsTransition) &&
         authorization.rendererGeneration == intent.rendererPolicyGeneration &&
         authorization.displayGeneration == intent.displayPolicyGeneration &&
         authorization.settingsGeneration == intent.settingsPolicyGeneration &&
@@ -17121,17 +18295,23 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
                               std::to_string(factsPresent) + ":" +
                               std::to_string(outputSource ? outputSource->sequence : 0) + ":" +
                               std::to_string(sealedTupleValid) + ":" +
+                              std::to_string(outputComplete) + ":" +
+                              std::to_string(outputIdentityExact) + ":" +
+                              std::to_string(descriptionExact) + ":" +
+                              std::to_string(command ? command->mailboxGeneration : 0) + ":" +
+                              std::to_string(static_cast<int>(preflightPending->state)) + ":" +
                               std::to_string(exactWitness);
       if (key != lastWaitingWitness)
       {
         lastWaitingWitness = key;
         KODI_VIDEO_DIAGNOSTIC_LOG(
-            LOGDEBUG,
+            LOGINFO,
             "TRANSITION-ACTIVATION-PREFLIGHT stage=VIDEO_WITNESS result=WAITING factsPresent={} "
             "scopeSource={}:{}:{} frameSource={}:{}:{} commandScope={} commandPreparation={} "
             "composedSource={}:{}:{} sealedTupleValid={} outputComplete={} "
             "outputIdentityExact={} descriptionExact={} "
-            "pendingState={} qualification={} predecessorRetained=true",
+            "pendingState={} qualification={} commandSource={} commandScopeExact={} "
+            "pendingFrameExact={} correlationExact={} predecessorRetained=true",
             factsPresent, scope ? scope->sourceIdentity.epoch : 0,
             scope ? scope->sourceIdentity.sequence : 0,
             scope ? scope->sourceIdentity.timelineGeneration : 0,
@@ -17142,7 +18322,12 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
             outputSource ? outputSource->sequence : 0,
             outputSource ? outputSource->timelineGeneration : 0, sealedTupleValid, outputComplete,
             outputIdentityExact, descriptionExact, static_cast<int>(preflightPending->state),
-            authority.QualificationGeneration());
+            authority.QualificationGeneration(),
+            command ? command->authorization.identity.sequence : 0,
+            command && command->candidatePreparationScope == scope,
+            frame && HasSameVideoPictureIdentity(preflightPending->authorization.identity,
+                                                  frame->frameIdentity),
+            exactCorrelation == correlation);
       }
       return false;
     }
@@ -17289,6 +18474,20 @@ CWinSystemWaylandVulkan::OutputActivationProgressState() const noexcept
   const auto pending = coordinator.GetPending();
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
   const auto activationDeferral = transitionService.Mailbox().ActivationDeferral();
+  const auto& command = transitionService.Observer().CurrentCommand();
+  const auto* candidate = m_runtimeController ? m_runtimeController->StagedExecutionRuntime()
+                                               : nullptr;
+  const auto* sdr = candidate ? candidate->CompletedVideoSdrOutputForPresentation() : nullptr;
+  const auto* pqGraph = candidate ? candidate->PqPresentationGraph() : nullptr;
+  const auto* pq = pqGraph ? pqGraph->RetainedFirstCandidateVideoOutput() : nullptr;
+  if (!pq && pqGraph)
+    pq = pqGraph->ReadyOutput();
+  const auto* outputSource = pq && pq->videoSourceIdentity ? &*pq->videoSourceIdentity
+                            : sdr && sdr->videoSourceIdentity ? &*sdr->videoSourceIdentity
+                                                            : nullptr;
+  const auto* workTicket = pq && pq->workTicket ? &*pq->workTicket
+                           : sdr && sdr->workTicket ? &*sdr->workTicket : nullptr;
+  const auto* outputTarget = pq ? &pq->view.handle : sdr ? &sdr->view.handle : nullptr;
   return {generation.coordinatorLifetimeIdentity.value,
           generation.transitionGeneration,
           generation.outputGeneration,
@@ -17308,10 +18507,30 @@ CWinSystemWaylandVulkan::OutputActivationProgressState() const noexcept
           candidateQualification,
           candidateScope ? candidateScope->sourceIdentity.sequence : 0,
           candidateFrame ? candidateFrame->frameIdentity.sequence : 0,
-          transitionService.Observer().CurrentCommand() &&
-                  transitionService.Observer().CurrentCommand()->candidatePreparationScope &&
-                  transitionService.Observer().CurrentCommand()->preparation
-              ? 1U : 0U};
+          command && command->candidatePreparationScope && command->preparation ? 1U : 0U,
+          command ? command->mailboxGeneration : 0,
+          command ? command->qualificationGeneration : 0,
+          command ? command->authorization.identity.sequence : 0,
+          command ? command->authorization.handle.generation : 0,
+          command && command->candidatePreparationScope
+              ? command->candidatePreparationScope->sourceIdentity.sequence : 0,
+          pending ? pending->authorization.identity.sequence : 0,
+          pending ? pending->authorization.handle.generation : 0,
+          candidate ? candidate->OwnerInstanceIdentity().value : 0,
+          candidate ? candidate->Generation() : 0,
+          outputSource ? outputSource->epoch : 0,
+          outputSource ? outputSource->sequence : 0,
+          outputSource ? outputSource->timelineGeneration : 0,
+          workTicket ? workTicket->identity.authorityGeneration : 0,
+          workTicket ? workTicket->identity.value : 0,
+          outputTarget ? outputTarget->poolGeneration : 0,
+          outputTarget ? outputTarget->slotGeneration : 0,
+          outputTarget ? outputTarget->imageGeneration : 0,
+          pq ? pq->completion.timelineValue : sdr ? sdr->completion.timelineValue : 0,
+          pq ? pq->publicationGeneration : sdr ? sdr->realizationGeneration : 0,
+          pq ? pq->outputTransformGeneration : sdr ? sdr->outputTransformGeneration : 0,
+          candidate && candidate->HasCompletedVideoSdrOutputForPresentation() ? 1U : 0U,
+          candidate && candidate->HasCompletedVideoPqOutputForPresentation() ? 1U : 0U};
 }
 
 bool CWinSystemWaylandVulkan::HasPendingOutputTransition() const noexcept
@@ -21281,8 +22500,8 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
               "reason=IDEMPOTENT_RECIPE_PERSISTED");
     if (m_renderManager != &renderManager)
     {
-      m_ownerVideoSelectionDeadline.reset();
-      m_ownerPresentationRelease.reset();
+      ResetOwnerVideoSelectionDeadline();
+      ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
     }
     m_renderManager = &renderManager;
     KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -21343,8 +22562,8 @@ bool CWinSystemWaylandVulkan::AdmitNativeVideo(
 
   if (m_renderManager != &renderManager)
   {
-    m_ownerVideoSelectionDeadline.reset();
-    m_ownerPresentationRelease.reset();
+    ResetOwnerVideoSelectionDeadline();
+    ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   }
   m_renderManager = &renderManager;
   const auto context = runtime->RendererContext();
@@ -21479,8 +22698,8 @@ void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderMan
     OnRuntimeOutputRequestChanged(update.request);
   }
 
-  m_ownerVideoSelectionDeadline.reset();
-  m_ownerPresentationRelease.reset();
+  ResetOwnerVideoSelectionDeadline();
+  ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   m_renderManager = nullptr;
   {
     std::unique_lock lock(m_videoOutputPreparationMutex);
@@ -21731,8 +22950,8 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
     return;
   if (m_renderManager != &renderManager)
   {
-    m_ownerVideoSelectionDeadline.reset();
-    m_ownerPresentationRelease.reset();
+    ResetOwnerVideoSelectionDeadline();
+    ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
   }
   m_renderManager = &renderManager;
 

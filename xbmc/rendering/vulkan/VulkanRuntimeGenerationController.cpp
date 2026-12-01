@@ -2352,10 +2352,20 @@ bool VulkanRuntimeGenerationController::CanBeginUncorrelatedPqGeometryVideoFrame
   return exactCandidate;
 }
 
-bool VulkanRuntimeGenerationController::BeginRender() noexcept
+VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressBeforeRender() noexcept
 {
   m_host.ProgressRuntimeStateBeforeRender();
-  const auto progress = Progress();
+  return Progress();
+}
+
+bool VulkanRuntimeGenerationController::BeginRender() noexcept
+{
+  return BeginRenderAfterProgress(ProgressBeforeRender());
+}
+
+bool VulkanRuntimeGenerationController::BeginRenderAfterProgress(
+    VulkanRuntimeGenerationProgress progress) noexcept
+{
   const bool generationAdmitted = CanBeginRender(AdmittedGeneration());
   // A PREPARING same-domain PQ geometry successor needs one exact source render to create its
   // normal coordinator correlation. Progress() deliberately remains WAITING until that frame

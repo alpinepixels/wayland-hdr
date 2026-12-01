@@ -381,6 +381,12 @@ public:
   void FrameMove() override;
   bool ProgressOwnerVideoSelection(const CRenderManager* manager,
                                    const KODI::VIDEO::VideoSelectionDeadline& observation) override;
+  void ProgressOwnerVideoAdmission();
+  bool ProgressOwnerReadyVideoSelection();
+  void ProgressOwnerVideoConfiguration();
+  void ProgressOwnerMediaMaintenance();
+  void ProgressOwnerProcessingReexecution();
+  void ProgressOwnerRendererRetirement();
   void Render(bool clear, uint32_t alpha = 255, bool gui = true) override;
   bool FlushRenderer(const RenderFlushRequest& request) override;
   void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) override;

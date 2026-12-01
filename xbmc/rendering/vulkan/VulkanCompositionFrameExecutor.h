@@ -233,6 +233,19 @@ public:
   {
     return HasPendingCompletionToken() ? m_token.timelineValue : 0;
   }
+  [[nodiscard]] bool HasDependentCommandCapacity() const noexcept
+  {
+    return m_commandPool && m_commandPool->FreeSlots() != 0;
+  }
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingSdrContinuation(
+      const VulkanCompletionToken& producer, const VulkanCompletionToken& consumer) const noexcept
+  {
+    if (!m_commandPool || !m_outputTransferred || !m_completionDependency.IsValid() ||
+        PendingCompletionToken() != std::optional{producer} ||
+        m_completionDependency.Token() != producer)
+      return std::nullopt;
+    return m_commandPool->ObservePendingSdrContinuation(m_commandOrigin, producer, consumer);
+  }
   //! Binds the active graph provider when a video graph is admitted after a
   //! GUI-only transaction has already been accepted.
   [[nodiscard]] bool BindVideoProvider(VulkanRuntimeVideoGraphProvider& videoProvider) noexcept;

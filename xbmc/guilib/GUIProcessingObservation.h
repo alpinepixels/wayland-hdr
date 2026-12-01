@@ -23,6 +23,19 @@ struct GUIProcessingObservation
   std::optional<Clock::time_point> earliestDeadline;
   bool requiresCadence{false};
   bool skippedOrNestedTraversal{false};
+  std::optional<Clock::time_point> animationDeadline;
+  bool requiresUnscheduledCadence{false};
+  // Default observations are partial. Only an explicitly qualified traversal
+  // can retire the conservative information/visibility refresh deadline.
+  bool informationDependenciesComplete{false};
+
+  // Only explicitly timed animation observations can relax traversal cadence.
+  // A generic cadence producer or an incomplete observation remains conservative.
+  bool HasOnlyScheduledCadence() const noexcept
+  {
+    return requiresCadence && animationDeadline && !requiresUnscheduledCadence &&
+           !skippedOrNestedTraversal;
+  }
 };
 
 // Collect from the controls actually processed, including materialised list items.
@@ -31,8 +44,12 @@ struct GUIProcessingObservation
 class GUIProcessingObservationScope
 {
 public:
-  GUIProcessingObservationScope() : m_previous(m_current)
+  explicit GUIProcessingObservationScope(
+      std::optional<GUIProcessingObservation::Clock::time_point> nextAnimationDeadline = std::nullopt,
+      bool observeCompleteInformationDependencies = false)
+    : m_previous(m_current), m_nextAnimationDeadline(nextAnimationDeadline)
   {
+    m_observation.informationDependenciesComplete = observeCompleteInformationDependencies;
     if (m_previous)
     {
       m_previous->m_observation.skippedOrNestedTraversal = true;
@@ -66,10 +83,41 @@ public:
     }
   }
 
+  // A dirty transition discovered by the active traversal is already being
+  // serviced. It must not manufacture a second owner notification.
+  static bool IsCollecting() noexcept { return m_current != nullptr; }
+
+  // Unknown providers, skin expressions and opaque dialog processing retain a
+  // bounded refresh obligation. This is not animation/display cadence.
+  static void ObserveUnnotifiedInformation() noexcept
+  {
+    if (m_current)
+      m_current->m_observation.informationDependenciesComplete = false;
+  }
+
   static void ObserveCadence()
   {
     if (m_current)
+    {
       m_current->m_observation.requiresCadence = true;
+      m_current->m_observation.requiresUnscheduledCadence = true;
+    }
+  }
+
+  // A scheduled animation is still active GUI work. It can bound control
+  // traversal without granting any additional publication or presentation authority.
+  static void ObserveAnimation()
+  {
+    if (!m_current)
+      return;
+    if (!m_current->m_nextAnimationDeadline)
+    {
+      ObserveCadence();
+      return;
+    }
+    m_current->m_observation.requiresCadence = true;
+    m_current->m_observation.animationDeadline = m_current->m_nextAnimationDeadline;
+    ObserveDeadline(*m_current->m_nextAnimationDeadline);
   }
 
   static void ObserveSkippedTraversal()
@@ -81,6 +129,7 @@ public:
 private:
   inline static thread_local GUIProcessingObservationScope* m_current{nullptr};
   GUIProcessingObservationScope* const m_previous;
+  const std::optional<GUIProcessingObservation::Clock::time_point> m_nextAnimationDeadline;
   GUIProcessingObservation m_observation;
 };
 } // namespace KODI::GUILIB

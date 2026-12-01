@@ -4905,6 +4905,16 @@ void CWinSystemWayland::InvalidateFrameCallback(uint64_t reason, bool wakeApplic
     appPort->NotifyWorkAvailable(ApplicationWakeReason::CALLBACK_INVALIDATED, oldGeneration);
 }
 
+bool CWinSystemWayland::ReconcileCompletedOwnerFrameCallback()
+{
+  // The timestamp is only a cheap candidate observation. A stale callback or a
+  // completion racing its event publication cannot satisfy the actual event gate.
+  if (!m_frameCallback || m_frameCallbackOutstandingSinceNs.load(std::memory_order_acquire) != 0)
+    return false;
+  uint64_t generation{};
+  return PrepareFrameCallbackNonBlocking(&generation) && generation != 0;
+}
+
 bool CWinSystemWayland::PrepareFrameCallbackNonBlocking(uint64_t* completedCallbackGeneration)
 {
   if (completedCallbackGeneration)

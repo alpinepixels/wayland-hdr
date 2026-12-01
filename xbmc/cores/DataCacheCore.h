@@ -35,6 +35,11 @@ public:
   static CDataCacheCore& GetInstance();
   void Reset();
   void ResetAudioCache();
+  // Non-consuming owner admission. Only UpdateAVInfo consumes the pending change.
+  bool HasPendingAVInfoChanges() const noexcept
+  {
+    return m_hasAVInfoChanges.load(std::memory_order_acquire);
+  }
   bool HasAVInfoChanges();
   void SignalVideoInfoChange();
   void SignalAudioInfoChange();

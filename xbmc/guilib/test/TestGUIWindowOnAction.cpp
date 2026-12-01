@@ -237,6 +237,8 @@ public:
   }
 
   void FrameMove() override { ++m_frameMoves; }
+  bool NeedsFrameMoveDuringDeferredProcessing() const override { return m_requiresFrameMove; }
+  void SetRequiresFrameMove(bool required) { m_requiresFrameMove = required; }
   bool OnAction(const CAction&) override
   {
     ++m_actions;
@@ -261,6 +263,7 @@ private:
   int m_actions{};
   int m_initializations{};
   bool m_supportsRetention{false};
+  bool m_requiresFrameMove{true};
 };
 
 class CTestNestedRenderCallback : public IWindowManagerCallback
@@ -1077,8 +1080,10 @@ TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
   fullscreen->DoProcess(1, dirtyRegions);
   ASSERT_TRUE(fullscreen->HasProcessed());
 
-  // Do not broaden OSD retention to arbitrary empty GUI compositions.
+  // Legacy OSD qualification still requires a dialog. Native publication can
+  // use the processed fullscreen window with no active dialogs.
   EXPECT_FALSE(manager.HasStableVideoOsd());
+  EXPECT_TRUE(manager.HasStableVideoOsd(true));
 
   // Existing ordinary OSD admission must remain unchanged.
   manager.RegisterDialog(osd);
@@ -1120,6 +1125,7 @@ TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
   unrelated->SetProcessed(true);
 
   EXPECT_FALSE(manager.HasStableVideoOsd());
+  EXPECT_FALSE(manager.HasStableVideoOsd(true));
 
   unrelated->SetRunning(false);
   manager.RemoveDialog(5490);
@@ -1689,6 +1695,11 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
 
   fullscreen->SetInvalid();
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+  manager.Process(currentTime++);
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  EXPECT_FALSE(manager.HasDirtyRegions())
+      << "An admitted full native redraw must consume the processed dirty list";
   settle();
   manager.MarkDirty();
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
@@ -2081,6 +2092,160 @@ public:
   void BindToUnit(unsigned int unit) override {}
 };
 } // namespace
+
+TEST(TestGUIWindowTransition, RetainedOwnerServicesOnlyActionableFrameMoves)
+{
+  class CNativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return native; }
+    const std::string GetName() override { return native ? "wayland-vulkan" : "test"; }
+    bool native{true};
+  };
+  class CFrameMoveDialog : public CTestRunningDialog
+  {
+  public:
+    CFrameMoveDialog(int id, bool required) : CTestRunningDialog(id), m_required(required) {}
+    bool NeedsFrameMoveDuringDeferredProcessing() const override { return m_required; }
+    void FrameMove() override { ++moves; }
+    int moves{};
+
+  private:
+    bool m_required;
+  };
+
+  CNativeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* retained = new CFrameMoveDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO, false);
+  auto* dynamic = new CFrameMoveDialog(WINDOW_DIALOG_SEEK_BAR, true);
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(retained));
+  ASSERT_TRUE(manager.Add(dynamic));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  manager.RegisterDialog(retained);
+  retained->SetRunning(true);
+  manager.RegisterDialog(dynamic);
+  dynamic->SetRunning(true);
+  fullscreen->SetRequiresFrameMove(false);
+
+  manager.ServiceOwnerFrameMove(true);
+  EXPECT_EQ(fullscreen->FrameMoves(), 0);
+  EXPECT_EQ(retained->moves, 0);
+  EXPECT_EQ(dynamic->moves, 1);
+  fullscreen->SetRequiresFrameMove(true);
+  manager.ServiceOwnerFrameMove(true);
+  EXPECT_EQ(fullscreen->FrameMoves(), 1);
+  EXPECT_EQ(retained->moves, 0);
+  EXPECT_EQ(dynamic->moves, 2);
+
+  // Losing the retained observation or leaving the native backend restores the
+  // complete compatibility contract, regardless of per-window opt-in.
+  fullscreen->SetRequiresFrameMove(false);
+  manager.ServiceOwnerFrameMove(false);
+  manager.FrameMove();
+  winSystem.native = false;
+  manager.ServiceOwnerFrameMove(true);
+  EXPECT_EQ(fullscreen->FrameMoves(), 4);
+  EXPECT_EQ(retained->moves, 3);
+  EXPECT_EQ(dynamic->moves, 5);
+  manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  manager.Remove(WINDOW_DIALOG_SEEK_BAR);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+}
+
+TEST(TestGUIWindowTransition, RetainedOwnerDrainsQueuedDeletionWithoutWindowTraversal)
+{
+  class CNativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
+    const std::string GetName() override { return "wayland-vulkan"; }
+  };
+  class CDeletedWindow : public CGUIWindow
+  {
+  public:
+    CDeletedWindow(int id, int& releases) : CGUIWindow(id, ""), m_releases(releases) {}
+    void FreeResources(bool force) override
+    {
+      ++m_releases;
+      CGUIWindow::FreeResources(force);
+    }
+
+  private:
+    int& m_releases;
+  };
+
+  CNativeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  int releases = 0;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(new CDeletedWindow(5901, releases)));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  fullscreen->SetRequiresFrameMove(false);
+
+  const auto generation = port.current->WorkAvailable().SnapshotGuiWork();
+  manager.Delete(5901);
+  EXPECT_EQ(releases, 0);
+  EXPECT_NE(port.current->WorkAvailable().SnapshotGuiWork(), generation);
+  manager.ServiceOwnerFrameMove(true);
+  EXPECT_EQ(releases, 1);
+  EXPECT_EQ(fullscreen->FrameMoves(), 0);
+  manager.ServiceOwnerFrameMove(true);
+  EXPECT_EQ(releases, 1);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+}
+
+TEST(TestGUIWindowTransition, NativeOwnerCloseContinuationSurvivesRetainedProcessing)
+{
+  class CNativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
+    const std::string GetName() override { return "wayland-vulkan"; }
+  };
+  CNativeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* target = new CTestAnimatedWindow(5902);
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(target));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  fullscreen->SetRequiresFrameMove(false);
+  manager.ActivateWindow(5902);
+  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_FULLSCREEN_VIDEO);
+  manager.ServiceOwnerFrameMove(true);
+  EXPECT_EQ(fullscreen->FrameMoves(), 1);
+  EXPECT_EQ(manager.GetActiveWindow(), WINDOW_FULLSCREEN_VIDEO);
+  const auto generation = port.current->WorkAvailable().SnapshotGuiWork();
+  manager.AfterRender();
+  EXPECT_NE(port.current->WorkAvailable().SnapshotGuiWork(), generation);
+  manager.ServiceOwnerFrameMove(true);
+  EXPECT_EQ(manager.GetActiveWindow(), 5902);
+  EXPECT_EQ(target->Initializations(), 1);
+  manager.ServiceOwnerFrameMove(true);
+  EXPECT_EQ(target->Initializations(), 1);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+  manager.Remove(5902);
+}
 
 TEST(TestGUILargeTextureWake, SuccessfulCompletionPublishesImageAndWakesOwner)
 {
@@ -2518,44 +2683,9 @@ TEST(TestGUIProcessingObservation, AnimatedTextureReportsCadenceUntilFiniteLoopC
   }
 }
 
-TEST(TestGUIProcessingObservation, IdleDeadlineRespectsEarliestDeadlineAndPollingCeiling)
-{
-  using namespace std::chrono_literals;
-  using KODI::APPLICATION::SettledGuiDeadlineWaitBoundMs;
-  using KODI::GUILIB::GUIProcessingObservation;
-  const auto now = GUIProcessingObservation::Clock::time_point{};
-  GUIProcessingObservation observation;
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, false, observation, now), 500.0f);
-  observation.earliestDeadline = now + 42ms;
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, false, observation, now), 42.0f);
-  observation.earliestDeadline = now + 230ms;
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, false, observation, now), 230.0f);
-  observation.earliestDeadline = now + 700ms;
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, false, observation, now), 500.0f);
-  observation.earliestDeadline = now - 1ms;
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, false, observation, now), 0.0f);
-}
-
-TEST(TestGUIProcessingObservation, IdleDeadlineRejectsMissingIncompleteOrActiveObservations)
-{
-  using KODI::APPLICATION::SettledGuiDeadlineWaitBoundMs;
-  using KODI::GUILIB::GUIProcessingObservation;
-  const auto now = GUIProcessingObservation::Clock::time_point{};
-  GUIProcessingObservation observation;
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, false, std::nullopt, now), 16.0f);
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, false, false, observation, now), 16.0f);
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, true, observation, now), 16.0f);
-  observation.requiresCadence = true;
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, false, observation, now), 16.0f);
-  observation.requiresCadence = false;
-  observation.skippedOrNestedTraversal = true;
-  EXPECT_FLOAT_EQ(SettledGuiDeadlineWaitBoundMs(16.0f, true, false, observation, now), 16.0f);
-}
-
 TEST(TestGUIProcessingObservation, EmptyUnloadedMultiImageDoesNotRequireCadence)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;
-  using KODI::APPLICATION::SettledGuiDeadlineWaitBoundMs;
   // Exercise the actual directory observation used by CGUIMultiImage::Process,
   // without allocating GUI textures or starting asynchronous directory jobs.
   class CMultiImageObservation : public CGUIMultiImage
@@ -2569,7 +2699,6 @@ TEST(TestGUIProcessingObservation, EmptyUnloadedMultiImageDoesNotRequireCadence)
   };
 
   using Image = CMultiImageObservation;
-  const auto now = KODI::GUILIB::GUIProcessingObservation::Clock::time_point{};
   struct Case
   {
     decltype(Image::UNLOADED) state;
@@ -2587,68 +2716,7 @@ TEST(TestGUIProcessingObservation, EmptyUnloadedMultiImageDoesNotRequireCadence)
     const auto observation = pass.GetObservation();
     EXPECT_EQ(test.requiresCadence, observation.requiresCadence);
     EXPECT_FALSE(observation.earliestDeadline);
-    EXPECT_FLOAT_EQ(test.requiresCadence ? 16.0f : 500.0f,
-                    SettledGuiDeadlineWaitBoundMs(16.0f, true, false, observation, now));
   }
-}
-
-TEST(TestGUIProcessingObservation, EarlyVideoSelectionPreservesGuiAndHistoricalCadence)
-{
-  using namespace std::chrono_literals;
-  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
-  using KODI::GUILIB::GUIProcessingObservation;
-  const auto now = GUIProcessingObservation::Clock::time_point{};
-  GUIProcessingObservation observation;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 22'000'000, true, observation, now),
-                  22.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 80'000'000, true, observation, now),
-                  33.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 22'000'000, false, observation, now),
-                  7.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 22'000'000, true, std::nullopt, now),
-                  7.0f);
-  observation.requiresCadence = true;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 22'000'000, true, observation, now),
-                  7.0f);
-  observation.requiresCadence = false;
-  observation.skippedOrNestedTraversal = true;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 22'000'000, true, observation, now),
-                  7.0f);
-  observation.skippedOrNestedTraversal = false;
-  observation.earliestDeadline = now + 11ms;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 22'000'000, true, observation, now),
-                  11.0f);
-  observation.earliestDeadline = now - 1ms;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 22'000'000, true, observation, now),
-                  0.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(7.0f, 0, false, observation, now), 0.0f);
-}
-
-TEST(TestGUIProcessingObservation, EarlyVideoSelectionAllowsOnlyStableProcessInfo)
-{
-  using KODI::APPLICATION::EarlyVideoSelectionGuiEligible;
-  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
-  using KODI::GUILIB::GUIProcessingObservation;
-  using namespace std::chrono_literals;
-  EXPECT_TRUE(EarlyVideoSelectionGuiEligible(false, false, false, false));
-  EXPECT_FALSE(EarlyVideoSelectionGuiEligible(true, false, false, false));
-  EXPECT_FALSE(EarlyVideoSelectionGuiEligible(false, true, false, false));
-  EXPECT_FALSE(EarlyVideoSelectionGuiEligible(false, false, true, false));
-  EXPECT_FALSE(EarlyVideoSelectionGuiEligible(true, true, true, false));
-  const bool eligible = EarlyVideoSelectionGuiEligible(true, true, true, true);
-  ASSERT_TRUE(eligible);
-  const auto now = GUIProcessingObservation::Clock::time_point{};
-  GUIProcessingObservation observation;
-  observation.earliestDeadline = now + 18ms;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, eligible, observation, now),
-                  18.0f);
-  observation.requiresCadence = true;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, eligible, observation, now),
-                  1.0f);
-  observation.requiresCadence = false;
-  observation.skippedOrNestedTraversal = true;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, eligible, observation, now),
-                  1.0f);
 }
 
 // Use the real Process Info open/close paths with synthetic skin loading.
@@ -2721,52 +2789,11 @@ TEST(TestGUIWindowTransition, PlayerProcessInfoIsModalWithoutNestedRenderLoop)
   manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
 }
 
-TEST(TestGUIProcessingObservation, RetainedSelectionFallbackHonorsRefreshAndGuiDeadline)
+TEST(TestGUIProcessingObservation, CompatibilityRetainedFeedbackBound)
 {
-  using namespace std::chrono_literals;
-  using KODI::APPLICATION::EarlyVideoSelectionWaitBoundMs;
   using KODI::APPLICATION::RetainedGuiFeedbackWaitBoundMs;
-  using KODI::GUILIB::GUIProcessingObservation;
-  const auto now = GUIProcessingObservation::Clock::time_point{};
-  GUIProcessingObservation observation;
-  const float retainedBound = RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 20'000'000);
-  observation.requiresCadence = true;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, true, observation, now),
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 20'000'000),
                   1000.0f / 144.0f);
-  observation.earliestDeadline = now + 2ms;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, true, observation, now),
-                  2.0f);
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(1.0f, 25'000'000, true, observation, now), 1.0f);
-  observation.earliestDeadline = now - 1ms;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, false, observation, now),
-                  0.0f);
-  observation.requiresCadence = false;
-  observation.skippedOrNestedTraversal = true;
-  EXPECT_FLOAT_EQ(EarlyVideoSelectionWaitBoundMs(retainedBound, 25'000'000, true, observation, now),
-                  retainedBound);
-}
-
-TEST(TestGUIProcessingObservation, PostPresentationCallbackUsesBoundedCurrentObservation)
-{
-  using namespace std::chrono_literals;
-  using KODI::APPLICATION::PostPresentationCallbackWaitBoundMs;
-  using KODI::GUILIB::GUIProcessingObservation;
-  const auto now = GUIProcessingObservation::Clock::time_point{};
-  GUIProcessingObservation observation;
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now),
-                  1000.0f / 144.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(24.0f, true, observation, now), 20.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(0.0f, true, observation, now), 0.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, false, observation, now), 0.0f);
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, std::nullopt, now), 0.0f);
-  observation.earliestDeadline = now + 2ms;
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now), 2.0f);
-  observation.earliestDeadline = now - 1ms;
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now), 0.0f);
-  observation.earliestDeadline.reset();
-  observation.requiresCadence = true;
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now), 0.0f);
-  observation.requiresCadence = false;
-  observation.skippedOrNestedTraversal = true;
-  EXPECT_FLOAT_EQ(PostPresentationCallbackWaitBoundMs(144.0f, true, observation, now), 0.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 2'000'000), 2.0f);
+  EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 0.0f, 50.0f, 20'000'000), 1.0f);
 }

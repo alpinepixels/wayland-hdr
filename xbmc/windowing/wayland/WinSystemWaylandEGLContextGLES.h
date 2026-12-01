@@ -34,6 +34,7 @@ class CWinSystemWaylandEGLContextGLES : public CWinSystemWaylandEGLContext,
                                         public CRenderSystemGLESImpl
 {
 public:
+  using CWinSystemWaylandEGLContext::Register;
   static void Register();
   static std::unique_ptr<CWinSystemBase> CreateWinSystem();
 

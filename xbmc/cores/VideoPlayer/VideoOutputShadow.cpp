@@ -185,7 +185,8 @@ bool RoutinePredecessorFrameDuringCandidateSuccessor(
       current->candidateFrameAuthorization->frameHandle == candidateAuthorization.handle &&
       scope.sourceIdentity.epoch == candidateIdentity.epoch &&
       scope.sourceIdentity.timelineGeneration == candidateIdentity.timelineGeneration &&
-      scope.sourceIdentity.sequence <= candidateIdentity.sequence &&
+      current->candidateFrameAuthorization->candidateScope.sourceIdentity.sequence <=
+          scope.sourceIdentity.sequence &&
       HasSameQualifiedOutputPolicyContract(current->policy, incoming.policy);
 
   // The PQ candidate's immutable first-frame authorization may precede the rolling

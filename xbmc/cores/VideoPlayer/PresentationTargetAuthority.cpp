@@ -7,6 +7,7 @@
  */
 
 #include "PresentationTargetAuthority.h"
+#include "utils/FlightOwnerCausality.h"
 
 #include <limits>
 
@@ -15,8 +16,22 @@ namespace KODI::VIDEO
 
 PresentationTargetCoordinatorSnapshot PresentationTargetAuthority::Snapshot() const
 {
-  std::scoped_lock lock(m_mutex);
-  return m_coordinator.Snapshot();
+  if (!KODI::UTILS::CAUSAL::Enabled())
+  {
+    std::scoped_lock lock(m_mutex);
+    return m_coordinator.Snapshot();
+  }
+  const auto start = KODI::UTILS::FlightRecorderMonotonicNowNs();
+  std::unique_lock lock(m_mutex);
+  const auto acquired = KODI::UTILS::FlightRecorderMonotonicNowNs();
+  const auto snapshot = m_coordinator.Snapshot();
+  const auto sampled = KODI::UTILS::FlightRecorderMonotonicNowNs();
+  lock.unlock();
+  KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::AUTHORITY_LOCK, KODI::UTILS::FlightEvent::COMPLETE,
+      0, {KODI::UTILS::CurrentFlightApplicationIteration(), 0, start, acquired, sampled,
+          snapshot.active ? snapshot.active->generation.value : 0,
+          snapshot.preparing ? snapshot.preparing->generation.value : 0});
+  return snapshot;
 }
 
 std::optional<PresentationTargetGeneration> PresentationTargetAuthority::BeginPreparing(

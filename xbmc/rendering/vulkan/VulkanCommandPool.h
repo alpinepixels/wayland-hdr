@@ -358,6 +358,12 @@ public:
   //! Observation only: no GPU query, submission, command reclamation or ownership transfer.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingRuntimeCompletion(
       const VulkanCommandOrigin& origin) const noexcept;
+  //! Observation only. The caller must own the accepted dependent SDR read. Return its
+  //! marker only when no other accepted command would lose independent observation.
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingSdrContinuation(
+      const VulkanCommandOrigin& origin,
+      const VulkanCompletionToken& producer,
+      const VulkanCompletionToken& consumer) const noexcept;
   [[nodiscard]] VulkanCommandShutdownResolveStatus ResolveShutdownObligation(
       const VulkanCommandShutdownObligation& obligation,
       uint64_t timeoutNanoseconds) noexcept;
@@ -424,6 +430,9 @@ private:
   float m_timestampPeriod{};
   bool m_gpuTimestampCapture{};
   std::vector<Slot> m_slots;
+  // Capacity is reserved with the pool. Only successfully accepted submissions
+  // enter this list; slot reclamation removes the exact entry before reuse.
+  std::vector<std::size_t> m_pendingCompletionSlots;
   bool m_abandonedForDeviceTeardown{};
   bool m_lastSubmitAttempted{};
   VkResult m_lastSubmitResult{VK_SUCCESS};

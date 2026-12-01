@@ -7,6 +7,7 @@
  */
 
 #include "RenderManager.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/RenderEligibilityDiagnostics.h"
 
 #include "RenderFlushTransaction.h"
@@ -774,6 +775,7 @@ CRenderManager::CRenderManager(CDVDClock& clock, IRenderMsg* player)
       return session;
     }())
 {
+  m_ownerRetirementHandles.reserve(static_cast<size_t>(m_QueueSize));
 }
 
 CRenderManager::CRenderManager(
@@ -805,6 +807,7 @@ CRenderManager::CRenderManager(
       return session;
     }())
 {
+  m_ownerRetirementHandles.reserve(static_cast<size_t>(m_QueueSize));
 }
 
 CRenderManager::CRenderManager(
@@ -834,6 +837,7 @@ CRenderManager::CRenderManager(
       return session;
     }())
 {
+  m_ownerRetirementHandles.reserve(static_cast<size_t>(m_QueueSize));
 }
 
 bool CRenderManager::RendererLifecycleMutationAllowed(bool isProcessThread)
@@ -3636,6 +3640,26 @@ void CRenderManager::ObserveVideoRuntimeQualification(
   static_cast<void>(m_runtimeQualificationProbe.Observe(presentation, evidence));
 }
 
+void CRenderManager::NotifyOwnerMediaMaintenance()
+{
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->UsesNativeOwnerMediaExecution())
+    return;
+  const auto port = CServiceBroker::GetAppPort();
+  if (port)
+    port->NotifyWorkAvailable(ApplicationWakeReason::RENDER_MANAGER_MAINTENANCE);
+}
+
+void CRenderManager::NotifyOwnerRendererRetirement() noexcept
+{
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->UsesNativeOwnerMediaExecution())
+    return;
+  const auto port = CServiceBroker::GetAppPort();
+  if (port)
+    port->NotifyWorkAvailable(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT);
+}
+
 void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
 {
   {
@@ -3645,8 +3669,10 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
       m_pRenderer->SetVideoSettings(settings);
     }
   }
-  // The owner thread decides on its next FrameMove whether this repaints a paused picture.
+  // The owner thread decides whether this repaints a paused picture. Publish an
+  // explicit maintenance wake rather than relying on an unrelated render traversal.
   m_processingReexecutionRequested.store(true, std::memory_order_release);
+  NotifyOwnerMediaMaintenance();
 }
 
 KODI::VIDEO::OutputPreparationPublicationResult
@@ -4321,6 +4347,9 @@ bool CRenderManager::CancelUnsubmittedVideoGuiCandidate(
       return false;
 
     endedDeferral = m_outputAuthorizationMailbox.EndActivationDeferral(reservation.correlation);
+    m_outputShadowMailboxActivationDeferred.store(
+        !endedDeferral && m_outputAuthorizationMailbox.ActivationDeferral().has_value(),
+        std::memory_order_release);
     if (!endedDeferral)
       return false;
     // Cancellation retires the unsuccessful candidate, not the
@@ -4444,14 +4473,20 @@ CRenderManager::BeginVulkanOutputActivationDeferral(
 
   const bool begun =
       m_outputAuthorizationMailbox.BeginActivationDeferral(correlation);
+  if (begun)
+    m_outputShadowMailboxActivationDeferred.store(true, std::memory_order_release);
 
   if (!begun)
   {
     const auto existing =
         m_outputAuthorizationMailbox.ActivationDeferral();
+    m_outputShadowMailboxActivationDeferred.store(existing.has_value(),
+                                                   std::memory_order_release);
 
     if (existing == correlation)
+    {
       return VulkanOutputActivationDeferralResult::BEGUN;
+    }
 
     CLog::Log(LOGINFO,
               "TRANSITION-OUTPUT-DEFERRAL result=WAITING stage=MAILBOX "
@@ -4589,6 +4624,9 @@ bool CRenderManager::EndVulkanOutputActivationDeferral(
   {
     std::lock_guard lock(m_outputShadowMutex);
     ended = m_outputAuthorizationMailbox.EndActivationDeferral(correlation);
+    m_outputShadowMailboxActivationDeferred.store(
+        !ended && m_outputAuthorizationMailbox.ActivationDeferral().has_value(),
+        std::memory_order_release);
   }
   if (ended)
     DrainOutputShadowMailbox();
@@ -4800,6 +4838,9 @@ void CRenderManager::CancelVulkanOutputActivation(
     if (reservation.coordinator.IsValid())
       m_outputShadowObserver.CancelCoordinatorActivation(reservation.coordinator);
     ended = m_outputAuthorizationMailbox.EndActivationDeferral(correlation);
+    m_outputShadowMailboxActivationDeferred.store(
+        !ended && m_outputAuthorizationMailbox.ActivationDeferral().has_value(),
+        std::memory_order_release);
   }
   if (ended)
     DrainOutputShadowMailbox();
@@ -4999,8 +5040,12 @@ bool CRenderManager::CollectCandidateFramePreparation(
     std::unique_lock lock(m_presentlock);
     const auto current = GetCurrentPresentation();
     const auto* frame = retention ? GetRetainedCandidateFrameLocked(*retention) : &current;
+    // A retained candidate may outlive ordinary scheduler supersession. Its exact
+    // lease lookup above validates the retirement reason and candidate authority;
+    // ordinary CURRENT collection must still reject revoked work.
     if (!frame || frame->identity != ticket->source || frame->handle != ticket->handle ||
-        frame->workTicket != std::optional{completedTicket} || frame->workTicketRevoked ||
+        frame->workTicket != std::optional{completedTicket} ||
+        (!retention && frame->workTicketRevoked) ||
         !IsVideoPresentationWorkAuthorityCurrentLocked(completedTicket))
       return false;
     const auto scope = m_outputPreparationAuthority.CandidateScope();
@@ -6496,6 +6541,8 @@ bool CRenderManager::Configure(const VideoPicture& picture,
                                int buffers)
 {
 
+  bool sameSourceLayout = false;
+  bool frameRateChanged = false;
   // Check renderer configuration and presentation admission as one qualified
   // snapshot. The global order for these authorities is m_statelock followed
   // by m_presentlock.
@@ -6524,6 +6571,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
       m_pRenderer->RefreshPresentationGeometry(picture, orientation);
       m_configuredCadenceSourceLifetime =
           VideoSourceLifetimeIdentity::FromPicture(picture.identity);
+      sameSourceLayout = true;
       if (m_fps != fps)
       {
         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
@@ -6531,13 +6579,20 @@ bool CRenderManager::Configure(const VideoPicture& picture,
         m_fps = fps;
         m_pRenderer->SetFps(fps);
         m_bTriggerUpdateResolution = true;
-        // Clear stale vsync/late-frame state from the old framerate; CheckEnableClockSync() will recalibrate on the next FrameMove on the main thread.
+        // Clear stale vsync/late-frame state from the old framerate; the owner media-maintenance
+        // notification recalibrates clock policy.
         m_clockSync.Reset();
         m_dvdClock.SetVsyncAdjust(0);
         m_lateframes = -1;
+        frameRateChanged = true;
       }
-      return true;
     }
+  }
+  if (sameSourceLayout)
+  {
+    if (frameRateChanged)
+      NotifyOwnerMediaMaintenance();
+    return true;
   }
 
   CLog::Log(LOGDEBUG,
@@ -7087,6 +7142,7 @@ bool CRenderManager::Configure()
   if (result)
   {
     m_QueueSize = queueSize;
+    m_ownerRetirementHandles.reserve(static_cast<size_t>(m_QueueSize));
 
     m_playerPort->UpdateRenderInfo(info);
     m_playerPort->UpdateGuiRender(true);
@@ -7099,6 +7155,10 @@ bool CRenderManager::Configure()
 
     for (auto& slot : m_slots)
       slot = {};
+
+    // Reconciliation above must have terminalized every previous generation before pool reset.
+    m_ownerRetirementHandles.clear();
+    m_ownerRetirementPending.store(false, std::memory_order_release);
 
     for (int i = 1; i < m_QueueSize; ++i)
       m_slots[i].state = RenderSlotState::FREE;
@@ -7180,6 +7240,153 @@ bool CRenderManager::Configure()
   return result;
 }
 
+void CRenderManager::ProgressOwnerRendererRetirement()
+{
+  const bool traceRetirement = KODI::UTILS::CAUSAL::Enabled();
+  const auto traceStart = traceRetirement ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  if (!m_ownerRetirementPending.load(std::memory_order_acquire))
+  {
+    if (traceRetirement)
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RETIREMENT_SERVICE,
+          KODI::UTILS::FlightEvent::COMPLETE, 0,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), traceStart});
+    return;
+  }
+
+  const auto reaperNow = std::chrono::steady_clock::now();
+  std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
+  const auto traceAcquired = traceRetirement ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  uint64_t traceRetiring = 0;
+  uint64_t traceQueued = 0;
+
+  CBaseRenderer* renderer{nullptr};
+  {
+    std::unique_lock stateLock(m_statelock);
+    renderer = m_pRenderer;
+  }
+
+  {
+    std::unique_lock presentationLock(m_presentlock);
+    ++m_retirementReaperHeartbeatSequence;
+    m_lastRetirementReaperHeartbeat = reaperNow;
+    if (traceRetirement)
+    {
+      traceRetiring = m_ownerRetirementHandles.size();
+      traceQueued = m_queued.size();
+    }
+  }
+
+  // Acknowledge logical retirement before attempting physical release. Both operations retain
+  // the exact slot generation and execute without RenderManager state/presentation locks held.
+  DrainRendererRetirementNotifications(renderer);
+  PollRetiringRendererResourcesOnce(renderer, "owner-renderer-retirement");
+
+  bool configurationPending = false;
+  {
+    std::unique_lock stateLock(m_statelock);
+    configurationPending = m_renderState == STATE_CONFIGURING;
+  }
+  const bool retirementDrained =
+      !m_ownerRetirementPending.load(std::memory_order_acquire);
+
+  const auto traceEnd = traceRetirement ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  lifecycleLock.unlock();
+  if (traceRetirement)
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RETIREMENT_SERVICE,
+        KODI::UTILS::FlightEvent::COMPLETE, retirementDrained ? 2 : 1,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), traceStart, traceAcquired,
+         traceEnd, traceRetiring, traceQueued, configurationPending});
+  if (configurationPending && retirementDrained)
+    NotifyOwnerMediaMaintenance();
+}
+
+void CRenderManager::ProgressOwnerVideoAdmission()
+{
+  std::unique_lock presentationLock(m_presentlock);
+  m_bRenderGUI = true;
+}
+
+void CRenderManager::ProgressOwnerVideoConfiguration()
+{
+  {
+    std::unique_lock presentationLock(m_presentlock);
+    m_bRenderGUI = true;
+  }
+
+  bool configurePending = false;
+  {
+    std::unique_lock stateLock(m_statelock);
+    configurePending = m_renderState == STATE_CONFIGURING;
+  }
+  if (!configurePending)
+    return;
+
+  if (m_ownerConfigurationWaitingForRetirement.load(std::memory_order_acquire))
+  {
+    if (m_ownerRetirementPending.load(std::memory_order_acquire))
+      return;
+    m_ownerConfigurationWaitingForRetirement.store(false, std::memory_order_release);
+  }
+
+  if (!Configure())
+  {
+    if (m_ownerRetirementPending.load(std::memory_order_acquire))
+      m_ownerConfigurationWaitingForRetirement.store(true, std::memory_order_release);
+    return;
+  }
+  m_ownerConfigurationWaitingForRetirement.store(false, std::memory_order_release);
+
+  UpdateLatencyTweak();
+  FrameWait(50ms);
+  UpdateResolution();
+  {
+    std::unique_lock stateLock(m_statelock);
+    if (m_renderState == STATE_CONFIGURED)
+      CheckEnableClockSync();
+  }
+
+  static_cast<void>(PrepareSubtitleContent(true));
+  UpdateOwnerGuiRenderState();
+}
+
+void CRenderManager::ProgressOwnerMediaMaintenance()
+{
+  bool configurePending = false;
+  {
+    std::unique_lock stateLock(m_statelock);
+    configurePending = m_renderState == STATE_CONFIGURING;
+  }
+  if (configurePending)
+    ProgressOwnerVideoConfiguration();
+
+  UpdateResolution();
+  {
+    std::unique_lock stateLock(m_statelock);
+    if (m_renderState == STATE_CONFIGURED)
+    {
+      CheckEnableClockSync();
+      ProgressProcessingReexecution();
+    }
+  }
+
+  // Legacy renderer captures are serviced on their request/release notification. Vulkan video
+  // capture is associated with the exact presented frame in ServiceVideoCaptures().
+  ManageCaptures();
+  if (PrepareSubtitleContent(true))
+  {
+    std::unique_lock presentationLock(m_presentlock);
+    m_bRenderGUI = true;
+  }
+  UpdateOwnerGuiRenderState();
+}
+
+void CRenderManager::ProgressOwnerProcessingReexecution()
+{
+  std::unique_lock stateLock(m_statelock);
+  if (m_renderState == STATE_CONFIGURED)
+    ProgressProcessingReexecution();
+}
+
 void CRenderManager::PollRetiringRendererResourcesOnce(
     CBaseRenderer* renderer,
     const char* terminalizationSource)
@@ -7195,36 +7402,35 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
   {
     std::unique_lock presentationLock(m_presentlock);
 
-    // Snapshot only exact backend-retained RETIRING generations whose logical
-    // retirement notification has already been acknowledged. Renderer calls
-    // happen after this lock is dropped.
-    for (int index = 1; index < m_QueueSize; ++index)
+    // Snapshot only exact generation-qualified retirement obligations. The owner list is
+    // populated at RETIRING transition and pruned at terminal release; no slot-table scan.
+    // ReleaseRetiringFrame removes the current handle. Iterate backwards so erasure cannot
+    // invalidate the remaining lower-index obligations.
+    for (size_t retirementIndex = m_ownerRetirementHandles.size(); retirementIndex > 0;
+         --retirementIndex)
     {
-      RenderSlotRecord& slot = m_slots[index];
-
-      if (slot.state != RenderSlotState::RETIRING)
-        continue;
-
-      if (!slot.presentation.has_value())
+      const RenderFrameHandle handle = m_ownerRetirementHandles[retirementIndex - 1];
+      if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
       {
-        CLog::LogF(
-            LOGERROR,
-            "SLOTREGISTRY replacement reaper found RETIRING slot without "
-            "presentation slot={}",
-            index);
+        CLog::LogF(LOGERROR, "SLOTREGISTRY invalid owner retirement handle={}",
+                   handle.ToString());
+        continue;
+      }
+
+      RenderSlotRecord& slot = m_slots[handle.index];
+      if (slot.state != RenderSlotState::RETIRING || !slot.presentation.has_value())
+      {
+        CLog::LogF(LOGERROR, "SLOTREGISTRY stale owner retirement handle={} state={}",
+                   handle.ToString(), static_cast<int>(slot.state));
         continue;
       }
 
       const PresentationFrame retiringFrame = *slot.presentation;
-      const RenderFrameHandle& handle = retiringFrame.handle;
-
-      if (!handle.QueueIndexValid(m_QueueSize) ||
-          !handle.HasGeneration() ||
-          m_backendHandles[handle.index] != handle)
+      if (retiringFrame.handle != handle || m_backendHandles[handle.index] != handle)
       {
         KODI_VIDEO_DIAGNOSTIC_LOGF(
             LOGERROR,
-            "FRAMEOWNER replacement reaper stale retiring ownership {} "
+            "FRAMEOWNER retirement reaper stale retiring ownership {} "
             "currentGeneration={}",
             retiringFrame.ToString(),
             handle.QueueIndexValid(m_QueueSize) ? m_backendHandles[handle.index].generation : 0);
@@ -7245,7 +7451,7 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
 
         KODI_VIDEO_DIAGNOSTIC_LOG(
             terminalized ? LOGDEBUG : LOGERROR,
-            "FRAMEOWNER replacement lifecycle operation=terminal-release "
+            "FRAMEOWNER retirement lifecycle operation=terminal-release "
             "handle={} identity={}:{}:{} "
             "backendReleaseResult=NOT_REQUIRED rmTerminalization={}",
             handle.ToString(), retiringFrame.identity.epoch, retiringFrame.identity.sequence,
@@ -7263,9 +7469,8 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
   std::vector<RendererReleaseAttempt> backendReleaseAttempts;
   backendReleaseAttempts.reserve(backendReleaseCandidates.size());
 
-  // External renderer operations. Configure() retains renderer lifecycle
-  // authority across replacement, while no RenderManager state/presentation/
-  // data lock is held here.
+  // External renderer operations run while the caller retains renderer lifecycle authority,
+  // without holding RenderManager state/presentation/data locks.
   for (const PresentationFrame& frame : backendReleaseCandidates)
   {
     bool releaseAuthorized{false};
@@ -7295,15 +7500,35 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
     if (!releaseAuthorized)
       continue;
 
+    const bool traceRelease = KODI::UTILS::CAUSAL::Enabled();
+    const auto releaseStart = traceRelease ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     const RendererReleaseStatus status =
         renderer ? renderer->TryReleaseBuffer(frame.handle)
                  : RendererReleaseStatus::BACKEND_ERROR;
+    if (traceRelease)
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RETIREMENT_RELEASE,
+          KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(status),
+          {KODI::UTILS::CurrentFlightApplicationIteration(), frame.identity.epoch,
+           frame.identity.sequence, frame.identity.timelineGeneration,
+           uint64_t(frame.handle.index), frame.handle.generation, releaseStart,
+           KODI::UTILS::FlightRecorderMonotonicNowNs(),
+           frame.workTicket ? frame.workTicket->identity.authorityGeneration : 0,
+           frame.workTicket ? frame.workTicket->identity.value : 0});
 
     backendReleaseAttempts.push_back({frame, status});
   }
 
   if (backendReleaseAttempts.empty())
+  {
+    std::unique_lock presentationLock(m_presentlock);
+    m_ownerRetirementPending.store(!m_ownerRetirementHandles.empty(),
+                                   std::memory_order_release);
+    if (m_playerPort)
+      m_playerPort->UpdateRenderBuffers(
+          m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
+          CountSlots(RenderSlotState::FREE));
     return;
+  }
 
   {
     std::unique_lock presentationLock(m_presentlock);
@@ -7324,7 +7549,7 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
           m_backendHandles[handle.index] != handle)
       {
         KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
-                                   "FRAMEOWNER replacement ignoring stale backend release result "
+                                   "FRAMEOWNER retirement ignoring stale backend release result "
                                    "handle={}",
                                    handle.ToString());
         continue;
@@ -7339,7 +7564,7 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
       {
         KODI_VIDEO_DIAGNOSTIC_LOG(
             level,
-            "FRAMEOWNER replacement lifecycle operation=terminal-release "
+            "FRAMEOWNER retirement lifecycle operation=terminal-release "
             "handle={} identity={}:{}:{} state={} retirementReason={} "
             "rendererGeneration={} releaseResult={} action={}",
             handle.ToString(), current->identity.epoch, current->identity.sequence,
@@ -7369,7 +7594,7 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
 
           KODI_VIDEO_DIAGNOSTIC_LOG(
               terminalized ? LOGDEBUG : LOGERROR,
-              "FRAMEOWNER replacement lifecycle operation=terminal-release "
+              "FRAMEOWNER retirement lifecycle operation=terminal-release "
               "handle={} identity={}:{}:{} state={} retirementReason={} "
               "rendererGeneration={} backendReleaseResult=RELEASED "
               "rmTerminalization={}",
@@ -7390,10 +7615,12 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
       }
     }
 
-    m_playerPort->UpdateRenderBuffers(
-        m_queued.size(),
-        CountSlots(RenderSlotState::RETIRING),
-        CountSlots(RenderSlotState::FREE));
+    m_ownerRetirementPending.store(!m_ownerRetirementHandles.empty(),
+                                   std::memory_order_release);
+    if (m_playerPort)
+      m_playerPort->UpdateRenderBuffers(
+          m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
+          CountSlots(RenderSlotState::FREE));
   }
 }
 
@@ -7454,6 +7681,8 @@ bool CRenderManager::CanWaitForVideoProducer() const
 
     return probe.Check(static_cast<bool>(m_renderState == STATE_CONFIGURED), "not-configured") &&
         probe.Check(static_cast<bool>(m_pRenderer), "no-renderer") &&
+        probe.Check(static_cast<bool>(!m_bTriggerUpdateResolution), "resolution-pending") &&
+        probe.Check(!m_processingReexecutionRequested.load(), "reexecution-pending") &&
         probe.Check(static_cast<bool>(m_acceptingPresentations), "admission-closed") &&
         probe.Check(static_cast<bool>(!m_ownershipInvariantFailed), "ownership-fault") &&
         probe.Check(static_cast<bool>(!m_admissionClosurePendingRevocation), "revocation-pending") &&
@@ -7477,11 +7706,46 @@ std::optional<CRenderManager::EarlyVideoSelectionWindow>
 CRenderManager::ConsumeEarlyVideoSelectionWindow(const VideoPictureIdentity& presentedSource)
 {
   const auto observed = m_earlyVideoSelection;
+  m_ownerVideoSelectionGeneration = 0;
   m_earlyVideoSelection.reset();
   if (!observed || observed->presentedSource != presentedSource ||
       !IsEarlyVideoSelectionWindowCurrent(*observed))
     return std::nullopt;
   return observed;
+}
+
+std::optional<CRenderManager::EarlyVideoSelectionWindow>
+CRenderManager::ObserveEarlyVideoSelectionWindow(const VideoPictureIdentity& presentedSource) const
+{
+  const auto observed = m_earlyVideoSelection;
+  if (!observed || observed->presentedSource != presentedSource ||
+      !IsEarlyVideoSelectionWindowCurrent(*observed))
+    return std::nullopt;
+  return observed;
+}
+
+bool CRenderManager::CommitOwnerVideoSelectionWindow(const EarlyVideoSelectionWindow& observed)
+{
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  if (!IsEarlyVideoSelectionWindowCurrentLocked(observed) || !m_earlyVideoSelection ||
+      m_earlyVideoSelection->observationGeneration != observed.observationGeneration)
+    return false;
+  m_ownerVideoSelectionGeneration = observed.observationGeneration;
+  return true;
+}
+
+void CRenderManager::CancelOwnerVideoSelectionWindow(
+    const EarlyVideoSelectionWindow& observed) noexcept
+{
+  if (m_ownerVideoSelectionGeneration == observed.observationGeneration)
+    m_ownerVideoSelectionGeneration = 0;
+  if (m_earlyVideoSelection &&
+      m_earlyVideoSelection->observationGeneration == observed.observationGeneration)
+  {
+    ++m_earlyVideoSelectionGeneration;
+    m_earlyVideoSelection.reset();
+  }
 }
 
 bool CRenderManager::IsEarlyVideoSelectionWindowCurrent(
@@ -7508,7 +7772,7 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
       m_schedulerLifecycleGeneration != observed.lifecycleGeneration ||
       m_presentstep != PRESENT_READY || m_queued.empty() ||
       m_queued.front() != observed.next || m_current != observed.current ||
-      m_past.HasGeneration() || CountSlots(RenderSlotState::RETIRING) != 0 ||
+      m_past.HasGeneration() || !m_ownerRetirementHandles.empty() ||
       CountSlots(RenderSlotState::SUBMITTING) != 0)
     return false;
 
@@ -7527,10 +7791,13 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
 
 std::optional<std::chrono::steady_clock::time_point>
 CRenderManager::GetCurrentEarlyVideoSelectionDeadline(
-    const KODI::VIDEO::VideoSelectionDeadline& observed) const
+    const KODI::VIDEO::VideoSelectionDeadline& observed)
 {
   if (!IsEarlyVideoSelectionWindowCurrent(observed.witness))
+  {
+    CancelOwnerVideoSelectionWindow(observed.witness);
     return std::nullopt;
+  }
   return observed.deadline;
 }
 
@@ -7546,11 +7813,31 @@ bool CRenderManager::ProgressOwnerVideoSelection(
   std::unique_lock presentationLock(m_presentlock);
   if (!IsEarlyVideoSelectionWindowCurrentLocked(observed.witness) ||
       m_bTriggerUpdateResolution || !m_playerPort)
+  {
+    if (m_ownerVideoSelectionGeneration == observed.witness.observationGeneration)
+      m_ownerVideoSelectionGeneration = 0;
+    if (m_earlyVideoSelection &&
+        m_earlyVideoSelection->observationGeneration == observed.witness.observationGeneration)
+    {
+      ++m_earlyVideoSelectionGeneration;
+      m_earlyVideoSelection.reset();
+    }
     return false;
+  }
 
   auto* const winSystem = CServiceBroker::GetWinSystem();
   if (!winSystem || !winSystem->IsFrameLatencyAdjustmentRefreshAnchored())
+  {
+    if (m_ownerVideoSelectionGeneration == observed.witness.observationGeneration)
+      m_ownerVideoSelectionGeneration = 0;
+    if (m_earlyVideoSelection &&
+        m_earlyVideoSelection->observationGeneration == observed.witness.observationGeneration)
+    {
+      ++m_earlyVideoSelectionGeneration;
+      m_earlyVideoSelection.reset();
+    }
     return false;
+  }
 
   // Refresh timing policy with the same state-lock scope as FrameMove.
   // Configuration and resolution changes remain ordinary media obligations.
@@ -7560,7 +7847,17 @@ bool CRenderManager::ProgressOwnerVideoSelection(
   if (m_bTriggerUpdateResolution ||
       !IsEarlyVideoSelectionWindowCurrentLocked(observed.witness) ||
       ProtectsCurrentPresentationReleaseLocked(hold))
+  {
+    if (m_ownerVideoSelectionGeneration == observed.witness.observationGeneration)
+      m_ownerVideoSelectionGeneration = 0;
+    if (m_earlyVideoSelection &&
+        m_earlyVideoSelection->observationGeneration == observed.witness.observationGeneration)
+    {
+      ++m_earlyVideoSelectionGeneration;
+      m_earlyVideoSelection.reset();
+    }
     return false;
+  }
 
   // Consume the exact observation before re-evaluating. The scheduler samples
   // current media time and applies its existing generation-checked decision.
@@ -7568,9 +7865,179 @@ bool CRenderManager::ProgressOwnerVideoSelection(
   // the selection transaction. Flip and all other media duties remain separate.
   ++m_earlyVideoSelectionGeneration;
   m_earlyVideoSelection.reset();
+  m_ownerVideoSelectionGeneration = 0;
   stateLock.unlock();
   PrepareNextRender();
   return true;
+}
+
+bool CRenderManager::ProgressOwnerReadyVideoSelection()
+{
+  const auto* const backend = CServiceBroker::GetWinSystem();
+  const auto hold = backend ? backend->GetOwnerVideoSelectionHold(this) : std::nullopt;
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  const auto ready = [this, &hold] {
+    return m_renderState == STATE_CONFIGURED && m_pRenderer && m_playerPort &&
+           !m_bTriggerUpdateResolution && m_presentstep == PRESENT_READY && !m_queued.empty() &&
+           !ProtectsCurrentPresentationReleaseLocked(hold);
+  };
+  if (!ready() || (m_ownerVideoSelectionGeneration != 0 && m_earlyVideoSelection &&
+                   m_earlyVideoSelection->observationGeneration == m_ownerVideoSelectionGeneration &&
+                   IsEarlyVideoSelectionWindowCurrentLocked(*m_earlyVideoSelection)))
+    return false;
+
+  // Preserve the legacy clock-policy/selection lock order. A new frontier needs
+  // its first scheduler decision even when no absolute deadline exists yet.
+  presentationLock.unlock();
+  CheckEnableClockSync();
+  presentationLock.lock();
+  if (!ready())
+    return false;
+  if (m_ownerVideoSelectionGeneration != 0 && m_earlyVideoSelection &&
+      m_earlyVideoSelection->observationGeneration == m_ownerVideoSelectionGeneration &&
+      IsEarlyVideoSelectionWindowCurrentLocked(*m_earlyVideoSelection))
+    return false;
+
+  ++m_earlyVideoSelectionGeneration;
+  m_earlyVideoSelection.reset();
+  m_ownerVideoSelectionGeneration = 0;
+  m_presentTimer.Set(1000ms);
+  stateLock.unlock();
+  PrepareNextRender();
+  return true;
+}
+
+bool CRenderManager::ProgressOwnerPresentationFlip()
+{
+  std::unique_lock presentationLock(m_presentlock);
+  if (m_presentstep != PRESENT_FLIP)
+    return false;
+
+  const PresentationFrame flipFrame = GetCurrentPresentation();
+  if (!flipFrame.handle.HasGeneration() || m_current != flipFrame.handle)
+    return false;
+
+  // Preserve the compatibility service's timer and wake semantics, but consume only the exact
+  // flip already committed by owner video selection. No queue selection or FrameMove traversal.
+  m_presentTimer.Set(1000ms);
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::RENDER_MANAGER,
+      KODI::UTILS::FlightEvent::SELECT, 1, 0,
+      {flipFrame.identity.epoch, flipFrame.identity.sequence,
+       flipFrame.identity.timelineGeneration,
+       static_cast<uint64_t>(flipFrame.handle.index), flipFrame.handle.generation, 0, 0, 0});
+  const int freeSlotCount = CountSlots(RenderSlotState::FREE);
+  CLog::LogF(LOGDEBUG,
+             "VIDEOPRESENT owner-flip-consumed frame={} past={} queued={} retiring={} free={}",
+             flipFrame.ToString(), m_past.ToString(), m_queued.size(),
+             m_ownerRetirementHandles.size(), freeSlotCount);
+  m_presentstep = PRESENT_FRAME;
+  m_bRenderGUI = true;
+  if (m_playerPort)
+    m_playerPort->UpdateRenderBuffers(
+        m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()), freeSlotCount);
+  m_presentevent.notifyAll();
+  presentationLock.unlock();
+
+  // Subtitle pixels are prepared for the exact newly-current frame, not once per unrelated
+  // application wake. The completed GUI publication remains retained until replacement.
+  static_cast<void>(PrepareSubtitleContent(true));
+  UpdateOwnerGuiRenderState();
+  return true;
+}
+
+bool CRenderManager::ProgressOwnerSubmittedVideoStep(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
+{
+  std::unique_lock lock(m_presentlock);
+  if (!ticket.IsValid() || m_presentstep != PRESENT_FRAME || m_current != ticket.handle ||
+      !m_acceptingPresentations || m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
+      ticket.identity.value > m_nextVideoWorkTicketIdentity ||
+      ticket.schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
+      ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration())
+    return false;
+
+  const auto* current = FindSlotPresentationLocked(ticket.handle, RenderSlotState::PRESENT_CURRENT);
+  if (!current || current->identity != ticket.source || current->workTicket != ticket ||
+      current->workTicketRevoked ||
+      current->presentationEligibility != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE ||
+      current->presentMethod != PRESENT_METHOD_SINGLE || current->selectedFieldSample ||
+      current->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+    return false;
+
+  // The accepted output owns its own GPU/WSI dependencies. This is logical scheduler
+  // progression only: do not manufacture physical feedback or release a renderer slot.
+  // Keep any retained predecessor with its existing retirement contract; the scheduler
+  // reconciles PRESENT_PAST on its next decision.
+  m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
+  m_presentevent.notifyAll();
+  return true;
+}
+
+CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVideoStep(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared) const
+{
+  using Step = OwnerSubmittedVideoStep;
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer || m_bTriggerUpdateResolution ||
+      m_processingReexecutionRequested.load() || !ticket.IsValid() || m_forceNext ||
+      !m_acceptingPresentations || m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
+      ticket.schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
+      ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration() ||
+      m_current != ticket.handle || m_videoNativeSubmissionFrontier != std::optional{ticket})
+    return Step::UNQUALIFIED;
+
+  const auto* current = FindSlotPresentationLocked(ticket.handle, RenderSlotState::PRESENT_CURRENT);
+  if (!current || current->identity != ticket.source || current->workTicket != ticket ||
+      current->workTicketRevoked || current->successorWorkTicket ||
+      current->presentationEligibility != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE ||
+      current->presentMethod != PRESENT_METHOD_SINGLE || current->selectedFieldSample ||
+      current->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+    return Step::UNQUALIFIED;
+
+  if (prepared)
+  {
+    // The prepared target is not a new execution obligation once production is
+    // complete. Prove its queued role under the same locks as CURRENT; neither
+    // its existence nor a ticket for a retired/selected frame qualifies a wait.
+    const auto& next = *prepared;
+    if (!next.IsValid() || next.identity.authorityGeneration != ticket.identity.authorityGeneration ||
+        next.identity.value > m_nextVideoWorkTicketIdentity ||
+        next.schedulerLifecycleGeneration != ticket.schedulerLifecycleGeneration ||
+        next.timelineGeneration != ticket.timelineGeneration || next.source.epoch != ticket.source.epoch ||
+        next.source == ticket.source || next.rendererLifecycleGeneration != ticket.rendererLifecycleGeneration ||
+        next.rendererExecutionGeneration != ticket.rendererExecutionGeneration ||
+        next.runtimeOwnerIdentity != ticket.runtimeOwnerIdentity ||
+        next.runtimeGeneration != ticket.runtimeGeneration ||
+        next.executionContextGeneration != ticket.executionContextGeneration ||
+        next.presentationTargetGeneration != ticket.presentationTargetGeneration ||
+        next.presentationTargetIdentity != ticket.presentationTargetIdentity ||
+        next.outputPolicyAuthorityIdentity != ticket.outputPolicyAuthorityIdentity ||
+        next.outputPolicyGeneration != ticket.outputPolicyGeneration ||
+        next.rendererPolicyGeneration != ticket.rendererPolicyGeneration ||
+        next.displayPolicyGeneration != ticket.displayPolicyGeneration ||
+        next.settingsPolicyGeneration != ticket.settingsPolicyGeneration ||
+        std::find(m_queued.begin(), m_queued.end(), next.handle) == m_queued.end())
+      return Step::UNQUALIFIED;
+    const auto* queued = FindSlotPresentationLocked(next.handle, RenderSlotState::QUEUED);
+    if (!queued || queued->identity != next.source || queued->workTicket != next ||
+        queued->workTicketRevoked || queued->successorWorkTicket ||
+        queued->presentMethod != PRESENT_METHOD_SINGLE || queued->selectedFieldSample ||
+        queued->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+      return Step::UNQUALIFIED;
+  }
+  if (m_presentstep == PRESENT_IDLE && m_queued.empty() && !prepared)
+    return Step::PRODUCER_IDLE;
+  if (m_presentstep == PRESENT_READY && !m_queued.empty())
+    return Step::SELECTION_READY;
+  return Step::UNQUALIFIED;
 }
 
 bool CRenderManager::IsConfigured() const
@@ -7632,10 +8099,9 @@ void CRenderManager::ServiceFrameMoveSelectionLocked(
     m_presentTimer.Set(1000ms);
   }
 
-  if (m_presentstep == PRESENT_READY && !ProtectsCurrentPresentationReleaseLocked(hold))
-  {
+  if (m_presentstep == PRESENT_READY && m_ownerVideoSelectionGeneration == 0 &&
+      !ProtectsCurrentPresentationReleaseLocked(hold))
     PrepareNextRender();
-  }
 
   if (m_presentstep == PRESENT_FLIP)
   {
@@ -7652,17 +8118,114 @@ void CRenderManager::ServiceFrameMoveSelectionLocked(
     CLog::LogF(LOGDEBUG,
                "VIDEOPRESENT flip-consumed frame={} past={} queued={} retiring={} free={}",
                flipFrame.ToString(), m_past.ToString(), m_queued.size(),
-               CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE));
+               m_ownerRetirementHandles.size(), CountSlots(RenderSlotState::FREE));
 
     m_presentstep = PRESENT_FRAME;
     m_presentevent.notifyAll();
   }
 }
 
+void CRenderManager::InvalidateEarlyVideoSelectionForFrameMove()
+{
+  if (m_ownerVideoSelectionGeneration == 0)
+  {
+    ++m_earlyVideoSelectionGeneration;
+    m_earlyVideoSelection.reset();
+    return;
+  }
+
+  const auto observed = m_earlyVideoSelection;
+  if (!observed || observed->observationGeneration != m_ownerVideoSelectionGeneration ||
+      !IsEarlyVideoSelectionWindowCurrent(*observed))
+  {
+    if (observed)
+      CancelOwnerVideoSelectionWindow(*observed);
+    else
+    {
+      m_ownerVideoSelectionGeneration = 0;
+      ++m_earlyVideoSelectionGeneration;
+    }
+  }
+}
+
+bool CRenderManager::PrepareSubtitleContent(bool allowIndependentGui)
+{
+  CBaseRenderer* renderer = nullptr;
+  {
+    std::unique_lock stateLock(m_statelock);
+    if (m_renderState != STATE_CONFIGURED)
+      return false;
+    renderer = m_pRenderer;
+  }
+  if (!renderer)
+    return false;
+
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const bool independentGui = allowIndependentGui && winSystem &&
+                              winSystem->UsesNativeOwnerMediaExecution() &&
+                              renderer->SupportsIndependentPlayerGuiReuse();
+  const PresentationSnapshot snapshot = GetPresentationSnapshot();
+
+  CRect src, dst, view;
+  if (independentGui)
+  {
+    renderer->GetVideoRect(src, dst, view);
+    m_overlays.SetVideoRect(src, dst, view);
+  }
+
+  const int overlayIndex = snapshot.current.handle.QueueIndexValid(m_QueueSize)
+                               ? snapshot.current.handle.index
+                               : -1;
+  if (!m_overlays.PrepareOverlays(overlayIndex))
+    return false;
+
+  auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  // Keep the legacy invalidation for unsupported content, missing pictures, and other rendering
+  // paths. Complete native observations have an independent publication obligation, including
+  // an empty subtitle image.
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  const bool publishIndependently =
+      independentGui && renderer->HasVideoPlane() && !renderer->IsGuiLayer() &&
+      winSystem->GetGfxContext().IsFullScreenVideo() &&
+      winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+      CGUIWindowManager::IsRetainedVideoOsdEnabled() && !settings->m_guiSmartRedraw &&
+      !settings->m_guiVisualizeDirtyRegions &&
+      m_overlays.ObservedGuiContent(overlayIndex, src, dst, view);
+  if (publishIndependently)
+    windowManager.RequestGuiPublication();
+  else
+    windowManager.MarkDirty();
+  if (KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SUBTITLE_INVALIDATION,
+        KODI::UTILS::FlightEvent::COMPLETE, publishIndependently,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), snapshot.current.identity.epoch,
+         snapshot.current.identity.sequence, snapshot.current.identity.timelineGeneration,
+         uint64_t(snapshot.current.handle.index), snapshot.current.handle.generation});
+
+  return true;
+}
+
+void CRenderManager::UpdateOwnerGuiRenderState()
+{
+  if (!m_playerPort)
+    return;
+
+  bool videoBypassesFramebuffer = true;
+  {
+    std::unique_lock stateLock(m_statelock);
+    if (!m_pRenderer || m_renderState != STATE_CONFIGURED)
+      return;
+    videoBypassesFramebuffer = m_pRenderer->VideoBypassesFramebuffer();
+  }
+
+  m_playerPort->UpdateGuiRender(IsGuiLayer() || !videoBypassesFramebuffer);
+}
+
 void CRenderManager::FrameMove()
 {
-  ++m_earlyVideoSelectionGeneration;
-  m_earlyVideoSelection.reset();
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  const bool nativeOwnerExecution = winSystem && winSystem->UsesNativeOwnerMediaExecution();
+
   const uint64_t frameMoveStartNs = KODI::UTILS::FlightRecorderIsEnabled()
                                         ? KODI::UTILS::FlightRecorderMonotonicNowNs()
                                         : 0;
@@ -7696,10 +8259,9 @@ void CRenderManager::FrameMove()
          m_queued.size(), queuedEpoch, queuedSequence, queuedTimeline, queuedPtsBits,
          static_cast<uint64_t>(m_presentstep),
          static_cast<uint64_t>(CountSlots(RenderSlotState::FREE)) |
-             (static_cast<uint64_t>(CountSlots(RenderSlotState::RETIRING)) << 32U)});
+             (static_cast<uint64_t>(m_ownerRetirementHandles.size()) << 32U)});
   });
   bool firstFrame = false;
-  const auto reaperNow = std::chrono::steady_clock::now();
   UpdateResolution();
 
   {
@@ -7746,25 +8308,19 @@ void CRenderManager::FrameMove()
     if (m_renderState == STATE_CONFIGURED)
       ProgressProcessingReexecution();
   }
-  struct RendererReleaseAttempt
-  {
-    PresentationFrame frame;
-    RendererReleaseStatus status{RendererReleaseStatus::BACKEND_ERROR};
-  };
-
-  std::vector<PresentationFrame> backendReleaseCandidates;
-  std::vector<RendererReleaseAttempt> backendReleaseAttempts;
-  bool hasRetirementNotifications{false};
-
+  // Resolution and clock policy can invalidate a committed selection witness.
+  // Revalidate after those state changes and before servicing PRESENT_READY.
+  InvalidateEarlyVideoSelectionForFrameMove();
   // Observe backend authority before acquiring the presentation lock.
   const auto* const backend = CServiceBroker::GetWinSystem();
   const auto hold = backend ? backend->GetOwnerVideoSelectionHold(this) : std::nullopt;
   {
+    const bool traceLock = KODI::UTILS::CAUSAL::Enabled();
+    const auto requestNs = traceLock ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     std::unique_lock lock2(m_presentlock);
+    const auto acquiredNs = traceLock ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+    const auto queuedBefore = m_queued.size();
     ++m_frameMoveCount;
-    ++m_retirementReaperHeartbeatSequence;
-    m_lastRetirementReaperHeartbeat = reaperNow;
-
     ServiceFrameMoveSelectionLocked(hold);
 
     if (m_presentstep == PRESENT_IDLE && m_past.index >= 0 &&
@@ -7775,240 +8331,40 @@ void CRenderManager::FrameMove()
         RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED);
     }
 
-    // Snapshot exact backend-retained generations while ownership is stable.
-    // Potentially blocking backend release calls run after m_presentlock is dropped.
-    for (int index = 1; index < m_QueueSize; ++index)
-    {
-      RenderSlotRecord& slot = m_slots[index];
-      if (slot.state != RenderSlotState::RETIRING)
-        continue;
-
-      if (!slot.presentation.has_value())
-      {
-        CLog::LogF(LOGERROR, "SLOTREGISTRY retiring slot missing presentation slot={}", index);
-        continue;
-      }
-
-      const PresentationFrame retiringFrame = *slot.presentation;
-      const RenderFrameHandle& handle = retiringFrame.handle;
-
-      if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration() ||
-          m_backendHandles[handle.index] != handle)
-      {
-        CLog::LogF(
-            LOGERROR, "stale retiring ownership {} currentGeneration={}", retiringFrame.ToString(),
-            handle.QueueIndexValid(m_QueueSize) ? m_backendHandles[handle.index].generation : 0);
-        continue;
-      }
-
-      if (HasCurrentCandidateInputRetentionLeaseLocked(retiringFrame))
-        continue;
-
-      if (slot.retirementNotificationPending)
-        hasRetirementNotifications = true;
-
-      if (retiringFrame.submissionDisposition ==
-          RendererSubmissionDisposition::CALLER_RETAINED)
-      {
-        if (slot.retirementNotificationPending)
-          continue;
-
-        const bool terminalized =
-            ReleaseRetiringFrame(retiringFrame, "frame-move-caller-retained");
-        CLog::Log(
-            terminalized ? LOGDEBUG : LOGERROR,
-            "COLOR-RETIRE handle={} identity={}:{}:{} requested=yes "
-            "backendReleaseResult=NOT_REQUIRED rmTerminalization={} "
-            "retained={} final={}",
-            handle.ToString(), retiringFrame.identity.epoch,
-            retiringFrame.identity.sequence, retiringFrame.identity.timelineGeneration,
-            terminalized ? "SUCCESS" : "FAILURE",
-            terminalized ? "none" : "render-manager",
-            terminalized ? "yes" : "no");
-        continue;
-      }
-
-      if (slot.physicallyCompletedGeneration == handle.generation)
-        continue;
-
-      backendReleaseCandidates.emplace_back(retiringFrame);
-    }
-
-    m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
-                                      CountSlots(RenderSlotState::FREE));
+    // Keep Player Process Info's buffer counts current on every compatibility/media pass.
+    m_playerPort->UpdateRenderBuffers(
+        m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
+        CountSlots(RenderSlotState::FREE));
     m_bRenderGUI = true;
+    if (traceLock)
+    {
+      const auto queuedAfter = m_queued.size();
+      const auto retirementCount = m_ownerRetirementHandles.size();
+      const auto move = m_frameMoveCount;
+      const auto endNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+      lock2.unlock();
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SELECTION_LOCK,
+          KODI::UTILS::FlightEvent::COMPLETE, 0,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), move, requestNs, acquiredNs,
+           endNs, queuedBefore, queuedAfter, retirementCount});
+    }
   }
 
-  if (hasRetirementNotifications || !backendReleaseCandidates.empty())
+  // Compatibility renderers retain their historical per-pass retirement service. Native Vulkan
+  // progresses the same exact obligations from owner retirement and GPU-completion events.
+  if (!nativeOwnerExecution)
   {
-    std::unique_lock lifecycleLock(m_rendererLifecycleMutex);
-
-    CBaseRenderer* renderer{nullptr};
-    {
-      std::unique_lock stateLock(m_statelock);
-      renderer = m_pRenderer;
-    }
-
-    DrainRendererRetirementNotifications(renderer);
-
-    backendReleaseAttempts.reserve(backendReleaseCandidates.size());
-    for (const PresentationFrame& frame : backendReleaseCandidates)
-    {
-      bool releaseAuthorized{false};
-
-      {
-        std::unique_lock presentLock(m_presentlock);
-
-        const auto current =
-            GetSlotPresentation(frame.handle, RenderSlotState::RETIRING);
-
-        if (current.has_value() &&
-            !HasCurrentCandidateInputRetentionLeaseLocked(*current) &&
-            !m_slots[frame.handle.index].retirementNotificationPending &&
-            m_slots[frame.handle.index].physicallyCompletedGeneration !=
-                frame.handle.generation &&
-            m_backendHandles[frame.handle.index] == frame.handle)
-        {
-          releaseAuthorized = true;
-        }
-      }
-
-      if (!releaseAuthorized)
-        continue;
-
-      const RendererReleaseStatus status =
-          renderer ? renderer->TryReleaseBuffer(frame.handle)
-                   : RendererReleaseStatus::BACKEND_ERROR;
-
-      backendReleaseAttempts.push_back({frame, status});
-    }
+    ProgressOwnerRendererRetirement();
+    DrainOutputShadowMailbox();
   }
-
-  if (!backendReleaseAttempts.empty())
-  {
-    std::unique_lock presentLock(m_presentlock);
-
-    for (const RendererReleaseAttempt& attempt : backendReleaseAttempts)
-    {
-      const RenderFrameHandle& handle = attempt.frame.handle;
-      const auto current = GetSlotPresentation(handle, RenderSlotState::RETIRING);
-
-      if (!current.has_value() || current->handle != handle ||
-          current->identity.epoch != attempt.frame.identity.epoch ||
-          current->identity.sequence != attempt.frame.identity.sequence ||
-          current->identity.timelineGeneration != attempt.frame.identity.timelineGeneration ||
-          m_backendHandles[handle.index] != handle)
-      {
-        KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
-                                   "FRAMEOWNER ignoring stale backend release result handle={}",
-                                   handle.ToString());
-        continue;
-      }
-
-      RenderSlotRecord& slot = m_slots[handle.index];
-
-      static_cast<void>(RecordRetirementReleasePollLocked(
-          *current, attempt.status, std::chrono::steady_clock::now()));
-
-      const auto logRelease = [&](int level, const char* action)
-      {
-        KODI_VIDEO_DIAGNOSTIC_LOG(
-            level,
-            "FRAMEOWNER lifecycle operation=terminal-release handle={} "
-            "identity={}:{}:{} state={} retirementReason={} "
-            "rendererGeneration={} releaseResult={} action={}",
-            handle.ToString(), current->identity.epoch, current->identity.sequence,
-            current->identity.timelineGeneration, RenderSlotStateName(slot.state),
-            RetirementReasonName(slot.retirementReason), current->colorPolicy.rendererGeneration,
-            RendererReleaseStatusName(attempt.status), action);
-      };
-
-      switch (attempt.status)
-      {
-        case RendererReleaseStatus::PENDING:
-        case RendererReleaseStatus::PENDING_OPERATION:
-          if (!slot.retirePendingLogged)
-          {
-            logRelease(LOGDEBUG, "retain");
-            slot.retirePendingLogged = true;
-          }
-          break;
-
-        case RendererReleaseStatus::RELEASED:
-        {
-          // FREE clears persistent retirement metadata. Snapshot the exact
-          // lifetime reason before terminalization so the release record keeps
-          // the cause that governed this retiring generation.
-          const RendererRetirementReason retirementReason = slot.retirementReason;
-          const bool terminalized =
-              ReleaseRetiringFrame(*current, "frame-move-backend-released");
-          KODI_VIDEO_DIAGNOSTIC_LOG(
-              terminalized ? LOGDEBUG : LOGERROR,
-              "FRAMEOWNER lifecycle operation=terminal-release handle={} "
-              "identity={}:{}:{} state={} retirementReason={} "
-              "rendererGeneration={} backendReleaseResult=RELEASED "
-              "rmTerminalization={}",
-              handle.ToString(), current->identity.epoch, current->identity.sequence,
-              current->identity.timelineGeneration,
-              terminalized ? "FREE" : RenderSlotStateName(slot.state),
-              RetirementReasonName(retirementReason), current->colorPolicy.rendererGeneration,
-              terminalized ? "SUCCESS" : "FAILURE");
-          break;
-        }
-
-        case RendererReleaseStatus::STALE_HANDLE:
-        case RendererReleaseStatus::INVALID_HANDLE:
-        case RendererReleaseStatus::SYNC_ERROR:
-        case RendererReleaseStatus::BACKEND_ERROR:
-          logRelease(LOGERROR, "retain");
-          break;
-      }
-    }
-
-    m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
-                                      CountSlots(RenderSlotState::FREE));
-  }
-
-  DrainOutputShadowMailbox();
 
   m_playerPort->UpdateGuiRender(IsGuiLayer() || !m_pRenderer->VideoBypassesFramebuffer() ||
                                 firstFrame);
 
-  // Run libass for the current PTS and cache the output for ConvertLibass
-  // to use during the render pass. Overlay preparation reports publication
-  // demand; the owner chooses how to request reconstruction.
-  const PresentationSnapshot snapshot = GetPresentationSnapshot();
-  // Native subtitle observation must use the current geometry, not the geometry
-  // from the last GUI reconstruction (which may now be retained indefinitely).
-  auto* winSystem = CServiceBroker::GetWinSystem();
-  const bool independentGui = winSystem && winSystem->GetName() == "wayland-vulkan" &&
-                              m_pRenderer->SupportsIndependentPlayerGuiReuse();
-  CRect src, dst, view;
-  if (independentGui)
-  {
-    m_pRenderer->GetVideoRect(src, dst, view);
-    m_overlays.SetVideoRect(src, dst, view);
-  }
-  const int overlayIndex = snapshot.current.handle.QueueIndexValid(m_QueueSize)
-                               ? snapshot.current.handle.index
-                               : -1;
-  if (m_overlays.PrepareOverlays(overlayIndex))
-  {
-    auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
-    // Keep the legacy notification for unsupported content, missing pictures,
-    // and other rendering paths. Complete native observations have an
-    // independent publication obligation, including an empty subtitle image.
-    const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
-    if (independentGui && m_pRenderer->HasVideoPlane() && !m_pRenderer->IsGuiLayer() &&
-        winSystem->GetGfxContext().IsFullScreenVideo() &&
-        winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
-        CGUIWindowManager::IsRetainedVideoOsdEnabled() &&
-        !settings->m_guiSmartRedraw && !settings->m_guiVisualizeDirtyRegions &&
-        m_overlays.ObservedGuiContent(overlayIndex, src, dst, view))
-      windowManager.RequestGuiPublication();
-    else
-      windowManager.MarkDirty();
-  }
+  // Native Vulkan prepares the exact current slot after owner presentation flips or explicit
+  // subtitle/configuration changes. Nested/unknown compatibility passes retain the same native
+  // geometry observation as before; other backends keep their legacy overlay preparation.
+  static_cast<void>(PrepareSubtitleContent(nativeOwnerExecution));
 
   ManageCaptures();
   ApplyPresentationTargetRetirementProgress();
@@ -9125,6 +9481,7 @@ bool CRenderManager::Flush(bool wait, const RenderFlushRequest& request)
       // is auxiliary renderer work. Neither belongs under authoritative
       // RenderManager locks.
       m_overlays.Flush();
+      NotifyOwnerMediaMaintenance();
       m_debugRenderer.Flush();
 
       // Renderer lifetime remains stable through lifecycleLock, while
@@ -9389,10 +9746,18 @@ unsigned int CRenderManager::AllocRenderCapture()
 
 void CRenderManager::ReleaseRenderCapture(unsigned int captureId)
 {
-  std::unique_lock lock(m_captCritSect);
-  const auto it = m_captures.find(captureId);
-  if (it != m_captures.end())
-    it->second->SetState(CAPTURESTATE_NEEDSDELETE);
+  bool released{false};
+  {
+    std::unique_lock lock(m_captCritSect);
+    const auto it = m_captures.find(captureId);
+    if (it != m_captures.end())
+    {
+      it->second->SetState(CAPTURESTATE_NEEDSDELETE);
+      released = true;
+    }
+  }
+  if (released)
+    NotifyOwnerMediaMaintenance();
 }
 
 void CRenderManager::StartRenderCapture(unsigned int captureId,
@@ -9423,7 +9788,9 @@ void CRenderManager::StartRenderCapture(unsigned int captureId,
     capture->SetUserState(capture->GetState());
     capture->GetEvent().Set();
   }
-  m_hasCaptures = !m_captures.empty();
+  m_hasCaptures.store(!m_captures.empty(), std::memory_order_release);
+  lock.unlock();
+  NotifyOwnerMediaMaintenance();
 }
 
 bool CRenderManager::RenderCaptureGetPixels(unsigned int captureId,
@@ -9458,10 +9825,13 @@ bool CRenderManager::RenderCaptureGetPixels(unsigned int captureId,
 
 void CRenderManager::ManageCaptures()
 {
-  if (!m_hasCaptures)
+  if (!m_hasCaptures.load(std::memory_order_acquire))
     return;
 
   std::unique_lock lock(m_captCritSect);
+  if (!m_hasCaptures.load(std::memory_order_acquire))
+    return;
+
   auto it = m_captures.begin();
   while (it != m_captures.end())
   {
@@ -9490,7 +9860,7 @@ void CRenderManager::ManageCaptures()
     }
     ++it;
   }
-  m_hasCaptures = !m_captures.empty();
+  m_hasCaptures.store(!m_captures.empty(), std::memory_order_release);
 }
 
 void CRenderManager::ServiceVideoCaptures(const PresentationFrame& frame)
@@ -11251,14 +11621,32 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked(const char* 
   return command;
 }
 
+void CRenderManager::NotifyOwnerOutputShadowMailbox()
+{
+  if (!m_outputShadowMailboxServicePending.load(std::memory_order_acquire) ||
+      m_outputShadowMailboxActivationDeferred.load(std::memory_order_acquire))
+    return;
+  const auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->UsesNativeOwnerMediaExecution())
+    return;
+  const auto port = CServiceBroker::GetAppPort();
+  if (port)
+    port->NotifyWorkAvailable(ApplicationWakeReason::OUTPUT_SHADOW_MAILBOX);
+}
+
 KODI::VIDEO::CurrentOutputMailboxResult CRenderManager::PublishOutputShadowCommandLocked(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
-  std::unique_lock shadowLock(m_outputShadowMutex);
-  const auto result = m_outputAuthorizationMailbox.Publish(command);
-  if (result == KODI::VIDEO::CurrentOutputMailboxResult::GENERATION_EXHAUSTED ||
-      result == KODI::VIDEO::CurrentOutputMailboxResult::ALLOCATION_FAILED)
-    m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_MAILBOX_EXHAUSTED;
+  KODI::VIDEO::CurrentOutputMailboxResult result;
+  {
+    std::unique_lock shadowLock(m_outputShadowMutex);
+    result = m_outputAuthorizationMailbox.Publish(command);
+    if (result == KODI::VIDEO::CurrentOutputMailboxResult::GENERATION_EXHAUSTED ||
+        result == KODI::VIDEO::CurrentOutputMailboxResult::ALLOCATION_FAILED)
+      m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_MAILBOX_EXHAUSTED;
+    m_outputShadowMailboxServicePending.store(true, std::memory_order_release);
+  }
+  NotifyOwnerOutputShadowMailbox();
   return result;
 }
 
@@ -11266,22 +11654,32 @@ std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
 CRenderManager::PublishOutputShadowCommandAndCopyLocked(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
 {
-  std::unique_lock shadowLock(m_outputShadowMutex);
-  const auto result = m_outputAuthorizationMailbox.Publish(command);
-  if (result == KODI::VIDEO::CurrentOutputMailboxResult::DEFERRED)
-    return std::nullopt;
-  if (result != KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED)
+  std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> published;
   {
-    m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_MAILBOX_EXHAUSTED;
-    return std::nullopt;
+    std::unique_lock shadowLock(m_outputShadowMutex);
+    const auto result = m_outputAuthorizationMailbox.Publish(command);
+    if (result != KODI::VIDEO::CurrentOutputMailboxResult::DEFERRED &&
+        result != KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED)
+      m_outputShadowDeferredDiagnostics |= OUTPUT_SHADOW_MAILBOX_EXHAUSTED;
+    else if (result == KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED)
+      published = m_outputAuthorizationMailbox.LatestCommand();
+    m_outputShadowMailboxServicePending.store(true, std::memory_order_release);
   }
-
-  return m_outputAuthorizationMailbox.LatestCommand();
+  NotifyOwnerOutputShadowMailbox();
+  return published;
 }
 
 void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& afterPreparation,
                                               const std::function<void()>& beforeDiagnostic)
 {
+  const ScopeExit refreshMailboxServicePending([this]
+  {
+    std::unique_lock shadowLock(m_outputShadowMutex);
+    m_outputShadowMailboxServicePending.store(
+        !m_outputAuthorizationMailbox.Empty() || m_outputShadowDeferredDiagnostics != 0,
+        std::memory_order_release);
+  });
+
   while (true)
   {
     std::optional<KODI::VIDEO::CurrentOutputMailboxEvent> event;
@@ -11639,9 +12037,13 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
   }
 }
 
-void CRenderManager::ServiceOutputShadowMailbox()
+bool CRenderManager::ServiceOutputShadowMailbox()
 {
+  if (!m_outputShadowMailboxServicePending.load(std::memory_order_acquire) ||
+      m_outputShadowMailboxActivationDeferred.load(std::memory_order_acquire))
+    return false;
   DrainOutputShadowMailbox();
+  return true;
 }
 
 bool CRenderManager::IsVideoOutputPreparationIntentCurrent(
@@ -11711,7 +12113,7 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) co
   auto* winSystem = CServiceBroker::GetWinSystem();
   auto* renderSystem = CServiceBroker::GetRenderSystem();
   const bool nativeSubtitleRetention = winSystem && renderSystem &&
-      winSystem->GetName() == "wayland-vulkan" &&
+      winSystem->UsesNativeOwnerMediaExecution() &&
       renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
       winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF;
   if (nativeSubtitleRetention)
@@ -11789,7 +12191,7 @@ void CRenderManager::RemoveCaptures()
     delete entry.second;
   }
   m_captures.clear();
-  m_hasCaptures = false;
+  m_hasCaptures.store(false, std::memory_order_release);
 }
 
 void CRenderManager::SetViewMode(int iViewMode)
@@ -11971,7 +12373,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       const auto subtitle = m_overlays.RenderGuiWithProvenance(snapshot.current.handle.index);
       auto* renderSystem = CServiceBroker::GetRenderSystem();
       auto* winSystem = CServiceBroker::GetWinSystem();
-      if (renderSystem && winSystem && winSystem->GetName() == "wayland-vulkan")
+      if (renderSystem && winSystem && winSystem->UsesNativeOwnerMediaExecution())
       {
         const bool qualified = fullscreenVideo && !videoPresentationBlocked &&
                                m_pRenderer->SupportsIndependentPlayerGuiReuse() &&
@@ -12824,6 +13226,7 @@ void CRenderManager::TriggerUpdateResolution(float fps,
     m_picture.stereoMode = stereomode;
   }
   m_bTriggerUpdateResolution = true;
+  NotifyOwnerMediaMaintenance();
 }
 
 void CRenderManager::ToggleDebug()
@@ -12855,6 +13258,7 @@ void CRenderManager::ToggleDebugVideo()
 void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
 {
   m_overlays.SetSubtitleVerticalPosition(value, save);
+  NotifyOwnerMediaMaintenance();
 }
 
 std::optional<CRenderManager::PresentationReservation> CRenderManager::ReservePresentationLocked(
@@ -15291,7 +15695,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     return rejectSubmission(PictureSubmissionResult::OWNERSHIP_TRANSITION_REJECTED);
   }
 
-  m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+  m_playerPort->UpdateRenderBuffers(m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
                                     CountSlots(RenderSlotState::FREE));
 
   // Only an existing ready queue can be replenished without changing its head.
@@ -15352,7 +15756,7 @@ bool CRenderManager::IsVideoQueueReplenishmentLocked(const RenderFrameHandle& ad
       m_admissionClosurePendingRevocation || m_forceNext || !m_showVideo ||
       m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
       m_presentstep != PRESENT_READY || m_queued.size() != 2 || m_queued.back() != admitted ||
-      CountSlots(RenderSlotState::RETIRING) != 0)
+      !m_ownerRetirementHandles.empty())
     return false;
 
   const auto clock = m_dvdClock.GetTimingSnapshot();
@@ -15558,8 +15962,10 @@ bool CRenderManager::PublishCanonicalIdleSdrSuccessor(bool retainForOwnerService
     {
       return false;
     }
+    m_outputShadowMailboxServicePending.store(true, std::memory_order_release);
     command = m_outputAuthorizationMailbox.LatestCommand();
   }
+  NotifyOwnerOutputShadowMailbox();
 
   if (!command || !command->IsTransportValid())
     return false;
@@ -15793,7 +16199,7 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
          static_cast<uint64_t>(request), static_cast<uint64_t>(timeout.count()),
          KODI::UTILS::CurrentFlightApplicationIteration(),
          static_cast<uint64_t>(CountSlots(RenderSlotState::FREE)),
-         static_cast<uint64_t>(CountSlots(RenderSlotState::RETIRING)),
+         static_cast<uint64_t>(m_ownerRetirementHandles.size()),
          static_cast<uint64_t>(m_queued.size()), static_cast<uint64_t>(m_presentstep),
          0x100u | static_cast<uint64_t>(m_acceptingPresentations)});
   }
@@ -15819,7 +16225,7 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
                        : std::numeric_limits<uint64_t>::max(),
            reservation ? reservation->handle.generation : 0,
            static_cast<uint64_t>(CountSlots(RenderSlotState::FREE)),
-           static_cast<uint64_t>(CountSlots(RenderSlotState::RETIRING)),
+           static_cast<uint64_t>(m_ownerRetirementHandles.size()),
            static_cast<uint64_t>(m_queued.size()), static_cast<uint64_t>(m_presentstep), branch});
     }
     return {result, reservation.value_or(PresentationReservation{}), resources};
@@ -15874,7 +16280,7 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
         KODI::UTILS::FlightComponent::RENDER_MANAGER, KODI::UTILS::FlightEvent::STATE,
         static_cast<uint16_t>(capacity[2]), 301,
         {attemptIdentity, static_cast<uint64_t>(CountSlots(RenderSlotState::FREE)),
-         static_cast<uint64_t>(CountSlots(RenderSlotState::RETIRING)),
+         static_cast<uint64_t>(m_ownerRetirementHandles.size()),
          static_cast<uint64_t>(m_queued.size()), static_cast<uint64_t>(m_presentstep),
          static_cast<uint64_t>(capacity[0]), static_cast<uint64_t>(capacity[0]),
          static_cast<uint64_t>(capacity[1]), static_cast<uint64_t>(capacity[2]),
@@ -16497,8 +16903,9 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
 
     if (m_playerPort)
     {
-      m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
-                                        CountSlots(RenderSlotState::FREE));
+      m_playerPort->UpdateRenderBuffers(
+          m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
+          CountSlots(RenderSlotState::FREE));
     }
 
     m_presentevent.notifyAll();
@@ -17046,8 +17453,9 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
   m_presentevent.notifyAll();
   if (m_playerPort)
   {
-    m_playerPort->UpdateRenderBuffers(m_queued.size(), CountSlots(RenderSlotState::RETIRING),
-                                      CountSlots(RenderSlotState::FREE));
+    m_playerPort->UpdateRenderBuffers(
+        m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
+        CountSlots(RenderSlotState::FREE));
   }
   return SchedulerApplicationResult::APPLIED;
 }
@@ -17175,11 +17583,14 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
     const double period = snapshot.timing.FrameDuration();
     const double gap = *decision.nextSelectionAfterPts - *unadjustedRenderPts;
     if (std::isfinite(gap) && gap > 0.0 && std::isfinite(period) && period > 0.0)
+    {
+      m_ownerVideoSelectionGeneration = 0;
       m_earlyVideoSelection = EarlyVideoSelectionWindow{
           gap, period, snapshot.current->identity, snapshot.current->handle,
           decision.selected->handle, snapshot.observedLifecycleGeneration,
           snapshot.timing.TimelineGeneration(), snapshot.timing.PlaybackStateGeneration(),
           ++m_earlyVideoSelectionGeneration};
+    }
   }
   // Keep the normal frame path free of diagnostic formatting. Failures retain
   // a complete, read-only snapshot without becoming timing input.
@@ -17656,7 +18067,7 @@ CRenderManager::PreparePresentationResetLocked(
   KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
                              "FRAMEOWNER ResetPresentation queued={} retiring={} free={} "
                              "current={} past={}",
-                             m_queued.size(), CountSlots(RenderSlotState::RETIRING),
+                             m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
                              CountSlots(RenderSlotState::FREE), m_current.ToString(),
                              m_past.ToString());
 
@@ -17755,7 +18166,7 @@ void CRenderManager::LogFrameTransition(const char* from,
              "free={} current={} past={}",
              from, to, frame.handle.ToString(), frame.identity.epoch, frame.identity.sequence,
              frame.identity.timelineGeneration, m_queued.size(),
-             CountSlots(RenderSlotState::RETIRING), CountSlots(RenderSlotState::FREE),
+             m_ownerRetirementHandles.size(), CountSlots(RenderSlotState::FREE),
              m_current.ToString(), m_past.ToString());
 }
 
@@ -18257,15 +18668,17 @@ CRenderManager::BuildRetirementLivenessSnapshotLocked(
   snapshot.sinceLastReaperHeartbeat = elapsed(m_lastRetirementReaperHeartbeat);
   snapshot.sinceLastExactCompletion = elapsed(m_lastExactRetirementCompletion);
 
-  for (int index = 1; index < m_QueueSize; ++index)
+  for (const RenderFrameHandle& handle : m_ownerRetirementHandles)
   {
-    const RenderSlotRecord& slot = m_slots[index];
-    if (slot.state != RenderSlotState::RETIRING || !slot.presentation)
+    if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
+      continue;
+
+    const RenderSlotRecord& slot = m_slots[handle.index];
+    if (slot.state != RenderSlotState::RETIRING || !slot.presentation ||
+        slot.presentation->handle != handle || m_backendHandles[handle.index] != handle)
       continue;
 
     const PresentationFrame& frame = *slot.presentation;
-    if (!frame.handle.HasGeneration() || m_backendHandles[index] != frame.handle)
-      continue;
 
     RetirementLivenessRecord record;
     record.handle = frame.handle;
@@ -18355,7 +18768,7 @@ CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshot
 {
   PresentationResourceSnapshot snapshot;
   snapshot.logicalFreeSlots = static_cast<size_t>(CountSlots(RenderSlotState::FREE));
-  snapshot.retiringLifetimes = static_cast<size_t>(CountSlots(RenderSlotState::RETIRING));
+  snapshot.retiringLifetimes = m_ownerRetirementHandles.size();
   snapshot.admissionOpen = m_acceptingPresentations &&
                            m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING;
   snapshot.reservationSlots = snapshot.admissionOpen ? snapshot.logicalFreeSlots : 0;
@@ -18424,6 +18837,9 @@ std::optional<CRenderManager::PresentationFrame> CRenderManager::GetSlotPresenta
 
 int CRenderManager::CountSlots(RenderSlotState state) const
 {
+  if (state == RenderSlotState::RETIRING)
+    return static_cast<int>(m_ownerRetirementHandles.size());
+
   int count = 0;
 
   for (int index = 1; index < m_QueueSize; ++index)
@@ -18632,6 +19048,15 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   RenderSlotRecord& slot = m_slots[frame.handle.index];
   const RenderSlotState previous = slot.state;
   const RenderFrameHandle handle = frame.handle;
+  const bool traceTransition = KODI::UTILS::CAUSAL::Enabled();
+  std::array<uint64_t, 12> transitionFacts{};
+  if (traceTransition)
+    transitionFacts = {KODI::UTILS::CurrentFlightApplicationIteration(), frame.identity.epoch,
+                       frame.identity.sequence, frame.identity.timelineGeneration,
+                       uint64_t(handle.index), handle.generation,
+                       static_cast<uint64_t>(previous), static_cast<uint64_t>(next), 0, 0,
+                       frame.workTicket ? frame.workTicket->identity.authorityGeneration : 0,
+                       frame.workTicket ? frame.workTicket->identity.value : 0};
 
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::RENDER_MANAGER,
@@ -18651,6 +19076,20 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   };
 
   slot.state = next;
+  if (next == RenderSlotState::RETIRING)
+  {
+    if (std::find(m_ownerRetirementHandles.begin(), m_ownerRetirementHandles.end(), handle) ==
+        m_ownerRetirementHandles.end())
+      m_ownerRetirementHandles.emplace_back(handle);
+  }
+  else if (next == RenderSlotState::FREE || next == RenderSlotState::UNAVAILABLE)
+  {
+    const auto retirement =
+        std::find(m_ownerRetirementHandles.begin(), m_ownerRetirementHandles.end(), handle);
+    if (retirement != m_ownerRetirementHandles.end())
+      m_ownerRetirementHandles.erase(retirement);
+  }
+  m_ownerRetirementPending.store(!m_ownerRetirementHandles.empty(), std::memory_order_release);
 
   if (next == RenderSlotState::RETIRING && !slot.retireRequestedLogged)
   {
@@ -18778,6 +19217,14 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
       break;
   }
 
+  if (traceTransition)
+  {
+    transitionFacts[8] = m_queued.size();
+    transitionFacts[9] = m_ownerRetirementHandles.size();
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::SLOT_TRANSITION,
+        KODI::UTILS::FlightEvent::COMPLETE, static_cast<uint16_t>(next), transitionFacts);
+  }
+
   CLog::LogF(LOGDEBUG,
              "SLOTTRANSACTION commit slot={} generation={} registry={}->{} queued={} current={} "
              "past={}",
@@ -18824,6 +19271,7 @@ void CRenderManager::CommitSlotRetirement(const PresentationFrame& frame,
                              RetirementReasonName(reason), frame.colorPolicy.rendererGeneration);
 
   CommitSlotTransition(frame, RenderSlotState::RETIRING);
+  NotifyOwnerRendererRetirement();
 }
 
 CRenderManager::RenderSlotTransitionResult CRenderManager::ValidateSlotTransition(
@@ -19757,24 +20205,28 @@ void CRenderManager::DrainRendererRetirementNotifications(CBaseRenderer* rendere
   {
     std::unique_lock presentLock(m_presentlock);
 
-    for (int index = 1; index < m_QueueSize; ++index)
+    for (const RenderFrameHandle& handle : m_ownerRetirementHandles)
     {
-      const RenderSlotRecord& slot = m_slots[index];
-
-      if (slot.state != RenderSlotState::RETIRING ||
-          !slot.retirementNotificationPending ||
-          !slot.presentation.has_value())
+      if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
       {
+        CLog::LogF(LOGERROR, "SLOTREGISTRY invalid retirement notification handle={}",
+                   handle.ToString());
         continue;
       }
 
-      const PresentationFrame& frame = *slot.presentation;
-      const RenderFrameHandle& handle = frame.handle;
+      const RenderSlotRecord& slot = m_slots[handle.index];
+      if (slot.state != RenderSlotState::RETIRING || !slot.presentation.has_value())
+      {
+        CLog::LogF(LOGERROR, "SLOTREGISTRY stale retirement notification handle={} state={}",
+                   handle.ToString(), static_cast<int>(slot.state));
+        continue;
+      }
+      if (!slot.retirementNotificationPending)
+        continue;
 
-      if (!handle.QueueIndexValid(m_QueueSize) ||
-          !handle.HasGeneration() ||
-          slot.retirementReason == RendererRetirementReason::NONE ||
-          m_backendHandles[index] != handle)
+      const PresentationFrame& frame = *slot.presentation;
+      if (frame.handle != handle || slot.retirementReason == RendererRetirementReason::NONE ||
+          m_backendHandles[handle.index] != handle)
       {
         KODI_VIDEO_DIAGNOSTIC_LOGF(
             LOGERROR, "FRAMEOWNER invalid pending renderer retirement frame={} reason={}",
@@ -19937,23 +20389,27 @@ bool CRenderManager::IsFlushSlotComplete(const RendererFlushResult& result,
 void CRenderManager::CompleteRetiringFramesFromFlushResult(
     const RendererFlushResult& result)
 {
-  for (int index = 1; index < m_QueueSize; ++index)
+  // Terminal releases erase their exact entry. Reverse iteration preserves the remaining indices.
+  for (size_t retirementIndex = m_ownerRetirementHandles.size(); retirementIndex > 0;
+       --retirementIndex)
   {
-    RenderSlotRecord& slot = m_slots[index];
-
-    if (slot.state != RenderSlotState::RETIRING)
-      continue;
-
-    if (!slot.presentation.has_value())
+    const RenderFrameHandle handle = m_ownerRetirementHandles[retirementIndex - 1];
+    if (!handle.QueueIndexValid(m_QueueSize) || !handle.HasGeneration())
     {
-      CLog::LogF(LOGERROR,
-                 "SLOTREGISTRY flush found RETIRING slot without presentation slot={}",
-                 index);
+      CLog::LogF(LOGERROR, "SLOTREGISTRY invalid flush retirement handle={}", handle.ToString());
+      continue;
+    }
+
+    RenderSlotRecord& slot = m_slots[handle.index];
+    if (slot.state != RenderSlotState::RETIRING || !slot.presentation.has_value() ||
+        slot.presentation->handle != handle)
+    {
+      CLog::LogF(LOGERROR, "SLOTREGISTRY stale flush retirement handle={} state={}",
+                 handle.ToString(), static_cast<int>(slot.state));
       continue;
     }
 
     const PresentationFrame retiringFrame = *slot.presentation;
-    const RenderFrameHandle handle = retiringFrame.handle;
 
     if (retiringFrame.submissionDisposition ==
             RendererSubmissionDisposition::BACKEND_RETAINED &&
@@ -20107,7 +20563,7 @@ CRenderManager::PrepareRendererFlushLocked(
       "FLUSHRECONCILE begin current={} past={} retiring={}",
       GetCurrentPresentation().ToString(),
       GetPastPresentation().ToString(),
-      CountSlots(RenderSlotState::RETIRING));
+      m_ownerRetirementHandles.size());
 
   auto apply =
       [&](PresentationFrame& frame, const char* state,
@@ -20244,7 +20700,7 @@ bool CRenderManager::GetStats(int& lateframes, double& pts, int& queued, int& di
   lateframes = m_lateframes / 10;
   pts = m_presentpts;
   queued = m_queued.size();
-  discard = CountSlots(RenderSlotState::RETIRING);
+  discard = static_cast<int>(m_ownerRetirementHandles.size());
   return true;
 }
 

@@ -438,7 +438,7 @@ class VulkanRuntimeGenerationHost
 public:
   //! Exact owner-thread state that can make a coordinator activation plan newly admissible.
   //! It is a retry key over existing authorities, not a second generation/authority.
-  using OutputActivationProgressIdentity = std::array<uint64_t, 18>;
+  using OutputActivationProgressIdentity = std::array<uint64_t, 40>;
   struct HostActivationTicket
   {
     uint64_t value{};
@@ -1298,6 +1298,10 @@ public:
   [[nodiscard]] VulkanRuntimeGenerationProgress Progress() noexcept;
   //! Final-only event-driven driver. Ordinary Progress() remains nonblocking.
   [[nodiscard]] VulkanRuntimeGenerationProgress ProgressFinalShutdown() noexcept;
+  //! Reconcile host inputs and controller lifecycle without opening a rendering scope.
+  [[nodiscard]] VulkanRuntimeGenerationProgress ProgressBeforeRender() noexcept;
+  //! Consume the result of the immediately preceding owner progression. No cached permission.
+  [[nodiscard]] bool BeginRenderAfterProgress(VulkanRuntimeGenerationProgress progress) noexcept;
   [[nodiscard]] bool BeginRender() noexcept;
   //! Exact pre-correlation PQ geometry successor gate shared with the owner that publishes the
   //! current source frame. It grants no output, activation, or presentation authority.

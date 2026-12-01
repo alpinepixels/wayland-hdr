@@ -8,6 +8,8 @@
 
 #include "guilib/guiinfo/GUIInfoProviders.h"
 
+#include "guilib/GUIProcessingObservation.h"
+
 #include "guilib/guiinfo/IGUIInfoProvider.h"
 
 #include <algorithm>
@@ -85,6 +87,7 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
                                  const CGUIInfo& info,
                                  std::string* fallback) const
 {
+  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
   for (const auto& provider : m_providers)
   {
     if (provider->GetLabel(value, item, contextWindow, info, fallback))
@@ -103,6 +106,7 @@ bool CGUIInfoProviders::GetInt(int& value,
                                int contextWindow,
                                const CGUIInfo& info) const
 {
+  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
   for (const auto& provider : m_providers)
   {
     if (provider->GetInt(value, item, contextWindow, info))
@@ -116,6 +120,7 @@ bool CGUIInfoProviders::GetBool(bool& value,
                                 int contextWindow,
                                 const CGUIInfo& info) const
 {
+  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
   for (const auto& provider : m_providers)
   {
     if (provider->GetBool(value, item, contextWindow, info))
