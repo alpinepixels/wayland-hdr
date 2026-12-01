@@ -2416,8 +2416,10 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
     }
     if (KODI::APPLICATION::ShouldDispatchOwnerCompatibility(compatibilityWork, ownerLifecycle))
     {
-      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG, "VULKAN-FRAME-DISPATCH OWNER_COMPATIBILITY work={}",
-                                static_cast<int>(compatibilityWork));
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_COMPATIBILITY iteration={} lifecycle={} work={}",
+          KODI::UTILS::CurrentFlightApplicationIteration(), ownerLifecycle.has_value(),
+          static_cast<int>(compatibilityWork));
       return DispatchCompatibilityRender(ownerGuiConsidered, ownerLifecycle);
     }
     // The backend gave a positive independent observation, but it expired or

@@ -796,8 +796,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   ++staleAdmission.identity.value;
   const auto beforeAdmission = state.submissions.size();
   EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(staleAdmission));
+  for (const auto wrong : {VideoPictureIdentity{16, 202, 15},
+                           VideoPictureIdentity{15, 203, 15},
+                           VideoPictureIdentity{15, 202, 16}})
+    EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket, wrong));
   EXPECT_EQ(state.submissions.size(), beforeAdmission);
-  ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(ticket));
+  EXPECT_EQ(state.presents, 0U);
+  ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(ticket, source));
   EXPECT_FALSE(bundle.HasCurrentOwnerVideoComposition());
   const auto admittedSubmissions = state.submissions.size();
   EXPECT_GT(admittedSubmissions, beforeAdmission);

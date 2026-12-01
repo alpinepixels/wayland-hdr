@@ -2672,14 +2672,16 @@ bool VulkanRuntimeBundle::HasCurrentOwnerVideoComposition() const noexcept
 }
 
 bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
-    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    std::optional<::VideoPictureIdentity> requiredSource) noexcept
 {
   // This is fresh ordinary composition admission, never completion or native issue.
   // Candidate, detach, diagnostic and exceptional work retain their existing owners.
   if (!IsActive() || !m_nativeReady || !m_videoFrameExpected || m_videoGraphDetachPending ||
       m_unsubmittedPresentationRevoked ||
       GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
-      !ticket.IsValid() || !HasPresentedVideoFrameExact(ticket.source, ticket) ||
+      !ticket.IsValid() || (requiredSource && *requiredSource != ticket.source) ||
+      !HasPresentedVideoFrameExact(ticket.source, ticket) ||
       ticket.runtimeOwnerIdentity != m_ownerInstanceIdentity.value ||
       ticket.runtimeGeneration != m_generation ||
       ticket.presentationTargetIdentity != m_presentationTargetIdentity ||

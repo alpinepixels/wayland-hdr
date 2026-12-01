@@ -557,6 +557,9 @@ protected:
   //! A false result means rendering/input may continue, but no native presentation is permitted.
   [[nodiscard]] bool PrepareFrameCallbackNonBlocking(uint64_t* completedCallbackGeneration =
                                                          nullptr);
+  //! Reconcile an already-completed pacing hint on the application owner. Does not
+  //! record a render gate, arm another callback, or grant native presentation authority.
+  [[nodiscard]] bool ReconcileCompletedOwnerFrameCallback();
   //! Consume readiness observed before this exact application render pass. This is a pacing gate,
   //! not native presentation authority.
   [[nodiscard]] bool ConsumeRenderFrameCallbackPermission(bool& ready,

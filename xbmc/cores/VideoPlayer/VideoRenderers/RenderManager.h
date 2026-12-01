@@ -438,9 +438,11 @@ public:
   };
   //! Observe the current single-step scheduler after exact native submission.
   //! A ready queue still requires an exact selection deadline; only an empty idle queue
-  //! can wait on the producer alone.
+  //! can wait on the producer alone. A completed preparation candidate may coexist
+  //! with selection only while it names an authentic queued successor.
   [[nodiscard]] OwnerSubmittedVideoStep ObserveOwnerSubmittedVideoStep(
-      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared = std::nullopt) const;
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>

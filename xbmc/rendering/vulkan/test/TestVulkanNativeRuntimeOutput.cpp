@@ -3934,10 +3934,37 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     ASSERT_EQ(renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput),
               KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
     volatile std::atomic_bool stop{false};
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> issuedTicket;
+    attachState.onRender = [&] {
+      const auto submitting = CTestVulkanNativeTransportAccess::InspectSubmittingPresentation(
+          renderManager, reservation->handle);
+      ASSERT_TRUE(submitting);
+      ASSERT_TRUE(submitting->workTicket);
+      issuedTicket = submitting->workTicket;
+      EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(*issuedTicket),
+                KODI::VIDEO::VideoPresentationWorkTicketState::ISSUED);
+      EXPECT_FALSE(submitting->presentationPermit);
+    };
     const auto submission = renderManager.AddVideoPicture(
         picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
         CRenderManager::PresentationRequestType::NORMAL, *reservation, colorPolicy);
+    attachState.onRender = {};
     ASSERT_EQ(submission.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+    ASSERT_TRUE(issuedTicket);
+    const auto queued = CTestVulkanNativeTransportAccess::InspectQueuedPresentation(
+        renderManager, reservation->handle);
+    ASSERT_TRUE(queued);
+    ASSERT_EQ(queued->workTicket, issuedTicket);
+    EXPECT_EQ(issuedTicket->source, source);
+    EXPECT_EQ(issuedTicket->handle, reservation->handle);
+    EXPECT_EQ(issuedTicket->runtimeOwnerIdentity, bundle.OwnerInstanceIdentity().value);
+    EXPECT_EQ(issuedTicket->runtimeGeneration, bundle.Generation());
+    EXPECT_EQ(issuedTicket->presentationTargetIdentity, bundle.OutputPresentationTargetIdentity());
+    EXPECT_EQ(issuedTicket->presentationTargetGeneration, bundle.OutputPresentationTargetGeneration());
+    EXPECT_TRUE(renderManager.ValidateVideoPresentationWorkTicket(*issuedTicket));
+    EXPECT_FALSE(queued->presentationPermit);
+    EXPECT_EQ(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(
+                  *bundle.VideoGraph()).PendingWorkTicket(), issuedTicket);
     EXPECT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).HasActiveTransaction());
     EXPECT_EQ(attachState.renderCalls, expectedPresentCount + 1);
 
@@ -3955,6 +3982,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     ASSERT_NE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().FindExact(source), nullptr);
     const VulkanRuntimeFrameInput::VideoFrame videoFrame = MakeCanonicalVideoFrame(bundle, source);
     ASSERT_TRUE(videoFrame.geometry);
+    ASSERT_EQ(videoFrame.workTicket, issuedTicket);
     ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, videoFrame));
     ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
 
@@ -3971,8 +3999,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
           source, std::nullopt, videoFrame.rendererExecutionGeneration);
       ASSERT_TRUE(exactBefore);
       const auto signalsBeforeBusyRead = state.timelineSignals.size();
-      // This canonical publication fixture is ticketless.
-      ASSERT_FALSE(videoFrame.workTicket);
+      // The real progressive SDR producer now carries its admitted work identity.
+      ASSERT_EQ(videoFrame.workTicket, issuedTicket);
+      EXPECT_EQ(exactBefore->key.workTicket, issuedTicket);
       auto invalid = input;
       invalid.videoFrame->source = {};
       VulkanVideoAdmissionObservation rejected;
@@ -4045,11 +4074,22 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     }
 
     VulkanRuntimeBundle::VulkanNativeFrameProgressResult presentation;
+    bool observedExactOwnerOutput = false;
     for (unsigned int attempt = 0; attempt < 32 && state.presents == expectedPresentCount;
          ++attempt)
     {
       CompleteTimeline(state);
       bundle.ProgressNativeFrameWork();
+      if (bundle.HasCompletedVideoSdrOutputForPresentation())
+      {
+        const auto exact = bundle.ObserveOwnerSdrVideoOutput(*issuedTicket);
+        ASSERT_TRUE(exact);
+        EXPECT_EQ(exact->source, source);
+        auto stale = *issuedTicket;
+        ++stale.identity.value;
+        EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(stale));
+        observedExactOwnerOutput = true;
+      }
       presentation = bundle.PresentCompletedNativeFrame();
     }
     if (state.presents != expectedPresentCount + 1)
@@ -4077,6 +4117,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     }
     EXPECT_EQ(presentation.presentation,
               VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+    EXPECT_TRUE(observedExactOwnerOutput);
+    EXPECT_EQ(presentation.submittedVideoWorkTicket, issuedTicket);
     EXPECT_FALSE(bundle.VideoGraph()->HasPendingSubmission());
     ASSERT_TRUE(KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*bundle.VideoGraph()).Publication().FindExact(source));
     EXPECT_TRUE(bundle.OutputGraph()->Publication().Current());
@@ -4116,8 +4158,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(attachState.renderCalls, 2U);
 
   // Exercise the physical failure boundary through the real RenderManager -> Vulkan renderer ->
-  // graph path. The active SDR direct route normally needs no ticket; central Bob qualification
-  // does, because the graph must bind both exact producer operations before FIELD0 is submitted.
+  // graph path. Progressive SDR has one exact work ticket; central Bob qualification also
+  // binds both exact producer operations before FIELD0 is submitted.
   const VideoPictureIdentity bobSource{4, 235, 1};
   VideoPicture bobPicture;
   populatePicture(bobPicture, bobSource);

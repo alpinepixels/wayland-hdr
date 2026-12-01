@@ -7975,7 +7975,8 @@ bool CRenderManager::ProgressOwnerSubmittedVideoStep(
 }
 
 CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVideoStep(
-    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared) const
 {
   using Step = OwnerSubmittedVideoStep;
   std::unique_lock stateLock(m_statelock);
@@ -7998,7 +7999,38 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
       current->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
     return Step::UNQUALIFIED;
 
-  if (m_presentstep == PRESENT_IDLE && m_queued.empty())
+  if (prepared)
+  {
+    // The prepared target is not a new execution obligation once production is
+    // complete. Prove its queued role under the same locks as CURRENT; neither
+    // its existence nor a ticket for a retired/selected frame qualifies a wait.
+    const auto& next = *prepared;
+    if (!next.IsValid() || next.identity.authorityGeneration != ticket.identity.authorityGeneration ||
+        next.identity.value > m_nextVideoWorkTicketIdentity ||
+        next.schedulerLifecycleGeneration != ticket.schedulerLifecycleGeneration ||
+        next.timelineGeneration != ticket.timelineGeneration || next.source.epoch != ticket.source.epoch ||
+        next.source == ticket.source || next.rendererLifecycleGeneration != ticket.rendererLifecycleGeneration ||
+        next.rendererExecutionGeneration != ticket.rendererExecutionGeneration ||
+        next.runtimeOwnerIdentity != ticket.runtimeOwnerIdentity ||
+        next.runtimeGeneration != ticket.runtimeGeneration ||
+        next.executionContextGeneration != ticket.executionContextGeneration ||
+        next.presentationTargetGeneration != ticket.presentationTargetGeneration ||
+        next.presentationTargetIdentity != ticket.presentationTargetIdentity ||
+        next.outputPolicyAuthorityIdentity != ticket.outputPolicyAuthorityIdentity ||
+        next.outputPolicyGeneration != ticket.outputPolicyGeneration ||
+        next.rendererPolicyGeneration != ticket.rendererPolicyGeneration ||
+        next.displayPolicyGeneration != ticket.displayPolicyGeneration ||
+        next.settingsPolicyGeneration != ticket.settingsPolicyGeneration ||
+        std::find(m_queued.begin(), m_queued.end(), next.handle) == m_queued.end())
+      return Step::UNQUALIFIED;
+    const auto* queued = FindSlotPresentationLocked(next.handle, RenderSlotState::QUEUED);
+    if (!queued || queued->identity != next.source || queued->workTicket != next ||
+        queued->workTicketRevoked || queued->successorWorkTicket ||
+        queued->presentMethod != PRESENT_METHOD_SINGLE || queued->selectedFieldSample ||
+        queued->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+      return Step::UNQUALIFIED;
+  }
+  if (m_presentstep == PRESENT_IDLE && m_queued.empty() && !prepared)
     return Step::PRODUCER_IDLE;
   if (m_presentstep == PRESENT_READY && !m_queued.empty())
     return Step::SELECTION_READY;

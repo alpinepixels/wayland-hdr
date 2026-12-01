@@ -19165,13 +19165,29 @@ TEST(TestRenderManagerSchedulerBoundary, OwnerProducerWaitRequiresExactSubmitted
   ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
       1001, VideoPresentationFeedbackOutcome::PRESENTED));
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket), Step::PRODUCER_IDLE);
-  Access::SetQueued(manager, Access::MakeFrame(2, 218));
+  auto queued = Access::MakeFrame(2, 218);
+  const auto prepared = Access::AttachIssueTicket(manager, queued, 2);
+  ASSERT_TRUE(prepared.IsValid());
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared), Step::UNQUALIFIED);
+  Access::SetQueued(manager, queued);
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket), Step::UNQUALIFIED);
   Access::SetOwnerFrameStep(manager);
   ASSERT_TRUE(manager.ProgressOwnerSubmittedVideoStep(ticket));
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket), Step::SELECTION_READY);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared), Step::SELECTION_READY);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, ticket), Step::UNQUALIFIED);
+  auto wrong = prepared;
+  ++wrong.runtimeGeneration;
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, wrong), Step::UNQUALIFIED);
+  wrong = prepared;
+  ++wrong.identity.value;
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, wrong), Step::UNQUALIFIED);
+  wrong = prepared;
+  ++wrong.source.sequence;
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, wrong), Step::UNQUALIFIED);
   clock.SetTimelineGeneration(2);
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket), Step::UNQUALIFIED);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared), Step::UNQUALIFIED);
   EXPECT_EQ(Access::FrameMoveCount(manager), 0U);
 }
 

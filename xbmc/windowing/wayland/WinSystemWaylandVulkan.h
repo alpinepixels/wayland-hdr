@@ -480,7 +480,7 @@ private:
   PendingOwnerExecutionCompletion(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
 
-  bool CanUseSteadyStateGuiRuntime();
+  bool CanUseSteadyStateGuiRuntime(const char** blocker = nullptr);
   bool IsOrdinaryGuiPresentationSettled(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime);
   bool TryBeginRetainedGuiCompositeForMode(bool videoExpected);
@@ -537,7 +537,8 @@ private:
   void ReconcileCompletedCandidateOutput();
   [[nodiscard]] bool ProgressOwnerPresentationRelease(bool acceptedAcquireOnly,
                                                        bool* submittedStepAdvanced);
-  [[nodiscard]] bool HasPendingOwnerRuntimeRequests() const;
+  [[nodiscard]] bool HasPendingOwnerRuntimeRequests(const char** blocker = nullptr,
+                                                    bool includeVideoPublications = true) const;
   [[nodiscard]] bool ObserveNativeRenderOpportunity();
   [[nodiscard]] bool ProgressNativeRenderLifecycle(bool callbackReady,
                                                     uint64_t completedCallbackGeneration);
@@ -572,7 +573,7 @@ private:
   void RefreshOutputEnvironmentOnOwnerThread() noexcept;
   void ClearVideoRuntimeIntentAfterRendererShutdown() noexcept;
   [[nodiscard]] bool CompleteAbandonedVideoPreparationCancellation() noexcept;
-  void ConsumeVideoOutputPreparationRequest() noexcept;
+  void ConsumeVideoOutputPreparationRequest(bool steadyStateOnly = false) noexcept;
   [[nodiscard]] static bool IsRoutineSuccessorOfArmedVideoCandidate(
       const KODI::VIDEO::VideoOutputPreparationRequest& request,
       const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& armedIntent,
@@ -591,7 +592,7 @@ private:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent) noexcept;
   void ConsumeRuntimeOutputRequest() noexcept;
-  void ConsumeRuntimeContentRequirement() noexcept;
+  void ConsumeRuntimeContentRequirement(bool steadyStateOnly = false) noexcept;
 #if defined(HAVE_LIBVA)
   void RegisterVulkanVaapiForCurrentDevice() noexcept;
 #endif
