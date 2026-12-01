@@ -2914,6 +2914,22 @@ public:
     manager.ServiceFrameMoveSelectionLocked();
   }
 
+  static bool ProtectsCurrentRelease(
+      CRenderManager& manager, const KODI::VIDEO::VideoPresentationReleaseHold& hold)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.ProtectsCurrentPresentationReleaseLocked(hold);
+  }
+
+  static void ServiceHeldFrameMoveSelection(
+      CRenderManager& manager, const KODI::VIDEO::VideoPresentationReleaseHold& hold)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.m_presentstep = CRenderManager::PRESENT_READY;
+    manager.m_showVideo.store(true);
+    manager.ServiceFrameMoveSelectionLocked(hold);
+  }
+
   static uint64_t SchedulerEvaluationCount(const CRenderManager& manager)
   {
     return manager.m_schedulerEvaluationCount;
@@ -18873,6 +18889,49 @@ TEST(TestRenderManagerSchedulerBoundary, DueOwnerSelectionEvaluatesOnceWithoutFr
   EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
   EXPECT_TRUE(Access::IsQueued(manager, next.handle));
   EXPECT_EQ(Access::PresentStep(manager), Access::PresentReadyStep());
+}
+
+TEST(TestRenderManagerSchedulerBoundary, ExactPresentationReleaseHoldExpiresAtTarget)
+{
+  using Clock = std::chrono::steady_clock;
+  const auto now = Clock::now();
+  const VideoPictureIdentity current{1, 258, 1};
+  const KODI::VIDEO::VideoPresentationReleaseHold hold{current, now + std::chrono::milliseconds(16)};
+  EXPECT_TRUE(hold.Protects(current, now));
+  EXPECT_FALSE(hold.Protects(VideoPictureIdentity{1, 259, 1}, now));
+  EXPECT_FALSE(hold.Protects(VideoPictureIdentity{1, 258, 2}, now));
+  EXPECT_FALSE(hold.Protects(current, hold.target));
+  EXPECT_FALSE(hold.Protects(current, hold.target + std::chrono::milliseconds(1)));
+  const KODI::VIDEO::VideoPresentationReleaseHold invalid{{}, hold.target};
+  EXPECT_FALSE(invalid.Protects({}, now));
+}
+
+TEST(TestRenderManagerSchedulerBoundary, HeldCurrentFrameSurvivesOrdinarySelection)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+  const auto current = Access::MakeFrame(1, 258);
+  const auto next = Access::MakeFrame(2, 259);
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, next);
+  const KODI::VIDEO::VideoPresentationReleaseHold hold{
+      current.identity, std::chrono::steady_clock::time_point::max()};
+  const auto evaluations = Access::SchedulerEvaluationCount(manager);
+  Access::ServiceHeldFrameMoveSelection(manager, hold);
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations);
+  EXPECT_TRUE(Access::Current(manager, current.handle));
+  EXPECT_TRUE(Access::IsQueued(manager, next.handle));
+  EXPECT_EQ(Access::PresentStep(manager), Access::PresentReadyStep());
+  EXPECT_TRUE(Access::ProtectsCurrentRelease(manager, hold));
+  EXPECT_FALSE(Access::ProtectsCurrentRelease(manager, {next.identity, hold.target}));
+  EXPECT_FALSE(Access::ProtectsCurrentRelease(
+      manager, {current.identity, std::chrono::steady_clock::time_point::min()}));
+  Access::SetForceNext(manager, true);
+  EXPECT_FALSE(Access::ProtectsCurrentRelease(manager, hold));
+  Access::SetForceNext(manager, false);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, IndependentlySelectedLastFrameRetainsItsFlip)

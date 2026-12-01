@@ -3456,6 +3456,26 @@ bool CWinSystemWaylandVulkan::IsOwnerPresentationReleaseCurrent() const noexcept
   return ObserveHeldVideoOutput(current ? &*current : nullptr) == std::optional{held.output};
 }
 
+std::optional<KODI::VIDEO::VideoPresentationReleaseHold>
+CWinSystemWaylandVulkan::GetOwnerVideoSelectionHold(const CRenderManager* manager) const noexcept
+{
+  if (std::this_thread::get_id() != m_runtimeOwnerThread || manager != m_renderManager ||
+      !IsOwnerPresentationReleaseCurrent())
+    return std::nullopt;
+
+  const auto& held = *m_ownerPresentationRelease;
+  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto sampled = std::chrono::steady_clock::now();
+  timespec now{};
+  if (clock_gettime(clockId, &now) != 0)
+    return std::nullopt;
+  const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+  if (nowNs >= held.targetVblankNs)
+    return std::nullopt;
+  return KODI::VIDEO::VideoPresentationReleaseHold{
+      held.output.source, sampled + std::chrono::nanoseconds(held.targetVblankNs - nowNs)};
+}
+
 OwnerPresentationDeadlines CWinSystemWaylandVulkan::GetOwnerPresentationDeadlines() const noexcept
 {
   OwnerPresentationDeadlines deadlines;

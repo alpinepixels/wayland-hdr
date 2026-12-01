@@ -28,6 +28,7 @@
 #include "VideoSync.h"
 #include "WinEvents.h"
 #include "cores/VideoPlayer/VideoRenderers/DebugInfo.h"
+#include "cores/VideoPlayer/VideoRenderers/PresentationPhase.h"
 #include "guilib/DirtyRegion.h"
 #include "guilib/DispResource.h"
 #include "utils/DisplayInfo.h"
@@ -281,6 +282,12 @@ public:
   [[nodiscard]] virtual OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept
   {
     return {};
+  }
+  //! Owner-only observation of an exact, bounded native presentation hold.
+  [[nodiscard]] virtual std::optional<KODI::VIDEO::VideoPresentationReleaseHold>
+  GetOwnerVideoSelectionHold(const CRenderManager* /*manager*/) const noexcept
+  {
+    return std::nullopt;
   }
   [[nodiscard]] virtual bool CanDeferVideoQueueReplenishmentForRelease() const noexcept
   {

@@ -7481,6 +7481,8 @@ bool CRenderManager::ProgressOwnerVideoSelection(
   if (std::chrono::steady_clock::now() < observed.deadline)
     return false;
 
+  const auto* const backend = CServiceBroker::GetWinSystem();
+  const auto hold = backend ? backend->GetOwnerVideoSelectionHold(this) : std::nullopt;
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
   if (!IsEarlyVideoSelectionWindowCurrentLocked(observed.witness) ||
@@ -7497,7 +7499,8 @@ bool CRenderManager::ProgressOwnerVideoSelection(
   CheckEnableClockSync();
   presentationLock.lock();
   if (m_bTriggerUpdateResolution ||
-      !IsEarlyVideoSelectionWindowCurrentLocked(observed.witness))
+      !IsEarlyVideoSelectionWindowCurrentLocked(observed.witness) ||
+      ProtectsCurrentPresentationReleaseLocked(hold))
     return false;
 
   // Consume the exact observation before re-evaluating. The scheduler samples
@@ -7547,7 +7550,17 @@ bool CRenderManager::IsPresenting()
     return false;
 }
 
-void CRenderManager::ServiceFrameMoveSelectionLocked()
+bool CRenderManager::ProtectsCurrentPresentationReleaseLocked(
+    const std::optional<KODI::VIDEO::VideoPresentationReleaseHold>& hold) const
+{
+  return hold && !m_forceNext && m_showVideo && m_acceptingPresentations &&
+         !m_admissionClosurePendingRevocation && !m_ownershipInvariantFailed &&
+         m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
+         hold->Protects(GetCurrentPresentation().identity, std::chrono::steady_clock::now());
+}
+
+void CRenderManager::ServiceFrameMoveSelectionLocked(
+    const std::optional<KODI::VIDEO::VideoPresentationReleaseHold>& hold)
 {
   // An independent selection can leave the last queued frame in PRESENT_FLIP.
   // Do not erase that committed selection before consuming its flip.
@@ -7560,7 +7573,7 @@ void CRenderManager::ServiceFrameMoveSelectionLocked()
     m_presentTimer.Set(1000ms);
   }
 
-  if (m_presentstep == PRESENT_READY)
+  if (m_presentstep == PRESENT_READY && !ProtectsCurrentPresentationReleaseLocked(hold))
   {
     PrepareNextRender();
   }
@@ -7684,13 +7697,16 @@ void CRenderManager::FrameMove()
   std::vector<RendererReleaseAttempt> backendReleaseAttempts;
   bool hasRetirementNotifications{false};
 
+  // Observe backend authority before acquiring the presentation lock.
+  const auto* const backend = CServiceBroker::GetWinSystem();
+  const auto hold = backend ? backend->GetOwnerVideoSelectionHold(this) : std::nullopt;
   {
     std::unique_lock lock2(m_presentlock);
     ++m_frameMoveCount;
     ++m_retirementReaperHeartbeatSequence;
     m_lastRetirementReaperHeartbeat = reaperNow;
 
-    ServiceFrameMoveSelectionLocked();
+    ServiceFrameMoveSelectionLocked(hold);
 
     if (m_presentstep == PRESENT_IDLE && m_past.index >= 0 &&
         !UsesQualifiedPresentationDrawContract(m_pRenderer))

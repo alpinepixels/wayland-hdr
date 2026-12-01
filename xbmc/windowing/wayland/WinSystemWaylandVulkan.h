@@ -164,6 +164,8 @@ public:
       const noexcept override;
   [[nodiscard]] std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept override;
   [[nodiscard]] OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept override;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationReleaseHold>
+  GetOwnerVideoSelectionHold(const CRenderManager* manager) const noexcept override;
   [[nodiscard]] bool CanDeferVideoQueueReplenishmentForRelease() const noexcept override
   {
     return m_idlePresentReleaseMayDeferQueueReplenishment && IsOwnerPresentationReleaseCurrent();

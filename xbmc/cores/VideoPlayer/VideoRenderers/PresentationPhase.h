@@ -5,11 +5,27 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
+
+#include <chrono>
 #include <cmath>
 #include <optional>
 
 namespace KODI::VIDEO
 {
+
+//! Owner observation only: neither a frame lease nor a presentation permit.
+struct VideoPresentationReleaseHold
+{
+  VideoPictureIdentity source;
+  std::chrono::steady_clock::time_point target;
+
+  [[nodiscard]] bool Protects(const VideoPictureIdentity& current,
+                              std::chrono::steady_clock::time_point now) const noexcept
+  {
+    return source.IsPresentationAdmissible() && source == current && now < target;
+  }
+};
 
 // Timing errors separated by an integer period are the same display phase.
 class CircularPhaseAccumulator

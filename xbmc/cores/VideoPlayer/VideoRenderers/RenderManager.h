@@ -895,7 +895,10 @@ protected:
 
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrentLocked(
       const EarlyVideoSelectionWindow& observed) const;
-  void ServiceFrameMoveSelectionLocked();
+  [[nodiscard]] bool ProtectsCurrentPresentationReleaseLocked(
+      const std::optional<KODI::VIDEO::VideoPresentationReleaseHold>& hold) const;
+  void ServiceFrameMoveSelectionLocked(
+      const std::optional<KODI::VIDEO::VideoPresentationReleaseHold>& hold = std::nullopt);
   void PrepareNextRender();
   std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> BuildPresentationSchedulerSnapshot(
       const DVDClockTimingSnapshot& clock,
