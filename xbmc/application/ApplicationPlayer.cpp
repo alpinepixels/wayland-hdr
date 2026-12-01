@@ -873,10 +873,26 @@ finish_display_session:
     m_lastAdaptationDecision = decision;
     CLog::Log(LOGDEBUG,
               "DISPLAY-ADAPTATION decision session={} contentRevision={} policyRevision={} "
-              "action={} reason={} selected={}",
+              "action={} reason={} selected={} cadenceMultiple={} pulldown={}",
               evidence.session.value, evidence.contentRevision.value, policy->revision.value,
               static_cast<int>(decision.action), static_cast<int>(decision.reason),
-              decision.selectedMode ? decision.selectedMode->nativeModeIdentity.value : "none");
+              decision.selectedMode ? decision.selectedMode->nativeModeIdentity.value : "none",
+              decision.cadenceMultiple.value_or(0),
+              decision.usedThreeToTwoPulldown);
+
+    for (const auto& candidate : snapshot->inventory.modes)
+    {
+      CLog::Log(LOGDEBUG,
+                "DISPLAY-ADAPTATION inventory session={} contentRevision={} "
+                "mode={} extent={}x{} refreshMilliHz={} preferred={} current={}",
+                evidence.session.value, evidence.contentRevision.value,
+                candidate.nativeModeIdentity.value,
+                candidate.mode.pixelExtent.Width(),
+                candidate.mode.pixelExtent.Height(),
+                candidate.mode.refreshMilliHz,
+                candidate.mode.preferred,
+                candidate.SameMode(*retained));
+    }
     if (decision.IsValid() && decision.selectedMode &&
         decision.session == std::optional{evidence.session} &&
         decision.contentRevision == std::optional{evidence.contentRevision} &&

@@ -335,8 +335,6 @@ void SortCadenceCandidates(std::vector<Candidate>& candidates,
         const bool rhsGeometry = IsCurrentGeometry(rhs.mode, current);
         if (lhsGeometry != rhsGeometry)
           return lhsGeometry;
-        if (lhs.mode.mode.preferred != rhs.mode.mode.preferred)
-          return lhs.mode.mode.preferred;
         const auto cadenceRank = [preferDouble](std::uint64_t multiple)
         {
           if (multiple == 1)
@@ -351,6 +349,10 @@ void SortCadenceCandidates(std::vector<Candidate>& candidates,
           return lhsCadenceRank < rhsCadenceRank;
         if (lhs.error != rhs.error)
           return lhs.error < rhs.error;
+        // Native desktop preference is a tie-breaker, not a
+        // substitute for matching the qualified playback cadence.
+        if (lhs.mode.mode.preferred != rhs.mode.mode.preferred)
+          return lhs.mode.mode.preferred;
         const auto lhsDistance =
             std::llabs(static_cast<long long>(lhs.mode.mode.pixelExtent.Width()) -
                        current.mode.pixelExtent.Width()) +

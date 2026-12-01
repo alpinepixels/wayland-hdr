@@ -767,6 +767,25 @@ TEST(TestDisplayAdaptation, ExactSingleRefreshPrecedesPreferredDoubleRefresh)
   EXPECT_EQ(decision.cadenceMultiple, 1u);
 }
 
+TEST(TestDisplayAdaptation, ExactCadencePrecedesPreferredDesktopMode)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 23976, "current-23.976");
+  const auto exact = Mode(association, 8, 3840, 2160, 24000, "exact-24");
+  const auto preferred = Mode(association, 8, 3840, 2160, 144000,
+                              "preferred-144", false, true);
+
+  const auto snapshot = SnapshotWithModes(
+      association, {current, preferred, exact}, 23976, "current-23.976");
+
+  const auto decision = SelectQualifiedPhysicalDisplayMode(
+      snapshot, Content(24), Policy(), kNow);
+
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+  EXPECT_EQ(decision.selectedMode, exact);
+  EXPECT_EQ(decision.cadenceMultiple, 1u);
+}
+
 TEST(TestDisplayAdaptation, QualifiedPreferredNativeModeBreaksEquivalentCadenceTie)
 {
   const auto association = Association();
