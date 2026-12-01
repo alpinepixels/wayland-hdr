@@ -141,12 +141,12 @@ public:
       m_transport->Transaction().Revoke();
   }
 
-  // Sole combined dispatch path for admitted transactions. A monitor/permission
-  // revision that changes before possible send revokes admission. After possible
-  // send the native owner retains the cleanup read despite revoked permission.
-  void ProgressTransaction(Time now, bool playbackAuthorized)
+  // Pump() drains the private bus without shared publication locks. Only the
+  // native owner may then progress a transaction, with fresh authorization at
+  // the possible-send boundary. A changed monitor/permission revision revokes
+  // admission before a send; accepted mutations retain their cleanup read.
+  void ProgressDispatchedTransaction(Time now, bool playbackAuthorized)
   {
-    Pump(now);
     if (m_transport)
       m_transport->PumpDispatched(now, m_gate.Current(),
           playbackAuthorized && CanAuthorize() &&

@@ -265,45 +265,66 @@ public:
 private:
   void PumpNative(wl_display* display, bool kwinPresent, bool presentationTransitionInFlight)
   {
-    // No setting callbacks while holding the publication/possible-send lock.
-    std::optional<QualifiedPhysicalDisplaySnapshot> policySnapshot;
-    {
-      std::lock_guard lock{m_routing.mutex};
-      policySnapshot = m_routing.snapshot;
-    }
-    const auto policy = m_enabled ? CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(
-                                      policySnapshot) : std::nullopt;
-    const auto revision = policy ? std::optional{policy->revision} : std::nullopt;
-    std::scoped_lock lock{m_mutex, m_routing.mutex};
-    const auto now = Clock::now();
+    std::unique_lock evidenceLock{m_mutex, std::defer_lock};
+    std::unique_lock routingLock{m_routing.mutex, std::defer_lock};
+    std::lock(evidenceLock, routingLock);
+    auto now = Clock::now();
     if (now < m_nextPump && !kwinPresent && !m_routing.Outstanding())
       return;
     m_nextPump = now + std::chrono::milliseconds(10);
-    const auto peer = display && !wl_display_get_error(display)
-                          ? MUTTER::ReadWaylandPeer(wl_display_get_fd(display)) : std::nullopt;
-    m_discovery.ObserveEnvironment(m_lifetime, m_lifetime, peer, kwinPresent);
-    const auto evidence = ReadEvidence();
+    const auto observeEnvironment = [&] {
+      const auto peer = display && !wl_display_get_error(display)
+                            ? MUTTER::ReadWaylandPeer(wl_display_get_fd(display)) : std::nullopt;
+      m_discovery.ObserveEnvironment(m_lifetime, m_lifetime, peer, kwinPresent);
+    };
+    observeEnvironment();
 
     // Once native ownership is selected, loss of that authority must not
     // fall through into legacy actuation or a different compositor backend.
     if (m_enabled && m_discovery.Gate().Current() && !kwinPresent)
       m_routing.selected = true;
+    if (m_routing.outcome &&
+        m_routing.outcome->outcome == Kind::UNRESOLVED_AFTER_SUBMISSION)
+    {
+      m_routing.InvalidateObservation();
+      return; // retain unresolved possible-send evidence; no speculative recovery
+    }
 
+    const auto policySnapshot = m_routing.snapshot;
+    routingLock.unlock();
+    evidenceLock.unlock();
+    // No setting callbacks under the association or routing lock. Sample the
+    // policy before dispatch so newly invalidated observations are published
+    // without an intervening setting callback.
+    const auto policy = m_enabled ? CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(
+                                      policySnapshot) : std::nullopt;
+    const auto revision = policy ? std::optional{policy->revision} : std::nullopt;
+    // Discovery and its private bus are application-owner-only. Incoming
+    // replies/signals cannot issue a native configuration mutation here.
+    // Let Wayland association invalidations and value-only routing ingress
+    // progress independently; neither accesses the discovery transport.
+    m_discovery.Pump(Clock::now());
+    std::lock(evidenceLock, routingLock);
+    now = Clock::now();
+    observeEnvironment();
+    const auto evidence = ReadEvidence();
+    if (m_enabled && m_discovery.Gate().Current() && !kwinPresent)
+      m_routing.selected = true;
+
+    // Revalidate current evidence and worker authorization after dispatch.
+    // Only this locked phase may cross the native possible-send boundary.
     if (m_routing.outcome && (m_routing.outcome->outcome == Kind::PREPARED ||
                              m_routing.outcome->HasOutstandingNativeReconciliation()))
     {
       if (m_routing.outcome->outcome == Kind::UNRESOLVED_AFTER_SUBMISSION)
       {
         m_routing.InvalidateObservation();
-        return; // retain unresolved possible-send evidence; no speculative recovery
+        return;
       }
       ProgressNative(now, revision, evidence);
       return;
     }
 
-    m_discovery.Pump(now);
-    if (m_enabled && m_discovery.Gate().Current() && !kwinPresent)
-      m_routing.selected = true;
     if (m_routing.releaseSession)
     {
       if (m_routing.releaseFailed)
@@ -367,6 +388,11 @@ private:
       // Physical colour observation is independent of whole-desktop write qualification.
       if (evidence && m_pendingEvidence == evidence)
       {
+        // Keep exact Wayland evidence pinned, but do not hold the shared
+        // routing lock while reconstructing the writable desktop catalogue.
+        // The idle publisher is private to this owner; worker ingress can
+        // only queue intents, which are revalidated before native admission.
+        routingLock.unlock();
         const auto hdr = MUTTER::ObservePhysicalHdr(
             m_discovery.Gate(), observation->owner, evidence->output, observation->state,
             evidence->mode.pixelExtent.Width(), evidence->mode.pixelExtent.Height(),
@@ -374,6 +400,7 @@ private:
         const bool nativeQualified = hdr.has_value() &&
             PublishObservation(observation->owner, observation->state, *evidence,
                                observation->observedAt, canSubmit);
+        routingLock.lock();
         const bool reportChanged = !m_idleObservation || m_idleEvidence != evidence ||
             m_routing.observedOutputHdr != hdr ||
             m_lastReport.has_value() != nativeQualified;
@@ -545,8 +572,8 @@ private:
   {
     using State = MUTTER::NativeTransactionState;
     using Result = MUTTER::NativeTransactionResult;
-    m_discovery.ProgressTransaction(now, m_routing.Authorized(now, revision) &&
-                                         evidence && evidence == m_admissionEvidence);
+    m_discovery.ProgressDispatchedTransaction(now, m_routing.Authorized(now, revision) &&
+                                                   evidence && evidence == m_admissionEvidence);
     const auto* transaction = m_discovery.Transaction();
     if (!transaction)
     {

@@ -378,20 +378,27 @@ Discovery::Observation ReadAdmission(Discovery& d, Service& s)
   Check(snapshot.has_value(), "correlated admission snapshot");
   return *snapshot;
 }
-void CompleteTransaction(Discovery& d, Service& s, bool authorized = true)
+void CompleteTransaction(Discovery& d, Service& s, bool authorized = true,
+                         bool revokeAfterVerify = false)
 {
   const auto end = Discovery::Clock::now() + std::chrono::seconds(6);
   while (d.Transaction()->State() == NativeTransactionState::PENDING && Discovery::Clock::now() < end)
   {
     s.Pump();
-    d.ProgressTransaction(Discovery::Clock::now(), authorized);
+    d.Pump(Discovery::Clock::now());
+    // Production samples worker authorization only after incoming dispatch.
+    d.ProgressDispatchedTransaction(Discovery::Clock::now(),
+                                    authorized && (!revokeAfterVerify || s.verifies == 0));
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   Check(d.Transaction()->State() != NativeTransactionState::PENDING, "native transaction completes");
   // Flush any inadvertently queued native send before checking mutation counts.
   for (unsigned i = 0; i < 10; ++i)
   {
-    d.ProgressTransaction(Discovery::Clock::now(), authorized);
+    d.Pump(Discovery::Clock::now());
+    // Production samples worker authorization only after incoming dispatch.
+    d.ProgressDispatchedTransaction(Discovery::Clock::now(),
+                                    authorized && (!revokeAfterVerify || s.verifies == 0));
     s.Pump();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
@@ -411,6 +418,11 @@ void JoinedTransaction()
   Check(!d.BeginTransaction(1, hdr, fabricated, Discovery::Clock::now()), "fabricated admission rejected");
   Check(d.BeginTransaction(1, hdr, observation, Discovery::Clock::now()), "joined admission");
   Check(!d.RequestSnapshot(), "no idle read during transaction");
+  const auto readsBeforeDispatch = s.snapshotReads;
+  PumpFor(d, s);
+  Check(d.Transaction()->State() == NativeTransactionState::PENDING &&
+        s.snapshotReads == readsBeforeDispatch && s.verifies == 0 && s.applies == 0,
+        "incoming discovery dispatch alone cannot advance native submission");
   s.revokeAfterApply = true;
   CompleteTransaction(d, s);
   Check(d.Transaction()->Result() == NativeTransactionResult::VERIFIED &&
@@ -428,7 +440,7 @@ void JoinedTransaction()
 }
 void JoinedRevocation()
 {
-  for (unsigned scenario = 0; scenario < 4; ++scenario)
+  for (unsigned scenario = 0; scenario < 5; ++scenario)
   {
     Service s;
     s.allowApply = true;
@@ -441,7 +453,7 @@ void JoinedRevocation()
     s.notifyBeforeApply = scenario == 0;
     s.revokeBeforeApply = scenario == 1;
     s.loseBeforeApply = scenario == 2;
-    CompleteTransaction(d, s, scenario != 3);
+    CompleteTransaction(d, s, scenario != 3, scenario == 4);
     Check(d.Transaction()->Result() == (scenario == 2 ? NativeTransactionResult::OWNER_LOST :
                                                        NativeTransactionResult::REVOKED) &&
           s.verifies == (scenario == 3 ? 0u : 1u) && s.applies == 0 && s.color == 2 &&
