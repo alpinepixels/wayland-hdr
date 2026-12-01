@@ -588,3 +588,28 @@ TEST(TestFullscreenGuiMaintenance, AVInformationPeekDoesNotConsumePendingWork)
   EXPECT_TRUE(cache.HasAVInfoChanges());
   EXPECT_FALSE(cache.HasAVInfoChanges());
 }
+
+TEST(TestFullscreenGuiMaintenance, NativeWaitAttributionPreservesPolicy)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = std::chrono::steady_clock::time_point{} + 1s;
+  NativeOwnerWaitCause cause{};
+  OwnerRenderPassOpportunity pass;
+  pass.idleAwaitingVideoSelection = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 1ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::RETRY_SELECTION);
+  pass = {};
+  pass.idleAwaitingRelease = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 1ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::RETRY_RELEASE);
+  pass = {};
+  pass.ownerProducerIdle = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 15ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::PRODUCER_IDLE);
+  pass = {};
+  pass.idleAwaitingOutput = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 2ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::OUTPUT_FALLBACK);
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, true, &cause), now + 15ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::EXACT_EXECUTION);
+}

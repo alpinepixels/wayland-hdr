@@ -295,6 +295,45 @@ public:
     return {notified, m_closed, m_generation};
   }
 
+  //! Hints already observed by their existing native media consumers. These are
+  //! not completion receipts: pending GPU/resource dependencies retain their
+  //! own notifications and deadlines. Replenishment has three consumers and
+  //! can only be reconciled through the oldest of their observed generations.
+  struct NativeMediaWaitHints
+  {
+    Generation retirement{};
+    Generation replenishment{};
+
+    static constexpr NativeMediaWaitHints FromServicedGenerations(
+        Generation retirement, Generation replenishmentAdmission, Generation preparation) noexcept
+    {
+      return {retirement, std::min({retirement, replenishmentAdmission, preparation})};
+    }
+  };
+
+  // Retain the original pass boundary for every other reason. Do not take a
+  // fresh global snapshot: that could hide concurrent input, feedback or GPU
+  // completion. A later media hint remains visible under the same mutex used
+  // by Notify. Queue-tail deferral retains its existing qualified semantics.
+  WaitResult WaitForNativeMediaUntil(Generation observed,
+                                     std::chrono::steady_clock::time_point deadline,
+                                     bool deferQueueTail,
+                                     NativeMediaWaitHints reconciled)
+  {
+    constexpr auto retirement = ReasonBit(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT);
+    constexpr auto replenishment = ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+    std::unique_lock lock(m_mutex);
+    const bool notified = m_changed.wait_until(lock, deadline, [&] {
+      return m_closed || LatestGenerationLocked(~(retirement | replenishment)) > observed ||
+             m_reasonGenerations[ReasonIndex(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT)] >
+                 std::max(observed, reconciled.retirement) ||
+             (!deferQueueTail &&
+              m_reasonGenerations[ReasonIndex(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT)] >
+                  std::max(observed, reconciled.replenishment));
+    });
+    return {notified, m_closed, m_generation};
+  }
+
 private:
   template<typename Dispatch>
   void TraceDispatch(Generation before, Generation through, ReasonMask reasons, Dispatch& dispatch) const

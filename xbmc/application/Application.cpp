@@ -1617,15 +1617,19 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     CSingleExit exitFrameMove(m_frameMoveGuard);
     return wait();
   };
-  // All work-port waits release the same guards and use the original owner
-  // generation. Waiting never acknowledges an obligation; dispatch does that.
+  // Keep the original pass generation for unrelated work. Only already
+  // dispatched native media hints may use a newer reason-specific boundary.
   const auto waitOnOwnerPort = [&](uint64_t generation,
                                    std::chrono::steady_clock::time_point deadline,
-                                   bool deferQueueTail)
+                                   bool deferQueueTail,
+                                   std::optional<CApplicationWakeSignal::NativeMediaWaitHints>
+                                       reconciled = std::nullopt)
   {
     return admittingScriptThreads([&]
     {
       auto& work = appWakePort->WorkAvailable();
+      if (reconciled)
+        return work.WaitForNativeMediaUntil(generation, deadline, deferQueueTail, *reconciled);
       return deferQueueTail
                  ? work.WaitForPresentationReleaseUntil(generation, deadline)
                  : work.WaitForReasonsUntil(generation, ~CApplicationWakeSignal::ReasonMask{0},
@@ -1719,7 +1723,9 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
   };
   const auto waitForWork = [&](uint64_t observedGeneration,
                                std::chrono::steady_clock::time_point deadline,
-                               float boundMs, bool deferQueueTail, bool exactExecution = false)
+                               float boundMs, bool deferQueueTail, bool exactExecution = false,
+                               std::optional<CApplicationWakeSignal::NativeMediaWaitHints>
+                                   reconciled = std::nullopt)
   {
     const uint64_t waitStartNs =
         KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
@@ -1737,8 +1743,10 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
           KODI::UTILS::FlightEvent::ADMIT, 0,
           {appIteration, appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
            observedGeneration, waitStartNs, KODI::UTILS::CAUSAL::Ns(deadline),
-           deferQueueTail, exactExecution});
-    const auto wakeResult = waitOnOwnerPort(observedGeneration, deadline, deferQueueTail);
+           deferQueueTail, exactExecution, reconciled.has_value(),
+           reconciled ? reconciled->retirement : 0,
+           reconciled ? reconciled->replenishment : 0});
+    const auto wakeResult = waitOnOwnerPort(observedGeneration, deadline, deferQueueTail, reconciled);
     const bool workNotified = wakeResult.notified;
     if (counters && idlePresentPass)
     {
@@ -1833,8 +1841,9 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         (pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
          currentWinSystem->ObserveOwnerFrameExecutionBlocked());
     const auto now = std::chrono::steady_clock::now();
+    KODI::APPLICATION::NativeOwnerWaitCause waitCause{};
     const auto deadline = KODI::APPLICATION::NativeOwnerWaitDeadline(pass, current, now,
-                                                                   exactExecution);
+                                                                   exactExecution, &waitCause);
     if (!deadline || *deadline <= now)
       return;
     auto* const eventServer = CEventServer::GetInstance();
@@ -1899,7 +1908,9 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         return time ? KODI::UTILS::CAUSAL::Ns(*time) : uint64_t{};
       };
       KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::DEADLINES, KODI::UTILS::FlightEvent::STATE,
-          0, {appIteration, wakeGeneration, KODI::UTILS::CAUSAL::Ns(until),
+          static_cast<uint16_t>(static_cast<uint16_t>(waitCause) |
+                                (until == *deadline ? 0x8000u : 0u)),
+          {appIteration, wakeGeneration, KODI::UTILS::CAUSAL::Ns(until),
               ns(current.videoSelection), ns(current.presentationRelease), ns(maintenanceDeadline),
               ns(m_fullscreenGuiProcessDeadline), ns(displayAdaptationPollDeadline),
               ownerObservation ? ns(ownerObservation->earliestDeadline) : 0,
@@ -1909,7 +1920,15 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     if (until > now)
     {
       const float boundMs = std::chrono::duration<float, std::milli>(until - now).count();
-      static_cast<void>(waitForWork(wakeGeneration, until, boundMs, deferQueueTail, exactExecution));
+      const auto reconciled = GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution()
+                                  ? std::optional{CApplicationWakeSignal::NativeMediaWaitHints::
+                                                      FromServicedGenerations(
+                                                          m_lastOwnerRendererRetirementNotification,
+                                                          m_lastOwnerVideoReplenishmentNotification,
+                                                          m_lastOwnerVideoPreparationNotification)}
+                                  : std::nullopt;
+      static_cast<void>(waitForWork(wakeGeneration, until, boundMs, deferQueueTail, exactExecution,
+                                    reconciled));
       if (!m_bStop && std::chrono::steady_clock::now() - now > 17ms)
         CTimeUtils::UpdateFrameTime(false);
     }
@@ -3903,6 +3922,14 @@ void CApplication::DispatchOwnerMediaWork(bool notificationDriven, bool deadline
     static_cast<void>(
         DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::VIDEO_PREPARATION,
                                 nativeProgressed));
+
+    // Selection/publication can create a retirement after the earlier reaper.
+    // Service the new hint once, preserving later asynchronous notifications.
+    if (!m_bStop && !work.IsClosed() && appPlayer->UsesNativeOwnerMediaExecution() &&
+        work.ObserveExactReason(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT).generation >
+            m_lastOwnerRendererRetirementNotification)
+      static_cast<void>(
+          DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::RENDERER_RETIREMENT));
   }
 
   const bool openNotificationScope = notificationDriven && m_pMsgHandling &&
@@ -4028,6 +4055,16 @@ int CApplication::Run()
     {
       pass = DispatchOwnerRenderWork(notificationDriven, deadlineWorkAttempted,
                                      nativeProgressed);
+      // Compatibility rendering can select a successor after the media reaper.
+      // Reconcile only a fresh retirement hint, once, before arming/waiting.
+      // Do not acknowledge unrelated work or repeat a pending release poll.
+      if (!m_bStop && notificationDriven && !appWakePort->WorkAvailable().IsClosed() &&
+          GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution() &&
+          appWakePort->WorkAvailable()
+                  .ObserveExactReason(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT)
+                  .generation > m_lastOwnerRendererRetirementNotification)
+        static_cast<void>(
+            DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::RENDERER_RETIREMENT));
       if (!m_bStop && appWakePort && !pass.ownerExecutionBlocked)
         CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
 

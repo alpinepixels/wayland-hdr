@@ -350,50 +350,88 @@ inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerReobserve(
   return pass;
 }
 
+//! Diagnostic identity of the base deadline policy (stable numeric recorder values).
+//! The outer wait can still shorten or extend this base through its existing policy.
+enum class NativeOwnerWaitCause : uint16_t
+{
+  UNKNOWN = 0,
+  REOBSERVE = 1,
+  EXACT_DEADLINE = 2,
+  SUPERSEDED_DEADLINE = 3,
+  ADMISSION_DEADLINE_CAP = 4,
+  OUTPUT_FALLBACK = 5,
+  PRODUCER_IDLE = 6,
+  DUE_PRESENTATION = 7,
+  ADMISSION_IDLE = 8,
+  RETRY_ADMISSION = 9,
+  RETRY_RELEASE = 10,
+  RETRY_SELECTION = 11,
+  CALLBACK = 12,
+  FEEDBACK = 13,
+  SETTLED_GUI = 14,
+  EXACT_EXECUTION = 15,
+  NO_OBLIGATION = 16,
+};
+
 //! Native owner waits use the current absolute obligation. An expired or replaced
 //! independently admitted deadline returns to dispatch, never to legacy pacing.
 inline std::optional<std::chrono::steady_clock::time_point> NativeOwnerWaitDeadline(
     const OwnerRenderPassOpportunity& pass,
     const OwnerPresentationDeadlines& current,
     std::chrono::steady_clock::time_point now,
-    bool exactExecution) noexcept
+    bool exactExecution,
+    NativeOwnerWaitCause* cause = nullptr) noexcept
 {
+  using Cause = NativeOwnerWaitCause;
+  const auto describe = [cause](Cause value, std::optional<std::chrono::steady_clock::time_point> due)
+  {
+    if (cause)
+      *cause = value;
+    return due;
+  };
   if (pass.ownerReobserve)
-    return now;
+    return describe(Cause::REOBSERVE, now);
   const auto exact = DescribeOwnerDeadlineWait(current, now, true);
   if (pass.ownerDeadline)
     return exact && exact->ownerDeadline == pass.ownerDeadline &&
                    exact->idleAwaitingRelease == pass.idleAwaitingRelease &&
                    exact->idleAwaitingVideoSelection == pass.idleAwaitingVideoSelection
-               ? exact->ownerDeadline : std::optional{now};
+               ? describe(Cause::EXACT_DEADLINE, exact->ownerDeadline)
+               : describe(Cause::SUPERSEDED_DEADLINE, now);
   if (exact && (pass.idleAwaitingRelease || pass.idleAwaitingVideoSelection))
-    return exact->ownerDeadline;
+    return describe(Cause::EXACT_DEADLINE, exact->ownerDeadline);
   if (exact && pass.idleAwaitingVideoAdmission && pass.readiness.videoAdmissionIdle)
-    return std::min(*exact->ownerDeadline, now + std::chrono::milliseconds(15));
+    return describe(Cause::ADMISSION_DEADLINE_CAP,
+                    std::min(*exact->ownerDeadline, now + std::chrono::milliseconds(15)));
   if (pass.idleAwaitingOutput && !exactExecution)
-    return now + std::chrono::milliseconds(2); // unnotified WSI/lifecycle fallback
+    return describe(Cause::OUTPUT_FALLBACK, now + std::chrono::milliseconds(2));
   if (pass.ownerProducerIdle)
   {
     if (OwnerMaintenanceDue(current.videoSelection, now) ||
         OwnerMaintenanceDue(current.presentationRelease, now))
-      return now;
+      return describe(Cause::DUE_PRESENTATION, now);
     // Reuse the existing unnotified-input bound, never the unresolved 1 ms
     // admission retry. The outer owner wait still bounds all real deadlines.
-    return now + std::chrono::milliseconds(15);
+    return describe(Cause::PRODUCER_IDLE, now + std::chrono::milliseconds(15));
   }
   // A compatibility pass can also positively certify an empty running producer.
   // The native owner consumes the same certificate instead of polling admission.
   // Do not mask an unresolved independent deadline with this classification.
   if (pass.idleAwaitingVideoAdmission && pass.readiness.videoAdmissionIdle &&
       !current.videoSelection && !current.presentationRelease)
-    return now + std::chrono::milliseconds(15);
+    return describe(Cause::ADMISSION_IDLE, now + std::chrono::milliseconds(15));
   if (pass.idleAwaitingVideoAdmission || pass.idleAwaitingRelease ||
       pass.idleAwaitingVideoSelection)
-    return now + std::chrono::milliseconds(1); // unresolved admission/deadline
+    return describe(pass.idleAwaitingVideoAdmission ? Cause::RETRY_ADMISSION :
+                    pass.idleAwaitingRelease ? Cause::RETRY_RELEASE : Cause::RETRY_SELECTION,
+                    now + std::chrono::milliseconds(1));
   if (pass.frameCallbackPending || pass.idleAwaitingFeedback || pass.settledGui ||
       (pass.idleAwaitingOutput && exactExecution))
-    return now + std::chrono::milliseconds(15); // existing unnotified input bound
-  return std::nullopt;
+    return describe(pass.frameCallbackPending ? Cause::CALLBACK :
+                    pass.idleAwaitingFeedback ? Cause::FEEDBACK :
+                    pass.settledGui ? Cause::SETTLED_GUI : Cause::EXACT_EXECUTION,
+                    now + std::chrono::milliseconds(15));
+  return describe(Cause::NO_OBLIGATION, std::nullopt);
 }
 
 //! A clean control traversal and a current physically settled GUI publication are

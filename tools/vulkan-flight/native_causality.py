@@ -86,6 +86,9 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                 "deferred_queue_tail": bool(f[5]), "exact_execution": bool(f[6])})
             if op == 1:
                 row["admitted"] = True
+                # Appended fields are zero in older recorder captures.
+                row["native_media_hints"] = ({"retirement": f[8], "replenishment": f[9]}
+                                             if f[7] else None)
             elif op == 4:
                 row.update(after=f[7], end_ns=f[8], notified=bool(f[9]), closed=bool(f[10]))
         elif r == 96 and op == 4:
@@ -116,6 +119,15 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                               "ns": t, "source": list(f[1:4]), "slot": list(f[4:6])})
         elif r == 84 and i:
             owner(i)["next_deadline_ns"] = f[2]
+            # Zero is the legacy record: no base policy provenance was captured.
+            code = e["result"] & 0x7fff
+            causes = ("unknown", "reobserve", "exact_deadline", "superseded_deadline",
+                      "admission_deadline_cap", "output_fallback", "producer_idle",
+                      "due_presentation", "admission_idle", "retry_admission",
+                      "retry_release", "retry_selection", "callback", "feedback",
+                      "settled_gui", "exact_execution", "no_obligation")
+            owner(i)["native_wait_base_reason"] = causes[code] if code < len(causes) else "unknown"
+            owner(i)["native_wait_base_is_final_bound"] = bool(e["result"] & 0x8000) if code else None
             owner(i)["deadline_operands_ns"] = dict(zip(("selection", "release", "maintenance",
                 "gui", "display_poll", "gui_refresh", "animation"), f[3:10]))
         elif r in (90, 91):
@@ -239,6 +251,19 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
         stream = signal_streams[row["signal"]]
         row["candidate_generations"] = stream[bisect_right(stream, row["before"]):
                                               bisect_right(stream, row["after"])]
+        # Keep the full generation range for coverage; exclude only reasons that
+        # the actual wait predicate could not use to return. Do not infer settlement.
+        hints = row.get("native_media_hints") or {}
+        def eligible(g):
+            reason = issues[row["signal"], g]["reason"]
+            if reason == 11:
+                return not row["deferred_queue_tail"] and g > hints.get("replenishment", 0)
+            if reason == 16:
+                return g > hints.get("retirement", 0)
+            return True
+        row["wake_eligible_generations"] = [g for g in row["candidate_generations"] if eligible(g)]
+        row["wake_eligible_reasons"] = sorted({issues[row["signal"], g]["reason"]
+                                               for g in row["wake_eligible_generations"]})
         row["candidate_reasons"] = sorted({issues[row["signal"], g]["reason"]
                                           for g in row["candidate_generations"]})
         row["generation_range_complete"] = (row["after"] >= row["before"] and

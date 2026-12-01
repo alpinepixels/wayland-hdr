@@ -40,6 +40,31 @@ class NativeCausalityTest(unittest.TestCase):
         self.assertEqual(w['expiry_offset_ns'],1)
         self.assertTrue(w['generation_range_complete'])
 
+    def test_native_media_wait_excludes_only_reconciled_hints(self):
+        r = report(event(10,97,1,[1,2,0,10,30,0,0,1,2,3]),
+                   event(11,40,12,[0,1,0,11,2],16),
+                   event(12,40,12,[1,2,0,12,2],12),
+                   event(13,40,12,[2,3,0,13,2],11),
+                   event(14,40,12,[3,4,0,14,2],16),
+                   event(15,97,4,[1,2,0,10,30,0,0,4,15,1,0]))
+        w = r["absolute_waits"][0]
+        self.assertEqual(w["candidate_generations"], [1,2,3,4])
+        self.assertEqual(w["wake_eligible_generations"], [2,4])
+        self.assertEqual(w["wake_eligible_reasons"], [12,16])
+        self.assertTrue(w["generation_range_complete"])
+
+    def test_native_wait_policy_preserves_legacy_unknown_and_outer_bounds(self):
+        r = report(event(10,84,12,[1,0,30],0),
+                   event(11,84,12,[2,0,31],0x8000 | 11),
+                   event(12,84,12,[3,0,32],6))
+        by_id = {o['iteration']:o for o in r['owner_iterations']}
+        self.assertEqual(by_id[1]['native_wait_base_reason'], 'unknown')
+        self.assertIsNone(by_id[1]['native_wait_base_is_final_bound'])
+        self.assertEqual(by_id[2]['native_wait_base_reason'], 'retry_selection')
+        self.assertTrue(by_id[2]['native_wait_base_is_final_bound'])
+        self.assertEqual(by_id[3]['native_wait_base_reason'], 'producer_idle')
+        self.assertFalse(by_id[3]['native_wait_base_is_final_bound'])
+
     def test_slot_residence_and_generation_qualified_ticket(self):
         r = report(event(10,82,13,[1,0,0,2,5]),
                    event(11,96,4,[1,1,2,3,0,4,2,3,1,0,7,8]),
