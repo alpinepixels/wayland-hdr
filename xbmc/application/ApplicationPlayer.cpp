@@ -847,6 +847,11 @@ finish_display_session:
     WithdrawUnsubmittedPlaybackIntent();
   }
 
+  // A configured cadence may arrive before the prospective decoded colour decision.
+  // Do not consume the refresh opportunity with a speculative colour-aware request.
+  if (!HasPlaybackNativeColourDecisionForAdmission(requestScope, evidence, *policy))
+    return;
+
   const bool refreshEligible = policy->refreshAdjustment != DisplayRefreshAdjustmentMode::OFF &&
       IsInitialOnlyPlaybackRequestEligible(policy->refreshAdjustment, m_adaptationItemStartPending,
                                           m_adaptationItemStartRevision, evidence.contentRevision,

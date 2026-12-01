@@ -744,6 +744,8 @@ enum class PlaybackNativeColourRequirement
   PRESERVE,
   REQUIRE_SDR,
   REQUIRE_HDR,
+  //! Evaluation completed, but no native colour mutation is qualified.
+  NO_NATIVE_ROUTE,
 };
 
 //! Evidence fields are independently qualified: demuxer rate is not assumed to be output cadence.
@@ -779,7 +781,8 @@ struct PlaybackVideoContentEvidence
                      {
                        return value == PlaybackNativeColourRequirement::PRESERVE ||
                               value == PlaybackNativeColourRequirement::REQUIRE_SDR ||
-                              value == PlaybackNativeColourRequirement::REQUIRE_HDR;
+                              value == PlaybackNativeColourRequirement::REQUIRE_HDR ||
+                               value == PlaybackNativeColourRequirement::NO_NATIVE_ROUTE;
                      }) &&
            (!nativeColourRequirement.value ||
             (nativeColourRequirement.IsQualified() &&
@@ -1890,6 +1893,17 @@ enum class PhysicalDisplayRestorationScope
       return observation.colour.HasCompleteWitness();
   }
   return false;
+}
+
+//! A colour-aware automatic request must not outrun the decoded content decision.
+[[nodiscard]] inline bool HasPlaybackNativeColourDecisionForAdmission(
+    PhysicalDisplayRestorationScope scope,
+    const PlaybackVideoContentEvidence& evidence,
+    const DisplayAdaptationPolicy& policy) noexcept
+{
+  return scope == PhysicalDisplayRestorationScope::MODE_ONLY ||
+         (!policy.automaticHdr && !policy.automaticSdr) ||
+         evidence.nativeColourRequirement.IsQualified();
 }
 
 //! The optional target is policy, not physical evidence. No automatic WCG policy is implied.

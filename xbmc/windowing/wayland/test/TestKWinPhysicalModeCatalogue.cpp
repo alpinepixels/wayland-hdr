@@ -2988,3 +2988,56 @@ TEST(TestKWinPhysicalDisplayAdaptation, R70ModeOnlyWithinColourScopeDoesNotMarsh
   EXPECT_FALSE(native->changeHdr);
   EXPECT_FALSE(native->targetWcg);
 }
+
+TEST(TestKWinPhysicalDisplayAdaptation, AutomaticColourAdmissionWaitsForDecodedDecision)
+{
+  PlaybackVideoContentEvidence evidence;
+  evidence.session = PlaybackSessionIdentity{1};
+  evidence.contentRevision = PlaybackContentRevision{2};
+  DisplayAdaptationPolicy policy;
+  policy.revision = DisplayAdaptationPolicyRevision{1};
+  policy.whitelistEligibility = VideoModeWhitelistEligibility::NOT_CONFIGURED;
+  policy.automaticHdr = true;
+  policy.automaticSdr = true;
+  constexpr auto scope = PhysicalDisplayRestorationScope::MODE_AND_COLOUR;
+
+  evidence.effectivePresentationCadence = {
+      ExactPositiveRational{60000, 1001}, PlaybackEvidenceProvenance::CONFIGURED_STREAM,
+      PlaybackEvidenceQualification::QUALIFIED};
+  ASSERT_TRUE(evidence.IsValid());
+  ASSERT_TRUE(policy.IsValid());
+  EXPECT_FALSE(HasPlaybackNativeColourDecisionForAdmission(scope, evidence, policy));
+  EXPECT_TRUE(HasPlaybackNativeColourDecisionForAdmission(
+      PhysicalDisplayRestorationScope::MODE_ONLY, evidence, policy));
+
+  auto decoded = evidence;
+  decoded.nativeColourRequirement = {
+      PlaybackNativeColourRequirement::REQUIRE_HDR,
+      PlaybackEvidenceProvenance::RENDER_MANAGER_CONFIGURATION,
+      PlaybackEvidenceQualification::QUALIFIED};
+  ASSERT_TRUE(MergePlaybackNativeColourEvidence(evidence, decoded));
+  EXPECT_TRUE(HasPlaybackNativeColourDecisionForAdmission(scope, evidence, policy));
+  EXPECT_EQ(ResolvePlaybackNativeHdrTarget(evidence, policy), std::optional{true});
+
+  decoded.nativeColourRequirement.value = PlaybackNativeColourRequirement::REQUIRE_SDR;
+  ASSERT_TRUE(MergePlaybackNativeColourEvidence(evidence, decoded));
+  EXPECT_TRUE(HasPlaybackNativeColourDecisionForAdmission(scope, evidence, policy));
+  EXPECT_EQ(ResolvePlaybackNativeHdrTarget(evidence, policy), std::optional{false});
+
+  for (const auto route : {PlaybackNativeColourRequirement::PRESERVE,
+                           PlaybackNativeColourRequirement::NO_NATIVE_ROUTE})
+  {
+    decoded.nativeColourRequirement.value = route;
+    ASSERT_TRUE(MergePlaybackNativeColourEvidence(evidence, decoded));
+    EXPECT_TRUE(HasPlaybackNativeColourDecisionForAdmission(scope, evidence, policy));
+    EXPECT_FALSE(ResolvePlaybackNativeHdrTarget(evidence, policy));
+  }
+
+  decoded.nativeColourRequirement = {};
+  ASSERT_TRUE(MergePlaybackNativeColourEvidence(evidence, decoded));
+  EXPECT_FALSE(HasPlaybackNativeColourDecisionForAdmission(scope, evidence, policy));
+
+  policy.automaticHdr = false;
+  policy.automaticSdr = false;
+  EXPECT_TRUE(HasPlaybackNativeColourDecisionForAdmission(scope, evidence, policy));
+}

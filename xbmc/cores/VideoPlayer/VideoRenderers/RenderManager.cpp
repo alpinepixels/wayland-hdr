@@ -13120,6 +13120,9 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
             route = PlaybackNativeColourRequirement::REQUIRE_HDR;
             break;
           case ProspectiveNativeColourRequirement::UNDETERMINED:
+            // A completed evaluation may authorize preserving native colour, but never
+            // a colour mutation. Missing physical/source qualification remains absent.
+            route = PlaybackNativeColourRequirement::NO_NATIVE_ROUTE;
             break;
         }
         if (route)
