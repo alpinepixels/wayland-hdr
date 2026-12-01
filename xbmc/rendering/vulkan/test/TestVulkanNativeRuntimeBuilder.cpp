@@ -815,7 +815,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerProgressiveSdrChainsExactAcceptedCom
   ASSERT_TRUE(observed);
   EXPECT_EQ(observed->Token(), consumer);
   EXPECT_EQ(bundle.ObservePendingSdrFrameCompletion(), std::optional{consumer});
+  EXPECT_EQ(bundle.ObserveOwnerPendingSdrOutput(ticket), std::optional{consumer});
+  EXPECT_FALSE(bundle.ObserveOwnerPendingSdrOutput(stale));
   EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(consumer));
   EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(consumer), VulkanOwnerFrameProgress::REJECTED);
   state.completedValue = producer->timelineValue;
   EXPECT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
@@ -836,6 +839,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerProgressiveSdrChainsExactAcceptedCom
   ASSERT_TRUE(exact);
   EXPECT_EQ(exact->completion, consumer);
   EXPECT_EQ(exact->source, source);
+  EXPECT_FALSE(bundle.ObserveOwnerPendingSdrOutput(ticket));
   EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(stale));
   EXPECT_EQ(state.presents, 0U);
   // DrainBundle only progresses an already quiescing runtime.
@@ -903,9 +907,95 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerProgressiveSdrChainDrainsWithoutNati
   ASSERT_TRUE(bundle.CompositionGraph()->Executor().PendingCompletionToken());
   ASSERT_TRUE(bundle.OutputGraph()->Executor().HasPendingSourceRead());
   const auto consumer = bundle.OutputGraph()->Executor().CompletionToken();
+  EXPECT_EQ(bundle.ObserveOwnerPendingSdrOutput(ticket), std::optional{consumer});
   ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_FALSE(bundle.ObserveOwnerPendingSdrOutput(ticket));
   CompleteTimeline(state);
   EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(consumer), VulkanOwnerFrameProgress::REJECTED);
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_EQ(state.presents, 0U);
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, OwnerPendingSdrReleaseRequiresActualCompletion)
+{
+  TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
+  state.presentFenceStatus = VK_NOT_READY;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  const VideoPictureIdentity source{15, 202, 15};
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  ticket.identity = {1, 22};
+  ticket.source = source;
+  ticket.handle = RenderFrameHandle{0, 22};
+  ticket.timelineGeneration = source.timelineGeneration;
+  ticket.schedulerLifecycleGeneration = 1;
+  ticket.rendererLifecycleGeneration = 1;
+  ticket.rendererExecutionGeneration = 7;
+  ticket.runtimeOwnerIdentity = bundle.OwnerInstanceIdentity().value;
+  ticket.runtimeGeneration = bundle.Generation();
+  ticket.executionContextGeneration = bundle.CompositionGraph()->ExecutionContext().contextGeneration;
+  ticket.presentationTargetGeneration = bundle.OutputPresentationTargetGeneration();
+  ticket.presentationTargetIdentity = bundle.OutputPresentationTargetIdentity();
+  ASSERT_TRUE(bundle.OutputPolicy());
+  ticket.outputPolicyAuthorityIdentity = bundle.OutputPolicy()->authorityIdentity;
+  ticket.outputPolicyGeneration = bundle.OutputPolicy()->generation;
+  ticket.rendererPolicyGeneration = 1;
+  ticket.displayPolicyGeneration = 1;
+  ticket.settingsPolicyGeneration = 1;
+  ASSERT_TRUE(ticket.IsValid());
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 22, 0,
+                                 {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                                  KODI::VIDEO::GuiColorTransfer::LINEAR,
+                                  KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
+                                 1.0F, 203.0F, ticket));
+  EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, input.videoFrame));
+  EXPECT_FALSE(bundle.HasCurrentOwnerVideoComposition());
+  state.autoComplete = false;
+  ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(ticket, source, true));
+  ASSERT_TRUE(bundle.CompositionGraph()->Executor().PendingCompletionToken());
+  ASSERT_TRUE(bundle.OutputGraph()->Executor().HasPendingSourceRead());
+  const auto consumer = bundle.OutputGraph()->Executor().CompletionToken();
+  ASSERT_EQ(bundle.ObserveOwnerPendingSdrOutput(ticket), std::optional{consumer});
+  const auto producer = *bundle.CompositionGraph()->Executor().PendingCompletionToken();
+  state.completedValue = producer.timelineValue;
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(consumer));
+  EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
+  EXPECT_TRUE(bundle.OutputGraph()->Executor().HasPendingSourceRead());
+  EXPECT_EQ(state.presents, 0U);
+  auto foreign = consumer;
+  ++foreign.executionContext.contextGeneration;
+  CompleteTimeline(state);
+  EXPECT_FALSE(bundle.ReconcileCompletedSdrVideoForOwnerWait(foreign));
+  EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
+  EXPECT_EQ(bundle.ReconcileCompletedSdrVideoForOwnerWait(consumer),
+            std::optional{VulkanRuntimeFrameCoordinatorStatus::COMPLETE});
+  const auto completed = bundle.ObserveOwnerSdrVideoOutput(ticket);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->completion, consumer);
+  EXPECT_FALSE(bundle.ObserveOwnerPendingSdrOutput(ticket));
+  EXPECT_FALSE(bundle.OutputGraph()->Executor().HasPendingSourceRead());
+  EXPECT_EQ(state.presents, 0U);
+  ASSERT_TRUE(bundle.BeginQuiesce());
   EXPECT_TRUE(DrainBundle(bundle, state));
   EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
   EXPECT_EQ(state.presents, 0U);

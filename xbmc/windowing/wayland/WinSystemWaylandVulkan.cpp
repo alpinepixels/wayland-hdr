@@ -3563,11 +3563,86 @@ bool CWinSystemWaylandVulkan::IsOwnerPresentationReleaseCurrent() const noexcept
   return ObserveHeldVideoOutput(current ? &*current : nullptr) == std::optional{held.output};
 }
 
+bool CWinSystemWaylandVulkan::IsOwnerPendingSdrReleaseCurrent() const noexcept
+{
+  const auto* runtime = RuntimeBundle();
+  if (!m_ownerPendingSdrRelease || !runtime || !m_renderManager || !m_latchWindowTarget ||
+      m_latchWindowTarget->submitted || !m_runtimeController ||
+      m_runtimeController->CurrentExecutionRuntime() != runtime ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      m_runtimeController->LatestRequestedGeneration() != m_runtimeController->AdmittedGeneration() ||
+      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending || m_pendingArmedCandidateOwnerWake ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_runtimeController->ActivationPhase() || m_runtimeController->IsFirstPresentationPending() ||
+      m_runtimeController->PendingFirstPresentationAuthority() ||
+      !m_runtimeController->FirstPresentationPromotionConsumed() ||
+      m_runtimeController->StagedExecutionRuntime() || m_pqSurfaceActivation.HasTransition() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession() ||
+      IsVideoOutputPresentationBlocked() || HasFrameCallbackTraceRequest() ||
+      HasPendingOutputTransition() || HasPendingOwnerRuntimeRequests())
+    return false;
+  const auto& held = *m_ownerPendingSdrRelease;
+  if (held.manager != m_renderManager || held.ticket.source != m_latchWindowTarget->source ||
+      held.targetVblankNs != m_latchWindowTarget->targetVblankNs)
+    return false;
+  const auto target = GetPresentationTargetAuthority().Snapshot();
+  const auto surface = GetPresentationSurfaceIdentity();
+  const auto geometry = GetPresentationGeometry();
+  if (!target.active || !target.active->AdmitsNewUse() || target.preparing || target.retiring ||
+      target.active->generation.value != held.ticket.presentationTargetGeneration ||
+      target.active->identity != held.ticket.presentationTargetIdentity || !surface ||
+      *surface != target.active->identity.surface || HasOpenVulkanSdrReservation(*surface) ||
+      !geometry || !geometry->drawableGeneration ||
+      *geometry->drawableGeneration != target.active->identity.drawable ||
+      !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady())
+    return false;
+  const auto current = m_renderManager->GetVideoPresentationInfo();
+  return current.IsCurrent() && current.identity == held.ticket.source &&
+         current.workTicket == std::optional{held.ticket} &&
+         m_renderManager->ValidateVideoPresentationWorkTicket(held.ticket) &&
+         runtime->ObserveOwnerPendingSdrOutput(held.ticket) == std::optional{held.completion};
+}
+
+bool CWinSystemWaylandVulkan::AdmitOwnerPendingSdrRelease()
+{
+  if (IsOwnerPendingSdrReleaseCurrent())
+    return true;
+  m_ownerPendingSdrRelease.reset();
+  auto* runtime = RuntimeBundle();
+  if (!runtime || !m_renderManager || !m_latchWindowTarget || m_latchWindowTarget->submitted ||
+      m_latchWindowTarget->preparationSampled || m_latchWindowTarget->preparationObservationDeferred ||
+      IsOwnerPresentationReleaseCurrent() ||
+      m_selectionPreparationNs.load(std::memory_order_acquire) <= 0)
+    return false;
+  const auto current = m_renderManager->GetVideoPresentationInfo();
+  if (!current.IsCurrent() || !current.workTicket || current.identity != m_latchWindowTarget->source ||
+      !m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket))
+    return false;
+  // Keep ordinary completion observations periodically so release-time observation
+  // cannot replace the scheduler's preparation-latency estimator. The existing
+  // fast-rise/slow-decay estimator remains unchanged for those samples.
+  if (current.identity.sequence % 32 == 0)
+    return false;
+  const auto completion = runtime->ObserveOwnerPendingSdrOutput(*current.workTicket);
+  if (!completion || !ShouldHoldVideoOutputForLatchWindow(current.identity, false))
+    return false;
+  m_ownerPendingSdrRelease = OwnerPendingSdrRelease{m_renderManager, *current.workTicket,
+      *completion, m_latchWindowTarget->targetVblankNs, m_latchWindowReleaseDeadline};
+  if (IsOwnerPendingSdrReleaseCurrent())
+    return true;
+  m_ownerPendingSdrRelease.reset();
+  return false;
+}
+
 OwnerPresentationDeadlines CWinSystemWaylandVulkan::GetOwnerPresentationDeadlines() const noexcept
 {
   OwnerPresentationDeadlines deadlines;
   if (IsOwnerPresentationReleaseCurrent())
     deadlines.presentationRelease = m_ownerPresentationRelease->deadline;
+  else if (IsOwnerPendingSdrReleaseCurrent())
+    deadlines.presentationRelease = m_ownerPendingSdrRelease->deadline;
   // Keep presentation release independent of an invalidated media frontier.
   if (IsOwnerVideoSelectionRuntimeCurrent())
     deadlines.videoSelection = m_renderManager->GetCurrentEarlyVideoSelectionDeadline(
@@ -3798,6 +3873,15 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait()
       blocked(!runtime->WaylandTarget()->Target().IsReady(), "target_not_ready"))
     return compatibility(OwnerCompatibilityWork::TARGET_OR_MODE);
   const bool hasVideoFrame = runtime->HasPresentedVideoFrame();
+  // The accepted chained output has a separate, exact future scheduling witness.
+  // Do not route it through the completed-publication readiness checks below.
+  if (hasVideoFrame && AdmitOwnerPendingSdrRelease())
+  {
+    const auto deadlines = GetOwnerPresentationDeadlines();
+    if (deadlines.presentationRelease)
+      return {deadlines, false, *deadlines.presentationRelease <= std::chrono::steady_clock::now()
+                                    ? OwnerVideoRetry::RELEASE : OwnerVideoRetry::NONE};
+  }
   const auto* const coordinator = runtime->FrameCoordinator();
   auto* const gui = runtime->GuiGraph();
   const auto* const lifecycle = runtime->WaylandTarget()->Target().Lifecycle();
@@ -4060,7 +4144,7 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
 }
 
 bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
-    const VideoPictureIdentity& source) noexcept
+    const VideoPictureIdentity& source, bool samplePreparation) noexcept
 {
   // Selection chose this frame for a target vblank. Without a commit-time request the compositor
   // shows a submission on the first vblank whose latch it precedes, and its latch moves by a
@@ -4083,7 +4167,8 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
     return false;
   const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
   // The first time this target's output is presentable measures how long preparation took.
-  if (!m_latchWindowTarget->preparationSampled && m_latchWindowTarget->selectedNs > 0)
+  if (samplePreparation && !m_latchWindowTarget->preparationSampled &&
+      !m_latchWindowTarget->preparationObservationDeferred && m_latchWindowTarget->selectedNs > 0)
   {
     m_latchWindowTarget->preparationSampled = true;
     const int64_t sampleNs = nowNs - m_latchWindowTarget->selectedNs;
@@ -4291,7 +4376,9 @@ bool CWinSystemWaylandVulkan::ObserveOwnerFrameExecutionBlocked()
   return observer && !observer->Result(*pending);
 }
 
-void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(bool allowCallbackCopySettlement) noexcept
+void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(
+    bool allowCallbackCopySettlement,
+    std::optional<std::chrono::steady_clock::time_point> releaseDeadline) noexcept
 {
   if (!CheckRuntimeOwnerThread() || !m_runtimeController)
     return;
@@ -4304,9 +4391,37 @@ void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(bool allowCallbackCopy
   const auto exact = dependency ? std::optional{dependency->Token()} : std::nullopt;
   if (!m_idleExactCompletionWake.ShouldWaitForExact(exact))
   {
+    m_ownerPendingSdrRelease.reset();
     foundation->CancelCompletionObservation();
     return;
   }
+
+  // Only the top-level wait that actually admitted this exact absolute release
+  // can take over observation. Nested and compatibility callers cannot do so.
+  if (releaseDeadline && runtime == RuntimeBundle() && IsOwnerPendingSdrReleaseCurrent() &&
+      *releaseDeadline == m_ownerPendingSdrRelease->deadline &&
+      *releaseDeadline > std::chrono::steady_clock::now() &&
+      *exact == m_ownerPendingSdrRelease->completion && CanUseSteadyStateGuiRuntime() &&
+      !HasPendingOwnerRuntimeRequests() && !HasPendingOutputTransition())
+  {
+    auto& held = *m_ownerPendingSdrRelease;
+    if (!held.observationDeferred)
+    {
+      RecordGpuDependency(*exact, 0, KODI::UTILS::FlightEvent::DEFER, 5,
+                          KODI::UTILS::CAUSAL::Ns(held.deadline));
+      held.observationDeferred = true;
+      // This frame will not provide an unbiased preparation sample. A missed
+      // release restores sampling, and periodic frames retain the ordinary observer.
+      m_latchWindowTarget->preparationObservationDeferred = true;
+    }
+    foundation->CancelCompletionObservation();
+    return;
+  }
+  // A different owner pass cannot retain the deferred observation obligation.
+  if (m_ownerPendingSdrRelease && m_ownerPendingSdrRelease->observationDeferred)
+    RecordGpuDependency(m_ownerPendingSdrRelease->completion, 0, KODI::UTILS::FlightEvent::REVOKE,
+                        5, KODI::UTILS::CAUSAL::Ns(m_ownerPendingSdrRelease->deadline));
+  m_ownerPendingSdrRelease.reset();
 
   // The top-level owner already receives a target-qualified callback for this
   // submitted SDR frame. Its existing consumer attempts exact copy reconciliation.
@@ -9924,6 +10039,43 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
       m_runtimeController->LatestRequestedGeneration() > m_runtimeController->AdmittedGeneration())
     return false;
 
+  // Reconcile the exact accepted SDR chain at its release opportunity. A pending
+  // dependency is not a publication; restore ordinary completion observation if
+  // it has not completed or its exact authority has been superseded.
+  if (IsOwnerPendingSdrReleaseCurrent())
+  {
+    const auto held = *m_ownerPendingSdrRelease;
+    if (acceptedAcquireOnly || std::chrono::steady_clock::now() < held.deadline)
+      return false;
+    m_ownerPendingSdrRelease.reset();
+    auto* runtime = RuntimeBundle();
+    const auto status = CanUseSteadyStateGuiRuntime() && !HasPendingOwnerRuntimeRequests() &&
+                                !HasPendingOutputTransition()
+                            ? runtime->ReconcileCompletedSdrVideoForOwnerWait(held.completion)
+                            : std::nullopt;
+    if (!status || *status != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+        !runtime->ObserveOwnerSdrVideoOutput(held.ticket))
+    {
+      if (held.observationDeferred && m_latchWindowTarget &&
+          m_latchWindowTarget->source == held.ticket.source)
+        m_latchWindowTarget->preparationObservationDeferred = false;
+      RecordGpuDependency(held.completion, 0, KODI::UTILS::FlightEvent::REVOKE, 5,
+                          KODI::UTILS::CAUSAL::Ns(held.deadline));
+      ArmOwnerExecutionCompletion();
+      return false;
+    }
+    m_idleExactCompletionWake.MarkCompleted(held.completion);
+    RecordGpuDependency(held.completion, 0, KODI::UTILS::FlightEvent::TRANSFER, 5,
+                        KODI::UTILS::CAUSAL::Ns(held.deadline));
+    // Fall through to the ordinary completed-output presenter. No acquire,
+    // callback permission, or native presentation permit has been consumed.
+  }
+  else if (m_ownerPendingSdrRelease)
+  {
+    m_ownerPendingSdrRelease.reset();
+    ArmOwnerExecutionCompletion();
+  }
+
   // A current held release keeps its original deadline and qualification. With no
   // held release, the same native presenter may admit an exact completed output.
   const auto due = IsOwnerPresentationReleaseCurrent() ? m_ownerPresentationRelease
@@ -11569,6 +11721,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   if (previousRuntimeSource != selectedSource)
   {
     ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
+    m_ownerPendingSdrRelease.reset();
     // The vblank this selection targeted belongs to the newly selected frame. A retained near-due
     // frame is already late, and an unanchored selection has no target: neither is held.
     const int64_t selectedTargetVblankNs = m_selectedTargetVblankNs.load(std::memory_order_relaxed);

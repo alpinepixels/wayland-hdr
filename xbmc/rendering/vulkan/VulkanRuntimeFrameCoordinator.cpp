@@ -1683,6 +1683,15 @@ VulkanRuntimeFrameCoordinator::ObservePendingSdrVideoContinuation() const noexce
       pending.producerCompletion, output.CompletionToken());
 }
 
+std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendingSdrOutputForTicket(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  if (!ticket.IsValid() || m_input.selectedSdrDependencyContinuation != std::optional{ticket})
+    return std::nullopt;
+  const auto dependency = ObservePendingSdrVideoContinuation();
+  return dependency ? std::optional{dependency->Token()} : std::nullopt;
+}
+
 std::optional<VulkanCompletionToken>
 VulkanRuntimeFrameCoordinator::ObservePendingFrameExecutionCompletion() const noexcept
 {

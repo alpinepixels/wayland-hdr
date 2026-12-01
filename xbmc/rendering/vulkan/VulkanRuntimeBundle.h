@@ -519,6 +519,9 @@ public:
   //! Accepts the canonical runtime command token, not the WSI-decorated token.
   [[nodiscard]] bool CanDeferSubmittedSdrCopyCompletion(
       const VulkanCompletionToken& completion) const noexcept;
+  //! Observe an accepted chained ordinary SDR output, without claiming publication or completion.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObserveOwnerPendingSdrOutput(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   //! Settle only an accepted native presentation copy after exact GPU completion.
   //! Does not acquire an image, issue a present, or prove compositor release/presentation.
   //! True means the existing transaction was serviced, not that every dependency is settled.

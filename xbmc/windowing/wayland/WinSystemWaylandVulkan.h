@@ -174,7 +174,9 @@ public:
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
   [[nodiscard]] uint64_t ObserveOwnerVideoCallbackWait() override;
-  void ArmOwnerExecutionCompletion(bool allowCallbackCopySettlement = false) noexcept override;
+  void ArmOwnerExecutionCompletion(
+      bool allowCallbackCopySettlement = false,
+      std::optional<std::chrono::steady_clock::time_point> releaseDeadline = std::nullopt) noexcept override;
   [[nodiscard]] bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
   [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
   bool ProgressOwnerPresentationFeedback() noexcept override;
@@ -629,7 +631,7 @@ private:
   //! The compositor latch lead frame selection plans for: learned, or a default before then.
   [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs) const noexcept;
   [[nodiscard]] bool ShouldHoldVideoOutputForLatchWindow(
-      const VideoPictureIdentity& source) noexcept;
+      const VideoPictureIdentity& source, bool samplePreparation = true) noexcept;
   [[nodiscard]] bool CanServiceSteadyStateOwnerRuntime() noexcept;
   void RecordQueuedVideoPreparation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
@@ -760,6 +762,8 @@ private:
     //! Presentation-clock time of the selection, and whether its preparation time was sampled.
     int64_t selectedNs{};
     bool preparationSampled{};
+    // A deadline-owned observation is not a preparation-time sample.
+    bool preparationObservationDeferred{};
   };
   std::optional<LatchWindowTarget> m_latchWindowTarget;
   //! Learned time from a frame's selection until its output is presentable (fast rise, slow
@@ -799,6 +803,19 @@ private:
 
   std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
   [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
+  // A prospective scheduling witness, not a completed publication or native permit.
+  struct OwnerPendingSdrRelease
+  {
+    const CRenderManager* manager;
+    KODI::VIDEO::VideoPresentationWorkTicket ticket;
+    KODI::RENDERING::VULKAN::VulkanCompletionToken completion;
+    int64_t targetVblankNs;
+    std::chrono::steady_clock::time_point deadline;
+    bool observationDeferred{};
+  };
+  std::optional<OwnerPendingSdrRelease> m_ownerPendingSdrRelease;
+  [[nodiscard]] bool IsOwnerPendingSdrReleaseCurrent() const noexcept;
+  [[nodiscard]] bool AdmitOwnerPendingSdrRelease();
   struct OwnerVideoSelectionDeadline
   {
     const CRenderManager* manager;

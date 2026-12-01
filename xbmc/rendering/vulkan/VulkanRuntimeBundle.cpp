@@ -958,6 +958,28 @@ bool VulkanRuntimeBundle::CanDeferSubmittedSdrCopyCompletion(
   return ObserveSubmittedSdrCopyForExecutionCompletion(completion).has_value();
 }
 
+std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveOwnerPendingSdrOutput(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  if (!IsActive() || !m_nativeReady || !m_videoFrameExpected || !m_native.video ||
+      m_videoGraphDetachPending || m_unsubmittedPresentationRevoked || m_pqOutputContract ||
+      m_outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      !ticket.IsValid() || ticket.runtimeOwnerIdentity != m_ownerInstanceIdentity.value ||
+      ticket.runtimeGeneration != m_generation ||
+      ticket.presentationTargetGeneration != OutputPresentationTargetGeneration() ||
+      ticket.presentationTargetIdentity != OutputPresentationTargetIdentity() ||
+      !HasPresentedVideoFrameExact(ticket.source, ticket) || !m_frameCoordinator ||
+      m_frameCoordinator->HasPendingVideoGraphAttachment() ||
+      m_frameCoordinator->HasQueuedVideoGuiTransaction() || !m_native.output ||
+      m_native.output->Publication().Current() || !m_native.presentation ||
+      m_native.presentation->Coordinator().IsPending())
+    return std::nullopt;
+  const auto output = m_frameCoordinator->ObservePendingSdrOutputForTicket(ticket);
+  const auto dependency = ObservePendingExecutionCompletion();
+  return output && dependency && dependency->Token() == *output ? output : std::nullopt;
+}
+
 bool VulkanRuntimeBundle::ReconcileCompletedNativePresentationCopy(
     const VulkanCompletionToken& completion) noexcept
 {

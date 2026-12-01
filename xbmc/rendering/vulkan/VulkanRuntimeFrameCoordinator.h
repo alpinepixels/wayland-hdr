@@ -411,6 +411,9 @@ public:
   //! Exact accepted downstream dependency, or no consolidation authority.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingSdrVideoContinuation()
       const noexcept;
+  //! The accepted chained output must belong to this exact selected work ticket.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingSdrOutputForTicket(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   //! Qualification for ordinary source-bearing SDR reconciliation only. Does not grant
   //! new input admission, completion, or native presentation authority.
   [[nodiscard]] bool CanReconcileAcceptedSdrVideo(uint64_t runtimeGeneration) const noexcept;
