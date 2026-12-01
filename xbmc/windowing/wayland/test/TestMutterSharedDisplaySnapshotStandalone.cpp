@@ -104,6 +104,8 @@ int main()
     readOnly.observationPending = true;
     readOnly.observedOutputHdr = true;
     CHECK(!readOnly.requested.load() && readOnly.PollNeeded());
+    CHECK(!readOnly.Status().transactionOutstanding);
+    CHECK(!readOnly.BlocksRuntimeActivation());
     CHECK(!readOnly.selected && !readOnly.permitted && !readOnly.snapshot);
     CHECK(readOnly.Publish(intent, now) == Route::Publication::UNSUPPORTED);
     readOnly.InvalidateObservation();
@@ -126,6 +128,7 @@ int main()
   CHECK(route.Status().State() == PhysicalDisplayAdaptationBackendState::READY);
   CHECK(route.Publish(intent, now) == Route::Publication::ACCEPTED);
   CHECK(route.Outstanding() && route.PollNeeded());
+  CHECK(route.Status().transactionOutstanding);
   CHECK(!route.BlocksRuntimeActivation()); // pending native request cannot block its predecessor
   CHECK(route.DeferNativePreparation(true, now, revision));
   CHECK(!route.DeferNativePreparation(false, now, revision));

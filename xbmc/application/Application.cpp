@@ -5002,8 +5002,14 @@ void CApplication::DispatchDueOwnerNativeWork(
 
   auto& work = m_pMsgHandling->WorkAvailable();
   auto* const winSystem = CServiceBroker::GetWinSystem();
-  if (!winSystem || winSystem->RequiresDisplayAdaptationPoll() ||
-      work.IsClosed() || work.Snapshot() != wakeGeneration)
+  if (!winSystem || work.IsClosed() || work.Snapshot() != wakeGeneration)
+    return;
+  // A compositor observation poll bounds owner waiting, but is not a native
+  // configuration mutation. Do not suppress qualified video deadlines merely
+  // because read-only discovery or observation needs another owner pass.
+  // Retain the ordinary-pass requirement for outstanding native transactions.
+  if (winSystem->RequiresDisplayAdaptationPoll() &&
+      winSystem->GetPhysicalDisplayAdaptationBackendStatus().transactionOutstanding)
     return;
 
   const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
