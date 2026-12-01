@@ -18,6 +18,19 @@ def report(*rows, overwritten=0):
 
 
 class NativeCausalityTest(unittest.TestCase):
+    def test_accepted_gpu_chain_does_not_imply_completion(self):
+        producer = [2,3,4,5,6,7,0]
+        r = report(event(10,82,13,[1,0,0,2,5]),
+                   event(11,104,9,[1,0,*producer,8,10,11]),
+                   event(12,104,9,[1,0,*producer,6,10,11]),
+                   event(15,82,14,[1,0,0,2,8,1]))
+        a,b = r['gpu_dependencies']
+        self.assertEqual(a['accepted_dependent_consumers'][0]['token'],b['token'])
+        self.assertEqual(len(a['accepted_dependent_consumers']),1)
+        self.assertEqual(a['observations'],[])
+        self.assertEqual(b['observations'],[])
+        self.assertEqual(r['classifications'], {'no_progress_witnessed': 1})
+
     def test_copy_callback_deferral_is_not_gpu_completion(self):
         token = [2,3,4,5,6,7,8]
         r = report(event(10,82,13,[1,0,0,2,5]),

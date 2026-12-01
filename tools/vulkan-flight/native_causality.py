@@ -141,6 +141,14 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                                         "callback_generation": f[9] if e["result"] == 4 else None})
             if op == 9 and i:
                 owner(i)["progress"].append("gpu_resource_reconciled")
+        elif r == 104 and op == 9:
+            producer = tuple(f[2:9])
+            consumer = (*producer[:5], f[9], 0)
+            if all((producer[1], producer[4], producer[5], f[10], f[11])) and not producer[6] and f[9] > producer[5]:
+                dep = gpu.setdefault(producer, {"token": producer, "observations": []})
+                dep.setdefault("accepted_dependent_consumers", []).append({"token": consumer,
+                    "owner": f[10], "runtime": f[11], "iteration": i, "ns": t})
+                gpu.setdefault(consumer, {"token": consumer, "observations": []})
         elif r in (99, 102):
             key = tuple(f[2:9])
             dep = gpu.setdefault(key, {"token": key, "observations": []})

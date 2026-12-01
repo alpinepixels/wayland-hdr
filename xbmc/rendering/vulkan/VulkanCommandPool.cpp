@@ -883,6 +883,41 @@ std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingRu
                   : std::nullopt;
 }
 
+std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingSdrContinuation(
+    const VulkanCommandOrigin& origin,
+    const VulkanCompletionToken& producer,
+    const VulkanCompletionToken& consumer) const noexcept
+{
+  if (!origin.IsValid() || !origin.runtimeLocalDependenciesQualified || !m_completionAuthority ||
+      origin.executionContext != m_identity || !producer.IsValid() || !consumer.IsValid() ||
+      producer.executionContext != m_identity || consumer.executionContext != m_identity ||
+      producer.queue != m_queue || consumer.queue != m_queue ||
+      producer.semaphore != m_completionAuthority->Semaphore() ||
+      consumer.semaphore != producer.semaphore || producer.presentationGeneration != 0 ||
+      consumer.presentationGeneration != 0 || producer.timelineValue >= consumer.timelineValue)
+    return std::nullopt;
+
+  bool producerAccepted = false;
+  bool consumerAccepted = false;
+  for (const auto index : m_pendingCompletionSlots)
+  {
+    const auto& slot = m_slots[index];
+    if (slot.state != VulkanCommandSlotState::SUBMITTED_PENDING || !slot.completion.IsValid())
+      return std::nullopt;
+    if (slot.completion == producer && slot.origin == origin &&
+        slot.stage == KODI::UTILS::FlightVulkanCommandStage::COMPOSITION)
+      producerAccepted = true;
+    else if (slot.completion == consumer && slot.origin == origin &&
+             slot.stage == KODI::UTILS::FlightVulkanCommandStage::SDR_OUTPUT)
+      consumerAccepted = true;
+    else if (slot.completion.timelineValue <= consumer.timelineValue)
+      return std::nullopt;
+  }
+  if (!producerAccepted || !consumerAccepted)
+    return std::nullopt;
+  return m_completionAuthority->AcceptedSubmissionDependency(consumer);
+}
+
 VulkanCommandShutdownResolveStatus VulkanCommandPool::ResolveShutdownObligation(
     const VulkanCommandShutdownObligation& obligation, uint64_t timeoutNanoseconds) noexcept
 {

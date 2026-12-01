@@ -10523,7 +10523,14 @@ bool CWinSystemWaylandVulkan::ProgressOwnerVideoComposition() noexcept
     return false;
   // The existing frame coordinator decides whether this source or completed GUI
   // publication requires new work. Neither this call nor a wake grants native issue.
-  return runtime->ProgressOwnerVideoComposition(*current.workTicket, requiredSource);
+  return runtime->ProgressOwnerVideoComposition(*current.workTicket, requiredSource,
+                                                 !runtime->PqOutputContract() &&
+                                                     current.fieldRequirement.sourceScan.scan ==
+                                                         KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
+                                                     current.fieldRequirement.executionScan.scan ==
+                                                         KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
+                                                     current.fieldRequirement.deinterlace ==
+                                                         KODI::VIDEO::VideoScanDeinterlaceIntent::NONE);
 }
 
 bool CWinSystemWaylandVulkan::ProgressOwnerVideoPreparation() noexcept

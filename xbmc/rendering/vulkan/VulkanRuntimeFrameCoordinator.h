@@ -261,6 +261,9 @@ struct VulkanRuntimeFrameInput
   // Only the ordinary ACTIVE owner supplies this exact native target. Candidate, video and
   // drain progression retain their existing admission contracts.
   std::optional<VulkanWaylandPresentationTargetIdentity> ordinaryGuiDemandTarget;
+  // Exact ticket supplied only by the independently qualified selected progressive owner.
+  // Compatibility, candidate, GUI refresh and drain admissions do not supply this witness.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> selectedSdrDependencyContinuation;
 };
 
 //! Immutable identity of the controller-owned candidate for first-present SDR completion.
@@ -404,6 +407,9 @@ public:
   //! Earliest exact accepted composition/output dependency of the ordinary frame transaction.
   //! Queued preparation, first-candidate and graph attachment have separate authority.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingFrameExecutionCompletion()
+      const noexcept;
+  //! Exact accepted downstream dependency, or no consolidation authority.
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingSdrVideoContinuation()
       const noexcept;
   //! Qualification for ordinary source-bearing SDR reconciliation only. Does not grant
   //! new input admission, completion, or native presentation authority.
@@ -691,7 +697,10 @@ private:
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingGuiOnlyPq(
       uint64_t diagnosticOpportunityIdentity) noexcept;
-  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus SubmitPendingGuiOnlySdr(
+  [[nodiscard]] bool IsExactPendingSdrVideo() const noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingVideoSdr(
+      uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus SubmitPendingSdr(
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] bool ActivatePendingVideoGraph() noexcept;
   [[nodiscard]] bool HasValidPendingTransaction() const noexcept;

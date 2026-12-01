@@ -839,6 +839,9 @@ std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObservePendingSdrFrame
       !m_native.output)
     return std::nullopt;
 
+  if (m_frameCoordinator)
+    if (const auto continuation = m_frameCoordinator->ObservePendingSdrVideoContinuation())
+      return continuation->Token();
   const auto composition = m_native.composition->Executor().PendingCompletionToken();
   const auto& outputExecutor = m_native.output->Executor();
   const auto output = outputExecutor.State() == VulkanSdrOutputExecutorStatus::PENDING &&
@@ -864,6 +867,9 @@ VulkanRuntimeBundle::ObservePendingExecutionCompletion() const noexcept
   const auto* foundation = Foundation();
   if (!IsActive() || !m_nativeReady || !foundation)
     return std::nullopt;
+  if (m_frameCoordinator)
+    if (const auto continuation = m_frameCoordinator->ObservePendingSdrVideoContinuation())
+      return continuation;
   return foundation->Commands().ObservePendingRuntimeCompletion(CommandOrigin());
 }
 
@@ -2709,7 +2715,8 @@ bool VulkanRuntimeBundle::HasCurrentOwnerVideoComposition() const noexcept
 
 bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
-    std::optional<::VideoPictureIdentity> requiredSource) noexcept
+    std::optional<::VideoPictureIdentity> requiredSource,
+    bool selectedProgressiveSdrDependencyQualified) noexcept
 {
   // This is fresh ordinary composition admission, never completion or native issue.
   // Candidate, detach, diagnostic and exceptional work retain their existing owners.
@@ -2746,8 +2753,15 @@ bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
   // Capacity or a wake is not composition demand. The coordinator already owns the
   // source and GUI-content witnesses; do not acquire leases for an unchanged tuple.
   if (m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input))
+  {
+    if (selectedProgressiveSdrDependencyQualified && !pq && input.videoFrame &&
+        !input.videoFrame->fieldOperation && !input.videoFrame->candidateAuthorization &&
+        !input.videoFrame->candidateInputRetentionLease &&
+        input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR)
+      input.selectedSdrDependencyContinuation = ticket;
     return m_frameCoordinator->ProgressAccepted(input) ==
            VulkanRuntimeFrameCoordinatorStatus::PENDING;
+  }
   if (m_frameCoordinator->HasEligibleCurrentGuiRefresh(input))
     return m_frameCoordinator->ProgressCurrentGuiRefresh(input) ==
            VulkanRuntimeFrameCoordinatorStatus::PENDING;

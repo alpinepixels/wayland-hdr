@@ -740,6 +740,179 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_videoGraphAttachState = nullptr;
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, OwnerProgressiveSdrChainsExactAcceptedComposition)
+{
+  TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
+  state.presentFenceStatus = VK_NOT_READY;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  const VideoPictureIdentity source{15, 202, 15};
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  ticket.identity = {1, 22};
+  ticket.source = source;
+  ticket.handle = RenderFrameHandle{0, 22};
+  ticket.timelineGeneration = source.timelineGeneration;
+  ticket.schedulerLifecycleGeneration = 1;
+  ticket.rendererLifecycleGeneration = 1;
+  ticket.rendererExecutionGeneration = 7;
+  ticket.runtimeOwnerIdentity = bundle.OwnerInstanceIdentity().value;
+  ticket.runtimeGeneration = bundle.Generation();
+  ticket.executionContextGeneration = bundle.CompositionGraph()->ExecutionContext().contextGeneration;
+  ticket.presentationTargetGeneration = bundle.OutputPresentationTargetGeneration();
+  ticket.presentationTargetIdentity = bundle.OutputPresentationTargetIdentity();
+  ASSERT_TRUE(bundle.OutputPolicy());
+  ticket.outputPolicyAuthorityIdentity = bundle.OutputPolicy()->authorityIdentity;
+  ticket.outputPolicyGeneration = bundle.OutputPolicy()->generation;
+  ticket.rendererPolicyGeneration = 1;
+  ticket.displayPolicyGeneration = 1;
+  ticket.settingsPolicyGeneration = 1;
+  ASSERT_TRUE(ticket.IsValid());
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 22, 0,
+                                 {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                                  KODI::VIDEO::GuiColorTransfer::LINEAR,
+                                  KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
+                                 1.0F, 203.0F, ticket));
+  EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, input.videoFrame));
+  EXPECT_FALSE(bundle.HasCurrentOwnerVideoComposition());
+  state.autoComplete = false;
+  auto stale = ticket;
+  ++stale.identity.value;
+  EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(stale, source, true));
+  const auto before = state.submissions.size();
+  ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(ticket, source, true));
+  const auto producer = bundle.CompositionGraph()->Executor().PendingCompletionToken();
+  ASSERT_TRUE(producer);
+  auto& executor = bundle.OutputGraph()->Executor();
+  ASSERT_EQ(executor.State(), VulkanSdrOutputExecutorStatus::PENDING);
+  const auto consumer = executor.CompletionToken();
+  ASSERT_GT(consumer.timelineValue, producer->timelineValue);
+  ASSERT_LT(state.completedValue, producer->timelineValue);
+  ASSERT_TRUE(executor.HasPendingSourceRead());
+  const auto& submission = state.submissions.back();
+  EXPECT_GT(state.submissions.size(), before);
+  EXPECT_EQ(submission.waitValues, std::vector<uint64_t>{producer->timelineValue});
+  EXPECT_EQ(submission.waitSemaphores, std::vector<VkSemaphore>{producer->semaphore});
+  EXPECT_EQ(submission.waitStages, std::vector<VkPipelineStageFlags>{VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT});
+  EXPECT_EQ(submission.signalValues, std::vector<uint64_t>{consumer.timelineValue});
+  const auto observed = bundle.ObservePendingExecutionCompletion();
+  ASSERT_TRUE(observed);
+  EXPECT_EQ(observed->Token(), consumer);
+  EXPECT_EQ(bundle.ObservePendingSdrFrameCompletion(), std::optional{consumer});
+  EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(consumer), VulkanOwnerFrameProgress::REJECTED);
+  state.completedValue = producer->timelineValue;
+  EXPECT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  EXPECT_TRUE(executor.HasPendingSourceRead());
+  EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+  EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
+  auto foreign = consumer;
+  ++foreign.executionContext.contextGeneration;
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(foreign), VulkanOwnerFrameProgress::REJECTED);
+  CompleteTimeline(state);
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(consumer),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  ASSERT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
+  EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->workTicket, std::optional{ticket});
+  EXPECT_FALSE(executor.HasPendingSourceRead());
+  const auto exact = bundle.ObserveOwnerSdrVideoOutput(ticket);
+  ASSERT_TRUE(exact);
+  EXPECT_EQ(exact->completion, consumer);
+  EXPECT_EQ(exact->source, source);
+  EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(stale));
+  EXPECT_EQ(state.presents, 0U);
+  // DrainBundle only progresses an already quiescing runtime.
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_EQ(state.presents, 0U);
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, OwnerProgressiveSdrChainDrainsWithoutNativeIssue)
+{
+  TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
+  state.presentFenceStatus = VK_NOT_READY;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(result.bundle->Activate());
+  auto& bundle = *result.bundle;
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+
+  VideoGraphAttachState attachState;
+  g_videoGraphAttachState = &attachState;
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  const VideoPictureIdentity source{15, 202, 15};
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  ticket.identity = {1, 22};
+  ticket.source = source;
+  ticket.handle = RenderFrameHandle{0, 22};
+  ticket.timelineGeneration = source.timelineGeneration;
+  ticket.schedulerLifecycleGeneration = 1;
+  ticket.rendererLifecycleGeneration = 1;
+  ticket.rendererExecutionGeneration = 7;
+  ticket.runtimeOwnerIdentity = bundle.OwnerInstanceIdentity().value;
+  ticket.runtimeGeneration = bundle.Generation();
+  ticket.executionContextGeneration = bundle.CompositionGraph()->ExecutionContext().contextGeneration;
+  ticket.presentationTargetGeneration = bundle.OutputPresentationTargetGeneration();
+  ticket.presentationTargetIdentity = bundle.OutputPresentationTargetIdentity();
+  ASSERT_TRUE(bundle.OutputPolicy());
+  ticket.outputPolicyAuthorityIdentity = bundle.OutputPolicy()->authorityIdentity;
+  ticket.outputPolicyGeneration = bundle.OutputPolicy()->generation;
+  ticket.rendererPolicyGeneration = 1;
+  ticket.displayPolicyGeneration = 1;
+  ticket.settingsPolicyGeneration = 1;
+  ASSERT_TRUE(ticket.IsValid());
+  ASSERT_TRUE(PublishVideoTarget(*bundle.VideoGraph(), *bundle.Foundation(), source, 22, 0,
+                                 {KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT709,
+                                  KODI::VIDEO::GuiColorTransfer::LINEAR,
+                                  KODI::VIDEO::GuiColorDomainQualification::QUALIFIED},
+                                 1.0F, 203.0F, ticket));
+  EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto input = GuiOnlyFrameInput(bundle);
+  input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.videoExpected = true;
+  input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
+  ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, input.videoFrame));
+  EXPECT_FALSE(bundle.HasCurrentOwnerVideoComposition());
+  state.autoComplete = false;
+  ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(ticket, source, true));
+  ASSERT_TRUE(bundle.CompositionGraph()->Executor().PendingCompletionToken());
+  ASSERT_TRUE(bundle.OutputGraph()->Executor().HasPendingSourceRead());
+  const auto consumer = bundle.OutputGraph()->Executor().CompletionToken();
+  ASSERT_TRUE(bundle.BeginQuiesce());
+  CompleteTimeline(state);
+  EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(consumer), VulkanOwnerFrameProgress::REJECTED);
+  EXPECT_TRUE(DrainBundle(bundle, state));
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().Empty());
+  EXPECT_EQ(state.presents, 0U);
+  result.bundle.reset();
+  g_videoGraphAttachState = nullptr;
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvancesToExactOutput)
 {
   TEST::NativeGraphState state;

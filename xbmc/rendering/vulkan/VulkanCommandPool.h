@@ -358,6 +358,12 @@ public:
   //! Observation only: no GPU query, submission, command reclamation or ownership transfer.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingRuntimeCompletion(
       const VulkanCommandOrigin& origin) const noexcept;
+  //! Observation only. The caller must own the accepted dependent SDR read. Return its
+  //! marker only when no other accepted command would lose independent observation.
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingSdrContinuation(
+      const VulkanCommandOrigin& origin,
+      const VulkanCompletionToken& producer,
+      const VulkanCompletionToken& consumer) const noexcept;
   [[nodiscard]] VulkanCommandShutdownResolveStatus ResolveShutdownObligation(
       const VulkanCommandShutdownObligation& obligation,
       uint64_t timeoutNanoseconds) noexcept;
