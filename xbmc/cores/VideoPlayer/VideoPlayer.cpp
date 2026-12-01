@@ -31,6 +31,7 @@
 #include "FileItem.h"
 #include "LangInfo.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "URL.h"
 #include "Util.h"
 #include "VideoPlayerAudio.h"
@@ -1941,7 +1942,7 @@ void CVideoPlayer::Prepare()
   m_processInfo->SetSpeed(1.0);
   m_processInfo->SetTempo(1.0);
   m_processInfo->SetFrameAdvance(false);
-  m_State.Clear();
+  PublishGuiPlayerState(SPlayerState{});
   m_CurrentVideo.hint.Clear();
   m_CurrentAudio.hint.Clear();
   m_CurrentSubtitle.hint.Clear();
@@ -3628,7 +3629,7 @@ void CVideoPlayer::OnExit()
       m_State.timeMax = m_State.time = STREAM_FINISHED;
       break;
     case NOT_PLAYED:
-      m_State.Clear();
+      PublishGuiPlayerState(SPlayerState{});
       break;
     case NONE:
       break;
@@ -6434,13 +6435,13 @@ void CVideoPlayer::AddSubtitle(const std::string& strSubPath)
 bool CVideoPlayer::IsCaching() const
 {
   std::unique_lock lock(m_StateSection);
-  return !m_State.isInMenu && m_State.caching;
+  return m_State.IsCachingForGui();
 }
 
 int CVideoPlayer::GetCacheLevel() const
 {
   std::unique_lock lock(m_StateSection);
-  return (int)(m_State.cache_level * 100);
+  return m_State.CacheLevelForGui();
 }
 
 double CVideoPlayer::GetQueueTime()
@@ -6887,8 +6888,22 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   if (!m_processInfo->SetPlayTimes(publication))
     return;
 
-  std::unique_lock lock(m_StateSection);
-  m_State = state;
+  PublishGuiPlayerState(std::move(state));
+}
+
+void CVideoPlayer::PublishGuiPlayerState(SPlayerState state)
+{
+  bool changed;
+  {
+    std::unique_lock lock(m_StateSection);
+    changed = m_State.GuiCacheStateDiffers(state);
+    m_State = std::move(state);
+  }
+  if (changed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 bool CVideoPlayer::CanTempo()

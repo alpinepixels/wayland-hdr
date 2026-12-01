@@ -300,10 +300,15 @@ std::string CPlayerGUIInfo::GetCurrentSeekTime(TIME_FORMAT format) const
 
 std::string CPlayerGUIInfo::GetSeekTime(TIME_FORMAT format) const
 {
-  if (!m_appPlayer->GetSeekHandler().HasTimeCode())
-    return std::string();
-
-  int iSeekTimeCode = m_appPlayer->GetSeekHandler().GetTimeCodeSeconds();
+  std::optional<std::chrono::steady_clock::time_point> deadline;
+  const auto code = m_appPlayer->GetSeekHandler().GetGuiTimeCodeSeconds(deadline);
+  if (!code)
+    return {};
+  if (deadline)
+    GUIProcessingObservationScope::ObserveDeadline(*deadline);
+  else
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  const int iSeekTimeCode = *code;
   if (format == TIME_FORMAT_GUESS && iSeekTimeCode >= 3600)
     format = TIME_FORMAT_HH_MM_SS;
 
@@ -483,7 +488,10 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
       return !value.empty();
     case PLAYER_CACHELEVEL:
     {
-      int iLevel = m_appPlayer->GetCacheLevel();
+      bool qualified = false;
+      int iLevel = m_appPlayer->GetCacheLevel(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       if (iLevel >= 0)
       {
         value = std::to_string(iLevel);
@@ -764,8 +772,13 @@ bool CPlayerGUIInfo::GetInt(int& value,
       value = std::lrintf(GetSeekPercent());
       return true;
     case PLAYER_CACHELEVEL:
-      value = m_appPlayer->GetCacheLevel();
+    {
+      bool qualified = false;
+      value = m_appPlayer->GetCacheLevel(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_CHAPTER:
       value = m_appPlayer->GetChapter();
       return true;
@@ -846,8 +859,13 @@ bool CPlayerGUIInfo::GetBool(bool& value,
       value = m_appPlayer->GetPlaySpeed() == 1.0f;
       return true;
     case PLAYER_PAUSED:
-      value = m_appPlayer->IsPausedPlayback();
+    {
+      bool qualified = false;
+      value = m_appPlayer->IsPausedPlayback(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_REWINDING:
       value = m_appPlayer->GetPlaySpeed() < 0.0f;
       return true;
@@ -897,8 +915,13 @@ bool CPlayerGUIInfo::GetBool(bool& value,
       value = (m_appPlayer->GetPlayTempo() != 1.0f && m_appPlayer->GetPlaySpeed() == 1.0f);
       return true;
     case PLAYER_CACHING:
-      value = m_appPlayer->IsCaching();
+    {
+      bool qualified = false;
+      value = m_appPlayer->IsCaching(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_SEEKBAR:
     {
       const CGUIDialog* seekBar{
@@ -907,8 +930,13 @@ bool CPlayerGUIInfo::GetBool(bool& value,
       return true;
     }
     case PLAYER_SEEKING:
-      value = m_appPlayer->GetSeekHandler().InProgress();
+    {
+      std::optional<std::chrono::steady_clock::time_point> deadline;
+      value = m_appPlayer->GetSeekHandler().InProgress(&deadline);
+      if (deadline)
+        GUIProcessingObservationScope::ObserveDeadline(*deadline);
       return true;
+    }
     case PLAYER_HASPERFORMEDSEEK:
     {
       int requestedLastSecondInterval{0};

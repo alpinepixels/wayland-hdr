@@ -43,6 +43,18 @@ void CGUIWindowPointer::SetPointer(int pointer)
   }
 }
 
+bool CGUIWindowPointer::NeedsDialogProcessing() const
+{
+  // Only the native Wayland backend has qualified cursor-capability
+  // notifications. Other backends retain their historical polling contract.
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->UsesNativeOwnerMediaExecution())
+    return true;
+  return CGUIDialog::NeedsDialogProcessing() ||
+         (winSystem->HasCursor() &&
+          CServiceBroker::GetInputManager().IsMouseActive());
+}
+
 void CGUIWindowPointer::UpdateVisibility()
 {
   if(CServiceBroker::GetWinSystem()->HasCursor())

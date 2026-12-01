@@ -16,6 +16,7 @@
 #include "utils/RegExp.h"
 #include "utils/SortUtils.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -221,7 +222,8 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
     float m_slideshowPanAmount;
 
     int m_songInfoDuration;
-    int m_logLevel;
+    int GetLogLevel() const { return m_logLevel.load(); }
+    void SetLogLevel(int level);
     int m_logLevelHint;
     std::string m_cddbAddress;
     bool m_addSourceOnTop; //!< True to put 'add source' buttons on top
@@ -436,6 +438,7 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
     int m_nfsRetries;
 
   private:
+    std::atomic<int> m_logLevel{0};
     void Initialize();
     void Clear();
     void SetExtraArtwork(const TiXmlElement* arttypes, std::vector<std::string>& artworkMap) const;

@@ -14,9 +14,11 @@
 #include "guilib/guiinfo/IGUIInfoProvider.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
+#include "pvr/guilib/guiinfo/PVRGUIInfo.h"
 #include "utils/FlightOwnerCausality.h"
 
 #include <algorithm>
+#include <typeinfo>
 
 using namespace KODI::GUILIB::GUIINFO;
 
@@ -104,18 +106,41 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
   {
     if (provider->GetLabel(value, item, contextWindow, info, fallback))
     {
-      if (provider != &m_guiControlsGUIInfo || info.GetInfo() != WINDOW_PROPERTY ||
-          !info.GetData1() || info.GetData1() == WINDOW_INVALID)
+      const auto id = info.GetInfo();
+      const bool qualified =
+          (provider == &m_guiControlsGUIInfo && id == WINDOW_PROPERTY && info.GetData1() &&
+           info.GetData1() != WINDOW_INVALID) ||
+          (provider == &m_playerGUIInfo && (id == PLAYER_SEEKNUMERIC || id == PLAYER_CACHELEVEL)) ||
+          (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo));
+      if (!qualified)
         unknown();
       return true;
     }
   }
-  unknown();
   for (const auto& provider : m_providers)
   {
     if (provider->GetFallbackLabel(value, item, contextWindow, info, fallback))
+    {
+      unknown();
       return true;
+    }
   }
+  // With only the known providers, empty numeric input (including absent PVR)
+  // is authoritative. Keep the original fallback lookup, and fail closed for
+  // any foreign provider that might have other label semantics.
+  const bool knownEmptyInput =
+      (info.GetInfo() == PVR_CHANNEL_NUMBER_INPUT || info.GetInfo() == PLAYER_SEEKNUMERIC) &&
+      value.empty() &&
+      std::ranges::all_of(m_providers, [&](const auto* p)
+      {
+        return p == &m_guiControlsGUIInfo || p == &m_videoGUIInfo || p == &m_musicGUIInfo ||
+               p == &m_picturesGUIInfo || p == &m_playerGUIInfo || p == &m_libraryGUIInfo ||
+               p == &m_addonsGUIInfo || p == &m_weatherGUIInfo || p == &m_gamesGUIInfo ||
+               p == &m_systemGUIInfo || p == &m_visualisationGUIInfo || p == &m_skinGUIInfo ||
+               typeid(*p) == typeid(PVR::CPVRGUIInfo);
+      });
+  if (!knownEmptyInput)
+    unknown();
   return false;
 }
 
@@ -124,17 +149,25 @@ bool CGUIInfoProviders::GetInt(int& value,
                                int contextWindow,
                                const CGUIInfo& info) const
 {
-  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
-  if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
-    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
-        KODI::UTILS::FlightEvent::STATE, 3,
-        {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
-         static_cast<uint64_t>(info.GetInfo())});
+  const auto unknown = [&]()
+  {
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+          KODI::UTILS::FlightEvent::STATE, 3,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
+           static_cast<uint64_t>(info.GetInfo())});
+  };
   for (const auto& provider : m_providers)
   {
     if (provider->GetInt(value, item, contextWindow, info))
+    {
+      if (provider != &m_playerGUIInfo || info.GetInfo() != PLAYER_CACHELEVEL)
+        unknown();
       return true;
+    }
   }
+  unknown();
   return false;
 }
 
@@ -160,7 +193,9 @@ bool CGUIInfoProviders::GetBool(bool& value,
       const auto id = info.GetInfo();
       const bool qualified =
           (provider == &m_playerGUIInfo &&
-           (id == PLAYER_SHOWINFO || id == PLAYER_SHOWTIME || id == PLAYER_HASPERFORMEDSEEK)) ||
+           (id == PLAYER_SHOWINFO || id == PLAYER_SHOWTIME || id == PLAYER_HASPERFORMEDSEEK ||
+            id == PLAYER_SEEKING || id == PLAYER_PAUSED || id == PLAYER_CACHING ||
+            id == PLAYER_FORWARDING || id == PLAYER_REWINDING)) ||
           (provider == &m_systemGUIInfo &&
            (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE)) ||
           (provider == &m_guiControlsGUIInfo && id == WINDOW_IS_ACTIVE && info.GetData1() &&

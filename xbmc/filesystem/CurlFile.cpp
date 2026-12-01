@@ -621,7 +621,7 @@ void CCurlFile::SetCommonOptions(CReadState* state, bool failOnError /* = true *
 
   g_curlInterface.easy_setopt(h, CURLOPT_DEBUGFUNCTION, debug_callback);
 
-  if( CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel >= LOG_LEVEL_DEBUG )
+  if( CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel() >= LOG_LEVEL_DEBUG )
     g_curlInterface.easy_setopt(h, CURLOPT_VERBOSE, CURL_ON);
   else
     g_curlInterface.easy_setopt(h, CURLOPT_VERBOSE, CURL_OFF);

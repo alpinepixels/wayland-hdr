@@ -10,6 +10,7 @@
 
 #include "SeatSelection.h"
 
+#include <atomic>
 #include <cstdint>
 #include <set>
 
@@ -140,7 +141,7 @@ public:
   }
   bool HasPointerCapability() const
   {
-    return !!m_pointer;
+    return m_pointerCapability.load(std::memory_order_acquire);
   }
   bool HasKeyboardCapability() const
   {
@@ -194,6 +195,7 @@ private:
 
   wayland::seat_t m_seat;
   wayland::pointer_t m_pointer;
+  std::atomic_bool m_pointerCapability{false};
   wayland::keyboard_t m_keyboard;
   wayland::touch_t m_touch;
 

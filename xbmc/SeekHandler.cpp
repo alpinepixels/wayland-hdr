@@ -10,6 +10,7 @@
 
 #include "FileItem.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
@@ -39,6 +40,42 @@
 #include <stdlib.h>
 
 using namespace KODI;
+
+namespace
+{
+void NotifySeekGuiState()
+{
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+} // namespace
+
+void CSeekHandler::SetRequireSeek(bool required)
+{
+  if (m_requireSeek != required)
+  {
+    m_requireSeek = required;
+    NotifySeekGuiState();
+  }
+}
+
+void CSeekHandler::SetPausedForwardScrubActive(bool active)
+{
+  if (m_pausedForwardScrubActive != active)
+  {
+    m_pausedForwardScrubActive = active;
+    NotifySeekGuiState();
+  }
+}
+
+void CSeekHandler::ClearTimeCode()
+{
+  if (m_timeCodePosition != 0)
+  {
+    m_timeCodePosition = 0;
+    NotifySeekGuiState();
+  }
+}
 
 void CSeekHandler::Configure()
 {
@@ -78,11 +115,12 @@ void CSeekHandler::Configure()
 
 void CSeekHandler::Reset()
 {
-  m_requireSeek = false;
+  std::unique_lock lock(m_critSection);
+  SetRequireSeek(false);
   m_analogSeek = false;
   m_seekStep = 0;
   m_seekSize = 0;
-  m_timeCodePosition = 0;
+  ClearTimeCode();
 }
 
 void CSeekHandler::ClearSeekStepValue()
@@ -93,7 +131,7 @@ void CSeekHandler::ClearSeekStepValue()
 void CSeekHandler::CancelSeekAndClearSeekStepValue()
 {
   std::unique_lock lock(m_critSection);
-  m_requireSeek = false;
+  SetRequireSeek(false);
   m_analogSeek = false;
   m_seekStep = 0;
   m_seekSize = 0;
@@ -155,6 +193,7 @@ void CSeekHandler::Seek(bool forward, float amount, float duration /* = 0 */, bo
 {
   std::unique_lock lock(m_critSection);
 
+  const bool wasSeeking = m_requireSeek;
   // not yet seeking
   if (!m_requireSeek)
   {
@@ -168,7 +207,7 @@ void CSeekHandler::Seek(bool forward, float amount, float duration /* = 0 */, bo
       return;
     }
 
-    m_requireSeek = true;
+    SetRequireSeek(true);
     m_analogSeek = analogSeek;
     m_seekDelay = analogSeek ? analogSeekDelay : m_seekDelays.at(type);
   }
@@ -213,6 +252,9 @@ void CSeekHandler::Seek(bool forward, float amount, float duration /* = 0 */, bo
   }
   m_seekChanged = true;
   m_timer.StartZero();
+  // A repeated seek can replace an already observed expiry.
+  if (m_requireSeek && wasSeeking)
+    NotifySeekGuiState();
 }
 
 void CSeekHandler::SeekSeconds(int seconds, int seekStepValue)
@@ -258,7 +300,8 @@ void CSeekHandler::SetSeekSize(double seekSize)
     : std::max(seekSize, minSeekSize);
 }
 
-bool CSeekHandler::InProgress() const
+bool CSeekHandler::InProgress(
+    std::optional<std::chrono::steady_clock::time_point>* deadline) const
 {
   bool requireSeek = false;
   bool pausedForwardScrubActive = false;
@@ -266,6 +309,9 @@ bool CSeekHandler::InProgress() const
     std::unique_lock lock(m_critSection);
     requireSeek = m_requireSeek;
     pausedForwardScrubActive = m_pausedForwardScrubActive;
+    if (deadline)
+      *deadline = requireSeek ? m_timer.GetRunningDeadline(std::chrono::milliseconds(m_seekDelay))
+                              : std::nullopt;
   }
 
   return pausedForwardScrubActive || requireSeek ||
@@ -278,7 +324,7 @@ void CSeekHandler::EndPausedForwardScrub()
   if (!m_pausedForwardScrubActive)
     return;
 
-  m_pausedForwardScrubActive = false;
+  SetPausedForwardScrubActive(false);
   m_seekChanged = true;
 }
 
@@ -306,8 +352,12 @@ void CSeekHandler::FrameMove()
       Reset();
     }
 
-    if (m_timeCodePosition > 0 && m_timerTimeCode.GetElapsedMilliseconds() >= 2500)
-      m_timeCodePosition = 0;
+    if (m_timeCodePosition > 0)
+    {
+      const auto deadline = m_timerTimeCode.GetRunningDeadline(std::chrono::milliseconds(2500));
+      if (deadline && std::chrono::steady_clock::now() >= *deadline)
+        ClearTimeCode();
+    }
 
     if (m_seekChanged)
     {
@@ -405,7 +455,7 @@ bool CSeekHandler::OnAction(const CAction &action)
           // Playback changed externally while the held scrub was
           // active. Drop our transient state without altering it.
           std::unique_lock lock(m_critSection);
-          m_pausedForwardScrubActive = false;
+          SetPausedForwardScrubActive(false);
           m_seekChanged = true;
         }
 
@@ -417,7 +467,7 @@ bool CSeekHandler::OnAction(const CAction &action)
           {
             {
               std::unique_lock lock(m_critSection);
-              m_pausedForwardScrubActive = true;
+              SetPausedForwardScrubActive(true);
               m_seekChanged = true;
             }
 
@@ -563,8 +613,25 @@ void CSeekHandler::ChangeTimeCode(int remote)
       std::shift_left(m_timeCodeStamp.begin(), m_timeCodeStamp.end(), 1);
       m_timeCodeStamp[5] = remote - REMOTE_0;
     }
-   }
- }
+    NotifySeekGuiState();
+  }
+}
+
+std::optional<int> CSeekHandler::GetGuiTimeCodeSeconds(
+    std::optional<std::chrono::steady_clock::time_point>& deadline) const
+{
+  std::unique_lock lock(m_critSection);
+  deadline.reset();
+  if (m_timeCodePosition == 0)
+    return std::nullopt;
+  deadline = m_timerTimeCode.GetRunningDeadline(std::chrono::milliseconds(2500));
+  if (deadline && std::chrono::steady_clock::now() >= *deadline)
+  {
+    deadline.reset();
+    return std::nullopt;
+  }
+  return GetTimeCodeSeconds();
+}
 
 int CSeekHandler::GetTimeCodeSeconds() const
 {

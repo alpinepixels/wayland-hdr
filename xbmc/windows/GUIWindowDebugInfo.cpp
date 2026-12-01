@@ -41,12 +41,22 @@ CGUIWindowDebugInfo::CGUIWindowDebugInfo(void)
 
 CGUIWindowDebugInfo::~CGUIWindowDebugInfo(void) = default;
 
+bool CGUIWindowDebugInfo::DebugVisibilityRequested() const
+{
+  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+  return LOG_LEVEL_DEBUG_FREEMEM <=
+             CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel() ||
+         (skin && skin->IsDebugging());
+}
+
+bool CGUIWindowDebugInfo::NeedsDialogProcessing() const
+{
+  return CGUIDialog::NeedsDialogProcessing() || DebugVisibilityRequested();
+}
+
 void CGUIWindowDebugInfo::UpdateVisibility()
 {
-  auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
-  if (LOG_LEVEL_DEBUG_FREEMEM <=
-          CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel ||
-      (skin && skin->IsDebugging()))
+  if (DebugVisibilityRequested())
     Open();
   else
     Close();
@@ -95,7 +105,7 @@ void CGUIWindowDebugInfo::Process(unsigned int currentTime, CDirtyRegionList &di
     return;
 
   std::string info;
-  if (LOG_LEVEL_DEBUG_FREEMEM <= CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel)
+  if (LOG_LEVEL_DEBUG_FREEMEM <= CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel())
   {
     KODI::MEMORY::MemoryStatus stat;
     KODI::MEMORY::GetMemoryStatus(&stat);

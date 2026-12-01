@@ -8,6 +8,9 @@
 
 #include "Seat.h"
 
+#include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
+
 #include "utils/log.h"
 
 #include "platform/posix/utils/FileHandle.h"
@@ -125,6 +128,12 @@ void CSeat::HandleOnCapabilities(const wayland::seat_capability& caps)
   if (HandleCapabilityChange(caps, wayland::seat_capability::pointer, GetName(), "pointer", m_pointer, std::bind(&wayland::seat_t::get_pointer, m_seat)))
   {
     HandlePointerCapability();
+  }
+  const bool pointerAvailable = !!m_pointer;
+  if (m_pointerCapability.exchange(pointerAvailable, std::memory_order_acq_rel) != pointerAvailable)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
   if (HandleCapabilityChange(caps, wayland::seat_capability::touch, GetName(), "touch", m_touch, std::bind(&wayland::seat_t::get_touch, m_seat)))
   {

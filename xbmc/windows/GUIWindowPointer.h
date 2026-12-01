@@ -20,8 +20,7 @@ public:
 protected:
   void SetPointer(int pointer);
   void OnWindowLoaded() override;
-  // Visibility is determined by an external condition even while closed.
-  bool NeedsDialogProcessing() const override { return true; }
+  bool NeedsDialogProcessing() const override;
   void UpdateVisibility() override;
 private:
   int m_pointer;

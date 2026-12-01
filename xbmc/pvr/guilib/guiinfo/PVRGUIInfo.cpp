@@ -11,6 +11,7 @@
 #include "FileItem.h"
 #include "GUIInfoManager.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
@@ -174,7 +175,12 @@ void CPVRGUIInfo::Process()
                               [this](const PVRChannelNumberInputChangedEvent& event)
                               {
                                 std::unique_lock lock(m_critSection);
+                                if (m_channelNumberInput == event.m_input)
+                                  return;
                                 m_channelNumberInput = event.m_input;
+                                lock.unlock();
+                                if (auto port = CServiceBroker::GetAppPort())
+                                  port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
                               });
   channels.GetChannelNavigator().Subscribe(
       this,

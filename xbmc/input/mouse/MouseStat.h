@@ -10,6 +10,8 @@
 
 #include "windowing/XBMC_events.h"
 
+#include <mutex>
+
 /// \ingroup mouse
 /// \{
 
@@ -206,11 +208,13 @@ private:
    \return whether the mouse has moved past the trigger threshold.
    */
   bool MovedPastThreshold() const;
+  void UpdateActiveState(bool active, bool changeEnabled);
+  mutable std::mutex m_visibilityMutex;
 
   // state of the mouse
   MOUSE_STATE m_pointerState{MOUSE_STATE_NORMAL};
   MouseState m_mouseState{};
-  bool m_mouseEnabled;
+  bool m_mouseEnabled{false};
   CButtonState m_buttonState[MOUSE_MAX_BUTTON];
 
   int m_maxX{0};

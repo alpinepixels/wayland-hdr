@@ -30,15 +30,16 @@ CDataCacheCore& CDataCacheCore::GetInstance()
 
 void CDataCacheCore::Reset()
 {
-  bool hadSeek = false;
+  bool hadGuiState = false;
   {
     std::unique_lock lock(m_stateSection);
-    hadSeek = m_stateInfo.m_lastSeekTime != std::chrono::steady_clock::time_point{};
+    hadGuiState = m_stateInfo.m_lastSeekTime != std::chrono::steady_clock::time_point{} ||
+                  m_stateInfo.m_stateSeeking || m_stateInfo.m_speed != 1.0f;
     m_stateInfo = {};
     m_timeInfo = {};
     m_playerStateChanged = false;
   }
-  if (hadSeek)
+  if (hadGuiState)
   {
     if (auto port = CServiceBroker::GetAppPort())
       port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
@@ -504,6 +505,9 @@ void CDataCacheCore::SetStateSeeking(bool active)
 
   m_stateInfo.m_stateSeeking = active;
   m_playerStateChanged = true;
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 bool CDataCacheCore::IsSeeking()
@@ -517,8 +521,15 @@ void CDataCacheCore::SetSpeed(float tempo, float speed)
 {
   std::unique_lock lock(m_stateSection);
 
+  const bool speedChanged = m_stateInfo.m_speed != speed;
   m_stateInfo.m_tempo = tempo;
   m_stateInfo.m_speed = speed;
+  lock.unlock();
+  if (speedChanged)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 float CDataCacheCore::GetSpeed()

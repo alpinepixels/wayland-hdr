@@ -9,6 +9,7 @@
 #include "ApplicationPlayer.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/DataCacheCore.h"
 #include "cores/IPlayer.h"
@@ -28,6 +29,7 @@
 #include <atomic>
 #include <limits>
 #include <mutex>
+#include <typeinfo>
 
 using namespace KODI;
 using namespace std::chrono_literals;
@@ -1115,7 +1117,12 @@ bool CApplicationPlayer::ReleasePlayer(const std::shared_ptr<IPlayer>& player, b
 
   std::unique_lock lock(m_playerLock);
   if (m_pPlayer == player)
+  {
     m_pPlayer.reset();
+    lock.unlock();
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
   return true;
 }
 
@@ -1126,6 +1133,13 @@ void CApplicationPlayer::CreatePlayer(const CPlayerCoreFactory &factory, const s
   {
     CDataCacheCore::GetInstance().Reset();
     m_pPlayer = factory.CreatePlayer(player, callback);
+    const bool created = static_cast<bool>(m_pPlayer);
+    lock.unlock();
+    if (created)
+    {
+      if (auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+    }
   }
 }
 
@@ -1192,7 +1206,12 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
       {
         std::unique_lock lock(m_playerLock);
         if (m_pPlayer == player)
+        {
           m_pPlayer.reset();
+          lock.unlock();
+          if (auto port = CServiceBroker::GetAppPort())
+            port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+        }
       }
       CLog::Log(LOGINFO,
                 "VIDEOPLAYER-BOOTSTRAP phase=APPPLAYER_OPEN_RESULT "
@@ -1350,9 +1369,22 @@ bool CApplicationPlayer::IsPlaying() const
   return (player && player->IsPlaying());
 }
 
-bool CApplicationPlayer::IsPausedPlayback() const
+bool CApplicationPlayer::IsPausedPlayback(bool* notificationQualified) const
 {
-  return (IsPlaying() && (GetPlaySpeed() == 0));
+  if (!notificationQualified)
+    return IsPlaying() && GetPlaySpeed() == 0;
+
+  const auto player = GetInternal();
+  if (!player)
+  {
+    *notificationQualified = true; // player admission/removal publishes GUI work
+    return false;
+  }
+  const float speed = CDataCacheCore::GetInstance().GetSpeed();
+  // Nonzero speed proves false independently of the core's IsPlaying state.
+  // A zero-speed core still has an opaque lifecycle; retain its fallback.
+  *notificationQualified = speed != 0.0f;
+  return speed == 0.0f && player->IsPlaying();
 }
 
 bool CApplicationPlayer::IsPlayingAudio() const
@@ -1525,10 +1557,12 @@ int64_t CApplicationPlayer::GetTotalTime() const
     return 0;
 }
 
-bool CApplicationPlayer::IsCaching() const
+bool CApplicationPlayer::IsCaching(bool* notificationQualified) const
 {
   std::shared_ptr<const IPlayer> player = GetInternal();
-  return (player && player->IsCaching());
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
+  return player && player->IsCaching();
 }
 
 bool CApplicationPlayer::IsInMenu() const
@@ -1547,13 +1581,12 @@ MenuType CApplicationPlayer::GetSupportedMenuType() const
   return player->GetSupportedMenuType();
 }
 
-int CApplicationPlayer::GetCacheLevel() const
+int CApplicationPlayer::GetCacheLevel(bool* notificationQualified) const
 {
   std::shared_ptr<const IPlayer> player = GetInternal();
-  if (player)
-    return player->GetCacheLevel();
-  else
-    return 0;
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
+  return player ? player->GetCacheLevel() : 0;
 }
 
 int CApplicationPlayer::GetSubtitleCount() const

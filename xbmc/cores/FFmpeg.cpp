@@ -94,7 +94,7 @@ void ff_avutil_log(void* ptr, int level, const char* format, va_list va)
 
   if (level > maxLevel && !CServiceBroker::GetLogging().CanLogComponent(LOGFFMPEG))
     return;
-  else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel <= LOG_LEVEL_NORMAL)
+  else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel() <= LOG_LEVEL_NORMAL)
     return;
 
   int type;

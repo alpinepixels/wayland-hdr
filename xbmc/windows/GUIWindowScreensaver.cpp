@@ -60,6 +60,13 @@ void CGUIWindowScreensaver::OnInitWindow()
   m_visible = true;
 }
 
+bool CGUIWindowScreensaver::NeedsDialogProcessing() const
+{
+  // The application explicitly opens this window. UpdateVisibility only
+  // closes it after the power state changes; retain cleanup until reconciled.
+  return m_visible || CGUIDialog::NeedsDialogProcessing();
+}
+
 void CGUIWindowScreensaver::UpdateVisibility()
 {
   auto& components = CServiceBroker::GetAppComponents();
