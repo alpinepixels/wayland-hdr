@@ -361,7 +361,7 @@ public:
   }
   [[nodiscard]] bool RequiresDisplayAdaptationPoll() const override
   {
-    if (!m_mutterRouting.requested.load(std::memory_order_acquire))
+    if (!m_mutterRouting.observing.load(std::memory_order_acquire))
       return false;
     std::lock_guard lock{m_mutterRouting.mutex};
     return m_mutterRouting.PollNeeded();

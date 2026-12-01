@@ -259,4 +259,69 @@ struct QualifiedMonitorAssociation
   }
   return std::nullopt;
 }
+// Read-only physical colour evidence does not require reconstructing every monitor's
+// writable configuration. The caller must supply the exact correlated read and
+// current surface/output evidence. This grants no native configuration authority.
+[[nodiscard]] inline std::optional<bool> ObservePhysicalHdr(
+    const MutterAssociationGate& gate,
+    const NativeOwnerIdentity& snapshotOwner,
+    const WaylandOutputEvidence& output,
+    const Snapshot& snapshot,
+    std::int32_t width, std::int32_t height, std::int32_t refreshMilliHz)
+{
+  if (!gate.Current() || *gate.Current() != snapshotOwner ||
+      output.waylandLifetime != snapshotOwner.waylandLifetime ||
+      !output.associationGeneration || !output.globalName || output.connector.empty() ||
+      width <= 0 || height <= 0 || refreshMilliHz <= 0)
+    return std::nullopt;
+
+  const Monitor* monitor = nullptr;
+  for (const auto& candidate : snapshot.monitors)
+  {
+    if (candidate.identity.connector != output.connector)
+      continue;
+    if (monitor)
+      return std::nullopt;
+    monitor = &candidate;
+  }
+  if (!monitor || monitor->forLease != std::optional<bool>{false} ||
+      !monitor->colorMode || *monitor->colorMode > 2)
+    return std::nullopt;
+  if (monitor->supportedColorModes &&
+      std::find(monitor->supportedColorModes->begin(), monitor->supportedColorModes->end(),
+                *monitor->colorMode) == monitor->supportedColorModes->end())
+    return std::nullopt;
+
+  // An independently associated active monitor, not an inactive or mirrored output.
+  bool active = false;
+  for (const auto& logical : snapshot.logicalMonitors)
+    for (const auto& identity : logical.monitors)
+    {
+      if (identity.connector != output.connector)
+        continue;
+      if (active || logical.monitors.size() != 1 || identity != monitor->identity)
+        return std::nullopt;
+      active = true;
+    }
+  if (!active)
+    return std::nullopt;
+
+  const Mode* current = nullptr;
+  for (const auto& mode : monitor->modes)
+  {
+    if (!mode.current)
+      continue;
+    if (current)
+      return std::nullopt;
+    current = &mode;
+  }
+  if (!current || current->width != width || current->height != height ||
+      !PositiveFinite(current->refreshHz) ||
+      current->refreshHz * 1000.0 > std::numeric_limits<std::int32_t>::max())
+    return std::nullopt;
+  const auto difference = std::llround(current->refreshHz * 1000.0) - refreshMilliHz;
+  if (difference < -1 || difference > 1)
+    return std::nullopt;
+  return *monitor->colorMode == static_cast<std::uint32_t>(NativeColorMode::BT2100_HDR);
+}
 } // namespace KODI::WINDOWING::WAYLAND::MUTTER

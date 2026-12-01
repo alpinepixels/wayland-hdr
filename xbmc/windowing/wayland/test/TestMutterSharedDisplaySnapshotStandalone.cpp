@@ -98,6 +98,21 @@ int main()
   using Route = MutterPlaybackRouting;
   Route route;
   CHECK(!route.PollNeeded());
+  {
+    Route readOnly;
+    readOnly.observing.store(true);
+    readOnly.observationPending = true;
+    readOnly.observedOutputHdr = true;
+    CHECK(!readOnly.requested.load() && readOnly.PollNeeded());
+    CHECK(!readOnly.selected && !readOnly.permitted && !readOnly.snapshot);
+    CHECK(readOnly.Publish(intent, now) == Route::Publication::UNSUPPORTED);
+    readOnly.InvalidateObservation();
+    CHECK(!readOnly.observedOutputHdr);
+    readOnly.observedOutputHdr = false;
+    readOnly.Reset();
+    CHECK(!readOnly.observing.load() && !readOnly.PollNeeded() &&
+          !readOnly.observedOutputHdr);
+  }
   route.observationPending = true;
   CHECK(!route.selected && route.PollNeeded() && !route.Outstanding());
   route.observationPending = false;

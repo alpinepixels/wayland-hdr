@@ -198,7 +198,7 @@ public:
       m_discovery(std::move(bus), lifetime, lifetime, peer, false)
   {
     // The routing object has not been published to worker ingress yet.
-    m_routing.observationPending = enabled && !m_discovery.Invalid();
+    m_routing.observationPending = !m_discovery.Invalid();
   }
 
   void SetSurface(std::uint64_t surface)
@@ -257,7 +257,7 @@ public:
     // A pending discovery/read has no application wake-port notification.
     // Do not confuse absence of an admitted write with absence of owner work.
     m_routing.observationPending =
-        m_enabled && !m_discovery.Invalid() &&
+        !m_discovery.Invalid() &&
         (!m_discovery.Ready() ||
          (evidence && (!m_idleObservation || m_idleEvidence != evidence)));
   }
@@ -364,38 +364,62 @@ private:
       const bool canSubmit = m_enabled && m_discovery.CanAuthorize() &&
           (!transaction || transaction->State() == MUTTER::NativeTransactionState::IDLE);
       // Exact evidence at read admission and completion, including native mode.
-      if (evidence && m_pendingEvidence == evidence &&
-          PublishObservation(observation->owner, observation->state, *evidence,
-                             observation->observedAt, canSubmit))
+      // Physical colour observation is independent of whole-desktop write qualification.
+      if (evidence && m_pendingEvidence == evidence)
       {
+        const auto hdr = MUTTER::ObservePhysicalHdr(
+            m_discovery.Gate(), observation->owner, evidence->output, observation->state,
+            evidence->mode.pixelExtent.Width(), evidence->mode.pixelExtent.Height(),
+            evidence->mode.refreshMilliHz);
+        const bool nativeQualified = hdr.has_value() &&
+            PublishObservation(observation->owner, observation->state, *evidence,
+                               observation->observedAt, canSubmit);
+        const bool reportChanged = !m_idleObservation || m_idleEvidence != evidence ||
+            m_routing.observedOutputHdr != hdr ||
+            m_lastReport.has_value() != nativeQualified;
         m_idleObservation = std::move(observation);
         m_idleEvidence = evidence;
-        m_routing.observedOutputHdr =
-            m_publisher.Current()->currentObservation->colour.hdrEnabled;
-        if (m_routing.selected)
+        m_routing.observedOutputHdr = hdr;
+        if (nativeQualified)
         {
-          m_routing.snapshot = m_publisher.Current();
-          m_routing.permitted = canSubmit;
+          if (m_routing.selected)
+          {
+            m_routing.snapshot = m_publisher.Current();
+            m_routing.permitted = canSubmit;
+          }
+          const auto& current = *m_publisher.Current()->currentObservation;
+          const auto key = std::make_tuple(evidence->output.associationGeneration,
+                                           current.currentNativeModeIdentity->value,
+                                           current.colour.nativeMode->identity.value,
+                                           m_discovery.Allowed());
+          if (m_lastReport != key)
+          {
+            m_lastReport = key;
+            CLog::Log(LOGDEBUG,
+                      "MUTTER-DISPLAY observation=ASSOCIATED connector={} mode={} "
+                      "nativeColour={} permission={} nativeAdaptation={}",
+                      evidence->output.connector, std::get<1>(key), std::get<2>(key),
+                      std::get<3>(key), m_enabled);
+          }
         }
-        const auto& current = *m_publisher.Current()->currentObservation;
-        const auto key = std::make_tuple(evidence->output.associationGeneration,
-                                         current.currentNativeModeIdentity->value,
-                                         current.colour.nativeMode->identity.value,
-                                         m_discovery.Allowed());
-        if (m_lastReport != key)
+        else
         {
-          m_lastReport = key;
-          CLog::Log(LOGDEBUG,
-                    "MUTTER-DISPLAY observation=ASSOCIATED connector={} mode={} "
-                    "nativeColour={} permission={} nativeAdaptation={}",
-                    evidence->output.connector, std::get<1>(key), std::get<2>(key),
-                    std::get<3>(key), m_enabled);
+          m_publisher.Invalidate();
+          m_routing.snapshot.reset();
+          m_routing.permitted = false;
+          m_lastReport.reset();
+          if (reportChanged)
+            CLog::Log(LOGDEBUG,
+                      "MUTTER-DISPLAY observation={} connector={} nativeConfiguration=UNQUALIFIED",
+                      hdr ? (*hdr ? "HDR" : "SDR") : "UNKNOWN", evidence->output.connector);
         }
       }
       else
       {
         m_idleObservation.reset();
+        m_publisher.Invalidate();
         m_routing.InvalidateObservation();
+        m_lastReport.reset();
       }
       m_pendingEvidence.reset();
       m_nextRead = now + std::chrono::milliseconds(250);
@@ -405,7 +429,9 @@ private:
     if (evidence && now >= m_nextRead && m_discovery.RequestSnapshot())
     {
       m_pendingEvidence = evidence;
-      m_idleObservation.reset();
+      // Retain the previous read's revisions until the replacement completes. A
+      // monitor or permission change must still revoke its physical colour witness.
+      // The discovery step and permission flag independently prohibit native writes.
       m_routing.permitted = false;
       m_nextRead = now + std::chrono::milliseconds(250);
     }
@@ -787,6 +813,7 @@ bool CWinSystemWayland::InitWindowSystem()
             std::move(bus), NextKWinDisplayAdapterLifetime(), *peer,
             m_mutterRouting, mutterEnabled);
         m_mutterRouting.requested.store(mutterEnabled, std::memory_order_release);
+        m_mutterRouting.observing.store(true, std::memory_order_release);
       }
     }
   }

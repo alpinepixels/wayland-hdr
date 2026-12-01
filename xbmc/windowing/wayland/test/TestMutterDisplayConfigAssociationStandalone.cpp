@@ -159,7 +159,64 @@ int main()
   changed.monitors[1].colorMode.reset();
   Check(!AssociateMonitor(gate, identity, output, changed), "unreconstructable unrelated monitor");
 
+  const auto observe = [&](const Snapshot& s) {
+    return ObservePhysicalHdr(gate, identity, output, s, 3840, 2160, 144000);
+  };
+  Check(observe(state) == std::optional<bool>{false}, "confirmed SDR is not unknown");
+  auto mixed = state;
+  mixed.monitors[0].colorMode = 1;
+  mixed.monitors[0].modes[0].supportedScales.push_back(1.6666666269302368);
+  mixed.monitors[1].modes[0].supportedScales.push_back(2.0);
+  mixed.logicalMonitors[0].scale = 1.6666666269302368;
+  mixed.logicalMonitors[1].scale = 2.0;
+  mixed.logicalMonitors[1].x = 2304;
+  mixed.monitors.push_back(MakeMonitor("HDMI-3", "789"));
+  mixed.monitors[2].modes[0].supportedScales.push_back(2.0);
+  mixed.logicalMonitors.push_back({4224, 0, 2.0, 0, false, {mixed.monitors[2].identity}});
+  Check(AssociateMonitor(gate, identity, output, mixed).has_value(), "mixed-scale native association");
+  Check(observe(mixed) == std::optional<bool>{true}, "mixed-scale physical HDR witness");
+  changed = mixed;
+  changed.monitors[2].colorMode.reset();
+  Check(!AssociateMonitor(gate, identity, output, changed), "unrelated output prevents native write");
+  Check(observe(changed) == std::optional<bool>{true}, "unrelated write qualification does not revoke HDR");
+  changed = mixed;
+  changed.monitors[0].modes[0].variableRefresh = true;
+  Check(observe(changed) == std::optional<bool>{true}, "observed VRR mode is not a native write grant");
+  changed = mixed;
+  changed.monitors[0].colorMode.reset();
+  Check(!observe(changed), "missing colour evidence remains unknown");
+  changed = mixed;
+  changed.monitors[0].colorMode = 9;
+  Check(!observe(changed), "unknown colour enum is not SDR");
+  changed = mixed;
+  changed.monitors[0].supportedColorModes = std::vector<std::uint32_t>{0, 2};
+  Check(!observe(changed), "contradictory colour observation rejected");
+  changed = mixed;
+  changed.monitors[0].forLease = true;
+  Check(!observe(changed), "leased output rejected");
+  changed = mixed;
+  changed.logicalMonitors.erase(changed.logicalMonitors.begin());
+  Check(!observe(changed), "inactive output rejected");
+  changed = mixed;
+  changed.logicalMonitors[0].monitors.push_back(changed.monitors[1].identity);
+  Check(!observe(changed), "mirrored output rejected");
+  changed = mixed;
+  changed.monitors[1].identity.connector = "HDMI-1";
+  Check(!observe(changed), "ambiguous connector rejected");
+  changed = mixed;
+  changed.monitors[0].modes.push_back(changed.monitors[0].modes[0]);
+  Check(!observe(changed), "ambiguous current mode rejected");
+  Check(!ObservePhysicalHdr(gate, identity, output, mixed, 1920, 1080, 144000),
+        "wrong physical raster rejected");
+  Check(!ObservePhysicalHdr(gate, identity, output, mixed, 3840, 2160, 120000),
+        "wrong physical refresh rejected");
+  Check(ObservePhysicalHdr(gate, identity, output, mixed, 3840, 2160, 143999) ==
+        std::optional<bool>{true}, "native refresh rounding allowed");
+  Check(!ObservePhysicalHdr(gate, stale, output, mixed, 3840, 2160, 144000),
+        "stale native owner rejected");
+
   gate.OwnerChanged();
+  Check(!observe(mixed), "owner loss revokes physical HDR witness");
   Check(gate.Invalid() && !gate.Current(), "name loss revokes authority");
   Check(!gate.Qualify(proof), "same unique name reacquisition cannot revive old lifetime");
   Check(!AssociateMonitor(gate, identity, output, state), "stale snapshot cannot revive authority");

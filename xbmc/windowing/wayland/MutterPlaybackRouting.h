@@ -25,7 +25,8 @@ struct MutterPlaybackRouting
   using Time = std::chrono::steady_clock::time_point;
 
   mutable std::mutex mutex;
-  std::atomic<bool> requested{false};
+  std::atomic<bool> requested{false}; // native mutation opt-in
+  std::atomic<bool> observing{false}; // read-only observation has its own service lifetime
   bool selected{}; // sticky for this window-system lifetime once associated
   bool permitted{};
   // Discovery and idle observation are owner-polled even before selection.
@@ -79,6 +80,8 @@ struct MutterPlaybackRouting
   void Reset()
   {
     requested.store(false, std::memory_order_release);
+    observing.store(false, std::memory_order_release);
+    observedOutputHdr.reset();
     selected = permitted = observationPending = withdrawn = releaseFailed = false;
     snapshot.reset();
     authorization.reset();
