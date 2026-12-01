@@ -1767,12 +1767,17 @@ void CWinSystemWayland::ApplySizeUpdate(SizeUpdateInformation update)
     // Buffer scale must also match egl size configuration
     ApplyBufferScale();
   }
-  if (update.surfaceSizeChanged)
+  if (update.surfaceSizeChanged || update.bufferSizeChanged)
   {
-    if (m_viewport)
+    // The viewport source follows the buffer extent independently of
+    // logical surface size. Scale changes already update the viewport.
+    if (m_viewport && !update.bufferScaleChanged)
     {
       ApplyViewportSizes();
     }
+  }
+  if (update.surfaceSizeChanged)
+  {
     // Update opaque region here so size always matches the configured egl surface
     ApplyOpaqueRegion();
   }
