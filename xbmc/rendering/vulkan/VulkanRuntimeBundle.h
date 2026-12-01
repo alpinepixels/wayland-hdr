@@ -509,6 +509,9 @@ public:
   //! True means the existing transaction was serviced, not that every dependency is settled.
   [[nodiscard]] bool ReconcileCompletedNativePresentationCopy(
       const VulkanCompletionToken& completion) noexcept;
+  //! The encoding-specific presentation graph must exist and have no pending native
+  //! transaction before owner-side ordinary frame reconciliation. No WSI authority granted.
+  [[nodiscard]] bool CanReconcileOwnerFramePresentation() const noexcept;
   //! Reconcile accepted ordinary frame execution after its exact completion. Owner only.
   //! No new frame admission, WSI acquisition or native presentation. Lifecycle and queued
   //! preparation remain separately qualified; publication can still await other dependencies.

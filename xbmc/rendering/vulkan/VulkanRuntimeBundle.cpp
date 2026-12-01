@@ -928,6 +928,20 @@ bool VulkanRuntimeBundle::ReconcileCompletedNativePresentationCopy(
   return true;
 }
 
+bool VulkanRuntimeBundle::CanReconcileOwnerFramePresentation() const noexcept
+{
+  // The two output encodings own different presentation graphs. Do not require
+  // the SDR graph for PQ, or mistake a native acquire/release obligation for
+  // permission to advance ordinary frame execution.
+  if (m_pqOutputContract)
+    return m_native.pqPresentation && !m_native.presentation &&
+           !m_native.pqPresentation->IsPending() &&
+           !m_native.pqPresentation->IsWaitingForPresentRelease() &&
+           !m_native.pqPresentation->HasSubmittedPresentationWork();
+  return m_native.presentation && !m_native.pqPresentation &&
+         !m_native.presentation->Coordinator().IsPending();
+}
+
 std::optional<VulkanRuntimeFrameCoordinatorStatus>
 VulkanRuntimeBundle::ReconcileCompletedFrameExecution(
     const VulkanCompletionToken& completion, uint64_t diagnosticOpportunityIdentity) noexcept

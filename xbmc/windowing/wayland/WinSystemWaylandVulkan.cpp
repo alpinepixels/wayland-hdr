@@ -3891,8 +3891,8 @@ bool CWinSystemWaylandVulkan::ContinueIdlePresentProgress(
       runtime->OutputPresentationTargetGeneration() != targets.active->generation.value ||
       runtime->OutputPresentationTargetIdentity() != targets.active->identity ||
       runtime->OwnerInstanceIdentity().value != observation.runtimeOwner ||
-      runtime->Generation() != observation.runtimeGeneration || !runtime->PresentationGraph() ||
-      runtime->PresentationGraph()->Coordinator().IsPending())
+      runtime->Generation() != observation.runtimeGeneration ||
+      !runtime->CanReconcileOwnerFramePresentation())
     return finish(Outcome::RUNTIME_OR_GRAPH_IDENTITY);
 
   const auto* coordinator = runtime->FrameCoordinator();

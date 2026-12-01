@@ -3728,6 +3728,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
     auto& bundle = *result.bundle;
     ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
     ASSERT_TRUE(bundle.Activate());
+    ASSERT_EQ(bundle.PresentationGraph() != nullptr, !pq);
+    ASSERT_EQ(bundle.PqPresentationGraph() != nullptr, pq);
+    EXPECT_TRUE(bundle.CanReconcileOwnerFramePresentation());
     state.autoComplete = false;
     ASSERT_TRUE(SubmitEmptyGuiFrame(bundle));
     const auto gui = bundle.ObservePendingExecutionCompletion();
@@ -3752,6 +3755,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
     EXPECT_EQ(state.presents, 0U);
     // The common observation alone cannot progress execution or present a frame.
     EXPECT_EQ(bundle.ObservePendingExecutionCompletion(), pending);
+    EXPECT_TRUE(bundle.CanReconcileOwnerFramePresentation());
     EXPECT_EQ(bundle.FrameCoordinator()->ObservePendingFrameExecutionCompletion(),
               std::optional{pending->Token()});
     EXPECT_EQ(bundle.ProgressCompletedFrameForOwner(pending->Token()),
@@ -3794,6 +3798,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, GuiOnlySdrAndPqExposeAcceptedRuntimeExecu
               VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
     EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
     EXPECT_FALSE(bundle.ObservePendingExecutionCompletion());
+    EXPECT_TRUE(bundle.CanReconcileOwnerFramePresentation());
     EXPECT_EQ(state.submissions.size(), submitted);
     EXPECT_EQ(state.presents, 0U);
     if (pq)
@@ -3882,6 +3887,7 @@ TEST_F(VulkanOwnerPresentationCopyTest, ExactAcceptedCopySettlesWithoutNativeIss
                 : bundle.PresentationGraph()->Coordinator().IsPending();
     };
     ASSERT_TRUE(isPending());
+    EXPECT_FALSE(bundle.CanReconcileOwnerFramePresentation());
     const auto acquires = state.acquisitions;
     const auto copies = state.copyImageCalls;
     const auto submissions = state.submissions.size();
