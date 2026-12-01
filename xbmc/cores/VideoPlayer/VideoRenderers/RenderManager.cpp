@@ -13403,10 +13403,15 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
     if (!publication.IsValid())
       return;
     m_lastRuntimeContentRequirementPublication = publication;
-    if (picture.sourceColorState.classification == VideoSourceClassification::SDR)
-      m_intrinsicSdrContentRequirementPublication = publication;
-    else
-      m_intrinsicSdrContentRequirementPublication.reset();
+    m_sdrContentRecoveryEvidence.reset();
+    if (requirement == RuntimeContentRequirement::SDR)
+    {
+      if (picture.sourceColorState.classification == VideoSourceClassification::SDR)
+        m_sdrContentRecoveryEvidence = SdrContentRecoveryEvidence{publication, std::nullopt};
+      else if (const auto scan = ResolveExecutionSourceScanMode(picture.executionScanState))
+        m_sdrContentRecoveryEvidence =
+            SdrContentRecoveryEvidence{publication, picture.sourceColorState, *scan};
+    }
   }
 
   if (auto* const winSystem = CServiceBroker::GetWinSystem())
@@ -13414,16 +13419,15 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
 }
 
 std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
-CRenderManager::RequalifyIntrinsicSdrContentRequirementForDisplay()
+CRenderManager::RequalifySdrContentRequirementForDisplay()
 {
   using namespace KODI::VIDEO;
   using namespace KODI::WINDOWING;
 
   std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
   if (!m_lastRuntimeContentRequirementPublication ||
-      !m_intrinsicSdrContentRequirementPublication ||
-      *m_intrinsicSdrContentRequirementPublication !=
-          *m_lastRuntimeContentRequirementPublication)
+      !m_sdrContentRecoveryEvidence ||
+      m_sdrContentRecoveryEvidence->publication != *m_lastRuntimeContentRequirementPublication)
     return std::nullopt;
 
   auto publication = *m_lastRuntimeContentRequirementPublication;
@@ -13457,6 +13461,27 @@ CRenderManager::RequalifyIntrinsicSdrContentRequirementForDisplay()
           std::numeric_limits<uint64_t>::max())
     return std::nullopt;
 
+  // An HDR source which was tone-mapped to SDR is not intrinsically SDR. Re-resolve its
+  // exact retained semantic facts before carrying the requirement across a display change.
+  // If the new environment qualifies PQ (or rejects the route), do not resurrect SDR.
+  if (const auto& source = m_sdrContentRecoveryEvidence->toneMappedSource)
+  {
+    auto policy = ResolveVideoColorPolicy({*source, m_sdrContentRecoveryEvidence->scanMode},
+                                         snapshots->renderer, snapshots->display,
+                                         snapshots->settings);
+    policy.outputEnvironment = snapshots->outputEnvironment;
+    const auto transport = ValidateColorPolicyTransport(*source, policy);
+    if ((transport != ColorPolicyTransportStatus::VALID_DIRECT &&
+         transport != ColorPolicyTransportStatus::VALID_QUALIFIED &&
+         transport != ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_DIRECT &&
+         transport != ColorPolicyTransportStatus::VALID_SAFE_FALLBACK_QUALIFIED) ||
+        policy.desiredOutput.encoding != OutputEncoding::SDR_BT709 ||
+        policy.desiredOutput.mode != VideoOutputMode::SDR ||
+        (policy.processing.toneMap != ToneMapMode::HDR_TO_SDR &&
+         policy.processing.toneMap != ToneMapMode::HLG_TO_SDR))
+      return std::nullopt;
+  }
+
   publication.displayPolicyGeneration = snapshots->display.generation;
   ++m_runtimeContentRequirementPublicationGeneration;
 
@@ -13478,7 +13503,7 @@ CRenderManager::RequalifyIntrinsicSdrContentRequirementForDisplay()
     return std::nullopt;
 
   m_lastRuntimeContentRequirementPublication = publication;
-  m_intrinsicSdrContentRequirementPublication = publication;
+  m_sdrContentRecoveryEvidence->publication = publication;
   return publication;
 }
 

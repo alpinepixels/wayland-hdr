@@ -524,11 +524,11 @@ public:
       const VideoPicture& picture, const KODI::VIDEO::VideoColorPolicyResult& colorPolicy);
   [[nodiscard]] bool IsRuntimeContentRequirementPublicationCurrent(
       const KODI::WINDOWING::RuntimeContentRequirementPublication& publication) const;
-  //! Requalify intrinsic SDR source participation after a display-only policy
-  //! advance without requiring another decoded picture or backend submission.
+  //! Requalify SDR output participation after a display-only policy advance.
+  //! Intrinsic SDR is stable; tone-mapped HDR must resolve against the new policy.
   //! This operation grants no frame, execution or presentation authority.
   [[nodiscard]] std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
-  RequalifyIntrinsicSdrContentRequirementForDisplay();
+  RequalifySdrContentRequirementForDisplay();
   [[nodiscard]] bool IsVideoOutputPreparationRequestCurrent(
       const KODI::VIDEO::VideoOutputPreparationRequest& request) const;
   //! Stream-scoped variant: the request's preparation intent (VideoOutputPreparationRequest::
@@ -1113,8 +1113,14 @@ protected:
   uint64_t m_runtimeContentRequirementPublicationGeneration{}; // m_rendererLifecycleMutex
   std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
       m_lastRuntimeContentRequirementPublication; // m_rendererLifecycleMutex
-  std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
-      m_intrinsicSdrContentRequirementPublication; // m_rendererLifecycleMutex
+  struct SdrContentRecoveryEvidence
+  {
+    KODI::WINDOWING::RuntimeContentRequirementPublication publication;
+    // Absent for intrinsic SDR; a tone-mapped source requires fresh policy evaluation.
+    std::optional<KODI::VIDEO::VideoSourceColorState> toneMappedSource;
+    KODI::VIDEO::SourceScanMode scanMode{KODI::VIDEO::SourceScanMode::PROGRESSIVE};
+  };
+  std::optional<SdrContentRecoveryEvidence> m_sdrContentRecoveryEvidence; // m_rendererLifecycleMutex
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
       m_lastVideoOutputPreparationRequest; // m_rendererLifecycleMutex
   CEvent m_stateEvent;

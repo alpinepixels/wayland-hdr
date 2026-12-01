@@ -9649,7 +9649,7 @@ TEST(TestRenderManagerColorTransport,
   ASSERT_EQ(winSystem.contentRequirementPublications.size(), 1U);
 
   const auto recovered =
-      manager.RequalifyIntrinsicSdrContentRequirementForDisplay();
+      manager.RequalifySdrContentRequirementForDisplay();
 
   ASSERT_TRUE(recovered);
   EXPECT_TRUE(recovered->IsValid());
@@ -9675,7 +9675,7 @@ TEST(TestRenderManagerColorTransport,
       << "Recovery must not depend on another producer publication";
 
   const auto duplicate =
-      manager.RequalifyIntrinsicSdrContentRequirementForDisplay();
+      manager.RequalifySdrContentRequirementForDisplay();
 
   ASSERT_TRUE(duplicate);
   EXPECT_EQ(*duplicate, *recovered);
@@ -9686,9 +9686,106 @@ TEST(TestRenderManagerColorTransport,
       picture.identity.epoch + 1, "TEST_RECOVERY_SOURCE_INVALIDATION");
 
   EXPECT_FALSE(
-      manager.RequalifyIntrinsicSdrContentRequirementForDisplay());
+      manager.RequalifySdrContentRequirementForDisplay());
 
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerColorTransport,
+     ToneMappedHdrRequirementRequalifiesWithoutNewPicture)
+{
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::RuntimeContentRequirement;
+  using Access = CTestRenderManagerFlushAccess;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  Access::ConfigurePool(manager, 4);
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  winSystem.displayQuery.capabilities.SetHDR10();
+  winSystem.displayQuery.peakLuminanceNits = 1000.0F;
+  winSystem.osHdrStatus = HDR_STATUS::HDR_ON;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  renderer.colorCapabilities.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  renderer.colorCapabilities.pqToneMapping = true;
+  renderer.colorCapabilities.renderTargetMode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  struct Detach
+  {
+    CRenderManager& manager;
+    ~Detach() { Access::SetRenderer(manager, nullptr); }
+  } detach{manager};
+
+  VideoPicture picture;
+  picture.identity = {1, 421, 1};
+  picture.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState = MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.sourceColorState = Access::SourceState(VideoSourceClassification::HDR10);
+  picture.sourceColorState.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                       AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                       AVCHROMA_LOC_LEFT};
+  ASSERT_TRUE(picture.sourceColorState.IsStructurallyValid());
+  manager.UpdateSourceLifetimeEpoch(picture.identity.epoch, "TEST_TONEMAPPED_SDR_RECOVERY");
+  static_cast<void>(manager.ResolveColorPolicy(picture));
+  auto candidate = Access::PublishedColorSnapshots(manager);
+  candidate.display.hdrEnabled = false;
+  candidate.settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  candidate.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
+  candidate.settings.toneMapMethod = VideoToneMapMethod::HABLE;
+  candidate.settings.toneMapParameter = 1.0F;
+  const auto initial = Access::PublishColorSnapshotsThroughManager(manager, candidate).snapshots;
+  auto policy = ResolveVideoColorPolicy({picture.sourceColorState, SourceScanMode::PROGRESSIVE},
+                                        initial.renderer, initial.display, initial.settings);
+  policy.outputEnvironment = initial.outputEnvironment;
+  ASSERT_EQ(policy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  ASSERT_EQ(policy.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+  manager.PublishQualifiedRuntimeContentRequirement(picture, policy);
+  ASSERT_EQ(winSystem.contentRequirementPublications.size(), 1U);
+  const auto original = winSystem.contentRequirementPublications.front();
+  ASSERT_EQ(original.requirement, RuntimeContentRequirement::SDR);
+  ASSERT_TRUE(manager.IsRuntimeContentRequirementPublicationCurrent(original));
+
+  // Display-only revisions while the producer cannot cross backend admission.
+  auto previous = original;
+  for (int i = 0; i < 2; ++i)
+  {
+    candidate = Access::PublishedColorSnapshots(manager);
+    candidate.display.pqBt2020 = !candidate.display.pqBt2020;
+    const auto changed = Access::PublishColorSnapshotsThroughManager(manager, candidate).snapshots;
+    ASSERT_GT(changed.display.generation, previous.displayPolicyGeneration);
+    ASSERT_EQ(changed.settings.generation, previous.settingsPolicyGeneration);
+    ASSERT_EQ(changed.renderer.generation, previous.rendererPolicyGeneration);
+    EXPECT_FALSE(manager.IsRuntimeContentRequirementPublicationCurrent(previous));
+    const auto recovered = manager.RequalifySdrContentRequirementForDisplay();
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->requirement, RuntimeContentRequirement::SDR);
+    EXPECT_EQ(recovered->sourceEpoch, original.sourceEpoch);
+    EXPECT_EQ(recovered->sourceSequence, original.sourceSequence);
+    EXPECT_EQ(recovered->timelineGeneration, original.timelineGeneration);
+    EXPECT_EQ(recovered->rendererExecutionGeneration, original.rendererExecutionGeneration);
+    EXPECT_EQ(recovered->displayPolicyGeneration, changed.display.generation);
+    EXPECT_GT(recovered->publicationGeneration, previous.publicationGeneration);
+    EXPECT_TRUE(manager.IsRuntimeContentRequirementPublicationCurrent(*recovered));
+    EXPECT_EQ(manager.RequalifySdrContentRequirementForDisplay(), recovered);
+    previous = *recovered;
+  }
+  EXPECT_EQ(winSystem.contentRequirementPublications.size(), 1U);
+  EXPECT_EQ(renderer.submissionCalls, 0);
+  EXPECT_EQ(renderer.qualifiedSubmissionCalls, 0);
+
+  // Neither settings revocation nor source lifetime revocation can be bypassed.
+  candidate = Access::PublishedColorSnapshots(manager);
+  candidate.settings.hdrOutputPreference = HdrOutputPreference::AUTO;
+  Access::PublishColorSnapshotsThroughManager(manager, candidate);
+  EXPECT_FALSE(manager.RequalifySdrContentRequirementForDisplay());
+  manager.UpdateSourceLifetimeEpoch(picture.identity.epoch + 1, "TEST_RECOVERY_INVALIDATION");
+  EXPECT_FALSE(manager.RequalifySdrContentRequirementForDisplay());
 }
 
 TEST(TestRenderManagerColorTransport,

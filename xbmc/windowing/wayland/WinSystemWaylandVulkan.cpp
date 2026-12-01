@@ -11903,14 +11903,14 @@ void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement() noexcept
   if (m_nativeSdrDisplayRequalificationPending && m_renderManager)
   {
     // A genuinely current producer publication takes precedence.
-    // Otherwise recover the still-current intrinsic SDR source without
-    // requiring another picture to cross backend capacity admission.
+    // Otherwise recover still-current SDR participation, including HDR sources whose
+    // freshly resolved policy still requires tone-mapped SDR, without backend admission.
     if (!m_pendingRuntimeContentRequirement ||
         !m_renderManager->IsRuntimeContentRequirementPublicationCurrent(
             *m_pendingRuntimeContentRequirement))
     {
       const auto requalified =
-          m_renderManager->RequalifyIntrinsicSdrContentRequirementForDisplay();
+          m_renderManager->RequalifySdrContentRequirementForDisplay();
       if (requalified)
       {
         m_pendingRuntimeContentRequirement = *requalified;
@@ -12077,11 +12077,8 @@ void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement() noexcept
               "NATIVE-SDR-PREPARATION result={} requestGeneration={} source={}:{}",
               preparation ? "REQUESTED" : "REJECTED", currentRequest->generation,
               publication.sourceEpoch, publication.sourceSequence);
-    if (preparation)
-    {
+    if (preparation && OnVideoOutputPreparationRequested(*preparation))
       m_nativeSdrDisplayRequalificationPending = false;
-      OnVideoOutputPreparationRequested(*preparation);
-    }
   }
 }
 
