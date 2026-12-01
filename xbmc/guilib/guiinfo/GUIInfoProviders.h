@@ -98,7 +98,8 @@ public:
   bool GetBool(bool& value,
                const CGUIListItem* item,
                int contextWindow,
-               const CGUIInfo& info) const;
+               const CGUIInfo& info,
+               bool managerOwnsUnansweredQuery = false) const;
 
   /*!
    * @brief Set new audio/video/subtitle stream info data at all registered providers.

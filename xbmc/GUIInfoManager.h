@@ -162,6 +162,9 @@ public:
   KODI::GUILIB::GUIINFO::CGUIInfoProviders& GetInfoProviders() { return m_infoProviders; }
 
 private:
+  bool CanObserveExplicitWindowPropertyComparison(
+      const KODI::GUILIB::GUIINFO::CGUIInfo& info) const;
+
   /*! \brief class for holding information on properties
    */
   class Property

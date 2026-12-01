@@ -12139,11 +12139,30 @@ bool CGUIInfoManager::EvaluateBool(const std::string& expression,
   return false;
 }
 
+bool CGUIInfoManager::CanObserveExplicitWindowPropertyComparison(const CGUIInfo& info) const
+{
+  // Only the literal comparison of an explicitly addressed window property
+  // is covered here. Dynamic operands and context-relative labels retain
+  // their conservative dependency contract.
+  if (info.GetInfo() != STRING_IS_EQUAL || info.GetData2() < 0 ||
+      info.GetData1() < MULTI_INFO_START || info.GetData1() > MULTI_INFO_END)
+    return false;
+  const auto operand = GetMultiInfo(info.GetData1());
+  return operand.GetInfo() == WINDOW_PROPERTY && operand.GetData1() &&
+         operand.GetData1() != WINDOW_INVALID;
+}
+
 bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) const
 {
   condition = std::abs(condition);
   if (condition >= MULTI_INFO_START && condition <= MULTI_INFO_END)
-    return GetMultiInfoValue(condition) == PLAYER_HASPERFORMEDSEEK;
+  {
+    const auto info = GetMultiInfo(condition);
+    return info.GetInfo() == PLAYER_HASPERFORMEDSEEK ||
+           (info.GetInfo() == WINDOW_IS_ACTIVE && info.GetData1() &&
+            info.GetData1() != WINDOW_INVALID) ||
+           CanObserveExplicitWindowPropertyComparison(info);
+  }
   return condition == PLAYER_SHOWINFO || condition == PLAYER_SHOWTIME ||
          condition == SYSTEM_ALWAYS_TRUE || condition == SYSTEM_ALWAYS_FALSE;
 }
@@ -12209,7 +12228,8 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
       bReturn = false;
     }
   }
-  else if (!m_infoProviders.GetBool(bReturn, m_currentFile.get(), contextWindow, info))
+  else if (!m_infoProviders.GetBool(bReturn, m_currentFile.get(), contextWindow, info,
+                                    CanObserveExplicitWindowPropertyComparison(info)))
   {
     switch (condition)
     {

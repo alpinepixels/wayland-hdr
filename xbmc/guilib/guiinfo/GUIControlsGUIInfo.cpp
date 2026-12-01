@@ -18,6 +18,7 @@
 #include "guilib/GUIControlGroupList.h"
 #include "guilib/GUITextBox.h"
 #include "guilib/GUIWindowManager.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "guilib/IGUIContainer.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoHelper.h"
@@ -759,7 +760,15 @@ bool CGUIControlsGUIInfo::GetBool(bool& value,
     }
     case WINDOW_IS_ACTIVE:
     {
-      if (info.GetData1())
+      if (info.GetData1() && GUIProcessingObservationScope::IsInformationCandidate())
+      {
+        bool qualified = false;
+        value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(
+            info.GetData1(), true, &qualified);
+        if (!qualified)
+          GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+      }
+      else if (info.GetData1())
         value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(info.GetData1());
       else
         value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(info.GetData3());
