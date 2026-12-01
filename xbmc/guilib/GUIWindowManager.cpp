@@ -48,6 +48,7 @@
 #include "settings/windows/GUIWindowSettingsScreenCalibration.h"
 #include "threads/SingleLock.h"
 #include "utils/FlightRecorder.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
@@ -77,6 +78,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <typeinfo>
 #include <utility>
 
 // Dialog includes
@@ -181,6 +183,12 @@ using namespace PERIPHERALS;
 
 namespace
 {
+void NotifyWindowInformationChanged()
+{
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+
 bool PreValidateMessage(CGUIMessage& message, CGUIWindow& window)
 {
   // Click message: check that the underlying control hasn't been disabled by core code.
@@ -712,6 +720,7 @@ bool CGUIWindowManager::Add(CGUIWindow* pWindow)
 
     m_mapWindows.insert(std::make_pair(id, windowPtr));
     m_processWindowSnapshot.reset();
+    NotifyWindowInformationChanged();
   }
   return true;
 }
@@ -744,6 +753,7 @@ void CGUIWindowManager::RegisterDialog(CGUIWindow* dialog)
   if (it != m_mapWindows.end())
   {
     m_activeDialogs.emplace_back(it->second);
+    NotifyWindowInformationChanged();
     const bool wasUnrendered = m_unrenderedGuiChanges.exchange(true, std::memory_order_acq_rel);
     if (!wasUnrendered && KODI::UTILS::FlightRecorderIsEnabled())
       KODI::UTILS::RecordFlightEvent(
@@ -784,6 +794,7 @@ void CGUIWindowManager::Remove(int id)
     // An in-progress Process call independently retains its snapshot.
     m_processWindowSnapshot.reset();
     m_mapWindows.erase(it);
+    NotifyWindowInformationChanged();
   }
   else
   {
@@ -898,6 +909,7 @@ void CGUIWindowManager::PreviousWindow_Internal()
 
   // remove the current window off our window stack
   m_windowHistory.pop_back();
+  NotifyWindowInformationChanged();
 
   // ok, initialize the new window
   CLog::Log(LOGDEBUG,"CGUIWindowManager::PreviousWindow: Activate new");
@@ -1049,7 +1061,10 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
   // topmost window).  If we are swapping windows, we pop the old window
   // off the history stack
   if (swappingWindows && !m_windowHistory.empty())
+  {
     m_windowHistory.pop_back();
+    NotifyWindowInformationChanged();
+  }
   AddToWindowHistory(iWindowID);
 
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetPreviousWindow(currentWindow);
@@ -1848,12 +1863,30 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
     // snapshot: an earlier dialog may open or close another dialog.
     if (window && window->IsDialog() && window->NeedsDialogProcessing())
     {
-      // An admitted dialog may have custom DoProcess/visibility/timer work
-      // outside the info providers. Do not certify notification-only sleep
-      // merely because it contributes no dirty region on this pass.
-      KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+      // Only these exact implementations inherit the ordinary visibility-only
+      // DoProcess path. A derived or active dialog may have opaque work even
+      // when it contributes no dirty region. The condition read itself still
+      // has to supply complete dependency evidence.
+      const auto* dialog = dynamic_cast<const CGUIDialog*>(window.get());
+      const bool visibilityOnly = dialog &&
+          (typeid(*dialog) == typeid(CGUIDialog) || typeid(*dialog) == typeid(CGUIDialogSeekBar)) &&
+          dialog->HasDormantVisibilityOnlyState();
+      const auto observeOpaque = [&]()
+      {
+        KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+        if (KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() &&
+            KODI::UTILS::CAUSAL::Enabled())
+          KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+              KODI::UTILS::FlightEvent::STATE, 5,
+              {KODI::UTILS::CurrentFlightApplicationIteration(),
+               static_cast<uint64_t>(window->GetID()), window->IsDialogRunning()});
+      };
+      if (!visibilityOnly)
+        observeOpaque();
       const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
       window->DoProcess(currentTime, m_dirtyregions);
+      if (visibilityOnly && !dialog->HasDormantVisibilityOnlyState())
+        observeOpaque();
       // IsDialogRunning may dispatch into an add-on implementation. Only
       // query it here when the recorder will consume the observation.
       if (recordDiagnostics)
@@ -2449,7 +2482,11 @@ void CGUIWindowManager::DeInitialize()
 
   // clear our vectors of windows
   m_vecCustomWindows.clear();
-  m_activeDialogs.clear();
+  if (!m_activeDialogs.empty())
+  {
+    m_activeDialogs.clear();
+    NotifyWindowInformationChanged();
+  }
 
   // FrameMove is the only other drain and stops running at shutdown
   for (const auto& window : m_deleteWindows)
@@ -2476,6 +2513,7 @@ void CGUIWindowManager::RemoveDialog(int id)
   if (removed == m_activeDialogs.end())
     return;
   m_activeDialogs.erase(removed, m_activeDialogs.end());
+  NotifyWindowInformationChanged();
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE, 0,
@@ -2643,17 +2681,28 @@ int CGUIWindowManager::GetActiveWindowOrDialog() const
   return GetActiveWindow() & WINDOW_ID_MASK;
 }
 
-bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */) const
+bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */,
+                                       bool* notificationQualified) const
 {
-  // mask out multiple instances of the same window
+  // Numeric activity of an absent dialog or the active history entry is
+  // covered by registration/history notifications. A registered dialog may
+  // change its close-animation state through an opaque implementation.
   id &= WINDOW_ID_MASK;
+  if (!notificationQualified && (GetActiveWindow() & WINDOW_ID_MASK) == id)
+    return true;
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  if (notificationQualified)
+    *notificationQualified = true;
   if ((GetActiveWindow() & WINDOW_ID_MASK) == id)
     return true;
   // run through the dialogs
-  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   for (const auto& window : m_activeDialogs)
   {
-    if ((window->GetID() & WINDOW_ID_MASK) == id && (!ignoreClosing || !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE)))
+    if ((window->GetID() & WINDOW_ID_MASK) != id)
+      continue;
+    if (notificationQualified)
+      *notificationQualified = false;
+    if (!ignoreClosing || !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
       return true;
   }
   return false; // window isn't active
@@ -2715,6 +2764,7 @@ void CGUIWindowManager::UnloadNotOnDemandWindows()
 
 void CGUIWindowManager::AddToWindowHistory(int newWindowID)
 {
+  const int previous = GetActiveWindow();
   // Check the window stack to see if this window is in our history,
   // and if so, pop all the other windows off the stack so that we
   // always have a predictable "Back" behaviour for each window
@@ -2734,6 +2784,8 @@ void CGUIWindowManager::AddToWindowHistory(int newWindowID)
     // didn't find window in history - add it to the stack
     m_windowHistory.emplace_back(newWindowID);
   }
+  if (previous != GetActiveWindow())
+    NotifyWindowInformationChanged();
 }
 
 void CGUIWindowManager::RemoveFromWindowHistory(int windowID)
@@ -2753,6 +2805,7 @@ void CGUIWindowManager::RemoveFromWindowHistory(int windowID)
   {
     history.pop_back(); // remove window from stack
     m_windowHistory.swap(history);
+    NotifyWindowInformationChanged();
   }
 }
 
@@ -2797,8 +2850,11 @@ bool CGUIWindowManager::HasVisibleControls()
 
 void CGUIWindowManager::ClearWindowHistory()
 {
-  while (!m_windowHistory.empty())
-    m_windowHistory.pop_back();
+  if (!m_windowHistory.empty())
+  {
+    m_windowHistory.clear();
+    NotifyWindowInformationChanged();
+  }
 }
 
 bool CGUIWindowManager::BeginWindowClose(CGUIWindow* window, int nextWindowID)

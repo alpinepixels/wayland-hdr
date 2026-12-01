@@ -59,7 +59,7 @@ public:
                int contextWindow,
                const CGUIInfo& info) const override;
 
-  void SetShowTime(bool showtime) { m_playerShowTime = showtime; }
+  void SetShowTime(bool showtime);
   void SetShowInfo(bool showinfo);
   bool GetShowInfo() const { return m_playerShowInfo; }
   bool ToggleShowInfo();

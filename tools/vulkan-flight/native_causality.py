@@ -1,4 +1,4 @@
-"""Offline joins for additive schema-4 GUI_APPLICATION records 82–103.
+"""Offline joins for additive schema-4 GUI_APPLICATION records 82–105.
 
 All identifiers are session-local. Dispatch acknowledges a reason range, GPU settlement
 requires the complete token, and physical feedback requires an unambiguous submission.
@@ -18,6 +18,7 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
     subtitle_publications, subtitle_compositions, gui_native_attempts = defaultdict(list), [], []
     gui_feedback = defaultdict(list)
     reasons, used = Counter(), Counter()
+    gui_information, gui_maintenance, expression_chunks = [], [], {}
 
     def owner(i):
         return owners.setdefault(i, {"iteration": i, "progress": [], "operations": [],
@@ -130,6 +131,29 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
             owner(i)["native_wait_base_is_final_bound"] = bool(e["result"] & 0x8000) if code else None
             owner(i)["deadline_operands_ns"] = dict(zip(("selection", "release", "maintenance",
                 "gui", "display_poll", "gui_refresh", "animation"), f[3:10]))
+        elif r == 105 and op == 12:
+            kind = e["result"]
+            if kind == 1:
+                key = (thread, f[1])
+                entry = expression_chunks.setdefault(key, {"iteration": i, "ns": t,
+                    "context": f[2], "length": f[3], "chunks": {}, "invalid": False})
+                offset, length = f[4], f[3]
+                if (entry["iteration"], entry["context"], entry["length"]) != (i, f[2], length) or not length or offset >= length or offset % 56 or offset in entry["chunks"]:
+                    entry["invalid"] = True
+                else:
+                    entry["chunks"][offset] = b"".join(v.to_bytes(8, "little") for v in f[5:12])[:min(56, length-offset)]
+            elif kind in (2, 3, 4):
+                gui_information.append({"iteration": i, "ns": t, "kind": ("label", "int", "bool")[kind-2],
+                    "context": f[1], "info": f[2]})
+            elif kind == 5:
+                gui_information.append({"iteration": i, "ns": t, "kind": "dialog",
+                    "window": f[1], "running": bool(f[2])})
+            elif kind == 6:
+                gui_maintenance.append({"iteration": i, "ns": t, "window": f[1],
+                    "generation": f[2], "traversal_start_ns": f[3], "deadline_ns": f[4] or None,
+                    "information_complete": bool(f[5]), "exact_deadline_ns": f[6] or None,
+                    "animation_deadline_ns": f[7] or None, "requires_cadence": bool(f[8]),
+                    "fallback_is_bound": not f[5] and f[4] == f[3] + 32_000_000})
         elif r in (90, 91):
             deadlines.append({"kind": "selection" if r == 90 else "release", "iteration": i,
                 "dependency": list(f[2:12]), "due_ns": f[1], "time_ns": t, "event": op})
@@ -367,11 +391,39 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
         arms[(d["kind"], d["event"])] += 1
     duration = (events[-1]["mono_ns"]-events[0]["mono_ns"])/1e9 if len(events)>1 else 0
     intervals = sorted(intervals)
+    for entry in expression_chunks.values():
+        chunks = entry.pop("chunks")
+        length = entry.pop("length")
+        # Check complete coverage without allocating from an untrusted length.
+        complete = (not entry.pop("invalid") and sum(map(len, chunks.values())) == length
+                    and all(offset == index * 56 for index, offset in enumerate(sorted(chunks))))
+        entry.update(kind="expression", complete=complete,
+                     expression=b"".join(chunks[k] for k in sorted(chunks)).decode("utf-8", "replace")
+                     if complete else None)
+        gui_information.append(entry)
+    def maintenance_summary(start, end):
+        arms = [a for a in gui_maintenance if start <= a["ns"] < end]
+        fallback = {a["iteration"] for a in arms if a["fallback_is_bound"]}
+        blockers = Counter()
+        for row in gui_information:
+            if row["iteration"] not in fallback or not start <= row["ns"] < end:
+                continue
+            kind = row["kind"]
+            if kind == "expression":
+                key = (kind, row["context"], row["expression"] if row["complete"] else "<incomplete expression>")
+            elif kind == "dialog":
+                key = (kind, row["window"], row["running"])
+            else:
+                key = (kind, row["context"], row["info"])
+            blockers[key] += 1
+        return {"arms": len(arms), "fallback_bound_arms": sum(a["fallback_is_bound"] for a in arms),
+                "blockers_on_fallback_arms": [{"identity": list(k), "reads": v} for k, v in blockers.most_common()]}
     phase = {}
     for j, (start, name) in enumerate(intervals):
         end = intervals[j+1][0] if j+1 < len(intervals) else (events[-1]["mono_ns"]+1 if events else start)
         group = [o for o in ordered if start <= o.get("start_ns", -1) < end]
         phase[name] = {"duration_ns": end-start, "iterations": len(group),
+            "gui_maintenance": maintenance_summary(start, end),
             "iteration_cpu_ns": percentiles([o["cpu_ns"] for o in group if o["cpu_ns"] is not None]),
             "subtitle_events": sum(start <= s["ns"] < end for s in subtitles),
             "gui_native_receipts": sum(start <= a["ns"] < end for a in gui_native_attempts),
@@ -409,6 +461,7 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
         "absolute_waits": list(actual_waits.values()),
         "slot_lifecycles": [{"identity": key, "transitions": rows} for key, rows in slots.items()],
         "gui_publications":gui_publications,
+        "gui_information_dependencies": gui_information, "gui_maintenance_arms": gui_maintenance,
         "subtitle_publications": [p for rows in subtitle_publications.values() for p in rows],
         "subtitle_composition_admissions": subtitle_compositions,
         "subtitle_native_receipts": gui_native_attempts,

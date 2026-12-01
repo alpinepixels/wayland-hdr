@@ -268,7 +268,8 @@ public:
   bool IsDialogTopmost(const std::string &xmlFile, bool modal = false) const;
   bool IsModalDialogTopmost(int id) const;
   bool IsModalDialogTopmost(const std::string &xmlFile) const;
-  bool IsWindowActive(int id, bool ignoreClosing = true) const;
+  bool IsWindowActive(int id, bool ignoreClosing = true,
+                      bool* notificationQualified = nullptr) const;
   bool IsWindowVisible(int id) const;
   bool IsWindowActive(const std::string &xmlFile, bool ignoreClosing = true) const;
   bool IsWindowVisible(const std::string &xmlFile) const;

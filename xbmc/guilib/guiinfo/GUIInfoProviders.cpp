@@ -9,8 +9,12 @@
 #include "guilib/guiinfo/GUIInfoProviders.h"
 
 #include "guilib/GUIProcessingObservation.h"
+#include "guilib/WindowIDs.h"
 
 #include "guilib/guiinfo/IGUIInfoProvider.h"
+#include "guilib/guiinfo/GUIInfo.h"
+#include "guilib/guiinfo/GUIInfoLabels.h"
+#include "utils/FlightOwnerCausality.h"
 
 #include <algorithm>
 
@@ -87,12 +91,26 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
                                  const CGUIInfo& info,
                                  std::string* fallback) const
 {
-  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  const auto unknown = [&]()
+  {
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+          KODI::UTILS::FlightEvent::STATE, 2,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
+           static_cast<uint64_t>(info.GetInfo())});
+  };
   for (const auto& provider : m_providers)
   {
     if (provider->GetLabel(value, item, contextWindow, info, fallback))
+    {
+      if (provider != &m_guiControlsGUIInfo || info.GetInfo() != WINDOW_PROPERTY ||
+          !info.GetData1() || info.GetData1() == WINDOW_INVALID)
+        unknown();
       return true;
+    }
   }
+  unknown();
   for (const auto& provider : m_providers)
   {
     if (provider->GetFallbackLabel(value, item, contextWindow, info, fallback))
@@ -107,6 +125,11 @@ bool CGUIInfoProviders::GetInt(int& value,
                                const CGUIInfo& info) const
 {
   GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+        KODI::UTILS::FlightEvent::STATE, 3,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
+         static_cast<uint64_t>(info.GetInfo())});
   for (const auto& provider : m_providers)
   {
     if (provider->GetInt(value, item, contextWindow, info))
@@ -118,14 +141,37 @@ bool CGUIInfoProviders::GetInt(int& value,
 bool CGUIInfoProviders::GetBool(bool& value,
                                 const CGUIListItem* item,
                                 int contextWindow,
-                                const CGUIInfo& info) const
+                                const CGUIInfo& info,
+                                bool managerOwnsUnansweredQuery) const
 {
-  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  const auto unknown = [&]()
+  {
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+          KODI::UTILS::FlightEvent::STATE, 4,
+          {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
+           static_cast<uint64_t>(info.GetInfo())});
+  };
   for (const auto& provider : m_providers)
   {
     if (provider->GetBool(value, item, contextWindow, info))
+    {
+      const auto id = info.GetInfo();
+      const bool qualified =
+          (provider == &m_playerGUIInfo &&
+           (id == PLAYER_SHOWINFO || id == PLAYER_SHOWTIME || id == PLAYER_HASPERFORMEDSEEK)) ||
+          (provider == &m_systemGUIInfo &&
+           (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE)) ||
+          (provider == &m_guiControlsGUIInfo && id == WINDOW_IS_ACTIVE && info.GetData1() &&
+           info.GetData1() != WINDOW_INVALID);
+      if (!qualified)
+        unknown();
       return true;
+    }
   }
+  if (!managerOwnsUnansweredQuery)
+    unknown();
   return false;
 }
 

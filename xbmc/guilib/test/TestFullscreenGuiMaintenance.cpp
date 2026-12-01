@@ -613,3 +613,93 @@ TEST(TestFullscreenGuiMaintenance, NativeWaitAttributionPreservesPolicy)
   EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, true, &cause), now + 15ms);
   EXPECT_EQ(cause, NativeOwnerWaitCause::EXACT_EXECUTION);
 }
+
+TEST(TestFullscreenGuiMaintenance, AttributionDoesNotChangeInformationRefreshAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  EXPECT_FALSE(GUIProcessingObservationScope::IsInformationCandidate());
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(GUIProcessingObservationScope::IsInformationCandidate());
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    EXPECT_TRUE(GUIProcessingObservationScope::IsInformationCandidate());
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+    EXPECT_EQ(FullscreenGuiMaintenanceDeadline(scope.GetObservation(), now), now + 32ms);
+  }
+  GUIProcessingObservationScope incomplete;
+  EXPECT_FALSE(GUIProcessingObservationScope::IsInformationCandidate());
+}
+
+TEST(TestFullscreenGuiMaintenance, CachedQualifiedReadReplaysExactDeadline)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  const auto now = GUIProcessingObservation::Clock::now();
+  const auto deadline = now + 3s;
+  class CTimedInfo final : public INFO::InfoBool
+  {
+  public:
+    CTimedInfo(INFO::InfoCacheEpoch& epoch, GUIProcessingObservation::Clock::time_point expiry)
+      : InfoBool("test.timed", 0, epoch), m_expiry(expiry)
+    {
+    }
+    bool CanObserveInformationDependencies() const override { return true; }
+    void Update(int, const CGUIListItem*) override
+    {
+      ++updates;
+      m_value = true;
+      GUIProcessingObservationScope::ObserveDeadline(m_expiry);
+    }
+    unsigned int updates{0};
+  private:
+    GUIProcessingObservation::Clock::time_point m_expiry;
+  };
+  INFO::InfoCacheEpoch epoch;
+  epoch.Reset();
+  CTimedInfo info(epoch, deadline);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(info.Get(1));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+    EXPECT_EQ(FullscreenGuiMaintenanceDeadline(scope.GetObservation(), now), deadline);
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(info.Get(1));
+    EXPECT_EQ(info.updates, 1u);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+    EXPECT_EQ(scope.GetObservation().earliestDeadline, deadline);
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(info.Get(2));
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  }
+  epoch.Reset();
+  info.Get(1); // An evaluation outside the certified traversal has no witness.
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(info.Get(1));
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  }
+}
+
+TEST(TestFullscreenGuiMaintenance, RecentSeekUsesOneMonotonicExpiry)
+{
+  CDataCacheCore cache;
+  EXPECT_FALSE(cache.RecentSeekDeadline(3));
+  const auto before = GUIProcessingObservation::Clock::now();
+  cache.SeekFinished(42);
+  const auto after = GUIProcessingObservation::Clock::now();
+  const auto expiry = cache.RecentSeekDeadline(3);
+  ASSERT_TRUE(expiry);
+  EXPECT_GE(*expiry, before + 3s);
+  EXPECT_LE(*expiry, after + 3s);
+  EXPECT_EQ(cache.RecentSeekDeadline(3), expiry);
+  EXPECT_TRUE(cache.HasPerformedSeek(3));
+  EXPECT_FALSE(cache.HasPerformedSeek(0));
+  EXPECT_FALSE(cache.HasPerformedSeek(-1));
+  EXPECT_EQ(cache.GetSeekOffSet(), 42);
+  cache.Reset();
+  EXPECT_FALSE(cache.RecentSeekDeadline(3));
+}

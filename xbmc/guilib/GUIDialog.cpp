@@ -13,6 +13,7 @@
 #include "GUILabelControl.h"
 #include "GUIWindowManager.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "input/actions/Action.h"
 #include "messaging/ApplicationMessenger.h"
 #include "threads/SingleLock.h"
@@ -115,6 +116,12 @@ bool CGUIDialog::NeedsDialogProcessing() const
   // A closed dialog still owes one pass to invalidate its previous render
   // region. Visibility conditions and auto-close timers also require polling.
   return m_active || IsDialogRunning() || m_wasRunning || m_closing || m_autoClosing ||
+         static_cast<bool>(m_visibleCondition);
+}
+
+bool CGUIDialog::HasDormantVisibilityOnlyState() const
+{
+  return !m_active && !IsDialogRunning() && !m_wasRunning && !m_closing && !m_autoClosing &&
          static_cast<bool>(m_visibleCondition);
 }
 
@@ -231,9 +238,15 @@ void CGUIDialog::SetDefaults()
 
 void CGUIDialog::SetAutoClose(unsigned int timeoutMs)
 {
-   m_autoClosing = true;
-   m_showDuration = timeoutMs;
-   ResetAutoClose();
+  const bool newlyDormantObligation = !m_active && !m_autoClosing;
+  m_autoClosing = true;
+  m_showDuration = timeoutMs;
+  ResetAutoClose();
+  if (newlyDormantObligation)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 void CGUIDialog::ResetAutoClose(void)

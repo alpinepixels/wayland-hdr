@@ -3823,6 +3823,19 @@ void CApplication::DispatchOwnerGuiWork(bool processEvents,
           {
             m_fullscreenGuiProcessDeadline = deadline;
             m_fullscreenGuiWorkGeneration = guiWorkGeneration;
+            if (KODI::UTILS::CAUSAL::Enabled())
+            {
+              const auto ns = [](const auto& point) {
+                return point ? KODI::UTILS::CAUSAL::Ns(*point) : uint64_t{};
+              };
+              KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+                  KODI::UTILS::FlightEvent::STATE, 6,
+                  {KODI::UTILS::CurrentFlightApplicationIteration(),
+                   static_cast<uint64_t>(processedWindow), guiWorkGeneration,
+                   KODI::UTILS::CAUSAL::Ns(traversalStart), ns(deadline),
+                   observation.informationDependenciesComplete, ns(observation.earliestDeadline),
+                   ns(observation.animationDeadline), observation.requiresCadence});
+            }
           }
         }
       }

@@ -95,6 +95,9 @@ public:
                     int context,
                     const std::shared_ptr<CGUIListItem>& item = nullptr);
 
+  // Only boolean routes with an explicit producer contract may certify a cached read.
+  bool CanObserveBooleanInformationDependency(int condition) const;
+
   int TranslateString(const std::string& strCondition);
   int TranslateSingleString(const std::string& strCondition, bool& listItemDependent);
 
@@ -159,6 +162,9 @@ public:
   KODI::GUILIB::GUIINFO::CGUIInfoProviders& GetInfoProviders() { return m_infoProviders; }
 
 private:
+  bool CanObserveExplicitWindowPropertyComparison(
+      const KODI::GUILIB::GUIINFO::CGUIInfo& info) const;
+
   /*! \brief class for holding information on properties
    */
   class Property

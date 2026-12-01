@@ -15,8 +15,11 @@ class CGUIDialogBusyNoCancel: public CGUIDialog
 public:
   CGUIDialogBusyNoCancel(void);
   ~CGUIDialogBusyNoCancel(void) override;
-  // Preserve custom processing and cleanup outside the base dialog contract.
-  bool NeedsDialogProcessing() const override { return true; }
+  // Retain the custom last-visible cleanup even after the base dialog closes.
+  bool NeedsDialogProcessing() const override
+  {
+    return m_bLastVisible || CGUIDialog::NeedsDialogProcessing();
+  }
   void DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
   void Render() override;
 

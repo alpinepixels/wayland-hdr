@@ -33,7 +33,8 @@ public:
   void Update(int contextWindow, const CGUIListItem* item) override;
 
 private:
-  int m_condition;             ///< actual condition this represents
+  bool CanObserveInformationDependencies() const override;
+  int m_condition{0};          ///< actual condition this represents
 };
 
 /*! \brief Class to wrap active boolean expressions
@@ -111,6 +112,7 @@ private:
   static operator_t GetOperator(char ch);
   static void OperatorPop(std::stack<operator_t> &operator_stack, bool &invert, std::stack<InfoSubexpressionPtr> &nodes);
   bool Parse(const std::string &expression);
+  bool CanObserveInformationDependencies() const override { return true; }
   InfoSubexpressionPtr m_expression_tree;
 };
 

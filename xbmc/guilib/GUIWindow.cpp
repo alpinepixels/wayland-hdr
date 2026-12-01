@@ -18,6 +18,7 @@
 #include "GUIWindowManager.h"
 #include "GUITexture.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "addons/Skin.h"
 #include "input/WindowTranslator.h"
 #include "input/actions/Action.h"
@@ -233,7 +234,13 @@ bool CGUIWindow::Load(TiXmlElement *pRootElement)
     {
       std::string condition;
       CGUIControlFactory::GetConditionalVisibility(pRootElement, condition);
-      m_visibleCondition = CServiceBroker::GetGUI()->GetInfoManager().Register(condition, GetID());
+      auto visibility = CServiceBroker::GetGUI()->GetInfoManager().Register(condition, GetID());
+      if (m_visibleCondition != visibility)
+      {
+        m_visibleCondition = std::move(visibility);
+        if (auto port = CServiceBroker::GetAppPort())
+          port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+      }
     }
     else if (strValue == "animation" && pChild->FirstChild())
     {
@@ -944,7 +951,12 @@ void CGUIWindow::ClearAll()
   CGUIControlGroup::ClearAll();
   m_windowLoaded = false;
   m_dynamicResourceAlloc = true;
-  m_visibleCondition.reset();
+  if (m_visibleCondition)
+  {
+    m_visibleCondition.reset();
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 bool CGUIWindow::Initialize()
@@ -1170,8 +1182,15 @@ void CGUIWindow::DumpTextureUse()
 
 void CGUIWindow::SetProperty(const std::string &strKey, const CVariant &value)
 {
-  std::unique_lock<CCriticalSection> lock(*this);
-  m_mapProperties[strKey] = value;
+  {
+    std::unique_lock<CCriticalSection> lock(*this);
+    const auto existing = m_mapProperties.find(strKey);
+    if (existing != m_mapProperties.end() && existing->second == value)
+      return;
+    m_mapProperties[strKey] = value;
+  }
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 CVariant CGUIWindow::GetProperty(const std::string &strKey) const
@@ -1186,8 +1205,14 @@ CVariant CGUIWindow::GetProperty(const std::string &strKey) const
 
 void CGUIWindow::ClearProperties()
 {
-  std::unique_lock<CCriticalSection> lock(*this);
-  m_mapProperties.clear();
+  {
+    std::unique_lock<CCriticalSection> lock(*this);
+    if (m_mapProperties.empty())
+      return;
+    m_mapProperties.clear();
+  }
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 std::vector<std::string> CGUIWindow::GetPropertyNames() const
@@ -1232,9 +1257,15 @@ void CGUIWindow::ClearBackground()
 
 void CGUIWindow::SetID(int id)
 {
+  const bool changed = GetID() != 0 && GetID() != id;
   CGUIControlGroup::SetID(id);
   m_idRange.clear();
   m_idRange.push_back(id);
+  if (changed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 bool CGUIWindow::HasID(int controlID) const

@@ -14,6 +14,8 @@
 #include "URL.h"
 #include "Util.h"
 #include "application/Application.h"
+#include "application/AppInboundProtocol.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationVolumeHandling.h"
@@ -308,11 +310,21 @@ std::string CPlayerGUIInfo::GetSeekTime(TIME_FORMAT format) const
   return StringUtils::SecondsToTimeString(iSeekTimeCode, format);
 }
 
+void CPlayerGUIInfo::SetShowTime(bool showtime)
+{
+  if (m_playerShowTime.exchange(showtime) != showtime)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+
 void CPlayerGUIInfo::SetShowInfo(bool showinfo)
 {
-  if (showinfo != m_playerShowInfo)
+  if (m_playerShowInfo.exchange(showinfo) != showinfo)
   {
-    m_playerShowInfo = showinfo;
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
     m_events.Publish(PlayerShowInfoChangedEvent(m_playerShowInfo));
   }
 }
@@ -909,7 +921,15 @@ bool CPlayerGUIInfo::GetBool(bool& value,
         return false;
       }
 
-      value = CServiceBroker::GetDataCacheCore().HasPerformedSeek(requestedLastSecondInterval);
+      // Preserve legacy parsing results, but malformed parameters cannot certify sleep.
+      if (result.ec != std::errc{} || result.ptr != info.GetData3().data() + info.GetData3().size())
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+
+      const auto deadline = CServiceBroker::GetDataCacheCore().RecentSeekDeadline(
+          requestedLastSecondInterval);
+      value = deadline.has_value();
+      if (deadline)
+        GUIProcessingObservationScope::ObserveDeadline(*deadline);
       return true;
     }
     case PLAYER_PASSTHROUGH:

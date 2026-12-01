@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "guilib/GUIProcessingObservation.h"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -90,13 +92,18 @@ public:
   const std::string &GetExpression() const { return m_expression; }
   bool ListItemDependent() const { return m_listItemDependent; }
 protected:
+  // Unknown/custom expression implementations must opt in explicitly.
+  virtual bool CanObserveInformationDependencies() const { return false; }
+
   bool m_value = false; ///< current value
   int m_context;               ///< contextual information to go with the condition
   bool m_listItemDependent = false; ///< do not cache if a listitem pointer is given
   std::string  m_expression;   ///< original expression
-  CGUIInfoManager* m_infoMgr;
+  CGUIInfoManager* m_infoMgr{nullptr};
 
 private:
+  KODI::GUILIB::GUIInformationDependency m_informationDependency;
+  int m_dependencyContext{0};
   uint64_t m_refreshCounter{0};
   InfoCacheEpoch& m_parentRefreshCounter;
 };
