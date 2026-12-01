@@ -47,7 +47,9 @@ public:
   explicit GUIProcessingObservationScope(
       std::optional<GUIProcessingObservation::Clock::time_point> nextAnimationDeadline = std::nullopt,
       bool observeCompleteInformationDependencies = false)
-    : m_previous(m_current), m_nextAnimationDeadline(nextAnimationDeadline)
+    : m_previous(m_current),
+      m_nextAnimationDeadline(nextAnimationDeadline),
+      m_informationCandidate(observeCompleteInformationDependencies)
   {
     m_observation.informationDependenciesComplete = observeCompleteInformationDependencies;
     if (m_previous)
@@ -95,6 +97,12 @@ public:
       m_current->m_observation.informationDependenciesComplete = false;
   }
 
+  // Diagnostics may attribute every blocker of a candidate, not just the first.
+  static bool IsInformationCandidate() noexcept
+  {
+    return m_current && m_current->m_informationCandidate;
+  }
+
   static void ObserveCadence()
   {
     if (m_current)
@@ -130,6 +138,7 @@ private:
   inline static thread_local GUIProcessingObservationScope* m_current{nullptr};
   GUIProcessingObservationScope* const m_previous;
   const std::optional<GUIProcessingObservation::Clock::time_point> m_nextAnimationDeadline;
+  const bool m_informationCandidate;
   GUIProcessingObservation m_observation;
 };
 } // namespace KODI::GUILIB

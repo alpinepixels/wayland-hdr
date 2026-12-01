@@ -9,6 +9,7 @@
 #include "InfoBool.h"
 
 #include "guilib/GUIProcessingObservation.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/StringUtils.h"
 
 namespace INFO
@@ -24,7 +25,12 @@ bool InfoBool::Get(int contextWindow, const CGUIListItem* item)
   // A cached read is still an information dependency, even when no provider
   // is invoked. Unknown skin expressions retain the bounded refresh contract.
   if (m_expression != "true" && m_expression != "false")
-    KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  {
+    using KODI::GUILIB::GUIProcessingObservationScope;
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+      KODI::UTILS::CAUSAL::RecordGuiInformationExpression(contextWindow, m_expression);
+  }
   if (item && m_listItemDependent)
     Update(contextWindow, item);
   else

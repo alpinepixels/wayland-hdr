@@ -613,3 +613,20 @@ TEST(TestFullscreenGuiMaintenance, NativeWaitAttributionPreservesPolicy)
   EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, true, &cause), now + 15ms);
   EXPECT_EQ(cause, NativeOwnerWaitCause::EXACT_EXECUTION);
 }
+
+TEST(TestFullscreenGuiMaintenance, AttributionDoesNotChangeInformationRefreshAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  EXPECT_FALSE(GUIProcessingObservationScope::IsInformationCandidate());
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(GUIProcessingObservationScope::IsInformationCandidate());
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    EXPECT_TRUE(GUIProcessingObservationScope::IsInformationCandidate());
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+    EXPECT_EQ(FullscreenGuiMaintenanceDeadline(scope.GetObservation(), now), now + 32ms);
+  }
+  GUIProcessingObservationScope incomplete;
+  EXPECT_FALSE(GUIProcessingObservationScope::IsInformationCandidate());
+}

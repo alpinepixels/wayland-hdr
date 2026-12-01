@@ -11,6 +11,8 @@
 #include "guilib/GUIProcessingObservation.h"
 
 #include "guilib/guiinfo/IGUIInfoProvider.h"
+#include "guilib/guiinfo/GUIInfo.h"
+#include "utils/FlightOwnerCausality.h"
 
 #include <algorithm>
 
@@ -88,6 +90,11 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
                                  std::string* fallback) const
 {
   GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+        KODI::UTILS::FlightEvent::STATE, 2,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
+         static_cast<uint64_t>(info.GetInfo())});
   for (const auto& provider : m_providers)
   {
     if (provider->GetLabel(value, item, contextWindow, info, fallback))
@@ -107,6 +114,11 @@ bool CGUIInfoProviders::GetInt(int& value,
                                const CGUIInfo& info) const
 {
   GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+        KODI::UTILS::FlightEvent::STATE, 3,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
+         static_cast<uint64_t>(info.GetInfo())});
   for (const auto& provider : m_providers)
   {
     if (provider->GetInt(value, item, contextWindow, info))
@@ -121,6 +133,11 @@ bool CGUIInfoProviders::GetBool(bool& value,
                                 const CGUIInfo& info) const
 {
   GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  if (GUIProcessingObservationScope::IsInformationCandidate() && KODI::UTILS::CAUSAL::Enabled())
+    KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+        KODI::UTILS::FlightEvent::STATE, 4,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
+         static_cast<uint64_t>(info.GetInfo())});
   for (const auto& provider : m_providers)
   {
     if (provider->GetBool(value, item, contextWindow, info))

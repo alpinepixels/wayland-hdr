@@ -18,6 +18,32 @@ def report(*rows, overwritten=0):
 
 
 class NativeCausalityTest(unittest.TestCase):
+    def test_gui_maintenance_expression_chunks_and_fallback_identity(self):
+        expr = b"player.caching + " + b"window.isactive(fullscreenvideo)" * 3
+        chunks = []
+        for offset in range(0, len(expr), 56):
+            payload = expr[offset:offset+56].ljust(56, b"\0")
+            chunks.append(event(10+offset,105,12,[1,9,12005,len(expr),offset] +
+                [int.from_bytes(payload[i:i+8],"little") for i in range(0,56,8)],1))
+        arm = event(200,105,12,[1,12005,3,5,32000005,0,0,0,0],6)
+        dialog = event(190,105,12,[1,10138,0],5)
+        r = report(*chunks, dialog, arm)
+        self.assertEqual(r["gui_information_dependencies"][-1]["expression"], expr.decode())
+        self.assertTrue(r["gui_maintenance_arms"][0]["fallback_is_bound"])
+        self.assertFalse(r["gui_information_dependencies"][0]["running"])
+        r = report(chunks[0], arm)
+        self.assertFalse(r["gui_information_dependencies"][0]["complete"])
+        self.assertIsNone(r["gui_information_dependencies"][0]["expression"])
+        r = report(*chunks, event(200,105,12,[1,12005,3,5,1000,0,1000,0,0],6))
+        self.assertFalse(r["gui_maintenance_arms"][0]["fallback_is_bound"])
+        rows = sorted([*chunks, dialog, arm], key=lambda e: e["mono_ns"])
+        r = reconstruct(dict(session=1, selected=len(rows), recorded=len(rows),
+                             overwritten=0, uncommitted=0, write_failures=0),
+                        rows, [], _percentiles, [(0,"plain")])
+        summary = r["phase_comparisons"]["plain"]["gui_maintenance"]
+        self.assertEqual(summary["fallback_bound_arms"], 1)
+        self.assertEqual(len(summary["blockers_on_fallback_arms"]), 2)
+
     def test_accepted_gpu_chain_does_not_imply_completion(self):
         producer = [2,3,4,5,6,7,0]
         r = report(event(10,82,13,[1,0,0,2,5]),

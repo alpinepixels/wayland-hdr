@@ -8,6 +8,7 @@
 #include "utils/FlightRecorder.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <ctime>
 #include <string_view>
@@ -22,7 +23,7 @@ enum Reason : uint16_t
   SELECTION_DEADLINE = 90, RELEASE_DEADLINE = 91, NATIVE_SUBMISSION = 92, OWNER_OPERATION = 93, FRAME_CPU = 94, AUTHORITY_LOCK = 95,
   SLOT_TRANSITION = 96, WAIT_DEADLINE = 97, SUBTITLE_INVALIDATION = 98,
   COMMAND_COMPLETION = 99, RETIREMENT_SERVICE = 100, RETIREMENT_RELEASE = 101,
-  GPU_CONTINUATION = 102, SUBTITLE_PUBLICATION = 103, GPU_DEPENDENCY_CHAIN = 104
+  GPU_CONTINUATION = 102, SUBTITLE_PUBLICATION = 103, GPU_DEPENDENCY_CHAIN = 104, GUI_MAINTENANCE = 105
 };
 
 inline bool Enabled()
@@ -48,6 +49,24 @@ inline void Record(Reason reason, FlightEvent event, uint16_t result,
                    const std::array<uint64_t, 12>& facts)
 {
   RecordFlightEvent(FlightComponent::GUI_APPLICATION, event, result, reason, facts);
+}
+
+// Emit the full normalized skin expression in bounded, explicitly indexed chunks.
+// This is attribution, not a dependency certificate or evidence of GUI progress.
+inline void RecordGuiInformationExpression(int context, std::string_view expression)
+{
+  const auto identity = NextFlightDiagnosticIdentity();
+  constexpr std::size_t chunkBytes = 56;
+  for (std::size_t offset = 0; offset < expression.size(); offset += chunkBytes)
+  {
+    std::array<uint64_t, 12> facts{CurrentFlightApplicationIteration(), identity,
+                                   static_cast<uint64_t>(context), static_cast<uint64_t>(expression.size()),
+                                   static_cast<uint64_t>(offset)};
+    for (std::size_t i = 0; i < chunkBytes && offset + i < expression.size(); ++i)
+      facts[5 + i / 8] |= static_cast<uint64_t>(
+          static_cast<unsigned char>(expression[offset + i])) << (8 * (i % 8));
+    Record(GUI_MAINTENANCE, FlightEvent::STATE, 1, facts);
+  }
 }
 
 inline uint64_t Ns(std::chrono::steady_clock::time_point value)

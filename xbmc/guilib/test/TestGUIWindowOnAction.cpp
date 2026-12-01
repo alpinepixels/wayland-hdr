@@ -12,6 +12,7 @@
 #include "application/Application.h"
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "dialogs/GUIDialogPlayerProcessInfo.h"
+#include "dialogs/GUIDialogBusyNoCancel.h"
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "guilib/GUIComponent.h"
@@ -2796,4 +2797,31 @@ TEST(TestGUIProcessingObservation, CompatibilityRetainedFeedbackBound)
                   1000.0f / 144.0f);
   EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 144.0f, 50.0f, 2'000'000), 2.0f);
   EXPECT_FLOAT_EQ(RetainedGuiFeedbackWaitBoundMs(1.0f, 0.0f, 50.0f, 20'000'000), 1.0f);
+}
+
+TEST(TestGUIWindowTransition, BusyDialogRetainsOnlyActiveOrCleanupProcessing)
+{
+  class CTestBusyDialog : public CGUIDialogBusyNoCancel
+  {
+  public:
+    void SetLastVisible(bool visible) { m_bLastVisible = visible; }
+    void SetPreviouslyRunning(bool running) { m_wasRunning = running; }
+    void SetActiveForTest(bool active) { m_active = active; }
+    void SetClosingForTest(bool closing) { m_closing = closing; }
+  };
+  CTestBusyDialog dialog;
+  EXPECT_FALSE(dialog.NeedsDialogProcessing());
+  dialog.SetLastVisible(true);
+  EXPECT_TRUE(dialog.NeedsDialogProcessing());
+  dialog.SetLastVisible(false);
+  dialog.SetPreviouslyRunning(true);
+  EXPECT_TRUE(dialog.NeedsDialogProcessing());
+  dialog.SetPreviouslyRunning(false);
+  dialog.SetActiveForTest(true);
+  EXPECT_TRUE(dialog.NeedsDialogProcessing());
+  dialog.SetActiveForTest(false);
+  dialog.SetClosingForTest(true);
+  EXPECT_TRUE(dialog.NeedsDialogProcessing());
+  dialog.SetClosingForTest(false);
+  EXPECT_FALSE(dialog.NeedsDialogProcessing());
 }

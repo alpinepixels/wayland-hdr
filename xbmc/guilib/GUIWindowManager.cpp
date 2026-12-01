@@ -48,6 +48,7 @@
 #include "settings/windows/GUIWindowSettingsScreenCalibration.h"
 #include "threads/SingleLock.h"
 #include "utils/FlightRecorder.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
@@ -1852,6 +1853,12 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
       // outside the info providers. Do not certify notification-only sleep
       // merely because it contributes no dirty region on this pass.
       KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+      if (KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() &&
+          KODI::UTILS::CAUSAL::Enabled())
+        KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::GUI_MAINTENANCE,
+            KODI::UTILS::FlightEvent::STATE, 5,
+            {KODI::UTILS::CurrentFlightApplicationIteration(),
+             static_cast<uint64_t>(window->GetID()), window->IsDialogRunning()});
       const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
       window->DoProcess(currentTime, m_dirtyregions);
       // IsDialogRunning may dispatch into an add-on implementation. Only
