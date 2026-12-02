@@ -135,6 +135,7 @@ struct EarlyVideoSelectionWindow
   uint64_t timelineGeneration{};
   uint64_t playbackGeneration{};
   uint64_t observationGeneration{};
+  bool lateCadenceSide{false};
 };
 
 // An absolute owner deadline is meaningful only with the exact delivered media

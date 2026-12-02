@@ -7799,7 +7799,9 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
     const EarlyVideoSelectionWindow& observed) const
 {
   if (observed.observationGeneration == 0 ||
-      observed.observationGeneration != m_earlyVideoSelectionGeneration)
+      observed.observationGeneration != m_earlyVideoSelectionGeneration ||
+      (observed.lateCadenceSide &&
+       (!m_clockSync.m_cadenceHoldEligible || m_clockSync.m_cadenceSide != -1)))
     return false;
 
   if (m_renderState != STATE_CONFIGURED || !m_pRenderer || !m_showVideo ||
@@ -17355,12 +17357,32 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
     const double gap = *decision.nextSelectionAfterPts - *unadjustedRenderPts;
     if (std::isfinite(gap) && gap > 0.0 && std::isfinite(period) && period > 0.0)
     {
+      // The extra phase certificate is meaningful only for ordinary progressive
+      // SDR. Inspect the exact CURRENT and queued head already under the
+      // selection transaction, rather than taking another renderer snapshot.
+      const auto ordinarySdr = [](const PresentationFrame* frame) {
+        using namespace KODI::VIDEO;
+        return frame && frame->sourceColorState.classification == VideoSourceClassification::SDR &&
+               frame->request == PresentationRequestType::NORMAL &&
+               frame->presentMethod == PRESENT_METHOD_SINGLE &&
+               frame->fieldRequirement.sourceScan.scan == VideoSourceScanType::PROGRESSIVE &&
+               frame->fieldRequirement.executionScan.scan == VideoSourceScanType::PROGRESSIVE &&
+               frame->fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::NONE &&
+               frame->colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
+               frame->colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709;
+      };
+      const bool lateCadenceSide = proposedClockSync->m_cadenceHoldEligible &&
+          proposedClockSync->m_cadenceSide == -1 &&
+          ordinarySdr(FindSlotPresentationLocked(snapshot.current->handle,
+                                                 RenderSlotState::PRESENT_CURRENT)) &&
+          ordinarySdr(FindSlotPresentationLocked(decision.selected->handle,
+                                                 RenderSlotState::QUEUED));
       m_ownerVideoSelectionGeneration = 0;
       m_earlyVideoSelection = EarlyVideoSelectionWindow{
           gap, period, snapshot.current->identity, snapshot.current->handle,
           decision.selected->handle, snapshot.observedLifecycleGeneration,
           snapshot.timing.TimelineGeneration(), snapshot.timing.PlaybackStateGeneration(),
-          ++m_earlyVideoSelectionGeneration};
+          ++m_earlyVideoSelectionGeneration, lateCadenceSide};
     }
   }
   // Keep the normal frame path free of diagnostic formatting. Failures retain

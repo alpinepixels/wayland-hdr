@@ -3807,10 +3807,13 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
   using CadenceBound = KODI::WINDOWING::WAYLAND::EarlyVideoSelectionCadenceBound;
   // Restrict the tighter near-due bound to the ordinary fullscreen SDR lane.
   // The scheduler still evaluates the real clock and cadence side at the wake.
-  const auto cadenceBound = GetGfxContext().IsFullScreenVideo() &&
-                                    !runtime.PqOutputContract().has_value()
-                                ? CadenceBound::ALIGNED_NEAR_DUE_BOUNDARY
-                                : CadenceBound::MAXIMUM_OFFSET;
+  const bool alignedSdr = GetGfxContext().IsFullScreenVideo() &&
+                          !runtime.PqOutputContract().has_value();
+  auto cadenceBound = alignedSdr ? CadenceBound::ALIGNED_NEAR_DUE_BOUNDARY
+                                 : CadenceBound::MAXIMUM_OFFSET;
+  if (alignedSdr && timing.lateCadenceSide &&
+      runtime.OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR)
+    cadenceBound = CadenceBound::ALIGNED_LATE_CADENCE_SIDE;
   const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
       {presentedNs, refreshNs}, nowNs,
       m_selectedTargetVblankNs.load(std::memory_order_relaxed),
@@ -3831,6 +3834,12 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
     selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
     return false;
   }
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+      "VULKAN-FRAME-DISPATCH OWNER_SELECTION_CADENCE_BOUND iteration={} source={} "
+      "observation={} gapUs={} periodUs={} lateSide={} bound={} delayNs={}",
+      KODI::UTILS::CurrentFlightApplicationIteration(), timing.presentedSource.sequence,
+      timing.observationGeneration, timing.distanceToNearDueUs, timing.displayPeriodUs,
+      timing.lateCadenceSide, static_cast<unsigned int>(cadenceBound), *delay);
   TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::SUPERSEDE);
   m_ownerVideoSelectionDeadline = OwnerVideoSelectionDeadline{
       m_renderManager, runtime.OwnerInstanceIdentity(), runtime.Generation(),
@@ -4506,17 +4515,30 @@ CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
   // This is only a wait classification. A queue-tail append is already certified
   // by RenderManager not to change the ready head or require immediate output
   // preparation. Do not infer producer idleness from retained video ownership.
-  if (!CheckRuntimeOwnerThread() || (!callbackIdentity && !feedbackWait && !selectionWait) ||
-      !GetGfxContext().IsFullScreenVideo() ||
-      IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || !m_renderManager ||
-      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
-      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
-      m_pendingArmedCandidateOwnerWake || HasPendingOutputTransition() ||
-      HasPendingOwnerRuntimeRequests() ||
-      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
-      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
-      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
-    return refuse("runtime_scope");
+  const char* scopeBlocker = nullptr;
+  const auto blocked = [&scopeBlocker](const auto& value, const char* reason) {
+    if (static_cast<bool>(value))
+    {
+      scopeBlocker = reason;
+      return true;
+    }
+    return false;
+  };
+  if (blocked(!CheckRuntimeOwnerThread(), "owner_thread") ||
+      blocked(!callbackIdentity && !feedbackWait && !selectionWait, "wait_kind") ||
+      blocked(!GetGfxContext().IsFullScreenVideo(), "not_fullscreen_video") ||
+      blocked(IsFrameOpen(), "frame_open") || !CanUseSteadyStateGuiRuntime(&scopeBlocker) ||
+      blocked(!m_renderManager, "no_render_manager") ||
+      blocked(GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL, "diagnostic_mode") ||
+      blocked(m_pendingVideoGraphDetach, "video_graph_detach") ||
+      blocked(m_runtimeRecipeUpdatePending, "runtime_recipe_update") ||
+      blocked(m_pendingArmedCandidateOwnerWake, "armed_candidate_wake") ||
+      blocked(HasPendingOutputTransition(), "output_transition") ||
+      HasPendingOwnerRuntimeRequests(&scopeBlocker) ||
+      blocked(m_runtimeController->NeedsTerminalVideoActivationProgress(), "terminal_video_activation") ||
+      blocked(m_runtimeController->HasRetainedPredecessorAwaitingRetirement(), "retained_predecessor") ||
+      blocked(m_runtimeController->HasPendingPqVideoGuiGeometrySupersession(), "pq_geometry_supersession"))
+    return refuse(scopeBlocker ? scopeBlocker : "runtime_scope");
 
   auto* const runtime = RuntimeBundle();
   const auto surface = GetPresentationSurfaceIdentity();

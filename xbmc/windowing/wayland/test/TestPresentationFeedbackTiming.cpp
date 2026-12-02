@@ -515,3 +515,81 @@ TEST(TestPresentationFeedbackTiming, AlignedNearDueBoundPreservesCadenceEligibil
     }
   }
 }
+
+TEST(TestPresentationFeedbackTiming, StableLateCadenceSideSkipsOnlyEarlyStatePreservingSteps)
+{
+  using Bound = EarlyVideoSelectionCadenceBound;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  size_t extended = 0;
+  for (const int64_t refresh : {6'944'444LL, 8'333'333LL, 16'666'667LL})
+  {
+    const PresentedVblankSample sample{1'000'000'000, refresh};
+    const int64_t now = sample.presentedNs + 1'000'000;
+    const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+    const auto step = ComputeNextLatchTargetStepNs(sample, now, lead, margin, age);
+    ASSERT_TRUE(target && step);
+    for (const double ratio : {0.99, 0.995, 1.0, 1.005, 1.01})
+    {
+      const double periodUs = refresh * ratio / 1000.0;
+      const double holdMarginUs = periodUs * KODI::VIDEO::CADENCE_HOLD_MARGIN_PERIODS;
+      for (double gapUs = 10.0; gapUs <= 50'000.0; gapUs += 10.0)
+      {
+        const auto ordinary = ComputeEarlyVideoSelectionDelayNs(
+            sample, now, *target, lead, margin, age, gapUs, periodUs, nullptr,
+            Bound::ALIGNED_NEAR_DUE_BOUNDARY);
+        const auto late = ComputeEarlyVideoSelectionDelayNs(
+            sample, now, *target, lead, margin, age, gapUs, periodUs, nullptr,
+            Bound::ALIGNED_LATE_CADENCE_SIDE);
+        ASSERT_EQ(ordinary.has_value(), late.has_value());
+        if (!ordinary)
+          continue;
+        ASSERT_GE(*late, *ordinary);
+        if (*late == *ordinary)
+          continue;
+        ++extended;
+        for (int64_t offset = *step - now, k = 1;
+             offset < static_cast<int64_t>(*late); offset += refresh, ++k)
+        {
+          // Every possible omitted evaluation must remain EARLY and retain
+          // the established side; subsequent evaluations may independently
+          // choose any jitter within the same clock guard.
+          for (const double jitterUs : {-1000.0, -500.0, 0.0, 500.0, 1000.0})
+          {
+            const double rawError = -periodUs - gapUs + k * refresh / 1000.0 + jitterUs;
+            const auto hold = KODI::VIDEO::HoldCadencePhase(-1, rawError, periodUs, holdMarginUs);
+            ASSERT_TRUE(hold);
+            ASSERT_EQ(hold->side, -1);
+            ASSERT_LT(rawError + hold->offset, -periodUs);
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(extended, 0U);
+
+  constexpr int64_t refresh = 6'944'444;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  const int64_t now = sample.presentedNs + 1'000'000;
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target);
+  const auto delay = [&](double phaseGapUs, Bound bound) {
+    return ComputeEarlyVideoSelectionDelayNs(sample, now, *target, lead, margin, age,
+                                            2 * refresh / 1000.0 + phaseGapUs,
+                                            refresh / 1000.0, nullptr, bound);
+  };
+  const auto stableOrdinary = delay(2100.0, Bound::ALIGNED_NEAR_DUE_BOUNDARY);
+  const auto stableLate = delay(2100.0, Bound::ALIGNED_LATE_CADENCE_SIDE);
+  ASSERT_TRUE(stableOrdinary && stableLate);
+  EXPECT_EQ(*stableLate, *stableOrdinary + refresh);
+  // The uncertainty can wrap at the half-period boundary. No tighter bound.
+  EXPECT_EQ(delay(2600.0, Bound::ALIGNED_LATE_CADENCE_SIDE),
+            delay(2600.0, Bound::ALIGNED_NEAR_DUE_BOUNDARY));
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target - refresh, lead, margin, age, 16000.0, refresh / 1000.0,
+      nullptr, Bound::ALIGNED_LATE_CADENCE_SIDE));
+  EXPECT_EQ(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, 1'000'100, 16000.0, refresh / 1000.0,
+      nullptr, Bound::ALIGNED_LATE_CADENCE_SIDE), 100U);
+}
