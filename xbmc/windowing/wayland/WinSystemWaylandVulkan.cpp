@@ -4043,7 +4043,21 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait()
   // Preserve the phase/feedback guards for timed selection. A missing witness
   // does not authorize a new deadline, a draw, or an unbounded wait.
   if (OutstandingNativePresentationFeedbackCount() != 0)
+  {
+    // A settled SDR selection frontier blocked only by presentation feedback
+    // has a producer of notifications already. Reuse the bounded feedback wait
+    // instead of polling a scheduler that cannot yet commit its timing witness.
+    // Keep existing exact deadlines and other output modes on their own path.
+    if (!pq && independentSelection && !deadlines.videoSelection &&
+        !deadlines.presentationRelease)
+    {
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_SELECTION_FEEDBACK_WAIT iteration={}",
+          KODI::UTILS::CurrentFlightApplicationIteration());
+      return {deadlines, false, OwnerVideoRetry::FEEDBACK};
+    }
     return selectionUnavailable("presentation_feedback_pending");
+  }
   if (pq && !independentSelection)
     return selectionUnavailable("pq_selection_not_independent");
   if (deadlines.videoSelection)

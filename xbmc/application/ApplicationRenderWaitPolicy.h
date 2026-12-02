@@ -308,6 +308,7 @@ inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerVideoRetry(
   pass.idlePresentPass = true;
   pass.idleAwaitingVideoSelection = observation.retry == OwnerVideoRetry::SELECTION;
   pass.idleAwaitingRelease = observation.retry == OwnerVideoRetry::RELEASE;
+  pass.idleAwaitingFeedback = observation.retry == OwnerVideoRetry::FEEDBACK;
   return pass;
 }
 
