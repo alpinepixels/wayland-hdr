@@ -794,9 +794,17 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerProgressiveSdrChainsExactAcceptedCom
   state.autoComplete = false;
   auto stale = ticket;
   ++stale.identity.value;
-  EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(stale, source, true));
+  EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(stale, source, true, true));
   const auto before = state.submissions.size();
-  ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(ticket, source, true));
+  EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket, std::nullopt, true, true));
+  EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket, source, false, true));
+  EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket, VideoPictureIdentity{15, 203, 15},
+                                                     true, true));
+  EXPECT_EQ(state.submissions.size(), before);
+  ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(ticket, source, true, true));
+  const auto accepted = state.submissions.size();
+  EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket, source, true, true));
+  EXPECT_EQ(state.submissions.size(), accepted);
   const auto producer = bundle.CompositionGraph()->Executor().PendingCompletionToken();
   ASSERT_TRUE(producer);
   auto& executor = bundle.OutputGraph()->Executor();
@@ -1251,7 +1259,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(*copy));
   // Early callback settlement must preserve the exact accepted dependency.
   EXPECT_TRUE(bundle.CanDeferSubmittedSdrCopyCompletion(marker));
+  EXPECT_EQ(bundle.ObserveSubmittedSdrCopyForDeferredSettlement(), copy);
+  EXPECT_FALSE(bundle.ObserveCompletedSubmittedSdrCopyForDeferredSettlement());
   CompleteTimeline(state);
+  EXPECT_EQ(bundle.ObserveCompletedSubmittedSdrCopyForDeferredSettlement(), copy);
+  EXPECT_EQ(bundle.ObserveSubmittedNativePresentationCopyCompletion(), copy);
   const auto settlement = bundle.ObserveSubmittedSdrCopyForExecutionCompletion(marker);
   ASSERT_EQ(settlement, copy);
   EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(marker));
@@ -1261,6 +1273,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
   EXPECT_FALSE(bundle.ObserveSubmittedNativePresentationCopyCompletion());
   EXPECT_FALSE(bundle.CanDeferSubmittedSdrCopyCompletion(marker));
+  EXPECT_FALSE(bundle.ObserveSubmittedSdrCopyForDeferredSettlement());
+  EXPECT_FALSE(bundle.ObserveCompletedSubmittedSdrCopyForDeferredSettlement());
   EXPECT_FALSE(bundle.ObserveSubmittedSdrCopyForExecutionCompletion(marker));
   ASSERT_TRUE(bundle.WaylandTarget()->HasOutstandingPresentationOwnership());
 
@@ -1272,6 +1286,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
   EXPECT_FALSE(bundle.HasCurrentOwnerVideoComposition());
   EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(staleAdmission));
+  // The selected-source continuation cannot consume GUI-only refresh demand.
+  EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket, source, true, true));
+  EXPECT_EQ(bundle.CompositionGraph()->Executor().SubmissionCount(), firstCompositionCount);
   ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(ticket));
   EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket));
   const auto refreshComposition = bundle.ObservePendingSdrFrameCompletion();
@@ -4680,4 +4697,27 @@ TEST_F(VulkanOwnerPresentationCopyTest, NoImageDoesNotGrantAnotherAcquire)
     EXPECT_EQ(state.copyImageCalls, 0U);
     EXPECT_EQ(state.submissions.size(), submissions);
   }
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, SelectionWaitRetainsOnlyQualifiedCompletedProducerInput)
+{
+  using Facts = VulkanRuntimeVideoGraph::ProducerStateFacts;
+  Facts facts;
+  EXPECT_TRUE(facts.HasOnlySelectionInputs(false));
+  facts.preparedCandidateTicket.emplace();
+  EXPECT_FALSE(facts.HasOnlySelectionInputs(false));
+  EXPECT_TRUE(facts.HasOnlySelectionInputs(true));
+  // An exact candidate is not permission to ignore independent producer work.
+  for (const auto member : {&Facts::producerTransactionActive, &Facts::pendingSubmission,
+                            &Facts::pendingBobOperation, &Facts::preparedRead,
+                            &Facts::outstandingReadOwnership, &Facts::outstandingPreparationResource})
+  {
+    facts.*member = true;
+    EXPECT_FALSE(facts.HasOnlySelectionInputs(true));
+    facts.*member = false;
+  }
+  facts.pendingWorkTicket.emplace();
+  EXPECT_FALSE(facts.HasOnlySelectionInputs(true));
+  facts.preparedCandidateTicket.reset();
+  EXPECT_FALSE(facts.HasOnlySelectionInputs(false));
 }

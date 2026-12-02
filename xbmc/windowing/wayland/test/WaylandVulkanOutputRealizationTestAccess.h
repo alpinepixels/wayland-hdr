@@ -92,6 +92,30 @@ public:
     return system.ConsumeRenderFrameCallbackPermission(ready, generation);
   }
 
+  static void SeedOwnerFeedbackForTesting(CWinSystemWayland& system,
+                                          uint64_t identity,
+                                          PresentationSurfaceIdentity surface,
+                                          bool terminal = false)
+  {
+    std::unique_lock lock(system.m_surfaceSubmissionsMutex);
+    auto& submission = system.m_surfaceSubmissions.emplace_back(
+        identity, timespec{}, wayland::presentation_feedback_t{}, surface);
+    submission.nativePresentationFeedbackTerminal = terminal;
+  }
+
+  static bool AssociateOwnerFeedbackForTesting(CWinSystemWayland& system,
+                                               uint64_t identity,
+                                               uint64_t authority)
+  {
+    return system.AssociateNativePresentationFeedback(identity, authority, 0);
+  }
+
+  static bool HasOnlyOutstandingOrdinaryFeedbackForTesting(
+      CWinSystemWayland& system, uint64_t identity, PresentationSurfaceIdentity surface)
+  {
+    return system.HasOnlyOutstandingOrdinaryPresentationFeedback(identity, surface);
+  }
+
   static void SeedOwnerFrameCallbackForTesting(CWinSystemWayland& system,
                                                wayland::callback_t callback)
   {

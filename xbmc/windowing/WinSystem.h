@@ -111,6 +111,14 @@ struct OwnerPresentationDeadlines
   std::optional<Clock::time_point> presentationRelease;
 };
 
+//! Wait policy only: neither deferral acknowledges the underlying work.
+struct OwnerPresentationWaitDeferrals
+{
+  bool queueTail{};
+  uint64_t frameCallbackIdentity{};
+  uint64_t feedbackIdentity{};
+};
+
 //! Concrete obligations that still require the compatibility collector. A failed
 //! wait projection is not itself a render obligation.
 enum class OwnerCompatibilityWork
@@ -344,6 +352,22 @@ public:
     return false;
   }
 
+  //! Qualify routine tail and a prospective exact callback continuation at an existing
+  //! bounded wait. This does not certify GPU completion or defer callback execution.
+  [[nodiscard]] virtual OwnerPresentationWaitDeferrals ObserveOwnerPresentationWaitDeferrals(
+      uint64_t /*callbackIdentity*/, bool /*feedbackWait*/)
+  {
+    return {};
+  }
+
+  //! Revalidate the same prospective continuation after its exact callback has
+  //! notified the owner. Only positive GPU completion permits sharing feedback.
+  [[nodiscard]] virtual bool CanContinueOwnerPresentationWaitAfterCallback(
+      const OwnerPresentationWaitDeferrals& /*deferrals*/)
+  {
+    return false;
+  }
+
   //! Fresh owner observation of independently serviced video work. A deadline or
   //! exact producer-idle certificate may replace ordinary compatibility rendering.
   //! This is not a rendering, resource-use or presentation permit.
@@ -403,7 +427,8 @@ public:
   virtual bool ProgressOwnerSelectedVideoPublication() noexcept { return false; }
 
   //! Admit only fresh current native video composition, without WSI or legacy rendering.
-  virtual bool ProgressOwnerVideoComposition() noexcept { return false; }
+  //! The selected continuation is restricted to an unconsumed exact latched SDR source.
+  virtual bool ProgressOwnerVideoComposition(bool = false) noexcept { return false; }
 
   //! Evaluate a due, still-current media selection using its existing scheduler.
   //! No flip, rendering, retirement or native presentation permission is granted.

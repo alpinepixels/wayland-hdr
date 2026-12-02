@@ -200,6 +200,11 @@ public:
       before = m_generation;
       ++m_generation;
       after = m_generation;
+      if (reason == ApplicationWakeReason::FRAME_CALLBACK)
+      {
+        m_previousFrameCallbackGeneration = m_reasonGenerations[ReasonIndex(reason)];
+        m_frameCallbackNotificationIdentity = relatedIdentity;
+      }
       m_reasonGenerations[ReasonIndex(reason)] = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
@@ -318,23 +323,57 @@ public:
   WaitResult WaitForNativeMediaUntil(Generation observed,
                                      std::chrono::steady_clock::time_point deadline,
                                      bool deferQueueTail,
-                                     NativeMediaWaitHints reconciled)
+                                     NativeMediaWaitHints reconciled,
+                                     uint64_t deferredFrameCallbackIdentity = 0)
   {
-    constexpr auto retirement = ReasonBit(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT);
-    constexpr auto replenishment = ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
     std::unique_lock lock(m_mutex);
     const bool notified = m_changed.wait_until(lock, deadline, [&] {
-      return m_closed || LatestGenerationLocked(~(retirement | replenishment)) > observed ||
-             m_reasonGenerations[ReasonIndex(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT)] >
-                 std::max(observed, reconciled.retirement) ||
-             (!deferQueueTail &&
-              m_reasonGenerations[ReasonIndex(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT)] >
-                  std::max(observed, reconciled.replenishment));
+      return HasNativeMediaWorkLocked(observed, deferQueueTail, reconciled,
+                                      deferredFrameCallbackIdentity);
     });
     return {notified, m_closed, m_generation};
   }
 
+  //! A first wait must return normally for the callback. Only an exact sole
+  //! actionable callback may justify an owner-local completion probe. This
+  //! does not suppress or acknowledge any notification, and the second wait
+  //! must reuse the original generation and deadline to catch racing work.
+  [[nodiscard]] bool CanContinueNativeMediaWaitAfterCallback(
+      Generation observed, bool deferQueueTail, NativeMediaWaitHints reconciled,
+      uint64_t callbackIdentity) const
+  {
+    std::lock_guard lock(m_mutex);
+    return IsSingleNewFrameCallbackLocked(observed, callbackIdentity) &&
+           !HasNativeMediaWorkLocked(observed, deferQueueTail, reconciled, callbackIdentity);
+  }
+
 private:
+  bool IsSingleNewFrameCallbackLocked(Generation observed, uint64_t identity) const noexcept
+  {
+    return identity != 0 && m_frameCallbackNotificationIdentity == identity &&
+           m_reasonGenerations[ReasonIndex(ApplicationWakeReason::FRAME_CALLBACK)] > observed &&
+           m_previousFrameCallbackGeneration <= observed;
+  }
+
+  bool HasNativeMediaWorkLocked(Generation observed, bool deferQueueTail,
+                                NativeMediaWaitHints reconciled,
+                                uint64_t deferredFrameCallbackIdentity) const noexcept
+  {
+    constexpr auto retirement = ReasonBit(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT);
+    constexpr auto replenishment = ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+    constexpr auto callback = ReasonBit(ApplicationWakeReason::FRAME_CALLBACK);
+    // A foreign or second callback and all independent work remain actionable.
+    const bool deferCallback = IsSingleNewFrameCallbackLocked(observed,
+                                                              deferredFrameCallbackIdentity);
+    const auto excluded = retirement | replenishment | (deferCallback ? callback : 0);
+    return m_closed || LatestGenerationLocked(~excluded) > observed ||
+           m_reasonGenerations[ReasonIndex(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT)] >
+               std::max(observed, reconciled.retirement) ||
+           (!deferQueueTail &&
+            m_reasonGenerations[ReasonIndex(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT)] >
+                std::max(observed, reconciled.replenishment));
+  }
+
   template<typename Dispatch>
   void TraceDispatch(Generation before, Generation through, ReasonMask reasons, Dispatch& dispatch) const
   {
@@ -394,5 +433,7 @@ private:
   Generation m_generation{0};
   // Latest global sequence per reason, not a consumed event or another owner.
   std::array<Generation, REASON_COUNT> m_reasonGenerations{};
+  Generation m_previousFrameCallbackGeneration{};
+  uint64_t m_frameCallbackNotificationIdentity{};
   bool m_closed{false};
 };

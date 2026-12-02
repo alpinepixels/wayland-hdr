@@ -90,8 +90,18 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                 # Appended fields are zero in older recorder captures.
                 row["native_media_hints"] = ({"retirement": f[8], "replenishment": f[9]}
                                              if f[7] else None)
+                row["deferred_callback_identity"] = f[10]
+                row["callback_feedback_identity"] = f[11]
             elif op == 4:
                 row.update(after=f[7], end_ns=f[8], notified=bool(f[9]), closed=bool(f[10]))
+                # A nonzero appended result distinguishes prospective admission
+                # from actual callback deferral. Older captures retain their
+                # original admission-time completion semantics.
+                if f[11]:
+                    row["callback_continuation"] = f[11]
+                    row["prospective_callback_identity"] = row.get("deferred_callback_identity", 0)
+                    if f[11] != 3:
+                        row["deferred_callback_identity"] = 0
         elif r == 96 and op == 4:
             key = tuple(f[1:6])
             row = {"iteration": i, "ns": t, "before": f[6], "after": f[7],
@@ -288,12 +298,22 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
         # Keep the full generation range for coverage; exclude only reasons that
         # the actual wait predicate could not use to return. Do not infer settlement.
         hints = row.get("native_media_hints") or {}
+        callback_candidates = [g for g in row["candidate_generations"]
+                               if issues[row["signal"], g]["reason"] == 5]
+        deferred_callback = (callback_candidates[0]
+            if row.get("deferred_callback_identity") and len(callback_candidates) == 1
+            and len(row["candidate_generations"]) == row["after"] - row["before"]
+            and issues[row["signal"], callback_candidates[0]]["subject"] ==
+                row["deferred_callback_identity"] else None)
+        row["deferred_callback_generation"] = deferred_callback
         def eligible(g):
             reason = issues[row["signal"], g]["reason"]
             if reason == 11:
                 return not row["deferred_queue_tail"] and g > hints.get("replenishment", 0)
             if reason == 16:
                 return g > hints.get("retirement", 0)
+            if reason == 5:
+                return g != deferred_callback
             return True
         row["wake_eligible_generations"] = [g for g in row["candidate_generations"] if eligible(g)]
         row["wake_eligible_reasons"] = sorted({issues[row["signal"], g]["reason"]
@@ -485,7 +505,7 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
         "limitations":["An acknowledged generation may serve multiple consumers. Callback return alone does not establish settlement.",
                        "Owner CPU is charged once. Ticket-local CPU spans cover measured operations only.",
                        "Elapsed minus CPU includes blocking and OS scheduling. Neither alone proves a redundant activation.",
-                       "Wait generation ranges contain candidate notifications, not proven causal wakes; deferred queue tail can be excluded by policy.",
+                       "Wait generation ranges contain candidate notifications, not proven causal wakes; qualified queue-tail and exact callback wake deferrals can be excluded by policy.",
                        "Slot residence is measured only between matching recorded state transitions. Subtitle and GUI iteration overlap is not causal proof.",
                        "Subtitle stamp is semantic provenance, not proof of visible glyphs. Composition admission is not completion; native receipts carry the actual GUI identity. Publication-to-present age includes retained reuse and is not cue lateness."]}
 

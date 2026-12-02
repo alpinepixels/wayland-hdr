@@ -958,6 +958,80 @@ TEST(TestWaylandFrameCallback, NativeFeedbackInboxWakesBeforeAndAfterWaitSnapsho
   }
 }
 
+TEST(TestWaylandFrameCallback, FeedbackDeferralRequiresExactLiveOrdinaryProtocolRequest)
+{
+  using Access = TEST::WaylandVulkanOutputRealizationTestAccess;
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface{17};
+  CCompletingWaylandWindowSystem system;
+  const auto qualifies = [&](uint64_t identity, KODI::WINDOWING::PresentationSurfaceIdentity s) {
+    return Access::HasOnlyOutstandingOrdinaryFeedbackForTesting(system, identity, s);
+  };
+  EXPECT_FALSE(qualifies(90, surface));
+  Access::SeedOwnerFeedbackForTesting(system, 89, surface, true);
+  Access::SeedOwnerFeedbackForTesting(system, 90, surface);
+  EXPECT_FALSE(qualifies(90, surface)); // Reservation alone is not a bound issue.
+  ASSERT_TRUE(Access::AssociateOwnerFeedbackForTesting(system, 90, 0));
+  EXPECT_TRUE(qualifies(90, surface));
+  EXPECT_FALSE(qualifies(89, surface));
+  EXPECT_FALSE(qualifies(90, {18}));
+  Access::SeedOwnerFeedbackForTesting(system, 91, surface);
+  ASSERT_TRUE(Access::AssociateOwnerFeedbackForTesting(system, 91, 9));
+  EXPECT_FALSE(qualifies(90, surface)); // Competing outstanding feedback.
+  EXPECT_FALSE(qualifies(91, surface));
+  CCompletingWaylandWindowSystem candidate;
+  Access::SeedOwnerFeedbackForTesting(candidate, 90, surface);
+  ASSERT_TRUE(Access::AssociateOwnerFeedbackForTesting(candidate, 90, 9));
+  EXPECT_FALSE(Access::HasOnlyOutstandingOrdinaryFeedbackForTesting(candidate, 90, surface));
+}
+
+TEST(TestWaylandFrameCallback, CallbackDeferralRetainsActualPacingEventAndFeedbackInbox)
+{
+  using Access = TEST::WaylandVulkanOutputRealizationTestAccess;
+  using Reason = ApplicationWakeReason;
+  struct AppPortScope
+  {
+    std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+    std::shared_ptr<CAppInboundProtocol> port{
+        std::make_shared<CAppInboundProtocol>(g_application)};
+    AppPortScope() { CServiceBroker::RegisterAppPort(port); }
+    ~AppPortScope()
+    {
+      CServiceBroker::RegisterAppPort(previous);
+      port->Close();
+    }
+  } app;
+  for (const auto outcome : {CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED,
+                             CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED})
+  {
+    int sockets[2]{};
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+    wayland::display_t display{sockets[0]};
+    CWinSystemWaylandVulkan system;
+    auto& work = app.port->WorkAvailable();
+    const auto pass = work.Snapshot();
+    Access::SeedOwnerFrameCallbackForTesting(system, display.sync());
+    Access::PublishOwnerFrameCallbackCompletionForTesting(system, true);
+    work.Notify(Reason::FRAME_CALLBACK, 47);
+    EXPECT_FALSE(work.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(),
+                                              true, {}, 47).notified);
+    EXPECT_EQ(system.PendingFrameCallbackDiagnosticIdentity(), 47U);
+    CWinSystemWayland::NativePresentationFeedback feedback{};
+    feedback.feedbackId = 90;
+    feedback.result = outcome;
+    Access::DeliverNativePresentationFeedback(system, feedback);
+    EXPECT_TRUE(work.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(),
+                                             true, {}, 47).notified);
+    EXPECT_EQ(Access::PendingNativePresentationFeedbackCount(system), 1U);
+    EXPECT_TRUE(Access::ReconcileCompletedOwnerFrameCallbackForTesting(system));
+    EXPECT_EQ(system.PendingFrameCallbackDiagnosticIdentity(), 0U);
+    EXPECT_EQ(Access::PendingNativePresentationFeedbackCount(system), 1U);
+    bool ready{};
+    uint64_t generation{};
+    EXPECT_FALSE(Access::ConsumeFrameCallbackRenderPermission(system, ready, generation));
+    close(sockets[1]);
+  }
+}
+
 TEST(TestWaylandFrameCallback, CompletedOwnerPacingHintDoesNotGrantRenderPermission)
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;

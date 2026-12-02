@@ -239,6 +239,22 @@ inline OwnerNativeWork SelectCurrentOwnerPresentationWork(
              : OwnerNativeWork::NONE;
 }
 
+//! Publication from a successful due selection is a local continuation hint,
+//! not another presentation permit. Only the quiet, qualified application scope
+//! calls this policy; the backend must still admit the exact new composition.
+inline bool CanContinueOwnerSelectedComposition(
+    bool selectedPublication,
+    bool guiConsidered,
+    bool unchangedWork,
+    const OwnerPresentationDeadlines& deadlines,
+    std::optional<std::chrono::steady_clock::time_point> applicationMaintenance,
+    std::chrono::steady_clock::time_point now) noexcept
+{
+  return selectedPublication && guiConsidered && unchangedWork &&
+         !deadlines.presentationRelease && !deadlines.videoSelection &&
+         !OwnerMaintenanceDue(applicationMaintenance, now);
+}
+
 //! Bound the native wait by the actionable presentation frontier. While an
 //! exact release is held, selection (including an earlier future selection
 //! deadline) cannot dispatch. Keep that witness for reobservation after release.
@@ -548,6 +564,30 @@ inline bool HasCurrentQuietGuiWaitObservation(
          (!deferredDeadline || *deferredDeadline > now) &&
          (!observation->earliestDeadline || *observation->earliestDeadline > now) &&
          (!observation->animationDeadline || *observation->animationDeadline > now);
+}
+
+//! Only defer the already classified queue-tail reason during an existing bounded
+//! presentation wait. No deadline is created or extended by this decision.
+inline bool CanDeferQueueTailAtPresentationWait(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point until,
+    bool exactExecution,
+    bool quietGui,
+    bool backendQualified) noexcept
+{
+  return quietGui && backendQualified && !exactExecution && !pass.ownerReobserve &&
+         !pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
+         !pass.idleAwaitingVideoAdmission && !pass.idleAwaitingVideoSelection &&
+         !pass.idleAwaitingRelease && !pass.ownerProducerIdle && !pass.settledGui &&
+         !pass.ownerDeadline && (pass.frameCallbackPending || pass.idleAwaitingFeedback) &&
+         (!pass.frameCallbackPending || pass.pendingFrameCallbackIdentity != 0) &&
+         !OwnerMaintenanceDue(current.videoSelection, now) &&
+         !OwnerMaintenanceDue(current.presentationRelease, now) &&
+         until > now && until <= now + std::chrono::milliseconds(15) &&
+         (!current.videoSelection || until <= *current.videoSelection) &&
+         (!current.presentationRelease || until <= *current.presentationRelease);
 }
 
 //! Scheduling bound only; does not grant rendering or presentation authority.

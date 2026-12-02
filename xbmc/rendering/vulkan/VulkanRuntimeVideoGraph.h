@@ -182,6 +182,15 @@ public:
     bool pendingBobOperation{};
     bool preparedRead{};
     bool outstandingReadOwnership{};
+
+    //! Selection timing may retain an exact completed queued candidate. It may
+    //! not defer active execution, unresolved reads or resource preparation.
+    [[nodiscard]] bool HasOnlySelectionInputs(bool qualifiedPreparedCandidate) const noexcept
+    {
+      return !pendingWorkTicket && (!preparedCandidateTicket || qualifiedPreparedCandidate) &&
+             !producerTransactionActive && !pendingSubmission && !pendingBobOperation &&
+             !preparedRead && !outstandingReadOwnership && !outstandingPreparationResource;
+    }
   };
 
   struct ProducerStateObservation

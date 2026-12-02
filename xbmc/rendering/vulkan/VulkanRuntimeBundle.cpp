@@ -958,6 +958,25 @@ bool VulkanRuntimeBundle::CanDeferSubmittedSdrCopyCompletion(
   return ObserveSubmittedSdrCopyForExecutionCompletion(completion).has_value();
 }
 
+std::optional<VulkanCompletionToken>
+VulkanRuntimeBundle::ObserveSubmittedSdrCopyForDeferredSettlement() const noexcept
+{
+  const auto dependency = ObservePendingExecutionCompletion();
+  if (!dependency || !CanDeferSubmittedSdrCopyCompletion(dependency->Token()))
+    return std::nullopt;
+  return ObserveSubmittedSdrCopyForExecutionCompletion(dependency->Token());
+}
+
+std::optional<VulkanCompletionToken>
+VulkanRuntimeBundle::ObserveCompletedSubmittedSdrCopyForDeferredSettlement() const noexcept
+{
+  const auto copy = ObserveSubmittedSdrCopyForDeferredSettlement();
+  const auto* const foundation = Foundation();
+  const auto* const authority = foundation ? foundation->CompletionIfPresent() : nullptr;
+  return copy && authority && authority->Poll(*copy) == VulkanCompletionPollStatus::COMPLETE
+             ? copy : std::nullopt;
+}
+
 std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveOwnerPendingSdrOutput(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
 {
@@ -2752,7 +2771,8 @@ bool VulkanRuntimeBundle::HasCurrentOwnerVideoComposition() const noexcept
 bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
     std::optional<::VideoPictureIdentity> requiredSource,
-    bool selectedProgressiveSdrDependencyQualified) noexcept
+    bool selectedProgressiveSdrDependencyQualified,
+    bool selectedContinuationOnly) noexcept
 {
   // This is fresh ordinary composition admission, never completion or native issue.
   // Candidate, detach, diagnostic and exceptional work retain their existing owners.
@@ -2786,6 +2806,15 @@ bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
 
   auto input = MakeRuntimeFrameInput();
   input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  // An exact selected-source continuation cannot fall through to current-source GUI
+  // refresh or exceptional input admission. The ordinary owner entry is unchanged.
+  if (selectedContinuationOnly &&
+      (!requiredSource || !selectedProgressiveSdrDependencyQualified || pq || !input.videoFrame ||
+       input.videoFrame->fieldOperation || input.videoFrame->candidateAuthorization ||
+       input.videoFrame->candidateInputRetentionLease ||
+       input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+       !m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input)))
+    return false;
   // Capacity or a wake is not composition demand. The coordinator already owns the
   // source and GUI-content witnesses; do not acquire leases for an unchanged tuple.
   if (m_frameCoordinator->HasUnconsumedAcceptedVideoInput(input))

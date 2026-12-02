@@ -113,6 +113,42 @@ class NativeCausalityTest(unittest.TestCase):
         self.assertEqual(w["wake_eligible_reasons"], [12,16])
         self.assertTrue(w["generation_range_complete"])
 
+    def test_exact_callback_wait_deferral_preserves_feedback_and_generation_coverage(self):
+        r = report(event(10,97,1,[1,2,0,10,30,1,0,1,0,0,47,90]),
+                   event(11,40,12,[0,1,47,11,2],5),
+                   event(12,40,12,[1,2,7,12,2],11),
+                   event(13,40,12,[2,3,90,13,2],9),
+                   event(14,97,4,[1,2,0,10,30,1,0,3,14,1,0]))
+        w = r["absolute_waits"][0]
+        self.assertEqual(w["candidate_generations"], [1,2,3])
+        self.assertEqual(w["wake_eligible_reasons"], [9])
+        self.assertEqual(w["deferred_callback_generation"], 1)
+        self.assertEqual(w["callback_feedback_identity"], 90)
+        self.assertTrue(w["generation_range_complete"])
+
+    def test_prospective_callback_admission_requires_actual_completion_probe_result(self):
+        arm = event(10,97,1,[1,2,0,10,30,1,0,1,0,0,47,90])
+        callback = event(11,40,12,[0,1,47,11,2],5)
+        feedback = event(13,40,12,[1,2,90,13,2],9)
+        for outcome in (1, 2, 3):
+            r = report(arm, callback, feedback,
+                       event(14,97,4,[1,2,0,10,30,1,0,2,14,1,0,outcome]))
+            w = r["absolute_waits"][0]
+            self.assertEqual(w["prospective_callback_identity"], 47)
+            self.assertEqual(w["callback_continuation"], outcome)
+            self.assertEqual(w["wake_eligible_reasons"], [9] if outcome == 3 else [5,9])
+            self.assertEqual(w["deferred_callback_generation"], 1 if outcome == 3 else None)
+
+    def test_exact_callback_wait_does_not_exclude_foreign_repeated_or_incomplete_evidence(self):
+        arm = event(10,97,1,[1,2,0,10,30,0,0,1,0,0,47,90])
+        for notifications, after in (([event(11,40,12,[0,1,48,11,2],5)],1),
+                ([event(11,40,12,[0,1,48,11,2],5),event(12,40,12,[1,2,47,12,2],5)],2),
+                ([event(12,40,12,[1,2,47,12,2],5)],2)):
+            r = report(arm, *notifications, event(14,97,4,[1,2,0,10,30,0,0,after,14,1,0]))
+            w = r["absolute_waits"][0]
+            self.assertIsNone(w["deferred_callback_generation"])
+            self.assertEqual(w["wake_eligible_reasons"], [5])
+
     def test_native_wait_policy_preserves_legacy_unknown_and_outer_bounds(self):
         r = report(event(10,84,12,[1,0,30],0),
                    event(11,84,12,[2,0,31],0x8000 | 11),

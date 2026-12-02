@@ -5002,6 +5002,27 @@ uint64_t CWinSystemWayland::OutstandingNativePresentationFeedbackCount() const n
       }));
 }
 
+bool CWinSystemWayland::HasOnlyOutstandingOrdinaryPresentationFeedback(
+    uint64_t feedbackId, PresentationSurfaceIdentity surface) const noexcept
+{
+  if (feedbackId == 0 || !surface.IsValid())
+    return false;
+  std::unique_lock lock(m_surfaceSubmissionsMutex);
+  bool found = false;
+  for (const auto& submission : m_surfaceSubmissions)
+  {
+    if (submission.nativePresentationFeedbackTerminal)
+      continue;
+    if (found || submission.feedbackId != feedbackId ||
+        submission.surfaceIdentityAtSubmission != surface ||
+        !submission.nativePresentationAuthorityBound ||
+        submission.nativePresentationAuthorityIdentity != 0 || submission.sdrPresentationBinding)
+      return false;
+    found = true;
+  }
+  return found;
+}
+
 bool CWinSystemWayland::AssociateNativePresentationFeedback(uint64_t feedbackId,
                                                             uint64_t authorityIdentity)
 {
