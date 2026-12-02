@@ -1371,7 +1371,12 @@ void CWinSystemWayland::CompleteWaylandWindowDestruction()
   m_gamescopeVirtualOutputAssociation.Revoke();
   m_gamescopeSurfaceExplicitLeave.store(true, std::memory_order_release);
   m_windowDecorator.reset();
-  m_seats.clear();
+  {
+    std::unique_lock lock(m_seatsMutex);
+    m_seats.clear();
+  }
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   m_lastSetOutput.proxy_release();
   m_surfaceOutputs.clear();
   m_displayOutputSnapshot.reset();
@@ -4159,6 +4164,9 @@ void CWinSystemWayland::OnSeatAdded(std::uint32_t name, wayland::proxy_t&& proxy
   auto& seatInst = newSeatEmplace.first->second;
   m_seatInputProcessing->AddSeat(seatInst.get());
   m_windowDecorator->AddSeat(seatInst.get());
+  lock.unlock();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 std::unique_ptr<CSeat> CWinSystemWayland::CreateSeat(std::uint32_t name, wayland::seat_t& seat)
@@ -4176,6 +4184,9 @@ void CWinSystemWayland::OnSeatRemoved(std::uint32_t name)
     m_seatInputProcessing->RemoveSeat(seatI->second.get());
     m_windowDecorator->RemoveSeat(seatI->second.get());
     m_seats.erase(name);
+    lock.unlock();
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
 }
 

@@ -38,6 +38,7 @@ class CApplicationPowerHandling : public IApplicationComponent
 
 public:
   bool IsInScreenSaver() const { return m_screensaverActive; }
+  bool IsDimScreenSaverActive() const;
   bool IsScreenSaverInhibited() const;
   void ResetScreenSaver();
   void SetScreenSaverLockFailed() { m_iScreenSaveLock = -1; }
@@ -68,6 +69,8 @@ public:
 
 protected:
   void ActivateScreenSaver(bool forceType = false);
+  void SetScreenSaverActive(bool active);
+  void SetScreenSaverId(std::string id);
   void CheckOSScreenSaverInhibitionSetting();
   // Checks whether the screensaver and / or DPMS should become active.
   void CheckScreenSaverAndDPMS();

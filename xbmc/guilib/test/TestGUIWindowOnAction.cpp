@@ -11,6 +11,9 @@
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationRenderWaitPolicy.h"
+#include "application/ApplicationPlayer.h"
+#include "application/ApplicationPowerHandling.h"
+#include "commons/ilog.h"
 #include "dialogs/GUIDialogPlayerProcessInfo.h"
 #include "dialogs/GUIDialogBusyNoCancel.h"
 #include "FileItem.h"
@@ -23,6 +26,9 @@
 #include "guilib/GUIFont.h"
 #include "guilib/GUIMultiImage.h"
 #include "guilib/GUIProcessingObservation.h"
+#include "guilib/guiinfo/GUIInfoProvider.h"
+#include "guilib/guiinfo/GUIInfo.h"
+#include "guilib/guiinfo/GUIInfoLabels.h"
 #include "guilib/GUITexture.h"
 #include "guilib/Texture.h"
 #include "guilib/IDirtyRegionSolver.h"
@@ -38,6 +44,8 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/dialogs/GUIDialogSettingsBase.h"
 #include "cores/DataCacheCore.h"
+#include "cores/VideoPlayer/VideoPlayer.h"
+#include "input/mouse/MouseStat.h"
 #include "settings/SettingsComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "threads/Thread.h"
@@ -3086,4 +3094,222 @@ TEST(TestGUIProcessingObservation, ExplicitWindowPropertyComparisonTracksProduce
   manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
   EXPECT_GT(work.SnapshotGuiWork(), afterClear);
   check(false, false);
+}
+
+TEST(TestGUIProcessingObservation, PlayerStateNotificationsTrackActualTransitions)
+{
+  CScopedImageWakePort port;
+  CDataCacheCore cache;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  cache.SetSpeed(1.0f, 1.0f);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetSpeed(1.0f, 2.0f);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetSpeed(1.1f, 2.0f);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetStateSeeking(true);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetStateSeeking(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetStateSeeking(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.Reset();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.Reset();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  CApplicationPlayer emptyPlayer;
+  bool qualified = false;
+  EXPECT_FALSE(emptyPlayer.IsPausedPlayback(&qualified));
+  EXPECT_TRUE(qualified);
+  qualified = false;
+  EXPECT_FALSE(emptyPlayer.IsCaching(&qualified));
+  EXPECT_TRUE(qualified);
+  qualified = false;
+  EXPECT_EQ(emptyPlayer.GetCacheLevel(&qualified), 0);
+  EXPECT_TRUE(qualified);
+}
+
+TEST(TestGUIProcessingObservation, CachePublicationUsesVisibleIntegerAndBufferingState)
+{
+  SPlayerState oldState;
+  oldState.cache_level = 0.421;
+  SPlayerState candidate = oldState;
+  candidate.cache_level = 0.429;
+  EXPECT_EQ(oldState.CacheLevelForGui(), 42);
+  EXPECT_FALSE(oldState.GuiCacheStateDiffers(candidate));
+  candidate.cache_level = 0.431;
+  EXPECT_TRUE(oldState.GuiCacheStateDiffers(candidate));
+  candidate = oldState;
+  candidate.caching = true;
+  EXPECT_TRUE(oldState.GuiCacheStateDiffers(candidate));
+  candidate.isInMenu = true;
+  EXPECT_FALSE(oldState.GuiCacheStateDiffers(candidate));
+  candidate.Clear();
+  EXPECT_TRUE(oldState.GuiCacheStateDiffers(candidate));
+}
+
+TEST(TestGUIProcessingObservation, NumericSeekPublishesValueAndExactExpiry)
+{
+  class NumericSeekHandler : public CSeekHandler
+  {
+  public:
+    using CSeekHandler::ChangeTimeCode;
+  };
+  CScopedImageWakePort port;
+  NumericSeekHandler seek;
+  std::optional<std::chrono::steady_clock::time_point> deadline;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  EXPECT_FALSE(seek.GetGuiTimeCodeSeconds(deadline));
+  EXPECT_FALSE(deadline);
+  const auto before = std::chrono::steady_clock::now();
+  seek.ChangeTimeCode(ACTION_JUMP_SMS2);
+  const auto after = std::chrono::steady_clock::now();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  ASSERT_EQ(seek.GetGuiTimeCodeSeconds(deadline), 2);
+  ASSERT_TRUE(deadline);
+  EXPECT_GE(*deadline, before + std::chrono::milliseconds(2500));
+  EXPECT_LE(*deadline, after + std::chrono::milliseconds(2500));
+  generation = work.SnapshotGuiWork();
+  const auto firstDeadline = *deadline;
+  seek.ChangeTimeCode(ACTION_JUMP_SMS2);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  ASSERT_EQ(seek.GetGuiTimeCodeSeconds(deadline), 22);
+  ASSERT_TRUE(deadline);
+  EXPECT_GE(*deadline, firstDeadline);
+  generation = work.SnapshotGuiWork();
+  seek.ResetAndClearSeekStepValue();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(seek.GetGuiTimeCodeSeconds(deadline));
+  EXPECT_FALSE(deadline);
+  generation = work.SnapshotGuiWork();
+  seek.ResetAndClearSeekStepValue();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, AbsentPvrInputAndEmptyPlayerExpressionsAreQualified)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CGUIInfoManager info;
+  auto expression = info.Register("String.IsEmpty(PVR.ChannelNumberInput)+"
+                                  "String.IsEmpty(Player.SeekNumeric)+"
+                                  "!Player.Caching+!Player.Paused+"
+                                  "!Player.Forwarding+!Player.Rewinding+"
+                                  "!Integer.IsGreater(Player.CacheLevel,0)", WINDOW_ID);
+  ASSERT_TRUE(expression);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(expression->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(expression->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  using namespace KODI::GUILIB::GUIINFO;
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string& value, const CFileItem*, int, const CGUIInfo& info,
+                  std::string*) const override
+    {
+      if (info.GetInfo() != PVR_CHANNEL_NUMBER_INPUT)
+        return false;
+      value = "123";
+      return true;
+    }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  info.ResetCache();
+  {
+    auto pvr = info.Register("String.IsEmpty(PVR.ChannelNumberInput)", WINDOW_ID);
+    EXPECT_TRUE(pvr);
+    if (pvr)
+    {
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_FALSE(pvr->Get(WINDOW_ID));
+      EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+    }
+  }
+  providers.UnregisterProvider(&foreign);
+}
+
+TEST(TestGUIProcessingObservation, PowerVisibilityAndDebugThresholdPublishOnlyChanges)
+{
+  class Power : public CApplicationPowerHandling
+  {
+  public:
+    using CApplicationPowerHandling::SetScreenSaverActive;
+    using CApplicationPowerHandling::SetScreenSaverId;
+  };
+  CScopedImageWakePort port;
+  Power power;
+  CAdvancedSettings settings;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  power.SetScreenSaverId("screensaver.xbmc.builtin.dim");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(power.IsDimScreenSaverActive());
+  generation = work.SnapshotGuiWork();
+  power.SetScreenSaverActive(true);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(power.IsDimScreenSaverActive());
+  generation = work.SnapshotGuiWork();
+  power.SetScreenSaverActive(true);
+  power.SetScreenSaverId("screensaver.xbmc.builtin.dim");
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  power.SetScreenSaverId("screensaver.xbmc.builtin.black");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(power.IsDimScreenSaverActive());
+  generation = work.SnapshotGuiWork();
+  power.SetScreenSaverActive(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(power.IsDimScreenSaverActive());
+  generation = work.SnapshotGuiWork();
+  settings.SetLogLevel(LOG_LEVEL_DEBUG);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  settings.SetLogLevel(LOG_LEVEL_DEBUG_FREEMEM);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  settings.SetLogLevel(LOG_LEVEL_DEBUG_FREEMEM);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  settings.SetLogLevel(LOG_LEVEL_NORMAL);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, MouseVisibilityPublishesActivationWithoutRepeatedWakes)
+{
+  CScopedImageWakePort port;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CMouseStat mouse;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  mouse.SetActive(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(mouse.IsActive());
+  generation = work.SnapshotGuiWork();
+  mouse.SetActive(false);
+  mouse.SetEnabled(false);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  mouse.SetEnabled(true);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(mouse.IsActive());
+  generation = work.SnapshotGuiWork();
+  mouse.SetActive(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  mouse.SetEnabled(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(mouse.IsActive());
 }

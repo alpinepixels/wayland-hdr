@@ -11,6 +11,7 @@
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "Util.h"
 #include "addons/addoninfo/AddonType.h"
 #include "dialogs/GUIDialogKaiToast.h"
@@ -660,6 +661,8 @@ void CSkinInfo::SettingOptionsStartupWindowsFiller(const SettingConstPtr& settin
 void CSkinInfo::ToggleDebug()
 {
   m_debugging = !m_debugging;
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 int CSkinInfo::TranslateString(const std::string &setting)

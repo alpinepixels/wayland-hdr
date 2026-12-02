@@ -9,6 +9,7 @@
 #include "MouseStat.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "input/keymaps/keyboard/KeyIDs.h"
 #include "utils/TimeUtils.h"
 #include "windowing/WinSystem.h"
@@ -235,37 +236,73 @@ void CMouseStat::SetResolution(int maxX, int maxY, float speedX, float speedY)
   m_speedY = speedY;
 }
 
+namespace
+{
+void PublishMouseVisibility(bool changed, bool showOsMouse)
+{
+  if (auto* winSystem = CServiceBroker::GetWinSystem())
+    winSystem->ShowOSMouse(showOsMouse && !winSystem->IsFullScreen());
+  if (changed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+} // namespace
+
 void CMouseStat::SetActive(bool active /*=true*/)
 {
-  m_lastActiveTime = CTimeUtils::GetFrameTime();
-  m_mouseState.active = active;
-  // we show the OS mouse if:
-  // 1. The mouse is active (it has been moved) AND
-  // 2. The XBMC mouse is disabled in settings AND
-  // 3. XBMC is not in fullscreen.
-  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
-  if (winSystem)
-    winSystem->ShowOSMouse(m_mouseState.active && !IsEnabled() &&
-                           !CServiceBroker::GetWinSystem()->IsFullScreen());
+  UpdateActiveState(active, false);
 }
 
-// IsActive - returns true if we have been active in the last MOUSE_ACTIVE_LENGTH period
+void CMouseStat::UpdateActiveState(bool active, bool changeEnabled)
+{
+  bool changed;
+  bool showOsMouse;
+  {
+    std::unique_lock lock(m_visibilityMutex);
+    const bool wasVisible = m_mouseState.active && m_mouseEnabled;
+    if (changeEnabled)
+      m_mouseEnabled = active;
+    m_lastActiveTime = CTimeUtils::GetFrameTime();
+    m_mouseState.active = active;
+    changed = wasVisible != (active && m_mouseEnabled);
+    showOsMouse = active && !m_mouseEnabled;
+  }
+  PublishMouseVisibility(changed, showOsMouse);
+}
+
+// An active pointer retains its existing periodic servicing. Expiry and new
+// activity are serialized so an old expiry cannot erase newly published input.
 bool CMouseStat::IsActive()
 {
-  if (m_mouseState.active && (CTimeUtils::GetFrameTime() - m_lastActiveTime > MOUSE_ACTIVE_LENGTH))
-    SetActive(false);
-  return (m_mouseState.active && IsEnabled());
+  bool expired = false;
+  bool wasVisible = false;
+  bool visible;
+  {
+    std::unique_lock lock(m_visibilityMutex);
+    if (m_mouseState.active && (CTimeUtils::GetFrameTime() - m_lastActiveTime > MOUSE_ACTIVE_LENGTH))
+    {
+      expired = true;
+      wasVisible = m_mouseEnabled;
+      m_mouseState.active = false;
+      m_lastActiveTime = CTimeUtils::GetFrameTime();
+    }
+    visible = m_mouseState.active && m_mouseEnabled;
+  }
+  if (expired)
+    PublishMouseVisibility(wasVisible, false);
+  return visible;
 }
 
 void CMouseStat::SetEnabled(bool enabled)
 {
-  m_mouseEnabled = enabled;
-  SetActive(enabled);
+  UpdateActiveState(enabled, true);
 }
 
-// IsEnabled - returns true if mouse is enabled
 bool CMouseStat::IsEnabled() const
 {
+  std::unique_lock lock(m_visibilityMutex);
   return m_mouseEnabled;
 }
 

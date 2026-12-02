@@ -45,6 +45,13 @@
 struct SPlayerState
 {
   SPlayerState() { Clear(); }
+  bool IsCachingForGui() const { return !isInMenu && caching; }
+  int CacheLevelForGui() const { return static_cast<int>(cache_level * 100); }
+  bool GuiCacheStateDiffers(const SPlayerState& other) const
+  {
+    return IsCachingForGui() != other.IsCachingForGui() ||
+           CacheLevelForGui() != other.CacheLevelForGui();
+  }
   void Clear()
   {
     timestamp = 0;
@@ -570,6 +577,7 @@ protected:
   void UpdateHasVideoAudio();
 
   void UpdatePlayState(double timeout);
+  void PublishGuiPlayerState(SPlayerState state);
   void GetGeneralInfo(std::string& strVideoInfo);
   int64_t GetUpdatedTime();
   int64_t GetTime() const;

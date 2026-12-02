@@ -10,6 +10,7 @@
 
 #include "GUIUserMessages.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "addons/Addon.h"
 #include "addons/AddonManager.h"
 #include "addons/addoninfo/AddonType.h"
@@ -37,6 +38,33 @@
 #include "utils/log.h"
 #include "video/VideoLibraryQueue.h"
 #include "windowing/WinSystem.h"
+
+#include <utility>
+
+bool CApplicationPowerHandling::IsDimScreenSaverActive() const
+{
+  return m_screensaverActive &&
+         (m_screensaverIdInUse == "screensaver.xbmc.builtin.dim" ||
+          m_screensaverIdInUse == "screensaver.xbmc.builtin.black");
+}
+
+void CApplicationPowerHandling::SetScreenSaverActive(bool active)
+{
+  if (m_screensaverActive == active)
+    return;
+  m_screensaverActive = active;
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+
+void CApplicationPowerHandling::SetScreenSaverId(std::string id)
+{
+  if (m_screensaverIdInUse == id)
+    return;
+  m_screensaverIdInUse = std::move(id);
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
 
 void CApplicationPowerHandling::ResetScreenSaver()
 {
@@ -179,7 +207,7 @@ bool CApplicationPowerHandling::WakeUpScreenSaver(bool bPowerOffKeyPressed /* = 
     }
 
     // disable screensaver
-    m_screensaverActive = false;
+    SetScreenSaverActive(false);
     m_iScreenSaveLock = 0;
     ResetScreenSaverTimer();
 
@@ -321,7 +349,7 @@ void CApplicationPowerHandling::CheckScreenSaverAndDPMS()
   if (maybeScreensaver &&
       CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_SCREENSAVER))
   {
-    m_screensaverActive = true;
+    SetScreenSaverActive(true);
     maybeScreensaver = false;
   }
 
@@ -369,14 +397,14 @@ void CApplicationPowerHandling::ActivateScreenSaver(bool forceType /*= false */)
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
 
-  m_screensaverActive = true;
+  SetScreenSaverActive(true);
   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GUI, "OnScreensaverActivated");
 
   // disable screensaver lock from the login screen
   m_iScreenSaveLock =
       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_LOGIN_SCREEN ? 1 : 0;
 
-  m_screensaverIdInUse = settings->GetString(CSettings::SETTING_SCREENSAVER_MODE);
+  SetScreenSaverId(settings->GetString(CSettings::SETTING_SCREENSAVER_MODE));
 
   if (!forceType)
   {
@@ -395,7 +423,7 @@ void CApplicationPowerHandling::ActivateScreenSaver(bool forceType /*= false */)
       bUseDim = true;
 
     if (bUseDim)
-      m_screensaverIdInUse = "screensaver.xbmc.builtin.dim";
+      SetScreenSaverId("screensaver.xbmc.builtin.dim");
   }
 
   if (m_screensaverIdInUse == "screensaver.xbmc.builtin.dim" ||

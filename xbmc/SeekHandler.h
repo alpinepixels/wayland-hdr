@@ -15,6 +15,7 @@
 
 #include <array>
 #include <map>
+#include <optional>
 #include <vector>
 
 struct IntegerSettingOption;
@@ -53,10 +54,12 @@ public:
 
   int GetSeekSize() const;
   int GetSeekStepValue() const;
-  bool InProgress() const;
+  bool InProgress(std::optional<std::chrono::steady_clock::time_point>* deadline = nullptr) const;
 
   bool HasTimeCode() const;
   int GetTimeCodeSeconds() const;
+  std::optional<int> GetGuiTimeCodeSeconds(
+      std::optional<std::chrono::steady_clock::time_point>& deadline) const;
 
 protected:
   CSeekHandler(const CSeekHandler&) = delete;
@@ -68,6 +71,9 @@ private:
   static const int analogSeekDelay = 500;
 
   void SetSeekSize(double seekSize);
+  void SetRequireSeek(bool required);
+  void SetPausedForwardScrubActive(bool active);
+  void ClearTimeCode();
   int GetSeekStepSize(SeekType type, int step) const;
   int GetSeekStepValue(SeekType type, int step) const;
 

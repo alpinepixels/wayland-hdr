@@ -10,6 +10,7 @@
 
 #include "LangInfo.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "URL.h"
 #include "application/AppParams.h"
 #include "filesystem/SpecialProtocol.h"
@@ -86,15 +87,15 @@ void CAdvancedSettings::OnSettingsLoaded()
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   if (settings->GetBool(CSettings::SETTING_DEBUG_SHOWLOGINFO))
   {
-    m_logLevel = std::max(m_logLevelHint, LOG_LEVEL_DEBUG_FREEMEM);
-    CLog::Log(LOGINFO, "Enabled debug logging due to GUI setting ({})", m_logLevel);
+    SetLogLevel(std::max(m_logLevelHint, LOG_LEVEL_DEBUG_FREEMEM));
+    CLog::Log(LOGINFO, "Enabled debug logging due to GUI setting ({})", GetLogLevel());
   }
   else
   {
-    m_logLevel = std::min(m_logLevelHint, LOG_LEVEL_DEBUG/*LOG_LEVEL_NORMAL*/);
-    CLog::Log(LOGINFO, "Disabled debug logging due to GUI setting. Level {}.", m_logLevel);
+    SetLogLevel(std::min(m_logLevelHint, LOG_LEVEL_DEBUG /* LOG_LEVEL_NORMAL */));
+    CLog::Log(LOGINFO, "Disabled debug logging due to GUI setting. Level {}.", GetLogLevel());
   }
-  CServiceBroker::GetLogging().SetLogLevel(m_logLevel);
+  CServiceBroker::GetLogging().SetLogLevel(GetLogLevel());
 
   {
     std::lock_guard lock{m_listCritSection};
@@ -141,7 +142,7 @@ void CAdvancedSettings::Initialize(CSettingsManager& settingsMgr)
 
   if (params->GetLogLevel() == LOG_LEVEL_DEBUG)
   {
-    m_logLevel = LOG_LEVEL_DEBUG;
+    SetLogLevel(LOG_LEVEL_DEBUG);
     m_logLevelHint = LOG_LEVEL_DEBUG;
     CServiceBroker::GetLogging().SetLogLevel(LOG_LEVEL_DEBUG);
   }
@@ -533,7 +534,8 @@ void CAdvancedSettings::Initialize()
   m_stereoscopicregex_sbs = "[-. _]h?sbs[-. _]";
   m_stereoscopicregex_tab = "[-. _]h?tab[-. _]";
 
-  m_logLevelHint = m_logLevel = LOG_LEVEL_NORMAL;
+  m_logLevelHint = LOG_LEVEL_NORMAL;
+  SetLogLevel(LOG_LEVEL_NORMAL);
 
   m_openGlDebugging = false;
 
@@ -1001,8 +1003,8 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
       if (setting)
         setting->SetVisible(false);
     }
-    m_logLevel = std::max(m_logLevel, m_logLevelHint);
-    CServiceBroker::GetLogging().SetLogLevel(m_logLevel);
+    SetLogLevel(std::max(GetLogLevel(), m_logLevelHint));
+    CServiceBroker::GetLogging().SetLogLevel(GetLogLevel());
   }
 
   XMLUtils::GetString(pRootElement, "cddbaddress", m_cddbAddress);
@@ -1504,12 +1506,22 @@ float CAdvancedSettings::GetLatencyTweak(float refreshrate, bool isHDREnabled) c
   return delay; // in milliseconds
 }
 
+void CAdvancedSettings::SetLogLevel(int level)
+{
+  const int old = m_logLevel.exchange(level);
+  if ((old >= LOG_LEVEL_DEBUG_FREEMEM) != (level >= LOG_LEVEL_DEBUG_FREEMEM))
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+
 void CAdvancedSettings::SetDebugMode(bool debug)
 {
   if (debug)
   {
     int level = std::max(m_logLevelHint, LOG_LEVEL_DEBUG_FREEMEM);
-    m_logLevel = level;
+    SetLogLevel(level);
     CServiceBroker::GetLogging().SetLogLevel(level);
     CLog::Log(LOGINFO, "Enabled debug logging due to GUI setting. Level {}.", level);
   }
@@ -1517,7 +1529,7 @@ void CAdvancedSettings::SetDebugMode(bool debug)
   {
     int level = std::min(m_logLevelHint, LOG_LEVEL_DEBUG/*LOG_LEVEL_NORMAL*/);
     CLog::Log(LOGINFO, "Disabled debug logging due to GUI setting. Level {}.", level);
-    m_logLevel = level;
+    SetLogLevel(level);
     CServiceBroker::GetLogging().SetLogLevel(level);
   }
 }

@@ -220,17 +220,23 @@ inline OwnerNativeWork SelectCurrentOwnerPresentationWork(
     std::optional<std::chrono::steady_clock::time_point> applicationMaintenance,
     std::chrono::steady_clock::time_point now,
     bool allowReadyRelease,
-    bool unchangedWork) noexcept
+    bool unchangedWork,
+    bool independentPresentationAllowed = true) noexcept
 {
   if (!unchangedWork || OwnerMaintenanceDue(applicationMaintenance, now))
     return OwnerNativeWork::NONE;
+  // A held release still owns the presentation frontier. Outside fullscreen,
+  // its issue belongs to the compatibility compositor, not the media scheduler.
   if (deadlines.presentationRelease)
-    return OwnerMaintenanceDue(deadlines.presentationRelease, now)
+    return independentPresentationAllowed &&
+                   OwnerMaintenanceDue(deadlines.presentationRelease, now)
                ? OwnerNativeWork::PRESENTATION_RELEASE
                : OwnerNativeWork::NONE;
   if (OwnerMaintenanceDue(deadlines.videoSelection, now))
     return OwnerNativeWork::VIDEO_SELECTION;
-  return allowReadyRelease ? OwnerNativeWork::PRESENTATION_RELEASE : OwnerNativeWork::NONE;
+  return independentPresentationAllowed && allowReadyRelease
+             ? OwnerNativeWork::PRESENTATION_RELEASE
+             : OwnerNativeWork::NONE;
 }
 
 //! Bound the native wait by the actionable presentation frontier. While an
@@ -308,6 +314,7 @@ inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerVideoRetry(
   pass.idlePresentPass = true;
   pass.idleAwaitingVideoSelection = observation.retry == OwnerVideoRetry::SELECTION;
   pass.idleAwaitingRelease = observation.retry == OwnerVideoRetry::RELEASE;
+  pass.idleAwaitingFeedback = observation.retry == OwnerVideoRetry::FEEDBACK;
   return pass;
 }
 

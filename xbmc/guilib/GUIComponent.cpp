@@ -15,6 +15,7 @@
 #include "GUITextureCallbackManager.h"
 #include "GUIWindowManager.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "StereoscopicsManager.h"
 #include "TextureManager.h"
 #include "URL.h"
@@ -119,12 +120,16 @@ std::shared_ptr<ADDON::CSkinInfo> CGUIComponent::GetSkinInfo()
 
 void CGUIComponent::SetSkinInfo(std::shared_ptr<ADDON::CSkinInfo> skin)
 {
+  if (m_skinInfo == skin)
+    return;
   m_skinInfo = std::move(skin);
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CGUIComponent::UnloadSkin()
 {
-  m_skinInfo.reset();
+  SetSkinInfo({});
 }
 
 bool CGUIComponent::ConfirmDelete(const std::string& path)

@@ -225,7 +225,7 @@ bool CTagLoaderTagLib::ParseTag(ASF::Tag* asf,
       if (art)
         art->Set(reinterpret_cast<const uint8_t *>(pic.picture().data()), pic.picture().size(), pic.mimeType().toCString());
     }
-    else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel == LOG_LEVEL_MAX)
+    else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel() == LOG_LEVEL_MAX)
       CLog::Log(LOGDEBUG, "unrecognized ASF tag name: {}", it->first.toCString(true));
   }
   // artist may be specified in the ContentDescription block rather than using the 'Author' attribute.
@@ -400,7 +400,7 @@ bool CTagLoaderTagLib::ParseTag(ID3v2::Tag* id3v2,
           SetComposerSort(tag, StringListToVectorString(stringList));
         else if (desc == "MOOD")
           tag.SetMood(stringList.front().to8Bit(true));
-        else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel == LOG_LEVEL_MAX)
+        else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel() == LOG_LEVEL_MAX)
           CLog::Log(LOGDEBUG, "unrecognized user text tag detected: TXXX:{}",
                     frame->description().toCString(true));
       }
@@ -509,7 +509,7 @@ bool CTagLoaderTagLib::ParseTag(ID3v2::Tag* id3v2,
 
       tag.SetChapterMarks(chapters);
     }
-    else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel == LOG_LEVEL_MAX)
+    else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel() == LOG_LEVEL_MAX)
       CLog::Log(LOGDEBUG, "unrecognized ID3 frame detected: {}{}{}{}", it->first[0], it->first[1],
                 it->first[2], it->first[3]);
   } // for
@@ -673,7 +673,7 @@ bool CTagLoaderTagLib::ParseTag(APE::Tag* ape,
           art->Set(reinterpret_cast<const uint8_t*>(bv.data()), bv.size(), mime);
       }
     }
-    else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel == LOG_LEVEL_MAX)
+    else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel() == LOG_LEVEL_MAX)
       CLog::Log(LOGDEBUG, "unrecognized APE tag: {}", it->first.toCString(true));
   }
 
@@ -834,7 +834,7 @@ bool CTagLoaderTagLib::ParseTag(Ogg::XiphComment* xiph,
       pictures[2].setMimeType(it->second.front());
     }
 #endif
-    else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel == LOG_LEVEL_MAX)
+    else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel() == LOG_LEVEL_MAX)
       CLog::Log(LOGDEBUG, "unrecognized XipComment name: {}", it->first.toCString(true));
   }
 

@@ -28,6 +28,14 @@ CGUIWindowScreensaverDim::CGUIWindowScreensaverDim(void)
   m_renderOrder = RENDER_ORDER_WINDOW_SCREENSAVER;
 }
 
+bool CGUIWindowScreensaverDim::NeedsDialogProcessing() const
+{
+  if (m_visible || CGUIDialog::NeedsDialogProcessing())
+    return true;
+  const auto appPower = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
+  return appPower->IsDimScreenSaverActive();
+}
+
 void CGUIWindowScreensaverDim::UpdateVisibility()
 {
   auto& components = CServiceBroker::GetAppComponents();

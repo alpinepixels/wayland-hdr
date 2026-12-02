@@ -120,7 +120,7 @@ public:
   int GetAudioStreamCount() const;
   void GetAudioStreamInfo(int index, AudioStreamInfo& info) const;
   std::vector<std::chrono::milliseconds> GetBookmarks() const;
-  int GetCacheLevel() const;
+  int GetCacheLevel(bool* notificationQualified = nullptr) const;
   float GetCachePercentage() const;
   int GetChapterCount() const;
   int GetChapter() const;
@@ -159,10 +159,10 @@ public:
   bool HasVideo() const;
   bool HasGame() const;
   bool HasRDS() const;
-  bool IsCaching() const;
+  bool IsCaching(bool* notificationQualified = nullptr) const;
   bool IsInMenu() const;
   bool IsPaused() const;
-  bool IsPausedPlayback() const;
+  bool IsPausedPlayback(bool* notificationQualified = nullptr) const;
   bool IsPassthrough() const;
   bool IsPlaying() const;
   bool IsPlayingAudio() const;

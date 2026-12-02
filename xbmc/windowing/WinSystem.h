@@ -134,6 +134,7 @@ enum class OwnerVideoRetry
   NONE,
   SELECTION,
   RELEASE,
+  FEEDBACK,
 };
 
 struct OwnerVideoWaitObservation

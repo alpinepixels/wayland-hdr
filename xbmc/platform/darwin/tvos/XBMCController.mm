@@ -401,14 +401,14 @@ int KODI_Run(bool renderGUI)
   //this can't be set from CAdvancedSettings::Initialize()
   //because it will overwrite the loglevel set with the --debug flag
 #ifdef _DEBUG
-  CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel = LOG_LEVEL_DEBUG;
+  CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->SetLogLevel(LOG_LEVEL_DEBUG);
   CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevelHint = LOG_LEVEL_DEBUG;
 #else
-  CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel = LOG_LEVEL_NORMAL;
+  CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->SetLogLevel(LOG_LEVEL_NORMAL);
   CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevelHint = LOG_LEVEL_NORMAL;
 #endif
   CServiceBroker::GetLogging().SetLogLevel(
-      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel);
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLogLevel());
 
   // not a failure if returns false, just means someone
   // did the init before us.

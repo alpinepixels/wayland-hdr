@@ -25,9 +25,9 @@ public:
   void Render() override;
   bool OnMessage(CGUIMessage &message) override;
 protected:
-  // Visibility is determined by an external condition even while closed.
-  bool NeedsDialogProcessing() const override { return true; }
+  bool NeedsDialogProcessing() const override;
   void UpdateVisibility() override;
+  bool DebugVisibilityRequested() const;
 private:
   CGUITextLayout *m_layout;
 #ifdef TARGET_POSIX

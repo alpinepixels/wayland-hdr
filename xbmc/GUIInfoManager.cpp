@@ -12139,8 +12139,20 @@ bool CGUIInfoManager::EvaluateBool(const std::string& expression,
   return false;
 }
 
-bool CGUIInfoManager::CanObserveExplicitWindowPropertyComparison(const CGUIInfo& info) const
+bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) const
 {
+  const auto id = info.GetInfo();
+  if (id == STRING_IS_EMPTY)
+  {
+    const int operand = info.GetData1();
+    if (operand >= MULTI_INFO_START && operand <= MULTI_INFO_END)
+      return GetMultiInfo(operand).GetInfo() == PLAYER_SEEKNUMERIC;
+    return operand == PLAYER_SEEKNUMERIC || operand == PVR_CHANNEL_NUMBER_INPUT;
+  }
+  if (id == INTEGER_GREATER_THAN && info.GetData1() == PLAYER_CACHELEVEL &&
+      info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
+    return GetMultiInfo(info.GetData2()).GetInfo() == INTEGER_VALUEOF;
+
   // Only the literal comparison of an explicitly addressed window property
   // is covered here. Dynamic operands and context-relative labels retain
   // their conservative dependency contract.
@@ -12161,9 +12173,11 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
     return info.GetInfo() == PLAYER_HASPERFORMEDSEEK ||
            (info.GetInfo() == WINDOW_IS_ACTIVE && info.GetData1() &&
             info.GetData1() != WINDOW_INVALID) ||
-           CanObserveExplicitWindowPropertyComparison(info);
+           CanObserveManagerBooleanDependency(info);
   }
   return condition == PLAYER_SHOWINFO || condition == PLAYER_SHOWTIME ||
+         condition == PLAYER_SEEKING || condition == PLAYER_PAUSED || condition == PLAYER_CACHING ||
+         condition == PLAYER_FORWARDING || condition == PLAYER_REWINDING ||
          condition == SYSTEM_ALWAYS_TRUE || condition == SYSTEM_ALWAYS_FALSE;
 }
 
@@ -12229,7 +12243,7 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
     }
   }
   else if (!m_infoProviders.GetBool(bReturn, m_currentFile.get(), contextWindow, info,
-                                    CanObserveExplicitWindowPropertyComparison(info)))
+                                    CanObserveManagerBooleanDependency(info)))
   {
     switch (condition)
     {

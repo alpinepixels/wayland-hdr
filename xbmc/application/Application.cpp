@@ -5441,7 +5441,8 @@ bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
   const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
-  if (windowManager.IsNested() || !winSystem->GetGfxContext().IsFullScreenVideo() ||
+  const bool independentPresentationAllowed = winSystem->GetGfxContext().IsFullScreenVideo();
+  if (windowManager.IsNested() ||
       winSystem->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
       winSystem->IsVideoOutputPresentationBlocked() || settings->m_guiSmartRedraw ||
       settings->m_guiVisualizeDirtyRegions || !appPlayer->IsPlayingVideo() ||
@@ -5453,7 +5454,8 @@ bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
   // Accepted native acquisition already owns its immutable output and permit. Resume it
   // before fresh media selection; a successful attempt consumes this pass's independent
   // presentation opportunity. The backend still checks exact readiness and callback authority.
-  if (!allowReadyRelease && !m_bStop && !work.IsClosed() && observedWork == work.Snapshot() &&
+  if (independentPresentationAllowed && !allowReadyRelease && !m_bStop && !work.IsClosed() &&
+      observedWork == work.Snapshot() &&
       winSystem->ProgressOwnerAcceptedVideoAcquire(nativeProgressed))
     return true;
 
@@ -5464,7 +5466,7 @@ bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
 
   const auto operation = KODI::APPLICATION::SelectCurrentOwnerPresentationWork(
       deadlines, GetApplicationMaintenanceDeadline(), now, allowReadyRelease,
-      observedWork == work.Snapshot());
+      observedWork == work.Snapshot(), independentPresentationAllowed);
   if (operation == OwnerNativeWork::NONE)
     return false;
 
