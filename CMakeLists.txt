@@ -846,6 +846,39 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING
   unset(_exported_sdk_include)
 endif()
 
+
+# Binary add-ons are optional. Development qualification may explicitly
+# require a selected set of complete, SDK-matched runtime installations.
+set(KODI_QUALIFICATION_BINARY_ADDONS "" CACHE STRING
+    "Binary add-ons required by development runtime qualification")
+
+if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING
+   AND NOT CMAKE_CROSSCOMPILING
+   AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+
+  find_program(_binary_addon_python NAMES python3)
+
+  if(_binary_addon_python)
+    add_test(
+      NAME TestBinaryAddonValidator
+      COMMAND "${_binary_addon_python}"
+              "${CMAKE_SOURCE_DIR}/tools/Linux/validate-binary-addons.py"
+              --self-test)
+
+    if(KODI_QUALIFICATION_BINARY_ADDONS)
+      add_test(
+        NAME TestBinaryAddonRuntime
+        COMMAND "${_binary_addon_python}"
+                "${CMAKE_SOURCE_DIR}/tools/Linux/validate-binary-addons.py"
+                --root "${CMAKE_BINARY_DIR}/addons"
+                ${KODI_QUALIFICATION_BINARY_ADDONS})
+    endif()
+  elseif(KODI_QUALIFICATION_BINARY_ADDONS)
+    message(FATAL_ERROR
+            "Binary add-on qualification requires Python 3")
+  endif()
+endif()
+
 # Status
 message(STATUS "#---- CONFIGURATION ----#")
 foreach(msg ${final_message})
