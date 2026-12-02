@@ -1623,13 +1623,15 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
                                    std::chrono::steady_clock::time_point deadline,
                                    bool deferQueueTail,
                                    std::optional<CApplicationWakeSignal::NativeMediaWaitHints>
-                                       reconciled = std::nullopt)
+                                       reconciled = std::nullopt,
+                                   uint64_t deferredFrameCallbackIdentity = 0)
   {
     return admittingScriptThreads([&]
     {
       auto& work = appWakePort->WorkAvailable();
       if (reconciled)
-        return work.WaitForNativeMediaUntil(generation, deadline, deferQueueTail, *reconciled);
+        return work.WaitForNativeMediaUntil(generation, deadline, deferQueueTail, *reconciled,
+                                            deferredFrameCallbackIdentity);
       return deferQueueTail
                  ? work.WaitForPresentationReleaseUntil(generation, deadline)
                  : work.WaitForReasonsUntil(generation, ~CApplicationWakeSignal::ReasonMask{0},
@@ -1725,7 +1727,8 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
                                std::chrono::steady_clock::time_point deadline,
                                float boundMs, bool deferQueueTail, bool exactExecution = false,
                                std::optional<CApplicationWakeSignal::NativeMediaWaitHints>
-                                   reconciled = std::nullopt)
+                                   reconciled = std::nullopt,
+                               OwnerPresentationWaitDeferrals presentationDeferrals = {})
   {
     const uint64_t waitStartNs =
         KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
@@ -1745,8 +1748,32 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
            observedGeneration, waitStartNs, KODI::UTILS::CAUSAL::Ns(deadline),
            deferQueueTail, exactExecution, reconciled.has_value(),
            reconciled ? reconciled->retirement : 0,
-           reconciled ? reconciled->replenishment : 0});
-    const auto wakeResult = waitOnOwnerPort(observedGeneration, deadline, deferQueueTail, reconciled);
+           reconciled ? reconciled->replenishment : 0,
+           presentationDeferrals.frameCallbackIdentity, presentationDeferrals.feedbackIdentity});
+    // Admission records a prospective continuation only. The callback must first
+    // interrupt the wait, then completion is sampled on the application owner
+    // with the graphics and FrameMove guards reacquired. Never call Vulkan from
+    // the Wayland notification thread or under the wake-signal mutex.
+    auto wakeResult = waitOnOwnerPort(observedGeneration, deadline, deferQueueTail, reconciled);
+    uint64_t callbackContinuation = 1; // new schema: no completion probe
+    if (reconciled && presentationDeferrals.frameCallbackIdentity && wakeResult.notified &&
+        !wakeResult.closedAtReturn && !m_bStop && std::chrono::steady_clock::now() < deadline &&
+        appWakePort->WorkAvailable().CanContinueNativeMediaWaitAfterCallback(
+            observedGeneration, deferQueueTail, *reconciled,
+            presentationDeferrals.frameCallbackIdentity))
+    {
+      callbackContinuation = 2; // probe rejected, or original bound reached
+      if (currentWinSystem->CanContinueOwnerPresentationWaitAfterCallback(presentationDeferrals) &&
+          !m_bStop && std::chrono::steady_clock::now() < deadline)
+      {
+        callbackContinuation = 3; // exact callback wake may share the existing feedback wait
+        // Reuse the original pass generation and absolute deadline. Any newer
+        // independent work, including feedback racing the probe, still returns
+        // immediately. No callback or feedback generation is acknowledged here.
+        wakeResult = waitOnOwnerPort(observedGeneration, deadline, deferQueueTail, reconciled,
+                                     presentationDeferrals.frameCallbackIdentity);
+      }
+    }
     const bool workNotified = wakeResult.notified;
     if (counters && idlePresentPass)
     {
@@ -1790,7 +1817,7 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
             {appIteration, appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
              observedGeneration, waitStartNs, KODI::UTILS::CAUSAL::Ns(deadline),
              deferQueueTail, exactExecution, returnedGeneration, waitEndNs,
-             workNotified, wakeResult.closedAtReturn});
+             workNotified, wakeResult.closedAtReturn, callbackContinuation});
       const uint64_t waitFlags = static_cast<uint64_t>(idleAwaitingVideoAdmission) |
                                  (static_cast<uint64_t>(idleAwaitingOutput) << 1) |
                                  (static_cast<uint64_t>(idleAwaitingRelease) << 2) |
@@ -1911,13 +1938,14 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
         appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration &&
         GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution();
-    const bool deferPresentationQueueTail =
+    const auto presentationDeferrals =
         KODI::APPLICATION::CanDeferQueueTailAtPresentationWait(
-            pass, current, now, until, exactExecution, quietPresentationWait, true) &&
-        currentWinSystem->CanDeferVideoQueueReplenishmentForPresentationWait(
-            pass.frameCallbackPending ? pendingFrameCallbackIdentity : 0,
-            pass.idleAwaitingFeedback);
-    const bool deferQueueTail = deferReleaseQueueTail || deferPresentationQueueTail;
+            pass, current, now, until, exactExecution, quietPresentationWait, true)
+            ? currentWinSystem->ObserveOwnerPresentationWaitDeferrals(
+                  pass.frameCallbackPending ? pendingFrameCallbackIdentity : 0,
+                  pass.idleAwaitingFeedback)
+            : OwnerPresentationWaitDeferrals{};
+    const bool deferQueueTail = deferReleaseQueueTail || presentationDeferrals.queueTail;
     if (KODI::UTILS::CAUSAL::Enabled())
     {
       const auto ns = [](const auto& time) {
@@ -1944,7 +1972,8 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
                                                           m_lastOwnerVideoPreparationNotification)}
                                   : std::nullopt;
       static_cast<void>(waitForWork(wakeGeneration, until, boundMs, deferQueueTail, exactExecution,
-                                    reconciled));
+                                    reconciled, reconciled ? presentationDeferrals
+                                                           : OwnerPresentationWaitDeferrals{}));
       if (!m_bStop && std::chrono::steady_clock::now() - now > 17ms)
         CTimeUtils::UpdateFrameTime(false);
     }

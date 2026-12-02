@@ -584,6 +584,9 @@ protected:
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId);
   //! Read-only count of outstanding wp_presentation_feedback objects for diagnostics.
   [[nodiscard]] uint64_t OutstandingNativePresentationFeedbackCount() const noexcept;
+  //! Exactly one live, bound ordinary feedback request for this surface and issue.
+  [[nodiscard]] bool HasOnlyOutstandingOrdinaryPresentationFeedback(
+      uint64_t feedbackId, PresentationSurfaceIdentity surface) const noexcept;
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId,
                                                          uint64_t authorityIdentity);
   [[nodiscard]] bool AssociateNativePresentationFeedback(uint64_t feedbackId,

@@ -1065,6 +1065,124 @@ TEST(TestApplicationWakeSignal, DeferredQueueTailRemainsPendingAndOtherReasonsWa
   }
 }
 
+TEST(TestApplicationWakeSignal, ExactCallbackSharesFeedbackWithoutAcknowledgement)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  const auto deadline = std::chrono::steady_clock::now();
+  signal.Notify(Reason::FRAME_CALLBACK, 47);
+  const auto callback = signal.Snapshot();
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified);
+  EXPECT_EQ(signal.ObserveExactReason(Reason::FRAME_CALLBACK).generation, callback);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified);
+  CApplicationWakeSignal::Generation callbackCursor{}, feedbackCursor{};
+  EXPECT_TRUE(signal.DispatchExactReasonSince(Reason::FRAME_CALLBACK, callbackCursor, [] {}));
+  EXPECT_EQ(callbackCursor, callback);
+  EXPECT_TRUE(signal.DispatchExactReasonSince(Reason::PRESENTATION_FEEDBACK, feedbackCursor,
+                                             [] {}));
+  EXPECT_GT(feedbackCursor, callbackCursor);
+}
+
+TEST(TestApplicationWakeSignal, CallbackContinuationRequiresExactSoleActionableNotification)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  const auto deadline = std::chrono::steady_clock::now();
+  EXPECT_FALSE(signal.CanContinueNativeMediaWaitAfterCallback(pass, true, {}, 47));
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  signal.Notify(Reason::FRAME_CALLBACK, 47);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}).notified);
+  EXPECT_TRUE(signal.CanContinueNativeMediaWaitAfterCallback(pass, true, {}, 47));
+  EXPECT_FALSE(signal.CanContinueNativeMediaWaitAfterCallback(pass, false, {}, 47));
+  EXPECT_FALSE(signal.CanContinueNativeMediaWaitAfterCallback(pass, true, {}, 48));
+  // A rejected completion probe keeps the ordinary callback wake actionable.
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}).notified);
+  // A positive probe can reuse the original wait; neither generation is consumed.
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+  EXPECT_FALSE(signal.CanContinueNativeMediaWaitAfterCallback(pass, true, {}, 47));
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified);
+}
+
+TEST(TestApplicationWakeSignal, CallbackContinuationRejectsRacingIndependentWork)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::GPU_COMPLETION, Reason::VIDEO_ADMISSION, Reason::APP_INPUT,
+                            Reason::CALLBACK_INVALIDATED, Reason::OUTPUT_ENVIRONMENT,
+                            Reason::RENDER_MANAGER_RETIREMENT, Reason::PRESENTATION_FEEDBACK,
+                            Reason::FRAME_CALLBACK})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    signal.Notify(Reason::FRAME_CALLBACK, 47);
+    EXPECT_TRUE(signal.CanContinueNativeMediaWaitAfterCallback(pass, true, {}, 47));
+    signal.Notify(reason, 47);
+    EXPECT_FALSE(signal.CanContinueNativeMediaWaitAfterCallback(pass, true, {}, 47));
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(),
+                                               true, {}, 47).notified);
+  }
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::FRAME_CALLBACK, 47);
+  signal.Close();
+  EXPECT_FALSE(signal.CanContinueNativeMediaWaitAfterCallback(pass, true, {}, 47));
+}
+
+TEST(TestApplicationWakeSignal, CallbackDeferralRejectsForeignRepeatedOrUnqualifiedCallbacks)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto first : {47U, 48U})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    const auto deadline = std::chrono::steady_clock::now();
+    signal.Notify(Reason::FRAME_CALLBACK, first);
+    EXPECT_EQ(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified, first != 47);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}).notified);
+    signal.Notify(Reason::FRAME_CALLBACK, 47);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified);
+  }
+}
+
+TEST(TestApplicationWakeSignal, CallbackDeferralPreservesIndependentInterruptionAndExpiry)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::PRESENTATION_FEEDBACK, Reason::GPU_COMPLETION,
+                            Reason::VIDEO_ADMISSION, Reason::APP_INPUT, Reason::WAYLAND_INPUT,
+                            Reason::CALLBACK_INVALIDATED, Reason::OUTPUT_ENVIRONMENT,
+                            Reason::RENDER_MANAGER_RETIREMENT, Reason::UNSPECIFIED})
+  {
+    for (const bool callbackFirst : {true, false})
+    {
+      CApplicationWakeSignal signal;
+      const auto pass = signal.Snapshot();
+      const auto deadline = std::chrono::steady_clock::now();
+      if (callbackFirst)
+        signal.Notify(Reason::FRAME_CALLBACK, 47);
+      signal.Notify(reason, 90);
+      EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified);
+      if (!callbackFirst)
+        signal.Notify(Reason::FRAME_CALLBACK, 47);
+      EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified);
+    }
+  }
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::FRAME_CALLBACK, 47);
+  const auto expired = signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(),
+                                                    true, {}, 47);
+  EXPECT_FALSE(expired.notified);
+  EXPECT_GT(expired.generationAtReturn, pass);
+  signal.Close();
+  const auto closed = signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(),
+                                                   true, {}, 47);
+  EXPECT_TRUE(closed.notified);
+  EXPECT_TRUE(closed.closedAtReturn);
+}
+
 TEST(TestApplicationWakeSignal, NativeMediaWaitRemainsInterruptibleAndTerminal)
 {
   using Reason = ApplicationWakeReason;

@@ -169,8 +169,10 @@ public:
   {
     return m_idlePresentReleaseMayDeferQueueReplenishment && IsOwnerPresentationReleaseCurrent();
   }
-  [[nodiscard]] bool CanDeferVideoQueueReplenishmentForPresentationWait(
+  [[nodiscard]] OwnerPresentationWaitDeferrals ObserveOwnerPresentationWaitDeferrals(
       uint64_t callbackIdentity, bool feedbackWait) override;
+  [[nodiscard]] bool CanContinueOwnerPresentationWaitAfterCallback(
+      const OwnerPresentationWaitDeferrals& deferrals) override;
   [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait() override;
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
@@ -505,6 +507,8 @@ private:
       const std::optional<KODI::RENDERING::VULKAN::VulkanSdrDescriptionSettlementIdentity>&
           settlement) noexcept;
 
+  [[nodiscard]] OwnerPresentationWaitDeferrals ObserveOwnerPresentationWaitDeferralsInternal(
+      uint64_t callbackIdentity, bool feedbackWait, bool callbackDelivered);
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
   [[nodiscard]] static std::optional<
       KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
@@ -794,12 +798,12 @@ private:
   struct NativePresentationAttemptInput;
   struct NativePresentationAttemptResult;
   struct NativePresentationCloseoutResult;
-  void ArmNativePresentationCallback(
+  [[nodiscard]] uint64_t ArmNativePresentationCallback(
       const std::optional<KODI::VIDEO::PresentationTargetInstance>& target);
   [[nodiscard]] NativePresentationCloseoutResult CompleteNativePresentationAttempt(
       const NativePresentationAttemptInput& input,
       const NativePresentationAttemptResult& attempt,
-      bool armNativeFrameCallback, bool rendered, bool videoLayer);
+      bool armNativeFrameCallback, bool rendered, bool videoLayer, uint64_t newCallbackIdentity);
   [[nodiscard]] NativePresentationAttemptResult AttemptNativePresentation(
       const NativePresentationAttemptInput& input);
 
@@ -838,6 +842,15 @@ private:
   // The frame callback paces the native target submitted when it was armed. Retain that exact
   // identity so a genuine drawable replacement can retire only an obsolete callback hint.
   std::optional<KODI::VIDEO::PresentationTargetInstance> m_frameCallbackPacingTargetIdentity;
+  // Set only at an accepted native issue using the newly armed callback, not at
+  // a callback-only retry or feedback reservation. Owner-thread-only witness.
+  struct SubmittedCallbackFeedback
+  {
+    uint64_t callbackIdentity;
+    uint64_t feedbackIdentity;
+    KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  };
+  std::optional<SubmittedCallbackFeedback> m_submittedCallbackFeedback;
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedPreparationObservation>
       m_pendingArmedCandidateOwnerWake;
   std::optional<std::array<uint64_t, 12>> m_lastArmedCandidateWakeDispatchFacts;

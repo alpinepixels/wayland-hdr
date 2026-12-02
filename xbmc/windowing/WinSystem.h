@@ -110,6 +110,14 @@ struct OwnerPresentationDeadlines
   std::optional<Clock::time_point> presentationRelease;
 };
 
+//! Wait policy only: neither deferral acknowledges the underlying work.
+struct OwnerPresentationWaitDeferrals
+{
+  bool queueTail{};
+  uint64_t frameCallbackIdentity{};
+  uint64_t feedbackIdentity{};
+};
+
 //! Concrete obligations that still require the compatibility collector. A failed
 //! wait projection is not itself a render obligation.
 enum class OwnerCompatibilityWork
@@ -337,10 +345,18 @@ public:
     return false;
   }
 
-  //! A bounded feedback/callback wait may share a routine queue-tail notification.
-  //! This never authorizes dropping admission, GPU completion or feedback itself.
-  [[nodiscard]] virtual bool CanDeferVideoQueueReplenishmentForPresentationWait(
+  //! Qualify routine tail and a prospective exact callback continuation at an existing
+  //! bounded wait. This does not certify GPU completion or defer callback execution.
+  [[nodiscard]] virtual OwnerPresentationWaitDeferrals ObserveOwnerPresentationWaitDeferrals(
       uint64_t /*callbackIdentity*/, bool /*feedbackWait*/)
+  {
+    return {};
+  }
+
+  //! Revalidate the same prospective continuation after its exact callback has
+  //! notified the owner. Only positive GPU completion permits sharing feedback.
+  [[nodiscard]] virtual bool CanContinueOwnerPresentationWaitAfterCallback(
+      const OwnerPresentationWaitDeferrals& /*deferrals*/)
   {
     return false;
   }

@@ -1251,7 +1251,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(*copy));
   // Early callback settlement must preserve the exact accepted dependency.
   EXPECT_TRUE(bundle.CanDeferSubmittedSdrCopyCompletion(marker));
+  EXPECT_EQ(bundle.ObserveSubmittedSdrCopyForDeferredSettlement(), copy);
+  EXPECT_FALSE(bundle.ObserveCompletedSubmittedSdrCopyForDeferredSettlement());
   CompleteTimeline(state);
+  EXPECT_EQ(bundle.ObserveCompletedSubmittedSdrCopyForDeferredSettlement(), copy);
+  EXPECT_EQ(bundle.ObserveSubmittedNativePresentationCopyCompletion(), copy);
   const auto settlement = bundle.ObserveSubmittedSdrCopyForExecutionCompletion(marker);
   ASSERT_EQ(settlement, copy);
   EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(marker));
@@ -1261,6 +1265,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerSdrCompositionContinuationOnlyAdvanc
   EXPECT_FALSE(bundle.ObserveOwnerSdrVideoOutput(ticket));
   EXPECT_FALSE(bundle.ObserveSubmittedNativePresentationCopyCompletion());
   EXPECT_FALSE(bundle.CanDeferSubmittedSdrCopyCompletion(marker));
+  EXPECT_FALSE(bundle.ObserveSubmittedSdrCopyForDeferredSettlement());
+  EXPECT_FALSE(bundle.ObserveCompletedSubmittedSdrCopyForDeferredSettlement());
   EXPECT_FALSE(bundle.ObserveSubmittedSdrCopyForExecutionCompletion(marker));
   ASSERT_TRUE(bundle.WaylandTarget()->HasOutstandingPresentationOwnership());
 

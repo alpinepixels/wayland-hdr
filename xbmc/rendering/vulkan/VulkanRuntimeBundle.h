@@ -519,6 +519,13 @@ public:
   //! Accepts the canonical runtime command token, not the WSI-decorated token.
   [[nodiscard]] bool CanDeferSubmittedSdrCopyCompletion(
       const VulkanCompletionToken& completion) const noexcept;
+  //! Qualify the exact accepted copy without sampling GPU completion.
+  [[nodiscard]] std::optional<VulkanCompletionToken>
+  ObserveSubmittedSdrCopyForDeferredSettlement() const noexcept;
+  //! At callback delivery, a positive completion observation may justify a
+  //! shared wait. Neither observation settles the copy or releases WSI ownership.
+  [[nodiscard]] std::optional<VulkanCompletionToken>
+  ObserveCompletedSubmittedSdrCopyForDeferredSettlement() const noexcept;
   //! Observe an accepted chained ordinary SDR output, without claiming publication or completion.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObserveOwnerPendingSdrOutput(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;

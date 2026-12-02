@@ -3110,6 +3110,7 @@ std::optional<bool> CWinSystemWaylandVulkan::DispatchOwnerRuntimeLifecycle()
             ReconcileCompletedOwnerFrameCallback())
         {
           m_frameCallbackPacingTargetIdentity.reset();
+          m_submittedCallbackFeedback.reset();
           KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
               "VULKAN-FRAME-DISPATCH OWNER_STEADY_RECONCILE iteration={} cause=callback",
               KODI::UTILS::CurrentFlightApplicationIteration());
@@ -3173,6 +3174,7 @@ bool CWinSystemWaylandVulkan::ProgressNativeRenderLifecycle(bool ready,
   {
     m_callbackIndependentFirstPresentationPermit.reset();
     m_frameCallbackPacingTargetIdentity.reset();
+    m_submittedCallbackFeedback.reset();
   }
   // Nested rendering loops may not use the main owner dispatcher. Reconcile
   // feedback even when this gate refuses rendering, without changing its result.
@@ -3226,6 +3228,7 @@ bool CWinSystemWaylandVulkan::ProgressNativeRenderLifecycle(bool ready,
     if (!m_prepareFrameCallbackForTesting)
       CancelSupersededDrawableFrameCallback();
     m_frameCallbackPacingTargetIdentity.reset();
+    m_submittedCallbackFeedback.reset();
   }
 
   if (!ready && runtimeOwnerThread && m_runtimeController)
@@ -4337,13 +4340,32 @@ uint64_t CWinSystemWaylandVulkan::ObserveOwnerVideoCallbackWait()
   return IsFrameCallbackWakeImminent() ? PendingFrameCallbackDiagnosticIdentity() : 0;
 }
 
-bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForPresentationWait(
+OwnerPresentationWaitDeferrals CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferrals(
     uint64_t callbackIdentity, bool feedbackWait)
+{
+  return ObserveOwnerPresentationWaitDeferralsInternal(callbackIdentity, feedbackWait, false);
+}
+
+bool CWinSystemWaylandVulkan::CanContinueOwnerPresentationWaitAfterCallback(
+    const OwnerPresentationWaitDeferrals& deferrals)
+{
+  if (!deferrals.frameCallbackIdentity || !deferrals.feedbackIdentity)
+    return false;
+  const auto current = ObserveOwnerPresentationWaitDeferralsInternal(
+      deferrals.frameCallbackIdentity, true, true);
+  return current.frameCallbackIdentity == deferrals.frameCallbackIdentity &&
+         current.feedbackIdentity == deferrals.feedbackIdentity;
+}
+
+OwnerPresentationWaitDeferrals
+CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
+    uint64_t callbackIdentity, bool feedbackWait, bool callbackDelivered)
 {
   // This is only a wait classification. A queue-tail append is already certified
   // by RenderManager not to change the ready head or require immediate output
   // preparation. Do not infer producer idleness from retained video ownership.
-  if ((!callbackIdentity && !feedbackWait) || !GetGfxContext().IsFullScreenVideo() ||
+  if (!CheckRuntimeOwnerThread() || (!callbackIdentity && !feedbackWait) ||
+      !GetGfxContext().IsFullScreenVideo() ||
       IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || !m_renderManager ||
       GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
       m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
@@ -4352,7 +4374,7 @@ bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForPresentationWait
       m_runtimeController->NeedsTerminalVideoActivationProgress() ||
       m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
       m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
-    return false;
+    return {};
 
   auto* const runtime = RuntimeBundle();
   const auto surface = GetPresentationSurfaceIdentity();
@@ -4364,7 +4386,7 @@ bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForPresentationWait
       runtime->FrameCoordinator()->HasPendingVideoGraphAttachment() ||
       !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady() ||
       (m_latchWindowTarget && !m_latchWindowTarget->submitted))
-    return false;
+    return {};
 
   const auto ticket = runtime->PresentedVideoWorkTicket();
   const auto current = m_renderManager->GetVideoPresentationInfo();
@@ -4375,16 +4397,53 @@ bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForPresentationWait
       !runtime->HasCurrentOwnerVideoComposition() ||
       m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket) !=
           CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY)
-    return false;
+    return {};
 
-  // A callback must still belong to the exact active target and current pass.
-  // For a feedback wait the outstanding count is only a pacing witness, not
-  // evidence of acceptance or feedback identity. The accepted CURRENT step
-  // above is the authority. Both waits keep their original finite bound and
-  // all non-tail wake reasons, including feedback and execution completion.
-  if (callbackIdentity)
-    return ObserveOwnerVideoCallbackWait() == callbackIdentity;
-  return feedbackWait && OutstandingNativePresentationFeedbackCount() != 0;
+  // Preserve the established queue-tail admission exactly. Only an exact live
+  // callback for this target can additionally share the feedback opportunity.
+  if (!callbackIdentity)
+    return {feedbackWait && OutstandingNativePresentationFeedbackCount() != 0};
+  if (!callbackDelivered && ObserveOwnerVideoCallbackWait() != callbackIdentity)
+    return {};
+  if (callbackDelivered)
+  {
+    // The exact notification has been observed under the application wake mutex.
+    // The callback itself remains unconsumed: require the same live request and
+    // committed target, not a replacement, timeout or invalidation.
+    const auto targets = GetPresentationTargetAuthority().Snapshot();
+    if (PendingFrameCallbackDiagnosticIdentity() != callbackIdentity ||
+        IsFrameCallbackWakeImminent() || !m_frameCallbackPacingTargetIdentity || !targets.active ||
+        targets.active->identity != m_frameCallbackPacingTargetIdentity->identity ||
+        targets.active->generation != m_frameCallbackPacingTargetIdentity->generation)
+      return {};
+  }
+  OwnerPresentationWaitDeferrals deferrals{true};
+  const auto& joined = m_submittedCallbackFeedback;
+  const auto& permit = current.presentationPermit;
+  if (!joined || joined->callbackIdentity != callbackIdentity || joined->ticket != *ticket ||
+      !permit || permit->workTicket != *ticket || permit->feedbackId != joined->feedbackIdentity ||
+      m_callbackIndependentFirstPresentationPermit ||
+      m_renderManager->GetVideoPresentationPermitState(*permit) !=
+          KODI::VIDEO::VideoPresentationPermitState::SUBMITTED ||
+      !HasOnlyOutstandingOrdinaryPresentationFeedback(joined->feedbackIdentity, *surface))
+    return deferrals;
+
+  // Admission needs an exact accepted copy, not early GPU completion. After
+  // callback delivery, revalidate the same ticket/permit/target and require
+  // positive completion on the runtime owner thread. An incomplete copy retains
+  // the existing callback consumer and its independent observer fallback.
+  const auto native = m_renderManager->GetVideoPresentationPermitNativeAttempt(*permit);
+  const auto copy = callbackDelivered
+                        ? runtime->ObserveCompletedSubmittedSdrCopyForDeferredSettlement()
+                        : runtime->ObserveSubmittedSdrCopyForDeferredSettlement();
+  if (native && copy && native->surfaceGeneration == surface->generation &&
+      native->executionContextGeneration == copy->executionContext.contextGeneration &&
+      native->swapchainGeneration == copy->presentationGeneration)
+  {
+    deferrals.frameCallbackIdentity = callbackIdentity;
+    deferrals.feedbackIdentity = joined->feedbackIdentity;
+  }
+  return deferrals;
 }
 
 bool CWinSystemWaylandVulkan::ObserveOwnerFrameExecutionBlocked()
@@ -8109,8 +8168,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   const bool armNativeFrameCallback =
       frameCallbackReady && frameCallbackCanBeArmed && !retryFirstCandidateAfterFrameCallback &&
       !settledOrdinaryGui;
-  if (armNativeFrameCallback)
-    ArmNativePresentationCallback(presentationTarget);
+  const uint64_t newCallbackIdentity =
+      armNativeFrameCallback ? ArmNativePresentationCallback(presentationTarget) : 0;
 
   const NativePresentationAttemptInput attemptInput{
       runtime, presentation, presentationTarget, pqReadiness, frameCallbackReady,
@@ -8123,7 +8182,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   const bool latchWindowHeld = attempt.latchWindowHeld;
   const auto& heldRelease = attempt.heldRelease;
   const auto closeout = CompleteNativePresentationAttempt(
-      attemptInput, attempt, armNativeFrameCallback, rendered, videoLayer);
+      attemptInput, attempt, armNativeFrameCallback, rendered, videoLayer, newCallbackIdentity);
   auto disposition = closeout.disposition;
   // A compatibility presentation (including video behind a menu) has the same
   // logical submission obligation as the independent native presenter. Only an
@@ -9717,7 +9776,8 @@ CWinSystemWaylandVulkan::CompleteNativePresentationAttempt(
     const NativePresentationAttemptResult& attempt,
     bool armNativeFrameCallback,
     bool rendered,
-    bool videoLayer)
+    bool videoLayer,
+    uint64_t newCallbackIdentity)
 {
   auto* const runtime = input.runtime;
   const auto& presentation = input.presentation;
@@ -9921,6 +9981,17 @@ CWinSystemWaylandVulkan::CompleteNativePresentationAttempt(
              (static_cast<uint64_t>(m_runtimeRecipeUpdatePending) << 18U) |
              (static_cast<uint64_t>(firstFeedbackAssociatedForTrace) << 19U)});
   }
+  // The callback was newly armed for this attempt; only an accepted, ordinary
+  // video issue binds it to the corresponding feedback. The wait admission
+  // revalidates the current submitted ticket, permit, target and live feedback.
+  if (exactSteadyStateNativeCallback &&
+      disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+      runtime && !runtime->PqOutputContract() && attempt.submittedVideoWorkTicket &&
+      presentationFeedbackId != 0 && newCallbackIdentity != 0 &&
+      PendingFrameCallbackDiagnosticIdentity() == newCallbackIdentity)
+    m_submittedCallbackFeedback = SubmittedCallbackFeedback{
+        newCallbackIdentity, presentationFeedbackId, *attempt.submittedVideoWorkTicket};
+
   // Correlate the WSI-owned surface commit with the exact native present feedback/target. This
   // Kodi-local ID is not a compositor wl_surface commit serial (Vulkan WSI does not expose one).
   if (KODI::UTILS::FlightRecorderIsEnabled() &&
@@ -10023,6 +10094,7 @@ CWinSystemWaylandVulkan::CompleteNativePresentationAttempt(
     else
       CancelUncommittedNativeFrameCallback();
     m_frameCallbackPacingTargetIdentity.reset();
+    m_submittedCallbackFeedback.reset();
   }
 
   if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE ||
@@ -10066,15 +10138,20 @@ CWinSystemWaylandVulkan::CompleteNativePresentationAttempt(
           presentationFeedbackCancelledForCallbackRetry, videoPresentation, target, targetGeneration};
 }
 
-void CWinSystemWaylandVulkan::ArmNativePresentationCallback(
+uint64_t CWinSystemWaylandVulkan::ArmNativePresentationCallback(
     const std::optional<KODI::VIDEO::PresentationTargetInstance>& target)
 {
+  m_submittedCallbackFeedback.reset();
   m_frameCallbackPacingTargetIdentity =
       target && target->identity.IsValid() ? target : std::nullopt;
+  const bool hadCallback = HasFrameCallbackTraceRequest();
   if (m_armFrameCallbackForTesting)
+  {
     m_armFrameCallbackForTesting();
-  else
-    ArmFrameCallbackForNativePresentation();
+    return 0; // A synthetic arm is not evidence of an actual protocol request.
+  }
+  ArmFrameCallbackForNativePresentation();
+  return hadCallback ? 0 : PendingFrameCallbackDiagnosticIdentity();
 }
 
 bool CWinSystemWaylandVulkan::ProgressOwnerPresentationFlip()
@@ -10371,9 +10448,10 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
       runtime, presentation, presentation.active, readiness, true,
       false, false, false, false, pq, noFirstCandidate, feedback, opportunity, diagnostics,
       false, continueAccepted};
-  ArmNativePresentationCallback(presentation.active);
+  const uint64_t newCallbackIdentity = ArmNativePresentationCallback(presentation.active);
   const auto attempt = AttemptNativePresentation(input);
-  const auto closeout = CompleteNativePresentationAttempt(input, attempt, true, false, true);
+  const auto closeout = CompleteNativePresentationAttempt(input, attempt, true, false, true,
+                                                         newCallbackIdentity);
   if (closeout.disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
       attempt.submittedVideoWorkTicket && m_renderManager &&
       attempt.submittedVideoWorkTicket->source == exactOutput.source &&
