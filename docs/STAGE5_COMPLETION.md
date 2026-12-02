@@ -14,7 +14,7 @@ The 5e output-transition probes are emitted through `KODI_OUTPUT_TRANSITION_DIAG
 
 ## Dependency reproduction
 
-The working build uses **FFmpeg 9.0.2 plus the repository patch** at [`tools/dependencies/ffmpeg/patches/0001-layered-video-recovery-ffmpeg-9.0.2.patch`](../tools/dependencies/ffmpeg/patches/0001-layered-video-recovery-ffmpeg-9.0.2.patch), and **libplacebo v7.387.0, API 387**. Reproduction and ABI cautions are in [`docs/STAGE5_DEPENDENCIES.md`](STAGE5_DEPENDENCIES.md).
+The working build uses **FFmpeg 9.1 plus the repository patch** at [`tools/depends/target/ffmpeg/009-ffmpeg-all-layered-video-recovery.patch`](../tools/depends/target/ffmpeg/009-ffmpeg-all-layered-video-recovery.patch), and **libplacebo v7.387.0, API 387**. Reproduction and ABI cautions are in [`docs/STAGE5_DEPENDENCIES.md`](STAGE5_DEPENDENCIES.md).
 
 The current build evidence showed Kodi's video objects compiling against the custom FFmpeg and libplacebo headers, and the linked runtime resolving `libavcodec.so.63`, `libavformat.so.63`, `libavutil.so.61` and `libplacebo.so.387` from the corresponding custom prefixes. This verifies that build instance only; every rebuilt candidate must be checked again.
 

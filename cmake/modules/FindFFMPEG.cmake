@@ -202,6 +202,9 @@ macro(buildFFMPEG)
                       COMMAND ${CMAKE_COMMAND} -E copy
                       ${CMAKE_SOURCE_DIR}/tools/depends/target/ffmpeg/008-ffmpeg-all-pgssubdec-use-caller-colorspace.patch
                       <SOURCE_DIR>
+                      COMMAND ${CMAKE_COMMAND} -E copy
+                      ${CMAKE_SOURCE_DIR}/tools/depends/target/ffmpeg/009-ffmpeg-all-layered-video-recovery.patch
+                      <SOURCE_DIR>
     )
 
     if(NOT DISABLE_FFMPEG_SOURCE_PLUGINS)
@@ -288,29 +291,29 @@ endmacro()
 if(WITH_FFMPEG)
   message(FATAL_ERROR
     "WITH_FFMPEG bypasses dependency version checks. "
-    "Use FFMPEG_PATH instead; FFmpeg 9.0.2 or newer is required.")
+    "Use FFMPEG_PATH instead; FFmpeg 9.1 or newer is required.")
 else()
   # We track multiple versions due to API changes. For dependsbuild or windows, we always
   # have latest version to properly track rebuiling.
   if(KODI_DEPENDSBUILD OR (WIN32 OR WINDOWS_STORE))
     # required ffmpeg library versions - tools/depends/target/ffmpeg versions
-    set(REQUIRED_FFMPEG_VERSION 9.0.2)
-    set(_avutil_ver "=61.1.102")
-    set(_avcodec_ver "=63.1.102")
-    set(_avformat_ver "=63.1.102")
-    set(_avfilter_ver "=12.1.102")
-    set(_swscale_ver "=10.1.102")
-    set(_swresample_ver "=7.1.102")
+    set(REQUIRED_FFMPEG_VERSION 9.1)
+    set(_avutil_ver "=61.19.100")
+    set(_avcodec_ver "=63.24.100")
+    set(_avformat_ver "=63.16.100")
+    set(_avfilter_ver "=12.8.100")
+    set(_swscale_ver "=10.5.100")
+    set(_swresample_ver "=7.6.100")
     set(_postproc_ver "=59.1.100")
   else()
     # required ffmpeg library versions - minimum supported API compat versions
-    set(REQUIRED_FFMPEG_VERSION 9.0.2)
-    set(_avutil_ver ">=61.1.102")
-    set(_avcodec_ver ">=63.1.102")
-    set(_avformat_ver ">=63.1.102")
-    set(_avfilter_ver ">=12.1.102")
-    set(_swscale_ver ">=10.1.102")
-    set(_swresample_ver ">=7.1.102")
+    set(REQUIRED_FFMPEG_VERSION 9.1)
+    set(_avutil_ver ">=61.19.100")
+    set(_avcodec_ver ">=63.24.100")
+    set(_avformat_ver ">=63.16.100")
+    set(_avfilter_ver ">=12.8.100")
+    set(_swscale_ver ">=10.5.100")
+    set(_swresample_ver ">=7.6.100")
     set(_postproc_ver ">=59.1.100")
   endif()
 endif()

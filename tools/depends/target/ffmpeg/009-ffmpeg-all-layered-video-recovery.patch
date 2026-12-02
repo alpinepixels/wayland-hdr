@@ -1,0 +1,174 @@
+--- a/libavcodec/bsf/dovi_split.c
++++ b/libavcodec/bsf/dovi_split.c
+@@ -44,6 +44,7 @@
+ 
+     int nal_length_size;        /* 0 means Annex-B input */
+     int out_nal_length_size;    /* 0 means Annex-B output */
++    int el_configuration_usable;
+     H2645Packet pkt;
+ } DOVISplitContext;
+ 
+@@ -91,6 +92,7 @@
+             av_freep(&ctx->par_out->extradata);
+             ctx->par_out->extradata = new_ed;
+             ctx->par_out->extradata_size = sd->size;
++            s->el_configuration_usable = 1;
+         }
+ 
+         /* DV profile to EL size ratio */
+@@ -125,6 +127,43 @@
+     s->out_nal_length_size = hvcc_nal_length_size(ctx->par_out->extradata,
+                                                   ctx->par_out->extradata_size);
+ 
++    return 0;
++}
++
++static enum AVLayeredVideoRecoveryQualification
++classify_el_recovery(const DOVISplitContext *s, uint8_t first_vcl_nal_type)
++{
++    if (first_vcl_nal_type == HEVC_NAL_IDR_W_RADL ||
++        first_vcl_nal_type == HEVC_NAL_IDR_N_LP)
++        return s->el_configuration_usable ?
++               AV_LAYERED_VIDEO_RECOVERY_RECOVERY_ELIGIBLE :
++               AV_LAYERED_VIDEO_RECOVERY_UNKNOWN;
++
++    /* VCL NAL types below BLA are not independently random-access eligible. */
++    if (first_vcl_nal_type < HEVC_NAL_BLA_W_LP)
++        return AV_LAYERED_VIDEO_RECOVERY_NOT_RECOVERY_ELIGIBLE;
++
++    /* CRA, BLA, reserved IRAP, and malformed/no-VCL cases require a richer
++     * HEVC recovery contract than this initial packet-local classification. */
++    return AV_LAYERED_VIDEO_RECOVERY_UNKNOWN;
++}
++
++static int attach_el_recovery(AVPacket *out,
++                              const DOVISplitContext *s,
++                              int first_vcl_nal_type)
++{
++    AVLayeredVideoRecovery *recovery = (AVLayeredVideoRecovery *)av_packet_new_side_data(
++        out, AV_PKT_DATA_LAYERED_VIDEO_RECOVERY, sizeof(*recovery));
++    if (!recovery)
++        return AVERROR(ENOMEM);
++
++    recovery->version = AV_LAYERED_VIDEO_RECOVERY_VERSION;
++    recovery->layer = AV_LAYERED_VIDEO_RECOVERY_LAYER_ENHANCEMENT;
++    recovery->qualification = first_vcl_nal_type < 0 ?
++        AV_LAYERED_VIDEO_RECOVERY_UNKNOWN :
++        classify_el_recovery(s, first_vcl_nal_type);
++    recovery->first_vcl_nal_unit_type = first_vcl_nal_type < 0 ? 0xff : first_vcl_nal_type;
++    memset(recovery->reserved, 0, sizeof(recovery->reserved));
+     return 0;
+ }
+ 
+@@ -177,6 +216,7 @@
+     int flags = (s->nal_length_size ? H2645_FLAG_IS_NALFF : 0) |
+                 H2645_FLAG_SMALL_PADDING;
+     int prefix_size = s->out_nal_length_size ? s->out_nal_length_size : 4;
++    int first_el_vcl_nal_type = -1;
+     int ret;
+ 
+     ret = ff_bsf_get_packet(ctx, &in);
+@@ -199,6 +239,13 @@
+                    payload_size, s->out_nal_length_size);
+             ret = AVERROR_INVALIDDATA;
+             goto fail;
++        }
++        if ((s->mode == DOVI_SPLIT_EL || s->mode == DOVI_SPLIT_EL_RPU) &&
++            s->pkt.nals[i].type == HEVC_NAL_UNSPEC63 &&
++            first_el_vcl_nal_type < 0 && payload_size >= 2) {
++            const int nal_type = (payload[0] >> 1) & 0x3f;
++            if (nal_type <= HEVC_NAL_RSV_VCL31)
++                first_el_vcl_nal_type = nal_type;
+         }
+         out_size += prefix_size + payload_size;
+         kept_count++;
+@@ -239,6 +286,12 @@
+     if (ret < 0)
+         goto fail;
+ 
++    if (s->mode == DOVI_SPLIT_EL || s->mode == DOVI_SPLIT_EL_RPU) {
++        ret = attach_el_recovery(out, s, first_el_vcl_nal_type);
++        if (ret < 0)
++            goto fail;
++    }
++
+     out->buf  = out_buf;
+     out->data = out_buf->data;
+     out->size = out_size;
+--- a/libavcodec/packet.c
++++ b/libavcodec/packet.c
+@@ -299,6 +299,7 @@
+     case AV_PKT_DATA_PRFT:                       return "Producer Reference Time";
+     case AV_PKT_DATA_ICC_PROFILE:                return "ICC Profile";
+     case AV_PKT_DATA_DOVI_CONF:                  return "DOVI configuration record";
++    case AV_PKT_DATA_LAYERED_VIDEO_RECOVERY:     return "Layered video recovery";
+     case AV_PKT_DATA_S12M_TIMECODE:              return "SMPTE ST 12-1:2014 timecode";
+     case AV_PKT_DATA_DYNAMIC_HDR10_PLUS:         return "HDR10+ Dynamic Metadata (SMPTE 2094-40)";
+     case AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5:return "HDR Dynamic Metadata (SMPTE 2094-50)";
+--- a/libavcodec/packet.h
++++ b/libavcodec/packet.h
+@@ -391,6 +391,16 @@
+     AV_PKT_DATA_GAIN_MAP_PARAMS,
+ 
+     /**
++     * Layered video access-unit recovery qualification.
++     *
++     * The data is an AVLayeredVideoRecovery describing recovery properties of
++     * the actual filtered layer access unit. It is deliberately independent
++     * of AVPacket flags, which may describe a packed source access unit rather
++     * than the selected layer payload.
++     */
++    AV_PKT_DATA_LAYERED_VIDEO_RECOVERY,
++
++    /**
+      * The number of side data types.
+      * This is not part of the public API/ABI in the sense that it may
+      * change when new side data types are added.
+@@ -400,6 +410,47 @@
+      */
+     AV_PKT_DATA_NB
+ };
++
++/**
++ * The payload version carried by AV_PKT_DATA_LAYERED_VIDEO_RECOVERY.
++ */
++#define AV_LAYERED_VIDEO_RECOVERY_VERSION 1
++
++/**
++ * The layer described by AVLayeredVideoRecovery.
++ */
++enum AVLayeredVideoRecoveryLayer {
++    AV_LAYERED_VIDEO_RECOVERY_LAYER_UNKNOWN     = 0,
++    AV_LAYERED_VIDEO_RECOVERY_LAYER_ENHANCEMENT = 1,
++};
++
++/**
++ * Whether a filtered layered-video access unit can establish decoder recovery
++ * immediately after a decoder reset.
++ */
++enum AVLayeredVideoRecoveryQualification {
++    AV_LAYERED_VIDEO_RECOVERY_UNKNOWN               = 0,
++    AV_LAYERED_VIDEO_RECOVERY_NOT_RECOVERY_ELIGIBLE = 1,
++    AV_LAYERED_VIDEO_RECOVERY_RECOVERY_ELIGIBLE     = 2,
++};
++
++/**
++ * Packet side-data payload for AV_PKT_DATA_LAYERED_VIDEO_RECOVERY.
++ *
++ * first_vcl_nal_unit_type is the VCL NAL type from the selected layer payload,
++ * not a NAL type or key flag from the containing packed access unit. A value
++ * of 0xff means that no complete VCL NAL was available for classification.
++ */
++typedef struct AVLayeredVideoRecovery {
++    uint32_t version;
++    enum AVLayeredVideoRecoveryLayer layer;
++    enum AVLayeredVideoRecoveryQualification qualification;
++    uint8_t first_vcl_nal_unit_type;
++    uint8_t reserved[3];
++} AVLayeredVideoRecovery;
++
++/* Presence marker for consumers compiled against this packet side-data API. */
++#define AV_HAVE_LAYERED_VIDEO_RECOVERY 1
+ 
+ /**
+  * This structure stores auxiliary information for decoding, presenting, or

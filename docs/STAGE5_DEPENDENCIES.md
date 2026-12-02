@@ -2,21 +2,21 @@
 
 This document captures the dependency versions and ABI assumptions used by the Stage 5 working implementation. The custom libraries are not vendored; each build must record its actual include and runtime library paths.
 
-## FFmpeg 9.0.2 layered recovery
+## FFmpeg 9.1 layered recovery
 
-Baseline: FFmpeg release 9.0.2 source archive, `ffmpeg-9.0.2.tar.xz`, SHA-256 `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e`. The repository patch is `tools/dependencies/ffmpeg/patches/0001-layered-video-recovery-ffmpeg-9.0.2.patch`, SHA-256 `dcd2f031c8b17086be4d0a9265d2aa4201e232d9839d8802293adf84d67b3c6b`.
+Baseline: FFmpeg release 9.1 source archive, `ffmpeg-9.1.tar.xz`, SHA-256 `1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433`. The repository patch is `tools/depends/target/ffmpeg/009-ffmpeg-all-layered-video-recovery.patch`, SHA-256 `13ffd644cde237ad2a120e93a2116e0565e75e8d19aef44ed8e2c72055974a76`.
 
-Apply the patch to a clean 9.0.2 source tree. It adds `AV_PKT_DATA_LAYERED_VIDEO_RECOVERY`, its payload and availability marker, and the `dovi_split` enhancement-layer recovery classification. Do not apply it to a different FFmpeg release without reviewing/rebasing the patch.
+Apply the patch to a clean 9.1 source tree. It adds `AV_PKT_DATA_LAYERED_VIDEO_RECOVERY`, its payload and availability marker, and the `dovi_split` enhancement-layer recovery classification. Do not apply it to a different FFmpeg release without reviewing/rebasing the patch.
 
 ```bash
 set -euo pipefail
-FFMPEG_SRC=/path/to/ffmpeg-9.0.2
-FFMPEG_PREFIX=/path/to/ffmpeg-9.0.2-layered-recovery
+FFMPEG_SRC=/path/to/ffmpeg-9.1
+FFMPEG_PREFIX=/path/to/ffmpeg-9.1-layered-recovery
 KODI_SRC=/path/to/kodi-wayland-hdr
 
 cd "$FFMPEG_SRC"
-patch --dry-run -p1 < "$KODI_SRC/tools/dependencies/ffmpeg/patches/0001-layered-video-recovery-ffmpeg-9.0.2.patch"
-patch -p1 < "$KODI_SRC/tools/dependencies/ffmpeg/patches/0001-layered-video-recovery-ffmpeg-9.0.2.patch"
+patch --dry-run -p1 < "$KODI_SRC/tools/depends/target/ffmpeg/009-ffmpeg-all-layered-video-recovery.patch"
+patch -p1 < "$KODI_SRC/tools/depends/target/ffmpeg/009-ffmpeg-all-layered-video-recovery.patch"
 
 ./configure \
   --prefix="$FFMPEG_PREFIX" \
@@ -29,7 +29,9 @@ make -j4
 make install
 ```
 
-The added side-data enum is inserted after `AV_PKT_DATA_DOVI_CONF`; this shifts subsequent `AVPacketSideDataType` values. FFmpeg and every consumer that compiles or interprets packet side-data values must use the same patched headers and matching libraries. Rebuild Kodi and other dependent objects against this prefix; do not mix an unpatched system header/library with the patched custom runtime. The working build used libavcodec 63.1.102, libavformat 63, and libavutil 61.1.102.
+The private recovery side-data enum follows all standard FFmpeg 9.1 entries, immediately before `AV_PKT_DATA_NB`. This preserves upstream packet side-data values. The patched release uses recovery type 44 and a 16-byte payload. Consumers of the private recovery API must use matching patched headers and libraries; rebuild dependent objects when upgrading from the older downstream enum layout. The qualified library versions are libavcodec 63.24.100, libavformat 63.16.100, libavutil 61.19.100, libavfilter 12.8.100, libswscale 10.5.100 and libswresample 7.6.100.
+
+The native Linux Vulkan Video build uses the external FFmpeg prefix above. Verify Vulkan Video, VAAPI, HTTPS and `dovi_split` availability. The generic bundled dependency retains its existing platform-specific configuration policy; patch application does not establish platform build or hardware decoding qualification.
 
 ## libplacebo 7.387.0
 
@@ -45,7 +47,7 @@ For an out-of-tree Release build, make pkg-config and CMake resolve the same cus
 set -euo pipefail
 KODI_SRC=/path/to/kodi-wayland-hdr
 KODI_BUILD=/path/to/kodi-release-build
-FFMPEG_PREFIX=/path/to/ffmpeg-9.0.2-layered-recovery
+FFMPEG_PREFIX=/path/to/ffmpeg-9.1-layered-recovery
 LIBPLACEBO_PREFIX=/path/to/libplacebo-7.387.0
 
 export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig:$LIBPLACEBO_PREFIX/lib64/pkgconfig:$LIBPLACEBO_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"

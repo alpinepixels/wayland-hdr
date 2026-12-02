@@ -15,7 +15,7 @@ order, stream position, and visual comparison are not qualification evidence.
 
 ## Preconditions
 
-- Use a build linked to FFmpeg 9.0.1 with `dovi_split` available.
+- Use a build linked to patched FFmpeg 9.1 with the layered recovery API and `dovi_split` available.
 - Enable Kodi debug logging and preserve the resulting log with the sample
   identifiers redacted or represented by local aliases.
 - Record the build revision, FFmpeg library path, selected video stream facts,
