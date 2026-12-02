@@ -368,11 +368,26 @@ public:
     return false;
   }
 
+  //! Only exact, ordinary presented feedback may share a qualified owner wait.
+  //! These checks neither grant presentation permission nor settle another target.
+  [[nodiscard]] virtual bool CanSettleOwnerPresentationWaitFeedback(
+      const OwnerPresentationWaitDeferrals& /*deferrals*/)
+  {
+    return false;
+  }
+  [[nodiscard]] virtual bool ReconcileOwnerPresentationWaitAfterFeedback(
+      const OwnerPresentationWaitDeferrals& /*deferrals*/)
+  {
+    return false;
+  }
+
   //! Fresh owner observation of independently serviced video work. A deadline or
   //! exact producer-idle certificate may replace ordinary compatibility rendering.
   //! This is not a rendering, resource-use or presentation permit.
-  [[nodiscard]] virtual OwnerVideoWaitObservation ObserveOwnerVideoWait()
+  [[nodiscard]] virtual OwnerVideoWaitObservation ObserveOwnerVideoWait(bool* freshSelectionEvaluated = nullptr)
   {
+    if (freshSelectionEvaluated)
+      *freshSelectionEvaluated = false;
     return {{}, false, OwnerVideoRetry::NONE, OwnerCompatibilityWork::TARGET_OR_MODE};
   }
 

@@ -175,7 +175,11 @@ public:
       std::optional<std::chrono::steady_clock::time_point> deadline) override;
   [[nodiscard]] bool CanContinueOwnerPresentationWaitAfterCallback(
       const OwnerPresentationWaitDeferrals& deferrals) override;
-  [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait() override;
+  [[nodiscard]] bool CanSettleOwnerPresentationWaitFeedback(
+      const OwnerPresentationWaitDeferrals& deferrals) override;
+  [[nodiscard]] bool ReconcileOwnerPresentationWaitAfterFeedback(
+      const OwnerPresentationWaitDeferrals& deferrals) override;
+  [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait(bool* freshSelectionEvaluated = nullptr) override;
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
@@ -511,7 +515,13 @@ private:
 
   [[nodiscard]] OwnerPresentationWaitDeferrals ObserveOwnerPresentationWaitDeferralsInternal(
       uint64_t callbackIdentity, bool feedbackWait, bool callbackDelivered,
-      bool selectionWait = false, bool* lateVideoPreparation = nullptr);
+      bool selectionWait = false, bool* lateVideoPreparation = nullptr,
+      bool feedbackDelivered = false);
+  [[nodiscard]] bool HasExactOrdinaryPresentedFeedbackInbox(
+      uint64_t feedbackIdentity, KODI::WINDOWING::PresentationSurfaceIdentity surface);
+  bool ReconcileSteadyStateOwnerFrameCallback(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::VIDEO::PresentationTargetInstance& target);
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
   [[nodiscard]] static std::optional<
       KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
@@ -847,9 +857,10 @@ private:
       std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingProducerHead = std::nullopt);
   bool AdmitOwnerSelectionWithPendingProducer(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
-      const KODI::VIDEO::EarlyVideoSelectionWindow& timing,
+      const std::optional<KODI::VIDEO::EarlyVideoSelectionWindow>& timing,
       KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
-      KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure);
+      KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
+      bool* freshSelectionEvaluated = nullptr);
   void ResetOwnerVideoSelectionDeadline() noexcept;
   [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};

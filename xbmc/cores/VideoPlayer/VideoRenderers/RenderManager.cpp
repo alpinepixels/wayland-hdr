@@ -72,6 +72,48 @@
 
 namespace
 {
+// Compare the real decoded timing and semantic input, not the source sequence
+// alone: QUEUED insertion is ordered by PTS. Both the pre-admission picture
+// and the materialized SUBMITTING frame must satisfy this same predicate.
+template<typename Head, typename Input>
+bool IsRoutineSelectionTailInput(const Head& head,
+                                 const Input& input,
+                                 const KODI::VIDEO::VideoColorPolicyResult& policy)
+{
+  using namespace KODI::VIDEO;
+  const auto& a = head.sourceDisplayGeometry;
+  const auto& b = input.sourceDisplayGeometry;
+  return input.identity.IsPresentationAdmissible() &&
+         input.identity.epoch == head.identity.epoch &&
+         input.identity.timelineGeneration == head.identity.timelineGeneration &&
+         input.identity.sequence > head.identity.sequence &&
+         std::isfinite(input.pts) && input.pts != DVD_NOPTS_VALUE &&
+         std::isfinite(head.pts) && head.pts != DVD_NOPTS_VALUE && input.pts > head.pts &&
+         head.sourceColorState.classification == VideoSourceClassification::SDR &&
+         policy.desiredOutput.mode == VideoOutputMode::SDR &&
+         policy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+         input.sourceScanState.scan == VideoSourceScanType::PROGRESSIVE &&
+         input.executionScanState.scan == VideoSourceScanType::PROGRESSIVE &&
+         HasSameSemanticSourceState(head.sourceColorState, input.sourceColorState) &&
+         HasSameQualifiedPhysicalOutput(head.colorPolicy.desiredOutput, policy.desiredOutput) &&
+         head.colorPolicy.rendererGeneration == policy.rendererGeneration &&
+         head.colorPolicy.displayGeneration == policy.displayGeneration &&
+         head.colorPolicy.settingsGeneration == policy.settingsGeneration &&
+         head.colorPolicy.disposition == policy.disposition &&
+         head.colorPolicy.execution == policy.execution &&
+         head.colorPolicy.safeFallbackExecution == policy.safeFallbackExecution &&
+         head.sourceScanState == input.sourceScanState &&
+         head.executionScanState == input.executionScanState &&
+         head.sourceTemporalState == input.sourceTemporalState && head.stereoMode == input.stereoMode &&
+         a.sampleAspectRatio.numerator == b.sampleAspectRatio.numerator &&
+         a.sampleAspectRatio.denominator == b.sampleAspectRatio.denominator &&
+         a.sampleAspectRatio.origin == b.sampleAspectRatio.origin &&
+         a.streamDisplayAspect == b.streamDisplayAspect &&
+         a.streamDisplayAspectOrigin == b.streamDisplayAspectOrigin &&
+         a.forcedDisplayAspect == b.forcedDisplayAspect &&
+         a.orientationDegrees == b.orientationDegrees && a.orientationOrigin == b.orientationOrigin;
+}
+
 // O3B.1 is opt-in, rate-limited diagnostic observation only. It never affects
 // output authorization, scheduling, playback, or the current Media Info model.
 [[nodiscard]] bool MediaInfoO3B1SampleDue() noexcept
@@ -7754,10 +7796,34 @@ CRenderManager::ConsumeEarlyVideoSelectionWindow(const VideoPictureIdentity& pre
 std::optional<CRenderManager::EarlyVideoSelectionWindow>
 CRenderManager::ObserveEarlyVideoSelectionWindow(const VideoPictureIdentity& presentedSource) const
 {
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
   const auto observed = m_earlyVideoSelection;
   if (!observed || observed->presentedSource != presentedSource ||
-      !IsEarlyVideoSelectionWindowCurrent(*observed))
+      !IsEarlyVideoSelectionWindowCurrentLocked(*observed))
+  {
+    if (KODI::UTILS::CAUSAL::Enabled())
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_SELECTION_WITNESS_REJECT iteration={} stored={} "
+          "sourceMatch={} generationMatch={} cadenceMatch={} currentMatch={} headMatch={} "
+          "past={} retiring={} submitting={} step={} clockSync={}",
+          KODI::UTILS::CurrentFlightApplicationIteration(), observed.has_value(),
+          observed && observed->presentedSource == presentedSource,
+          observed && observed->observationGeneration == m_earlyVideoSelectionGeneration,
+          observed && (!observed->lateCadenceSide ||
+                       (m_clockSync.m_cadenceHoldEligible && m_clockSync.m_cadenceSide == -1)),
+          observed && observed->current == m_current,
+          observed && !m_queued.empty() && observed->next == m_queued.front(),
+          m_past.HasGeneration(), m_ownerRetirementHandles.size(),
+          CountSlots(RenderSlotState::SUBMITTING), static_cast<int>(m_presentstep),
+          m_clockSync.m_enabled);
     return std::nullopt;
+  }
+  if (KODI::UTILS::CAUSAL::Enabled() && CountSlots(RenderSlotState::SUBMITTING) != 0)
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_SELECTION_RESERVATION_ADMITTED iteration={} current={} head={} observation={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(), observed->presentedSource.sequence,
+        observed->next.ToString(), observed->observationGeneration);
   return observed;
 }
 
@@ -7812,7 +7878,8 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
       m_presentstep != PRESENT_READY || m_queued.empty() ||
       m_queued.front() != observed.next || m_current != observed.current ||
       m_past.HasGeneration() || !m_ownerRetirementHandles.empty() ||
-      CountSlots(RenderSlotState::SUBMITTING) != 0)
+      (CountSlots(RenderSlotState::SUBMITTING) != 0 &&
+       !HasIndependentSelectionReservationLocked(observed)))
     return false;
 
   const auto current = GetCurrentPresentation();
@@ -7826,6 +7893,82 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
       GetPlaybackModeLocked(clock) != KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD)
     return false;
   return true;
+}
+
+bool CRenderManager::HasIndependentSelectionReservationLocked(
+    const EarlyVideoSelectionWindow& observed) const
+{
+  using namespace KODI::VIDEO;
+  // One exact, later decoded reservation may coexist with an already accepted
+  // CURRENT and queue head. It cannot supply the selection witness itself.
+  // The scheduler's existing head check and admission notification remain
+  // authoritative if that reservation subsequently changes the queue.
+  if (CountSlots(RenderSlotState::SUBMITTING) != 1 || m_queued.size() != 1 ||
+      m_processingReexecutionRequested.load())
+    return false;
+  const auto clock = m_dvdClock.GetTimingSnapshot();
+  if (clock.paused || clock.playbackSpeed != 1.0)
+    return false;
+  const auto* current = FindSlotPresentationLocked(observed.current, RenderSlotState::PRESENT_CURRENT);
+  const auto* head = FindSlotPresentationLocked(observed.next, RenderSlotState::QUEUED);
+  if (!current || !head || !current->workTicket || !head->workTicket ||
+      current->request != PresentationRequestType::NORMAL ||
+      head->request != PresentationRequestType::NORMAL ||
+      current->candidateFrameExecutionAuthorization || head->candidateFrameExecutionAuthorization ||
+      !IsRoutineSelectionTailInput(*current, *head, head->colorPolicy) ||
+      ObserveOwnerSubmittedVideoStepLocked(*current->workTicket, head->workTicket, true,
+                                          observed.next, nullptr) !=
+          OwnerSubmittedVideoStep::SELECTION_READY)
+    return false;
+
+  for (int index = 1; index < m_QueueSize; ++index)
+  {
+    const auto& slot = m_slots[index];
+    if (slot.state != RenderSlotState::SUBMITTING)
+      continue;
+    if (!slot.presentation || !slot.selectionReservation)
+      return false;
+    const auto& frame = *slot.presentation;
+    const auto& timing = *slot.selectionReservation;
+    if (!frame.handle.HasGeneration() || frame.handle.index != index ||
+        frame.handle != timing.handle || frame.identity != timing.source ||
+        timing.current != *current->workTicket || timing.head != *head->workTicket ||
+        timing.source.epoch != head->identity.epoch ||
+        timing.source.timelineGeneration != observed.timelineGeneration ||
+        timing.source.sequence <= head->identity.sequence ||
+        !std::isfinite(timing.pts) || timing.pts <= head->pts ||
+        frame.workTicketRevoked || frame.successorWorkTicket || frame.presentationPermit ||
+        frame.candidateFrameExecutionAuthorization)
+      return false;
+
+    // The initial reservation has no materialized frame or backend handle.
+    // Only its exact pre-admission timing observation can qualify it. Once
+    // materialized, recheck the real frame and any issued work ticket.
+    const auto& backend = m_backendHandles[index];
+    if (!backend.HasGeneration())
+      return frame.pts == DVD_NOPTS_VALUE && !frame.workTicket;
+    if (backend != frame.handle || frame.pts != timing.pts ||
+        frame.request != PresentationRequestType::NORMAL ||
+        frame.presentMethod != PRESENT_METHOD_SINGLE || frame.selectedFieldSample ||
+        frame.fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::NONE ||
+        !IsRoutineSelectionTailInput(*head, frame, frame.colorPolicy))
+      return false;
+    if (frame.workTicket)
+    {
+      auto lineage = *frame.workTicket;
+      if (!lineage.IsValid() || lineage.source != frame.identity || lineage.handle != frame.handle ||
+          lineage.identity.value <= head->workTicket->identity.value ||
+          lineage.identity.value > m_nextVideoWorkTicketIdentity)
+        return false;
+      lineage.identity.value = head->workTicket->identity.value;
+      lineage.source = head->identity;
+      lineage.handle = head->handle;
+      if (lineage != *head->workTicket)
+        return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 std::optional<std::chrono::steady_clock::time_point>
@@ -7919,11 +8062,27 @@ bool CRenderManager::ProgressOwnerVideoSelection(
   return true;
 }
 
-bool CRenderManager::ProgressOwnerReadyVideoSelection()
+bool CRenderManager::ProgressOwnerReadyVideoSelection(
+    const KODI::VIDEO::VideoPresentationWorkTicket* expectedSubmitted,
+    std::optional<RenderFrameHandle> expectedHead)
 {
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
-  const auto ready = [this] {
+  const auto ready = [this, expectedSubmitted, expectedHead] {
+    if (expectedHead && (!expectedSubmitted || !expectedHead->HasGeneration() ||
+                         m_queued.empty() || m_queued.front() != *expectedHead))
+      return false;
+    if (expectedSubmitted &&
+        (!expectedSubmitted->IsValid() ||
+         m_videoNativeSubmissionFrontier != std::optional{*expectedSubmitted} ||
+         m_current != expectedSubmitted->handle || !m_showVideo || m_forceNext ||
+         !m_acceptingPresentations || m_ownershipInvariantFailed ||
+         m_admissionClosurePendingRevocation || m_processingReexecutionRequested.load() ||
+         m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+         m_schedulerLifecycleGeneration != expectedSubmitted->schedulerLifecycleGeneration ||
+         m_videoWorkTicketAuthorityGeneration != expectedSubmitted->identity.authorityGeneration ||
+         m_dvdClock.GetTimelineGeneration() != expectedSubmitted->timelineGeneration))
+      return false;
     return m_renderState == STATE_CONFIGURED && m_pRenderer && m_playerPort &&
            !HasActionableResolutionUpdate() && m_presentstep == PRESENT_READY && !m_queued.empty();
   };
@@ -8027,9 +8186,25 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
     const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared,
     bool requireProgressiveSdr,
-    std::optional<RenderFrameHandle> requiredSelectionHead) const
+    std::optional<RenderFrameHandle> requiredSelectionHead,
+    RenderFrameHandle* qualifiedSelectionHead) const
+{
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  return ObserveOwnerSubmittedVideoStepLocked(ticket, prepared, requireProgressiveSdr,
+                                               requiredSelectionHead, qualifiedSelectionHead);
+}
+
+CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVideoStepLocked(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared,
+    bool requireProgressiveSdr,
+    std::optional<RenderFrameHandle> requiredSelectionHead,
+    RenderFrameHandle* qualifiedSelectionHead) const
 {
   using Step = OwnerSubmittedVideoStep;
+  if (qualifiedSelectionHead)
+    *qualifiedSelectionHead = {};
   const auto progressiveSdr = [](const PresentationFrame& frame) {
     using namespace KODI::VIDEO;
     return frame.sourceColorState.classification == VideoSourceClassification::SDR &&
@@ -8039,8 +8214,6 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
            frame.colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
            frame.colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709;
   };
-  std::unique_lock stateLock(m_statelock);
-  std::unique_lock presentationLock(m_presentlock);
   if (m_renderState != STATE_CONFIGURED || !m_pRenderer || m_bTriggerUpdateResolution ||
       m_processingReexecutionRequested.load() || !ticket.IsValid() || m_forceNext ||
       !m_acceptingPresentations || m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
@@ -8096,17 +8269,19 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
   // An accepted producer may be executing a later queued frame. Prove the
   // actual scheduler head and the producer's ordering under the same locks;
   // neither a future source number nor a graph-local ticket is sufficient.
-  if (requiredSelectionHead)
+  if (requiredSelectionHead || qualifiedSelectionHead)
   {
-    if (!prepared || !requireProgressiveSdr || m_queued.empty() ||
-        m_queued.front() != *requiredSelectionHead)
+    if (!prepared || !requireProgressiveSdr || m_presentstep != PRESENT_READY ||
+        m_queued.empty() || (requiredSelectionHead && m_queued.front() != *requiredSelectionHead))
       return Step::UNQUALIFIED;
-    const auto* head = FindSlotPresentationLocked(*requiredSelectionHead, RenderSlotState::QUEUED);
+    const auto actualHead = m_queued.front();
+    const auto* head = FindSlotPresentationLocked(actualHead, RenderSlotState::QUEUED);
     if (!head || !head->workTicket || !qualifiedQueued(*head->workTicket) ||
         head->identity.sequence <= current->identity.sequence ||
-        (prepared->handle != *requiredSelectionHead &&
-         prepared->source.sequence <= head->identity.sequence))
+        (prepared->handle != actualHead && prepared->source.sequence <= head->identity.sequence))
       return Step::UNQUALIFIED;
+    if (qualifiedSelectionHead)
+      *qualifiedSelectionHead = actualHead;
   }
   if (m_presentstep == PRESENT_IDLE && m_queued.empty() && !prepared)
     return Step::PRODUCER_IDLE;
@@ -15953,7 +16128,9 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     std::chrono::milliseconds timeout,
     const std::function<bool()>& interrupt,
     const VideoPictureIdentity& identity,
-    PresentationRequestType request)
+    PresentationRequestType request,
+    const VideoPicture* selectionInput,
+    const KODI::VIDEO::VideoColorPolicyResult* selectionPolicy)
 {
   std::unique_lock lock(m_presentlock);
 
@@ -16111,6 +16288,33 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
   {
     CLog::LogF(LOGERROR, "SLOTREGISTRY free slot disappeared before presentation reservation");
     return finish(BufferWaitResult::TIMEOUT, {}, 8);
+  }
+
+  // Record timing only for the actual decoded input behind one existing
+  // ready queue head. The exact current/head tickets are revalidated by the
+  // owner under the normal state/presentation lock order. An unknown input,
+  // changed output, recovery or reordered PTS keeps the old exclusion.
+  if (selectionInput && selectionPolicy && selectionInput->identity == identity &&
+      request == PresentationRequestType::NORMAL && m_presentstep == PRESENT_READY &&
+      m_queued.size() == 1 && CountSlots(RenderSlotState::SUBMITTING) == 1)
+  {
+    const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+    const auto* head = FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED);
+    if (current && head && current->workTicket && head->workTicket &&
+        current->workTicket->IsValid() && head->workTicket->IsValid() &&
+        m_videoNativeSubmissionFrontier == current->workTicket &&
+        current->request == PresentationRequestType::NORMAL &&
+        head->request == PresentationRequestType::NORMAL &&
+        IsRoutineSelectionTailInput(*head, *selectionInput, *selectionPolicy))
+    {
+      m_slots[reservation->handle.index].selectionReservation = SelectionReservationTiming{
+          *current->workTicket, *head->workTicket, identity, reservation->handle, selectionInput->pts};
+      if (KODI::UTILS::CAUSAL::Enabled())
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+            "VULKAN-FRAME-DISPATCH OWNER_SELECTION_RESERVATION_TIMING source={} head={} current={} generation={}",
+            identity.sequence, head->identity.sequence, current->identity.sequence,
+            reservation->handle.generation);
+    }
   }
 
   // The reservation makes this overlay index stable through picture submission.
@@ -18869,6 +19073,7 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   };
 
   slot.state = next;
+  slot.selectionReservation.reset();
   if (next == RenderSlotState::RETIRING)
   {
     if (std::find(m_ownerRetirementHandles.begin(), m_ownerRetirementHandles.end(), handle) ==

@@ -414,7 +414,9 @@ public:
   // means the scheduler evaluated the exact due frontier, not that it selected.
   [[nodiscard]] bool ProgressOwnerVideoSelection(const KODI::VIDEO::VideoSelectionDeadline& observed);
   //! Evaluate a fresh ready queue frontier without entering FrameMove.
-  bool ProgressOwnerReadyVideoSelection();
+  bool ProgressOwnerReadyVideoSelection(
+      const KODI::VIDEO::VideoPresentationWorkTicket* expectedSubmitted = nullptr,
+      std::optional<RenderFrameHandle> expectedHead = std::nullopt);
   //! Reconcile only exact renderer-retirement obligations on the application owner.
   void ProgressOwnerRendererRetirement();
   //! Restore video GUI admission on an explicit queue-replenishment notification.
@@ -445,7 +447,8 @@ public:
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared = std::nullopt,
       bool requireProgressiveSdr = false,
-      std::optional<RenderFrameHandle> requiredSelectionHead = std::nullopt) const;
+      std::optional<RenderFrameHandle> requiredSelectionHead = std::nullopt,
+      RenderFrameHandle* qualifiedSelectionHead = nullptr) const;
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>
@@ -785,7 +788,9 @@ public:
                                   std::chrono::milliseconds timeout,
                                   const std::function<bool()>& interrupt,
                                   const VideoPictureIdentity& identity,
-                                  PresentationRequestType request);
+                                  PresentationRequestType request,
+                                  const VideoPicture* selectionInput = nullptr,
+                                  const KODI::VIDEO::VideoColorPolicyResult* selectionPolicy = nullptr);
 
   /**
    * Can be called by player for lateness detection. This is done best by
@@ -915,6 +920,14 @@ protected:
 
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrentLocked(
       const EarlyVideoSelectionWindow& observed) const;
+  [[nodiscard]] bool HasIndependentSelectionReservationLocked(
+      const EarlyVideoSelectionWindow& observed) const;
+  [[nodiscard]] OwnerSubmittedVideoStep ObserveOwnerSubmittedVideoStepLocked(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared,
+      bool requireProgressiveSdr,
+      std::optional<RenderFrameHandle> requiredSelectionHead,
+      RenderFrameHandle* qualifiedSelectionHead) const;
   //! Requires m_statelock; deferred display work is not a media selection barrier.
   [[nodiscard]] bool HasActionableResolutionUpdate() const;
   void ServiceFrameMoveSelectionLocked();
@@ -1554,10 +1567,23 @@ protected:
     STALE_GENERATION,
   };
 
+  // Timing-only observation of a decoded input at reservation. It grants no
+  // backend, queue, renderer or presentation ownership. Reset on every slot
+  // transition; AddVideoPicture still performs the complete admission.
+  struct SelectionReservationTiming
+  {
+    KODI::VIDEO::VideoPresentationWorkTicket current;
+    KODI::VIDEO::VideoPresentationWorkTicket head;
+    VideoPictureIdentity source;
+    RenderFrameHandle handle;
+    double pts;
+  };
+
   struct RenderSlotRecord
   {
     RenderSlotState state{RenderSlotState::UNAVAILABLE};
     std::optional<PresentationFrame> presentation;
+    std::optional<SelectionReservationTiming> selectionReservation;
     RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
     bool retirementNotificationPending{false};
     uint64_t physicallyCompletedGeneration{0};

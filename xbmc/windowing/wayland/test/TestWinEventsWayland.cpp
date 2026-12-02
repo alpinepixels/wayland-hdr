@@ -984,6 +984,40 @@ TEST(TestWaylandFrameCallback, FeedbackDeferralRequiresExactLiveOrdinaryProtocol
   EXPECT_FALSE(Access::HasOnlyOutstandingOrdinaryFeedbackForTesting(candidate, 90, surface));
 }
 
+TEST(TestWaylandFrameCallback, FeedbackContinuationRequiresSingleOrdinaryPresentedReceipt)
+{
+  using Access = TEST::WaylandVulkanOutputRealizationTestAccess;
+  using Feedback = CWinSystemWayland::NativePresentationFeedback;
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface{17};
+  CWinSystemWaylandVulkan system;
+  const auto qualifies = [&] {
+    return Access::HasExactOrdinaryPresentedFeedbackInboxForTesting(system, 90, surface);
+  };
+  EXPECT_FALSE(qualifies());
+  Feedback receipt{};
+  receipt.feedbackId = 90;
+  receipt.surfaceIdentityAtSubmission = surface;
+  receipt.result = Feedback::Result::PRESENTED;
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt});
+  EXPECT_TRUE(qualifies());
+  EXPECT_EQ(Access::PendingNativePresentationFeedbackCount(system), 1U);
+  EXPECT_FALSE(Access::HasExactOrdinaryPresentedFeedbackInboxForTesting(system, 89, surface));
+  EXPECT_FALSE(Access::HasExactOrdinaryPresentedFeedbackInboxForTesting(system, 90, {18}));
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt, receipt});
+  EXPECT_FALSE(qualifies());
+  receipt.result = Feedback::Result::DISCARDED;
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt});
+  EXPECT_FALSE(qualifies());
+  receipt.result = Feedback::Result::PRESENTED;
+  receipt.authorityIdentity = 42;
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt});
+  EXPECT_FALSE(qualifies());
+  receipt.authorityIdentity = 0;
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt});
+  Access::SeedOwnerFeedbackForTesting(system, 91, surface);
+  EXPECT_FALSE(qualifies());
+}
+
 TEST(TestWaylandFrameCallback, CallbackDeferralRetainsActualPacingEventAndFeedbackInbox)
 {
   using Access = TEST::WaylandVulkanOutputRealizationTestAccess;

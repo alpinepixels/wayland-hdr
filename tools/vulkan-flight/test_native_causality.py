@@ -154,6 +154,22 @@ class NativeCausalityTest(unittest.TestCase):
             self.assertEqual(w["wake_eligible_reasons"], [9] if outcome == 3 else [5,9])
             self.assertEqual(w["deferred_callback_generation"], 1 if outcome == 3 else None)
 
+    def test_feedback_continuation_requires_exact_completed_dispatch_and_keeps_later_feedback(self):
+        callback = event(11,40,12,[0,1,47,11,2],5)
+        feedback = event(12,40,12,[1,2,90,12,2],9)
+        admit = event(13,83,1,[1,2,0,2,1 << 9,55])
+        complete = event(14,83,4,[1,2,0,2,1 << 9,55])
+        wait = event(15,97,1,[1,2,0,15,30,5,0,1,0,0,47,2])
+        later = event(16,40,12,[2,3,91,16,2],9)
+        end = event(17,97,4,[1,2,0,15,30,5,0,3,17,1,0,3])
+        for completed in (False, True):
+            r = report(callback, feedback, admit, *([complete] if completed else []), wait, later, end)
+            w = r["absolute_waits"][0]
+            self.assertEqual(w["candidate_generations"], [1,2,3])
+            self.assertEqual(w["reconciled_feedback_generation"], 2 if completed else None)
+            self.assertEqual(w["wake_eligible_generations"], [3] if completed else [2,3])
+            self.assertEqual(w["callback_feedback_identity"], 0)
+
     def test_exact_callback_wait_does_not_exclude_foreign_repeated_or_incomplete_evidence(self):
         arm = event(10,97,1,[1,2,0,10,30,0,0,1,0,0,47,90])
         for notifications, after in (([event(11,40,12,[0,1,48,11,2],5)],1),

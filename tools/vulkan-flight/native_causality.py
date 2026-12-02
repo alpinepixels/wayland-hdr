@@ -92,7 +92,9 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                 row["native_media_hints"] = ({"retirement": f[8], "replenishment": f[9]}
                                              if f[7] else None)
                 row["deferred_callback_identity"] = f[10]
-                row["callback_feedback_identity"] = f[11]
+                row["callback_feedback_identity"] = 0 if f[5] & 4 else f[11]
+                if f[5] & 4:
+                    row["feedback_continuation_generation"] = f[11]
             elif op == 4:
                 row.update(after=f[7], end_ns=f[8], notified=bool(f[9]), closed=bool(f[10]))
                 # A nonzero appended result distinguishes prospective admission
@@ -307,6 +309,19 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
             and issues[row["signal"], callback_candidates[0]]["subject"] ==
                 row["deferred_callback_identity"] else None)
         row["deferred_callback_generation"] = deferred_callback
+        feedback_cursor = row.get("feedback_continuation_generation", 0)
+        feedback_issue = issues.get((row["signal"], feedback_cursor))
+        # The second wait carries a consumed reason generation, not a new global
+        # snapshot. Verify the exact dispatch returned before the second wait.
+        feedback_dispatch = (feedback_cursor if feedback_issue and feedback_issue["reason"] == 9
+            and feedback_cursor in row["candidate_generations"]
+            and len(row["candidate_generations"]) == row["after"] - row["before"]
+            and any(dispatches[d]["mask"] == (1 << 9)
+                    and dispatches[d]["iteration"] == row["iteration"]
+                    and dispatches[d]["through"] == feedback_cursor
+                    and dispatches[d].get("returned_ns", row["start_ns"] + 1) <= row["start_ns"]
+                    for d in feedback_issue["dispatches"]) else None)
+        row["reconciled_feedback_generation"] = feedback_dispatch
         def eligible(g):
             reason = issues[row["signal"], g]["reason"]
             if reason == 11:
@@ -317,6 +332,8 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                 return not row["deferred_player_cache_level"]
             if reason == 5:
                 return g != deferred_callback
+            if reason == 9:
+                return g != feedback_dispatch
             return True
         row["wake_eligible_generations"] = [g for g in row["candidate_generations"] if eligible(g)]
         row["wake_eligible_reasons"] = sorted({issues[row["signal"], g]["reason"]

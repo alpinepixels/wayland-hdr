@@ -19011,6 +19011,170 @@ TEST(TestRenderManagerSchedulerBoundary, FreshOwnerSelectionEvaluatesReadyFronti
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
 }
 
+TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExactSubmittedFrontier)
+{
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.selectionAnchored = true;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset()
+    {
+      static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+    }
+  } rendererReset{manager};
+  using Access = CTestRenderManagerFlushAccess;
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  const double now = clock.GetTimingSnapshot().mediaTime;
+  using namespace KODI::VIDEO;
+  const auto qualifySdr = [](auto& frame) {
+    frame.sourceColorState.classification = VideoSourceClassification::SDR;
+    frame.colorPolicy.desiredOutput.mode = VideoOutputMode::SDR;
+    frame.colorPolicy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+    frame.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+    frame.executionScanState = MakeVideoExecutionScanStateFromSource(frame.sourceScanState);
+    frame.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+    frame.fieldRequirement = MakeVideoFieldProcessingRequirement(
+        frame.sourceScanState, frame.executionScanState, frame.sourceTemporalState,
+        VideoScanDeinterlaceIntent::NONE, frame.identity, frame.pts);
+  };
+  auto current = Access::MakeFrame(1, 301, now - 10'000.0);
+  qualifySdr(current);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 1);
+  ASSERT_TRUE(ticket.IsValid());
+  auto next = Access::MakeFrame(2, 302, now + 100'000'000.0);
+  qualifySdr(next);
+  ASSERT_TRUE(Access::AttachIssueTicket(manager, next, 2).IsValid());
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, next);
+  static_cast<void>(Access::ObserveQueueReplenishment(manager, next.handle));
+  const auto evaluations = Access::SchedulerEvaluationCount(manager);
+  EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(&ticket));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations);
+  Access::SetOwnerFrameStep(manager);
+  const auto output = Access::ExactIssueOutput(ticket, 1, 0);
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 1001);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, KODI::VIDEO::VideoPresentationIssueResult::ACCEPTED,
+                                      KODI::VIDEO::VideoPresentationNativeAttemptIdentity{1, 1, 1, 2, 2});
+  ASSERT_TRUE(manager.ProgressOwnerSubmittedVideoStep(ticket));
+  ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+      1001, KODI::VIDEO::VideoPresentationFeedbackOutcome::PRESENTED));
+  auto foreign = ticket;
+  ++foreign.runtimeGeneration;
+  EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(&foreign));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations);
+  EXPECT_FALSE(manager.ObserveEarlyVideoSelectionWindow(current.identity));
+  EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(&ticket, current.handle));
+  EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(nullptr, next.handle));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations);
+  ASSERT_TRUE(manager.ProgressOwnerReadyVideoSelection(&ticket, next.handle));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+  EXPECT_EQ(Access::FrameMoveCount(manager), 0U);
+  const auto observation = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  ASSERT_TRUE(manager.CommitOwnerVideoSelectionWindow(*observation));
+  EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(&ticket));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+
+  volatile std::atomic_bool stop{false};
+  VideoPicture incoming;
+  incoming.identity = {1, 303, 1};
+  incoming.pts = next.pts + 40'000.0;
+  incoming.sourceColorState = next.sourceColorState;
+  incoming.sourceScanState = next.sourceScanState;
+  incoming.executionScanState = next.executionScanState;
+  incoming.sourceTemporalState = next.sourceTemporalState;
+  incoming.sourceDisplayGeometry = next.sourceDisplayGeometry;
+  incoming.stereoMode = next.stereoMode;
+  const auto reserve = [&](const VideoPicture* input,
+                           const VideoColorPolicyResult* policy,
+                           CRenderManager::PresentationRequestType request =
+                               CRenderManager::PresentationRequestType::NORMAL) {
+    return manager.WaitForBuffer(stop, 0ms, {}, incoming.identity, request, input, policy).reservation;
+  };
+  auto reservation = reserve(nullptr, nullptr);
+  ASSERT_TRUE(reservation.IsValid());
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  ASSERT_TRUE(manager.CancelPresentation(reservation));
+
+  const double laterPts = incoming.pts;
+  incoming.pts = next.pts - 1.0; // later sequence is not proof of later queue timing.
+  reservation = reserve(&incoming, &next.colorPolicy);
+  ASSERT_TRUE(reservation.IsValid());
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  ASSERT_TRUE(manager.CancelPresentation(reservation));
+  incoming.pts = laterPts;
+  auto changedPolicy = next.colorPolicy;
+  ++changedPolicy.displayGeneration;
+  reservation = reserve(&incoming, &changedPolicy);
+  ASSERT_TRUE(reservation.IsValid());
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  ASSERT_TRUE(manager.CancelPresentation(reservation));
+  reservation = reserve(&incoming, &next.colorPolicy,
+                        CRenderManager::PresentationRequestType::RECOVERY);
+  ASSERT_TRUE(reservation.IsValid());
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  ASSERT_TRUE(manager.CancelPresentation(reservation));
+  reservation = reserve(&incoming, &next.colorPolicy);
+  ASSERT_TRUE(reservation.IsValid());
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  EXPECT_TRUE(manager.ObserveEarlyVideoSelectionWindow(current.identity));
+  EXPECT_TRUE(manager.CommitOwnerVideoSelectionWindow(*observation));
+  EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(&ticket));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+
+  // Materializing that exact reservation retains the proof only while the
+  // actual input still agrees with the original timing and output contract.
+  auto submitting = next;
+  submitting.handle = reservation.handle;
+  submitting.identity = reservation.identity;
+  submitting.pts = incoming.pts;
+  submitting.workTicket.reset();
+  Access::SetSubmitting(manager, submitting);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  submitting.pts = next.pts - 1.0;
+  Access::SetSubmitting(manager, submitting);
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  submitting.pts = incoming.pts;
+  Access::SetSubmitting(manager, submitting);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  const auto incomingTicket = Access::AttachIssueTicket(manager, submitting, 3);
+  ASSERT_TRUE(incomingTicket.IsValid());
+  Access::SetSubmitting(manager, submitting);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  ++submitting.workTicket->runtimeGeneration;
+  Access::SetSubmitting(manager, submitting);
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  submitting.workTicket = incomingTicket;
+  ++submitting.colorPolicy.displayGeneration;
+  Access::SetSubmitting(manager, submitting);
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  submitting.colorPolicy = next.colorPolicy;
+  Access::SetSubmitting(manager, submitting);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  ASSERT_TRUE(manager.CancelPresentation(reservation));
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  reservation = reserve(&incoming, &next.colorPolicy);
+  ASSERT_TRUE(reservation.IsValid());
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  ASSERT_TRUE(manager.CancelPresentation(reservation));
+  EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(&ticket));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+}
+
 TEST(TestRenderManagerSchedulerBoundary, DeferredBackgroundResolutionDoesNotStrandSelection)
 {
   CRecordingOutputCommandWinSystem winSystem;
@@ -19382,6 +19546,16 @@ TEST(TestRenderManagerSchedulerBoundary, OwnerProducerWaitRequiresExactSubmitted
   Access::SetQueued(manager, tail);
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, true, queued.handle),
             Step::SELECTION_READY);
+  RenderFrameHandle qualifiedHead;
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, true, std::nullopt,
+                                                   &qualifiedHead), Step::SELECTION_READY);
+  EXPECT_EQ(qualifiedHead, queued.handle);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared, true, std::nullopt,
+                                                   &qualifiedHead), Step::SELECTION_READY);
+  EXPECT_EQ(qualifiedHead, queued.handle);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, true, tail.handle,
+                                                   &qualifiedHead), Step::UNQUALIFIED);
+  EXPECT_FALSE(qualifiedHead.HasGeneration());
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, true, tail.handle),
             Step::UNQUALIFIED);
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, false, queued.handle),

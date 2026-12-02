@@ -206,6 +206,11 @@ public:
         m_previousFrameCallbackGeneration = m_reasonGenerations[ReasonIndex(reason)];
         m_frameCallbackNotificationIdentity = relatedIdentity;
       }
+      if (reason == ApplicationWakeReason::PRESENTATION_FEEDBACK)
+      {
+        m_previousFeedbackGeneration = m_reasonGenerations[ReasonIndex(reason)];
+        m_feedbackNotificationIdentity = relatedIdentity;
+      }
       m_reasonGenerations[ReasonIndex(reason)] = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
@@ -312,6 +317,8 @@ public:
     // Still GUI work: only a qualified bounded selection wait may share its
     // execution. Do not advance the GUI generation or acknowledge this reason.
     bool deferPlayerCacheLevel{false};
+    // Exact feedback already consumed by the owner. Never a fresh global snapshot.
+    Generation feedback{};
 
     static constexpr NativeMediaWaitHints FromServicedGenerations(
         Generation retirement, Generation replenishmentAdmission, Generation preparation,
@@ -353,6 +360,23 @@ public:
            !HasNativeMediaWorkLocked(observed, deferQueueTail, reconciled, callbackIdentity);
   }
 
+  //! Classify the exact feedback returned by the earlier wait without acknowledging it.
+  //! The callback must be the same one whose completion probe already qualified.
+  [[nodiscard]] std::optional<Generation> ObserveNativeMediaFeedbackContinuation(
+      Generation observed, Generation returned, bool deferQueueTail,
+      NativeMediaWaitHints reconciled, uint64_t callbackIdentity, uint64_t feedbackIdentity) const
+  {
+    std::lock_guard lock(m_mutex);
+    const auto feedback = m_reasonGenerations[ReasonIndex(ApplicationWakeReason::PRESENTATION_FEEDBACK)];
+    if (!feedbackIdentity || m_feedbackNotificationIdentity != feedbackIdentity ||
+        feedback <= observed || feedback > returned || m_previousFeedbackGeneration > observed ||
+        !IsSingleNewFrameCallbackLocked(observed, callbackIdentity))
+      return std::nullopt;
+    reconciled.feedback = feedback;
+    return HasNativeMediaWorkLocked(observed, deferQueueTail, reconciled, callbackIdentity)
+               ? std::nullopt : std::optional{feedback};
+  }
+
 private:
   bool IsSingleNewFrameCallbackLocked(Generation observed, uint64_t identity) const noexcept
   {
@@ -371,10 +395,13 @@ private:
     // A foreign or second callback and all independent work remain actionable.
     const bool deferCallback = IsSingleNewFrameCallbackLocked(observed,
                                                               deferredFrameCallbackIdentity);
-    const auto excluded = retirement | replenishment | (deferCallback ? callback : 0) |
+    constexpr auto feedback = ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK);
+    const auto excluded = retirement | replenishment | feedback | (deferCallback ? callback : 0) |
         (reconciled.deferPlayerCacheLevel ? ReasonBit(ApplicationWakeReason::PLAYER_CACHE_LEVEL)
                                          : 0);
     return m_closed || LatestGenerationLocked(~excluded) > observed ||
+           m_reasonGenerations[ReasonIndex(ApplicationWakeReason::PRESENTATION_FEEDBACK)] >
+               std::max(observed, reconciled.feedback) ||
            m_reasonGenerations[ReasonIndex(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT)] >
                std::max(observed, reconciled.retirement) ||
            (!deferQueueTail &&
@@ -443,5 +470,7 @@ private:
   std::array<Generation, REASON_COUNT> m_reasonGenerations{};
   Generation m_previousFrameCallbackGeneration{};
   uint64_t m_frameCallbackNotificationIdentity{};
+  Generation m_previousFeedbackGeneration{};
+  uint64_t m_feedbackNotificationIdentity{};
   bool m_closed{false};
 };
