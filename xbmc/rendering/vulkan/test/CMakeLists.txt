@@ -87,8 +87,6 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                              ${CMAKE_SOURCE_DIR}/xbmc ${GTEST_INCLUDE_DIR})
   target_link_libraries(vulkan-libplacebo-submit-trace-qualification PRIVATE
                         ${VULKAN_LIBRARY} ${GTEST_LIBRARY_RELEASE})
-  add_test(NAME vulkan-libplacebo-submit-trace-qualification
-           COMMAND vulkan-libplacebo-submit-trace-qualification)
   set_target_properties(vulkan-libplacebo-submit-trace-qualification PROPERTIES
                         FOLDER "Build Utilities/tests")
   add_executable(vulkan-libplacebo-host-qualification
@@ -103,6 +101,8 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp)
   target_include_directories(vulkan-libplacebo-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)
+  target_compile_definitions(vulkan-libplacebo-host-qualification PRIVATE
+                             KODI_VULKAN_HOST_QUALIFICATION)
   target_link_libraries(vulkan-libplacebo-host-qualification PRIVATE
                         ${APP_NAME_LC}::LibPlacebo
                         ${APP_NAME_LC}::Waylandpp

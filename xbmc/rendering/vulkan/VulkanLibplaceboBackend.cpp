@@ -2,7 +2,11 @@
 
 #include "VulkanLibplaceboSubmitTrace.h"
 #include "utils/FlightRecorder.h"
+#if defined(KODI_VULKAN_HOST_QUALIFICATION)
+#include <cstdio>
+#else
 #include "utils/log.h"
+#endif
 
 #include <atomic>
 #include <utility>
@@ -19,7 +23,14 @@ std::atomic<uint64_t> g_nextLibplaceboExecutionId{1};
 // without this a render failure reaches Kodi as an unexplained BACKEND_ERROR.
 void VulkanLibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* msg)
 {
+#if defined(KODI_VULKAN_HOST_QUALIFICATION)
+  // The standalone host qualification has no application logger.
+  std::fprintf(stderr, "vulkan-libplacebo [%s]: %s\n",
+               level <= PL_LOG_ERR ? "error" : "warning",
+               msg ? msg : "");
+#else
   CLog::Log(level <= PL_LOG_ERR ? LOGERROR : LOGWARNING, "vulkan-libplacebo: {}", msg);
+#endif
 }
 bool ValidFeatures(const VkPhysicalDeviceFeatures2& features,
                    const VkPhysicalDeviceVulkan12Features& features12,

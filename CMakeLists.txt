@@ -879,6 +879,15 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING
   endif()
 endif()
 
+
+# Register the standalone submit-trace executable in the root test suite.
+if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING
+   AND TARGET vulkan-libplacebo-submit-trace-qualification)
+  add_test(
+    NAME vulkan-libplacebo-submit-trace-qualification
+    COMMAND vulkan-libplacebo-submit-trace-qualification)
+endif()
+
 # Status
 message(STATUS "#---- CONFIGURATION ----#")
 foreach(msg ${final_message})
