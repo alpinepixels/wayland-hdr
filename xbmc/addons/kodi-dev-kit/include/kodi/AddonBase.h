@@ -2081,7 +2081,7 @@ inline void ATTR_DLL_LOCAL Log(const ADDON_LOG loglevel, const char* format, ...
   extern "C" ATTR_DLL_EXPORT const KodiToAddonFuncTable_VFSOperations_V1* \
       ADDON_GetVFSOperations(uint32_t requestedVersion) \
   { \
-    return static_cast<kodi::addon::CAddonBase*>(CPrivateBase::m_interface->addonBase) \
+    return static_cast<kodi::addon::CAddonBase*>(::kodi::addon::CPrivateBase::m_interface->addonBase) \
         ->GetVFSOperations(requestedVersion); \
   } \
   AddonGlobalInterface* kodi::addon::CPrivateBase::m_interface = nullptr;

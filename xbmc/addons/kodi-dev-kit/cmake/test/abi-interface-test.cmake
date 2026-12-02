@@ -179,3 +179,21 @@ int main()
     endif()
   endforeach()
 endif()
+
+# Header inclusion alone does not instantiate ADDONCREATOR.
+# Exercise its actual shared-library entry points independently of Kodi.
+if(NOT CMAKE_CROSSCOMPILING
+   AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+
+  enable_testing()
+
+  add_test(
+    NAME TestAddonCreatorSourceSDK
+    COMMAND ${CMAKE_COMMAND}
+            "-DCXX=${CMAKE_CXX_COMPILER}"
+            "-DNM=${CMAKE_NM}"
+            "-DSDK_INCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/test/addoncreator"
+            -P "${CMAKE_CURRENT_LIST_DIR}/AddonCreatorSmokeTest.cmake")
+endif()

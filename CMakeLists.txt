@@ -810,6 +810,42 @@ configure_file(${CMAKE_SOURCE_DIR}/cmake/scripts/common/AddonHelpers.cmake
 configure_file(${CMAKE_SOURCE_DIR}/cmake/scripts/common/AddOptions.cmake
                ${CORE_BUILD_DIR}/lib/${APP_NAME_LC}/AddOptions.cmake COPYONLY)
 
+
+# Qualify the external binary add-on entry points against both the
+# canonical SDK and the SDK exported for third-party developers.
+if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING
+   AND NOT CMAKE_CROSSCOMPILING
+   AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+
+  set(_addon_sdk_test
+      "${CMAKE_SOURCE_DIR}/xbmc/addons/kodi-dev-kit/cmake/test/AddonCreatorSmokeTest.cmake")
+
+  get_filename_component(_exported_sdk_include
+                         "${APP_INCLUDE_DIR}" DIRECTORY)
+
+  add_test(
+    NAME TestAddonCreatorSourceSDK
+    COMMAND ${CMAKE_COMMAND}
+            "-DCXX=${CMAKE_CXX_COMPILER}"
+            "-DNM=${CMAKE_NM}"
+            "-DSDK_INCLUDE=${CMAKE_SOURCE_DIR}/xbmc/addons/kodi-dev-kit/include"
+            "-DTEST_DIR=${CMAKE_BINARY_DIR}/test/addoncreator-source"
+            -P "${_addon_sdk_test}")
+
+  add_test(
+    NAME TestAddonCreatorExportedSDK
+    COMMAND ${CMAKE_COMMAND}
+            "-DCXX=${CMAKE_CXX_COMPILER}"
+            "-DNM=${CMAKE_NM}"
+            "-DSDK_INCLUDE=${_exported_sdk_include}"
+            "-DTEST_DIR=${CMAKE_BINARY_DIR}/test/addoncreator-exported"
+            -P "${_addon_sdk_test}")
+
+  unset(_addon_sdk_test)
+  unset(_exported_sdk_include)
+endif()
+
 # Status
 message(STATUS "#---- CONFIGURATION ----#")
 foreach(msg ${final_message})
