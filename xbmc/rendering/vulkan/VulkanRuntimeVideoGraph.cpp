@@ -250,6 +250,7 @@ VulkanRuntimeVideoGraph::ObserveProducerStateOwned(const OperationClaim& claim) 
   facts.pendingSubmission = m_pendingSubmission.has_value();
   if (m_pendingSubmission)
   {
+    facts.pendingSubmissionAccepted = m_pendingSubmission->acceptedForSelectionTiming;
     facts.pendingSource = m_pendingSubmission->identity;
     facts.pendingHandle = m_pendingSubmission->handle;
   }
@@ -1140,9 +1141,14 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
   {
     SetPublicationSourceAuthority(picture.identity);
+    using KODI::VIDEO::LIBPLACEBO::RendererCompletionState;
+    const bool acceptedForSelectionTiming = result.completion &&
+        result.completion->IsExactFor(ExecutionContext(), result.work) &&
+        (result.completion->state == RendererCompletionState::PENDING ||
+         result.completion->state == RendererCompletionState::COMPLETE);
     m_pendingSubmission = PendingSubmission{picture.identity, *execution.Handle(),
                                             ResolveCompositionColor(color),
-                                            field.outputOperation};
+                                            field.outputOperation, acceptedForSelectionTiming};
   }
   else if (m_producer->HasActiveTransaction())
   {
@@ -1152,7 +1158,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
     // publication source is not advanced, so reconciliation contains it, never publishes it.
     m_pendingSubmission = PendingSubmission{picture.identity, *execution.Handle(),
                                             ResolveCompositionColor(color),
-                                            field.outputOperation};
+                                            field.outputOperation, false};
   }
   return result;
 }

@@ -590,6 +590,28 @@ inline bool CanDeferQueueTailAtPresentationWait(
          (!current.presentationRelease || until <= *current.presentationRelease);
 }
 
+//! Tail append cannot advance a certified scheduler head. Unlike feedback waits,
+//! an exact selection wait uses its already committed absolute deadline.
+//! Never extend that deadline; the 1ms retry remains bounded independently.
+inline bool CanDeferQueueTailAtSelectionWait(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point until,
+    bool exactExecution,
+    bool quietGui) noexcept
+{
+  if (!quietGui || exactExecution || pass.ownerReobserve || pass.idleAwaitingOutput ||
+      pass.idleAwaitingAdmission || pass.idleAwaitingVideoAdmission || pass.idleAwaitingRelease ||
+      pass.ownerProducerIdle || pass.settledGui || pass.frameCallbackPending ||
+      pass.idleAwaitingFeedback || !pass.idleAwaitingVideoSelection ||
+      current.presentationRelease || until <= now)
+    return false;
+  if (pass.ownerDeadline)
+    return current.videoSelection == pass.ownerDeadline && until <= *pass.ownerDeadline;
+  return !current.videoSelection && until <= now + std::chrono::milliseconds(1);
+}
+
 //! Scheduling bound only; does not grant rendering or presentation authority.
 inline float RetainedGuiFeedbackWaitBoundMs(float ordinaryBoundMs,
                                             float refreshHz,

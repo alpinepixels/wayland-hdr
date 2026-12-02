@@ -443,7 +443,9 @@ public:
   //! with selection only while it names an authentic queued successor.
   [[nodiscard]] OwnerSubmittedVideoStep ObserveOwnerSubmittedVideoStep(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
-      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared = std::nullopt) const;
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared = std::nullopt,
+      bool requireProgressiveSdr = false,
+      std::optional<RenderFrameHandle> requiredSelectionHead = std::nullopt) const;
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>

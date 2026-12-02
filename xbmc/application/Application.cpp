@@ -1932,20 +1932,26 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     // A notification-complete GUI traversal has no maintenance deadline. Its
     // retained generation still qualifies a quiet wait. Do not require the
     // obsolete periodic fallback in order to share a routine tail notification.
-    const bool quietPresentationWait =
-        (pass.frameCallbackPending || pass.idleAwaitingFeedback) && ownerObservation &&
+    const bool quietNativeMediaWait =
+        (pass.frameCallbackPending || pass.idleAwaitingFeedback ||
+         pass.idleAwaitingVideoSelection) && ownerObservation &&
         ownerObservation->informationDependenciesComplete && !currentGuiActive() &&
         m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
         appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration &&
         GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution();
     const auto presentationDeferrals =
         KODI::APPLICATION::CanDeferQueueTailAtPresentationWait(
-            pass, current, now, until, exactExecution, quietPresentationWait, true)
+            pass, current, now, until, exactExecution, quietNativeMediaWait, true)
             ? currentWinSystem->ObserveOwnerPresentationWaitDeferrals(
                   pass.frameCallbackPending ? pendingFrameCallbackIdentity : 0,
                   pass.idleAwaitingFeedback)
             : OwnerPresentationWaitDeferrals{};
-    const bool deferQueueTail = deferReleaseQueueTail || presentationDeferrals.queueTail;
+    const bool deferSelectionQueueTail =
+        KODI::APPLICATION::CanDeferQueueTailAtSelectionWait(
+            pass, current, now, until, exactExecution, quietNativeMediaWait) &&
+        currentWinSystem->CanDeferVideoQueueReplenishmentForSelection(current.videoSelection);
+    const bool deferQueueTail = deferReleaseQueueTail || presentationDeferrals.queueTail ||
+                                deferSelectionQueueTail;
     if (KODI::UTILS::CAUSAL::Enabled())
     {
       const auto ns = [](const auto& time) {

@@ -353,6 +353,13 @@ public:
     return {};
   }
 
+  //! Certify a queue-tail notification for an existing selection wait only.
+  [[nodiscard]] virtual bool CanDeferVideoQueueReplenishmentForSelection(
+      std::optional<std::chrono::steady_clock::time_point> /*deadline*/)
+  {
+    return false;
+  }
+
   //! Revalidate the same prospective continuation after its exact callback has
   //! notified the owner. Only positive GPU completion permits sharing feedback.
   [[nodiscard]] virtual bool CanContinueOwnerPresentationWaitAfterCallback(

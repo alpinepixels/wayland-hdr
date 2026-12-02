@@ -8023,9 +8023,20 @@ bool CRenderManager::ProgressOwnerSubmittedVideoStep(
 
 CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVideoStep(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
-    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared) const
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared,
+    bool requireProgressiveSdr,
+    std::optional<RenderFrameHandle> requiredSelectionHead) const
 {
   using Step = OwnerSubmittedVideoStep;
+  const auto progressiveSdr = [](const PresentationFrame& frame) {
+    using namespace KODI::VIDEO;
+    return frame.sourceColorState.classification == VideoSourceClassification::SDR &&
+           frame.fieldRequirement.sourceScan.scan == VideoSourceScanType::PROGRESSIVE &&
+           frame.fieldRequirement.executionScan.scan == VideoSourceScanType::PROGRESSIVE &&
+           frame.fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::NONE &&
+           frame.colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
+           frame.colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709;
+  };
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
   if (m_renderState != STATE_CONFIGURED || !m_pRenderer || m_bTriggerUpdateResolution ||
@@ -8043,15 +8054,14 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
       current->workTicketRevoked || current->successorWorkTicket ||
       current->presentationEligibility != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE ||
       current->presentMethod != PRESENT_METHOD_SINGLE || current->selectedFieldSample ||
-      current->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+      current->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB ||
+      (requireProgressiveSdr && !progressiveSdr(*current)))
     return Step::UNQUALIFIED;
 
-  if (prepared)
+  const auto qualifiedQueued = [&](const KODI::VIDEO::VideoPresentationWorkTicket& next)
   {
-    // The prepared target is not a new execution obligation once production is
-    // complete. Prove its queued role under the same locks as CURRENT; neither
-    // its existence nor a ticket for a retired/selected frame qualifies a wait.
-    const auto& next = *prepared;
+    // Prove the queued role under the same locks as CURRENT. A graph-local
+    // ticket or a ticket for a retired/selected frame cannot qualify a wait.
     if (!next.IsValid() || next.identity.authorityGeneration != ticket.identity.authorityGeneration ||
         next.identity.value > m_nextVideoWorkTicketIdentity ||
         next.schedulerLifecycleGeneration != ticket.schedulerLifecycleGeneration ||
@@ -8069,12 +8079,31 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
         next.displayPolicyGeneration != ticket.displayPolicyGeneration ||
         next.settingsPolicyGeneration != ticket.settingsPolicyGeneration ||
         std::find(m_queued.begin(), m_queued.end(), next.handle) == m_queued.end())
-      return Step::UNQUALIFIED;
+      return false;
     const auto* queued = FindSlotPresentationLocked(next.handle, RenderSlotState::QUEUED);
     if (!queued || queued->identity != next.source || queued->workTicket != next ||
         queued->workTicketRevoked || queued->successorWorkTicket ||
         queued->presentMethod != PRESENT_METHOD_SINGLE || queued->selectedFieldSample ||
-        queued->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
+        queued->fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB ||
+        (requireProgressiveSdr && !progressiveSdr(*queued)))
+      return false;
+    return true;
+  };
+  if (prepared && !qualifiedQueued(*prepared))
+    return Step::UNQUALIFIED;
+  // An accepted producer may be executing a later queued frame. Prove the
+  // actual scheduler head and the producer's ordering under the same locks;
+  // neither a future source number nor a graph-local ticket is sufficient.
+  if (requiredSelectionHead)
+  {
+    if (!prepared || !requireProgressiveSdr || m_queued.empty() ||
+        m_queued.front() != *requiredSelectionHead)
+      return Step::UNQUALIFIED;
+    const auto* head = FindSlotPresentationLocked(*requiredSelectionHead, RenderSlotState::QUEUED);
+    if (!head || !head->workTicket || !qualifiedQueued(*head->workTicket) ||
+        head->identity.sequence <= current->identity.sequence ||
+        (prepared->handle != *requiredSelectionHead &&
+         prepared->source.sequence <= head->identity.sequence))
       return Step::UNQUALIFIED;
   }
   if (m_presentstep == PRESENT_IDLE && m_queued.empty() && !prepared)

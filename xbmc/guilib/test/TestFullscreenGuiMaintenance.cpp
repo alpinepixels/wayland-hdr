@@ -164,6 +164,29 @@ TEST(TestFullscreenGuiMaintenance, QueueTailSharesOnlyQualifiedBoundedPresentati
   EXPECT_FALSE(eligible(now + 15ms));
 }
 
+TEST(TestFullscreenGuiMaintenance, QueueTailSharesExactSelectionOrBoundedRetry)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = now + 27ms;
+  const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+  ASSERT_TRUE(pass);
+  EXPECT_TRUE(CanDeferQueueTailAtSelectionWait(*pass, deadlines, now, now + 27ms, false, true));
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(*pass, deadlines, now, now + 28ms, false, true));
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(*pass, deadlines, now, now + 27ms, true, true));
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(*pass, deadlines, now, now + 27ms, false, false));
+  deadlines.videoSelection = now + 26ms;
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(*pass, deadlines, now, now + 26ms, false, true));
+  deadlines.videoSelection.reset();
+  OwnerRenderPassOpportunity retry;
+  retry.idleAwaitingVideoSelection = true;
+  EXPECT_TRUE(CanDeferQueueTailAtSelectionWait(retry, deadlines, now, now + 1ms, false, true));
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(retry, deadlines, now, now + 2ms, false, true));
+  deadlines.presentationRelease = now + 1ms;
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(retry, deadlines, now, now + 1ms, false, true));
+}
+
 TEST(TestFullscreenGuiMaintenance, NativeWaitUsesCurrentAbsoluteDeadlineWithoutGuiWitness)
 {
   using namespace KODI::APPLICATION;

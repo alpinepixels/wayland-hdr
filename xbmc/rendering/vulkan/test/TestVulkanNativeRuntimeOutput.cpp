@@ -3639,6 +3639,52 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(concurrentReconcile->status,
             KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY);
   EXPECT_TRUE(graph->HasPendingSubmission());
+  const auto producer = graph->ObserveProducerState();
+  ASSERT_EQ(producer.status, VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED);
+  ASSERT_TRUE(producer.facts);
+  EXPECT_TRUE(producer.facts->pendingSubmissionAccepted);
+  EXPECT_TRUE(producer.facts->HasAcceptedSelectionTimingSubmission());
+  EXPECT_TRUE(producer.facts->HasAcceptedQueuedSelectionInput(ticket.handle));
+  EXPECT_FALSE(producer.facts->HasOnlySelectionInputs(false));
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().video)
+      << "timing certificate cannot retire active producer ownership";
+  auto facts = *producer.facts;
+  for (const auto member : {&VulkanRuntimeVideoGraph::ProducerStateFacts::pendingBobOperation,
+                            &VulkanRuntimeVideoGraph::ProducerStateFacts::preparedRead,
+                            &VulkanRuntimeVideoGraph::ProducerStateFacts::outstandingReadOwnership,
+                            &VulkanRuntimeVideoGraph::ProducerStateFacts::outstandingPreparationResource})
+  {
+    facts.*member = true;
+    EXPECT_FALSE(facts.HasAcceptedQueuedSelectionInput(ticket.handle));
+    facts.*member = false;
+  }
+  facts.pendingSubmissionAccepted = false;
+  EXPECT_FALSE(facts.HasAcceptedSelectionTimingSubmission());
+  EXPECT_FALSE(facts.HasAcceptedQueuedSelectionInput(ticket.handle));
+  facts = *producer.facts;
+  facts.pendingSource.reset();
+  EXPECT_FALSE(facts.HasAcceptedQueuedSelectionInput(ticket.handle));
+  facts = *producer.facts;
+  facts.pendingHandle.reset();
+  EXPECT_FALSE(facts.HasAcceptedQueuedSelectionInput(ticket.handle));
+  facts = *producer.facts;
+  auto wrongHead = ticket.handle;
+  ++wrongHead.generation;
+  EXPECT_FALSE(facts.HasAcceptedQueuedSelectionInput(wrongHead));
+  auto tail = ticket;
+  ++tail.source.sequence;
+  ++tail.identity.value;
+  ++tail.handle.index;
+  ++tail.handle.generation;
+  ASSERT_TRUE(tail.IsValid());
+  facts.pendingWorkTicket = tail;
+  facts.pendingSource = tail.source;
+  facts.pendingHandle = tail.handle;
+  facts.preparedCandidateTicket = ticket;
+  EXPECT_TRUE(facts.HasAcceptedQueuedSelectionInput(ticket.handle));
+  EXPECT_FALSE(facts.HasAcceptedQueuedSelectionInput(tail.handle));
+  facts.preparedCandidateTicket->source.sequence = tail.source.sequence + 1;
+  EXPECT_FALSE(facts.HasAcceptedQueuedSelectionInput(ticket.handle));
 
   const auto completed = graph->ReconcilePendingSubmission();
   EXPECT_EQ(completed.status,
