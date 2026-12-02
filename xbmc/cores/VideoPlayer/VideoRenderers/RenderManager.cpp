@@ -7838,6 +7838,18 @@ CRenderManager::GetCurrentEarlyVideoSelectionDeadline(
   return observed.deadline;
 }
 
+bool CRenderManager::HasActionableResolutionUpdate() const
+{
+  if (!m_bTriggerUpdateResolution)
+    return false;
+
+  // UpdateResolution only consumes its request in fullscreen video on a
+  // fullscreen root. A deferred display request must not strand media selection.
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  return !winSystem || (winSystem->GetGfxContext().IsFullScreenVideo() &&
+                        winSystem->GetGfxContext().IsFullScreenRoot());
+}
+
 bool CRenderManager::ProgressOwnerVideoSelection(
     const KODI::VIDEO::VideoSelectionDeadline& observed)
 {
@@ -7847,7 +7859,7 @@ bool CRenderManager::ProgressOwnerVideoSelection(
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
   if (!IsEarlyVideoSelectionWindowCurrentLocked(observed.witness) ||
-      m_bTriggerUpdateResolution || !m_playerPort)
+      HasActionableResolutionUpdate() || !m_playerPort)
   {
     if (m_ownerVideoSelectionGeneration == observed.witness.observationGeneration)
       m_ownerVideoSelectionGeneration = 0;
@@ -7879,7 +7891,7 @@ bool CRenderManager::ProgressOwnerVideoSelection(
   presentationLock.unlock();
   CheckEnableClockSync();
   presentationLock.lock();
-  if (m_bTriggerUpdateResolution ||
+  if (HasActionableResolutionUpdate() ||
       !IsEarlyVideoSelectionWindowCurrentLocked(observed.witness))
   {
     if (m_ownerVideoSelectionGeneration == observed.witness.observationGeneration)
@@ -7911,7 +7923,7 @@ bool CRenderManager::ProgressOwnerReadyVideoSelection()
   std::unique_lock presentationLock(m_presentlock);
   const auto ready = [this] {
     return m_renderState == STATE_CONFIGURED && m_pRenderer && m_playerPort &&
-           !m_bTriggerUpdateResolution && m_presentstep == PRESENT_READY && !m_queued.empty();
+           !HasActionableResolutionUpdate() && m_presentstep == PRESENT_READY && !m_queued.empty();
   };
   if (!ready() || (m_ownerVideoSelectionGeneration != 0 && m_earlyVideoSelection &&
                    m_earlyVideoSelection->observationGeneration == m_ownerVideoSelectionGeneration &&
@@ -7988,7 +8000,8 @@ bool CRenderManager::ProgressOwnerSubmittedVideoStep(
       ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
       ticket.identity.value > m_nextVideoWorkTicketIdentity ||
       ticket.schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
-      ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration())
+      ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration() ||
+      m_videoNativeSubmissionFrontier != std::optional{ticket})
     return false;
 
   const auto* current = FindSlotPresentationLocked(ticket.handle, RenderSlotState::PRESENT_CURRENT);

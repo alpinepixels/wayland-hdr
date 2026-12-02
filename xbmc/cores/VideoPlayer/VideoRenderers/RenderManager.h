@@ -429,6 +429,7 @@ public:
   bool ProgressOwnerPresentationFlip();
   //! Consume the single-step CURRENT frame after exact native output submission.
   //! The caller must supply the ticket carried by the accepted output, not a fresh observation.
+  //! The exact accepted native-submission frontier must also match that ticket.
   bool ProgressOwnerSubmittedVideoStep(const KODI::VIDEO::VideoPresentationWorkTicket& ticket);
   enum class OwnerSubmittedVideoStep
   {
@@ -912,6 +913,8 @@ protected:
 
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrentLocked(
       const EarlyVideoSelectionWindow& observed) const;
+  //! Requires m_statelock; deferred display work is not a media selection barrier.
+  [[nodiscard]] bool HasActionableResolutionUpdate() const;
   void ServiceFrameMoveSelectionLocked();
   void InvalidateEarlyVideoSelectionForFrameMove();
   void PrepareNextRender();

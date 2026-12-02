@@ -334,6 +334,34 @@ TEST(TestFullscreenGuiMaintenance, NativeWaitBoundsOnlyActionablePresentationFro
             OwnerNativeWork::VIDEO_SELECTION);
 }
 
+TEST(TestFullscreenGuiMaintenance, BackgroundVideoSelectionDoesNotAuthorizeIndependentPresent)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = now + 3ms;
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now, true, true, false),
+            OwnerNativeWork::NONE);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now + 3ms, false, true, false),
+            OwnerNativeWork::VIDEO_SELECTION);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now + 3ms, true, true, false),
+            OwnerNativeWork::VIDEO_SELECTION);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now + 3ms, true, false, false),
+            OwnerNativeWork::NONE);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, now + 2ms, now + 3ms, true, true, false),
+            OwnerNativeWork::NONE);
+  deadlines.presentationRelease = now + 4ms;
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now + 4ms, true, true, false),
+            OwnerNativeWork::NONE);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now + 4ms, true, true, true),
+            OwnerNativeWork::PRESENTATION_RELEASE);
+  deadlines = {};
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now, true, true, false),
+            OwnerNativeWork::NONE);
+  EXPECT_EQ(SelectCurrentOwnerPresentationWork(deadlines, {}, now, true, true, true),
+            OwnerNativeWork::PRESENTATION_RELEASE);
+}
+
 TEST(TestFullscreenGuiMaintenance, NativeProducerCertificateDoesNotPollUnresolvedAdmission)
 {
   using namespace KODI::APPLICATION;

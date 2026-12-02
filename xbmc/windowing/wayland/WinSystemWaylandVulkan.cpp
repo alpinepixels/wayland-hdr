@@ -8068,6 +8068,16 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   const auto closeout = CompleteNativePresentationAttempt(
       attemptInput, attempt, armNativeFrameCallback, rendered, videoLayer);
   auto disposition = closeout.disposition;
+  // A compatibility presentation (including video behind a menu) has the same
+  // logical submission obligation as the independent native presenter. Only an
+  // accepted exact ticket can advance PRESENT_FRAME; the RenderManager also
+  // verifies its accepted native frontier and rejects repeats and stale tickets.
+  // GUI-only output and first-candidate activation do not own this media step.
+  if (!firstCandidatePresentation &&
+      disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+      attempt.submittedVideoWorkTicket && m_renderManager)
+    static_cast<void>(m_renderManager->ProgressOwnerSubmittedVideoStep(
+        *attempt.submittedVideoWorkTicket));
   const bool exactSteadyStateNativeCallback = closeout.exactSteadyStateNativeCallback;
   const bool retryAfterFrameCallback = closeout.retryAfterFrameCallback;
   const bool presentationFeedbackCancelledForCallbackRetry =
