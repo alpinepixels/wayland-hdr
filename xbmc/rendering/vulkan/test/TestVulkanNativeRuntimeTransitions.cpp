@@ -383,6 +383,7 @@ struct NativeSdrSuccessorScenario
   bool qualifyPqPredecessorWithoutImageDescription{false};
   bool rejectPqPredecessorStaleDrawable{false};
   bool qualifyRetainedFirstOutputBeforeCorrelation{false};
+  bool qualifyMissingVideoBridge{false};
 };
 struct PresentationPermitScenario
 {
@@ -499,6 +500,7 @@ struct JoinedScenarioObservations
   bool nativeGraphBindingAvailableDuringSystemTeardown{false};
   std::size_t nativeGraphShutdownEventsAfterSystemTeardown{};
   bool nativeSdrPreparationBranchEntered{false};
+  unsigned int missingVideoBridgeChecksCompleted{};
   bool nativeSdrPromotionBranchEntered{false};
   bool retainedSdrFirstFrameAdvanced{false};
   bool retainedSdrFirstFrameCorrelated{false};
@@ -4867,10 +4869,17 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto supersededCandidateOwner = stagedEnvironmentCandidate->OwnerInstanceIdentity();
       const auto supersededCandidateGeneration = stagedEnvironmentCandidate->Generation();
       WaylandVulkanOutputRealizationTestAccess::SetGuiCompositeResourceTerminalForTesting(
-          system, [&system, supersededCandidateOwner, supersededCandidateGeneration](
-                     const GuiCompositeResourceIdentity& resource) {
-            if (resource.ownerInstanceIdentity != supersededCandidateOwner ||
-                resource.generation != supersededCandidateGeneration)
+          system, [&system](const GuiCompositeResourceIdentity& resource) {
+            auto* stale =
+                WaylandVulkanOutputRealizationTestAccess::StagedSuccessorCandidateIncludingStale(
+                    system);
+            if (!stale ||
+                !WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system).stale ||
+                stale == WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system) ||
+                stale->OwnerInstanceIdentity() != resource.ownerInstanceIdentity ||
+                stale->Generation() != resource.generation || !stale->IsLocallyQuiescent() ||
+                !stale->CompositionGraph() ||
+                stale->CompositionGraph()->Targets().HasOutstandingOwnership())
               return false;
             const auto participant = system.GetGuiCompositeParticipantSnapshot();
             if (!participant)
@@ -6311,6 +6320,46 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_FALSE(candidate->IsCandidateVideoExecutionReady());
       KODI::RENDERING::VULKAN::TEST::VulkanRuntimeBundleTestAccess::SetOutputPolicyForTest(
           *const_cast<VulkanRuntimeBundle*>(candidate), exactOutputPolicy);
+
+      if (scenario.nativeSdrSuccessor.qualifyMissingVideoBridge)
+      {
+        ASSERT_NE(observations, nullptr);
+        auto* const mutableCandidate = const_cast<VulkanRuntimeBundle*>(candidate);
+        ASSERT_FALSE(candidate->HasPresentedVideoFrame());
+        ASSERT_TRUE(mutableCandidate->SetPresentedVideoFrame(false, std::nullopt));
+        // Progress the exact prospective SDR runtime before any frame bridge publication.
+        // GUI materialization and execution publication must not require a dummy composition.
+        for (unsigned pass = 0; pass < 8 && !candidate->IsCandidateVideoExecutionReady(); ++pass)
+        {
+          CompleteTimeline(state);
+          mutableCandidate->ProgressCandidateVideoExecution();
+        }
+        ASSERT_TRUE(candidate->IsCandidateVideoExecutionReady());
+        ASSERT_TRUE(candidate->GuiGraph()->Frame().HasDefinedContent());
+        for (const bool expected : {false, true, false})
+        {
+          ASSERT_TRUE(mutableCandidate->SetPresentedVideoFrame(expected, std::nullopt));
+          CompleteTimeline(state);
+          mutableCandidate->ProgressCandidateVideoExecution();
+          ASSERT_EQ(mutableCandidate->FrameCoordinator()->State(),
+                    VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+              << "CANDIDATE_VIDEO_PARTICIPATION: no source-less SDR composition";
+          ASSERT_FALSE(candidate->CompositionGraph()->HasOutstandingOwnership())
+              << "CANDIDATE_VIDEO_PARTICIPATION: no composition without exact video";
+          ASSERT_FALSE(candidate->OutputGraph()->Targets().HasOutstandingOwnership())
+              << "CANDIDATE_VIDEO_PARTICIPATION: no source-less SDR output";
+          ASSERT_FALSE(candidate->HasCompletedSdrOutputForPresentation())
+              << "CANDIDATE_VIDEO_PARTICIPATION: no completed source-less SDR output";
+          ASSERT_EQ(mutableCandidate->FrameCoordinator()->LastCompositionDecisionForDiagnostics(),
+                    static_cast<int>(VulkanVideoAdmissionRejection::NO_VIDEO_FRAME))
+              << "CANDIDATE_VIDEO_PARTICIPATION: wait for exact video input";
+          EXPECT_EQ(candidate->IsVideoFrameExpected(), expected);
+          EXPECT_FALSE(candidate->WaylandTarget()->Target().IsReady());
+          ++observations->missingVideoBridgeChecksCompleted;
+        }
+        // This regression is scoped to pre-correlation composition admission.
+        return;
+      }
 
       for (unsigned int pass = 0; pass < 8 && !candidate->IsCandidateVideoExecutionReady(); ++pass)
       {
@@ -9429,9 +9478,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                        << targetAfterExplicitPreparation.facts.executionContextGeneration;
       RenderFrame(renderManager, false);
       CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
-      // T is sealed once, and only after the candidate compositor admitted this exact frame:
-      // sealing it on an earlier rendered frame let the first accepted composition overtake T.
-      // The render above produced the candidate video output; T must still be absent here.
+      // T may be sealed once the candidate compositor admits this exact frame.
+      // Assert causal admission rather than an incidental owner-pass boundary.
       {
         const auto scopeBeforeAdmission =
             system.GetVideoOutputPreparationAuthority().CandidateScope();
@@ -9440,12 +9488,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             system.GetVideoOutputPreparationAuthority().CandidateStoredComponentMask(
                 *scopeBeforeAdmission);
         ASSERT_TRUE(componentsBeforeAdmission);
-        EXPECT_EQ(static_cast<uint8_t>(*componentsBeforeAdmission) & 0x04U, 0U)
+        const bool hasT = (static_cast<uint8_t>(*componentsBeforeAdmission) & 0x04U) != 0;
+        ASSERT_TRUE(mutableHdrCandidate->FrameCoordinator());
+        EXPECT_TRUE(!hasT ||
+                    mutableHdrCandidate->FrameCoordinator()->HasAcceptedVideoCompositionSource(
+                        nextHdrPicture.identity))
             << "T must wait for the candidate compositor to admit the exact frame";
       }
-      // The runtime owner's candidate execution passes retire the completed GUI_ONLY output and
-      // admit the exact frame once its producer T has completed; the next ordinary render of the
-      // same current frame then publishes T.
+      // Progress any remaining owner obligations until the exact frame is admitted.
       ASSERT_TRUE(mutableHdrCandidate->FrameCoordinator());
       for (unsigned int progression = 0;
            progression < 16 &&
@@ -30471,6 +30521,35 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+       NativeSdrCandidateWithoutBridgeInputCannotAdmitGuiOnlyComposition)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = true,
+              .initialTargetGenerationAhead = true,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+              .continueAfterInitialPqStartupForGeometry = true,
+              .qualifyOwnPendingVideoTransitionAdmission = true,
+          },
+          .nativeSdrSuccessor = {
+              .qualifyPreparationBesidePq = true,
+              .qualifyPromotion = true,
+              .qualifyMissingVideoBridge = true,
+          },
+      },
+      &observations);
+  ASSERT_TRUE(observations.initialPqStartupSectionCompleted);
+  ASSERT_TRUE(observations.nativeSdrPreparationBranchEntered);
+  if (!HasFatalFailure())
+    EXPECT_EQ(observations.missingVideoBridgeChecksCompleted, 3U);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      NativeSdrRealizationFailureParksContractWithoutRenominatingPerPicture)
 {
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
@@ -32776,6 +32855,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "nativeSdrSuccessor.qualifyPqPredecessorWithoutImageDescription");
   expectDisabled(defaults.nativeSdrSuccessor.rejectPqPredecessorStaleDrawable,
                  "nativeSdrSuccessor.rejectPqPredecessorStaleDrawable");
+  expectDisabled(defaults.nativeSdrSuccessor.qualifyMissingVideoBridge,
+                 "nativeSdrSuccessor.qualifyMissingVideoBridge");
   expectDisabled(defaults.intentRefresh.refreshVideoIntentBeforeFirstCurrent,
                  "intentRefresh.refreshVideoIntentBeforeFirstCurrent");
   expectDisabled(defaults.intentRefresh.omitProcessingIntentForLivenessTest,

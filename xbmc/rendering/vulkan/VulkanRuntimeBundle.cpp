@@ -3290,7 +3290,13 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
     static_cast<void>(m_frameCoordinator->CancelRetainedGuiOnlySdr());
 
   const auto videoDiagnosticMode = GetVulkanVideoDiagnosticMode();
-  const bool videoOnly = IsVideoOnlyDiagnosticActive();
+  // The qualified candidate execution route establishes video participation before the
+  // frame bridge has published a picture. A temporarily absent playback observation must
+  // not admit a source-less composition into this VIDEO_GUI successor's output graph.
+  // Keep the bridge's actual expectation and exact frame/ticket validation independent.
+  const bool participantVideoExpected = candidateExecution || m_videoFrameExpected;
+  const bool videoOnly = participantVideoExpected &&
+                         videoDiagnosticMode == VulkanVideoDiagnosticMode::VIDEO_ONLY;
   if (!m_videoDiagnosticModeRecorded)
   {
     KODI::UTILS::RecordFlightEvent(
@@ -3341,6 +3347,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
   KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH GUI_PROGRESS status={}", guiPollStatus);
 
   auto input = MakeRuntimeFrameInput();
+  input.videoExpected = participantVideoExpected;
   // A correlated candidate's T is immutable. Do not admit a later picture and replace the
   // first composed output while the exact T output is still in flight. Existing accepted GPU
   // work and its leases continue to reconcile normally; only NEW composition admission is
@@ -3352,9 +3359,9 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
     input.videoFrame.reset();
   if (mode == NativeFrameProgressMode::CANDIDATE_EXECUTION && m_realizationGeneration == 0)
     input.realizationGeneration = OutputRealizationGenerationForExecution();
-  input.compositionMode = !m_videoFrameExpected ? VulkanCompositionMode::GUI_ONLY
-                            : videoOnly ? VulkanCompositionMode::VIDEO_ONLY
-                                        : VulkanCompositionMode::VIDEO_GUI;
+  input.compositionMode = !input.videoExpected ? VulkanCompositionMode::GUI_ONLY
+                          : videoOnly ? VulkanCompositionMode::VIDEO_ONLY
+                                      : VulkanCompositionMode::VIDEO_GUI;
   if (mode == NativeFrameProgressMode::NORMAL && IsActive() && !input.videoExpected &&
       m_native.wayland && m_native.wayland->Target().IsReady())
     input.ordinaryGuiDemandTarget = m_native.wayland->Target().Identity();
@@ -3655,7 +3662,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
                 "next=INITIAL_GUI_POOL_TRANSACTION",
                 m_ownerInstanceIdentity.value, m_generation,
                 m_native.gui->ExecutionContext().contextGeneration, RuntimeStateName(m_state),
-                static_cast<int>(m_native.gui->Frame().State()), m_videoFrameExpected,
+                static_cast<int>(m_native.gui->Frame().State()), input.videoExpected,
                 m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
                 m_pendingPresentationGeneration, m_presentationTargetIdentity.drawable.value);
       m_guiInitialContentRequiredLogged = true;
@@ -3689,7 +3696,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
                   "next=GUI_COMPLETION",
                   m_ownerInstanceIdentity.value, m_generation,
                   m_native.gui->ExecutionContext().contextGeneration, RuntimeStateName(m_state),
-                  static_cast<int>(m_native.gui->Frame().State()), m_videoFrameExpected,
+                  static_cast<int>(m_native.gui->Frame().State()), input.videoExpected,
                   m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
                   m_presentationTargetIdentity.drawable.value);
         KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -3701,7 +3708,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
             "next=GUI_COMPLETION",
             m_ownerInstanceIdentity.value, m_generation,
             m_native.gui->ExecutionContext().contextGeneration, RuntimeStateName(m_state),
-            static_cast<int>(m_native.gui->Frame().State()), m_videoFrameExpected,
+            static_cast<int>(m_native.gui->Frame().State()), input.videoExpected,
             m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
             m_pendingPresentationGeneration, m_presentationTargetIdentity.surface.generation,
             m_presentationTargetIdentity.drawable.value);
@@ -3717,7 +3724,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
                     "coordinatorState={} drawableGeneration={} "
                     "next=GUI_TARGET_OR_COMPLETION_EVENT",
                     m_ownerInstanceIdentity.value, m_generation, static_cast<int>(executorState),
-                    static_cast<int>(status), m_videoFrameExpected,
+                    static_cast<int>(status), input.videoExpected,
                     m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
                     m_presentationTargetIdentity.drawable.value);
           KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -3728,7 +3735,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
               "surfaceGeneration={} drawableGeneration={} next=GUI_TARGET_OR_COMPLETION_EVENT",
               m_ownerInstanceIdentity.value, m_generation,
               m_native.gui->ExecutionContext().contextGeneration, RuntimeStateName(m_state),
-              static_cast<int>(executorState), static_cast<int>(status), m_videoFrameExpected,
+              static_cast<int>(executorState), static_cast<int>(status), input.videoExpected,
               m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
               m_pendingPresentationGeneration, m_presentationTargetIdentity.surface.generation,
               m_presentationTargetIdentity.drawable.value);
@@ -3765,7 +3772,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
         "surfaceGeneration={} drawableGeneration={} next=COMPOSITION",
         m_ownerInstanceIdentity.value, m_generation,
         m_native.gui->ExecutionContext().contextGeneration, RuntimeStateName(m_state),
-        static_cast<int>(m_native.gui->Frame().State()), m_videoFrameExpected,
+        static_cast<int>(m_native.gui->Frame().State()), input.videoExpected,
         m_frameCoordinator ? static_cast<int>(m_frameCoordinator->State()) : -1,
         m_pendingPresentationGeneration, m_presentationTargetIdentity.surface.generation,
         m_presentationTargetIdentity.drawable.value);

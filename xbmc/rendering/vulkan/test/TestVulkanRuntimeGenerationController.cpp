@@ -1,4 +1,5 @@
 #include "../VulkanRuntimeGenerationController.h"
+#include "../VulkanVideoDiagnosticMode.h"
 #include "VulkanNativeGraphTestFixture.h"
 #include "VulkanNativeRuntimeTestUtilities.h"
 #include "VulkanRuntimeExecutionAuthorityTestAccess.h"
@@ -1939,10 +1940,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
     TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{candidateState};
     static_cast<void>(controller.Progress());
   }
-  // The first owner turn reconciles candidate work. Once the coordinator is complete, a
-  // following owner turn can release the unconsumed GUI lease and finish retirement.
-  ASSERT_EQ(candidate->FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
-  ASSERT_TRUE(candidate->GuiGraph()->HasOutstandingOwnership());
+  // A candidate with no accepted composition may retire on the first owner turn.
+  // The exact lifetime, rather than a fixed number of drain passes, proves retirement.
+  for (unsigned pass = 0; pass < 4 && !candidateLifetime.expired(); ++pass)
   {
     TEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{candidateState};
     static_cast<void>(controller.Progress());
@@ -2086,6 +2086,54 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
+       VideoCandidateWithoutBridgeInputCannotAdmitGuiOnlyComposition)
+{
+  ASSERT_NE(GetVulkanVideoDiagnosticMode(), VulkanVideoDiagnosticMode::VIDEO_ONLY);
+  auto* const predecessor = controller.CurrentExecutionRuntime();
+  auto* const candidate = StageHeldPqVideoCandidate();
+  ASSERT_NE(candidate, nullptr);
+  ASSERT_NE(candidate, predecessor);
+  ASSERT_TRUE(candidate->IsCandidateVideoExecutionReady());
+  ASSERT_TRUE(candidate->RequiresCandidateVideoExecution());
+  ASSERT_TRUE(candidate->GuiGraph()->Frame().HasDefinedContent());
+  ASSERT_FALSE(candidate->HasPresentedVideoFrame());
+  ASSERT_FALSE(candidate->IsVideoFrameExpected());
+  auto* const timeline = TEST::NativeGraphStateForDevice(candidate->Foundation()->Device().Get());
+  ASSERT_NE(timeline, nullptr);
+
+  // The bridge may not yet have run, or may temporarily clear its expectation.
+  // Neither observation changes the staged video preparation contract.
+  for (const bool expected : {false, true, false})
+  {
+    ASSERT_TRUE(candidate->SetPresentedVideoFrame(expected, std::nullopt));
+    timeline->completedValue = timeline->lastTimelineSignalValue;
+    {
+      TEST::ScopedNativeGraphStateBinding binding{*timeline};
+      candidate->ProgressCandidateVideoExecution();
+    }
+    ASSERT_EQ(candidate->FrameCoordinator()->State(),
+              VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+        << "CANDIDATE_VIDEO_PARTICIPATION: no source-less transaction may start";
+    ASSERT_FALSE(candidate->CompositionGraph()->HasOutstandingOwnership())
+        << "CANDIDATE_VIDEO_PARTICIPATION: no composition without exact video";
+    ASSERT_FALSE(candidate->PqOutputGraph()->Targets().HasOutstandingOwnership())
+        << "CANDIDATE_VIDEO_PARTICIPATION: no source-less PQ output";
+    ASSERT_FALSE(candidate->HasCompletedPqOutputForPresentation())
+        << "CANDIDATE_VIDEO_PARTICIPATION: no completed source-less PQ output";
+    ASSERT_EQ(candidate->FrameCoordinator()->LastCompositionDecisionForDiagnostics(),
+              static_cast<int>(VulkanVideoAdmissionRejection::NO_VIDEO_FRAME))
+        << "CANDIDATE_VIDEO_PARTICIPATION: exact frame must remain the admission gate";
+    EXPECT_EQ(candidate->IsVideoFrameExpected(), expected)
+        << "the observed playback expectation must remain independent";
+    EXPECT_EQ(controller.CurrentExecutionRuntime(), predecessor);
+    EXPECT_TRUE(predecessor->IsActive());
+    ASSERT_TRUE(controller.StagedPreparationObservation());
+    EXPECT_EQ(controller.StagedPreparationObservation()->armState,
+              VulkanRuntimePresentationArmState::HELD_FOR_CORRELATION);
+  }
+}
+
+TEST_F(VulkanNativeGraphGenerationControllerTest,
        ExecutionReadyPqPreparationStaysPresentationHeldUntilExactFrameBinding)
 {
   auto* const predecessor = controller.CurrentExecutionRuntime();
@@ -2167,9 +2215,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
       << " signal=" << host.states.back()->lastTimelineSignalValue
       << " completed=" << host.states.back()->completedValue
       << " coordinator=" << static_cast<int>(candidate->FrameCoordinator()->State());
-  EXPECT_TRUE(candidate->PqOutputGraph()->Targets().HasOutstandingOwnership());
+  EXPECT_FALSE(candidate->PqOutputGraph()->Targets().HasOutstandingOwnership());
   EXPECT_EQ(candidate->PqOutputGraph()->Executor().State(),
-            VulkanPqOutputExecutorStatus::PENDING);
+            VulkanPqOutputExecutorStatus::COMPLETE);
 
   const auto staged = controller.StagedPreparationObservation();
   ASSERT_TRUE(staged);
@@ -2207,8 +2255,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(executionLease.Runtime(), candidate);
   EXPECT_EQ(executionLease.SelectedRoute(), VulkanRuntimeExecutionAuthority::Route::STAGED_CANDIDATE);
 
-  // Produce a real candidate-local composition and packed-10 PQ output while the candidate is
-  // still held. Completion proves GPU/output readiness, not presentation authorization.
+  // Deliberately inject a source-less composition at the lower-level coordinator boundary.
+  // Normal candidate progression no longer admits this invalid participant combination.
+  // Keep this adversarial fixture to prove that even completed source-less output cannot arm T.
   auto& candidateState = *host.states.back();
   ASSERT_EQ(candidate->GuiGraph()->Frame().BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(candidate->GuiGraph()->Frame().EndFrame(), VulkanGuiFrameStatus::SUCCESS);
@@ -2230,12 +2279,19 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   candidateFrame.outputTransformGeneration = candidate->OutputTransformGeneration();
   candidateFrame.realizationGeneration = candidate->SwapchainGeneration();
   candidateFrame.compositionMode = VulkanCompositionMode::GUI_ONLY;
-  const auto candidateComposition = candidate->FrameCoordinator()->Advance(candidateFrame);
-  // The candidate already owns an accepted GUI_ONLY PQ transaction from its execution-ready
-  // owner pass. The first Advance here consumes that exact pending completion; it does not admit
-  // candidateFrame until a later owner opportunity. Keep the completed output in its publication
-  // and verify it remains presentation-held until exact frame binding.
-  ASSERT_EQ(candidateComposition, VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_EQ(candidate->FrameCoordinator()->Advance(candidateFrame),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  auto* const timeline = TEST::NativeGraphStateForDevice(candidate->Foundation()->Device().Get());
+  ASSERT_NE(timeline, nullptr);
+  for (unsigned pass = 0; pass < 8 &&
+       candidate->FrameCoordinator()->State() == VulkanRuntimeFrameCoordinatorStatus::PENDING;
+       ++pass)
+  {
+    timeline->completedValue = timeline->lastTimelineSignalValue;
+    candidateState.completedValue = candidateState.lastTimelineSignalValue;
+    static_cast<void>(candidate->FrameCoordinator()->Reconcile());
+  }
+  ASSERT_EQ(candidate->FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_TRUE(candidate->HasCompletedPqOutputForPresentation());
   ASSERT_TRUE(candidate->PqOutputGraph()->Publication().Current());
   const auto& heldPqOutput = *candidate->PqOutputGraph()->Publication().Current();
