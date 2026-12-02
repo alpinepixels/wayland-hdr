@@ -1946,10 +1946,19 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
                   pass.frameCallbackPending ? pendingFrameCallbackIdentity : 0,
                   pass.idleAwaitingFeedback)
             : OwnerPresentationWaitDeferrals{};
-    const bool deferSelectionQueueTail =
-        KODI::APPLICATION::CanDeferQueueTailAtSelectionWait(
-            pass, current, now, until, exactExecution, quietNativeMediaWait) &&
+    const bool selectionQueueTailPolicy = KODI::APPLICATION::CanDeferQueueTailAtSelectionWait(
+        pass, current, now, until, exactExecution, quietNativeMediaWait);
+    const bool deferSelectionQueueTail = selectionQueueTailPolicy &&
         currentWinSystem->CanDeferVideoQueueReplenishmentForSelection(current.videoSelection);
+    if (pass.idleAwaitingVideoSelection && !deferSelectionQueueTail)
+    {
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_SELECTION_QUEUE_TAIL_WAIT iteration={} policy={} "
+          "quietGui={} exactExecution={} passDeadline={} currentDeadline={} baseCause={}",
+          appIteration, selectionQueueTailPolicy, quietNativeMediaWait, exactExecution,
+          pass.ownerDeadline.has_value(), current.videoSelection.has_value(),
+          static_cast<unsigned int>(waitCause));
+    }
     const bool deferQueueTail = deferReleaseQueueTail || presentationDeferrals.queueTail ||
                                 deferSelectionQueueTail;
     if (KODI::UTILS::CAUSAL::Enabled())

@@ -187,6 +187,43 @@ TEST(TestFullscreenGuiMaintenance, QueueTailSharesExactSelectionOrBoundedRetry)
   EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(retry, deadlines, now, now + 1ms, false, true));
 }
 
+TEST(TestFullscreenGuiMaintenance, CompatibilitySelectionSharesCurrentExactDeadline)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = now + 27ms;
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  readiness.earlyVideoSelection = true;
+  const auto pass = DescribeOwnerRenderPass(readiness, true);
+  ASSERT_TRUE(pass.idleAwaitingVideoSelection);
+  ASSERT_FALSE(pass.ownerDeadline);
+  NativeOwnerWaitCause cause{};
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, deadlines, now, false, &cause), now + 27ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::EXACT_DEADLINE);
+  EXPECT_TRUE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 27ms, false, true));
+  EXPECT_TRUE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 5ms, false, true));
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 28ms, false, true));
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 5ms, true, true));
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 5ms, false, false));
+  const auto explicitPass = DescribeOwnerDeadlineWait(deadlines, now, true);
+  ASSERT_TRUE(explicitPass);
+  deadlines.videoSelection = now + 26ms;
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(*explicitPass, deadlines, now, now + 5ms, false, true));
+  deadlines.presentationRelease = now + 4ms;
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 4ms, false, true));
+  deadlines.presentationRelease.reset();
+  deadlines.videoSelection = now;
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 1ms, false, true));
+  deadlines.videoSelection.reset();
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(*explicitPass, deadlines, now, now + 1ms, false, true));
+  EXPECT_TRUE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 1ms, false, true));
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(pass, deadlines, now, now + 2ms, false, true));
+  const auto refused = DescribeOwnerRenderPass(readiness, true, OwnerRenderBoundary::BEGIN_REFUSED);
+  EXPECT_FALSE(CanDeferQueueTailAtSelectionWait(refused, deadlines, now, now + 1ms, false, true));
+}
+
 TEST(TestFullscreenGuiMaintenance, NativeWaitUsesCurrentAbsoluteDeadlineWithoutGuiWitness)
 {
   using namespace KODI::APPLICATION;

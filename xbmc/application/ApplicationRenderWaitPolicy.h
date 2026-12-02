@@ -605,11 +605,16 @@ inline bool CanDeferQueueTailAtSelectionWait(
       pass.idleAwaitingAdmission || pass.idleAwaitingVideoAdmission || pass.idleAwaitingRelease ||
       pass.ownerProducerIdle || pass.settledGui || pass.frameCallbackPending ||
       pass.idleAwaitingFeedback || !pass.idleAwaitingVideoSelection ||
-      current.presentationRelease || until <= now)
+      current.presentationRelease || OwnerMaintenanceDue(current.videoSelection, now) || until <= now)
     return false;
-  if (pass.ownerDeadline)
-    return current.videoSelection == pass.ownerDeadline && until <= *pass.ownerDeadline;
-  return !current.videoSelection && until <= now + std::chrono::milliseconds(1);
+  // Compatibility closeout supplies selection readiness, not necessarily a
+  // copied ownerDeadline. Use the same current, supersession-aware deadline
+  // authority that admitted the sleep instead of requiring a second witness.
+  NativeOwnerWaitCause cause{};
+  const auto deadline = NativeOwnerWaitDeadline(pass, current, now, exactExecution, &cause);
+  return deadline && until <= *deadline &&
+         (cause == NativeOwnerWaitCause::EXACT_DEADLINE ||
+          cause == NativeOwnerWaitCause::RETRY_SELECTION);
 }
 
 //! Scheduling bound only; does not grant rendering or presentation authority.

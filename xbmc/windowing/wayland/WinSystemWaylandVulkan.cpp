@@ -4471,7 +4471,12 @@ bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForSelection(
   const auto current = GetOwnerPresentationDeadlines();
   if (current.presentationRelease || current.videoSelection != deadline ||
       (deadline && *deadline <= std::chrono::steady_clock::now()))
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_SELECTION_QUEUE_TAIL_BACKEND iteration={} blocker=deadline",
+        KODI::UTILS::CurrentFlightApplicationIteration());
     return false;
+  }
   return ObserveOwnerPresentationWaitDeferralsInternal(0, false, false, true).queueTail;
 }
 
@@ -4490,6 +4495,14 @@ OwnerPresentationWaitDeferrals
 CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
     uint64_t callbackIdentity, bool feedbackWait, bool callbackDelivered, bool selectionWait)
 {
+  const auto refuse = [selectionWait](const char* reason) -> OwnerPresentationWaitDeferrals
+  {
+    if (selectionWait)
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_SELECTION_QUEUE_TAIL_BACKEND iteration={} blocker={}",
+          KODI::UTILS::CurrentFlightApplicationIteration(), reason);
+    return {};
+  };
   // This is only a wait classification. A queue-tail append is already certified
   // by RenderManager not to change the ready head or require immediate output
   // preparation. Do not infer producer idleness from retained video ownership.
@@ -4503,7 +4516,7 @@ CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
       m_runtimeController->NeedsTerminalVideoActivationProgress() ||
       m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
       m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
-    return {};
+    return refuse("runtime_scope");
 
   auto* const runtime = RuntimeBundle();
   const auto surface = GetPresentationSurfaceIdentity();
@@ -4515,7 +4528,7 @@ CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
       runtime->FrameCoordinator()->HasPendingVideoGraphAttachment() ||
       !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady() ||
       (m_latchWindowTarget && !m_latchWindowTarget->submitted))
-    return {};
+    return refuse("target_or_latch");
 
   const auto ticket = runtime->PresentedVideoWorkTicket();
   const auto current = m_renderManager->GetVideoPresentationInfo();
@@ -4523,10 +4536,11 @@ CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
       current.fieldRequirement.sourceScan.scan != KODI::VIDEO::VideoSourceScanType::PROGRESSIVE ||
       current.fieldRequirement.executionScan.scan != KODI::VIDEO::VideoSourceScanType::PROGRESSIVE ||
       current.fieldRequirement.deinterlace != KODI::VIDEO::VideoScanDeinterlaceIntent::NONE ||
-      !runtime->HasCurrentOwnerVideoComposition() ||
-      m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, std::nullopt, selectionWait) !=
-          CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY)
-    return {};
+      !runtime->HasCurrentOwnerVideoComposition())
+    return refuse("current_composition_or_ticket");
+  if (m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, std::nullopt, selectionWait) !=
+      CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY)
+    return refuse("submitted_selection_step");
 
   if (selectionWait)
     return {true};
