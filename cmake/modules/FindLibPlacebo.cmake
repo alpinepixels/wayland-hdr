@@ -18,7 +18,7 @@ SETUP_BUILD_VARS()
 
 SETUP_FIND_SPECS()
 
-# Require libplacebo 7.387.0 or newer.
+# Require libplacebo 7.403.0 or newer.
 # An explicit root is authoritative and must never fall back
 # to another installed libplacebo.
 find_package(PkgConfig REQUIRED)
@@ -63,7 +63,7 @@ if(LIBPLACEBO_ROOT)
       "${_lp_selected_pc}:${_lp_system_pc}")
 
   pkg_check_modules(${_lp_module} REQUIRED IMPORTED_TARGET
-                    "libplacebo>=7.387.0")
+                    "libplacebo>=7.403.0")
 
   set(ENV{PKG_CONFIG_PATH} "${_saved_pc_path}")
   set(ENV{PKG_CONFIG_LIBDIR} "${_saved_pc_libdir}")
@@ -84,7 +84,7 @@ if(LIBPLACEBO_ROOT)
   set(_lp_target "PkgConfig::${_lp_module}")
 else()
   pkg_check_modules(libplacebo REQUIRED IMPORTED_TARGET
-                    "libplacebo>=7.387.0")
+                    "libplacebo>=7.403.0")
   set(_lp_target "PkgConfig::libplacebo")
 endif()
 
