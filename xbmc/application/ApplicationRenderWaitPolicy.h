@@ -550,6 +550,30 @@ inline bool HasCurrentQuietGuiWaitObservation(
          (!observation->animationDeadline || *observation->animationDeadline > now);
 }
 
+//! Only defer the already classified queue-tail reason during an existing bounded
+//! presentation wait. No deadline is created or extended by this decision.
+inline bool CanDeferQueueTailAtPresentationWait(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point until,
+    bool exactExecution,
+    bool quietGui,
+    bool backendQualified) noexcept
+{
+  return quietGui && backendQualified && !exactExecution && !pass.ownerReobserve &&
+         !pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
+         !pass.idleAwaitingVideoAdmission && !pass.idleAwaitingVideoSelection &&
+         !pass.idleAwaitingRelease && !pass.ownerProducerIdle && !pass.settledGui &&
+         !pass.ownerDeadline && (pass.frameCallbackPending || pass.idleAwaitingFeedback) &&
+         (!pass.frameCallbackPending || pass.pendingFrameCallbackIdentity != 0) &&
+         !OwnerMaintenanceDue(current.videoSelection, now) &&
+         !OwnerMaintenanceDue(current.presentationRelease, now) &&
+         until > now && until <= now + std::chrono::milliseconds(15) &&
+         (!current.videoSelection || until <= *current.videoSelection) &&
+         (!current.presentationRelease || until <= *current.presentationRelease);
+}
+
 //! Scheduling bound only; does not grant rendering or presentation authority.
 inline float RetainedGuiFeedbackWaitBoundMs(float ordinaryBoundMs,
                                             float refreshHz,

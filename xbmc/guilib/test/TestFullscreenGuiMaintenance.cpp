@@ -125,6 +125,45 @@ TEST(TestFullscreenGuiMaintenance, MaintenanceBoundaryAloneCannotCertifyQuietGui
   EXPECT_FALSE(CanReuseFullscreenGuiObservation(std::nullopt, deadline, now, true, 4, 4));
 }
 
+TEST(TestFullscreenGuiMaintenance, QueueTailSharesOnlyQualifiedBoundedPresentationWait)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  OwnerRenderPassOpportunity pass;
+  const auto eligible = [&](auto until, bool exact = false, bool quiet = true,
+                            bool backend = true) {
+    return CanDeferQueueTailAtPresentationWait(pass, deadlines, now, until, exact, quiet, backend);
+  };
+  EXPECT_FALSE(eligible(now + 15ms));
+  pass.idleAwaitingFeedback = true;
+  EXPECT_TRUE(eligible(now + 15ms));
+  EXPECT_FALSE(eligible(now + 16ms));
+  EXPECT_FALSE(eligible(now));
+  EXPECT_FALSE(eligible(now + 15ms, true));
+  EXPECT_FALSE(eligible(now + 15ms, false, false));
+  EXPECT_FALSE(eligible(now + 15ms, false, true, false));
+  deadlines.videoSelection = now + 4ms;
+  EXPECT_FALSE(eligible(now + 15ms));
+  EXPECT_TRUE(eligible(now + 4ms));
+  deadlines.videoSelection = now;
+  EXPECT_FALSE(eligible(now + 4ms));
+  deadlines.videoSelection.reset();
+  deadlines.presentationRelease = now;
+  EXPECT_FALSE(eligible(now + 4ms));
+  deadlines.presentationRelease.reset();
+  pass.idleAwaitingFeedback = false;
+  pass.frameCallbackPending = true;
+  EXPECT_FALSE(eligible(now + 15ms));
+  pass.pendingFrameCallbackIdentity = 7;
+  EXPECT_TRUE(eligible(now + 15ms));
+  pass.idleAwaitingOutput = true;
+  EXPECT_FALSE(eligible(now + 15ms));
+  pass.idleAwaitingOutput = false;
+  pass.ownerReobserve = true;
+  EXPECT_FALSE(eligible(now + 15ms));
+}
+
 TEST(TestFullscreenGuiMaintenance, NativeWaitUsesCurrentAbsoluteDeadlineWithoutGuiWitness)
 {
   using namespace KODI::APPLICATION;

@@ -1893,7 +1893,7 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     // replenishment cannot supersede its selection frontier. Its notification
     // can be deferred to the already bounded release wait, not a speculative
     // display-grid step. All other work reasons still interrupt the wait.
-    const bool deferQueueTail =
+    const bool deferReleaseQueueTail =
         pass.idleAwaitingRelease && current.presentationRelease &&
         *current.presentationRelease > now && ownerMaintenanceDeadline && ownerObservation &&
         KODI::APPLICATION::HasCurrentQuietGuiWaitObservation(
@@ -1902,6 +1902,22 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
         appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration &&
         currentWinSystem->CanDeferVideoQueueReplenishmentForRelease();
+    // A notification-complete GUI traversal has no maintenance deadline. Its
+    // retained generation still qualifies a quiet wait. Do not require the
+    // obsolete periodic fallback in order to share a routine tail notification.
+    const bool quietPresentationWait =
+        (pass.frameCallbackPending || pass.idleAwaitingFeedback) && ownerObservation &&
+        ownerObservation->informationDependenciesComplete && !currentGuiActive() &&
+        m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
+        appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration &&
+        GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution();
+    const bool deferPresentationQueueTail =
+        KODI::APPLICATION::CanDeferQueueTailAtPresentationWait(
+            pass, current, now, until, exactExecution, quietPresentationWait, true) &&
+        currentWinSystem->CanDeferVideoQueueReplenishmentForPresentationWait(
+            pass.frameCallbackPending ? pendingFrameCallbackIdentity : 0,
+            pass.idleAwaitingFeedback);
+    const bool deferQueueTail = deferReleaseQueueTail || deferPresentationQueueTail;
     if (KODI::UTILS::CAUSAL::Enabled())
     {
       const auto ns = [](const auto& time) {

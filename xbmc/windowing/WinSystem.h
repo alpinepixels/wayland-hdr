@@ -337,6 +337,14 @@ public:
     return false;
   }
 
+  //! A bounded feedback/callback wait may share a routine queue-tail notification.
+  //! This never authorizes dropping admission, GPU completion or feedback itself.
+  [[nodiscard]] virtual bool CanDeferVideoQueueReplenishmentForPresentationWait(
+      uint64_t /*callbackIdentity*/, bool /*feedbackWait*/)
+  {
+    return false;
+  }
+
   //! Fresh owner observation of independently serviced video work. A deadline or
   //! exact producer-idle certificate may replace ordinary compatibility rendering.
   //! This is not a rendering, resource-use or presentation permit.

@@ -4337,6 +4337,56 @@ uint64_t CWinSystemWaylandVulkan::ObserveOwnerVideoCallbackWait()
   return IsFrameCallbackWakeImminent() ? PendingFrameCallbackDiagnosticIdentity() : 0;
 }
 
+bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForPresentationWait(
+    uint64_t callbackIdentity, bool feedbackWait)
+{
+  // This is only a wait classification. A queue-tail append is already certified
+  // by RenderManager not to change the ready head or require immediate output
+  // preparation. Do not infer producer idleness from retained video ownership.
+  if ((!callbackIdentity && !feedbackWait) || !GetGfxContext().IsFullScreenVideo() ||
+      IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || !m_renderManager ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
+      m_pendingArmedCandidateOwnerWake || HasPendingOutputTransition() ||
+      HasPendingOwnerRuntimeRequests() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
+    return false;
+
+  auto* const runtime = RuntimeBundle();
+  const auto surface = GetPresentationSurfaceIdentity();
+  if (!runtime || !surface || HasOpenVulkanSdrReservation(*surface) ||
+      !runtime->IsVideoFrameExpected() || !runtime->HasPresentedVideoFrame() ||
+      runtime->IsVideoOnlyDiagnosticActive() || runtime->PqOutputContract() ||
+      runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      !runtime->VideoGraph() || !runtime->FrameCoordinator() ||
+      runtime->FrameCoordinator()->HasPendingVideoGraphAttachment() ||
+      !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady() ||
+      (m_latchWindowTarget && !m_latchWindowTarget->submitted))
+    return false;
+
+  const auto ticket = runtime->PresentedVideoWorkTicket();
+  const auto current = m_renderManager->GetVideoPresentationInfo();
+  if (!ticket || !current.IsCurrent() || current.workTicket != ticket ||
+      current.fieldRequirement.sourceScan.scan != KODI::VIDEO::VideoSourceScanType::PROGRESSIVE ||
+      current.fieldRequirement.executionScan.scan != KODI::VIDEO::VideoSourceScanType::PROGRESSIVE ||
+      current.fieldRequirement.deinterlace != KODI::VIDEO::VideoScanDeinterlaceIntent::NONE ||
+      !runtime->HasCurrentOwnerVideoComposition() ||
+      m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket) !=
+          CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY)
+    return false;
+
+  // A callback must still belong to the exact active target and current pass.
+  // For a feedback wait the outstanding count is only a pacing witness, not
+  // evidence of acceptance or feedback identity. The accepted CURRENT step
+  // above is the authority. Both waits keep their original finite bound and
+  // all non-tail wake reasons, including feedback and execution completion.
+  if (callbackIdentity)
+    return ObserveOwnerVideoCallbackWait() == callbackIdentity;
+  return feedbackWait && OutstandingNativePresentationFeedbackCount() != 0;
+}
+
 bool CWinSystemWaylandVulkan::ObserveOwnerFrameExecutionBlocked()
 {
   // Match the independent continuation's runtime, target and graph guards. A

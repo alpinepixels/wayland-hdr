@@ -169,6 +169,8 @@ public:
   {
     return m_idlePresentReleaseMayDeferQueueReplenishment && IsOwnerPresentationReleaseCurrent();
   }
+  [[nodiscard]] bool CanDeferVideoQueueReplenishmentForPresentationWait(
+      uint64_t callbackIdentity, bool feedbackWait) override;
   [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait() override;
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;

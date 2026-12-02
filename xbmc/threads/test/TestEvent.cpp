@@ -1038,6 +1038,33 @@ TEST(TestApplicationWakeSignal, ReplenishmentRequiresAllNativeMediaConsumers)
   EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, all).notified);
 }
 
+TEST(TestApplicationWakeSignal, DeferredQueueTailRemainsPendingAndOtherReasonsWake)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::PRESENTATION_FEEDBACK, Reason::FRAME_CALLBACK,
+                            Reason::GPU_COMPLETION, Reason::VIDEO_ADMISSION,
+                            Reason::APP_INPUT, Reason::CALLBACK_INVALIDATED,
+                            Reason::OUTPUT_ENVIRONMENT, Reason::RENDER_MANAGER_RETIREMENT})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    const auto deadline = std::chrono::steady_clock::now();
+    signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+    EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}).notified);
+    signal.Notify(reason);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}).notified);
+    // The bounded wait never acknowledged any of the three tail consumers.
+    for (int consumer = 0; consumer < 3; ++consumer)
+    {
+      CApplicationWakeSignal::Generation serviced{};
+      EXPECT_TRUE(signal.DispatchExactReasonSince(Reason::VIDEO_QUEUE_REPLENISHMENT,
+                                                  serviced, [] {}));
+      EXPECT_FALSE(signal.DispatchExactReasonSince(Reason::VIDEO_QUEUE_REPLENISHMENT,
+                                                   serviced, [] {}));
+    }
+  }
+}
+
 TEST(TestApplicationWakeSignal, NativeMediaWaitRemainsInterruptibleAndTerminal)
 {
   using Reason = ApplicationWakeReason;
