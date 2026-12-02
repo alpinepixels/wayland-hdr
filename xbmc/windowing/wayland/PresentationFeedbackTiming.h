@@ -301,15 +301,18 @@ public:
   }
 
   //! Times on the presentation clock. Returns whether the observation was usable.
-  bool Observe(int64_t submittedNs, int64_t presentedNs, int64_t refreshNs)
+  bool Observe(int64_t submittedNs, int64_t presentedNs, int64_t refreshNs,
+               bool missAttributionQualified = true)
   {
     if (refreshNs <= 0 || submittedNs <= 0 || presentedNs <= submittedNs)
       return false;
     // More than two refreshes means it waited behind earlier work, not on a latch.
     if (presentedNs - submittedNs > 2 * refreshNs)
       return false;
-    ++m_observations;
     const int64_t previousVblank = presentedNs - refreshNs;
+    if (submittedNs < previousVblank && !missAttributionQualified)
+      return false;
+    ++m_observations;
     if (submittedNs < previousVblank)
     {
       m_missedLeads[m_next] = previousVblank - submittedNs;
@@ -325,16 +328,24 @@ public:
     return true;
   }
 
-  //! Lead to plan for, or nullopt before any latch miss has been observed.
+  //! Lead to plan for, or nullopt until at least two compatible misses establish it.
   [[nodiscard]] std::optional<int64_t> RequiredLeadNs(int64_t refreshNs) const
   {
-    if (m_count == 0 || refreshNs <= 2 * GUARD_NS)
+    if (m_count < 2 || refreshNs <= 2 * GUARD_NS)
       return std::nullopt;
+    const auto upper = UpperBoundLeadNs();
     std::array<int64_t, WINDOW> sorted{};
-    std::copy_n(m_missedLeads.begin(), m_count, sorted.begin());
-    std::sort(sorted.begin(), sorted.begin() + m_count, std::greater<>());
-    const int64_t observed = m_count >= 2 ? sorted[1] : sorted[0];
-    return std::clamp<int64_t>(observed + GUARD_NS, GUARD_NS, refreshNs - GUARD_NS);
+    const auto end = std::copy_if(m_missedLeads.begin(), m_missedLeads.begin() + m_count,
+                                  sorted.begin(), [upper](int64_t miss)
+                                  { return !upper || miss < *upper; });
+    if (end - sorted.begin() < 2)
+      return std::nullopt;
+    std::sort(sorted.begin(), end, std::greater<>());
+    const int64_t limit = upper ? std::min(*upper, refreshNs - GUARD_NS)
+                                : refreshNs - GUARD_NS;
+    if (limit < GUARD_NS)
+      return std::nullopt;
+    return std::clamp<int64_t>(sorted[1] + GUARD_NS, GUARD_NS, limit);
   }
 
   //! A lead the latch is known to be shorter than: the second-smallest margin that still caught

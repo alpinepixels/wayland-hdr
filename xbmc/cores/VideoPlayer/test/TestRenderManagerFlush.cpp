@@ -7,6 +7,7 @@
  */
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include <array>
 #include <algorithm>
 #include <string>
@@ -109,6 +110,13 @@ public:
   }
   std::optional<KODI::VIDEO::VideoPresentationReleaseHold> selectionHold;
   bool selectionAnchored{false};
+  int64_t observedRefreshNs{0};
+  std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase() const noexcept override
+  {
+    if (observedRefreshNs <= 0)
+      return std::nullopt;
+    return PresentationRefreshPhase{0, observedRefreshNs};
+  }
   bool CreateNewWindow(const std::string&, bool, RESOLUTION_INFO&) override { return true; }
   bool ResizeWindow(int, int, int, int) override { return true; }
   bool SetFullScreen(bool, RESOLUTION_INFO&, bool) override { return true; }
@@ -2911,6 +2919,13 @@ public:
     double syncOffset;
     bool enabled;
   };
+
+  static void CheckClockPolicy(CRenderManager& manager, float fps)
+  {
+    std::unique_lock lock(manager.m_statelock);
+    manager.m_fps = fps;
+    manager.CheckEnableClockSync();
+  }
 
   static ClockSyncState GetClockSyncState(const CRenderManager& manager)
   {
@@ -19211,6 +19226,78 @@ TEST(TestRenderManagerSchedulerBoundary, FreshOwnerSelectionEvaluatesReadyFronti
   EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection());
   EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+}
+
+TEST(TestRenderManagerSchedulerBoundary, OwnerSelectionUsesObservedRefreshAcrossModeChange)
+{
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.selectionAnchored = true;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset()
+    {
+      static_cast<void>(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+    }
+  } rendererReset{manager};
+  using Access = CTestRenderManagerFlushAccess;
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  const double now = clock.GetTimingSnapshot().mediaTime;
+  const auto current = Access::MakeFrame(1, 301, now - 10'000.0);
+  const auto next = Access::MakeFrame(2, 302, now + 100'000'000.0);
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, next);
+  static_cast<void>(Access::ObserveQueueReplenishment(manager, next.handle));
+  winSystem.observedRefreshNs = 6'944'444;
+  ASSERT_TRUE(manager.ProgressOwnerReadyVideoSelection());
+  auto observation = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  EXPECT_DOUBLE_EQ(observation->displayPeriodUs, 6944.444);
+
+  // The native presentation environment has changed, but the graphics context has not.
+  winSystem.observedRefreshNs = 41'708'333;
+  ASSERT_TRUE(manager.ProgressOwnerReadyVideoSelection());
+  observation = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  EXPECT_DOUBLE_EQ(observation->displayPeriodUs, 41708.333);
+
+  // No fresh native timing is available. The legacy nominal rate remains the fallback.
+  winSystem.observedRefreshNs = 0;
+  ASSERT_TRUE(manager.ProgressOwnerReadyVideoSelection());
+  observation = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  EXPECT_DOUBLE_EQ(observation->displayPeriodUs,
+                   DVD_TIME_BASE / static_cast<double>(winSystem.GetGfxContext().GetFPS()));
+}
+
+TEST(TestRenderManagerSchedulerBoundary, ClockPolicyUsesObservedRefreshAcrossModeChange)
+{
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.selectionAnchored = true;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CDVDClock clock;
+  CTestRenderMsg renderMsg;
+  CRenderManager manager(clock, &renderMsg);
+  using Access = CTestRenderManagerFlushAccess;
+  const float fps = 24000.0f / 1001.0f;
+
+  winSystem.observedRefreshNs = 6'944'444;
+  Access::CheckClockPolicy(manager, fps);
+  EXPECT_FALSE(Access::GetClockSyncState(manager).enabled);
+
+  winSystem.observedRefreshNs = 41'708'333;
+  Access::CheckClockPolicy(manager, fps);
+  EXPECT_TRUE(Access::GetClockSyncState(manager).enabled);
+  EXPECT_DOUBLE_EQ(Access::GetClockSyncState(manager).phaseErrors.Period(), 41708.333);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, DeferredBackgroundResolutionDoesNotStrandSelection)

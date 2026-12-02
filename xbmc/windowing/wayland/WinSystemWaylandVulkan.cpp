@@ -1244,6 +1244,14 @@ bool CWinSystemWaylandVulkan::InitWindowSystem()
     m_runtimeController->ResetShutdownForNewWindowSystem();
   m_pqRpuFeedbackJoin.Reset();
   {
+    std::lock_guard timingLock(m_presentationTimingMutex);
+    m_presentationTiming = {};
+    m_presentationLatchEstimator.Reset();
+    m_presentationLatchLoggedLeadNs = 0;
+  }
+  m_frameLatencyRefreshAnchored.store(false, std::memory_order_relaxed);
+  m_selectedTargetVblankNs.store(0, std::memory_order_relaxed);
+  {
     std::lock_guard evidenceLock(m_pqRpuObservationMutex);
     m_lastPresentedPqRpuEvidence.reset();
   }
@@ -1282,33 +1290,39 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       feedback.presentationClockKnown && feedback.refreshInterval != 0 &&
       feedback.timestamp.tv_sec >= 0)
   {
-    // The clock id is published before the time it qualifies, and the time before the interval
-    // the reader checks first, so a reader never pairs a fresh refresh with no presented time.
-    m_presentedClockId.store(feedback.presentationClockId, std::memory_order_release);
-    m_presentedVblankNs.store(static_cast<int64_t>(feedback.timestamp.tv_sec) * 1'000'000'000 +
-                                  feedback.timestamp.tv_nsec,
-                              std::memory_order_release);
-    m_presentedRefreshNs.store(feedback.refreshInterval, std::memory_order_release);
-
-    // Learn the compositor's latch from when this presentation was submitted and where it landed.
     const int64_t refreshNs = static_cast<int64_t>(feedback.refreshInterval);
-    if (refreshNs != m_presentationLatchRefreshNs)
-    {
-      m_presentationLatchEstimator.Reset();
-      m_presentationLatchRefreshNs = refreshNs;
-      m_presentationLatchLoggedLeadNs = 0;
-    }
     const int64_t submittedNs = static_cast<int64_t>(feedback.submissionTime.tv_sec) * 1'000'000'000 +
                                 feedback.submissionTime.tv_nsec;
     const int64_t presentedNs = static_cast<int64_t>(feedback.timestamp.tv_sec) * 1'000'000'000 +
                                 feedback.timestamp.tv_nsec;
-    if (m_presentationLatchEstimator.Observe(submittedNs, presentedNs, refreshNs))
+    const uint64_t surfaceGeneration = feedback.surfaceIdentityAtSubmission.generation;
+    std::lock_guard timingLock(m_presentationTimingMutex);
+    const auto& previous = m_presentationTiming;
+    // Late feedback still settles its original presentation below, but may not rewind
+    // the selection grid or reintroduce an obsolete surface's latch history.
+    if (surfaceGeneration >= previous.surfaceGeneration &&
+        (feedback.presentationClockId != previous.clockId ||
+         presentedNs > previous.sample.presentedNs))
     {
-      m_presentationLatchUpperLeadNs.store(
-          m_presentationLatchEstimator.UpperBoundLeadNs().value_or(0), std::memory_order_release);
-      const int64_t leadNs = m_presentationLatchEstimator.RequiredLeadNs(refreshNs).value_or(0);
-      m_presentationLatchLeadNs.store(leadNs, std::memory_order_release);
-      if (std::abs(leadNs - m_presentationLatchLoggedLeadNs) >= 250'000)
+      const bool changed = refreshNs != previous.sample.refreshNs ||
+                           feedback.presentationClockId != previous.clockId ||
+                           surfaceGeneration != previous.surfaceGeneration;
+      if (changed)
+      {
+        m_presentationLatchEstimator.Reset();
+        m_presentationLatchLoggedLeadNs = 0;
+      }
+      // A miss is ambiguous when earlier feedback was still pending at submission,
+      // or when it would carry history across a new timing environment. A catch can
+      // still establish an upper bound. Do not turn queued work into a latch lead.
+      const bool usable = m_presentationLatchEstimator.Observe(
+          submittedNs, presentedNs, refreshNs, !changed && !feedback.earlierFeedbackPending);
+      const int64_t leadNs = changed || usable
+                                 ? m_presentationLatchEstimator.RequiredLeadNs(refreshNs).value_or(0)
+                                 : previous.learnedLeadNs;
+      m_presentationTiming = {{presentedNs, refreshNs}, feedback.presentationClockId,
+                              surfaceGeneration, leadNs};
+      if (changed || std::abs(leadNs - m_presentationLatchLoggedLeadNs) >= 250'000)
       {
         KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
             KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO,
@@ -1318,8 +1332,7 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
             static_cast<double>(m_presentationLatchEstimator.UpperBoundLeadNs().value_or(0)) /
                 1'000'000.0,
             m_presentationLatchEstimator.MissedSamples(), m_presentationLatchEstimator.HitSamples(),
-            m_presentationLatchEstimator.Observations(),
-            static_cast<double>(refreshNs) / 1'000'000.0);
+            m_presentationLatchEstimator.Observations(), static_cast<double>(refreshNs) / 1'000'000.0);
         m_presentationLatchLoggedLeadNs = leadNs;
       }
     }
@@ -3615,9 +3628,16 @@ int64_t CWinSystemWaylandVulkan::SelectionSubmitMarginNs(int64_t refreshNs) cons
   return std::clamp(learnedNs + PREPARATION_GUARD_NS, SELECTION_SUBMIT_MARGIN_NS, 3 * refreshNs);
 }
 
-int64_t CWinSystemWaylandVulkan::SelectionLatchLeadNs(int64_t refreshNs) const noexcept
+CWinSystemWaylandVulkan::PresentationTimingObservation
+CWinSystemWaylandVulkan::ReadPresentationTiming() const noexcept
 {
-  const int64_t learnedLeadNs = m_presentationLatchLeadNs.load(std::memory_order_acquire);
+  std::lock_guard lock(m_presentationTimingMutex);
+  return m_presentationTiming;
+}
+
+int64_t CWinSystemWaylandVulkan::SelectionLatchLeadNs(int64_t refreshNs,
+                                                     int64_t learnedLeadNs) const noexcept
+{
   return learnedLeadNs > 0 ? learnedLeadNs
                            : std::min(SELECTION_DEFAULT_LATCH_LEAD_NS, refreshNs * 3 / 4);
 }
@@ -3697,7 +3717,7 @@ CWinSystemWaylandVulkan::GetOwnerVideoSelectionHold(const CRenderManager* manage
     return std::nullopt;
 
   const auto& held = *m_ownerPresentationRelease;
-  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto clockId = static_cast<clockid_t>(ReadPresentationTiming().clockId);
   const auto sampled = std::chrono::steady_clock::now();
   timespec now{};
   if (clock_gettime(clockId, &now) != 0)
@@ -3936,9 +3956,10 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
 {
   using SelectionQualification = KODI::UTILS::FlightVideoSelectionWaitQualification;
   selectionQualification = SelectionQualification::CLOCK_UNQUALIFIED;
-  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
-  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
-  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto presentationTiming = ReadPresentationTiming();
+  const int64_t refreshNs = presentationTiming.sample.refreshNs;
+  const int64_t presentedNs = presentationTiming.sample.presentedNs;
+  const auto clockId = static_cast<clockid_t>(presentationTiming.clockId);
   const auto monotonicBeforeSample = std::chrono::steady_clock::now();
   timespec now{};
   if (!m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) || refreshNs <= 0 ||
@@ -3956,7 +3977,7 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
   const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
       {presentedNs, refreshNs}, nowNs,
       m_selectedTargetVblankNs.load(std::memory_order_relaxed),
-      SelectionLatchLeadNs(refreshNs), SelectionSubmitMarginNs(refreshNs),
+      SelectionLatchLeadNs(refreshNs, presentationTiming.learnedLeadNs), SelectionSubmitMarginNs(refreshNs),
       SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing.distanceToNearDueUs, timing.displayPeriodUs,
       &selectionDeadlineFailure, cadenceBound);
   if (!delay)
@@ -4259,15 +4280,17 @@ std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() cons
 {
   if (!m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed))
     return std::nullopt;
-  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
-  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
-  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto presentationTiming = ReadPresentationTiming();
+  const int64_t refreshNs = presentationTiming.sample.refreshNs;
+  const int64_t presentedNs = presentationTiming.sample.presentedNs;
+  const auto clockId = static_cast<clockid_t>(presentationTiming.clockId);
   timespec now{};
   if (refreshNs <= 0 || presentedNs <= 0 || clock_gettime(clockId, &now) != 0)
     return std::nullopt;
   const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
   const auto stepNs = KODI::WINDOWING::WAYLAND::ComputeNextLatchTargetStepNs(
-      {presentedNs, refreshNs}, nowNs, SelectionLatchLeadNs(refreshNs),
+      {presentedNs, refreshNs}, nowNs,
+      SelectionLatchLeadNs(refreshNs, presentationTiming.learnedLeadNs),
       SelectionSubmitMarginNs(refreshNs), SELECTION_MAXIMUM_SAMPLE_AGE_NS);
   if (!stepNs || *stepNs <= nowNs)
     return std::nullopt;
@@ -4275,6 +4298,11 @@ std::optional<uint64_t> CWinSystemWaylandVulkan::NextSelectionStepDelayNs() cons
 }
 
 float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
+{
+  return GetFrameSelectionTiming().adjustmentMs;
+}
+
+CWinSystemBase::FrameSelectionTiming CWinSystemWaylandVulkan::GetFrameSelectionTiming()
 {
   // The render manager selects frames against media time plus display latency minus this
   // adjustment. The inherited value is the time since the last PresentRender, which assumes one
@@ -4285,9 +4313,10 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
   // The target is the vblank a submission made now can still reach: with FIFO and no commit-time
   // request, that is the first vblank whose compositor latch has not passed. The latch is learned
   // from feedback; until it is known, a conservative default lead is used.
-  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
-  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
-  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto presentationTiming = ReadPresentationTiming();
+  const int64_t refreshNs = presentationTiming.sample.refreshNs;
+  const int64_t presentedNs = presentationTiming.sample.presentedNs;
+  const auto clockId = static_cast<clockid_t>(presentationTiming.clockId);
   timespec now{};
   if (refreshNs > 0 && presentedNs > 0 && clock_gettime(clockId, &now) == 0)
   {
@@ -4295,7 +4324,8 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
     const float displayLatencyMs = GetGfxContext().GetDisplayLatency();
     const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
     const auto targetVblankNs = KODI::WINDOWING::WAYLAND::ComputeLatchTargetedVblankNs(
-        {presentedNs, refreshNs}, nowNs, SelectionLatchLeadNs(refreshNs),
+        {presentedNs, refreshNs}, nowNs,
+      SelectionLatchLeadNs(refreshNs, presentationTiming.learnedLeadNs),
         SelectionSubmitMarginNs(refreshNs), SELECTION_MAXIMUM_SAMPLE_AGE_NS);
     if (targetVblankNs)
     {
@@ -4303,11 +4333,12 @@ float CWinSystemWaylandVulkan::GetFrameLatencyAdjustment()
       m_frameLatencyRefreshAnchored.store(true, std::memory_order_relaxed);
       // Select for the middle of the targeted vblank's display interval, as before.
       const int64_t anchoredNs = *targetVblankNs + refreshNs / 2 - nowNs;
-      return displayLatencyMs - static_cast<float>(anchoredNs) / 1'000'000.0f;
+      return {displayLatencyMs - static_cast<float>(anchoredNs) / 1'000'000.0f,
+              refreshNs, true};
     }
   }
   m_frameLatencyRefreshAnchored.store(false, std::memory_order_relaxed);
-  return CWinSystemWayland::GetFrameLatencyAdjustment();
+  return {CWinSystemWayland::GetFrameLatencyAdjustment(), 0, false};
 }
 
 bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
@@ -4325,9 +4356,10 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
   if (!m_latchWindowTarget || m_latchWindowTarget->submitted ||
       m_latchWindowTarget->source != source)
     return false;
-  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
-  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
-  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto presentationTiming = ReadPresentationTiming();
+  const int64_t refreshNs = presentationTiming.sample.refreshNs;
+  const int64_t presentedNs = presentationTiming.sample.presentedNs;
+  const auto clockId = static_cast<clockid_t>(presentationTiming.clockId);
   const auto monotonicBeforeSample = std::chrono::steady_clock::now();
   timespec now{};
   if (refreshNs <= 0 || presentedNs <= 0 || clock_gettime(clockId, &now) != 0)
@@ -4374,9 +4406,10 @@ CWinSystemWaylandVulkan::GetPresentationRefreshPhase() const noexcept
 {
   // The same presented-vblank sample that anchors frame selection, read without side effects.
   constexpr int64_t MAXIMUM_SAMPLE_AGE_NS = 250'000'000;
-  const int64_t refreshNs = m_presentedRefreshNs.load(std::memory_order_acquire);
-  const int64_t presentedNs = m_presentedVblankNs.load(std::memory_order_acquire);
-  const auto clockId = static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire));
+  const auto presentationTiming = ReadPresentationTiming();
+  const int64_t refreshNs = presentationTiming.sample.refreshNs;
+  const int64_t presentedNs = presentationTiming.sample.presentedNs;
+  const auto clockId = static_cast<clockid_t>(presentationTiming.clockId);
   timespec now{};
   if (refreshNs <= 0 || presentedNs <= 0 || clock_gettime(clockId, &now) != 0)
     return std::nullopt;
@@ -12075,7 +12108,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     {
       m_latchWindowTarget = LatchWindowTarget{*selectedSource, selectedTargetVblankNs};
       timespec selectedAt{};
-      if (clock_gettime(static_cast<clockid_t>(m_presentedClockId.load(std::memory_order_acquire)),
+      if (clock_gettime(static_cast<clockid_t>(ReadPresentationTiming().clockId),
                         &selectedAt) == 0)
         m_latchWindowTarget->selectedNs =
             static_cast<int64_t>(selectedAt.tv_sec) * 1'000'000'000 + selectedAt.tv_nsec;

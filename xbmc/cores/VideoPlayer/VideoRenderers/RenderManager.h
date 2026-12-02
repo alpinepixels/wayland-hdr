@@ -911,6 +911,8 @@ protected:
     bool m_cadenceHoldEligible{false};
     //! Established cadence side for HoldCadencePhase(), 0 when none.
     int m_cadenceSide{0};
+    //! Display period in DVD clock units used to qualify this clock policy.
+    double m_policyDisplayPeriod{0.0};
   };
 
   struct CadenceHoldDiagnostic

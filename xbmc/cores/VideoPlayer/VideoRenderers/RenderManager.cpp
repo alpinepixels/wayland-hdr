@@ -719,6 +719,7 @@ void CRenderManager::CClockSync::Reset()
   m_enabled = false;
   m_cadenceHoldEligible = false;
   m_cadenceSide = 0;
+  m_policyDisplayPeriod = 0.0;
 }
 
 unsigned int CRenderManager::m_nextCaptureId = 0;
@@ -17728,14 +17729,15 @@ void CRenderManager::PrepareNextRender()
   }
 
   const DVDClockTimingSnapshot clock = m_dvdClock.GetTimingSnapshot();
-  const double frameDuration =
-      DVD_TIME_BASE / static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const double displayLatency = winSystem->GetGfxContext().GetDisplayLatency();
+  const auto selectionTiming = winSystem->GetFrameSelectionTiming();
+  const double frameDuration = selectionTiming.refreshNs > 0
+                                   ? static_cast<double>(selectionTiming.refreshNs) / 1000.0
+                                   : DVD_TIME_BASE / static_cast<double>(winSystem->GetGfxContext().GetFPS());
 
-  m_displayLatency = DVD_MSEC_TO_TIME(
-      m_latencyTweak +
-      static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetDisplayLatency()) -
-      m_videoDelay -
-      static_cast<double>(CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
+  m_displayLatency = DVD_MSEC_TO_TIME(m_latencyTweak + displayLatency - m_videoDelay -
+                                    static_cast<double>(selectionTiming.adjustmentMs));
 
   // A paused framebuffer renderer must not add display latency because
   // it can re-pick the shown frame on every refresh. A hardware-plane
@@ -17752,7 +17754,17 @@ void CRenderManager::PrepareNextRender()
   const double unadjustedRenderPts = renderPts;
   CClockSync proposedClockSync = m_clockSync;
   KODI::VIDEO::ClockCorrectionRequest correction;
-  if (proposedClockSync.m_enabled)
+  // The event thread can publish a new grid after CheckEnableClockSync(). Never
+  // apply phase history or certify an early wait against a different period.
+  const bool policyMatches = proposedClockSync.m_policyDisplayPeriod == frameDuration;
+  if (!policyMatches)
+  {
+    proposedClockSync.m_phaseErrors.Reset(frameDuration);
+    proposedClockSync.m_syncOffset = 0.0;
+    proposedClockSync.m_cadenceSide = 0;
+    m_cadenceHoldDiagnostic = {};
+  }
+  else if (proposedClockSync.m_enabled)
   {
     if (proposedClockSync.m_phaseErrors.Period() != frameDuration)
     {
@@ -17784,8 +17796,7 @@ void CRenderManager::PrepareNextRender()
     // side across it so media clock jitter cannot alternate the cadence. This needs a selection
     // time anchored to the refresh grid; a pass-timed latency would move the phase by up to a
     // refresh and the hold would act on noise.
-    const bool anchored =
-        CServiceBroker::GetWinSystem()->IsFrameLatencyAdjustmentRefreshAnchored();
+    const bool anchored = selectionTiming.anchored;
     std::optional<KODI::VIDEO::CadencePhaseHold> hold;
     if (proposedClockSync.m_cadenceHoldEligible && anchored && !clock.paused &&
         clock.playbackSpeed == 1.0)
@@ -17866,8 +17877,7 @@ void CRenderManager::PrepareNextRender()
     return;
   }
 
-  const bool captureEarlySelection =
-      CServiceBroker::GetWinSystem()->IsFrameLatencyAdjustmentRefreshAnchored();
+  const bool captureEarlySelection = selectionTiming.anchored && policyMatches;
   EvaluateAndApplySchedulerSnapshot(
       *snapshot, &proposedClockSync,
       captureEarlySelection ? std::optional<double>{unadjustedRenderPts} : std::nullopt);
@@ -20721,10 +20731,33 @@ bool CRenderManager::GetStats(int& lateframes, double& pts, int& queued, int& di
 
 void CRenderManager::CheckEnableClockSync()
 {
+  // Native presentation observations are authoritative for selection timing. The
+  // graphics-context resolution may still describe the desktop mode during playback.
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const auto phase = winSystem ? winSystem->GetPresentationRefreshPhase() : std::nullopt;
+  double period = 0.0;
+  if (phase && phase->refreshNs > 0)
+    period = static_cast<double>(phase->refreshNs) / 1000.0;
+  else if (winSystem)
+  {
+    const double nominalFps = static_cast<double>(winSystem->GetGfxContext().GetFPS());
+    if (nominalFps > 0.0)
+      period = DVD_TIME_BASE / nominalFps;
+  }
+  const bool periodChanged = m_clockSync.m_policyDisplayPeriod != period;
+  if (periodChanged)
+  {
+    m_clockSync.m_policyDisplayPeriod = period;
+    m_clockSync.m_phaseErrors.Reset(period);
+    m_clockSync.m_syncOffset = 0.0;
+    m_clockSync.m_cadenceSide = 0;
+    m_cadenceHoldDiagnostic = {};
+  }
+
   // refresh rate can be a multiple of video fps
   double diff = 1.0;
 
-  if (m_fps != 0)
+  if (m_fps != 0 && period > 0.0)
   {
     double fps = static_cast<double>(m_fps);
     double refreshrate, clockspeed;
@@ -20734,7 +20767,7 @@ void CRenderManager::CheckEnableClockSync()
       fps *= clockspeed;
     }
 
-    diff = static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()) / fps;
+    diff = DVD_TIME_BASE / period / fps;
     if (diff < 1.0)
       diff = 1.0 / diff;
 
@@ -20759,7 +20792,7 @@ void CRenderManager::CheckEnableClockSync()
     m_clockSync.m_cadenceHoldEligible = holdEligible;
     m_clockSync.m_cadenceSide = 0;
   }
-  if (!shouldEnable)
+  if (!shouldEnable || periodChanged)
     m_dvdClock.SetVsyncAdjust(0);
 
   m_playerPort->UpdateClockSync(m_clockSync.m_enabled);

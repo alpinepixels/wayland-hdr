@@ -152,6 +152,7 @@ public:
   [[nodiscard]] bool PrepareRenderFrame() override;
   [[nodiscard]] std::optional<bool> DispatchOwnerRuntimeLifecycle() override;
   float GetFrameLatencyAdjustment() override;
+  [[nodiscard]] FrameSelectionTiming GetFrameSelectionTiming() override;
   //! The GUI is drawn into pooled offscreen targets, not a swapchain whose previous frames are
   //! known to be intact, so no earlier content can be relied on: a partial redraw would leave
   //! whatever the reused target held outside the dirty regions. Report undefined content, so
@@ -641,7 +642,15 @@ private:
       std::optional<VideoPictureIdentity> authorizedSource = std::nullopt) noexcept;
   void UnregisterOutputEnvironmentSettingsCallback() noexcept;
   //! The compositor latch lead frame selection plans for: learned, or a default before then.
-  [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs) const noexcept;
+  struct PresentationTimingObservation
+  {
+    PresentedVblankSample sample;
+    uint32_t clockId{0};
+    uint64_t surfaceGeneration{0};
+    int64_t learnedLeadNs{0};
+  };
+  [[nodiscard]] PresentationTimingObservation ReadPresentationTiming() const noexcept;
+  [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs, int64_t learnedLeadNs) const noexcept;
   [[nodiscard]] bool ShouldHoldVideoOutputForLatchWindow(
       const VideoPictureIdentity& source, bool samplePreparation = true) noexcept;
   [[nodiscard]] bool CanServiceSteadyStateOwnerRuntime() noexcept;
@@ -745,22 +754,14 @@ private:
   bool m_vaapiRegistrationAttempted{};
 #endif
   std::mutex m_firstPresentationFeedbackMutex;
-  //! Latest presented vblank from native presentation feedback, written by the Wayland event
-  //! thread and read by the render owner. Anchors frame selection to the vblank grid.
-  std::atomic<int64_t> m_presentedVblankNs{0};
-  std::atomic<int64_t> m_presentedRefreshNs{0};
-  std::atomic<uint32_t> m_presentedClockId{0};
-  //! Whether the last GetFrameLatencyAdjustment() used the presented vblank anchor.
+  //! Keep the clock, timestamp, period and latch evidence in one observation. The event
+  //! thread publishes and the owner copies it under this short, independent lock.
+  mutable std::mutex m_presentationTimingMutex;
+  PresentationTimingObservation m_presentationTiming;
+  //! Whether the last GetFrameSelectionTiming() used the presented vblank anchor.
   std::atomic<bool> m_frameLatencyRefreshAnchored{false};
-  //! Compositor latch learned from presentation feedback; written only by the Wayland event
-  //! thread. The lead to plan for is published through m_presentationLatchLeadNs (0 = unknown).
-  KODI::WINDOWING::WAYLAND::CPresentationLatchEstimator m_presentationLatchEstimator;
-  int64_t m_presentationLatchRefreshNs{0};
+  CPresentationLatchEstimator m_presentationLatchEstimator;
   int64_t m_presentationLatchLoggedLeadNs{0};
-  std::atomic<int64_t> m_presentationLatchLeadNs{0};
-  //! A lead the latch is known to be shorter than, from presentations that caught their vblank
-  //! (0 = unknown). Published by the Wayland event thread.
-  std::atomic<int64_t> m_presentationLatchUpperLeadNs{0};
   //! Vblank the latest frame selection targeted, on the presentation clock (0 = none).
   std::atomic<int64_t> m_selectedTargetVblankNs{0};
   //! The vblank the current video frame was selected for, until that frame is submitted. Owner

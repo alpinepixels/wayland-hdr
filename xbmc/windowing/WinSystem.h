@@ -759,6 +759,22 @@ public:
    */
   virtual bool IsFrameLatencyAdjustmentRefreshAnchored() const { return false; }
 
+  //! Selection latency and refresh period from the same backend observation.
+  //! A zero period means the backend has no qualified observed grid; retain nominal timing.
+  struct FrameSelectionTiming
+  {
+    float adjustmentMs{0.0f};
+    int64_t refreshNs{0};
+    bool anchored{false};
+  };
+  [[nodiscard]] virtual FrameSelectionTiming GetFrameSelectionTiming()
+  {
+    const float adjustment = GetFrameLatencyAdjustment();
+    const bool anchored = IsFrameLatencyAdjustmentRefreshAnchored();
+    const auto phase = anchored ? GetPresentationRefreshPhase() : std::nullopt;
+    return {adjustment, phase ? phase->refreshNs : 0, anchored};
+  }
+
   virtual bool Minimize() { return false; }
   virtual bool Restore() { return false; }
   virtual bool Hide() { return false; }

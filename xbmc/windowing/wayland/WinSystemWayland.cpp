@@ -4560,9 +4560,14 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
     decltype(m_surfaceSubmissions)::iterator iter;
     {
       std::unique_lock lock(m_surfaceSubmissionsMutex);
+      const bool earlierFeedbackPending = std::any_of(
+          m_surfaceSubmissions.begin(), m_surfaceSubmissions.end(),
+          [](const SurfaceSubmission& submission)
+          { return !submission.nativePresentationFeedbackTerminal; });
       iter = m_surfaceSubmissions.emplace(
           m_surfaceSubmissions.end(), feedbackId, tStart, feedback,
           GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{}));
+      iter->earlierFeedbackPending = earlierFeedbackPending;
     }
 
     feedback.on_sync_output() = [this](const wayland::output_t& wloutput) {
@@ -4598,12 +4603,14 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
       PresentationSurfaceIdentity surfaceIdentityAtSubmission;
       std::optional<WaylandSdrPresentationBinding> sdrPresentationBinding;
       timespec submissionTime{};
+      bool earlierFeedbackPending{};
       {
         std::unique_lock lock(m_surfaceSubmissionsMutex);
         protocolFeedbackId = iter->feedbackId;
         surfaceIdentityAtSubmission = iter->surfaceIdentityAtSubmission;
         sdrPresentationBinding = iter->sdrPresentationBinding;
         submissionTime = iter->submissionTime;
+        earlierFeedbackPending = iter->earlierFeedbackPending;
         nativeAuthorityBound = iter->nativePresentationAuthorityBound;
         if (iter->nativePresentationAuthorityBound)
         {
@@ -4647,6 +4654,7 @@ uint64_t CWinSystemWayland::PrepareFramePresentation(bool requestPresentationFee
             diagnosticOpportunityIdentity, surfaceIdentityAtSubmission,
             sdrPresentationBinding};
         presented.submissionTime = submissionTime;
+        presented.earlierFeedbackPending = earlierFeedbackPending;
         m_nativePresentationFeedbackHandlers.Invoke(presented);
       }
 

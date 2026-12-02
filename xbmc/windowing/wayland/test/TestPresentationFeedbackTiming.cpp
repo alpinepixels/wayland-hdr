@@ -74,6 +74,66 @@ TEST(TestPresentationFeedbackTiming, LatchEstimatorIgnoresQueuedPresentationsAnd
   EXPECT_EQ(estimator.Observations(), 0u);
 }
 
+TEST(TestPresentationFeedbackTiming, SingleTransitionMissCannotEstablishLatchLead)
+{
+  constexpr int64_t refresh = 41'708'333;
+  constexpr int64_t vblank = 2'000'000'000;
+  CPresentationLatchEstimator estimator;
+  ASSERT_TRUE(estimator.Observe(vblank - 5'000'000, vblank, refresh));
+  ASSERT_TRUE(estimator.Observe(vblank + 1000, vblank + 2 * refresh, refresh));
+  // A single ambiguous almost-two-refresh sample must not replace the default lead.
+  EXPECT_FALSE(estimator.RequiredLeadNs(refresh));
+  const int64_t latest = vblank + 2 * refresh;
+  EXPECT_EQ(ComputeLatchTargetedVblankNs({latest, refresh}, latest + 3'000'000,
+                                         estimator.RequiredLeadNs(refresh).value_or(5'000'000),
+                                         2'000'000, 250'000'000),
+            latest + refresh);
+  // Two ordinary, independent misses may establish the conservative lower bound.
+  ASSERT_TRUE(estimator.Observe(vblank + 5 * refresh - 4'000'000,
+                                vblank + 6 * refresh, refresh));
+  ASSERT_TRUE(estimator.Observe(vblank + 8 * refresh - 4'000'000,
+                                vblank + 9 * refresh, refresh));
+  EXPECT_EQ(estimator.RequiredLeadNs(refresh), 4'000'000 + CPresentationLatchEstimator::GUARD_NS);
+}
+
+TEST(TestPresentationFeedbackTiming, ContradictoryMissesCannotOverrideQualifiedCatches)
+{
+  constexpr int64_t refresh = 41'708'333;
+  constexpr int64_t vblank = 2'000'000'000;
+  CPresentationLatchEstimator estimator;
+  ASSERT_TRUE(estimator.Observe(vblank - 5'000'000, vblank, refresh));
+  ASSERT_TRUE(estimator.Observe(vblank + refresh - 5'000'000, vblank + refresh, refresh));
+  for (int i = 0; i < 3; ++i)
+  {
+    const int64_t presented = vblank + (4 + 3 * i) * refresh;
+    ASSERT_TRUE(estimator.Observe(presented - refresh - 40'000'000, presented, refresh));
+  }
+  EXPECT_FALSE(estimator.RequiredLeadNs(refresh));
+  for (int i = 0; i < 2; ++i)
+  {
+    const int64_t presented = vblank + (14 + 3 * i) * refresh;
+    ASSERT_TRUE(estimator.Observe(presented - refresh - 4'000'000, presented, refresh));
+  }
+  EXPECT_EQ(estimator.RequiredLeadNs(refresh), 4'000'000 + CPresentationLatchEstimator::GUARD_NS);
+}
+
+TEST(TestPresentationFeedbackTiming, PendingEarlierFeedbackCannotQualifyAMiss)
+{
+  constexpr int64_t refresh = 41'708'333;
+  constexpr int64_t vblank = 2'000'000'000;
+  CPresentationLatchEstimator estimator;
+  for (int i = 0; i < 3; ++i)
+  {
+    const int64_t presented = vblank + 3 * i * refresh;
+    EXPECT_FALSE(estimator.Observe(presented - refresh - 40'000'000, presented, refresh, false));
+  }
+  EXPECT_EQ(estimator.MissedSamples(), 0U);
+  EXPECT_FALSE(estimator.RequiredLeadNs(refresh));
+  EXPECT_TRUE(estimator.Observe(vblank + 10 * refresh - 5'000'000,
+                                vblank + 10 * refresh, refresh, false));
+  EXPECT_EQ(estimator.HitSamples(), 1U);
+}
+
 TEST(TestPresentationFeedbackTiming, LatchEstimatorClampsToTheRefresh)
 {
   constexpr int64_t refresh = 8'333'333;

@@ -409,6 +409,8 @@ public:
     //! Presentation-clock time at which this presentation was prepared for its surface commit.
     //! Zero when unknown.
     timespec submissionTime{};
+    //! Older feedback was unresolved at request time; a delayed presentation may be queued.
+    bool earlierFeedbackPending{false};
 
     NativePresentationFeedback() = default;
     NativePresentationFeedback(uint64_t feedbackId_,
@@ -841,6 +843,7 @@ private:
     uint64_t nativePresentationAuthorityIdentity{};
     uint64_t diagnosticOpportunityIdentity{};
     bool nativePresentationFeedbackTerminal{};
+    bool earlierFeedbackPending{false};
     timespec submissionTime;
     float latency;
     wayland::presentation_feedback_t feedback;
