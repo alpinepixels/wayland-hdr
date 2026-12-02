@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/VideoRenderers/PresentationPhase.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -182,6 +184,15 @@ enum class EarlyVideoSelectionDelayFailure : uint16_t
   FRESHNESS_EXPIRED,
 };
 
+// The normal bound reserves the entire possible positive cadence offset. A
+// scheduler whose near-due threshold is itself a cadence boundary can instead
+// certify that a raw time more than one hold margin below it cannot cross it.
+enum class EarlyVideoSelectionCadenceBound
+{
+  MAXIMUM_OFFSET,
+  ALIGNED_NEAR_DUE_BOUNDARY,
+};
+
 //! A bounded wake at the first grid step that could make a verified EARLY
 //! picture eligible. The caller supplies the raw (pre-cadence-hold) distance
 //! to the near-due boundary in DVD clock microseconds. A stale anchor or
@@ -195,7 +206,8 @@ inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
     int64_t maximumSampleAgeNs,
     double distanceToNearDueUs,
     double observedPeriodUs,
-    EarlyVideoSelectionDelayFailure* failure = nullptr)
+    EarlyVideoSelectionDelayFailure* failure = nullptr,
+    EarlyVideoSelectionCadenceBound cadenceBound = EarlyVideoSelectionCadenceBound::MAXIMUM_OFFSET)
 {
   const auto reject = [failure](EarlyVideoSelectionDelayFailure reason)
       -> std::optional<uint64_t>
@@ -233,15 +245,25 @@ inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
                                                    maximumSampleAgeNs);
   if (!step || *step <= nowNs)
     return reject(EarlyVideoSelectionDelayFailure::STEP_UNAVAILABLE);
-  // HoldCadencePhase can add at most half a period (two quarter-period margins).
-  // Reserve that uncertainty before skipping any grid steps. The caller has
-  // already observed an accepted EARLY decision on this exact target; even
-  // inside the guard region, the next grid step is an actionable reobservation
-  // boundary. Do not skip any further steps there or poll within the same grid.
-  const double safeDistance = std::min(
-      distanceToNearDueUs * 1000.0 -
-          0.5 * std::max(periodNs, static_cast<double>(sample.refreshNs)) - CLOCK_GUARD_NS,
+  // HoldCadencePhase can add at most two margins, but its positive correction
+  // snaps to the positive margin of the *same* nearest cadence boundary.
+  // If near-due is an integer display period before the queued frame PTS,
+  // no raw time strictly more than one margin below near-due can cross it,
+  // regardless of established cadence side. Earlier boundaries remain early.
+  // Retain the full offset bound for callers without that certificate and keep
+  // the existing clock, freshness, target and refresh qualification unchanged.
+  const bool alignedBoundary =
+      cadenceBound == EarlyVideoSelectionCadenceBound::ALIGNED_NEAR_DUE_BOUNDARY;
+  const double holdMargin = KODI::VIDEO::CADENCE_HOLD_MARGIN_PERIODS *
+                            std::max(periodNs, static_cast<double>(sample.refreshNs));
+  double safeDistance = std::min(
+      distanceToNearDueUs * 1000.0 - (alignedBoundary ? holdMargin : 2.0 * holdMargin) -
+          CLOCK_GUARD_NS,
       static_cast<double>(MAXIMUM_WAIT_NS + sample.refreshNs));
+  // At the inclusive hold margin a positive snap is still possible; skip only
+  // strictly earlier grid steps. The next grid step remains the minimum wake.
+  if (alignedBoundary)
+    safeDistance = std::nextafter(safeDistance, -std::numeric_limits<double>::infinity());
   const auto skippedSteps =
       static_cast<int64_t>(std::max(0.0, safeDistance) / sample.refreshNs);
   const int64_t delay = *step - nowNs + skippedSteps * sample.refreshNs;

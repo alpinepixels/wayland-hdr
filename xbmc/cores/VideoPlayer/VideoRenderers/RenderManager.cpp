@@ -17306,8 +17306,10 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
   const SchedulerApplicationResult result =
       ApplySchedulerDecision(snapshot, decision, proposedClockSync);
   // A deadline may be derived only from an accepted, ordinary EARLY decision.
-  // Use the selection time before cadence hold, and reserve its full possible
-  // positive offset when converting this observation to the compositor grid.
+  // Use the selection time before cadence hold. The near-due threshold is
+  // exactly one display period before the same queued PTS used by cadence hold;
+  // the qualified Wayland SDR deadline can therefore use its boundary bound.
+  static_assert(KODI::VIDEO::PresentationLatenessPolicy::NEAR_DUE_FRAME_WINDOW == 1.0);
   if (unadjustedRenderPts && proposedClockSync && !proposedClockSync->m_enabled &&
       result == SchedulerApplicationResult::NO_ACTION &&
       snapshot.lifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&

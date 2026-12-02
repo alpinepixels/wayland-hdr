@@ -3800,12 +3800,19 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
     return false;
   const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
   selectionQualification = SelectionQualification::DEADLINE_UNQUALIFIED;
+  using CadenceBound = KODI::WINDOWING::WAYLAND::EarlyVideoSelectionCadenceBound;
+  // Restrict the tighter near-due bound to the ordinary fullscreen SDR lane.
+  // The scheduler still evaluates the real clock and cadence side at the wake.
+  const auto cadenceBound = GetGfxContext().IsFullScreenVideo() &&
+                                    !runtime.PqOutputContract().has_value()
+                                ? CadenceBound::ALIGNED_NEAR_DUE_BOUNDARY
+                                : CadenceBound::MAXIMUM_OFFSET;
   const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
       {presentedNs, refreshNs}, nowNs,
       m_selectedTargetVblankNs.load(std::memory_order_relaxed),
       SelectionLatchLeadNs(refreshNs), SelectionSubmitMarginNs(refreshNs),
       SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing.distanceToNearDueUs, timing.displayPeriodUs,
-      &selectionDeadlineFailure);
+      &selectionDeadlineFailure, cadenceBound);
   if (!delay)
     return false;
   // The exact queue frontier may have changed while the runtime and timing

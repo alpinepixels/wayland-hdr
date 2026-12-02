@@ -436,3 +436,82 @@ TEST(TestPresentationFeedbackTiming, CadenceUncertaintyWakesAtNextExactGridStep)
         sample, now, *target - refresh, lead, margin, age, 1.0, refresh / 1000.0));
   }
 }
+
+TEST(TestPresentationFeedbackTiming, AlignedNearDueBoundarySkipsOnlyStrictlyEarlySteps)
+{
+  constexpr int64_t refresh = 6'944'444;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  constexpr int64_t now = 1'001'000'000;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  const auto step = ComputeNextLatchTargetStepNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target && step);
+  using Bound = EarlyVideoSelectionCadenceBound;
+  const auto delay = [&](double gapUs, Bound bound) {
+    return ComputeEarlyVideoSelectionDelayNs(sample, now, *target, lead, margin, age,
+                                            gapUs, refresh / 1000.0, nullptr, bound);
+  };
+  const double boundaryUs = (refresh * (1.0 + KODI::VIDEO::CADENCE_HOLD_MARGIN_PERIODS) +
+                             1'000'000.0) / 1000.0;
+  EXPECT_EQ(delay(10'000.0, Bound::MAXIMUM_OFFSET), static_cast<uint64_t>(*step - now));
+  EXPECT_EQ(delay(10'000.0, Bound::ALIGNED_NEAR_DUE_BOUNDARY),
+            static_cast<uint64_t>(*step - now + refresh));
+  EXPECT_EQ(delay(boundaryUs - 0.001, Bound::ALIGNED_NEAR_DUE_BOUNDARY),
+            static_cast<uint64_t>(*step - now));
+  EXPECT_EQ(delay(boundaryUs + 0.001, Bound::ALIGNED_NEAR_DUE_BOUNDARY),
+            static_cast<uint64_t>(*step - now + refresh));
+  // The narrower bound never weakens target and freshness qualification.
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target - refresh, lead, margin, age, 10'000.0, refresh / 1000.0,
+      nullptr, Bound::ALIGNED_NEAR_DUE_BOUNDARY));
+  EXPECT_EQ(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, 1'000'100, 10'000.0, refresh / 1000.0,
+      nullptr, Bound::ALIGNED_NEAR_DUE_BOUNDARY), 100U);
+}
+
+TEST(TestPresentationFeedbackTiming, AlignedNearDueBoundPreservesCadenceEligibility)
+{
+  using Bound = EarlyVideoSelectionCadenceBound;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  for (const int64_t refresh : {6'944'444LL, 8'333'333LL, 16'666'667LL})
+  {
+    const PresentedVblankSample sample{1'000'000'000, refresh};
+    const int64_t now = sample.presentedNs + 1'000'000;
+    const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+    const auto step = ComputeNextLatchTargetStepNs(sample, now, lead, margin, age);
+    ASSERT_TRUE(target && step);
+    for (const double ratio : {0.995, 1.0, 1.005})
+    {
+      const double periodUs = refresh * ratio / 1000.0;
+      const double holdMarginUs = periodUs * KODI::VIDEO::CADENCE_HOLD_MARGIN_PERIODS;
+      for (double gapUs = 100.0; gapUs <= 50'000.0; gapUs += 100.0)
+      {
+        const auto delay = ComputeEarlyVideoSelectionDelayNs(
+            sample, now, *target, lead, margin, age, gapUs, periodUs, nullptr,
+            Bound::ALIGNED_NEAR_DUE_BOUNDARY);
+        ASSERT_TRUE(delay);
+        // Every skipped grid target must remain EARLY even at the most advanced
+        // clock sample within the existing guard and for either cadence side.
+        for (int64_t offset = *step - now, k = 1;
+             offset < static_cast<int64_t>(*delay); offset += refresh, ++k)
+        {
+          for (const double jitterUs : {-1000.0, 0.0, 1000.0})
+          {
+            const double rawError = -periodUs - gapUs + k * refresh / 1000.0 + jitterUs;
+            for (const int side : {-1, 0, 1})
+            {
+              const auto hold = KODI::VIDEO::HoldCadencePhase(
+                  side, rawError, periodUs, holdMarginUs);
+              ASSERT_TRUE(hold);
+              ASSERT_LT(rawError + hold->offset, -periodUs);
+            }
+          }
+        }
+      }
+    }
+  }
+}
