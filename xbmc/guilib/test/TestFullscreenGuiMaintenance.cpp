@@ -254,6 +254,23 @@ TEST(TestFullscreenGuiMaintenance, NativeReobservationRequiresQualifiedScopeAndE
   }
 }
 
+TEST(TestFullscreenGuiMaintenance, SelectedCompositionContinuationRespectsCurrentOwnerObligations)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  EXPECT_TRUE(CanContinueOwnerSelectedComposition(true, true, true, deadlines, now + 5ms, now));
+  EXPECT_FALSE(CanContinueOwnerSelectedComposition(false, true, true, deadlines, {}, now));
+  EXPECT_FALSE(CanContinueOwnerSelectedComposition(true, false, true, deadlines, {}, now));
+  EXPECT_FALSE(CanContinueOwnerSelectedComposition(true, true, false, deadlines, {}, now));
+  EXPECT_FALSE(CanContinueOwnerSelectedComposition(true, true, true, deadlines, now, now));
+  deadlines.presentationRelease = now + 5ms;
+  EXPECT_FALSE(CanContinueOwnerSelectedComposition(true, true, true, deadlines, {}, now));
+  deadlines.presentationRelease.reset();
+  deadlines.videoSelection = now + 5ms;
+  EXPECT_FALSE(CanContinueOwnerSelectedComposition(true, true, true, deadlines, {}, now));
+}
+
 TEST(TestFullscreenGuiMaintenance, CompatibilityRequiresAnExplicitCollectorObligation)
 {
   using namespace KODI::APPLICATION;

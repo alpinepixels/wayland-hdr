@@ -187,7 +187,7 @@ public:
   void ObserveOwnerWsiFenceReadiness() noexcept override;
   bool ProgressOwnerVideoPreparation() noexcept override;
   bool ProgressOwnerSelectedVideoPublication() noexcept override;
-  bool ProgressOwnerVideoComposition() noexcept override;
+  bool ProgressOwnerVideoComposition(bool selectedContinuationOnly = false) noexcept override;
   [[nodiscard]] bool ProgressOwnerVideoSelection() override;
   [[nodiscard]] bool ProgressOwnerPresentationFlip() override;
   [[nodiscard]] bool ProgressOwnerPresentationRelease(bool* submittedStepAdvanced = nullptr) override;

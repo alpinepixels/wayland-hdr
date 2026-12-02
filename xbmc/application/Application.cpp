@@ -2290,7 +2290,8 @@ bool CApplication::DispatchOwnerGuiPublication()
 }
 
 CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
-    bool notificationDriven, bool deadlineWorkAttempted, bool nativeProgressed)
+    bool notificationDriven, bool deadlineWorkAttempted, bool nativeProgressed,
+    bool selectedPublication)
 {
   if (m_bStop)
     return {};
@@ -2364,6 +2365,24 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
           windowManager.RequestGuiPublication();
         else
         {
+          // A successful due selection can publish a new exact source and its latch
+          // before composition has been admitted. Continue that source here, after
+          // media and GUI servicing, rather than requiring an empty owner pass to
+          // rediscover the composition obligation. This is not another selection
+          // or native presentation opportunity; the backend revalidates the input.
+          if (selectedPublication && ownerGuiConsidered &&
+              KODI::APPLICATION::CanContinueOwnerSelectedComposition(
+                  selectedPublication, ownerGuiConsidered,
+                  !m_bStop && !work.IsClosed() && observed == work.Snapshot(),
+                  winSystem->GetOwnerPresentationDeadlines(), GetApplicationMaintenanceDeadline(),
+                  std::chrono::steady_clock::now()))
+          {
+            const bool accepted = winSystem->ProgressOwnerVideoComposition(true);
+            nativeProgressed = nativeProgressed || accepted;
+            KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                "VULKAN-FRAME-DISPATCH OWNER_SELECTED_COMPOSITION_CONTINUATION iteration={} accepted={}",
+                KODI::UTILS::CurrentFlightApplicationIteration(), accepted);
+          }
           const auto videoWait = winSystem->ObserveOwnerVideoWait();
           if (ownerGuiConsidered)
             compatibilityWork = videoWait.compatibilityWork;
@@ -3608,10 +3627,13 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
 }
 
 bool CApplication::DispatchOwnerFrameWork(bool processEvents, bool processGUI,
-                                         bool notificationDriven, bool* nativeProgressed)
+                                         bool notificationDriven, bool* nativeProgressed,
+                                         bool* selectedPublication)
 {
   if (nativeProgressed)
     *nativeProgressed = false;
+  if (selectedPublication)
+    *selectedPublication = false;
   if (m_bStop)
     return false;
   m_guiProcessingDeferred = false;
@@ -3632,7 +3654,7 @@ bool CApplication::DispatchOwnerFrameWork(bool processEvents, bool processGUI,
   // Due native presentation precedes registry media servicing in the ordinary
   // owner scope. Nested callers retain their existing media service contract.
   const bool deadlineWorkAttempted = notificationDriven && processGUI && !m_bStop &&
-      DispatchOwnerPresentationWork(false, nativeProgressed);
+      DispatchOwnerPresentationWork(false, nativeProgressed, selectedPublication);
   if (!m_bStop)
     DispatchOwnerMediaWork(notificationDriven, deadlineWorkAttempted, nativeProgressed);
   return deadlineWorkAttempted;
@@ -4102,8 +4124,9 @@ int CApplication::Run()
 
     bool renderGUI = !m_bStop && GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
     bool nativeProgressed = false;
-    const bool deadlineWorkAttempted =
-        DispatchOwnerFrameWork(true, renderGUI, notificationDriven, &nativeProgressed);
+    bool selectedPublication = false;
+    const bool deadlineWorkAttempted = DispatchOwnerFrameWork(
+        true, renderGUI, notificationDriven, &nativeProgressed, &selectedPublication);
     // Input, modal dispatch and media servicing can change power/rendering state.
     // Admission and waiting must use the current value, not the earlier input scope.
     renderGUI = !m_bStop && GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
@@ -4112,7 +4135,7 @@ int CApplication::Run()
     if (renderGUI && !m_bStop)
     {
       pass = DispatchOwnerRenderWork(notificationDriven, deadlineWorkAttempted,
-                                     nativeProgressed);
+                                     nativeProgressed, selectedPublication);
       // Compatibility rendering can select a successor after the media reaper.
       // Reconcile only a fresh retirement hint, once, before arming/waiting.
       // Do not acknowledge unrelated work or repeat a pending release poll.
@@ -5456,10 +5479,13 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
 }
 
 bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
-                                                  bool* nativeProgressed)
+                                                  bool* nativeProgressed,
+                                                  bool* selectedPublication)
 {
   if (nativeProgressed)
     *nativeProgressed = false;
+  if (selectedPublication)
+    *selectedPublication = false;
   using KODI::APPLICATION::OwnerNativeWork;
   if (m_bStop || m_bInitializing || !m_pMsgHandling || m_WaitingExternalCalls != 0 ||
       !GetComponent<CApplicationPowerHandling>()->GetRenderGUI())
@@ -5527,6 +5553,8 @@ bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
   // An attempt (even refusal) ends this independent presentation dispatch; the
   // compatibility renderer may still handle its own outstanding obligations.
   static_cast<void>(DispatchOwnerNativeWork(operation, nativeProgressed));
+  if (selectedPublication && nativeProgressed && operation == OwnerNativeWork::VIDEO_SELECTION)
+    *selectedPublication = *nativeProgressed;
   return true;
 }
 

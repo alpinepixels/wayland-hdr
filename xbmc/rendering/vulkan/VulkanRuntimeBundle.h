@@ -557,7 +557,8 @@ public:
   [[nodiscard]] bool ProgressOwnerVideoComposition(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       std::optional<::VideoPictureIdentity> requiredSource = std::nullopt,
-      bool selectedProgressiveSdrDependencyQualified = false) noexcept;
+      bool selectedProgressiveSdrDependencyQualified = false,
+      bool selectedContinuationOnly = false) noexcept;
   //! Read-only exact baseline for ordinary owner wait admission, not native issue authority.
   [[nodiscard]] bool HasCurrentOwnerVideoComposition() const noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.

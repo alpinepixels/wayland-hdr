@@ -343,7 +343,8 @@ private:
   bool DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork operation,
                                bool* nativeProgressed = nullptr);
   bool DispatchOwnerFrameWork(bool processEvents, bool processGUI, bool notificationDriven,
-                              bool* nativeProgressed = nullptr);
+                              bool* nativeProgressed = nullptr,
+                              bool* selectedPublication = nullptr);
   void ResetOwnerGuiProcessingObservation();
   std::optional<KODI::GUILIB::GUIProcessingObservation> CurrentOwnerGuiObservation() const;
   void DispatchOwnerInputWork(bool processEvents, bool processGUI,
@@ -361,13 +362,15 @@ private:
 
   using RenderPassOpportunity = KODI::APPLICATION::OwnerRenderPassOpportunity;
   [[nodiscard]] RenderPassOpportunity DispatchOwnerRenderWork(
-      bool notificationDriven, bool deadlineWorkAttempted, bool nativeProgressed);
+      bool notificationDriven, bool deadlineWorkAttempted, bool nativeProgressed,
+      bool selectedPublication);
   void ResetOwnerGuiInfoCache();
   [[nodiscard]] RenderPassOpportunity DispatchCompatibilityRender(
       bool ownerGuiConsidered = false, std::optional<bool> ownerPermission = std::nullopt);
   [[nodiscard]] RenderPassOpportunity RenderFrame(bool ownerGuiConsidered);
   bool DispatchOwnerPresentationWork(bool allowReadyRelease,
-                                     bool* nativeProgressed = nullptr);
+                                     bool* nativeProgressed = nullptr,
+                                     bool* selectedPublication = nullptr);
 
   //! Idle-wait counters reported by the owner loop's periodic summary.
   struct RenderPassIdleCounters

@@ -239,6 +239,22 @@ inline OwnerNativeWork SelectCurrentOwnerPresentationWork(
              : OwnerNativeWork::NONE;
 }
 
+//! Publication from a successful due selection is a local continuation hint,
+//! not another presentation permit. Only the quiet, qualified application scope
+//! calls this policy; the backend must still admit the exact new composition.
+inline bool CanContinueOwnerSelectedComposition(
+    bool selectedPublication,
+    bool guiConsidered,
+    bool unchangedWork,
+    const OwnerPresentationDeadlines& deadlines,
+    std::optional<std::chrono::steady_clock::time_point> applicationMaintenance,
+    std::chrono::steady_clock::time_point now) noexcept
+{
+  return selectedPublication && guiConsidered && unchangedWork &&
+         !deadlines.presentationRelease && !deadlines.videoSelection &&
+         !OwnerMaintenanceDue(applicationMaintenance, now);
+}
+
 //! Bound the native wait by the actionable presentation frontier. While an
 //! exact release is held, selection (including an earlier future selection
 //! deadline) cannot dispatch. Keep that witness for reobservation after release.

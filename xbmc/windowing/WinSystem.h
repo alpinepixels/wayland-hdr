@@ -420,7 +420,8 @@ public:
   virtual bool ProgressOwnerSelectedVideoPublication() noexcept { return false; }
 
   //! Admit only fresh current native video composition, without WSI or legacy rendering.
-  virtual bool ProgressOwnerVideoComposition() noexcept { return false; }
+  //! The selected continuation is restricted to an unconsumed exact latched SDR source.
+  virtual bool ProgressOwnerVideoComposition(bool = false) noexcept { return false; }
 
   //! Evaluate a due, still-current media selection using its existing scheduler.
   //! No flip, rendering, retirement or native presentation permission is granted.

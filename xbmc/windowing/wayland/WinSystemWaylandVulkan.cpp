@@ -8472,16 +8472,59 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     if (ownership.composition || ownership.output || ownership.video ||
         (ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()) ||
         (ownership.gui && !runtime->GuiGraph()->Targets().CurrentContentIdentity()))
+    {
+      // Diagnostic-only observation: keep the existing ownership rejection.
+      if (KODI::UTILS::FlightRecorderIsEnabled() && ownership.video)
+      {
+        const auto producer = runtime->VideoGraph()->ObserveProducerState();
+        if (producer.facts)
+        {
+          const auto& facts = *producer.facts;
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "VULKAN-FRAME-DISPATCH OWNER_SELECTION_OWNERSHIP_WAIT iteration={} "
+              "candidate={} pendingTicket={} transaction={} submission={} bob={} "
+              "preparedRead={} readOwned={} resourceOwned={}",
+              KODI::UTILS::CurrentFlightApplicationIteration(),
+              facts.preparedCandidateTicket.has_value(), facts.pendingWorkTicket.has_value(),
+              facts.producerTransactionActive, facts.pendingSubmission, facts.pendingBobOperation,
+              facts.preparedRead, facts.outstandingReadOwnership,
+              facts.outstandingPreparationResource);
+        }
+      }
       return false;
+    }
     selectionQualification = SelectionQualification::PRODUCER_BUSY;
     const auto producer = runtime->VideoGraph()->ObserveProducerState();
     if (producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED ||
-        !producer.facts || producer.facts->pendingWorkTicket ||
-        producer.facts->preparedCandidateTicket || producer.facts->preparedRead ||
-        producer.facts->producerTransactionActive || producer.facts->pendingSubmission ||
-        producer.facts->pendingBobOperation || producer.facts->outstandingReadOwnership ||
-        producer.facts->outstandingPreparationResource)
+        !producer.facts)
       return false;
+
+    // Compatibility closeout can reconcile the queued producer after the
+    // independent wait observation rejected its earlier active ownership.
+    // Admit the same exact completed candidate as ObserveOwnerVideoWait,
+    // rather than polling a reserved (but unissued) feedback identity.
+    const auto& facts = *producer.facts;
+    const auto ticket = runtime->PresentedVideoWorkTicket();
+    const bool qualifiedPreparedCandidate =
+        facts.preparedCandidateTicket && GetGfxContext().IsFullScreenVideo() &&
+        pqReadiness == PqFrameReadiness::NOT_PQ && !runtime->PqOutputContract() &&
+        runtime->OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+        ticket && runtime->HasCurrentOwnerVideoComposition() &&
+        m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, facts.preparedCandidateTicket) ==
+            CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY;
+    if (!facts.HasOnlySelectionInputs(qualifiedPreparedCandidate))
+    {
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_SELECTION_PRODUCER_WAIT iteration={} "
+          "candidate={} qualified={} pendingTicket={} transaction={} submission={} bob={} "
+          "preparedRead={} readOwned={} resourceOwned={}",
+          KODI::UTILS::CurrentFlightApplicationIteration(),
+          facts.preparedCandidateTicket.has_value(), qualifiedPreparedCandidate,
+          facts.pendingWorkTicket.has_value(), facts.producerTransactionActive,
+          facts.pendingSubmission, facts.pendingBobOperation, facts.preparedRead,
+          facts.outstandingReadOwnership, facts.outstandingPreparationResource);
+      return false;
+    }
 
     return CommitOwnerEarlyVideoSelection(*runtime, *timing, selectionQualification,
                                           selectionDeadlineFailure);
@@ -10796,7 +10839,7 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
   }
 }
 
-bool CWinSystemWaylandVulkan::ProgressOwnerVideoComposition() noexcept
+bool CWinSystemWaylandVulkan::ProgressOwnerVideoComposition(bool selectedContinuationOnly) noexcept
 {
   if (IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || !m_renderManager ||
       GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
@@ -10832,16 +10875,23 @@ bool CWinSystemWaylandVulkan::ProgressOwnerVideoComposition() noexcept
                                   : std::nullopt;
   if (requiredSource && runtime->PqOutputContract())
     return false;
+  const bool progressiveSdr =
+      !runtime->PqOutputContract() &&
+      current.fieldRequirement.sourceScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
+      current.fieldRequirement.executionScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
+      current.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::NONE;
+  // The same-pass continuation has no permission to submit WSI, refresh an old
+  // source, or displace an existing release. Unqualified paths retain reobservation.
+  if (selectedContinuationOnly &&
+      (!CheckRuntimeOwnerThread() || !GetGfxContext().IsFullScreenVideo() || !progressiveSdr ||
+       runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+       !requiredSource || *requiredSource != current.identity ||
+       IsOwnerPendingSdrReleaseCurrent() || OutstandingNativePresentationFeedbackCount() != 0))
+    return false;
   // The existing frame coordinator decides whether this source or completed GUI
   // publication requires new work. Neither this call nor a wake grants native issue.
   return runtime->ProgressOwnerVideoComposition(*current.workTicket, requiredSource,
-                                                 !runtime->PqOutputContract() &&
-                                                     current.fieldRequirement.sourceScan.scan ==
-                                                         KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
-                                                     current.fieldRequirement.executionScan.scan ==
-                                                         KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
-                                                     current.fieldRequirement.deinterlace ==
-                                                         KODI::VIDEO::VideoScanDeinterlaceIntent::NONE);
+                                                 progressiveSdr, selectedContinuationOnly);
 }
 
 bool CWinSystemWaylandVulkan::ProgressOwnerVideoPreparation() noexcept
