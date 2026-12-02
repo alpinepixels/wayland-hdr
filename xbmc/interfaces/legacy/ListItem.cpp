@@ -64,7 +64,8 @@ namespace XBMCAddon
 
       String ret;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+                                     XBMCAddonUtils::GuiLockAccess::READ_ONLY);
         ret = item->GetLabel();
       }
 
@@ -77,7 +78,8 @@ namespace XBMCAddon
 
       String ret;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+                                     XBMCAddonUtils::GuiLockAccess::READ_ONLY);
         ret = item->GetLabel2();
       }
 
@@ -111,7 +113,8 @@ namespace XBMCAddon
 
       String ret;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+                                     XBMCAddonUtils::GuiLockAccess::READ_ONLY);
         const CDateTime& dateTime{item->GetDateTime()};
         if (dateTime.IsValid())
           ret = dateTime.GetAsW3CDateTime();
@@ -215,7 +218,8 @@ namespace XBMCAddon
 
       bool ret;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+                                     XBMCAddonUtils::GuiLockAccess::READ_ONLY);
         ret = item->IsSelected();
       }
 
@@ -308,7 +312,8 @@ namespace XBMCAddon
 
     String ListItem::getArt(const char* key)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+                                   XBMCAddonUtils::GuiLockAccess::READ_ONLY);
       return item->GetArt(key);
     }
 

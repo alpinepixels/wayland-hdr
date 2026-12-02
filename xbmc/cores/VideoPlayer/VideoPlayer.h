@@ -47,10 +47,27 @@ struct SPlayerState
   SPlayerState() { Clear(); }
   bool IsCachingForGui() const { return !isInMenu && caching; }
   int CacheLevelForGui() const { return static_cast<int>(cache_level * 100); }
+  enum class GuiCacheChange
+  {
+    NONE,
+    ROUTINE_LEVEL,
+    IMMEDIATE,
+  };
+  GuiCacheChange ClassifyGuiCacheChange(const SPlayerState& other) const
+  {
+    if (IsCachingForGui() != other.IsCachingForGui())
+      return GuiCacheChange::IMMEDIATE;
+    if (CacheLevelForGui() == other.CacheLevelForGui())
+      return GuiCacheChange::NONE;
+    // A percentage change during buffering or menu playback retains the
+    // existing immediate GUI notification contract.
+    return !caching && !other.caching && !isInMenu && !other.isInMenu
+               ? GuiCacheChange::ROUTINE_LEVEL
+               : GuiCacheChange::IMMEDIATE;
+  }
   bool GuiCacheStateDiffers(const SPlayerState& other) const
   {
-    return IsCachingForGui() != other.IsCachingForGui() ||
-           CacheLevelForGui() != other.CacheLevelForGui();
+    return ClassifyGuiCacheChange(other) != GuiCacheChange::NONE;
   }
   void Clear()
   {

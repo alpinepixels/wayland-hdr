@@ -511,7 +511,7 @@ private:
 
   [[nodiscard]] OwnerPresentationWaitDeferrals ObserveOwnerPresentationWaitDeferralsInternal(
       uint64_t callbackIdentity, bool feedbackWait, bool callbackDelivered,
-      bool selectionWait = false);
+      bool selectionWait = false, bool* lateVideoPreparation = nullptr);
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
   [[nodiscard]] static std::optional<
       KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
@@ -549,7 +549,8 @@ private:
   [[nodiscard]] bool ProgressOwnerPresentationRelease(bool acceptedAcquireOnly,
                                                        bool* submittedStepAdvanced);
   [[nodiscard]] bool HasPendingOwnerRuntimeRequests(const char** blocker = nullptr,
-                                                    bool includeVideoPublications = true) const;
+                                                    bool includeVideoPublications = true,
+                                                    bool* videoPreparationFirst = nullptr) const;
   [[nodiscard]] bool ObserveNativeRenderOpportunity();
   [[nodiscard]] bool ProgressNativeRenderLifecycle(bool callbackReady,
                                                     uint64_t completedCallbackGeneration);

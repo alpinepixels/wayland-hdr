@@ -6893,16 +6893,18 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
 void CVideoPlayer::PublishGuiPlayerState(SPlayerState state)
 {
-  bool changed;
+  SPlayerState::GuiCacheChange change;
   {
     std::unique_lock lock(m_StateSection);
-    changed = m_State.GuiCacheStateDiffers(state);
+    change = m_State.ClassifyGuiCacheChange(state);
     m_State = std::move(state);
   }
-  if (changed)
+  if (change != SPlayerState::GuiCacheChange::NONE)
   {
     if (auto port = CServiceBroker::GetAppPort())
-      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+      port->NotifyWorkAvailable(change == SPlayerState::GuiCacheChange::ROUTINE_LEVEL
+                                    ? ApplicationWakeReason::PLAYER_CACHE_LEVEL
+                                    : ApplicationWakeReason::GUI_STATE);
   }
 }
 

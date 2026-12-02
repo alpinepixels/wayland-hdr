@@ -1083,6 +1083,53 @@ TEST(TestWaylandFrameCallback, IndependentLifecycleWithoutRuntimePreservesPendin
       system, ready, generation));
 }
 
+TEST(TestWaylandFrameCallback, UnqualifiedSelectionRetryPreservesPreparationAndContentMailboxes)
+{
+  using Access = TEST::WaylandVulkanOutputRealizationTestAccess;
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::RuntimeContentRequirement;
+  using KODI::WINDOWING::RuntimeContentRequirementPublication;
+  CWinSystemWaylandVulkan system;
+  bool videoPreparationFirst = true;
+  EXPECT_FALSE(Access::ObservePendingRuntimeRequest(system, videoPreparationFirst));
+  EXPECT_FALSE(videoPreparationFirst);
+
+  VideoOutputPreparationRequest request;
+  request.sourceIdentity = {3, 10, 7};
+  request.intentGeneration = 4;
+  request.rendererLifecycleGeneration = 5;
+  request.rendererExecutionGeneration = 6;
+  request.rendererPolicyGeneration = 7;
+  request.displayPolicyGeneration = 8;
+  request.settingsPolicyGeneration = 9;
+  request.desiredOutputState.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutputState.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutputState.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutputState.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  request.desiredOutputState.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  request.desiredEncoding = OutputEncoding::PQ_BT2020;
+  request.desiredMode = VideoOutputMode::HDR_PQ;
+  request.outputImageDescription = OutputImageDescriptionContract{
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+      OutputColorRange::FULL, {}};
+  ASSERT_TRUE(request.IsValid());
+  ASSERT_TRUE(system.OnVideoOutputPreparationRequested(request));
+  EXPECT_TRUE(Access::ObservePendingRuntimeRequest(system, videoPreparationFirst));
+  EXPECT_TRUE(videoPreparationFirst);
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(std::nullopt));
+  EXPECT_EQ(Access::PendingVideoOutputPreparation(system), std::optional{request});
+
+  const RuntimeContentRequirementPublication publication{
+      RuntimeContentRequirement::SDR, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  ASSERT_TRUE(publication.IsValid());
+  system.OnRuntimeContentRequirementChanged(publication);
+  EXPECT_TRUE(Access::ObservePendingRuntimeRequest(system, videoPreparationFirst));
+  EXPECT_FALSE(videoPreparationFirst);
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(std::nullopt));
+  EXPECT_EQ(Access::PendingVideoOutputPreparation(system), std::optional{request});
+  EXPECT_EQ(Access::PendingRuntimeContentRequirement(system), std::optional{publication});
+}
+
 TEST(TestWaylandFrameCallback, IndependentPreparationCannotGrantCallbackPermission)
 {
   using TEST::WaylandVulkanOutputRealizationTestAccess;

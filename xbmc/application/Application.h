@@ -29,6 +29,7 @@
 #include <mutex>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,18 @@ enum class OwnerNativeWork;
 class ExternalFrameMoveAdmission
 {
 public:
+  // Only a positively qualified read may omit the admission wake, and only
+  // when the existing guard has actually granted access. Mutating/unknown
+  // callers retain their wake even if the lock would have been available.
+  template<typename Guard, typename Notify>
+  static void AcquireGuard(Guard& guard, bool readOnly, Notify&& notify)
+  {
+    if (readOnly && guard.try_lock())
+      return;
+    notify();
+    guard.lock();
+  }
+
   void Register()
   {
     std::lock_guard lock(m_mutex);
@@ -258,7 +271,8 @@ public:
   /*!
   \brief Locks calls from outside kodi (e.g. python) until framemove is processed.
   */
-  void LockFrameMoveGuard();
+  void LockFrameMoveGuard(bool readOnly = false,
+                          std::source_location publisher = std::source_location::current());
 
   /*!
   \brief Unlocks calls from outside kodi (e.g. python).

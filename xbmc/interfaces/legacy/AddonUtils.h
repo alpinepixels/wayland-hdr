@@ -21,6 +21,7 @@
 
 #include <memory>
 #include <mutex>
+#include <source_location>
 #include <vector>
 
 #ifdef TARGET_WINDOWS
@@ -39,10 +40,18 @@ class LanguageHook;
 
 namespace XBMCAddonUtils
 {
+  enum class GuiLockAccess
+  {
+    MAY_MUTATE,
+    READ_ONLY,
+  };
+
   class GuiLock
   {
   public:
-    GuiLock(XBMCAddon::LanguageHook* languageHook, bool offScreen);
+    GuiLock(XBMCAddon::LanguageHook* languageHook, bool offScreen,
+            GuiLockAccess access = GuiLockAccess::MAY_MUTATE,
+            std::source_location publisher = std::source_location::current());
     ~GuiLock();
 
   protected:

@@ -877,3 +877,140 @@ TEST(TestFullscreenGuiMaintenance, RecentSeekUsesOneMonotonicExpiry)
   cache.Reset();
   EXPECT_FALSE(cache.RecentSeekDeadline(3));
 }
+
+TEST(TestFullscreenGuiMaintenance, QualifiedSelectionRetryPromotesOnlyCurrentExactDeadline)
+{
+  using namespace KODI::APPLICATION;
+  using Cause = NativeOwnerWaitCause;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines before, current;
+  current.videoSelection = now + 25ms;
+  OwnerVideoWaitObservation refreshed{current};
+  const auto eligible = [&] {
+    return CanPromoteQualifiedSelectionRetry(Cause::RETRY_SELECTION, true, before,
+                                             refreshed, current, now);
+  };
+  EXPECT_TRUE(eligible());
+  EXPECT_FALSE(CanPromoteQualifiedSelectionRetry(Cause::RETRY_SELECTION, false, before,
+                                                 refreshed, current, now));
+  EXPECT_FALSE(CanPromoteQualifiedSelectionRetry(Cause::FEEDBACK, true, before,
+                                                 refreshed, current, now));
+  OwnerRenderPassOpportunity pass;
+  pass.idleAwaitingVideoSelection = true;
+  Cause cause{};
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, before, now, false, &cause), now + 1ms);
+  EXPECT_EQ(cause, Cause::RETRY_SELECTION);
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, current, now, false, &cause), now + 25ms);
+  EXPECT_EQ(cause, Cause::EXACT_DEADLINE);
+  EXPECT_EQ(BoundOwnerWaitDeadline(*current.videoSelection, std::nullopt, std::nullopt,
+                                  now + 10ms), now + 10ms);
+  refreshed.retry = OwnerVideoRetry::SELECTION;
+  EXPECT_FALSE(eligible());
+  refreshed.retry = OwnerVideoRetry::NONE;
+  refreshed.compatibilityWork = OwnerCompatibilityWork::VIDEO_PRODUCER;
+  EXPECT_FALSE(eligible());
+  refreshed.compatibilityWork = OwnerCompatibilityWork::NONE;
+  refreshed.producerIdle = true;
+  EXPECT_FALSE(eligible());
+  refreshed.producerIdle = false;
+  current.presentationRelease = now + 12ms;
+  EXPECT_FALSE(eligible());
+  current.presentationRelease.reset();
+  current.videoSelection = now + 24ms;
+  EXPECT_FALSE(eligible());
+  current.videoSelection = refreshed.deadlines.videoSelection = now;
+  EXPECT_FALSE(eligible());
+}
+
+TEST(TestFullscreenGuiMaintenance, RoutineCacheLevelSharesBoundedExactSelectionOnly)
+{
+  using namespace KODI::APPLICATION;
+  using Cause = NativeOwnerWaitCause;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines current;
+  current.videoSelection = now + 27ms;
+  EXPECT_TRUE(CanDeferPlayerCacheLevelAtSelectionWait(Cause::EXACT_DEADLINE, true, current,
+                                                      now, now + 27ms));
+  EXPECT_FALSE(CanDeferPlayerCacheLevelAtSelectionWait(Cause::RETRY_SELECTION, true, current,
+                                                       now, now + 1ms));
+  EXPECT_FALSE(CanDeferPlayerCacheLevelAtSelectionWait(Cause::EXACT_DEADLINE, false, current,
+                                                       now, now + 27ms));
+  EXPECT_FALSE(CanDeferPlayerCacheLevelAtSelectionWait(Cause::EXACT_DEADLINE, true, current,
+                                                       now, now + 28ms));
+  current.videoSelection = now + 40ms;
+  EXPECT_FALSE(CanDeferPlayerCacheLevelAtSelectionWait(Cause::EXACT_DEADLINE, true, current,
+                                                       now, now + 33ms));
+  EXPECT_TRUE(CanDeferPlayerCacheLevelAtSelectionWait(Cause::EXACT_DEADLINE, true, current,
+                                                      now, now + 32ms));
+  current.presentationRelease = now + 20ms;
+  EXPECT_FALSE(CanDeferPlayerCacheLevelAtSelectionWait(Cause::EXACT_DEADLINE, true, current,
+                                                       now, now + 20ms));
+}
+
+TEST(TestFullscreenGuiMaintenance, LateTailReobservesOnlyProvisionalCompatibilityFeedback)
+{
+  using namespace KODI::APPLICATION;
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  readiness.feedbackRequested = true;
+  auto pass = DescribeOwnerRenderPass(readiness);
+  const auto allowed = [&](bool quiet = true, bool exact = false, bool tail = true,
+                           OwnerPresentationDeadlines deadlines = {}) {
+    return CanReobserveSelectionAfterFeedbackFallback(pass, deadlines, quiet, exact, tail);
+  };
+  EXPECT_TRUE(allowed());
+  EXPECT_FALSE(allowed(false));
+  EXPECT_FALSE(allowed(true, true));
+  EXPECT_FALSE(allowed(true, false, false));
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = GUIProcessingObservation::Clock::time_point{} + 20ms;
+  EXPECT_FALSE(allowed(true, false, true, deadlines));
+  deadlines.presentationRelease = deadlines.videoSelection;
+  deadlines.videoSelection.reset();
+  EXPECT_FALSE(allowed(true, false, true, deadlines));
+  pass.readiness.ordinaryGuiFeedbackPending = true;
+  EXPECT_FALSE(allowed());
+  pass.readiness.ordinaryGuiFeedbackPending = false;
+  pass.frameCallbackPending = true;
+  EXPECT_FALSE(allowed());
+  pass.frameCallbackPending = false;
+  pass.idleAwaitingRelease = true;
+  EXPECT_FALSE(allowed());
+  pass.idleAwaitingRelease = false;
+  pass.readiness.feedbackRequested = false;
+  EXPECT_FALSE(allowed());
+}
+
+TEST(TestFullscreenGuiMaintenance, FeedbackFallbackProjectsOnlyFreshExactSelection)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerVideoWaitObservation observed;
+  observed.deadlines.videoSelection = now + 20ms;
+  auto current = observed.deadlines;
+  const auto project = [&] { return DescribeFeedbackFallbackSelectionWait(observed, current, now); };
+  const auto pass = project();
+  ASSERT_TRUE(pass);
+  EXPECT_TRUE(pass->idleAwaitingVideoSelection);
+  EXPECT_FALSE(pass->idleAwaitingFeedback);
+  EXPECT_EQ(pass->ownerDeadline, current.videoSelection);
+  EXPECT_TRUE(CanDeferQueueTailAtSelectionWait(*pass, current, now, now + 20ms, false, true));
+  current.videoSelection = now + 21ms;
+  EXPECT_FALSE(project());
+  current = observed.deadlines;
+  observed.retry = OwnerVideoRetry::FEEDBACK;
+  EXPECT_FALSE(project());
+  observed.retry = OwnerVideoRetry::NONE;
+  observed.compatibilityWork = OwnerCompatibilityWork::FRAME_GRAPH;
+  EXPECT_FALSE(project());
+  observed.compatibilityWork = OwnerCompatibilityWork::NONE;
+  observed.producerIdle = true;
+  EXPECT_FALSE(project());
+  observed.producerIdle = false;
+  current.presentationRelease = now + 1ms;
+  EXPECT_FALSE(project());
+  current.presentationRelease.reset();
+  observed.deadlines.videoSelection = now;
+  current = observed.deadlines;
+  EXPECT_FALSE(project());
+}

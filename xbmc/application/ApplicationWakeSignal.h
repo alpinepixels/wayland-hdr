@@ -37,6 +37,7 @@ enum class ApplicationWakeReason : std::uint16_t
   RENDER_MANAGER_MAINTENANCE = 15,
   RENDER_MANAGER_RETIREMENT = 16,
   OUTPUT_SHADOW_MAILBOX = 17, // Wake-only: drain after platform callbacks, not GUI/media work.
+  PLAYER_CACHE_LEVEL = 18, // Routine percentage change, not a buffering transition.
   COUNT,
 };
 
@@ -308,11 +309,16 @@ public:
   {
     Generation retirement{};
     Generation replenishment{};
+    // Still GUI work: only a qualified bounded selection wait may share its
+    // execution. Do not advance the GUI generation or acknowledge this reason.
+    bool deferPlayerCacheLevel{false};
 
     static constexpr NativeMediaWaitHints FromServicedGenerations(
-        Generation retirement, Generation replenishmentAdmission, Generation preparation) noexcept
+        Generation retirement, Generation replenishmentAdmission, Generation preparation,
+        bool deferPlayerCacheLevel = false) noexcept
     {
-      return {retirement, std::min({retirement, replenishmentAdmission, preparation})};
+      return {retirement, std::min({retirement, replenishmentAdmission, preparation}),
+              deferPlayerCacheLevel};
     }
   };
 
@@ -365,7 +371,9 @@ private:
     // A foreign or second callback and all independent work remain actionable.
     const bool deferCallback = IsSingleNewFrameCallbackLocked(observed,
                                                               deferredFrameCallbackIdentity);
-    const auto excluded = retirement | replenishment | (deferCallback ? callback : 0);
+    const auto excluded = retirement | replenishment | (deferCallback ? callback : 0) |
+        (reconciled.deferPlayerCacheLevel ? ReasonBit(ApplicationWakeReason::PLAYER_CACHE_LEVEL)
+                                         : 0);
     return m_closed || LatestGenerationLocked(~excluded) > observed ||
            m_reasonGenerations[ReasonIndex(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT)] >
                std::max(observed, reconciled.retirement) ||

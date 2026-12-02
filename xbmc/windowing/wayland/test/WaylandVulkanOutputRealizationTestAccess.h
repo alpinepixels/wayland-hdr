@@ -1360,6 +1360,12 @@ public:
     return system.m_runtimeRecipe.videoOutputPreparationIntent.has_value();
   }
 
+  static bool ObservePendingRuntimeRequest(CWinSystemWaylandVulkan& system,
+                                           bool& videoPreparationFirst)
+  {
+    return system.HasPendingOwnerRuntimeRequests(nullptr, true, &videoPreparationFirst);
+  }
+
   static std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
   PendingVideoOutputPreparation(const CWinSystemWaylandVulkan& system)
   {

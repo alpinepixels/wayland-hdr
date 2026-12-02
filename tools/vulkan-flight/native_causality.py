@@ -84,7 +84,8 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
             key = (i, f[1], f[3])
             row = actual_waits.setdefault(key, {"iteration": i, "signal": f[1],
                 "before": f[2], "start_ns": f[3], "due_ns": f[4],
-                "deferred_queue_tail": bool(f[5]), "exact_execution": bool(f[6])})
+                "deferred_queue_tail": bool(f[5] & 1),
+                "deferred_player_cache_level": bool(f[5] & 2), "exact_execution": bool(f[6])})
             if op == 1:
                 row["admitted"] = True
                 # Appended fields are zero in older recorder captures.
@@ -312,6 +313,8 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                 return not row["deferred_queue_tail"] and g > hints.get("replenishment", 0)
             if reason == 16:
                 return g > hints.get("retirement", 0)
+            if reason == 18:
+                return not row["deferred_player_cache_level"]
             if reason == 5:
                 return g != deferred_callback
             return True

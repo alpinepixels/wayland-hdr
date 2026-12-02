@@ -113,6 +113,21 @@ class NativeCausalityTest(unittest.TestCase):
         self.assertEqual(w["wake_eligible_reasons"], [12,16])
         self.assertTrue(w["generation_range_complete"])
 
+    def test_cache_level_deferral_is_independent_of_queue_tail(self):
+        for mask in (0, 1, 2, 3):
+            r = report(event(10,97,1,[1,2,0,10,30,mask,0,1,0,0]),
+                       event(11,40,12,[0,1,0,11,2],18),
+                       event(12,40,12,[1,2,0,12,2],11),
+                       event(13,40,12,[2,3,0,13,2],2),
+                       event(14,97,4,[1,2,0,10,30,mask,0,3,14,1,0]))
+            w = r['absolute_waits'][0]
+            self.assertEqual(w['candidate_generations'], [1,2,3])
+            self.assertEqual(w['deferred_queue_tail'], bool(mask & 1))
+            self.assertEqual(w['deferred_player_cache_level'], bool(mask & 2))
+            self.assertEqual(w['wake_eligible_reasons'],
+                             sorted([2] + ([] if mask & 1 else [11]) +
+                                    ([] if mask & 2 else [18])))
+
     def test_exact_callback_wait_deferral_preserves_feedback_and_generation_coverage(self):
         r = report(event(10,97,1,[1,2,0,10,30,1,0,1,0,0,47,90]),
                    event(11,40,12,[0,1,47,11,2],5),

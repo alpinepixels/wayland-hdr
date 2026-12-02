@@ -3313,3 +3313,23 @@ TEST(TestGUIProcessingObservation, MouseVisibilityPublishesActivationWithoutRepe
   EXPECT_GT(work.SnapshotGuiWork(), generation);
   EXPECT_FALSE(mouse.IsActive());
 }
+
+TEST(TestGUIProcessingObservation, CacheLevelAndBufferingHaveDistinctWakeAuthority)
+{
+  using Change = SPlayerState::GuiCacheChange;
+  SPlayerState oldState;
+  oldState.cache_level = 0.421;
+  SPlayerState candidate = oldState;
+  candidate.cache_level = 0.429;
+  EXPECT_EQ(oldState.ClassifyGuiCacheChange(candidate), Change::NONE);
+  candidate.cache_level = 0.431;
+  EXPECT_EQ(oldState.ClassifyGuiCacheChange(candidate), Change::ROUTINE_LEVEL);
+  candidate.caching = true;
+  EXPECT_EQ(oldState.ClassifyGuiCacheChange(candidate), Change::IMMEDIATE);
+  EXPECT_EQ(candidate.ClassifyGuiCacheChange(oldState), Change::IMMEDIATE);
+  oldState.caching = true;
+  EXPECT_EQ(oldState.ClassifyGuiCacheChange(candidate), Change::IMMEDIATE);
+  oldState.caching = candidate.caching = false;
+  candidate.isInMenu = true;
+  EXPECT_EQ(oldState.ClassifyGuiCacheChange(candidate), Change::IMMEDIATE);
+}

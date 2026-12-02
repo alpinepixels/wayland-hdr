@@ -617,6 +617,78 @@ inline bool CanDeferQueueTailAtSelectionWait(
           cause == NativeOwnerWaitCause::RETRY_SELECTION);
 }
 
+//! A compatibility pass can reserve a feedback identity without issuing a request.
+//! Reobserve only this provisional quiet wait when a tail hint arrived during the
+//! pass. Actual feedback, lifecycle, release and scheduler authority remain with
+//! the backend; this predicate alone cannot admit a selection wait.
+inline bool CanReobserveSelectionAfterFeedbackFallback(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& current,
+    bool quietGui,
+    bool exactExecution,
+    bool pendingQueueTail) noexcept
+{
+  return quietGui && !exactExecution && pendingQueueTail && pass.idlePresentPass &&
+         pass.idleAwaitingFeedback && pass.readiness.steadyStateIdle &&
+         pass.readiness.feedbackRequested && !pass.readiness.ordinaryGuiFeedbackPending &&
+         !pass.frameCallbackPending && !pass.postPresentationCallback &&
+         !pass.pendingFrameCallbackIdentity && !pass.ownerReobserve &&
+         !pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
+         !pass.idleAwaitingVideoAdmission && !pass.idleAwaitingRelease &&
+         !pass.idleAwaitingVideoSelection && !pass.ownerProducerIdle && !pass.settledGui &&
+         !pass.ownerDeadline && !current.videoSelection && !current.presentationRelease;
+}
+
+//! Only an exact, still-current future selection may replace the provisional
+//! feedback wait. The actual backend observation must positively classify it.
+inline std::optional<OwnerRenderPassOpportunity> DescribeFeedbackFallbackSelectionWait(
+    const OwnerVideoWaitObservation& observed,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now) noexcept
+{
+  if (observed.compatibilityWork != OwnerCompatibilityWork::NONE ||
+      observed.retry != OwnerVideoRetry::NONE || observed.producerIdle ||
+      !observed.deadlines.videoSelection || observed.deadlines.presentationRelease ||
+      current.presentationRelease || current.videoSelection != observed.deadlines.videoSelection ||
+      *current.videoSelection <= now)
+    return std::nullopt;
+  return DescribeOwnerDeadlineWait(current, now, true);
+}
+
+//! A provisional retry may be replaced only by the exact newly committed
+//! scheduler deadline. No selection is executed by this observation.
+inline bool CanPromoteQualifiedSelectionRetry(
+    NativeOwnerWaitCause cause,
+    bool queueTailQualified,
+    const OwnerPresentationDeadlines& before,
+    const OwnerVideoWaitObservation& refreshed,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now) noexcept
+{
+  return cause == NativeOwnerWaitCause::RETRY_SELECTION && queueTailQualified &&
+         !before.videoSelection && !before.presentationRelease &&
+         refreshed.compatibilityWork == OwnerCompatibilityWork::NONE &&
+         refreshed.retry == OwnerVideoRetry::NONE && !refreshed.producerIdle &&
+         refreshed.deadlines.videoSelection && !refreshed.deadlines.presentationRelease &&
+         current.videoSelection == refreshed.deadlines.videoSelection &&
+         !current.presentationRelease && *current.videoSelection > now;
+}
+
+//! A routine percentage change retains its GUI generation, but may share a
+//! positively qualified selection wait. The existing information refresh bound
+//! is an eligibility ceiling, not an additional timer or a wait extension.
+inline bool CanDeferPlayerCacheLevelAtSelectionWait(
+    NativeOwnerWaitCause cause,
+    bool qualifiedQuietSelection,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point until) noexcept
+{
+  return cause == NativeOwnerWaitCause::EXACT_DEADLINE && qualifiedQuietSelection &&
+         current.videoSelection && !current.presentationRelease && until > now &&
+         until <= *current.videoSelection && until <= now + std::chrono::milliseconds(32);
+}
+
 //! Scheduling bound only; does not grant rendering or presentation authority.
 inline float RetainedGuiFeedbackWaitBoundMs(float ordinaryBoundMs,
                                             float refreshHz,

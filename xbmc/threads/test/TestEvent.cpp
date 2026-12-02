@@ -26,6 +26,7 @@
 #include "threads/test/TestHelpers.h"
 
 #include <atomic>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -779,6 +780,25 @@ TEST(TestApplicationWakeSignal, EarlierNotificationCannotBeLost)
   signal.Notify();
   EXPECT_TRUE(signal.WaitForChangeFor(observed, 0ms));
   EXPECT_NE(observed, signal.Snapshot());
+}
+
+TEST(TestApplicationWakeSignal, DiagnosticPublisherIdentityPreservesWakeAuthority)
+{
+  using KODI::APPLICATION::WakePublisherIdentity;
+  constexpr auto identity = WakePublisherIdentity("xbmc/application/Application.cpp", 42);
+  static_assert(identity == WakePublisherIdentity("/home/build/xbmc/application/Application.cpp", 42));
+  static_assert(identity == WakePublisherIdentity("C:\\source\\xbmc\\application\\Application.cpp", 42));
+  static_assert(identity != WakePublisherIdentity("xbmc/application/Application.cpp", 43));
+  static_assert(identity != WakePublisherIdentity("xbmc/cores/DataCacheCore.cpp", 42));
+  CApplicationWakeSignal signal;
+  for (const auto reason : {ApplicationWakeReason::GUI_STATE, ApplicationWakeReason::SCRIPT_WORK})
+  {
+    const auto before = signal.Snapshot();
+    signal.Notify(reason, identity);
+    EXPECT_TRUE(signal.WaitForChangeFor(before, 0ms));
+    EXPECT_EQ(signal.Snapshot(), signal.SnapshotFor(CApplicationWakeSignal::ReasonBit(reason)));
+    EXPECT_EQ(signal.Snapshot(), signal.SnapshotGuiWork());
+  }
 }
 
 TEST(TestApplicationWakeSignal, NotifyReleasesWaitingOwner)
@@ -1829,4 +1849,52 @@ TEST(TestApplicationWakeSignal, WsiHintsPreserveCallbackFeedbackAndOtherObligati
   work.Close();
   EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
   EXPECT_EQ(calls, 2);
+}
+
+TEST(TestApplicationWakeSignal, QualifiedCacheLevelWaitPreservesGuiGenerationAndOtherWork)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::GUI_STATE, Reason::APP_INPUT, Reason::SCRIPT_WORK,
+                            Reason::PRESENTATION_FEEDBACK, Reason::VIDEO_ADMISSION,
+                            Reason::GPU_COMPLETION, Reason::CLOSE})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    const auto gui = signal.SnapshotGuiWork();
+    const auto due = std::chrono::steady_clock::now();
+    signal.Notify(Reason::PLAYER_CACHE_LEVEL);
+    const auto cacheGeneration = signal.Snapshot();
+    EXPECT_GT(signal.SnapshotGuiWork(), gui);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, due, false, {}).notified);
+    EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, due, false, {0, 0, true}).notified);
+    EXPECT_EQ(signal.ObserveExactReason(Reason::PLAYER_CACHE_LEVEL).generation, cacheGeneration);
+    signal.Notify(reason);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, due, false, {0, 0, true}).notified);
+    EXPECT_EQ(signal.ObserveExactReason(Reason::PLAYER_CACHE_LEVEL).generation, cacheGeneration);
+  }
+}
+
+TEST(TestApplicationWakeSignal, ReadOnlyGuardAcquisitionRetainsMutationAndContentionWakes)
+{
+  using Admission = KODI::APPLICATION::ExternalFrameMoveAdmission;
+  std::mutex guard;
+  unsigned wakes = 0;
+  Admission::AcquireGuard(guard, true, [&] { ++wakes; });
+  guard.unlock();
+  EXPECT_EQ(wakes, 0u);
+  Admission::AcquireGuard(guard, false, [&] { ++wakes; });
+  guard.unlock();
+  EXPECT_EQ(wakes, 1u);
+
+  std::promise<void> notified;
+  auto notification = notified.get_future();
+  guard.lock();
+  std::thread reader([&] {
+    Admission::AcquireGuard(guard, true, [&] { notified.set_value(); });
+    guard.unlock();
+  });
+  const auto status = notification.wait_for(2s);
+  guard.unlock();
+  reader.join();
+  EXPECT_EQ(status, std::future_status::ready);
 }
