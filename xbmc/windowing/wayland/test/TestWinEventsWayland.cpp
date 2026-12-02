@@ -1151,6 +1151,12 @@ TEST(TestWaylandFrameCallback, UnqualifiedSelectionRetryPreservesPreparationAndC
   EXPECT_TRUE(Access::ObservePendingRuntimeRequest(system, videoPreparationFirst));
   EXPECT_TRUE(videoPreparationFirst);
   EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(std::nullopt));
+  // A supplied absolute deadline is not authority. An absent or expired
+  // committed selection must not consume preparation or content requests.
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(
+      std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(
+      std::chrono::steady_clock::now() - std::chrono::seconds(1)));
   EXPECT_EQ(Access::PendingVideoOutputPreparation(system), std::optional{request});
 
   const RuntimeContentRequirementPublication publication{
@@ -1160,6 +1166,12 @@ TEST(TestWaylandFrameCallback, UnqualifiedSelectionRetryPreservesPreparationAndC
   EXPECT_TRUE(Access::ObservePendingRuntimeRequest(system, videoPreparationFirst));
   EXPECT_FALSE(videoPreparationFirst);
   EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(std::nullopt));
+  // A supplied absolute deadline is not authority. An absent or expired
+  // committed selection must not consume preparation or content requests.
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(
+      std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(
+      std::chrono::steady_clock::now() - std::chrono::seconds(1)));
   EXPECT_EQ(Access::PendingVideoOutputPreparation(system), std::optional{request});
   EXPECT_EQ(Access::PendingRuntimeContentRequirement(system), std::optional{publication});
 }

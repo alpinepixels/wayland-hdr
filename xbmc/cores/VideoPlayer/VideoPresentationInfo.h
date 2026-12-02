@@ -136,6 +136,8 @@ struct EarlyVideoSelectionWindow
   uint64_t playbackGeneration{};
   uint64_t observationGeneration{};
   bool lateCadenceSide{false};
+
+  bool operator==(const EarlyVideoSelectionWindow&) const = default;
 };
 
 // An absolute owner deadline is meaningful only with the exact delivered media

@@ -3834,13 +3834,9 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
       &selectionDeadlineFailure, cadenceBound);
   if (!delay)
     return false;
-  // The exact queue frontier may have changed while the runtime and timing
-  // predicates were evaluated. Do not publish a deadline for that old witness.
-  if (!m_renderManager->IsEarlyVideoSelectionWindowCurrent(timing))
-  {
-    selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
-    return false;
-  }
+  // The scheduler's commitment is the sole authoritative revalidation after
+  // calculating the deadline. Do not take a separate pair of scheduler locks
+  // to validate the same mutable frontier immediately before this transaction.
   if (!m_renderManager->CommitOwnerVideoSelectionWindow(timing))
   {
     selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
@@ -3958,7 +3954,13 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
   }
   else if (!CommitOwnerEarlyVideoSelection(runtime, *timing, selectionQualification,
                                             selectionDeadlineFailure, pendingHead))
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_SELECTION_TIMING_CAUSE iteration={} qualification={} failure={} pendingProducer=true",
+        KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<int>(selectionQualification),
+        static_cast<int>(selectionDeadlineFailure));
     return refuse("selection_timing_commit");
+  }
   KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
       "VULKAN-FRAME-DISPATCH OWNER_SELECTION_PENDING_PRODUCER_DEADLINE iteration={} "
       "pendingTicket={} pendingSource={} preparedHead={} pendingHead={} pendingLater={}",
@@ -4568,13 +4570,14 @@ bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForSelection(
     return false;
   }
 
-  // A routine preparation publication can arrive after lifecycle servicing but
-  // before the bounded selection retry. Only attempt the existing steady-state
-  // consumer when all other native selection-wait qualifications hold. Do not
-  // consume unrelated runtime requests or acknowledge notification generations.
+  // A routine preparation publication can arrive after lifecycle servicing or
+  // after feedback continuation commits an exact selection deadline. Both wait
+  // kinds may use the existing steady-state consumer, but only when all other
+  // native selection-wait qualifications hold. Do not consume unrelated runtime
+  // requests or acknowledge notification generations.
   bool lateVideoPreparation = false;
   const auto observed = ObserveOwnerPresentationWaitDeferralsInternal(
-      0, false, false, true, deadline ? nullptr : &lateVideoPreparation);
+      0, false, false, true, &lateVideoPreparation);
   if (!lateVideoPreparation)
     return observed.queueTail;
 
@@ -4588,8 +4591,13 @@ bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForSelection(
   // The restricted consumer may refuse a changed output contract, or lose the
   // exact mailbox claim to a newer publication. Never treat an attempted drain
   // as proof. Reobserve every original qualification without a second attempt.
-  return deadlineCurrent() &&
-         ObserveOwnerPresentationWaitDeferralsInternal(0, false, false, true).queueTail;
+  const bool qualified = deadlineCurrent() &&
+      ObserveOwnerPresentationWaitDeferralsInternal(0, false, false, true).queueTail &&
+      deadlineCurrent();
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+      "VULKAN-FRAME-DISPATCH OWNER_SELECTION_PREPARATION_RECONCILED iteration={} exactDeadline={} qualified={}",
+      KODI::UTILS::CurrentFlightApplicationIteration(), deadline.has_value(), qualified);
+  return qualified;
 }
 
 bool CWinSystemWaylandVulkan::CanContinueOwnerPresentationWaitAfterCallback(
@@ -4741,7 +4749,7 @@ CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
   {
     if (runtimeRequest)
     {
-      // The mailbox still blocks deferral. Tell the selection-retry caller it
+      // The mailbox still blocks deferral. Tell the selection-wait caller it
       // may attempt one restricted reconciliation, not that the wait is safe.
       if (lateVideoPreparation)
         *lateVideoPreparation = true;

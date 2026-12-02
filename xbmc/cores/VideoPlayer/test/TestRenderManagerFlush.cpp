@@ -19142,8 +19142,25 @@ TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExac
   submitting.identity = reservation.identity;
   submitting.pts = incoming.pts;
   submitting.workTicket.reset();
+  // The configured AUTO/software method is OTHER before renderer resolution.
+  // A progressive materialized frame must already publish the exact SINGLE
+  // contract, without waiting for the renderer-specific ticket to be minted.
+  submitting.fieldRequirement = MakeVideoFieldProcessingRequirement(
+      submitting.sourceScanState, submitting.executionScanState, submitting.sourceTemporalState,
+      VideoScanDeinterlaceIntent::OTHER, submitting.identity, submitting.pts);
+  Access::SetSubmitting(manager, submitting);
+  EXPECT_FALSE(manager.CommitOwnerVideoSelectionWindow(*observation));
+  const auto progressive = MakeProgressiveVideoFieldProcessingRequirement(
+      submitting.sourceScanState, submitting.executionScanState, submitting.sourceTemporalState,
+      VideoScanDeinterlaceIntent::OTHER, submitting.identity, submitting.pts);
+  ASSERT_TRUE(progressive);
+  submitting.fieldRequirement = *progressive;
   Access::SetSubmitting(manager, submitting);
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  auto forged = *observation;
+  forged.distanceToNearDueUs += 1.0;
+  EXPECT_FALSE(manager.CommitOwnerVideoSelectionWindow(forged));
+  EXPECT_TRUE(manager.CommitOwnerVideoSelectionWindow(*observation));
   submitting.pts = next.pts - 1.0;
   Access::SetSubmitting(manager, submitting);
   EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));

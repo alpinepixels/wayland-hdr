@@ -321,6 +321,32 @@ TEST(TestVideoFieldProcessingRequirement,
             KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL);
 }
 
+TEST(TestVideoFieldProcessingRequirement, ProgressiveSubmissionPublishesResolvedFieldContract)
+{
+  const auto source = MakeVideoSourceScanStateFromFrame(false, false);
+  const auto execution = MakeVideoExecutionScanStateFromSource(source);
+  const auto temporal = MakeVideoSourceTemporalState(24000, 1001, false, false, 0);
+  const VideoPictureIdentity identity{1, 2, 3};
+  for (const auto intent : {VideoScanDeinterlaceIntent::NONE,
+                            VideoScanDeinterlaceIntent::OTHER,
+                            VideoScanDeinterlaceIntent::RENDER_BLEND,
+                            VideoScanDeinterlaceIntent::RENDER_BOB})
+  {
+    const auto initial = MakeProgressiveVideoFieldProcessingRequirement(
+        source, execution, temporal, intent, identity, 2'000'000.0);
+    ASSERT_TRUE(initial);
+    EXPECT_EQ(initial->deinterlace, VideoScanDeinterlaceIntent::NONE);
+    EXPECT_TRUE(initial->IsStructurallyValidFor(identity, SourceScanMode::PROGRESSIVE));
+    for (bool doublePass : {false, true})
+      EXPECT_EQ(initial, MakeResolvedVideoFieldProcessingRequirement(
+                             source, execution, temporal, intent, doublePass, identity, 2'000'000.0));
+  }
+  const auto interlaced = MakeVideoSourceScanStateFromFrame(true, true);
+  EXPECT_FALSE(MakeProgressiveVideoFieldProcessingRequirement(
+      interlaced, MakeVideoExecutionScanStateFromSource(interlaced), temporal,
+      VideoScanDeinterlaceIntent::OTHER, identity, 2'000'000.0));
+}
+
 TEST(TestVideoFieldProcessingRequirement, BobTimestampMustRemainBoundToExactSourcePts)
 {
   const auto source = MakeVideoSourceScanStateFromFrame(true, true);

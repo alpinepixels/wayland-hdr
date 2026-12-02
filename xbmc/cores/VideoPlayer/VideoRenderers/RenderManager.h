@@ -919,9 +919,9 @@ protected:
       const RendererPresentationAuthorization& authorization) const;
 
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrentLocked(
-      const EarlyVideoSelectionWindow& observed) const;
+      const EarlyVideoSelectionWindow& observed, const char** blocker = nullptr) const;
   [[nodiscard]] bool HasIndependentSelectionReservationLocked(
-      const EarlyVideoSelectionWindow& observed) const;
+      const EarlyVideoSelectionWindow& observed, const char** blocker = nullptr) const;
   [[nodiscard]] OwnerSubmittedVideoStep ObserveOwnerSubmittedVideoStepLocked(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared,

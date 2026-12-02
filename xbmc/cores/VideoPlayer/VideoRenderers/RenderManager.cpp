@@ -7831,9 +7831,21 @@ bool CRenderManager::CommitOwnerVideoSelectionWindow(const EarlyVideoSelectionWi
 {
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
-  if (!IsEarlyVideoSelectionWindowCurrentLocked(observed) || !m_earlyVideoSelection ||
-      m_earlyVideoSelection->observationGeneration != observed.observationGeneration)
+  // Compare the actual stored witness, including timing, and commit it under
+  // the same locks as its live frontier validation. Observation alone never
+  // grants the owner deadline; a changed reservation still fails closed.
+  const char* blocker = nullptr;
+  if (!m_earlyVideoSelection || *m_earlyVideoSelection != observed)
+    blocker = "stored_witness";
+  else if (!IsEarlyVideoSelectionWindowCurrentLocked(observed, &blocker) && !blocker)
+    blocker = "frontier";
+  if (blocker)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_SELECTION_COMMIT_REJECT iteration={} blocker={} observation={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(), blocker, observed.observationGeneration);
     return false;
+  }
   m_ownerVideoSelectionGeneration = observed.observationGeneration;
   return true;
 }
@@ -7862,13 +7874,18 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrent(
 }
 
 bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
-    const EarlyVideoSelectionWindow& observed) const
+    const EarlyVideoSelectionWindow& observed, const char** blocker) const
 {
+  const auto reject = [blocker](const char* reason) {
+    if (blocker)
+      *blocker = reason;
+    return false;
+  };
   if (observed.observationGeneration == 0 ||
       observed.observationGeneration != m_earlyVideoSelectionGeneration ||
       (observed.lateCadenceSide &&
        (!m_clockSync.m_cadenceHoldEligible || m_clockSync.m_cadenceSide != -1)))
-    return false;
+    return reject("witness_generation_or_cadence");
 
   if (m_renderState != STATE_CONFIGURED || !m_pRenderer || !m_showVideo ||
       !m_acceptingPresentations || m_ownershipInvariantFailed ||
@@ -7877,27 +7894,33 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
       m_schedulerLifecycleGeneration != observed.lifecycleGeneration ||
       m_presentstep != PRESENT_READY || m_queued.empty() ||
       m_queued.front() != observed.next || m_current != observed.current ||
-      m_past.HasGeneration() || !m_ownerRetirementHandles.empty() ||
-      (CountSlots(RenderSlotState::SUBMITTING) != 0 &&
-       !HasIndependentSelectionReservationLocked(observed)))
+      m_past.HasGeneration() || !m_ownerRetirementHandles.empty())
+    return reject("scheduler_frontier");
+  if (CountSlots(RenderSlotState::SUBMITTING) != 0 &&
+      !HasIndependentSelectionReservationLocked(observed, blocker))
     return false;
 
   const auto current = GetCurrentPresentation();
   if (current.identity != observed.presentedSource || current.handle != observed.current ||
       current.presentMethod != PRESENT_METHOD_SINGLE)
-    return false;
+    return reject("current_frame");
 
   const auto clock = m_dvdClock.GetTimingSnapshot();
   if (clock.timelineGeneration != observed.timelineGeneration ||
       clock.playbackStateGeneration != observed.playbackGeneration ||
       GetPlaybackModeLocked(clock) != KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD)
-    return false;
+    return reject("playback_clock");
   return true;
 }
 
 bool CRenderManager::HasIndependentSelectionReservationLocked(
-    const EarlyVideoSelectionWindow& observed) const
+    const EarlyVideoSelectionWindow& observed, const char** blocker) const
 {
+  const auto reject = [blocker](const char* reason) {
+    if (blocker)
+      *blocker = reason;
+    return false;
+  };
   using namespace KODI::VIDEO;
   // One exact, later decoded reservation may coexist with an already accepted
   // CURRENT and queue head. It cannot supply the selection witness itself.
@@ -7905,10 +7928,10 @@ bool CRenderManager::HasIndependentSelectionReservationLocked(
   // authoritative if that reservation subsequently changes the queue.
   if (CountSlots(RenderSlotState::SUBMITTING) != 1 || m_queued.size() != 1 ||
       m_processingReexecutionRequested.load())
-    return false;
+    return reject("reservation_scope");
   const auto clock = m_dvdClock.GetTimingSnapshot();
   if (clock.paused || clock.playbackSpeed != 1.0)
-    return false;
+    return reject("reservation_clock");
   const auto* current = FindSlotPresentationLocked(observed.current, RenderSlotState::PRESENT_CURRENT);
   const auto* head = FindSlotPresentationLocked(observed.next, RenderSlotState::QUEUED);
   if (!current || !head || !current->workTicket || !head->workTicket ||
@@ -7919,7 +7942,7 @@ bool CRenderManager::HasIndependentSelectionReservationLocked(
       ObserveOwnerSubmittedVideoStepLocked(*current->workTicket, head->workTicket, true,
                                           observed.next, nullptr) !=
           OwnerSubmittedVideoStep::SELECTION_READY)
-    return false;
+    return reject("reservation_frontier");
 
   for (int index = 1; index < m_QueueSize; ++index)
   {
@@ -7927,7 +7950,7 @@ bool CRenderManager::HasIndependentSelectionReservationLocked(
     if (slot.state != RenderSlotState::SUBMITTING)
       continue;
     if (!slot.presentation || !slot.selectionReservation)
-      return false;
+      return reject("reservation_missing");
     const auto& frame = *slot.presentation;
     const auto& timing = *slot.selectionReservation;
     if (!frame.handle.HasGeneration() || frame.handle.index != index ||
@@ -7939,36 +7962,39 @@ bool CRenderManager::HasIndependentSelectionReservationLocked(
         !std::isfinite(timing.pts) || timing.pts <= head->pts ||
         frame.workTicketRevoked || frame.successorWorkTicket || frame.presentationPermit ||
         frame.candidateFrameExecutionAuthorization)
-      return false;
+      return reject("reservation_identity");
 
     // The initial reservation has no materialized frame or backend handle.
     // Only its exact pre-admission timing observation can qualify it. Once
     // materialized, recheck the real frame and any issued work ticket.
     const auto& backend = m_backendHandles[index];
     if (!backend.HasGeneration())
-      return frame.pts == DVD_NOPTS_VALUE && !frame.workTicket;
+      return (frame.pts == DVD_NOPTS_VALUE && !frame.workTicket) ||
+             reject("reservation_unmaterialized");
     if (backend != frame.handle || frame.pts != timing.pts ||
         frame.request != PresentationRequestType::NORMAL ||
-        frame.presentMethod != PRESENT_METHOD_SINGLE || frame.selectedFieldSample ||
-        frame.fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::NONE ||
-        !IsRoutineSelectionTailInput(*head, frame, frame.colorPolicy))
-      return false;
+        frame.presentMethod != PRESENT_METHOD_SINGLE || frame.selectedFieldSample)
+      return reject("reservation_materialized_identity");
+    if (frame.fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::NONE)
+      return reject("reservation_field_contract");
+    if (!IsRoutineSelectionTailInput(*head, frame, frame.colorPolicy))
+      return reject("reservation_semantics");
     if (frame.workTicket)
     {
       auto lineage = *frame.workTicket;
       if (!lineage.IsValid() || lineage.source != frame.identity || lineage.handle != frame.handle ||
           lineage.identity.value <= head->workTicket->identity.value ||
           lineage.identity.value > m_nextVideoWorkTicketIdentity)
-        return false;
+        return reject("reservation_ticket");
       lineage.identity.value = head->workTicket->identity.value;
       lineage.source = head->identity;
       lineage.handle = head->handle;
       if (lineage != *head->workTicket)
-        return false;
+        return reject("reservation_ticket_lineage");
     }
     return true;
   }
-  return false;
+  return reject("reservation_slot_missing");
 }
 
 std::optional<std::chrono::steady_clock::time_point>
@@ -14513,9 +14539,15 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   std::optional<double> exactFramePtsTicks;
   if (picture.pts != DVD_NOPTS_VALUE && std::isfinite(picture.pts))
     exactFramePtsTicks = picture.pts;
-  auto fieldRequirement = KODI::VIDEO::MakeVideoFieldProcessingRequirement(
+  const auto progressiveFieldRequirement = KODI::VIDEO::MakeProgressiveVideoFieldProcessingRequirement(
       picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
       fieldDeinterlaceIntent, picture.identity, exactFramePtsTicks);
+  auto fieldRequirement = progressiveFieldRequirement
+                              ? *progressiveFieldRequirement
+                              : KODI::VIDEO::MakeVideoFieldProcessingRequirement(
+                                    picture.sourceScanState, picture.executionScanState,
+                                    picture.sourceTemporalState, fieldDeinterlaceIntent,
+                                    picture.identity, exactFramePtsTicks);
   if (fieldDeinterlaceIntent == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
       !fieldRequirement.HasCompleteRequiredFieldFacts())
   {
@@ -14673,10 +14705,11 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     {
       wantsDoublePass = renderer->WantsDoublePass();
 
-      const auto resolvedFieldRequirement =
-          KODI::VIDEO::MakeResolvedVideoFieldProcessingRequirement(
-              picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
-              fieldDeinterlaceIntent, wantsDoublePass, picture.identity, exactFramePtsTicks);
+      const auto resolvedFieldRequirement = progressiveFieldRequirement
+          ? progressiveFieldRequirement
+          : KODI::VIDEO::MakeResolvedVideoFieldProcessingRequirement(
+                picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
+                fieldDeinterlaceIntent, wantsDoublePass, picture.identity, exactFramePtsTicks);
       if (!resolvedFieldRequirement || !executionScanMode ||
           !resolvedFieldRequirement->IsStructurallyValidFor(picture.identity,
                                                             *executionScanMode) ||
