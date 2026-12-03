@@ -125,6 +125,13 @@ bool CGUIDialog::HasDormantVisibilityOnlyState() const
          static_cast<bool>(m_visibleCondition);
 }
 
+bool CGUIDialog::HasSettledVisibilityProcessingState() const
+{
+  // The ordinary control traversal observes its own dependencies. Only a
+  // stable active base dialog without a separate timer qualifies here.
+  return m_active && m_wasRunning && !m_closing && !m_autoClosing && HasProcessed();
+}
+
 void CGUIDialog::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
 {
   UpdateVisibility();
@@ -238,11 +245,11 @@ void CGUIDialog::SetDefaults()
 
 void CGUIDialog::SetAutoClose(unsigned int timeoutMs)
 {
-  const bool newlyDormantObligation = !m_active && !m_autoClosing;
+  const bool newlyArmedObligation = !m_autoClosing;
   m_autoClosing = true;
   m_showDuration = timeoutMs;
   ResetAutoClose();
-  if (newlyDormantObligation)
+  if (newlyArmedObligation)
   {
     if (auto port = CServiceBroker::GetAppPort())
       port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);

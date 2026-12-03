@@ -395,3 +395,37 @@ TEST(TestGpuTelemetryService, AuthorityWithdrawalDuringCollectionRejectsPublicat
   EXPECT_EQ(store.GetDeviceAuthority(), std::nullopt);
   EXPECT_EQ(store.GetSnapshot(), nullptr);
 }
+
+TEST(TestGpuTelemetryService, GuiSnapshotObservationIsExactAndOneShot)
+{
+  ResourceTelemetryStore store;
+  EXPECT_TRUE(store.ObserveGuiSnapshot(nullptr));
+  EXPECT_TRUE(store.Publish({}));
+  EXPECT_FALSE(store.Publish({}));
+  EXPECT_FALSE(store.ObserveGuiSnapshot(nullptr));
+  const auto current = store.GetSnapshot();
+  ASSERT_TRUE(current);
+  EXPECT_TRUE(store.ObserveGuiSnapshot(current));
+  EXPECT_TRUE(store.ObserveGuiSnapshot(current));
+  EXPECT_TRUE(store.Publish({}));
+  EXPECT_FALSE(store.ObserveGuiSnapshot(current));
+  EXPECT_FALSE(store.Publish({}));
+  EXPECT_TRUE(store.ObserveGuiSnapshot(store.GetSnapshot()));
+  EXPECT_TRUE(store.Publish({}));
+}
+
+TEST(TestGpuTelemetryService, CurrentStatisticDeadlineTracksExactValidityTransition)
+{
+  using Clock = ResourceTelemetrySnapshot::Clock;
+  using namespace std::chrono_literals;
+  TelemetryStatisticsSnapshot<double> stat;
+  const auto at = Clock::time_point{} + 10s;
+  EXPECT_FALSE(TelemetryCurrentTransitionDeadline(stat, at, 3s));
+  stat.current = TelemetryObservedValue<double>{1.0, at};
+  EXPECT_EQ(TelemetryCurrentTransitionDeadline(stat, at - 1s, 3s), at);
+  EXPECT_EQ(TelemetryCurrentTransitionDeadline(stat, at, 3s),
+            at + 3s + Clock::duration{1});
+  EXPECT_EQ(TelemetryCurrentTransitionDeadline(stat, at + 3s, 3s),
+            at + 3s + Clock::duration{1});
+  EXPECT_FALSE(TelemetryCurrentTransitionDeadline(stat, at + 3s + Clock::duration{1}, 3s));
+}

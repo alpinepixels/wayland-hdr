@@ -103,21 +103,47 @@ bool InfoExpression::InfoAssociativeGroup::Evaluate(int contextWindow, const CGU
    * A AND B == !(!A OR !B)
    * to convert ANDs into ORs
    */
-  std::list<InfoSubexpressionPtr>::iterator last = m_children.end();
-  std::list<InfoSubexpressionPtr>::iterator it = m_children.begin();
-  bool use_and = (m_type == NODE_AND);
-  bool result = use_and ^ (*it)->Evaluate(contextWindow, item);
-  while (!result && ++it != last)
+  using KODI::GUILIB::GUIInformationDependency;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  const bool observe = GUIProcessingObservationScope::IsInformationCandidate();
+  const bool use_and = (m_type == NODE_AND);
+  GUIInformationDependency combined{true, std::nullopt};
+  for (auto it = m_children.begin(); it != m_children.end(); ++it)
   {
-    result = use_and ^ (*it)->Evaluate(contextWindow, item);
-    if (result)
+    GUIInformationDependency child;
+    bool decisive;
+    if (observe)
     {
-      // Move the decisive child to the head without allocating a new list node
-      // or changing the shared ownership of the expression.
+      // Capture each operand separately. Its value is still evaluated exactly
+      // once, with the original short-circuit order and cache semantics.
+      GUIProcessingObservationScope::InformationReadScope read(true);
+      decisive = use_and ^ (*it)->Evaluate(contextWindow, item);
+      child = read.GetDependency();
+    }
+    else
+      decisive = use_and ^ (*it)->Evaluate(contextWindow, item);
+
+    if (observe)
+    {
+      combined.complete &= child.complete;
+      if (child.deadline && (!combined.deadline || *child.deadline < *combined.deadline))
+        combined.deadline = child.deadline;
+      if (decisive && child.complete)
+        combined = child;
+    }
+    if (decisive)
+    {
+      // Preserve the existing adaptive short-circuit ordering. Only a complete
+      // decisive child can replace the preceding information witnesses.
       m_children.splice(m_children.begin(), m_children, it);
+      if (observe)
+        GUIProcessingObservationScope::ReplayInformationDependency(combined);
+      return !use_and;
     }
   }
-  return use_and ^ result;
+  if (observe)
+    GUIProcessingObservationScope::ReplayInformationDependency(combined);
+  return use_and;
 }
 
 /* Expressions are parsed using the shunting-yard algorithm. Binary operators

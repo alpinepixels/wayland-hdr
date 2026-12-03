@@ -84,13 +84,20 @@ class ResourceTelemetryStore
 {
 public:
   [[nodiscard]] static ResourceTelemetryStore& GetInstance();
-  void Publish(ResourceTelemetrySnapshot snapshot);
+  // True when a publication supersedes an observed GUI snapshot. The caller
+  // dispatches the existing GUI work notification after the store lock is released.
+  bool Publish(ResourceTelemetrySnapshot snapshot);
+  // Qualify the exact snapshot read (including absence). A stale observation
+  // must not acknowledge a newer publication.
+  [[nodiscard]] bool ObserveGuiSnapshot(
+      const std::shared_ptr<const ResourceTelemetrySnapshot>& snapshot) const;
   [[nodiscard]] std::shared_ptr<const ResourceTelemetrySnapshot> GetSnapshot() const;
 
 private:
   mutable std::mutex m_mutex;
   std::shared_ptr<const ResourceTelemetrySnapshot> m_snapshot;
   uint64_t m_publicationGeneration{};
+  mutable bool m_guiSnapshotObserved{};
 };
 
 } // namespace KODI::UTILS

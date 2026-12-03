@@ -1875,14 +1875,16 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
     // snapshot: an earlier dialog may open or close another dialog.
     if (window && window->IsDialog() && window->NeedsDialogProcessing())
     {
-      // Only these exact implementations inherit the ordinary visibility-only
-      // DoProcess path. A derived or active dialog may have opaque work even
-      // when it contributes no dirty region. The condition read itself still
-      // has to supply complete dependency evidence.
+      // Exact base dialogs have no independent DoProcess work beyond the
+      // observed control traversal and visibility/close/timer lifecycle.
+      // SeekBar's active FrameMove and all other derived implementations
+      // retain their independent conservative qualification.
       const auto* dialog = dynamic_cast<const CGUIDialog*>(window.get());
+      const bool ordinary = dialog && typeid(*dialog) == typeid(CGUIDialog);
       const bool visibilityOnly = dialog &&
-          (typeid(*dialog) == typeid(CGUIDialog) || typeid(*dialog) == typeid(CGUIDialogSeekBar)) &&
+          (ordinary || typeid(*dialog) == typeid(CGUIDialogSeekBar)) &&
           dialog->HasDormantVisibilityOnlyState();
+      const bool settled = ordinary && dialog->HasSettledVisibilityProcessingState();
       const auto observeOpaque = [&]()
       {
         KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
@@ -1893,11 +1895,12 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
               {KODI::UTILS::CurrentFlightApplicationIteration(),
                static_cast<uint64_t>(window->GetID()), window->IsDialogRunning()});
       };
-      if (!visibilityOnly)
+      if (!visibilityOnly && !settled)
         observeOpaque();
       const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
       window->DoProcess(currentTime, m_dirtyregions);
-      if (visibilityOnly && !dialog->HasDormantVisibilityOnlyState())
+      if ((visibilityOnly && !dialog->HasDormantVisibilityOnlyState()) ||
+          (settled && !dialog->HasSettledVisibilityProcessingState()))
         observeOpaque();
       // IsDialogRunning may dispatch into an add-on implementation. Only
       // query it here when the recorder will consume the observation.
@@ -2707,8 +2710,9 @@ bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */,
                                        bool* notificationQualified) const
 {
   // Numeric activity of an absent dialog or the active history entry is
-  // covered by registration/history notifications. A registered dialog may
-  // change its close-animation state through an opaque implementation.
+  // covered by registration/history notifications. Visibility (ignoreClosing
+  // false) also depends only on membership. Activity can additionally change
+  // during a registered dialog's opaque close animation.
   id &= WINDOW_ID_MASK;
   if (!notificationQualified && (GetActiveWindow() & WINDOW_ID_MASK) == id)
     return true;
@@ -2722,7 +2726,7 @@ bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */,
   {
     if ((window->GetID() & WINDOW_ID_MASK) != id)
       continue;
-    if (notificationQualified)
+    if (notificationQualified && ignoreClosing)
       *notificationQualified = false;
     if (!ignoreClosing || !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
       return true;

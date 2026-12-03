@@ -7,6 +7,7 @@
  */
 
 #include "guilib/guiinfo/SystemGUIInfo.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "guilib/GUIUtils.h"
 
 #include "FileItem.h"
@@ -91,6 +92,9 @@ std::optional<long double> ResourceStatValue(
   if (info == SYSTEM_RESOURCE_CURRENT || info == SYSTEM_RESOURCE_GRID_CURRENT)
   {
     const auto now = std::chrono::steady_clock::now();
+    if (const auto deadline = KODI::UTILS::TelemetryCurrentTransitionDeadline(
+            stat, now, maximumCurrentAge))
+      GUIProcessingObservationScope::ObserveDeadline(*deadline);
     if (!stat.current || now < stat.current->sampledAt ||
         now - stat.current->sampledAt > maximumCurrentAge)
       return std::nullopt;
@@ -213,15 +217,62 @@ CSystemGUIInfo::CSystemGUIInfo()
 std::shared_ptr<const KODI::UTILS::ResourceTelemetrySnapshot>
 CSystemGUIInfo::GetResourceTelemetrySnapshot() const
 {
-  KODI::UTILS::GpuTelemetrySamplingService::GetInstance().TouchDemand(
-      KODI::UTILS::GpuTelemetryDemandSource::SYSTEM);
+  using namespace KODI::UTILS;
   const auto frame = CTimeUtils::GetFrameTime();
-  if (!m_resourceSnapshot || frame != m_resourceSnapshotFrame)
+  const bool newFrame = !m_resourceSnapshotFrame || *m_resourceSnapshotFrame != frame;
+  // All rows in one observed traversal share the same immutable snapshot and
+  // demand renewal. Unobserved readers retain the original demand behaviour.
+  if (newFrame || !m_resourceSnapshot || !GUIProcessingObservationScope::IsInformationCandidate())
+    GpuTelemetrySamplingService::GetInstance().TouchDemand(GpuTelemetryDemandSource::SYSTEM);
+  if (newFrame || !m_resourceSnapshot)
   {
-    m_resourceSnapshot = KODI::UTILS::ResourceTelemetryStore::GetInstance().GetSnapshot();
+    m_resourceSnapshot = ResourceTelemetryStore::GetInstance().GetSnapshot();
     m_resourceSnapshotFrame = frame;
   }
   return m_resourceSnapshot;
+}
+
+bool CSystemGUIInfo::ObserveResourceInformation(const CGUIInfo& info) const
+{
+  using namespace KODI::UTILS;
+  if (!GUIProcessingObservationScope::IsInformationCandidate())
+    return false;
+
+  const auto id = info.GetInfo();
+  const auto& metric = info.GetData3();
+  const bool resourceStatistic =
+      id == SYSTEM_RESOURCE_CURRENT || id == SYSTEM_RESOURCE_MINIMUM ||
+      id == SYSTEM_RESOURCE_AVERAGE || id == SYSTEM_RESOURCE_MAXIMUM ||
+      id == SYSTEM_RESOURCE_GRID_CURRENT || id == SYSTEM_RESOURCE_GRID_MINIMUM ||
+      id == SYSTEM_RESOURCE_GRID_AVERAGE || id == SYSTEM_RESOURCE_GRID_MAXIMUM ||
+      id == SYSTEM_HAS_RESOURCE_STATISTIC;
+  const bool snapshotLabel = id == SYSTEM_RESOURCE_MONITORING_DURATION ||
+                             id == SYSTEM_RESOURCE_SAMPLING_DURATION ||
+                             id == SYSTEM_GPU_USAGE_LABEL;
+  if (!resourceStatistic && !snapshotLabel)
+    return false;
+  const bool ordinaryMetric = StringUtils::EqualsNoCase(metric, "fps") ||
+      StringUtils::EqualsNoCase(metric, "ram") || StringUtils::EqualsNoCase(metric, "cpu") ||
+      StringUtils::EqualsNoCase(metric, "cputemperature");
+  const bool gpuMetric = StringUtils::EqualsNoCase(metric, "gpu") ||
+      StringUtils::EqualsNoCase(metric, "gpumemory") ||
+      StringUtils::EqualsNoCase(metric, "gputemperature") ||
+      StringUtils::EqualsNoCase(metric, "gpupower");
+  // Current GPU values also depend on the independently changing GPU device
+  // authority (and possibly a legacy temperature command). Do not certify those
+  // until their producer contract is qualified too.
+  const bool snapshotOnly =
+      (resourceStatistic && (ordinaryMetric || (gpuMetric && !IsResourceCurrentLabel(id)))) ||
+      snapshotLabel;
+  if (!snapshotOnly || !ResourceTelemetryStore::GetInstance().ObserveGuiSnapshot(m_resourceSnapshot))
+    return false;
+
+  // The publication wake handles actual changes immediately. Bound availability
+  // and demand renewal by the sampler's existing cadence, including a missing
+  // snapshot or a worker that could not start. This is not a new timer/thread.
+  GUIProcessingObservationScope::ObserveDeadline(
+      std::chrono::steady_clock::now() + GpuTelemetrySamplingService::SAMPLE_INTERVAL);
+  return true;
 }
 
 std::string CSystemGUIInfo::GetSystemHeatInfo(int info) const

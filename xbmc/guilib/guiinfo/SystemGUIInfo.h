@@ -13,6 +13,7 @@
 #include "utils/Temperature.h"
 
 #include <memory>
+#include <optional>
 #include <cstdint>
 
 namespace KODI::UTILS
@@ -47,6 +48,9 @@ public:
                int contextWindow,
                const CGUIInfo& info) const override;
 
+  // Qualify only snapshot-backed reads with a complete publication contract.
+  bool ObserveResourceInformation(const CGUIInfo& info) const;
+
   float GetFPS() const { return m_fps; }
   void UpdateFPS();
 
@@ -66,7 +70,7 @@ private:
   float m_fps = 0.0;
   unsigned int m_frameCounter = 0;
   unsigned int m_lastFPSTime = 0;
-  mutable uint32_t m_resourceSnapshotFrame{};
+  mutable std::optional<uint32_t> m_resourceSnapshotFrame;
   mutable std::shared_ptr<const KODI::UTILS::ResourceTelemetrySnapshot> m_resourceSnapshot;
 };
 

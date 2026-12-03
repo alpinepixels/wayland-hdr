@@ -1882,9 +1882,15 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         (pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
          currentWinSystem->ObserveOwnerFrameExecutionBlocked());
     const auto isQuietNativeMediaWait = [&] {
+      // Unknown information providers still require their already armed GUI
+      // maintenance deadline. They do not, by themselves, require an independent
+      // full media dispatch before that deadline. boundNativeWait() retains the
+      // absolute GUI boundary, including on feedback continuation.
       return (pass.frameCallbackPending || pass.idleAwaitingFeedback ||
-              pass.idleAwaitingVideoSelection) && ownerObservation &&
-             ownerObservation->informationDependenciesComplete && !currentGuiActive() &&
+              pass.idleAwaitingVideoSelection) &&
+             KODI::APPLICATION::CanShareNativeMediaWaitWithGuiObservation(
+                 ownerObservation, m_fullscreenGuiProcessDeadline,
+                 std::chrono::steady_clock::now(), !currentGuiActive()) &&
              m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
              appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration &&
              GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution();

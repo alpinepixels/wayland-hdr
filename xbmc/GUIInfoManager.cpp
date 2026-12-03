@@ -12153,15 +12153,14 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
       info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
     return GetMultiInfo(info.GetData2()).GetInfo() == INTEGER_VALUEOF;
 
-  // Only the literal comparison of an explicitly addressed window property
-  // is covered here. Dynamic operands and context-relative labels retain
-  // their conservative dependency contract.
+  // Literal window-property comparisons may enter dependency observation.
+  // The provider must still qualify the actual resolved window and context.
+  // Dynamic operands retain their conservative dependency contract.
   if (info.GetInfo() != STRING_IS_EQUAL || info.GetData2() < 0 ||
       info.GetData1() < MULTI_INFO_START || info.GetData1() > MULTI_INFO_END)
     return false;
   const auto operand = GetMultiInfo(info.GetData1());
-  return operand.GetInfo() == WINDOW_PROPERTY && operand.GetData1() &&
-         operand.GetData1() != WINDOW_INVALID;
+  return operand.GetInfo() == WINDOW_PROPERTY && operand.GetData1() != WINDOW_INVALID;
 }
 
 bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) const
@@ -12171,8 +12170,9 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
   {
     const auto info = GetMultiInfo(condition);
     return info.GetInfo() == PLAYER_HASPERFORMEDSEEK ||
-           (info.GetInfo() == WINDOW_IS_ACTIVE && info.GetData1() &&
-            info.GetData1() != WINDOW_INVALID) ||
+           ((info.GetInfo() == WINDOW_IS_ACTIVE || info.GetInfo() == WINDOW_IS_VISIBLE) &&
+            info.GetData1() && info.GetData1() != WINDOW_INVALID) ||
+           info.GetInfo() == SYSTEM_HAS_RESOURCE_STATISTIC ||
            CanObserveManagerBooleanDependency(info);
   }
   return condition == PLAYER_SHOWINFO || condition == PLAYER_SHOWTIME ||

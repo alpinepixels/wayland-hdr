@@ -3087,6 +3087,15 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   ASSERT_TRUE(manager.Add(dialog));
   auto expression = info.Register("Window.IsActive(SeekBar)", WINDOW_ID);
   ASSERT_TRUE(expression);
+  auto visibility = info.Register("Window.IsVisible(SeekBar)", WINDOW_ID);
+  ASSERT_TRUE(visibility);
+  const auto checkVisibility = [&](bool expected)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(visibility->Get(WINDOW_ID), expected);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  };
   const auto check = [&](bool expected, bool complete)
   {
     info.ResetCache();
@@ -3095,6 +3104,7 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
     EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
   };
   check(false, true);
+  checkVisibility(false);
   {
     GUIProcessingObservationScope scope(std::nullopt, true);
     EXPECT_FALSE(expression->Get(WINDOW_ID));
@@ -3104,12 +3114,14 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   manager.RegisterDialog(dialog);
   EXPECT_GT(work.SnapshotGuiWork(), beforeRegister);
   check(true, false);
+  checkVisibility(true);
   const auto afterRegister = work.SnapshotGuiWork();
   manager.RegisterDialog(dialog);
   EXPECT_EQ(work.SnapshotGuiWork(), afterRegister);
   manager.RemoveDialog(WINDOW_DIALOG_SEEK_BAR);
   EXPECT_GT(work.SnapshotGuiWork(), afterRegister);
   check(false, true);
+  checkVisibility(false);
   // Exercise the real history producer through ordinary window navigation,
   // not the window manager's private history helpers.
   ASSERT_TRUE(manager.Add(new CTestAnimatedWindow(WINDOW_HOME)));
@@ -3160,6 +3172,16 @@ TEST(TestGUIProcessingObservation, ExplicitWindowPropertyComparisonTracksProduce
   auto expression = info.Register(
       "String.IsEqual(Window(PlayerProcessInfo).Property(PlayerInfoDialogFocus),5566)", WINDOW_ID);
   ASSERT_TRUE(expression);
+  auto contextual = info.Register("String.IsEqual(Window.Property(PlayerInfoDialogFocus),5566)",
+                                  WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  ASSERT_TRUE(contextual);
+  const auto checkContext = [&](bool expected)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(contextual->Get(WINDOW_DIALOG_PLAYER_PROCESS_INFO), expected);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  };
   const auto check = [&](bool expected, bool complete)
   {
     info.ResetCache();
@@ -3173,10 +3195,12 @@ TEST(TestGUIProcessingObservation, ExplicitWindowPropertyComparisonTracksProduce
   ASSERT_TRUE(manager.Add(window));
   EXPECT_GT(work.SnapshotGuiWork(), beforeAdd);
   check(false, true);
+  checkContext(false);
   const auto beforeSet = work.SnapshotGuiWork();
   window->SetProperty("PlayerInfoDialogFocus", "5566");
   EXPECT_GT(work.SnapshotGuiWork(), beforeSet);
   check(true, true);
+  checkContext(true);
   const auto afterSet = work.SnapshotGuiWork();
   window->SetProperty("playerinfodialogfocus", "5566");
   EXPECT_EQ(work.SnapshotGuiWork(), afterSet);
@@ -3188,6 +3212,7 @@ TEST(TestGUIProcessingObservation, ExplicitWindowPropertyComparisonTracksProduce
   window->ClearProperties();
   EXPECT_GT(work.SnapshotGuiWork(), afterSet);
   check(false, true);
+  checkContext(false);
   const auto afterClear = work.SnapshotGuiWork();
   window->ClearProperties();
   EXPECT_EQ(work.SnapshotGuiWork(), afterClear);
@@ -3343,6 +3368,100 @@ TEST(TestGUIProcessingObservation, AbsentPvrInputAndEmptyPlayerExpressionsAreQua
     }
   }
   providers.UnregisterProvider(&foreign);
+}
+
+TEST(TestGUIProcessingObservation, DecisiveBooleanOperandOwnsInformationWitness)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CGUIInfoManager info;
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string& value, const CFileItem*, int, const CGUIInfo& query,
+                  std::string*) const override
+    {
+      if (query.GetInfo() != PVR_CHANNEL_NUMBER_INPUT)
+        return false;
+      ++calls;
+      value = input;
+      GUIProcessingObservationScope::ObserveDeadline(deadline);
+      return true;
+    }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    mutable unsigned int calls{0};
+    std::string input;
+    const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  const auto check = [&](const char* text, bool expected, bool complete)
+  {
+    info.ResetCache();
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+      const auto observation = scope.GetObservation();
+      EXPECT_EQ(observation.informationDependenciesComplete, complete);
+      if (complete)
+        EXPECT_FALSE(observation.earliestDeadline);
+      else
+        EXPECT_EQ(observation.earliestDeadline, foreign.deadline);
+    }
+  };
+  foreign.input.clear(); // Unknown provider answers true, qualified false decides AND.
+  check("String.IsEmpty(PVR.ChannelNumberInput)+false", false, true);
+  EXPECT_GT(foreign.calls, 0u);
+  check("String.IsEmpty(PVR.ChannelNumberInput)+true", true, false);
+  foreign.input = "123"; // Unknown provider answers false, qualified true decides OR.
+  check("String.IsEmpty(PVR.ChannelNumberInput)|true", true, true);
+  check("String.IsEmpty(PVR.ChannelNumberInput)|false", false, false);
+  check("[String.IsEmpty(PVR.ChannelNumberInput)|true]+true", true, true);
+  // The very same unknown leaf is still conservative when read independently.
+  check("String.IsEmpty(PVR.ChannelNumberInput)", false, false);
+  providers.UnregisterProvider(&foreign);
+}
+
+TEST(TestGUIProcessingObservation, SettledDialogTimerRevokesVisibilityOnlyAdmission)
+{
+  CScopedImageWakePort port;
+  class TestDialog : public CGUIDialog
+  {
+  public:
+    TestDialog() : CGUIDialog(5494, "") {}
+    void SetSettled()
+    {
+      m_active = true;
+      m_wasRunning = true;
+      m_hasProcessed = true;
+    }
+    void SetClosingForTest(bool value) { m_closing = value; }
+    void SetPreviouslyRunning(bool value) { m_wasRunning = value; }
+  } dialog;
+  EXPECT_FALSE(dialog.HasSettledVisibilityProcessingState());
+  dialog.SetSettled();
+  EXPECT_TRUE(dialog.HasSettledVisibilityProcessingState());
+  auto& wake = port.current->WorkAvailable();
+  const auto before = wake.SnapshotGuiWork();
+  dialog.SetAutoClose(100);
+  EXPECT_FALSE(dialog.HasSettledVisibilityProcessingState());
+  EXPECT_GT(wake.SnapshotGuiWork(), before);
+  const auto armed = wake.SnapshotGuiWork();
+  dialog.SetAutoClose(100);
+  EXPECT_EQ(wake.SnapshotGuiWork(), armed);
+  dialog.CancelAutoClose();
+  EXPECT_TRUE(dialog.HasSettledVisibilityProcessingState());
+  dialog.SetClosingForTest(true);
+  EXPECT_FALSE(dialog.HasSettledVisibilityProcessingState());
+  dialog.SetClosingForTest(false);
+  dialog.SetPreviouslyRunning(false);
+  EXPECT_FALSE(dialog.HasSettledVisibilityProcessingState());
 }
 
 TEST(TestGUIProcessingObservation, PowerVisibilityAndDebugThresholdPublishOnlyChanges)

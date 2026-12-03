@@ -102,8 +102,14 @@ public:
 
   static void ObserveDeadline(GUIProcessingObservation::Clock::time_point deadline)
   {
-    if (m_read && (!m_read->deadline || deadline < *m_read->deadline))
-      m_read->deadline = deadline;
+    // Information dependencies are local until their evaluated result is
+    // replayed. A Boolean expression may prove its result with another operand.
+    if (m_read)
+    {
+      if (!m_read->deadline || deadline < *m_read->deadline)
+        m_read->deadline = deadline;
+      return;
+    }
     if (m_current)
     {
       auto& earliest = m_current->m_observation.earliestDeadline;
@@ -130,7 +136,10 @@ public:
   static void ObserveUnnotifiedInformation() noexcept
   {
     if (m_read)
+    {
       m_read->complete = false;
+      return;
+    }
     if (m_current)
       m_current->m_observation.informationDependenciesComplete = false;
   }

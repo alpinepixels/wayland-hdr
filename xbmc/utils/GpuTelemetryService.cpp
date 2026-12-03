@@ -9,6 +9,7 @@
 #include "GpuTelemetryService.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationComponents.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
@@ -438,7 +439,11 @@ void GpuTelemetrySamplingService::PublishResourceStatisticsLocked(
   snapshot.kodiVideoUtilisationPercent = m_kodiVideoStatistics.Snapshot(now, currentAge);
   snapshot.graphicsClockHertz = m_graphicsClockStatistics.Snapshot(now, currentAge);
   snapshot.memoryClockHertz = m_memoryClockStatistics.Snapshot(now, currentAge);
-  ResourceTelemetryStore::GetInstance().Publish(std::move(snapshot));
+  if (ResourceTelemetryStore::GetInstance().Publish(std::move(snapshot)))
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 void GpuTelemetrySamplingService::Run() noexcept
@@ -831,7 +836,7 @@ void GpuTelemetrySamplingService::Run() noexcept
                   physicalIdentity);
       }
       lock.lock();
-      nextSample = Clock::now() + std::chrono::seconds(1);
+      nextSample = Clock::now() + SAMPLE_INTERVAL;
       continue;
     }
 

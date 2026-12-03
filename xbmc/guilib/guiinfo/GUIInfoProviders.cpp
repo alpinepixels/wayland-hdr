@@ -108,9 +108,11 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
     {
       const auto id = info.GetInfo();
       const bool qualified =
-          (provider == &m_guiControlsGUIInfo && id == WINDOW_PROPERTY && info.GetData1() &&
-           info.GetData1() != WINDOW_INVALID) ||
+          (provider == &m_guiControlsGUIInfo && id == WINDOW_PROPERTY &&
+           ((info.GetData1() && info.GetData1() != WINDOW_INVALID) ||
+            (!info.GetData1() && contextWindow != 0 && contextWindow != WINDOW_INVALID))) ||
           (provider == &m_playerGUIInfo && (id == PLAYER_SEEKNUMERIC || id == PLAYER_CACHELEVEL)) ||
+          (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||
           (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo));
       if (!qualified)
         unknown();
@@ -162,7 +164,8 @@ bool CGUIInfoProviders::GetInt(int& value,
   {
     if (provider->GetInt(value, item, contextWindow, info))
     {
-      if (provider != &m_playerGUIInfo || info.GetInfo() != PLAYER_CACHELEVEL)
+      if (!(provider == &m_playerGUIInfo && info.GetInfo() == PLAYER_CACHELEVEL) &&
+          !(provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)))
         unknown();
       return true;
     }
@@ -197,8 +200,10 @@ bool CGUIInfoProviders::GetBool(bool& value,
             id == PLAYER_SEEKING || id == PLAYER_PAUSED || id == PLAYER_CACHING ||
             id == PLAYER_FORWARDING || id == PLAYER_REWINDING)) ||
           (provider == &m_systemGUIInfo &&
-           (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE)) ||
-          (provider == &m_guiControlsGUIInfo && id == WINDOW_IS_ACTIVE && info.GetData1() &&
+           (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE ||
+            m_systemGUIInfo.ObserveResourceInformation(info))) ||
+          (provider == &m_guiControlsGUIInfo &&
+           (id == WINDOW_IS_ACTIVE || id == WINDOW_IS_VISIBLE) && info.GetData1() &&
            info.GetData1() != WINDOW_INVALID);
       if (!qualified)
         unknown();

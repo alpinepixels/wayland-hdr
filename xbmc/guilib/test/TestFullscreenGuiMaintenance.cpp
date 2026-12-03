@@ -125,6 +125,35 @@ TEST(TestFullscreenGuiMaintenance, MaintenanceBoundaryAloneCannotCertifyQuietGui
   EXPECT_FALSE(CanReuseFullscreenGuiObservation(std::nullopt, deadline, now, true, 4, 4));
 }
 
+TEST(TestFullscreenGuiMaintenance, IncompleteInformationSharesOnlyLiveGuiMaintenanceBoundary)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservation observation;
+  const auto deadline = FullscreenGuiMaintenanceDeadline(observation, now);
+  ASSERT_EQ(deadline, now + 32ms);
+  EXPECT_TRUE(CanShareNativeMediaWaitWithGuiObservation(observation, deadline, now, true));
+  EXPECT_TRUE(CanShareNativeMediaWaitWithGuiObservation(observation, deadline, now + 31ms, true));
+  EXPECT_FALSE(CanShareNativeMediaWaitWithGuiObservation(observation, deadline, now + 32ms, true));
+  EXPECT_FALSE(CanShareNativeMediaWaitWithGuiObservation(observation, std::nullopt, now, true));
+  EXPECT_FALSE(CanShareNativeMediaWaitWithGuiObservation(observation, deadline, now, false));
+  EXPECT_FALSE(CanShareNativeMediaWaitWithGuiObservation(std::nullopt, deadline, now, true));
+  EXPECT_EQ(BoundOwnerWaitDeadline(now + 40ms, std::nullopt, std::nullopt,
+                                    std::nullopt, deadline), *deadline);
+
+  observation.earliestDeadline = now + 3ms;
+  EXPECT_FALSE(CanShareNativeMediaWaitWithGuiObservation(observation, deadline, now + 3ms, true));
+  observation.earliestDeadline.reset();
+  observation.requiresCadence = true;
+  EXPECT_FALSE(CanShareNativeMediaWaitWithGuiObservation(observation, deadline, now, true));
+  observation.requiresCadence = false;
+  observation.skippedOrNestedTraversal = true;
+  EXPECT_FALSE(CanShareNativeMediaWaitWithGuiObservation(observation, deadline, now, true));
+  observation.skippedOrNestedTraversal = false;
+  observation.informationDependenciesComplete = true;
+  EXPECT_TRUE(CanShareNativeMediaWaitWithGuiObservation(observation, std::nullopt, now, true));
+}
+
 TEST(TestFullscreenGuiMaintenance, QueueTailSharesOnlyQualifiedBoundedPresentationWait)
 {
   using namespace KODI::APPLICATION;

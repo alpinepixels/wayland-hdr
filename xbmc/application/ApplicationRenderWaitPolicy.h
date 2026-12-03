@@ -566,6 +566,21 @@ inline bool HasCurrentQuietGuiWaitObservation(
          (!observation->animationDeadline || *observation->animationDeadline > now);
 }
 
+//! Native media wait admission is independent of whether every GUI information
+//! dependency is notification-complete. An incomplete traversal may share an
+//! already armed maintenance boundary, never an unbounded wait. The caller
+//! must bound every native wait (including feedback continuation) by that
+//! same absolute deadline and retain unrelated wake reasons.
+inline bool CanShareNativeMediaWaitWithGuiObservation(
+    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
+    std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point> maintenanceDeadline,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
+    bool currentWork)
+{
+  return HasCurrentQuietGuiWaitObservation(observation, maintenanceDeadline, now, currentWork) &&
+         (observation->informationDependenciesComplete || maintenanceDeadline.has_value());
+}
+
 //! Only defer the already classified queue-tail reason during an existing bounded
 //! presentation wait. No deadline is created or extended by this decision.
 inline bool CanDeferQueueTailAtPresentationWait(
