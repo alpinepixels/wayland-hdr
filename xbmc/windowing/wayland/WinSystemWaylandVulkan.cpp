@@ -14698,8 +14698,11 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest(bool steadySt
   intent.outputProcessingIntent = request->outputProcessingIntent;
   intent.desiredOutputState = request->desiredOutputState;
 
-  const auto sameStablePreparationEnvironment = [](const VulkanVideoOutputPreparationIntent& a,
-                                                   const VulkanVideoOutputPreparationIntent& b)
+  // Compare the realized output contract, not the lifetime of the decoded picture that
+  // originally prepared it. Source authority is qualified separately below, and only the
+  // already committed physical target may use this comparison across source lifetimes.
+  const auto sameRealizedOutputContract = [](const VulkanVideoOutputPreparationIntent& a,
+                                             const VulkanVideoOutputPreparationIntent& b)
   {
     const bool sameProcessingEnvironment =
         a.outputProcessingIntent.has_value() == b.outputProcessingIntent.has_value() &&
@@ -14737,9 +14740,7 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest(bool steadySt
              KODI::VIDEO::HasSameStaticHdrMetadata(left.outputSignal.staticMetadata,
                                                     right.outputSignal.staticMetadata);
     };
-    return a.sourceIdentity.epoch == b.sourceIdentity.epoch &&
-           a.sourceIdentity.timelineGeneration == b.sourceIdentity.timelineGeneration &&
-           a.rendererLifecycleGeneration == b.rendererLifecycleGeneration &&
+    return a.rendererLifecycleGeneration == b.rendererLifecycleGeneration &&
            a.rendererExecutionGeneration == b.rendererExecutionGeneration &&
            a.rendererPolicyGeneration == b.rendererPolicyGeneration &&
            a.displayPolicyGeneration == b.displayPolicyGeneration &&
@@ -14757,13 +14758,40 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest(bool steadySt
   // the new recipe as its successor; before that edge, it revokes the exact staged candidate
   // through its normal quiescence and retirement path. Returning here would discard the request.
   const auto staged = m_runtimeController->StagedPreparationObservation();
+  const auto& previousIntent = m_runtimeRecipe.videoOutputPreparationIntent;
+  const bool sameSourceLifetime =
+      previousIntent && previousIntent->sourceIdentity.epoch == intent.sourceIdentity.epoch &&
+      previousIntent->sourceIdentity.timelineGeneration == intent.sourceIdentity.timelineGeneration;
 
-  if (!staged && !presentationBefore.preparing && active && activeOutputPolicy && activeOutputEnvironment &&
+  // A discontinuity revokes picture-scoped tickets and preparation authority, not an
+  // unchanged committed surface. Do not extend an old candidate's source authorization:
+  // the new request must be current in its own lifetime and the physical owner must also
+  // be the current execution owner for the exact application output request.
+  const bool currentSourceCanReuseCommittedTarget =
+      sameSourceLifetime ||
+      (previousIntent && !staged && !presentationBefore.preparing &&
+       presentationBefore.active && presentationBefore.active->AdmitsNewUse() && active &&
+       !m_runtimeRecipeUpdatePending && !HasPendingOutputTransition() &&
+       !m_runtimeController->ActivationPhase() &&
+       !m_runtimeController->PendingFirstPresentationAuthority() &&
+       !m_runtimeController->StagedExecutionRuntime() &&
+       active == m_runtimeController->CurrentExecutionRuntime() && active->IsActive() &&
+       active->CanAcceptNewWork() && active->VideoGraph() &&
+       active->RuntimeOutputRequestProvenance() == runtimeOutputRequest &&
+       activeOutputPolicy && *activeOutputPolicy == m_runtimeRecipe.outputPolicy &&
+       m_runtimeRecipe.outputPolicy == policy.snapshot && activeOutputEnvironment &&
+       m_runtimeRecipe.outputEnvironment.Identity() == activeOutputEnvironment->Identity() &&
+       (!m_runtimeRecipe.outputTransitionCorrelation ||
+        m_runtimeRecipe.outputTransitionCorrelation == active->OutputTransitionProvenance()) &&
+       m_renderManager->IsVideoOutputPreparationRequestCurrent(*request) &&
+       m_renderManager->IsVideoOutputPreparationIntentCurrent(*request));
+
+  if (!staged && !presentationBefore.preparing && active && activeOutputPolicy &&
+      activeOutputEnvironment && currentSourceCanReuseCommittedTarget &&
       m_runtimeRecipe.runtimeOutputRequest == runtimeOutputRequest &&
       presentationBefore.active->identity.surface == nativeSnapshot->surfaceIdentity &&
       presentationBefore.active->identity.drawable == *nativeSnapshot->geometry.drawableGeneration &&
-      m_runtimeRecipe.videoOutputPreparationIntent &&
-      sameStablePreparationEnvironment(*m_runtimeRecipe.videoOutputPreparationIntent, intent) &&
+      previousIntent && sameRealizedOutputContract(*previousIntent, intent) &&
       active->OutputPresentationTargetGeneration() == intent.presentationTargetGeneration.value &&
       active->OutputPresentationTargetIdentity() == intent.presentationTargetIdentity &&
       activeOutputPolicy->authorityIdentity == intent.outputPolicyAuthorityIdentity &&
@@ -14771,7 +14799,32 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest(bool steadySt
       activeOutputEnvironment->Identity() == policySnapshots->outputEnvironment.Identity() &&
       (!intent.outputProcessingIntent ||
        activeOutputEnvironment->Identity() == intent.outputProcessingIntent->outputEnvironment))
+  {
+    if (!sameSourceLifetime)
+    {
+      // Refresh the accepted desired source as well as the host view. Keeping the old
+      // source intent would strand a subsequent genuine drawable successor behind a stale
+      // source-preparation check. The active runtime keeps its immutable promotion provenance;
+      // the desired recipe must not carry that completed transition as a new authorization.
+      auto desiredRecipe = m_runtimeRecipe;
+      desiredRecipe.videoOutputPreparationIntent = intent;
+      desiredRecipe.outputTransitionCorrelation.reset();
+      if (!m_runtimeController->SetRecipe(desiredRecipe))
+      {
+        retainExactPendingRequest();
+        return;
+      }
+      m_runtimeRecipe = std::move(desiredRecipe);
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGDEBUG,
+          "VULKAN-VIDEO-PREPARE-INTENT result=REUSED reason=COMMITTED_OUTPUT_CONTRACT_UNCHANGED "
+          "source={}:{}:{} intent={} target={}",
+          intent.sourceIdentity.epoch, intent.sourceIdentity.sequence,
+          intent.sourceIdentity.timelineGeneration, intent.intentGeneration,
+          intent.presentationTargetGeneration.value);
+    }
     return;
+  }
 
   const auto nomination = PublishGuiPresentationTarget(
       nativeSnapshot->surfaceIdentity, nativeSnapshot->geometry.drawableGeneration, true);

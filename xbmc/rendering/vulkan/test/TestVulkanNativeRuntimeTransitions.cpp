@@ -430,6 +430,7 @@ struct FirstPresentationScenario
   bool qualifyStopDuringDiscardedSdrActivation{false};
   bool qualifySdrVideoGuiRetainedIntentDrawableSuccessor{false};
   bool qualifyPqVideoGuiRetainedIntentDrawableSuccessor{false};
+  bool qualifyCommittedPqSourceLifetimeReuse{false};
   bool qualifyPqVideoGuiSuccessorWithPlatformCoordinator{false};
   bool qualifyPqVideoGuiDrawableSuccessorReverse{false};
   bool qualifyPqVideoGuiGeometryDiscardedFeedback{false};
@@ -508,6 +509,7 @@ struct JoinedScenarioObservations
   bool retainedSdrFirstFramePresented{false};
   bool discardedSdrTerminalWithdrawalCompleted{false};
   bool drawableGeometryBranchEntered{false};
+  bool committedPqSourceLifetimeReuseChecked{false};
   bool initialPqStartupSectionCompleted{false};
   bool callbackPacingSectionCompleted{false};
   bool sdrVideoGuiDrawableSuccessorStaged{false};
@@ -10788,6 +10790,104 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   OutputEncoding::PQ_BT2020);
         ASSERT_EQ(beforeGeometry.active->identity,
                   stagedHdrCandidate->OutputPresentationTargetIdentity());
+
+        if (scenario.firstPresentation.qualifyCommittedPqSourceLifetimeReuse)
+        {
+          const auto committedRecipe =
+              WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+          ASSERT_TRUE(committedRecipe.videoOutputPreparationIntent);
+          ASSERT_EQ(committedRecipe.videoOutputPreparationIntent->presentationTargetGeneration,
+                    beforeGeometry.active->generation);
+          ASSERT_EQ(committedRecipe.videoOutputPreparationIntent->presentationTargetIdentity,
+                    beforeGeometry.active->identity);
+          ASSERT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                    stagedHdrCandidate);
+          ASSERT_EQ(stagedHdrCandidate->RuntimeOutputRequestProvenance(),
+                    committedRecipe.runtimeOutputRequest);
+          ASSERT_TRUE(schedulerCurrent.workTicket);
+          const auto oldTicket = *schedulerCurrent.workTicket;
+          const auto committedCorrelation = stagedHdrCandidate->OutputTransitionProvenance();
+
+          // Match the real seek boundary: revoke the prior lifetime and then admit a decoded
+          // picture from the new epoch/timeline through the ordinary renderer producer.
+          VideoPicture recoveredPicture;
+          recoveredPicture.SetParams(nextHdrPicture);
+          ++recoveredPicture.identity.epoch;
+          ++recoveredPicture.identity.timelineGeneration;
+          recoveredPicture.identity.sequence = 1;
+          recoveredPicture.sourcePacketSequence = recoveredPicture.identity.sequence;
+          recoveredPicture.sourceContributorIdentity = {
+              recoveredPicture.identity.sequence, recoveredPicture.identity.timelineGeneration};
+          renderManager.UpdateSourceLifetimeTimeline(recoveredPicture.identity.timelineGeneration,
+                                                     "committed PQ seek");
+          clock.SetTimelineGeneration(recoveredPicture.identity.timelineGeneration);
+          renderManager.UpdateSourceLifetimeEpoch(recoveredPicture.identity.epoch,
+                                                  "committed PQ seek");
+          ASSERT_TRUE(renderManager.Flush(true, {RenderFlushReason::TIMELINE_INVALIDATION}));
+          EXPECT_FALSE(renderManager.ValidateVideoPresentationWorkTicket(oldTicket));
+          CompleteTimeline(state);
+          renderManager.ProgressOwnerRendererRetirement();
+          recoveredPicture.pts = clock.GetTimingSnapshot(false).mediaTime;
+          const auto recoveredPolicy = renderManager.ResolveColorPolicy(recoveredPicture);
+          ASSERT_EQ(recoveredPolicy.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+          ASSERT_EQ(recoveredPolicy.desiredOutput.mode, VideoOutputMode::HDR_PQ);
+          renderManager.PublishQualifiedRuntimeContentRequirement(recoveredPicture, recoveredPolicy);
+          WaylandVulkanOutputRealizationTestAccess::ConsumeRuntimeContentRequirementForTesting(
+              system);
+          CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
+              renderManager, recoveredPicture, 59.94F);
+          const auto reservation = renderManager.ReservePresentation(recoveredPicture.identity);
+          ASSERT_TRUE(reservation);
+          const auto submission = renderManager.AddVideoPicture(
+              recoveredPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+              CRenderManager::PresentationRequestType::NORMAL, *reservation, recoveredPolicy);
+          ASSERT_EQ(submission.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+          const auto request =
+              WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(system);
+          ASSERT_TRUE(request);
+          ASSERT_EQ(request->sourceIdentity, recoveredPicture.identity);
+          ASSERT_TRUE(renderManager.IsVideoOutputPreparationRequestCurrent(*request));
+          ASSERT_TRUE(renderManager.IsVideoOutputPreparationIntentCurrent(*request));
+          const auto beforeConsume = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(beforeConsume.active);
+          ASSERT_FALSE(beforeConsume.preparing);
+          ASSERT_EQ(beforeConsume.active->generation, beforeGeometry.active->generation);
+          WaylandVulkanOutputRealizationTestAccess::ConsumeVideoOutputPreparationForTesting(system);
+          const auto afterConsume = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(afterConsume.active);
+          EXPECT_EQ(afterConsume.active->generation, beforeGeometry.active->generation);
+          EXPECT_EQ(afterConsume.active->identity, beforeGeometry.active->identity);
+          if (observations)
+            observations->committedPqSourceLifetimeReuseChecked = true;
+          EXPECT_FALSE(afterConsume.preparing)
+              << "UNCHANGED_COMMITTED_PQ_MUST_NOT_NOMINATE_SUCCESSOR";
+          const auto refreshedRecipe =
+              WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system);
+          ASSERT_TRUE(refreshedRecipe.videoOutputPreparationIntent);
+          EXPECT_EQ(refreshedRecipe.videoOutputPreparationIntent->sourceIdentity,
+                    recoveredPicture.identity);
+          EXPECT_EQ(refreshedRecipe.videoOutputPreparationIntent->presentationTargetGeneration,
+                    beforeGeometry.active->generation);
+          EXPECT_EQ(refreshedRecipe.videoOutputPreparationIntent->presentationTargetIdentity,
+                    beforeGeometry.active->identity);
+          EXPECT_FALSE(refreshedRecipe.outputTransitionCorrelation);
+          EXPECT_EQ(stagedHdrCandidate->OutputTransitionProvenance(), committedCorrelation);
+          EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingVideoOutputPreparation(
+              system));
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                    stagedHdrCandidate);
+          EXPECT_FALSE(renderManager.ValidateVideoPresentationWorkTicket(oldTicket));
+          ASSERT_FALSE(afterConsume.preparing);
+          static_cast<void>(WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(
+              system));
+          const auto afterProgress = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(afterProgress.active);
+          EXPECT_EQ(afterProgress.active->generation, beforeGeometry.active->generation);
+          EXPECT_FALSE(afterProgress.preparing);
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
+                    stagedHdrCandidate);
+          return;
+        }
 
         // Reproduce the physical pre-resize state: a valid retained PQ preparation intent is
         // already bound to target 5 on the active drawable, while target 4 remains ACTIVE.
@@ -30835,6 +30935,28 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       << "physical target/runtime authority must promote only after exact PRESENTED feedback";
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, CommittedPqOutputRetainsTargetAcrossSourceLifetimeChange)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .startup = {
+              .initialPqStartup = false,
+              .qualifyNativeVideoAdmissionAtStartup = true,
+              .qualifyHdr10IntentAfterStartupAdmission = true,
+          },
+          .firstPresentation = {
+              .qualifyPqVideoGuiRetainedIntentDrawableSuccessor = true,
+              .qualifyCommittedPqSourceLifetimeReuse = true,
+              .qualifyPqVideoGuiSuccessorWithPlatformCoordinator = true},
+      },
+      &observations);
+  ASSERT_TRUE(observations.committedPqSourceLifetimeReuseChecked)
+      << "the joined scenario must exercise the real preparation consumer after a seek";
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
        ActivePqVideoGuiDrawableSuccessorUsesProductionOutputCoordinator)
 {
@@ -32996,6 +33118,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "callback.qualifyGuiSnapshotCallbackDuringShutdownProgress");
   expectDisabled(defaults.firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor,
                  "firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor");
+  expectDisabled(defaults.firstPresentation.qualifyCommittedPqSourceLifetimeReuse,
+                 "firstPresentation.qualifyCommittedPqSourceLifetimeReuse");
   expectDisabled(defaults.firstPresentation.qualifyDiscardedPqRetirementReceiptReplay,
                  "firstPresentation.qualifyDiscardedPqRetirementReceiptReplay");
   expectDisabled(defaults.firstPresentation.qualifyDiscardedPqSameDrawableEnvironmentRecovery,
