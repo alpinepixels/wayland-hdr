@@ -5420,10 +5420,7 @@ std::optional<bool> CWinSystemWayland::GetObservedOutputHdrEnabled() const
       return m_mutterRouting.observedOutputHdr;
   }
 #endif
-  const auto snapshot = m_kwinPhysicalDisplayAdaptation.Snapshot();
-  if (snapshot && snapshot->currentObservation)
-    return snapshot->currentObservation->colour.hdrEnabled;
-  return std::nullopt;
+  return m_kwinPhysicalDisplayAdaptation.ObservedHdrEnabled();
 }
 
 void CWinSystemWayland::NotifyIfObservedOutputHdrChanged()
@@ -5685,9 +5682,10 @@ bool CWinSystemWayland::MessagePump()
         }
       }
     }
-    const auto completedKWinDevices = m_kwinOutputObserver->Completed();
-    const auto& observed =
-        m_kwinObservationResolver.Resolve(selected, completedKWinDevices);
+    const auto completedKWinDevices = m_kwinOutputObserver->CompletedSnapshot();
+    static const std::vector<KWinOutputDeviceEvidence> noCompletedDevices;
+    const auto& observed = m_kwinObservationResolver.Resolve(
+        selected, completedKWinDevices ? *completedKWinDevices : noCompletedDevices);
 
     const auto catalogueUpdate = m_kwinPhysicalModeCataloguePublisher.Update(observed);
     if (catalogueUpdate == KWinPhysicalModeCatalogueUpdate::PUBLISHED ||
@@ -5795,12 +5793,6 @@ bool CWinSystemWayland::MessagePump()
                                                  sharedCapabilities.physicalModeVerification;
     sharedCapabilities.physicalWcgVerification = sharedCapabilities.physicalHdrVerification;
 
-    auto sharedSnapshot =
-        qualifiedCatalogue
-            ? BuildKWinPhysicalDisplaySnapshot(*qualifiedCatalogue, observed, sharedCapabilities,
-                                               m_kwinDisplayAdapterLifetime)
-            : std::nullopt;
-    const auto now = std::chrono::steady_clock::now();
     const char* manualGate = getenv("KODI_W3_KWIN_TRANSACTION_ENABLE");
     const bool manualPermission = KWinNativeTransactionGateEnabled(manualGate) &&
                                   m_kwinNativeConfigurationOwner && m_kwinOutputObserver &&
@@ -5809,9 +5801,6 @@ bool CWinSystemWayland::MessagePump()
         sharedCapabilities.CanRequestAndVerifyModes());
     KWinDisplayAdaptationAvailability sharedAvailability;
     sharedAvailability.capabilities = sharedCapabilities;
-    sharedAvailability.physicalOutputAvailable = sharedSnapshot.has_value();
-    sharedAvailability.currentModeExecutable =
-        sharedSnapshot && sharedSnapshot->CanRequestMode(now, KWIN_MAX_PHYSICAL_OBSERVATION_AGE);
     sharedAvailability.manualRequestPermitted = manualPermission;
     sharedAvailability.manualColourRequestPermitted = manualColourPermission;
     sharedAvailability.internalRequestPermitted = internalPermission;
@@ -5819,10 +5808,15 @@ bool CWinSystemWayland::MessagePump()
     sharedAvailability.nativeTransactionOutstanding =
         m_kwinTransactionBaseline.has_value() ||
         (m_kwinNativeConfigurationOwner && m_kwinNativeConfigurationOwner->HasConfiguration());
-    m_kwinPhysicalDisplayAdaptation.PublishSnapshot(std::move(sharedSnapshot), sharedAvailability);
+    (void)m_kwinPhysicalDisplayAdaptation.PublishObservedSnapshot(
+        m_kwinPhysicalModeCataloguePublisher, m_kwinObservationResolver, sharedAvailability,
+        m_kwinDisplayAdapterLifetime);
     NotifyIfObservedOutputHdrChanged();
-    const auto playbackPolicy = CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(
-        m_kwinPhysicalDisplayAdaptation.Snapshot());
+    // Only the settings revision is published here. Policy validity/revision are
+    // independent of whitelist projection onto a physical catalogue; actual mode
+    // selection continues to build policy against the exact qualified snapshot.
+    const auto playbackPolicy =
+        CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(std::nullopt);
     m_kwinPhysicalDisplayAdaptation.PublishPlaybackPolicyRevision(
         playbackPolicy ? std::optional{playbackPolicy->revision} : std::nullopt);
 

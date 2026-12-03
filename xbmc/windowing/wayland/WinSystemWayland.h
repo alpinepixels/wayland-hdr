@@ -217,18 +217,10 @@ public:
         return m_mutterRouting.Status();
     }
 #endif
-    const auto availability = m_kwinPhysicalDisplayAdaptation.Availability();
-    const auto snapshot = m_kwinPhysicalDisplayAdaptation.Snapshot();
     const bool supported = HasNativePhysicalDisplayAdaptationCapability(
         m_kwinOutputObserver && m_kwinOutputObserver->HasCompatibleProtocol(),
         m_kwinManagementObserver && m_kwinManagementObserver->HasCompatibleProtocol());
-    return {supported,
-            availability.physicalOutputAvailable,
-            snapshot && snapshot->HasQualifiedCurrentMode(),
-            availability.capabilities.CanRequestAndVerifyModes(),
-            availability.internalRequestPermitted,
-            availability.nativeTransactionOutstanding,
-            availability.internalColourRequestPermitted};
+    return m_kwinPhysicalDisplayAdaptation.BackendStatus(supported);
   }
   [[nodiscard]] KODI::WINDOWING::PhysicalDisplayIntentPublicationResult
   PublishPlaybackDisplayModeIntent(PhysicalDisplayModeIntent intent) override

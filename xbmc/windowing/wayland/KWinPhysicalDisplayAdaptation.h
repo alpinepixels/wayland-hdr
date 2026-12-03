@@ -631,7 +631,9 @@ public:
                        KWinDisplayAdaptationAvailability availability)
   {
     std::lock_guard lock{m_mutex};
+    m_observationKey.reset();
     m_snapshot = std::move(snapshot);
+    m_currentModeQualified = m_snapshot && m_snapshot->HasQualifiedCurrentMode();
     m_availability = availability;
   }
 
@@ -639,8 +641,60 @@ public:
                        KWinDisplayAdaptationAvailability availability)
   {
     std::lock_guard lock{m_mutex};
+    m_observationKey.reset();
     m_snapshot = std::move(snapshot);
+    m_currentModeQualified = m_snapshot && m_snapshot->HasQualifiedCurrentMode();
     m_availability = availability;
+  }
+
+  // Only the native observation owner calls this, using its paired resolver and
+  // catalogue publisher. Their non-wrapping generations identify qualified facts.
+  // Availability and transaction ownership are refreshed even when the facts are retained.
+  [[nodiscard]] bool PublishObservedSnapshot(
+      const CKWinPhysicalModeCataloguePublisher& publisher,
+      const CKWinOutputObservationResolver& resolver,
+      KWinDisplayAdaptationAvailability availability,
+      std::uint64_t adapterLifetime)
+  {
+    std::lock_guard lock{m_mutex};
+    const auto& catalogue = publisher.Get();
+    const auto& observation = resolver.Get();
+    std::optional<ObservationKey> key;
+    if (catalogue && observation.device && adapterLifetime != 0)
+      key = ObservationKey{adapterLifetime, catalogue->catalogueGeneration,
+                           observation.publicationGeneration, availability.capabilities};
+    const bool changed = key != m_observationKey || (!key && m_snapshot.has_value());
+    if (changed)
+    {
+      m_snapshot = key ? BuildKWinPhysicalDisplaySnapshot(*catalogue, observation,
+                                                          availability.capabilities, adapterLifetime)
+                       : std::nullopt;
+      m_currentModeQualified = m_snapshot && m_snapshot->HasQualifiedCurrentMode();
+      m_observationKey = key;
+    }
+    availability.physicalOutputAvailable = m_snapshot.has_value();
+    availability.currentModeExecutable = m_snapshot && m_currentModeQualified &&
+        availability.capabilities.CanRequestAndVerifyModes() && !m_snapshot->inventory.modes.empty();
+    m_availability = availability;
+    return changed;
+  }
+
+  [[nodiscard]] std::optional<bool> ObservedHdrEnabled() const
+  {
+    std::lock_guard lock{m_mutex};
+    if (m_snapshot && m_snapshot->currentObservation)
+      return m_snapshot->currentObservation->colour.hdrEnabled;
+    return std::nullopt;
+  }
+
+  [[nodiscard]] KODI::WINDOWING::PhysicalDisplayAdaptationBackendStatus BackendStatus(
+      bool supported) const
+  {
+    std::lock_guard lock{m_mutex};
+    return {supported, m_availability.physicalOutputAvailable, m_currentModeQualified,
+            m_availability.capabilities.CanRequestAndVerifyModes(),
+            m_availability.internalRequestPermitted, m_availability.nativeTransactionOutstanding,
+            m_availability.internalColourRequestPermitted};
   }
 
   [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot> Snapshot() const
@@ -1184,6 +1238,16 @@ private:
   }
 
   mutable std::mutex m_mutex;
+  struct ObservationKey
+  {
+    std::uint64_t adapterLifetime{};
+    std::uint64_t catalogueGeneration{};
+    std::uint64_t observationGeneration{};
+    PhysicalDisplayBackendCapabilities capabilities;
+    bool operator==(const ObservationKey&) const = default;
+  };
+  std::optional<ObservationKey> m_observationKey;
+  bool m_currentModeQualified{};
   std::optional<QualifiedPhysicalDisplaySnapshot> m_snapshot;
   KWinDisplayAdaptationAvailability m_availability;
   std::optional<KWinPendingPhysicalModeRequest> m_pending;

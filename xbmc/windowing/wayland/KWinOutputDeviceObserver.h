@@ -81,6 +81,8 @@ class CKWinOutputDeviceObserver
     std::uint64_t completedEvents{};
     std::uint64_t lastDoneLifetime{};
     std::string lastDoneResult{"NONE"};
+    // Scoped to this registry lifetime; never exposes native proxies.
+    std::shared_ptr<const std::vector<KWinOutputDeviceEvidence>> completedSnapshot;
   };
 
 public:
@@ -184,27 +186,64 @@ public:
            " lastDoneResult=" + state->lastDoneResult;
   }
 
-  // Copies immutable completed evidence. Never exposes proxies or partial data.
-  [[nodiscard]] std::vector<KWinOutputDeviceEvidence> Completed() const
+  // Retain the completed inventory until a device publication or its validity changes.
+  // A complete device's value is immutable within its lifetime/completed generation.
+  [[nodiscard]] std::shared_ptr<const std::vector<KWinOutputDeviceEvidence>> CompletedSnapshot() const
   {
     std::shared_ptr<State> state;
     {
       std::lock_guard lock(m_control);
       state = m_state;
     }
-    std::vector<KWinOutputDeviceEvidence> result;
     if (!state)
-      return result;
+      return {};
     std::lock_guard lock(state->mutex);
     if (state->stopped || state->ambiguousRegistry)
-      return result;
+    {
+      state->completedSnapshot.reset();
+      return {};
+    }
+
+    if (state->completedSnapshot)
+    {
+      const auto& previous = *state->completedSnapshot;
+      std::size_t index = 0;
+      bool unchanged = true;
+      for (const auto& [id, device] : state->devices)
+      {
+        (void)id;
+        if (device->removed || !device->published.complete)
+          continue;
+        if (index == previous.size() ||
+            previous[index].deviceLifetime != device->published.deviceLifetime ||
+            previous[index].completedGeneration != device->published.completedGeneration)
+        {
+          unchanged = false;
+          break;
+        }
+        ++index;
+      }
+      if (unchanged && index == previous.size())
+        return state->completedSnapshot;
+    }
+
+    auto next = std::make_shared<std::vector<KWinOutputDeviceEvidence>>();
+    next->reserve(state->devices.size());
     for (const auto& [id, device] : state->devices)
     {
       (void)id;
       if (!device->removed && device->published.complete)
-        result.push_back(device->published);
+        next->push_back(device->published);
     }
-    return result;
+    state->completedSnapshot = std::move(next);
+    return state->completedSnapshot;
+  }
+
+  // Preserve the value API for callers requiring an independent snapshot.
+  [[nodiscard]] std::vector<KWinOutputDeviceEvidence> Completed() const
+  {
+    const auto snapshot = CompletedSnapshot();
+    return snapshot ? *snapshot : std::vector<KWinOutputDeviceEvidence>{};
   }
 
   // Mode actuation requires proving there is no unknown mirror relationship

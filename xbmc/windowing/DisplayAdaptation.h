@@ -500,7 +500,8 @@ struct QualifiedPhysicalDisplaySnapshot
       std::chrono::steady_clock::time_point now,
       std::chrono::steady_clock::duration maximumAge) const noexcept
   {
-    if (!IsStructurallyValid() || !inventory.IsCurrent() || !currentObservation ||
+    if (!IsStructurallyValid() || inventory.state != DisplayQualificationState::CURRENT ||
+        !currentObservation ||
         !currentObservation->currentMode || !currentObservation->currentNativeModeIdentity ||
         !currentObservation->IsFresh(now, maximumAge) ||
         currentObservation->association != inventory.association)
@@ -520,7 +521,8 @@ struct QualifiedPhysicalDisplaySnapshot
   //! timestamp age used to require newer evidence for a transaction verification.
   [[nodiscard]] bool HasQualifiedCurrentMode() const noexcept
   {
-    if (!IsStructurallyValid() || !inventory.IsCurrent() || !currentObservation ||
+    if (!IsStructurallyValid() || inventory.state != DisplayQualificationState::CURRENT ||
+        !currentObservation ||
         currentObservation->state != DisplayQualificationState::CURRENT ||
         !currentObservation->currentMode || !currentObservation->currentNativeModeIdentity ||
         currentObservation->association != inventory.association)

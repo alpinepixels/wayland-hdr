@@ -122,6 +122,14 @@ public:
   [[nodiscard]] KWinPhysicalModeCatalogueUpdate Update(
       const KWinSelectedOutputObservation& observation)
   {
+    if (m_current && MatchesCurrent(*m_current, observation))
+    {
+      m_current->selectedOutputGeneration = observation.selectedOutputGeneration;
+      m_current->resolverPublicationGeneration = observation.publicationGeneration;
+      m_current->deviceCompletedGeneration = observation.device->completedGeneration;
+      return KWinPhysicalModeCatalogueUpdate::UNCHANGED;
+    }
+
     auto next = BuildKWinQualifiedPhysicalModeCatalogue(observation);
     if (!next)
     {
@@ -136,8 +144,12 @@ public:
     if (samePayload)
     {
       // Refresh source generations without publishing a new logical catalogue.
-      next->catalogueGeneration = m_current->catalogueGeneration;
-      m_current = std::move(next);
+      m_current->selectedOutputGeneration = next->selectedOutputGeneration;
+      m_current->resolverPublicationGeneration = next->resolverPublicationGeneration;
+      m_current->deviceCompletedGeneration = next->deviceCompletedGeneration;
+      m_current->currentModeIdentity = next->currentModeIdentity;
+      for (auto& mode : m_current->modes)
+        mode.current = mode.nativeModeIdentity == next->currentModeIdentity;
       return KWinPhysicalModeCatalogueUpdate::UNCHANGED;
     }
 
@@ -166,6 +178,41 @@ public:
   }
 
 private:
+  // The existing catalogue has already passed full structural validation. Reuse it
+  // only if every source fact used by the builder still matches (including current mode).
+  static bool MatchesCurrent(const KWinQualifiedPhysicalModeCatalogue& current,
+                             const KWinSelectedOutputObservation& observation)
+  {
+    if ((observation.status != KWinOutputObservationStatus::CURRENT &&
+         observation.status != KWinOutputObservationStatus::MODE_MISMATCH) ||
+        !observation.device || observation.publicationGeneration == 0 ||
+        observation.selectedOutputGeneration == 0 ||
+        observation.presentationSurfaceGeneration != current.presentationSurfaceGeneration ||
+        observation.waylandOutputGlobal != current.waylandOutputGlobal)
+      return false;
+    const auto& device = *observation.device;
+    if (!device.complete || !device.modeCatalogueComplete || device.completedGeneration == 0 ||
+        device.deviceLifetime != current.deviceLifetime ||
+        device.currentModeIdentity != current.currentModeIdentity ||
+        device.connectorName != current.connectorName || device.uuid != current.uuid ||
+        device.edidDigest != current.edidDigest ||
+        device.replicationSourceKnown != current.replicationSourceKnown ||
+        device.replicationSourceUuid != current.replicationSourceUuid ||
+        device.availableModes.size() != current.modes.size())
+      return false;
+    for (std::size_t i = 0; i < current.modes.size(); ++i)
+    {
+      const auto& mode = current.modes[i];
+      const auto& source = device.availableModes[i];
+      if (mode.nativeModeIdentity != source.nativeModeIdentity || mode.width != source.width ||
+          mode.height != source.height || mode.refreshMilliHz != source.refreshMilliHz ||
+          (mode.current && (mode.width != device.width || mode.height != device.height ||
+                            mode.refreshMilliHz != device.refreshMilliHz)))
+        return false;
+    }
+    return true;
+  }
+
   static bool SameCataloguePayload(const KWinQualifiedPhysicalModeCatalogue& a,
                                    const KWinQualifiedPhysicalModeCatalogue& b)
   {

@@ -154,6 +154,127 @@ TEST(TestKWinPhysicalModeCatalogue, UniqueSurfaceOutputPublishesExactCatalogue)
   EXPECT_TRUE(publisher.Get()->modes.front().current);
 }
 
+TEST(TestKWinPhysicalModeCatalogue, UnchangedObservationRetainsCompletedEvidenceAndModeStorage)
+{
+  CKWinOutputObservationResolver resolver;
+  CKWinPhysicalModeCataloguePublisher publisher;
+  const auto selection = MakeSelection("HDMI-A-1");
+  auto device = MakeDevice("HDMI-A-1", 3, 5);
+  device.completedAt = std::chrono::steady_clock::now();
+  const std::vector<KWinOutputDeviceEvidence> devices{device};
+  const auto& first = resolver.Resolve(selection, devices);
+  ASSERT_TRUE(first.device);
+  ASSERT_EQ(publisher.Update(first), KWinPhysicalModeCatalogueUpdate::PUBLISHED);
+  const auto generation = first.publicationGeneration;
+  const auto catalogueGeneration = publisher.Get()->catalogueGeneration;
+  const auto evidenceStorage = reinterpret_cast<std::uintptr_t>(first.device->availableModes.data());
+  const auto catalogueStorage = reinterpret_cast<std::uintptr_t>(publisher.Get()->modes.data());
+
+  for (unsigned int i = 0; i < 100; ++i)
+  {
+    const auto& observation = resolver.Resolve(selection, devices);
+    ASSERT_TRUE(observation.device);
+    EXPECT_EQ(observation.publicationGeneration, generation);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(observation.device->availableModes.data()),
+              evidenceStorage);
+    ASSERT_EQ(publisher.Update(observation), KWinPhysicalModeCatalogueUpdate::UNCHANGED);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(publisher.Get()->modes.data()), catalogueStorage);
+    EXPECT_EQ(publisher.Get()->catalogueGeneration, catalogueGeneration);
+  }
+
+  // Changed completed colour evidence refreshes observation provenance without
+  // replacing the unchanged native mode catalogue.
+  device.hdrEnabled = true;
+  ++device.completedGeneration;
+  device.completedAt += std::chrono::milliseconds{1};
+  const auto& changed = resolver.Resolve(selection, {device});
+  ASSERT_TRUE(changed.device);
+  EXPECT_GT(changed.publicationGeneration, generation);
+  EXPECT_TRUE(changed.device->hdrEnabled);
+  EXPECT_EQ(publisher.Update(changed), KWinPhysicalModeCatalogueUpdate::UNCHANGED);
+  EXPECT_EQ(publisher.Get()->deviceCompletedGeneration, device.completedGeneration);
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(publisher.Get()->modes.data()), catalogueStorage);
+
+  // Never reuse an inventory if the physical current mode evidence is malformed.
+  device.width = 1;
+  const auto& invalid = resolver.Resolve(selection, {device});
+  EXPECT_EQ(publisher.Update(invalid), KWinPhysicalModeCatalogueUpdate::INVALIDATED);
+  EXPECT_FALSE(publisher.Get());
+}
+
+TEST(TestKWinPhysicalDisplayAdaptation, RetainsQualificationButRefreshesTransactionAvailability)
+{
+  SharedSnapshotFixture fixture;
+  CKWinPhysicalDisplayAdaptation adapter;
+  auto availability = MakeAvailability();
+  const auto publish = [&]()
+  {
+    return adapter.PublishObservedSnapshot(fixture.cataloguePublisher, fixture.resolver,
+                                           availability, 13);
+  };
+  ASSERT_TRUE(publish());
+  ASSERT_TRUE(adapter.Snapshot());
+  EXPECT_TRUE(adapter.BackendStatus(true).currentModeQualified);
+  EXPECT_EQ(adapter.ObservedHdrEnabled(), std::optional<bool>{false});
+
+  availability.nativeTransactionOutstanding = true;
+  availability.internalRequestPermitted = false;
+  for (unsigned int i = 0; i < 100; ++i)
+    EXPECT_FALSE(publish());
+  EXPECT_TRUE(adapter.BackendStatus(true).transactionOutstanding);
+  EXPECT_FALSE(adapter.BackendStatus(true).newRequestsPermitted);
+  EXPECT_TRUE(adapter.BackendStatus(true).currentModeQualified);
+
+  fixture.device.hdrEnabled = true;
+  ++fixture.device.completedGeneration;
+  fixture.device.completedAt += std::chrono::milliseconds{1};
+  auto& observed = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  ASSERT_EQ(fixture.cataloguePublisher.Update(observed), KWinPhysicalModeCatalogueUpdate::UNCHANGED);
+  EXPECT_TRUE(publish());
+  EXPECT_EQ(adapter.ObservedHdrEnabled(), std::optional<bool>{true});
+  EXPECT_FALSE(publish());
+
+  // A completed mode change may precede the matching Wayland observation. It
+  // must revoke executability until the selected mode is reconciled.
+  const auto catalogueGeneration = fixture.cataloguePublisher.Get()->catalogueGeneration;
+  fixture.device.refreshMilliHz = 23976;
+  fixture.device.currentModeIdentity = 2;
+  ++fixture.device.completedGeneration;
+  fixture.device.completedAt += std::chrono::milliseconds{1};
+  const auto& mismatch = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  ASSERT_EQ(mismatch.status, KWinOutputObservationStatus::MODE_MISMATCH);
+  ASSERT_EQ(fixture.cataloguePublisher.Update(mismatch), KWinPhysicalModeCatalogueUpdate::UNCHANGED);
+  EXPECT_TRUE(publish());
+  EXPECT_FALSE(adapter.BackendStatus(true).currentModeQualified);
+  EXPECT_FALSE(adapter.Availability().currentModeExecutable);
+  fixture.selection.refreshMilliHz = 23976;
+  ++fixture.selection.selectedOutputGeneration;
+  const auto& reconciled = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  ASSERT_EQ(fixture.cataloguePublisher.Update(reconciled), KWinPhysicalModeCatalogueUpdate::UNCHANGED);
+  EXPECT_EQ(fixture.cataloguePublisher.Get()->catalogueGeneration, catalogueGeneration);
+  EXPECT_TRUE(publish());
+  EXPECT_TRUE(adapter.BackendStatus(true).currentModeQualified);
+  ASSERT_TRUE(adapter.Snapshot());
+  EXPECT_EQ(adapter.Snapshot()->currentObservation->currentMode->refreshMilliHz, 23976);
+
+  // Native capability changes refresh qualification without a new device batch.
+  availability.capabilities.nativeModeSubmission = false;
+  EXPECT_TRUE(publish());
+  EXPECT_TRUE(adapter.BackendStatus(true).currentModeQualified);
+  EXPECT_FALSE(adapter.BackendStatus(true).nativeExecutionAvailable);
+  EXPECT_FALSE(adapter.Availability().currentModeExecutable);
+
+  const auto& lost = fixture.resolver.Resolve(fixture.selection, {});
+  ASSERT_EQ(fixture.cataloguePublisher.Update(lost), KWinPhysicalModeCatalogueUpdate::INVALIDATED);
+  EXPECT_TRUE(publish());
+  EXPECT_FALSE(adapter.Snapshot());
+  EXPECT_FALSE(adapter.ObservedHdrEnabled().has_value());
+  EXPECT_FALSE(adapter.BackendStatus(true).currentModeQualified);
+  EXPECT_FALSE(adapter.Availability().physicalOutputAvailable);
+  EXPECT_TRUE(adapter.BackendStatus(true).transactionOutstanding);
+  EXPECT_FALSE(publish());
+}
+
 TEST(TestKWinPhysicalModeCatalogue, ThreeDisplaysRemainIsolatedToEnteredOutput)
 {
   CKWinOutputObservationResolver resolver;

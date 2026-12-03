@@ -95,6 +95,7 @@ public:
       const std::vector<KWinOutputDeviceEvidence>& devices)
   {
     KWinSelectedOutputObservation next;
+    const KWinOutputDeviceEvidence* completed = nullptr;
     next.selectedOutputGeneration = selected.selectedOutputGeneration;
     next.presentationSurfaceGeneration = selected.presentationSurfaceGeneration;
     next.waylandOutputGlobal = selected.waylandOutputGlobal;
@@ -134,16 +135,16 @@ public:
         next.status = KWinOutputObservationStatus::MODE_MISMATCH;
         // Preserve the completed physical device snapshot for inventory and
         // transaction reconciliation. Policy submission still requires CURRENT.
-        next.device = *candidate;
+        completed = candidate;
       }
       else
       {
         next.status = KWinOutputObservationStatus::CURRENT;
-        next.device = *candidate;
+        completed = candidate;
       }
     }
 
-    if (!SamePayload(next, m_current))
+    if (!SamePayload(next, completed, m_current))
     {
       // Do not wrap a publication generation and accidentally revalidate an old
       // observation. A zero generation is reserved for uninitialized state.
@@ -154,9 +155,11 @@ public:
         return m_current;
       }
       next.publicationGeneration = m_current.publicationGeneration + 1;
+      if (completed)
+        next.device = *completed;
     }
     else
-      next.publicationGeneration = m_current.publicationGeneration;
+      return m_current;
 
     m_current = std::move(next);
     return m_current;
@@ -165,10 +168,10 @@ public:
   [[nodiscard]] const KWinSelectedOutputObservation& Get() const { return m_current; }
 
 private:
-  static bool SameDevice(const std::optional<KWinOutputDeviceEvidence>& a,
+  static bool SameDevice(const KWinOutputDeviceEvidence* a,
                          const std::optional<KWinOutputDeviceEvidence>& b)
   {
-    if (a.has_value() != b.has_value())
+    if ((a != nullptr) != b.has_value())
       return false;
     if (!a)
       return true;
@@ -195,17 +198,19 @@ private:
            a->height == b->height && a->refreshMilliHz == b->refreshMilliHz &&
            a->hdrEnabled == b->hdrEnabled && a->deviceLifetime == b->deviceLifetime &&
            a->completedGeneration == b->completedGeneration &&
+           a->completedAt == b->completedAt &&
            a->hdrSupported == b->hdrSupported && a->wcgSupported == b->wcgSupported &&
            a->wcgEnabled == b->wcgEnabled;
   }
   static bool SamePayload(const KWinSelectedOutputObservation& a,
+                          const KWinOutputDeviceEvidence* completed,
                           const KWinSelectedOutputObservation& b)
   {
     return a.status == b.status &&
            a.selectedOutputGeneration == b.selectedOutputGeneration &&
            a.presentationSurfaceGeneration == b.presentationSurfaceGeneration &&
            a.waylandOutputGlobal == b.waylandOutputGlobal &&
-           SameDevice(a.device, b.device);
+           SameDevice(completed, b.device);
   }
   KWinSelectedOutputObservation m_current;
 };
