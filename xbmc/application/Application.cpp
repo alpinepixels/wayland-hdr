@@ -3962,11 +3962,22 @@ void CApplication::DispatchOwnerMediaWork(bool notificationDriven, bool deadline
   if (notificationDriven && m_pMsgHandling && winSystem->UsesNativeOwnerMediaExecution())
     static_cast<void>(DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::EXECUTION,
                                              nativeProgressed));
-  if (nativeOwnerExecution && notificationDriven && m_pMsgHandling)
-  {
+  // Nested GUI render loops retain compatibility presentation admission,
+  // but execute on the same application owner. Already admitted native
+  // retirement obligations must remain serviceable in that scope.
+  const bool nestedOwnerRetirement =
+      nativeOwnerExecution && !notificationDriven && m_pMsgHandling &&
+      m_pGUI && m_pGUI->GetWindowManager().IsNested() &&
+      CServiceBroker::GetAppMessenger() &&
+      CServiceBroker::GetAppMessenger()->IsProcessThread();
+
+  if (nativeOwnerExecution && m_pMsgHandling &&
+      (notificationDriven || nestedOwnerRetirement))
     static_cast<void>(
         DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork::RENDERER_RETIREMENT));
 
+  if (nativeOwnerExecution && notificationDriven && m_pMsgHandling)
+  {
     auto& work = m_pMsgHandling->WorkAvailable();
     if (!work.IsClosed())
     {
