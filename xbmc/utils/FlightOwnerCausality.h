@@ -16,6 +16,16 @@
 namespace KODI::UTILS::CAUSAL
 {
 // Additive schema-4 GUI_APPLICATION records. Times and durations are nanoseconds.
+// OWNER_OPERATION SPAN_BEGIN facts: application iteration, OwnerNativeWork code, host start,
+// current-thread CPU start, operation identity, observed reason mask, consumer watermark before,
+// global wake generation before, video-selection deadline, presentation-release deadline.
+// SPAN_END facts: iteration, operation code, host end, CPU end, operation identity, consumer
+// watermark after, global wake generation after. The event result is the existing operation's
+// bool result; it does not imply native or GPU completion.
+// OWNER_OPERATION STATE facts: operation identity, iteration, operation code, exact wake reason,
+// notification generation, producer-supplied related identity and dependency trace, consumer
+// watermark before/after, global wake generation before/after. STATE is emitted only for a reason
+// whose generation advanced within this dispatch. The related identity/trace never grants work.
 enum Reason : uint16_t
 {
   ITERATION = 82, DISPATCH = 83, DEADLINES = 84, GPU_OBSERVER = 85,

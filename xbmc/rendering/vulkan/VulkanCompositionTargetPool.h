@@ -316,6 +316,13 @@ private:
   };
 
   [[nodiscard]] Slot* Find(const VulkanCompositionTargetIdentity&) noexcept;
+  void TraceTargetTransition(const Slot& slot,
+                             KODI::UTILS::FlightVulkanResourceReason reason,
+                             KODI::UTILS::FlightEvent event,
+                             VulkanCompositionTargetPoolStatus status,
+                             VulkanCompositionTargetSlotState before,
+                             VulkanCompositionTargetSlotState after,
+                             const VulkanCompletionToken* token = nullptr) const noexcept;
   void Contain(Slot&) noexcept;
   void AbandonLease(VulkanCompositionTargetLease&) noexcept;
 

@@ -25,7 +25,8 @@ from analyze import (build_exact_command_associations, build_gpu_exact_attributi
                      build_gpu_execution_overlap, build_gpu_execution_stage_summaries,
                      build_typed_command_stage_rows, build_typed_stage_coverage,
                      build_typed_stage_timing_summary, build_queue_gap_analysis,
-                     build_shutdown_presentation_ownership, build_source_gpu_timing)
+                     build_shutdown_presentation_ownership, build_source_gpu_timing,
+                     build_vulkan_resource_reports, build_owner_operation_attribution)
 from analyze import build_owner_wait_observations, build_producer_capacity_waits
 from analyze import build_sdr_output_to_present_reports
 from analyze import build_gui_only_pq_readyoutput_reports
@@ -2470,7 +2471,7 @@ class FlightAnalyzerTest(unittest.TestCase):
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
             self.assertEqual(report["gpu_exact_attribution"]["c2a_unresolved_timestamp_intervals"], 0)
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 122)
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 126)
             self.assertTrue((root / "out" / "gpu_exact_attribution_coverage.csv").exists())
             self.assertTrue((root / "out" / "gpu_unresolved_command_instances.csv").exists())
             self.assertTrue((root / "out" / "gpu_execution_stage_summary.csv").exists())
@@ -2493,6 +2494,8 @@ class FlightAnalyzerTest(unittest.TestCase):
                          "wayland_output_routing.csv",
                          "video_color_policy_decisions.csv",
                          "wayland_image_description_presentations.csv",
+                         "vulkan_image_lifetimes.csv", "vulkan_target_lifecycle.csv",
+                         "vulkan_resource_operations.csv", "owner_operation_attribution.csv",
                          "pq_pending_composition_reconcile.csv",
                          "pq_pending_composition_chain.csv",
                          "sdro_output_to_present_chain.csv",
@@ -2818,16 +2821,18 @@ class FlightAnalyzerTest(unittest.TestCase):
 
     @staticmethod
     def gpu_timing_fixture(command=42, sequence=1, source=99, stage=0,
-                           start=100, end=120, bits=64, period=1.0):
+                           start=100, end=120, bits=64, period=1.0,
+                           start_available=1, end_available=1,
+                           query_event=4, query_result=0):
         def event(seq, t, c, v, r, f, result=0):
             return {'seq': seq, 'mono_ns': t, 'thread': 1, 'component': c, 'event': v,
                     'reason': r, 'result': result, 'facts': (f + [0] * 12)[:12]}
         values = [
             event(sequence*10, 1, 4, 12, 1, [command, 3, 1, 5, 0, 2], 1),
             event(sequence*10+1, 30, 17, 3, 1, [sequence, 0xAA, 2, 0, command, 3, 1, 5, 0, 0, 1, 88]),
-            event(sequence*10+2, 95, 17, 4, 8,
+            event(sequence*10+2, 95, 17, query_event, 8,
                   [command, start, end, bits, struct.unpack('<I', struct.pack('<f', period))[0],
-                   2, 0, 0, 88, 5]),
+                   2, 0, 0, 88, 5, start_available, end_available], query_result),
         ]
         if stage == 0:
             values.append(event(sequence*10+3, 35, 13, 12, 3,
@@ -3023,6 +3028,140 @@ class FlightAnalyzerTest(unittest.TestCase):
         events = self.gpu_timing_fixture()
         events[2]['event'], events[2]['result'] = 5, 1
         self.assertEqual(build_source_gpu_timing(events)[0]['gpu_timing_status'], 'QUERY_UNAVAILABLE')
+
+    def test_gpu_timing_requires_query_availability_and_labels_legacy_records(self):
+        row = build_source_gpu_timing(self.gpu_timing_fixture(
+            query_event=5, start_available=0, end_available=0))[0]
+        self.assertEqual(row['gpu_timing_status'], 'QUERY_AVAILABILITY_FALSE')
+        self.assertEqual(row['timestamp_availability_status'], 'AVAILABILITY_FALSE')
+        self.assertEqual(row['gpu_command_duration_ns'], '')
+
+        row = build_source_gpu_timing(self.gpu_timing_fixture(
+            query_event=4, start_available=1, end_available=0))[0]
+        self.assertEqual(row['gpu_timing_status'], 'QUERY_AVAILABILITY_FALSE')
+        self.assertEqual(row['timestamp_availability_status'],
+                         'AVAILABILITY_CONTRADICTS_COMPLETION')
+        self.assertEqual(row['gpu_command_duration_ns'], '')
+
+        row = build_source_gpu_timing(self.gpu_timing_fixture(
+            start_available=0, end_available=0))[0]
+        self.assertEqual(row['gpu_timing_status'], 'GPU_LOCAL_INTERVAL_VALID')
+        self.assertEqual(row['timestamp_availability_status'], 'NOT_RECORDED_BY_LEGACY_QUERY')
+        self.assertEqual(row['timestamp_start_available'], '')
+
+    def test_vulkan_resource_reports_exact_image_target_barrier_and_copy_facts(self):
+        def event(seq, component, kind, reason, facts, result=0):
+            return {'seq': seq, 'mono_ns': seq * 100, 'thread': 3,
+                    'component': component, 'event': kind, 'reason': reason,
+                    'result': result, 'facts': (facts + [0] * 12)[:12]}
+
+        events = [
+            event(1, 27, 1, 1, [200, 7, 99, 10, 20, 37, 0x11, 4096, 0xff, 2, 0xaa, 0xbb]),
+            event(2, 27, 12, 9, [55, 0xcc, 1, 5, 6, 7, 0, 0, 1, 1]),
+            event(3, 27, 12, 7,
+                  [0xcc, 200, 0, 6, 10, 20, 37, 0x11, 5, 6, 7, (1 << 32) | 0]),
+            event(4, 27, 3, 8, [55, 44, 200, 3, 2, 37, 44, 10, 20, 5, 6, 7]),
+            event(5, 27, 12, 10,
+                  [55, 3, 2, 44, 200, 5, 6, 0, 7, 37, 44, (10 << 32) | 20], 1),
+            event(6, 27, 1, 4, [8, 1, 9, 4, 200, 5, 6, 7, 0, 1, 0, (1 << 32) | 2]),
+            event(7, 27, 3, 4, [8, 1, 9, 4, 200, 5, 6, 7, 1, 2, 12, (1 << 32) | 2]),
+            event(8, 27, 4, 4, [8, 1, 9, 4, 200, 5, 6, 7, 2, 3, 12, (1 << 32) | 2]),
+            event(9, 27, 11, 4, [8, 1, 9, 4, 200, 5, 6, 7, 3, 0, 12, (1 << 32) | 2]),
+            event(10, 27, 11, 2, [200, 7, 99, 10, 20, 37, 0x11, 4096, 0xff, 2, 0xaa, 0xbb]),
+        ]
+        images, targets, operations, summary = build_vulkan_resource_reports(events)
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]['terminal_status'], 'DESTROYED_BY_OWNER')
+        self.assertEqual(images[0]['host_lifetime_ns'], 900)
+        self.assertEqual(images[0]['vk_memory_requirements_size_bytes'], 4096)
+        self.assertTrue(all(row['image_fact_join'] == 'EXACT_CONTEXT_AND_IMAGE_GENERATION'
+                            for row in targets))
+        self.assertTrue(all((row['image_width'], row['image_height'], row['image_vk_format'],
+                             row['image_allocation_bytes']) == (10, 20, 37, 4096)
+                            for row in targets))
+        self.assertEqual([row['state_after'] for row in targets],
+                         ['ACQUIRED', 'PENDING', 'COMPLETE', 'FREE'])
+        self.assertTrue(all(row['queue_family'] == 1 and row['queue_index'] == 2
+                            for row in targets))
+        barrier = next(row for row in operations if row['operation'] == 'IMAGE_LAYOUT_BARRIER')
+        self.assertEqual(barrier['command_identity_join'], 'EXACT_HANDLE_CONTEXT_ORDER')
+        self.assertEqual(barrier['command_instance'], 55)
+        self.assertEqual((barrier['source_stage_mask'], barrier['destination_stage_mask']), (1, 0))
+        copy = next(row for row in operations if row['operation'] == 'SWAPCHAIN_IMAGE_COPY')
+        self.assertEqual((copy['logical_read_bytes'], copy['logical_write_bytes']), (800, 800))
+        self.assertEqual(copy['traffic_scope'], 'LOGICAL_COPY_EXTENT_ONLY_NOT_PHYSICAL_BANDWIDTH')
+        present = next(row for row in operations
+                       if row['operation'] == 'PRESENTATION_IMAGE_BARRIERS')
+        self.assertEqual(present['command_identity_join'], 'DIRECT_RECORDING_INSTANCE')
+        self.assertEqual(present['source_barrier_join'], 'EXACT_COMMAND_AND_IMAGE')
+        self.assertEqual(present['source_barrier_seq'], 3)
+        self.assertEqual((present['old_layout'], present['new_layout']), (0, 6))
+        self.assertEqual(summary['physical_memory_bandwidth'], 'NOT_MEASURED')
+        self.assertEqual(summary['unique_images_with_memory_requirements'], 1)
+        self.assertEqual(summary['vk_memory_requirements_size_bytes_total'], 4096)
+
+    def test_vulkan_resource_unknown_format_and_missing_command_binding_stay_explicit(self):
+        events = [
+            {'seq': 1, 'mono_ns': 100, 'thread': 1, 'component': 27, 'event': 12,
+             'reason': 7, 'result': 0,
+             'facts': [123, 456, 0, 6, 2, 999, 0, 0, 5, 6, 7, 0]},
+            {'seq': 2, 'mono_ns': 200, 'thread': 1, 'component': 27, 'event': 3,
+             'reason': 8, 'result': 1,
+             'facts': [77, 1, 2, 3, 0, 999, 44, 10, 20, 5, 6, 7]},
+        ]
+        images, targets, operations, summary = build_vulkan_resource_reports(events)
+        self.assertEqual(images, [])
+        self.assertEqual(targets, [])
+        barrier = next(row for row in operations if row['operation'] == 'IMAGE_LAYOUT_BARRIER')
+        self.assertEqual(barrier['command_identity_join'], 'NO_RECORDING_BINDING')
+        copy = next(row for row in operations if row['operation'] == 'SWAPCHAIN_IMAGE_COPY')
+        self.assertEqual(copy['logical_read_bytes'], '')
+        self.assertEqual(copy['logical_write_bytes'], 800)
+        self.assertEqual(summary['copies_with_unknown_format_size'], 1)
+        self.assertEqual(summary['logical_copy_read_bytes_known_formats'], 0)
+
+    def test_owner_operation_attribution_joins_exact_wake_and_deadline_identity(self):
+        def event(seq, kind, reason, result, facts):
+            return {'seq': seq, 'mono_ns': seq * 100, 'thread': 7,
+                    'component': 21, 'event': kind, 'reason': reason,
+                    'result': result, 'facts': (facts + [0] * 12)[:12]}
+
+        events = [
+            event(1, 13, 93, 0, [50, 6, 1000, 300, 900, 0x1004, 4, 9, 777, 888]),
+            event(2, 12, 93, 1, [900, 50, 6, 12, 5, 0xaa, 0xbb, 4, 5, 9, 11]),
+            event(3, 1, 90, 0, [50, 777, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]),
+            event(4, 1, 91, 0, [50, 888, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]),
+            event(5, 14, 93, 1, [50, 6, 1500, 450, 900, 5, 11]),
+        ]
+        rows = build_owner_operation_attribution(events)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['operation'], 'VIDEO_SELECTION')
+        self.assertEqual(row['operation_result'], 1)
+        self.assertEqual(row['wall_duration_ns'], 500)
+        self.assertEqual(row['thread_cpu_duration_ns'], 150)
+        self.assertEqual(row['admitted_wake_reason'], 'GPU_COMPLETION')
+        self.assertEqual(row['notification_generation'], 5)
+        self.assertEqual(row['notification_related_identity'], 0xaa)
+        self.assertEqual(row['notification_dependency_trace'], 0xbb)
+        self.assertEqual(row['deadline_lifecycle_join'], 'EXACT_DEADLINE_TIMESTAMP')
+        self.assertEqual(row['gpu_dependency_join'], 'EXACT_TRACE_ID')
+
+    def test_owner_operation_without_notification_or_deadline_does_not_invent_identity(self):
+        rows = build_owner_operation_attribution([
+            {'seq': 1, 'mono_ns': 100, 'thread': 1, 'component': 21, 'event': 13,
+             'reason': 93, 'result': 0,
+             'facts': [1, 1, 10, 5, 44, 2, 0, 0, 0, 0, 0, 0]},
+            {'seq': 2, 'mono_ns': 200, 'thread': 1, 'component': 21, 'event': 14,
+             'reason': 93, 'result': 0,
+             'facts': [1, 1, 20, 9, 44, 0, 0, 0, 0, 0, 0, 0]},
+        ])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['admitted_wake_reason'], '')
+        self.assertEqual(rows[0]['notification_related_identity'], '')
+        self.assertEqual(rows[0]['notification_dependency_trace'], '')
+        self.assertEqual(rows[0]['deadline_lifecycle_join'], 'NO_DEADLINE')
+        self.assertEqual(rows[0]['gpu_dependency_join'], 'NO_DEPENDENCY_TRACE_ID')
 
     def test_gpu_timing_overlap_does_not_become_huge_idle_gap(self):
         events = self.gpu_timing_fixture(start=100, end=120)

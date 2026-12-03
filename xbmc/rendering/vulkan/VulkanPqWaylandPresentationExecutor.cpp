@@ -440,6 +440,17 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
   destinationBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   destinationBarrier.image = m_swapchain->Image(m_acquired.index);
   destinationBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  if (KODI::UTILS::FlightRecorderProfileIsEnabled(
+          KODI::UTILS::FlightRecorderProfile::FULL))
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_RESOURCE, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanResourceReason::PRESENTATION_BARRIERS),
+        {m_recording.instance.value, m_swapchain->Generation(), m_acquired.index,
+         source.handle.targetGeneration, source.handle.imageGeneration, 0, 0,
+         static_cast<uint64_t>(oldDestination),
+         static_cast<uint64_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+         static_cast<uint64_t>(source.format), static_cast<uint64_t>(m_swapchain->Format()),
+         (static_cast<uint64_t>(source.extent.width) << 32) | source.extent.height});
   m_api.cmdPipelineBarrier(m_recording.commandBuffer,
                            destinationToCopy.srcStage, destinationToCopy.dstStage, 0, 0, nullptr,
                            0, nullptr, 1, &destinationBarrier);
@@ -452,6 +463,16 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                      m_swapchain->Image(m_acquired.index),
                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  if (KODI::UTILS::FlightRecorderProfileIsEnabled(
+          KODI::UTILS::FlightRecorderProfile::FULL))
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_RESOURCE, KODI::UTILS::FlightEvent::STATE, 1,
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanResourceReason::SWAPCHAIN_COPY),
+        {m_recording.instance.value, source.handle.targetGeneration,
+         source.handle.imageGeneration, m_swapchain->Generation(), m_acquired.index,
+         static_cast<uint64_t>(source.format), static_cast<uint64_t>(m_swapchain->Format()),
+         source.extent.width, source.extent.height, m_commandOrigin.ownerIdentity,
+         m_commandOrigin.runtimeGeneration, m_identity.contextGeneration});
 
   VulkanImageLayoutBarrierIntent sourceFromCopy{};
   VulkanImageLayoutBarrierIntent presentIntent{};

@@ -249,9 +249,11 @@ VulkanCommandPoolCreateStatus VulkanCommandPool::Initialize() noexcept
     m_slots[i].commandBuffer = buffers[i];
   m_timestampValidBits = m_queueAuthority->TimestampValidBits(m_queue);
   m_timestampPeriod = m_queueAuthority->TimestampPeriod();
-  if (KODI::UTILS::FlightRecorderIsEnabled())
+  if (KODI::UTILS::FlightRecorderProfileIsEnabled(
+          KODI::UTILS::FlightRecorderProfile::FULL))
     static_cast<void>(EnableGpuTimestampsForDiagnostics());
-  if (KODI::UTILS::FlightRecorderIsEnabled())
+  if (KODI::UTILS::FlightRecorderProfileIsEnabled(
+          KODI::UTILS::FlightRecorderProfile::FULL))
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
         KODI::UTILS::FlightEvent::STATE, 0,
@@ -354,6 +356,15 @@ VulkanCommandBeginStatus VulkanCommandPool::Begin(
       KODI::UTILS::FlightEvent::STATE, 1, origin.runtimeLocalDependenciesQualified ? 1 : 0,
       {instance->value, origin.ownerIdentity, origin.runtimeGeneration,
        identity.contextGeneration, slotIndex, m_queue.family, 0, 0});
+  if (KODI::UTILS::FlightRecorderProfileIsEnabled(
+          KODI::UTILS::FlightRecorderProfile::FULL))
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_RESOURCE, KODI::UTILS::FlightEvent::STATE, 0,
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanResourceReason::COMMAND_RECORDING),
+        {instance->value, HandleValue(it->commandBuffer), static_cast<uint64_t>(stage),
+         origin.ownerIdentity, origin.runtimeGeneration, identity.contextGeneration, slotIndex,
+         m_queue.family, m_queue.index,
+         static_cast<uint64_t>(origin.runtimeLocalDependenciesQualified)});
   return VulkanCommandBeginStatus::SUCCESS;
 }
 
@@ -978,20 +989,25 @@ VulkanCommandPollStatus VulkanCommandPool::ApplyCompletion(
   {
     if (m_gpuTimestampCapture && m_timestampQueryPool != VK_NULL_HANDLE)
     {
-      std::array<uint64_t, 2> timestamps{};
+      // Exact completion has already been observed. Request explicit availability as well so
+      // an implementation/device discrepancy remains visible without WAIT or a host stall.
+      std::array<uint64_t, 4> queryData{};
       const auto index = static_cast<uint32_t>(&slot - m_slots.data());
       const VkResult queryStatus = m_api.getQueryPoolResults(
-          m_device, m_timestampQueryPool, index * 2, 2, sizeof(timestamps), timestamps.data(),
-          sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+          m_device, m_timestampQueryPool, index * 2, 2, sizeof(queryData), queryData.data(),
+          2 * sizeof(uint64_t),
+          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      const bool bothAvailable = queryData[1] != 0 && queryData[3] != 0;
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
-          queryStatus == VK_SUCCESS ? KODI::UTILS::FlightEvent::COMPLETE
-                                    : KODI::UTILS::FlightEvent::REJECT,
+          queryStatus == VK_SUCCESS && bothAvailable ? KODI::UTILS::FlightEvent::COMPLETE
+                                                     : KODI::UTILS::FlightEvent::REJECT,
           static_cast<uint16_t>(queryStatus),
           static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::GPU_TIMESTAMPS),
-          {slot.instance.value, timestamps[0], timestamps[1], m_timestampValidBits,
+          {slot.instance.value, queryData[0], queryData[2], m_timestampValidBits,
            std::bit_cast<uint32_t>(m_timestampPeriod), m_queue.family, m_queue.index, index,
-           slot.completion.timelineValue, m_identity.contextGeneration});
+           slot.completion.timelineValue, m_identity.contextGeneration,
+           queryData[1], queryData[3]});
     }
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::VULKAN_COMMAND,

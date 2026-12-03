@@ -20,7 +20,8 @@ COMPONENTS = {1: "render_manager", 2: "video_renderer", 3: "libplacebo",
               19: "presentation_ownership", 20: "shutdown_owner_admission",
               21: "gui_application", 22: "gui_output_lifecycle",
               23: "pq_gui_coordinator", 24: "sdr_output_lifecycle",
-              25: "gui_only_pq_handoff", 26: "resource_admission"}
+              25: "gui_only_pq_handoff", 26: "resource_admission",
+              27: "vulkan_resource"}
 VIDEO_SOURCE_CLASSES = {0: "UNKNOWN", 1: "CONTRADICTORY", 2: "SDR", 3: "HDR10",
                         4: "HLG", 5: "HDR10_PLUS", 6: "DOLBY_VISION_PROFILE_5",
                         7: "DOLBY_VISION_PROFILE_7", 8: "DOLBY_VISION_PROFILE_8_1",
@@ -192,6 +193,39 @@ VULKAN_SUBMIT_REASONS = {
     10: "COMMAND_MARKER_BINDING", 11: "COMPLETION_FIRST_POLL",
     12: "COMPLETION_FIRST_PENDING", 13: "COMPLETION_POLL_SUMMARY",
     14: "COMMAND_STAGE_ASSOCIATION",
+}
+VULKAN_RESOURCE_REASONS = {
+    1: "IMAGE_ALLOCATED", 2: "IMAGE_RELEASED", 3: "IMAGE_ABANDONED",
+    4: "COMPOSITION_TARGET", 5: "OUTPUT_TARGET", 6: "COMPOSITION_DEPENDENT_READ",
+    7: "LAYOUT_BARRIER", 8: "SWAPCHAIN_COPY", 9: "COMMAND_RECORDING",
+    10: "PRESENTATION_BARRIERS",
+}
+OWNER_NATIVE_WORK = {
+    0: "NONE", 1: "EXECUTION", 2: "RENDERER_RETIREMENT",
+    3: "PRESENTATION_FEEDBACK", 4: "WSI_FENCE_READINESS",
+    5: "VIDEO_PREPARATION", 6: "VIDEO_SELECTION", 7: "PRESENTATION_RELEASE",
+}
+APPLICATION_WAKE_REASONS = {
+    0: "UNSPECIFIED", 1: "APP_INPUT", 2: "GUI_STATE", 3: "MESSAGE",
+    4: "WAYLAND_INPUT", 5: "FRAME_CALLBACK", 6: "CALLBACK_INVALIDATED",
+    7: "OUTPUT_ENVIRONMENT", 8: "CLOSE", 9: "PRESENTATION_FEEDBACK",
+    10: "VIDEO_ADMISSION", 11: "VIDEO_QUEUE_REPLENISHMENT", 12: "GPU_COMPLETION",
+    13: "SCRIPT_WORK", 14: "PRESENTATION_CANDIDATE", 15: "RENDER_MANAGER_MAINTENANCE",
+    16: "RENDER_MANAGER_RETIREMENT", 17: "OUTPUT_SHADOW_MAILBOX", 18: "PLAYER_CACHE_LEVEL",
+}
+VULKAN_FORMAT_BYTES_PER_PIXEL = {
+    9: 1,   # R8_UNORM
+    16: 2,  # R8G8_UNORM
+    37: 4,  # R8G8B8A8_UNORM
+    44: 4,  # B8G8R8A8_UNORM
+    64: 4,  # A2B10G10R10_UNORM_PACK32
+    70: 2,  # R16_UNORM
+    77: 4,  # R16G16_UNORM
+    83: 4,  # R16G16_SFLOAT
+    91: 8,  # R16G16B16A16_UNORM
+    97: 8,  # R16G16B16A16_SFLOAT
+    109: 16, # R32G32B32A32_SFLOAT
+    122: 4, # B10G11R11_UFLOAT_PACK32
 }
 EVENTS = {1: "admit", 2: "select", 3: "submit", 4: "complete", 5: "reject",
           6: "defer", 7: "supersede", 8: "revoke", 9: "transfer", 10: "retire",
@@ -1370,7 +1404,26 @@ def build_source_gpu_timing(events):
         h, b, o = headers.get(command), begins.get(command), observed.get(command)
         binding = None if command in conflicts else bindings.get(command)
         status, elapsed, modulo = 'QUERY_UNAVAILABLE', '', ''
-        if e['event'] == 4 and e['result'] == 0:
+        start_available = bool(f[10]) if len(f) > 10 else None
+        end_available = bool(f[11]) if len(f) > 11 else None
+        if e['event'] == 4 and e['result'] == 0 and not start_available and not end_available:
+            # Before WITH_AVAILABILITY was recorded, the unused fact slots were zero-filled.
+            # A successful COMPLETE record therefore retains its historical interpretation,
+            # but the analyser explicitly marks the availability operand as absent.
+            availability_status = 'NOT_RECORDED_BY_LEGACY_QUERY'
+            start_available = end_available = None
+        elif e['event'] == 4 and e['result'] == 0 and start_available and end_available:
+            availability_status = 'BOTH_AVAILABLE'
+        elif e['event'] == 4 and e['result'] == 0:
+            availability_status = 'AVAILABILITY_CONTRADICTS_COMPLETION'
+        elif e['event'] == 5 and e['result'] == 0 and (
+                not start_available or not end_available):
+            availability_status = 'AVAILABILITY_FALSE'
+        else:
+            availability_status = 'QUERY_RESULT_NOT_AVAILABLE'
+        if availability_status in ('AVAILABILITY_FALSE', 'AVAILABILITY_CONTRADICTS_COMPLETION'):
+            status = 'QUERY_AVAILABILITY_FALSE'
+        elif e['event'] == 4 and e['result'] == 0:
             status = 'INVALID_CLOCK_METADATA'
             if 0 < bits <= 64 and math.isfinite(period) and period > 0:
                 mask = (1 << bits) - 1
@@ -1420,6 +1473,10 @@ def build_source_gpu_timing(events):
             'timestamp_start': f[1], 'timestamp_end': f[2], 'timestamp_valid_bits': bits,
             'timestamp_period_ns': period, 'gpu_modulo_interval_ns': modulo,
             'gpu_command_duration_ns': elapsed, 'query_result': e['result'],
+            'timestamp_start_available': start_available if start_available is not None else '',
+            'timestamp_end_available': end_available if end_available is not None else '',
+            'timestamp_availability_status': availability_status,
+            'timestamp_sample_event': EVENTS.get(e['event'], 'unknown'),
             'gpu_timing_status': status,
             'measurement_scope': binding[10] if binding else 'UNKNOWN_COMMAND',
             'c2a_gui_target_status': next((a['status'] for a in associations
@@ -1478,6 +1535,339 @@ def build_source_gpu_timing(events):
                     row['previous_gap_status'] = 'OVERLAP_OR_WRAP_AMBIGUOUS'
             if row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID':
                 previous = row
+    return rows
+
+
+def build_vulkan_resource_reports(events):
+    """Decode opt-in Vulkan resource records without inferring physical bandwidth."""
+    resource_events = [event for event in events if event['component'] == 27]
+    allocations = defaultdict(list)
+    target_events = []
+    command_events = []
+    barrier_events = []
+    copy_events = []
+    presentation_barriers = []
+    for event in resource_events:
+        facts = event['facts']
+        reason = event['reason']
+        if reason in (1, 2, 3) and len(facts) >= 12:
+            allocations[(facts[1], facts[0])].append(event)
+        elif reason in (4, 5, 6) and len(facts) >= 12:
+            target_events.append(event)
+        elif reason == 7 and len(facts) >= 12:
+            barrier_events.append(event)
+        elif reason == 8 and len(facts) >= 12:
+            copy_events.append(event)
+        elif reason == 9 and len(facts) >= 10:
+            command_events.append(event)
+        elif reason == 10 and len(facts) >= 12:
+            presentation_barriers.append(event)
+
+    image_rows = []
+    for (context_generation, image_generation), records in sorted(allocations.items()):
+        records.sort(key=lambda event: (event['mono_ns'], event['seq']))
+        creates = [event for event in records if event['reason'] == 1]
+        terminals = [event for event in records if event['reason'] in (2, 3)]
+        create = creates[0] if creates else None
+        terminal = next((event for event in terminals
+                         if create and event['seq'] > create['seq']), None)
+        facts = create['facts'] if create else records[0]['facts']
+        width, height = facts[3], facts[4]
+        image_rows.append({
+            'image_generation': image_generation, 'context_generation': context_generation,
+            'physical_device_identity': facts[2], 'width': width, 'height': height,
+            'vk_format': facts[5], 'usage_flags': facts[6],
+            'vk_memory_requirements_size_bytes': facts[7], 'memory_type_bits': facts[8],
+            'memory_type_index': facts[9], 'vk_image_handle': facts[10],
+            'vk_device_memory_handle': facts[11],
+            'allocation_seq': create['seq'] if create else '',
+            'allocation_mono_ns': create['mono_ns'] if create else '',
+            'terminal_seq': terminal['seq'] if terminal else '',
+            'terminal_mono_ns': terminal['mono_ns'] if terminal else '',
+            'host_lifetime_ns': terminal['mono_ns'] - create['mono_ns']
+                if terminal and create else '',
+            'terminal_status': ('DESTROYED_BY_OWNER' if terminal and terminal['reason'] == 2 else
+                                'ABANDONED_DURING_DEVICE_TEARDOWN' if terminal else
+                                'NO_TERMINAL_EVENT_OBSERVED'),
+            'duplicate_create_events': max(0, len(creates) - 1),
+            'physical_bandwidth_claim': 'NOT_MEASURED',
+        })
+
+    composition_states = {0: 'FREE', 1: 'ACQUIRED', 2: 'PENDING', 3: 'COMPLETE', 4: 'CONTAINED'}
+    output_states = {0: 'FREE', 1: 'ACQUIRED', 2: 'PENDING', 3: 'COMPLETE', 4: 'RETIRING'}
+    image_by_identity = {
+        (row['context_generation'], row['image_generation']): row for row in image_rows
+    }
+    grouped_targets = defaultdict(list)
+    for event in target_events:
+        f = event['facts']
+        key = tuple(f[:8])  # pool, slot, slot generation, target, image, owner, runtime, context
+        grouped_targets[key].append(event)
+    target_rows = []
+    for key, records in sorted(grouped_targets.items()):
+        records.sort(key=lambda event: (event['mono_ns'], event['seq']))
+        reasons = {event['reason'] for event in records}
+        names = composition_states if reasons == {4, 6} or 4 in reasons or 6 in reasons else output_states
+        acquisitions = [event for event in records if event['event'] == 1 and
+                       event['facts'][8] == 0 and event['facts'][9] == 1]
+        for index, event in enumerate(records):
+            f = event['facts']
+            image = image_by_identity.get((f[7], f[4]))
+            next_free = next((candidate for candidate in records[index + 1:]
+                              if candidate['facts'][9] == 0), None)
+            target_rows.append({
+                'seq': event['seq'], 'mono_ns': event['mono_ns'],
+                'resource_kind': 'COMPOSITION' if 4 in reasons or 6 in reasons else 'OUTPUT',
+                'resource_reason': VULKAN_RESOURCE_REASONS.get(event['reason'], 'UNKNOWN'),
+                'event': EVENTS.get(event['event'], 'unknown'), 'result': event['result'],
+                'pool_generation': f[0], 'slot': f[1], 'slot_generation': f[2],
+                'target_generation': f[3], 'image_generation': f[4],
+                'runtime_owner': f[5], 'runtime_generation': f[6],
+                'context_generation': f[7], 'state_before': names.get(f[8], f'UNKNOWN_{f[8]}'),
+                'state_after': names.get(f[9], f'UNKNOWN_{f[9]}'),
+                'image_width': image['width'] if image else '',
+                'image_height': image['height'] if image else '',
+                'image_vk_format': image['vk_format'] if image else '',
+                'image_allocation_bytes': image['vk_memory_requirements_size_bytes'] if image else '',
+                'image_fact_join': 'EXACT_CONTEXT_AND_IMAGE_GENERATION' if image else
+                                   'NO_EXACT_IMAGE_FACTS',
+                'completion_value': f[10], 'queue_family': f[11] >> 32,
+                'queue_index': f[11] & 0xffffffff,
+                'exact_target_key': ':'.join(str(value) for value in key),
+                'acquire_observed_count_for_exact_target': len(acquisitions),
+                'reuse_after_first_acquire': max(0, len(acquisitions) - 1),
+                'acquire_to_free_ns': next_free['mono_ns'] - event['mono_ns']
+                    if event in acquisitions and next_free else '',
+                'lease_terminal_observation': 'FREE_OBSERVED' if next_free else
+                    'NO_FREE_TRANSITION_OBSERVED' if event in acquisitions else '',
+            })
+
+    # COMMAND_RECORDING binds the reusable VkCommandBuffer to an immutable recording instance.
+    # Barriers carry that VkCommandBuffer and context; the latest preceding begin for that
+    # exact native handle is the only legal recording interval containing the barrier call.
+    commands_by_handle = defaultdict(list)
+    for event in command_events:
+        f = event['facts']
+        commands_by_handle[(f[1], f[5])].append(event)
+    for rows in commands_by_handle.values():
+        rows.sort(key=lambda event: event['seq'])
+
+    operation_rows = []
+    for event in command_events:
+        f = event['facts']
+        operation_rows.append({
+            'seq': event['seq'], 'mono_ns': event['mono_ns'], 'operation': 'COMMAND_RECORDING',
+            'command_instance': f[0], 'command_buffer_handle': f[1],
+            'stage_id': f[2], 'stage': VULKAN_COMMAND_STAGE_NAMES.get(f[2], 'UNCLASSIFIED'),
+            'runtime_owner': f[3], 'runtime_generation': f[4],
+            'context_generation': f[5], 'slot': f[6], 'queue_family': f[7],
+            'queue_index': f[8], 'source_queue_dependencies_qualified': bool(f[9]),
+            'image_generation': '', 'old_layout': '', 'new_layout': '',
+            'source_format': '', 'destination_format': '', 'width': '', 'height': '',
+            'logical_read_bytes': '', 'logical_write_bytes': '',
+            'command_identity_join': 'DIRECT_RECORDING_IDENTITY',
+        })
+
+    def latest_recording(command_buffer, context_generation, before_seq):
+        candidates = [candidate for candidate in commands_by_handle.get(
+            (command_buffer, context_generation), ()) if candidate['seq'] < before_seq]
+        return candidates[-1] if candidates else None
+
+    for event in barrier_events:
+        f = event['facts']
+        command = latest_recording(f[0], f[10], event['seq'])
+        operation_rows.append({
+            'seq': event['seq'], 'mono_ns': event['mono_ns'], 'operation': 'IMAGE_LAYOUT_BARRIER',
+            'command_instance': command['facts'][0] if command else '',
+            'command_buffer_handle': f[0], 'stage_id': command['facts'][2] if command else '',
+            'stage': VULKAN_COMMAND_STAGE_NAMES.get(command['facts'][2], 'UNCLASSIFIED')
+                if command else '',
+            'runtime_owner': f[8], 'runtime_generation': f[9],
+            'context_generation': f[10], 'slot': command['facts'][6] if command else '',
+            'queue_family': command['facts'][7] if command else '',
+            'queue_index': command['facts'][8] if command else '',
+            'source_queue_dependencies_qualified': bool(command['facts'][9]) if command else '',
+            'image_generation': f[1], 'old_layout': f[2], 'new_layout': f[3],
+            'source_format': f[6], 'destination_format': f[6],
+            'width': f[4], 'height': f[5], 'logical_read_bytes': '', 'logical_write_bytes': '',
+            'source_stage_mask': f[11] >> 32,
+            'destination_stage_mask': f[11] & 0xffffffff,
+            'command_identity_join': 'EXACT_HANDLE_CONTEXT_ORDER' if command else 'NO_RECORDING_BINDING',
+        })
+
+    for event in presentation_barriers:
+        f = event['facts']
+        command = next((candidate for candidate in command_events
+                        if candidate['facts'][0] == f[0] and candidate['seq'] < event['seq']), None)
+        command_instance = command['facts'][0] if command else 0
+        source_barrier = None
+        if command_instance and event['result'] == 1:
+            for barrier in barrier_events:
+                bf = barrier['facts']
+                recording = latest_recording(bf[0], bf[10], barrier['seq'])
+                if (barrier['seq'] < event['seq'] and recording and
+                        recording['facts'][0] == command_instance and bf[1] == f[4]):
+                    source_barrier = barrier
+        source_facts = source_barrier['facts'] if source_barrier else None
+        width, height = f[11] >> 32, f[11] & 0xffffffff
+        operation_rows.append({
+            'seq': event['seq'], 'mono_ns': event['mono_ns'],
+            'operation': 'PRESENTATION_IMAGE_BARRIERS', 'command_instance': command_instance,
+            'command_buffer_handle': command['facts'][1] if command else '',
+            'stage_id': command['facts'][2] if command else 8, 'stage': 'NATIVE_PRESENTATION',
+            'runtime_owner': command['facts'][3] if command else '',
+            'runtime_generation': command['facts'][4] if command else '',
+            'context_generation': command['facts'][5] if command else '',
+            'slot': command['facts'][6] if command else '',
+            'queue_family': command['facts'][7] if command else '',
+            'queue_index': command['facts'][8] if command else '',
+            'source_queue_dependencies_qualified': bool(command['facts'][9]) if command else '',
+            'image_generation': f[4],
+            'old_layout': (f[5] if event['result'] == 2 else
+                           source_facts[2] if source_facts else ''),
+            'new_layout': (f[6] if event['result'] == 2 else
+                           source_facts[3] if source_facts else ''),
+            'destination_old_layout': f[7], 'destination_new_layout': f[8],
+            'source_format': f[9], 'destination_format': f[10], 'width': width, 'height': height,
+            'logical_read_bytes': '', 'logical_write_bytes': '',
+            'source_barrier_join': ('DIRECT_PRESENTATION_EVENT' if event['result'] == 2 else
+                                    'EXACT_COMMAND_AND_IMAGE' if source_barrier else
+                                    'NO_SEPARATE_SOURCE_BARRIER_EVIDENCE'),
+            'source_barrier_seq': source_barrier['seq'] if source_barrier else '',
+            'command_identity_join': 'DIRECT_RECORDING_INSTANCE' if command else 'NO_RECORDING_BINDING',
+        })
+
+    logical_read_total = logical_write_total = 0
+    unknown_format_copies = 0
+    for event in copy_events:
+        f = event['facts']
+        width, height, src_fmt, dst_fmt = f[7], f[8], f[5], f[6]
+        src_bpp = VULKAN_FORMAT_BYTES_PER_PIXEL.get(src_fmt)
+        dst_bpp = VULKAN_FORMAT_BYTES_PER_PIXEL.get(dst_fmt)
+        read_bytes = width * height * src_bpp if src_bpp else ''
+        write_bytes = width * height * dst_bpp if dst_bpp else ''
+        if src_bpp and dst_bpp:
+            logical_read_total += read_bytes
+            logical_write_total += write_bytes
+        else:
+            unknown_format_copies += 1
+        operation_rows.append({
+            'seq': event['seq'], 'mono_ns': event['mono_ns'], 'operation': 'SWAPCHAIN_IMAGE_COPY',
+            'command_instance': f[0], 'command_buffer_handle': '', 'stage_id': 8,
+            'stage': 'NATIVE_PRESENTATION', 'runtime_owner': f[9],
+            'runtime_generation': f[10], 'context_generation': f[11], 'slot': '',
+            'queue_family': '', 'queue_index': '', 'source_queue_dependencies_qualified': '',
+            'image_generation': f[2], 'old_layout': '', 'new_layout': '',
+            'source_format': src_fmt, 'destination_format': dst_fmt,
+            'width': width, 'height': height, 'logical_read_bytes': read_bytes,
+            'logical_write_bytes': write_bytes,
+            'command_identity_join': 'EXACT_PRESENTATION_RECORDING_INSTANCE',
+            'target_generation': f[1], 'swapchain_generation': f[3],
+            'swapchain_image_index': f[4],
+            'traffic_scope': 'LOGICAL_COPY_EXTENT_ONLY_NOT_PHYSICAL_BANDWIDTH',
+        })
+
+    image_rows.sort(key=lambda row: (row['allocation_mono_ns'], row['image_generation']))
+    target_rows.sort(key=lambda row: (row['seq'], row['resource_kind']))
+    operation_rows.sort(key=lambda row: (row['seq'], row['operation']))
+    summary = {
+        'image_allocation_records': len([event for event in resource_events if event['reason'] == 1]),
+        'image_release_records': len([event for event in resource_events if event['reason'] == 2]),
+        'image_abandon_records': len([event for event in resource_events if event['reason'] == 3]),
+        'image_allocations_without_terminal_record': sum(
+            row['terminal_status'] == 'NO_TERMINAL_EVENT_OBSERVED' for row in image_rows),
+        'unique_images_with_memory_requirements': sum(
+            bool(row['vk_memory_requirements_size_bytes']) for row in image_rows),
+        'vk_memory_requirements_size_bytes_total': sum(
+            row['vk_memory_requirements_size_bytes'] for row in image_rows),
+        'target_transition_records': len(target_rows),
+        'layout_barrier_records': len(barrier_events),
+        'swapchain_copy_records': len(copy_events),
+        'presentation_barrier_records': len(presentation_barriers),
+        'logical_copy_read_bytes_known_formats': logical_read_total,
+        'logical_copy_write_bytes_known_formats': logical_write_total,
+        'copies_with_unknown_format_size': unknown_format_copies,
+        'physical_memory_bandwidth': 'NOT_MEASURED',
+    }
+    return image_rows, target_rows, operation_rows, summary
+
+
+def build_owner_operation_attribution(events):
+    """Pair exact owner-operation spans with consumed notifications and deadline witnesses."""
+    begins = {}
+    ends = {}
+    notifications = defaultdict(list)
+    deadlines = defaultdict(list)
+    for event in events:
+        f = event['facts']
+        if event['component'] == 21 and event['reason'] == 93:
+            if event['event'] == 13 and len(f) >= 10:
+                begins[f[4]] = event
+            elif event['event'] == 14 and len(f) >= 7:
+                ends[f[4]] = event
+            elif event['event'] == 12 and len(f) >= 12:
+                notifications[f[0]].append(event)
+        elif event['component'] == 21 and event['reason'] in (90, 91) and len(f) >= 2:
+            deadlines[(event['reason'], f[1])].append(event)
+
+    rows = []
+    for identity, begin in sorted(begins.items(), key=lambda pair: pair[1]['seq']):
+        end = ends.get(identity)
+        if not end:
+            continue
+        b, f = begin['facts'], end['facts']
+        start_ns, finish_ns = b[2], f[2]
+        cpu_start, cpu_finish = b[3], f[3]
+        related = notifications.get(identity, [])
+        entries = related or [None]
+        for notification in entries:
+            n = notification['facts'] if notification else [0] * 12
+            reason = n[3] if notification else 0
+            selection_deadline = b[8]
+            release_deadline = b[9]
+            selection_records = deadlines.get((90, selection_deadline), []) if selection_deadline else []
+            release_records = deadlines.get((91, release_deadline), []) if release_deadline else []
+            referenced_deadlines = [(selection_deadline, selection_records),
+                                    (release_deadline, release_records)]
+            active_deadlines = [(identity, records) for identity, records in referenced_deadlines
+                                if identity]
+            deadline_status = ('NO_DEADLINE' if not active_deadlines else
+                'EXACT_DEADLINE_TIMESTAMP' if all(records for _, records in active_deadlines) else
+                'DEADLINE_RECORD_NOT_FOUND')
+            rows.append({
+                'operation_identity': identity, 'application_iteration': b[0],
+                'operation_code': b[1], 'operation': OWNER_NATIVE_WORK.get(b[1], f'UNKNOWN_{b[1]}'),
+                'start_seq': begin['seq'], 'end_seq': end['seq'],
+                'start_mono_ns': start_ns, 'end_mono_ns': finish_ns,
+                'wall_duration_ns': finish_ns - start_ns if finish_ns >= start_ns else '',
+                'thread_cpu_start_ns': cpu_start, 'thread_cpu_end_ns': cpu_finish,
+                'thread_cpu_duration_ns': cpu_finish - cpu_start
+                    if cpu_start and cpu_finish >= cpu_start else '',
+                'operation_result': end['result'], 'admitted_wake_reason':
+                    APPLICATION_WAKE_REASONS.get(reason, f'UNKNOWN_{reason}') if reason else '',
+                'admitted_wake_reason_code': reason,
+                'notification_generation': n[4] if notification else '',
+                'notification_related_identity': n[5] if notification else '',
+                'notification_dependency_trace': n[6] if notification else '',
+                'reason_mask': b[5], 'notification_watermark_before': b[6],
+                'notification_watermark_after': f[5],
+                'global_wake_generation_before': b[7], 'global_wake_generation_after': f[6],
+                'video_selection_deadline_ns': selection_deadline,
+                'presentation_release_deadline_ns': release_deadline,
+                'deadline_lifecycle_join': deadline_status,
+                'selection_deadline_record_count': len(selection_records),
+                'selection_deadline_lifecycle_seqs': '|'.join(
+                    str(record['seq']) for record in selection_records),
+                'release_deadline_record_count': len(release_records),
+                'release_deadline_lifecycle_seqs': '|'.join(
+                    str(record['seq']) for record in release_records),
+                'deadline_lifecycle_seqs': '|'.join(
+                    str(record['seq']) for _, records in active_deadlines for record in records),
+                'deadline_lifecycle_seq': (selection_records[0]['seq'] if selection_records else
+                                           release_records[0]['seq'] if release_records else ''),
+                'resource_identity_semantics': 'RELATED_IDENTITY_IS_PRODUCER_SUPPLIED;NOT_INFERRED',
+                'gpu_dependency_join': 'EXACT_TRACE_ID' if n[6] else 'NO_DEPENDENCY_TRACE_ID',
+            })
     return rows
 
 
@@ -8883,6 +9273,10 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
             name["component_detail"] = CURRENT_T_RECONCILE_REASONS.get(e["result"], "UNKNOWN")
         elif e["component"] == 17:
             name["component_detail"] = VULKAN_SUBMIT_REASONS.get(e["reason"], "UNKNOWN")
+        elif e["component"] == 21 and e["reason"] == 93:
+            name["component_detail"] = "OWNER_OPERATION"
+        elif e["component"] == 27:
+            name["component_detail"] = VULKAN_RESOURCE_REASONS.get(e["reason"], "UNKNOWN")
         elif e["component"] == 18:
             name["component_detail"] = {
                 1: "LIBPLACEBO_SUBMIT", 2: "LIBPLACEBO_WAIT",
@@ -8925,6 +9319,54 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
                 output_slot_observations[(0, f[8], f[10], f[11])].append(name)
             elif e["reason"] in (201, 205, 206, 207, 209):
                 output_slot_observations[(f[3], f[4], f[5], f[6])].append(name)
+
+    vulkan_image_rows, vulkan_target_rows, vulkan_resource_operations, vulkan_resource_summary = \
+        build_vulkan_resource_reports(normalized)
+    write_csv(outdir / "vulkan_image_lifetimes.csv", vulkan_image_rows,
+              ["image_generation", "context_generation", "physical_device_identity", "width",
+               "height", "vk_format", "usage_flags", "vk_memory_requirements_size_bytes",
+               "memory_type_bits", "memory_type_index", "vk_image_handle",
+               "vk_device_memory_handle", "allocation_seq", "allocation_mono_ns",
+               "terminal_seq", "terminal_mono_ns", "host_lifetime_ns", "terminal_status",
+               "duplicate_create_events", "physical_bandwidth_claim"])
+    write_csv(outdir / "vulkan_target_lifecycle.csv", vulkan_target_rows,
+              ["seq", "mono_ns", "resource_kind", "resource_reason", "event", "result",
+               "pool_generation", "slot", "slot_generation", "target_generation",
+               "image_generation", "runtime_owner", "runtime_generation", "context_generation",
+               "state_before", "state_after", "image_width", "image_height", "image_vk_format",
+               "image_allocation_bytes", "image_fact_join", "completion_value", "queue_family", "queue_index",
+               "exact_target_key", "acquire_observed_count_for_exact_target",
+               "reuse_after_first_acquire", "acquire_to_free_ns", "lease_terminal_observation"])
+    write_csv(outdir / "vulkan_resource_operations.csv", vulkan_resource_operations,
+              ["seq", "mono_ns", "operation", "command_instance", "command_buffer_handle",
+               "stage_id", "stage", "runtime_owner", "runtime_generation", "context_generation",
+               "slot", "queue_family", "queue_index", "source_queue_dependencies_qualified",
+               "image_generation", "old_layout", "new_layout", "destination_old_layout",
+               "destination_new_layout", "source_format", "destination_format", "width", "height",
+               "logical_read_bytes", "logical_write_bytes", "source_stage_mask",
+              "destination_stage_mask", "source_barrier_join", "source_barrier_seq",
+              "command_identity_join", "target_generation",
+               "swapchain_generation", "swapchain_image_index", "traffic_scope"])
+    with (outdir / "vulkan_resource_accounting.json").open("w", encoding="utf-8") as output:
+        json.dump({**vulkan_resource_summary,
+                   "logical_copy_bytes_are_not_physical_bandwidth": True,
+                   "image_allocation_bytes_are_vk_memory_requirements": True}, output, indent=2)
+
+    owner_operation_rows = build_owner_operation_attribution(normalized)
+    write_csv(outdir / "owner_operation_attribution.csv", owner_operation_rows,
+              ["operation_identity", "application_iteration", "operation_code", "operation",
+               "start_seq", "end_seq", "start_mono_ns", "end_mono_ns", "wall_duration_ns",
+               "thread_cpu_start_ns", "thread_cpu_end_ns", "thread_cpu_duration_ns",
+               "operation_result", "admitted_wake_reason", "admitted_wake_reason_code",
+               "notification_generation", "notification_related_identity",
+               "notification_dependency_trace", "reason_mask", "notification_watermark_before",
+               "notification_watermark_after", "global_wake_generation_before",
+               "global_wake_generation_after", "video_selection_deadline_ns",
+               "presentation_release_deadline_ns", "deadline_lifecycle_join",
+               "selection_deadline_record_count", "selection_deadline_lifecycle_seqs",
+               "release_deadline_record_count", "release_deadline_lifecycle_seqs",
+               "deadline_lifecycle_seqs", "deadline_lifecycle_seq",
+               "resource_identity_semantics", "gpu_dependency_join"])
 
     comparison_rows = build_renderer_comparison_timeline(events)
     write_csv(outdir / "renderer_comparison_timeline.csv", comparison_rows,
@@ -9136,20 +9578,70 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
                "context_generation", "device", "queue", "queue_family", "queue_index"])
     gpu_timestamp_rows = build_source_gpu_timing(normalized)
     timestamp_fields = list(gpu_timestamp_rows[0]) if gpu_timestamp_rows else [
-        "command_instance", "measurement_scope", "gpu_timing_status", "gpu_command_duration_ns"]
+        "command_instance", "measurement_scope", "timestamp_start_available",
+        "timestamp_end_available", "timestamp_availability_status",
+        "gpu_timing_status", "gpu_command_duration_ns"]
     write_csv(outdir / "vulkan_gpu_timestamps.csv", gpu_timestamp_rows, timestamp_fields)
     write_csv(outdir / "source_gpu_timing.csv", gpu_timestamp_rows, timestamp_fields)
-    coverage = [{"stage": stage,
-                 "samples": sum(row["measurement_scope"] == stage for row in gpu_timestamp_rows),
-                 "valid_gpu_intervals": sum(row["measurement_scope"] == stage and
-                     row["gpu_timing_status"] == "GPU_LOCAL_INTERVAL_VALID" for row in gpu_timestamp_rows),
-                 "clock_correlation": "UNCALIBRATED_GPU_DOMAIN_ONLY"}
-                for stage in ("FP16_COMPOSITION_COMMAND", "PQ_OUTPUT_COMMAND", "NATIVE_COPY_COMMAND")]
-    coverage.append({"stage": "LIBPLACEBO_PRODUCER",
-                     "samples": 0, "valid_gpu_intervals": 0,
-                     "clock_correlation": "UNSUPPORTED_INTERNAL_COMMAND_BOUNDARIES"})
+    coverage_stage_rows = build_typed_command_stage_rows(normalized, gpu_timestamp_rows)
+    def stage_coverage(stage_names):
+        selected = [row for row in coverage_stage_rows
+                    if row['stage'] in stage_names and row['association_status'] == 'EXACT']
+        return len(selected), sum(row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID'
+                                  for row in selected)
+    coverage = []
+    for stage_id, command_stage in sorted(VULKAN_COMMAND_STAGE_NAMES.items()):
+        samples, valid = stage_coverage({command_stage})
+        coverage.append({"stage": command_stage, "samples": samples,
+                         "valid_gpu_intervals": valid,
+                         "coverage_status": "EXACT_COMMAND_STAGE;TIMESTAMP_WHEN_QUEUE_SUPPORTS_IT",
+                         "scope": "WHOLE_COMMAND_INCLUDING_BARRIERS_AND_DEPENDENCY_STALLS",
+                         "clock_correlation": "UNCALIBRATED_GPU_DOMAIN_ONLY"})
+    fp16_samples = sum(row['measurement_scope'] == 'FP16_COMPOSITION_COMMAND'
+                       for row in gpu_timestamp_rows)
+    fp16_valid = sum(row['measurement_scope'] == 'FP16_COMPOSITION_COMMAND' and
+                     row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID'
+                     for row in gpu_timestamp_rows)
+    coverage.append({"stage": "FP16_COMPOSITION_SUBSET", "samples": fp16_samples,
+                     "valid_gpu_intervals": fp16_valid,
+                     "coverage_status": "EXACT_SOURCE_BINDING_WHEN_PRESENT",
+                     "scope": "OVERLAPS_COMPOSITION_COMMAND;NOT_EXCLUSIVE_SHADER_TIME",
+                     "clock_correlation": "UNCALIBRATED_GPU_DOMAIN_ONLY"})
+    coverage.append({"stage": "GUI_COMPOSITION", "samples": stage_coverage({"COMPOSITION"})[0],
+                     "valid_gpu_intervals": stage_coverage({"COMPOSITION"})[1],
+                     "coverage_status": "EXACT_COMPOSITION_COMMAND_STAGE",
+                     "scope": "VIDEO_GUI_COMPOSITION_COMMAND;SUBTITLE_WORK_MAY_BE_EMBEDDED",
+                     "clock_correlation": "UNCALIBRATED_GPU_DOMAIN_ONLY"})
+    coverage += [
+        {"stage": "SUBTITLE_COMPOSITION", "samples": 0, "valid_gpu_intervals": 0,
+         "coverage_status": "NOT_SEPARATELY_INSTRUMENTED",
+         "scope": "MAY_BE_EMBEDDED_IN_GUI_OR_VIDEO_GUI_COMMANDS",
+         "clock_correlation": "UNAVAILABLE"},
+        {"stage": "VULKAN_VIDEO_DECODE", "samples": 0, "valid_gpu_intervals": 0,
+         "coverage_status": "UNAVAILABLE_EXTERNAL_FFMPEG_COMMAND_BUFFER",
+         "scope": "CPU_RECEIVE_AND_EXACT_SEMAPHORE_DEPENDENCIES_REMAIN_OBSERVABLE",
+         "clock_correlation": "UNAVAILABLE"},
+        {"stage": "LIBPLACEBO_INTERNAL_VIDEO_PROCESSING", "samples": 0,
+         "valid_gpu_intervals": 0,
+         "coverage_status": "UNAVAILABLE_INTERNAL_COMMAND_BOUNDARY_NOT_EXPOSED",
+         "scope": "QUEUE_SUBMISSION_AND_DEPENDENCIES_ARE_RECORDED;NO_FUZZY_TIMER_JOIN",
+         "clock_correlation": "UNAVAILABLE"},
+        {"stage": "OUTPUT_TO_SWAPCHAIN_COPY", "samples": vulkan_resource_summary['swapchain_copy_records'],
+         "valid_gpu_intervals": sum(row['measurement_scope'] == 'NATIVE_COPY_COMMAND' and
+             row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID' for row in gpu_timestamp_rows),
+         "coverage_status": "EXACT_COPY_OPERATION_AND_LOGICAL_EXTENT_BYTES",
+         "scope": "LOGICAL_BYTES_NOT_PHYSICAL_MEMORY_BANDWIDTH",
+         "clock_correlation": "GPU_COMMAND_LOCAL;NO_HOST_GPU_CLOCK_MAPPING"},
+        {"stage": "NATIVE_PRESENTATION_SUBMISSION", "samples": sum(
+             event['component'] == 6 and event['reason'] in (100, 101) for event in normalized),
+         "valid_gpu_intervals": 0,
+         "coverage_status": "CPU_NATIVE_SUBMISSION_BOUNDARY;NOT_A_GPU_TIMESTAMP",
+         "scope": "MATCHED_WSI_FEEDBACK_REMAINS_A_SEPARATE_EVENT",
+         "clock_correlation": "HOST_MONOTONIC"},
+    ]
     write_csv(outdir / "gpu_timing_coverage.csv", coverage,
-              ["stage", "samples", "valid_gpu_intervals", "clock_correlation"])
+              ["stage", "samples", "valid_gpu_intervals", "coverage_status", "scope",
+               "clock_correlation"])
     capability_rows = []
     for e in normalized:
         if e['component'] == 17 and e['reason'] == 9:
@@ -9161,20 +9653,41 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
     write_csv(outdir / 'gpu_timestamp_capabilities.csv', capability_rows,
         ['seq', 'context_generation', 'queue_family', 'queue_index', 'timestamp_valid_bits',
          'timestamp_period_ns', 'query_capture_enabled', 'command_slot_capacity'])
+    typed_by_stage = defaultdict(list)
+    for row in coverage_stage_rows:
+        if row['association_status'] == 'EXACT':
+            typed_by_stage[row['stage']].append(row)
     stage_summary = []
-    for stage in ('FP16_COMPOSITION_COMMAND', 'PQ_OUTPUT_COMMAND', 'NATIVE_COPY_COMMAND'):
-        values = sorted(row['gpu_command_duration_ns'] for row in gpu_timestamp_rows
-                        if row['measurement_scope'] == stage and
-                        row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID' and
-                        row['source_join_status'] == 'EXACT_COMMAND_BINDING')
-        stage_summary.append({'stage': stage, 'valid_exact_source_samples': len(values),
-            'median_ns': _percentiles(values)['p50'] if values else '',
-            'p95_ns': _percentiles(values)['p95'] if values else '',
-            'p99_ns': _percentiles(values)['p99'] if values else '',
-            'maximum_ns': max(values) if values else '',
-            'scope': 'WHOLE_COMMAND_NOT_EXCLUSIVE_SHADER_TIME'})
+    for stage_id, stage in sorted(VULKAN_COMMAND_STAGE_NAMES.items()):
+        associated = typed_by_stage.get(stage, [])
+        values = sorted(float(row['gpu_command_duration_ns']) for row in associated
+                        if row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID')
+        p = _percentiles(values)
+        stage_summary.append({'stage': stage, 'exact_submissions': len(associated),
+            'timestamp_rows': sum(row['gpu_timing_status'] != 'NO_GPU_TIMESTAMP_ROW'
+                                  for row in associated),
+            'valid_exact_source_samples': len(values),
+            'submissions_without_valid_interval': len(associated) - len(values),
+            'median_ns': p['p50'], 'p95_ns': p['p95'], 'p99_ns': p['p99'],
+            'maximum_ns': p['max'],
+            'scope': 'WHOLE_COMMAND_INCLUDING_BARRIERS_AND_DEPENDENCY_STALLS'})
+    fp16_rows = [row for row in gpu_timestamp_rows
+                 if row['measurement_scope'] == 'FP16_COMPOSITION_COMMAND' and
+                 row['source_join_status'] == 'EXACT_COMMAND_BINDING']
+    fp16_values = sorted(float(row['gpu_command_duration_ns']) for row in fp16_rows
+                         if row['gpu_timing_status'] == 'GPU_LOCAL_INTERVAL_VALID')
+    p = _percentiles(fp16_values)
+    stage_summary.append({'stage': 'FP16_COMPOSITION_SUBSET',
+        'exact_submissions': len(fp16_rows), 'timestamp_rows': len(fp16_rows),
+        'valid_exact_source_samples': len(fp16_values),
+        'submissions_without_valid_interval': len(fp16_rows) - len(fp16_values),
+        'median_ns': p['p50'], 'p95_ns': p['p95'], 'p99_ns': p['p99'],
+        'maximum_ns': p['max'],
+        'scope': 'OVERLAPS_COMPOSITION_COMMAND;NOT_EXCLUSIVE_SHADER_TIME'})
     write_csv(outdir / 'gpu_stage_timing_summary.csv', stage_summary,
-        ['stage', 'valid_exact_source_samples', 'median_ns', 'p95_ns', 'p99_ns', 'maximum_ns', 'scope'])
+        ['stage', 'exact_submissions', 'timestamp_rows', 'valid_exact_source_samples',
+         'submissions_without_valid_interval', 'median_ns', 'p95_ns', 'p99_ns',
+         'maximum_ns', 'scope'])
 
     queue_gap_rows = build_queue_gap_analysis(
         normalized, gpu_timestamp_rows, submission_rows)
@@ -10498,6 +11011,28 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
         "vulkan_submission_dependencies_csv": "vulkan_submission_dependencies.csv",
         "vulkan_gpu_timestamps_csv": "vulkan_gpu_timestamps.csv",
         "vulkan_gpu_timestamp_samples": len(gpu_timestamp_rows),
+        "gpu_timing_coverage_csv": "gpu_timing_coverage.csv",
+        "gpu_timing_clock_domains": {
+            "timestamps": "QUEUE_LOCAL_GPU_TICKS_WITH_VALID_BITS_AND_PERIOD",
+            "host_cpu_and_submit_times": "RECORDER_MONOTONIC_OR_THREAD_CPU_CLOCK",
+            "host_gpu_clock_mapping": "NOT_CALIBRATED;NO_CROSS_CLOCK_SUBTRACTION",
+        },
+        "vulkan_resource_accounting": {
+            **vulkan_resource_summary,
+            "image_lifetimes_csv": "vulkan_image_lifetimes.csv",
+            "target_lifecycle_csv": "vulkan_target_lifecycle.csv",
+            "operations_csv": "vulkan_resource_operations.csv",
+            "logical_traffic_is_not_physical_bandwidth": True,
+        },
+        "owner_operation_attribution": {
+            "rows": len(owner_operation_rows),
+            "operations_with_wake_identity": sum(bool(row['notification_generation'])
+                                                   for row in owner_operation_rows),
+            "operations_with_thread_cpu_duration": sum(bool(row['thread_cpu_duration_ns'])
+                                                         for row in owner_operation_rows),
+            "csv": "owner_operation_attribution.csv",
+            "dependency_identity_is_only_joined_when_producer_supplies_trace_id": True,
+        },
         "gpu_exact_attribution": {
             "coverage": association_coverage,
             "c2a_distinct_exact_commands": len(c2a_union),

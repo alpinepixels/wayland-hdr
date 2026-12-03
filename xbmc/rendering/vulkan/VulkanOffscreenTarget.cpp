@@ -1,7 +1,9 @@
 #include "VulkanOffscreenTarget.h"
 
 #include "VulkanImageLayout.h"
+#include "utils/FlightRecorder.h"
 
+#include <type_traits>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -9,6 +11,35 @@ namespace KODI::RENDERING::VULKAN
 
 namespace
 {
+template<typename Handle>
+uint64_t HandleValue(Handle handle) noexcept
+{
+  if constexpr (std::is_pointer_v<Handle>)
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+  else
+    return static_cast<uint64_t>(handle);
+}
+
+void TraceLayoutBarrier(VkCommandBuffer commandBuffer,
+                        const VulkanOwnedImage& image,
+                        const VulkanCommandOrigin& origin,
+                        VkImageLayout oldLayout,
+                        VkImageLayout newLayout,
+                        VkPipelineStageFlags sourceStage,
+                        VkPipelineStageFlags destinationStage) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderProfileIsEnabled(KODI::UTILS::FlightRecorderProfile::FULL))
+    return;
+  const auto extent = image.Extent();
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_RESOURCE, KODI::UTILS::FlightEvent::STATE, 0,
+      static_cast<uint16_t>(KODI::UTILS::FlightVulkanResourceReason::LAYOUT_BARRIER),
+      {HandleValue(commandBuffer), image.Generation(), static_cast<uint64_t>(oldLayout),
+       static_cast<uint64_t>(newLayout), extent.width, extent.height,
+       static_cast<uint64_t>(image.Format()), image.Usage(), origin.ownerIdentity,
+       origin.runtimeGeneration, image.ExecutionContext().contextGeneration,
+       (static_cast<uint64_t>(sourceStage) << 32) | destinationStage});
+}
 } // namespace
 
 VulkanOffscreenTarget::VulkanOffscreenTarget(
@@ -120,6 +151,8 @@ bool VulkanOffscreenTarget::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
   barrier.subresourceRange.levelCount = 1;
   barrier.subresourceRange.baseArrayLayer = 0;
   barrier.subresourceRange.layerCount = 1;
+  TraceLayoutBarrier(commandBuffer, *m_image, m_commandOrigin, oldLayout, newLayout,
+                     intent.srcStage, intent.dstStage);
   m_api.cmdPipelineBarrier(commandBuffer, intent.srcStage, intent.dstStage, 0, 0, nullptr, 0,
                            nullptr, 1, &barrier);
   return true;
@@ -149,6 +182,8 @@ bool VulkanOffscreenTarget::RecordQueuedLayoutBarrier(VkCommandBuffer commandBuf
   barrier.subresourceRange.levelCount = 1;
   barrier.subresourceRange.baseArrayLayer = 0;
   barrier.subresourceRange.layerCount = 1;
+  TraceLayoutBarrier(commandBuffer, *m_image, m_commandOrigin, oldLayout, newLayout,
+                     intent.srcStage, intent.dstStage);
   m_api.cmdPipelineBarrier(commandBuffer, intent.srcStage, intent.dstStage, 0, 0, nullptr, 0,
                            nullptr, 1, &barrier);
   return true;
