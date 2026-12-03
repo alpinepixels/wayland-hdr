@@ -54,6 +54,10 @@ public:
   InvokerState GetState() const { return m_state; }
   bool IsActive() const;
   bool IsRunning() const;
+  bool IsReusable() const
+  {
+    return GetState() == InvokerStateScriptDone && !IsStopping();
+  }
   void Reset() { m_state = InvokerStateUninitialized; }
 
 protected:

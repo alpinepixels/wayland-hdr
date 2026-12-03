@@ -60,6 +60,17 @@ public:
     return invoker.m_stopThreadStates;
   }
 
+  static bool IsStopThreadState(CPythonInvoker& invoker,
+                                PyThreadState* state)
+  {
+    return invoker.IsStopThreadState(state);
+  }
+
+  static void MarkScriptDone(CPythonInvoker& invoker)
+  {
+    invoker.setState(InvokerStateScriptDone);
+  }
+
   static void Clear(CPythonInvoker& invoker)
   {
     std::unique_lock lock(invoker.m_critical);
@@ -477,6 +488,13 @@ TEST_F(TestPythonBindings, StopRequestRecordsIntentAndRetiresTemporaryState)
   early.RequestStop();
   EXPECT_TRUE(early.IsStopping());
 
+  CTestPythonInvokerAccess::MarkScriptDone(early);
+  EXPECT_FALSE(early.IsReusable());
+
+  CAddonPythonInvoker normal(nullptr);
+  CTestPythonInvokerAccess::MarkScriptDone(normal);
+  EXPECT_TRUE(normal.IsReusable());
+
   CAddonPythonInvoker invoker(nullptr);
 
   PyThreadState* mainState = PyThreadState_Get();
@@ -535,7 +553,7 @@ TEST_F(TestPythonBindings, StopRetirementWaitsForAdmittedTemporaryState)
 
   CTestPythonInvokerAccess::Install(invoker, sub);
 
-  std::promise<void> entered;
+  std::promise<PyThreadState*> entered;
   std::promise<void> release;
 
   auto enteredFuture = entered.get_future();
@@ -557,7 +575,7 @@ TEST_F(TestPythonBindings, StopRetirementWaitsForAdmittedTemporaryState)
               // but allow the retirement caller to run.
               PyThreadState* saved = PyEval_SaveThread();
 
-              entered.set_value();
+              entered.set_value(saved);
               releaseFuture.wait();
 
               PyEval_RestoreThread(saved);
@@ -569,6 +587,37 @@ TEST_F(TestPythonBindings, StopRetirementWaitsForAdmittedTemporaryState)
       std::future_status::ready;
 
   EXPECT_TRUE(operationEntered);
+
+  if (operationEntered)
+  {
+    PyThreadState* first = enteredFuture.get();
+
+    // Admit a second stop operation while the first still
+    // owns its real CPython thread state.
+    bool checked = false;
+
+    EXPECT_TRUE(CTestPythonInvokerAccess::Run(
+        invoker,
+        [&](PyThreadState* second)
+        {
+          EXPECT_NE(first, second);
+
+          EXPECT_TRUE(CTestPythonInvokerAccess::IsStopThreadState(
+              invoker, first));
+
+          EXPECT_TRUE(CTestPythonInvokerAccess::IsStopThreadState(
+              invoker, second));
+
+          EXPECT_FALSE(CTestPythonInvokerAccess::IsStopThreadState(
+              invoker, sub));
+
+          checked = true;
+        }));
+
+    EXPECT_TRUE(checked);
+    EXPECT_EQ(
+        CTestPythonInvokerAccess::ActiveOperations(invoker), 1u);
+  }
 
   std::thread retirement([&]
   {

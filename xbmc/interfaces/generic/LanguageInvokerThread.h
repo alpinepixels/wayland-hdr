@@ -30,7 +30,8 @@ public:
   std::shared_ptr<ILanguageInvoker> GetInvoker() const { return m_invoker; }
   bool Reuseable(const std::string& script) const
   {
-    return !m_bStop && m_reusable && GetState() == InvokerStateScriptDone && m_script == script;
+    return !m_bStop && m_reusable && m_invoker &&
+           m_invoker->IsReusable() && m_script == script;
   };
   virtual void Release();
 

@@ -48,6 +48,7 @@
 
 #include "XBPython.h"
 
+#include <algorithm>
 #include <cassert>
 #include <set>
 #include <chrono>
@@ -511,7 +512,20 @@ bool CPythonInvoker::RunStopAction(
 
   // Interpreter destruction cannot begin while the mutex
   // protects acquisition of this temporary thread state.
-  PyThreadState* ts = PyThreadState_New(m_threadState->interp);
+  PyThreadState* ts = nullptr;
+
+  {
+    std::unique_lock identities(m_stopStateIdentityMutex);
+
+    // Reserve before allocating the Python state, so recording
+    // its identity cannot fail through vector growth afterwards.
+    m_stopStateIdentities.reserve(m_stopStateIdentities.size() + 1);
+
+    ts = PyThreadState_New(m_threadState->interp);
+    if (ts)
+      m_stopStateIdentities.push_back(ts);
+  }
+
   if (!ts)
   {
     CLog::LogF(LOGERROR, "({}, {}) PyThreadState_New failed", GetId(), m_sourceFile);
@@ -531,6 +545,19 @@ bool CPythonInvoker::RunStopAction(
   const auto retire = [this](PyThreadState* state)
   {
     PyThreadState_Clear(state);
+
+    // Retain identity throughout Python finalizer execution.
+    // Remove it immediately before deleting the thread state,
+    // while the current thread still holds the GIL.
+    {
+      std::unique_lock identities(m_stopStateIdentityMutex);
+      const auto it = std::find(m_stopStateIdentities.begin(),
+                                m_stopStateIdentities.end(), state);
+      assert(it != m_stopStateIdentities.end());
+      if (it != m_stopStateIdentities.end())
+        m_stopStateIdentities.erase(it);
+    }
+
     PyThreadState_DeleteCurrent();
 
     // DeleteCurrent releases the GIL. The lifetime operation
@@ -548,6 +575,14 @@ bool CPythonInvoker::RunStopAction(
   action(ts);
 
   return true;
+}
+
+bool CPythonInvoker::IsStopThreadState(PyThreadState* state)
+{
+  std::unique_lock identities(m_stopStateIdentityMutex);
+  return std::find(m_stopStateIdentities.begin(),
+                   m_stopStateIdentities.end(), state) !=
+         m_stopStateIdentities.end();
 }
 
 bool CPythonInvoker::NotifyStop(
@@ -622,7 +657,7 @@ void CPythonInvoker::JoinScriptThreads()
     for (PyThreadState* s = PyInterpreterState_ThreadHead(m_threadState->interp); s;
          s = PyThreadState_Next(s))
     {
-      if (s != m_threadState)
+      if (s != m_threadState && !IsStopThreadState(s))
         subThreads.insert(static_cast<unsigned long>(s->thread_id));
     }
     if (subThreads.empty())
@@ -759,7 +794,9 @@ bool CPythonInvoker::stop(bool abort)
 
         while (state)
         {
-          if (state != temporary)
+          // Stop machinery must never target another admitted
+          // stop operation with a script termination exception.
+          if (!IsStopThreadState(state))
           {
             Py_XDECREF(state->async_exc);
             state->async_exc = PyExc_SystemExit;

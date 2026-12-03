@@ -112,7 +112,7 @@ void CLanguageInvokerThread::Process()
     m_restart = false;
     m_invoker->Execute(m_script, m_args);
 
-    if (m_invoker->GetState() != InvokerStateScriptDone)
+    if (!m_invoker->IsReusable())
       m_reusable = false;
 
     m_condition.wait(lckdl, [this] { return m_bStop || m_restart || !m_reusable; });

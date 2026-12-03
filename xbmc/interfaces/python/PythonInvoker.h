@@ -95,6 +95,12 @@ private:
   std::size_t m_stopThreadStates{0};
   std::condition_variable_any m_stopThreadStatesChanged;
 
+  // Identity tracking is independent of the lifetime wait.
+  std::mutex m_stopStateIdentityMutex;
+  std::vector<PyThreadState*> m_stopStateIdentities;
+
+  bool IsStopThreadState(PyThreadState* state);
+
   // Final interpreter completion is persistent, including for
   // concurrent stop observers.
   CEvent m_stoppedEvent{true};
