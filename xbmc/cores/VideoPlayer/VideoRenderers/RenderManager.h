@@ -459,7 +459,9 @@ public:
   //! Observe the current single-step scheduler after exact native submission.
   //! A ready queue still requires an exact selection deadline; only an empty idle queue
   //! can wait on the producer alone. A completed preparation candidate may coexist
-  //! with selection only while it names an authentic queued successor.
+  //! with selection only while it names an authentic queued successor. Without the
+  //! progressive SDR restriction, an explicitly required head may be qualified only
+  //! when it is the supplied retained candidate itself; no later-head discovery.
   [[nodiscard]] OwnerSubmittedVideoStep ObserveOwnerSubmittedVideoStep(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared = std::nullopt,
@@ -503,9 +505,11 @@ public:
   // neither advances scheduler state nor creates output/presentation authority.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
   GetVideoPresentationPreparationSnapshot(
-      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      bool requireQueued = false) const;
   [[nodiscard]] bool ValidateVideoPresentationPreparationSnapshot(
-      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) const;
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      bool requireQueued = false) const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationOutputDisposition
   GetVideoPresentationOutputDisposition(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,

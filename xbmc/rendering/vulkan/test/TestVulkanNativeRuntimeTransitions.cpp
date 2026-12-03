@@ -412,6 +412,7 @@ struct CompositionProgressScenario
   bool qualifyAsyncCompositionPqChain{false};
   bool qualifyQueuedVideoGuiCancellation{false};
   bool qualifyProductionQueuedPreparationBridge{false};
+  bool qualifyRetainedQueuedCompositionObservation{false};
   bool qualifyPreparedReadTransferBusy{false};
   bool qualifyCurrentPqProgressDuringQueuedPreparation{false};
   bool qualifyPresentRenderLateTProgression{false};
@@ -829,6 +830,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       scenario.compositionProgress.qualifyQueuedVideoGuiCancellation;
   const auto qualifyProductionQueuedPreparationBridge =
       scenario.compositionProgress.qualifyProductionQueuedPreparationBridge;
+  const auto qualifyRetainedQueuedCompositionObservation =
+      scenario.compositionProgress.qualifyRetainedQueuedCompositionObservation;
   const auto qualifyPreparedReadTransferBusy =
       scenario.compositionProgress.qualifyPreparedReadTransferBusy;
   const auto qualifyCurrentPqProgressDuringQueuedPreparation =
@@ -25298,6 +25301,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       VulkanCompositionFrameStatus::PENDING)
                 << "the ordinary Wayland owner pass must submit B through the producer-owned "
                    "preparation bridge while A remains current";
+            if (qualifyRetainedQueuedCompositionObservation)
+            {
+              EXPECT_FALSE(coordinator->ObserveCompletedQueuedVideoGui(
+                  renderManager, mutablePqVideoCandidate->OutputTransformGeneration(),
+                  mutablePqVideoCandidate->RealizationGeneration()));
+              EXPECT_FALSE(coordinator->HasOnlyRetainedQueuedVideoGuiOwnership(
+                  futureBPreparationSnapshot->workTicket));
+            }
             const auto bCompositionTarget = composition->PreparationExecutor().OutputTargetIdentity();
             ASSERT_TRUE(bCompositionTarget);
             const auto bCompositionCompletion =
@@ -26712,6 +26723,36 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_TRUE(coordinator->HasPreparedVideoGuiOutput());
             const auto* const preparedBComposition = coordinator->PreparedVideoGuiOutput();
             ASSERT_NE(preparedBComposition, nullptr);
+            if (qualifyRetainedQueuedCompositionObservation)
+            {
+              const auto transform = mutablePqVideoCandidate->OutputTransformGeneration();
+              const auto realization = mutablePqVideoCandidate->RealizationGeneration();
+              const auto submissions = composition->PreparationExecutor().SubmissionCount();
+              ASSERT_EQ(coordinator->ObserveCompletedQueuedVideoGui(renderManager, transform,
+                                                                    realization),
+                        std::optional{futureBPreparationSnapshot->workTicket});
+              EXPECT_FALSE(coordinator->ObserveCompletedQueuedVideoGui(renderManager,
+                                                                        transform + 1,
+                                                                        realization));
+              EXPECT_FALSE(coordinator->ObserveCompletedQueuedVideoGui(renderManager, transform,
+                                                                        realization + 1));
+              auto stale = futureBPreparationSnapshot->workTicket;
+              ++stale.identity.value;
+              EXPECT_FALSE(coordinator->HasOnlyRetainedQueuedVideoGuiOwnership(stale));
+              EXPECT_TRUE(coordinator->HasQueuedVideoGuiTransaction());
+              EXPECT_EQ(composition->PreparationExecutor().SubmissionCount(), submissions);
+              EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source);
+              EXPECT_EQ(coordinator->PreparedVideoGuiOutput(), preparedBComposition);
+              // An additional acquired target is independently owned, if the pool
+              // has capacity. It may not be hidden by the completed certificate.
+              VulkanCompositionTargetLease extra;
+              if (composition->Targets().Acquire(extra) == VulkanCompositionTargetPoolStatus::ACQUIRED)
+              {
+                EXPECT_FALSE(coordinator->HasOnlyRetainedQueuedVideoGuiOwnership(
+                    futureBPreparationSnapshot->workTicket));
+                EXPECT_EQ(extra.ReleaseUnconsumed(), VulkanCompositionTargetPoolStatus::ACQUIRED);
+              }
+            }
             if (qualifyQueuedGuiWatermarkProvenance)
             {
               ASSERT_TRUE(queuedGuiIdentityUnderTest);
@@ -26992,6 +27033,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             EXPECT_TRUE(renderManager.ValidateVideoPresentationPreparationSnapshot(
                 *futureBPreparationSnapshot))
                 << "B selection adopts only the still-exact source/geometry snapshot";
+            if (qualifyRetainedQueuedCompositionObservation)
+            {
+              EXPECT_FALSE(renderManager.ValidateVideoPresentationPreparationSnapshot(
+                  *futureBPreparationSnapshot, true));
+              EXPECT_FALSE(mutablePqVideoCandidate->FrameCoordinator()->ObserveCompletedQueuedVideoGui(
+                  renderManager, mutablePqVideoCandidate->OutputTransformGeneration(),
+                  mutablePqVideoCandidate->RealizationGeneration()));
+              EXPECT_TRUE(mutablePqVideoCandidate->FrameCoordinator()->HasPreparedVideoGuiOutput())
+                  << "selected preparation is still owned until the existing adoption consumer";
+            }
             selectedBCurrentCompositionSubmissions =
                 mutablePqVideoCandidate->CompositionGraph()->Executor().SubmissionCount();
             EXPECT_EQ(mutablePqVideoCandidate->VideoGraph()->PreparedCandidateTicket(),
@@ -31622,6 +31673,19 @@ TEST_F(VulkanNativeRuntimeBuilderTest, QueuedFutureTUsesProductionOwnerBridgeBef
   });
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, CompletedQueuedCompositionObservationPreservesAdoption)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {.qualifyNativeVideoAdmission = true},
+      .frameOrdering = {.qualifyDistinctSourceOrdering = true,
+                        .qualifyAsyncRetainedNearDueOutput = true},
+      .compositionProgress = {.qualifyFutureTBeforeCurrentSelection = true,
+                              .qualifyProductionQueuedPreparationBridge = true,
+                              .qualifyRetainedQueuedCompositionObservation = true},
+  });
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, PreparedReadBusyPreservesExactLeaseForProductionOwnerRetry)
 {
   RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
@@ -33101,6 +33165,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "compositionProgress.qualifyQueuedVideoGuiCancellation");
   expectDisabled(defaults.compositionProgress.qualifyProductionQueuedPreparationBridge,
                  "compositionProgress.qualifyProductionQueuedPreparationBridge");
+  expectDisabled(defaults.compositionProgress.qualifyRetainedQueuedCompositionObservation,
+                 "compositionProgress.qualifyRetainedQueuedCompositionObservation");
   expectDisabled(defaults.compositionProgress.qualifyCurrentPqProgressDuringQueuedPreparation,
                  "compositionProgress.qualifyCurrentPqProgressDuringQueuedPreparation");
   expectDisabled(defaults.compositionProgress.qualifyPresentRenderLateTProgression,

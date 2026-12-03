@@ -2211,7 +2211,7 @@ bool CRenderManager::ValidateVideoPresentationWorkTicket(
 
 std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
 CRenderManager::GetVideoPresentationPreparationSnapshot(
-    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket, bool requireQueued) const
 {
   using namespace KODI::VIDEO;
   if (!ticket.IsValid())
@@ -2233,6 +2233,10 @@ CRenderManager::GetVideoPresentationPreparationSnapshot(
 
   std::unique_lock presentationLock(m_presentlock);
   if (!m_acceptingPresentations ||
+      (requireQueued && (m_forceNext || m_ownershipInvariantFailed ||
+                         m_admissionClosurePendingRevocation || m_bTriggerUpdateResolution ||
+                         m_processingReexecutionRequested.load() ||
+                         m_schedulerLifecycle != PresentationLifecycleState::RUNNING)) ||
       ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
       ticket.schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
       ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration() ||
@@ -2244,10 +2248,11 @@ CRenderManager::GetVideoPresentationPreparationSnapshot(
                       std::find(m_queued.begin(), m_queued.end(), ticket.handle) != m_queued.end();
   const bool selectedCurrent = slot.state == RenderSlotState::PRESENT_CURRENT &&
                                m_current == ticket.handle;
-  if ((!queued && !selectedCurrent) || !slot.presentation ||
+  if ((!queued && (requireQueued || !selectedCurrent)) || !slot.presentation ||
       slot.presentation->handle != ticket.handle || slot.presentation->identity != ticket.source ||
       !slot.presentation->workTicket || *slot.presentation->workTicket != ticket ||
       slot.presentation->workTicketRevoked ||
+      (requireQueued && slot.presentation->successorWorkTicket) ||
       slot.presentation->colorPolicy.rendererGeneration != ticket.rendererPolicyGeneration ||
       slot.presentation->colorPolicy.displayGeneration != ticket.displayPolicyGeneration ||
       slot.presentation->colorPolicy.settingsGeneration != ticket.settingsPolicyGeneration ||
@@ -2282,11 +2287,12 @@ CRenderManager::GetVideoPresentationPreparationSnapshot(
 }
 
 bool CRenderManager::ValidateVideoPresentationPreparationSnapshot(
-    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) const
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    bool requireQueued) const
 {
   if (!snapshot.IsValid())
     return false;
-  const auto current = GetVideoPresentationPreparationSnapshot(snapshot.workTicket);
+  const auto current = GetVideoPresentationPreparationSnapshot(snapshot.workTicket, requireQueued);
   // The exact ticket/slot generation makes source facts immutable for this
   // slot lifetime. Semantic identity is separately monotonic and revokes the
   // snapshot whenever the renderer's transform facts change.
@@ -8280,8 +8286,15 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
   // neither a future source number nor a graph-local ticket is sufficient.
   if (requiredSelectionHead || qualifiedSelectionHead)
   {
-    if (!prepared || !requireProgressiveSdr || m_presentstep != PRESENT_READY ||
-        m_queued.empty() || (requiredSelectionHead && m_queued.front() != *requiredSelectionHead))
+    // The active/later producer timing certificate remains progressive SDR-only.
+    // A separately qualified completed retained composition can instead name its
+    // exact queued head. It cannot request discovery of a different/later head.
+    const bool exactRetainedHead = !requireProgressiveSdr && prepared &&
+                                  requiredSelectionHead && !qualifiedSelectionHead &&
+                                  prepared->handle == *requiredSelectionHead;
+    if (!prepared || (!requireProgressiveSdr && !exactRetainedHead) ||
+        m_presentstep != PRESENT_READY || m_queued.empty() ||
+        (requiredSelectionHead && m_queued.front() != *requiredSelectionHead))
       return Step::UNQUALIFIED;
     const auto actualHead = m_queued.front();
     const auto* head = FindSlotPresentationLocked(actualHead, RenderSlotState::QUEUED);

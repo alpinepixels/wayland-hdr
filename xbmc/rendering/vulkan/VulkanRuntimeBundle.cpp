@@ -2758,14 +2758,15 @@ VulkanRuntimeFrameInput VulkanRuntimeBundle::MakeRuntimeFrameInput() const
   return input;
 }
 
-bool VulkanRuntimeBundle::HasCurrentOwnerVideoComposition() const noexcept
+bool VulkanRuntimeBundle::HasCurrentOwnerVideoComposition(
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& retainedQueued) const noexcept
 {
   if (!IsActive() || !m_videoFrameExpected || m_videoGraphDetachPending ||
       m_unsubmittedPresentationRevoked || !m_frameCoordinator)
     return false;
   auto input = MakeRuntimeFrameInput();
   input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
-  return m_frameCoordinator->HasCurrentVideoGuiComposition(input);
+  return m_frameCoordinator->HasCurrentVideoGuiComposition(input, retainedQueued);
 }
 
 bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(

@@ -563,7 +563,9 @@ public:
       bool selectedProgressiveSdrDependencyQualified = false,
       bool selectedContinuationOnly = false) noexcept;
   //! Read-only exact baseline for ordinary owner wait admission, not native issue authority.
-  [[nodiscard]] bool HasCurrentOwnerVideoComposition() const noexcept;
+  [[nodiscard]] bool HasCurrentOwnerVideoComposition(
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& retainedQueued =
+          std::nullopt) const noexcept;
   //! Exact observable state used to distinguish immediate drain progress from a wait dependency.
   [[nodiscard]] std::vector<uint64_t> ShutdownProgressSnapshot() const;
   [[nodiscard]] const VulkanRuntimeCapabilities& Capabilities() const noexcept

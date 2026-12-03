@@ -4192,11 +4192,44 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
   const auto* const coordinator = runtime->FrameCoordinator();
   auto* const gui = runtime->GuiGraph();
   const auto* const lifecycle = runtime->WaylandTarget()->Target().Lifecycle();
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedComposition;
+  const char* queuedCompositionBlocker = "queued_composition";
+  if (coordinator && runtime->PqOutputContract() && GetGfxContext().IsFullScreenVideo() &&
+      coordinator->HasQueuedVideoGuiTransaction())
+  {
+    const auto retained = coordinator->ObserveCompletedQueuedVideoGui(
+        *m_renderManager, runtime->OutputTransformGeneration(), runtime->RealizationGeneration());
+    if (retained)
+    {
+      if (!coordinator->HasOnlyRetainedQueuedVideoGuiOwnership(*retained))
+        queuedCompositionBlocker = "queued_composition_other_ownership";
+      else if (retained->runtimeOwnerIdentity != runtime->OwnerInstanceIdentity().value ||
+               retained->runtimeGeneration != runtime->Generation() ||
+               retained->presentationTargetGeneration != runtime->OutputPresentationTargetGeneration() ||
+               retained->presentationTargetIdentity != runtime->OutputPresentationTargetIdentity() ||
+               !runtime->VideoGraph() || retained->executionContextGeneration !=
+                   runtime->VideoGraph()->ExecutionContext().contextGeneration)
+        queuedCompositionBlocker = "queued_composition_runtime_mismatch";
+      else
+      {
+        const auto producer = runtime->VideoGraph()->ObserveProducerState();
+        if (producer.status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED &&
+            producer.facts && producer.facts->preparedCandidateTicket == retained &&
+            producer.facts->HasOnlySelectionInputs(true))
+          retainedComposition = retained;
+        else
+          queuedCompositionBlocker = "queued_composition_producer_busy";
+      }
+    }
+    else if (coordinator->HasPreparedVideoGuiOutput())
+      queuedCompositionBlocker = "queued_composition_authority_unqualified";
+  }
   if (blocked(!coordinator, "no_coordinator") ||
       blocked(!gui, "no_gui") ||
       blocked(!lifecycle, "no_target_lifecycle") ||
       blocked(coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE, "coordinator_incomplete") ||
-      blocked(coordinator->HasQueuedVideoGuiTransaction(), "queued_composition") ||
+      blocked(coordinator->HasQueuedVideoGuiTransaction() && !retainedComposition,
+              queuedCompositionBlocker) ||
       blocked(coordinator->HasPendingSdrOutputFlight(), "sdr_output_flight") ||
       blocked(coordinator->HasPendingVideoGraphAttachment(), "video_graph_attachment") ||
       blocked(!runtime->CompositionGraph(), "no_composition_graph") ||
@@ -4278,7 +4311,7 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
            blocked(runtime->PresentationGraph()->Coordinator().IsPending(), "sdr_presentation_pending"))
     return compatibility(OwnerCompatibilityWork::OUTPUT_TRANSACTION);
   const auto ownership = runtime->ObserveOutstandingOwnership();
-  if (blocked(ownership.composition, "composition_owned") ||
+  if (blocked(ownership.composition && !retainedComposition, "composition_owned") ||
       blocked(ownership.output, "output_owned") ||
       blocked((ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()), "presentation_owned"))
     return compatibility(OwnerCompatibilityWork::FRAME_GRAPH);
@@ -4307,16 +4340,23 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
     return compatibility(OwnerCompatibilityWork::VIDEO_PRODUCER);
 
   const auto ticket = runtime->PresentedVideoWorkTicket();
-  const bool currentComposition = ticket && runtime->HasCurrentOwnerVideoComposition();
+  const bool currentComposition = ticket &&
+                                  runtime->HasCurrentOwnerVideoComposition(retainedComposition);
   using SubmittedStep = CRenderManager::OwnerSubmittedVideoStep;
   const auto& prepared = producer.facts->preparedCandidateTicket;
-  const auto submittedStep = currentComposition
-      ? m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, pq ? std::nullopt : prepared)
-      : SubmittedStep::UNQUALIFIED;
-  // A completed SDR producer candidate for a live queued successor is retained
-  // input to selection, not work for the compatibility collector. Actual read,
-  // submission and preparation ownership below still require their own service.
-  if (blocked(prepared && (pq || submittedStep != SubmittedStep::SELECTION_READY),
+  if (blocked(retainedComposition && prepared != retainedComposition,
+              "queued_composition_producer_mismatch"))
+    return compatibility(OwnerCompatibilityWork::VIDEO_PRODUCER);
+  const auto submittedStep = !currentComposition ? SubmittedStep::UNQUALIFIED
+      : retainedComposition ? m_renderManager->ObserveOwnerSubmittedVideoStep(
+                                  *ticket, retainedComposition, false, retainedComposition->handle)
+                            : m_renderManager->ObserveOwnerSubmittedVideoStep(
+                                  *ticket, pq ? std::nullopt : prepared);
+  // An exact completed queued candidate is retained input to selection, not
+  // compatibility work. PQ additionally requires the completed composition
+  // certificate above. Preserve all real producer/read/resource obligations.
+  if (blocked(prepared && ((pq && !retainedComposition) ||
+                           submittedStep != SubmittedStep::SELECTION_READY),
               "producer_candidate_ticket") ||
       blocked(producer.facts->preparedRead, "producer_prepared_read") ||
       blocked(producer.facts->producerTransactionActive, "producer_active") ||
@@ -4385,8 +4425,14 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
   if (pq && !independentSelection)
     return selectionUnavailable("pq_selection_not_independent");
   if (deadlines.videoSelection)
+  {
+    if (retainedComposition &&
+        (!m_ownerVideoSelectionDeadline ||
+         m_ownerVideoSelectionDeadline->observation.witness.next != retainedComposition->handle))
+      return selectionUnavailable("retained_composition_frontier_changed");
     return *deadlines.videoSelection > now ? OwnerVideoWaitObservation{deadlines, false}
                                           : selectionUnavailable("selection_deadline_due");
+  }
   const auto source = runtime->PresentedVideoSourceIdentity();
   const auto timing = source ? m_renderManager->ObserveEarlyVideoSelectionWindow(*source)
                              : std::nullopt;
@@ -4396,16 +4442,21 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
     // and reconciled the completed callback. The regular media boundary would
     // now evaluate the ready scheduler frontier; observing a witness alone
     // cannot create one. Allow that same evaluation once, for the exact
-    // submitted progressive SDR frame only. A real selection (or any refusal)
-    // retains ordinary owner dispatch; do not grant a wait without a witness.
-    if (freshSelectionEvaluated && !pq && independentSelection && source && ticket &&
-        GetGfxContext().IsFullScreenVideo() &&
-        runtime->OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-        ticket->source == *source &&
-        m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, prepared, true) ==
-            SubmittedStep::SELECTION_READY)
+    // submitted progressive SDR frame or exact completed retained PQ head. A
+    // real selection (or refusal) retains ordinary dispatch; no wait without a witness.
+    if (freshSelectionEvaluated && independentSelection && source && ticket &&
+        GetGfxContext().IsFullScreenVideo() && ticket->source == *source &&
+        (retainedComposition
+             ? m_renderManager->ObserveOwnerSubmittedVideoStep(
+                   *ticket, retainedComposition, false, retainedComposition->handle) ==
+                   SubmittedStep::SELECTION_READY
+             : !pq && runtime->OutputTransform().surfaceEncoding ==
+                           KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+                   m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, prepared, true) ==
+                       SubmittedStep::SELECTION_READY))
     {
-      const bool evaluated = m_renderManager->ProgressOwnerReadyVideoSelection(&*ticket);
+      const bool evaluated = m_renderManager->ProgressOwnerReadyVideoSelection(
+          &*ticket, retainedComposition ? std::optional{retainedComposition->handle} : std::nullopt);
       const auto currentAfter = m_renderManager->GetVideoPresentationInfo();
       // A WAIT decision can retire PRESENT_PAST. Its witness cannot qualify
       // until the actual renderer retirement consumer has drained ownership.
@@ -4418,6 +4469,8 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
     }
     return selectionUnavailable("selection_witness_missing");
   }
+  if (retainedComposition && timing->next != retainedComposition->handle)
+    return selectionUnavailable("retained_composition_frontier_changed");
   auto qualification = KODI::UTILS::FlightVideoSelectionWaitQualification::NOT_ELIGIBLE_PASS;
   auto failure = KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::NONE;
   if (!CommitOwnerEarlyVideoSelection(*runtime, *timing, qualification, failure))

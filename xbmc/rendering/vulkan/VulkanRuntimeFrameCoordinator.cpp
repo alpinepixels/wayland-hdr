@@ -221,6 +221,97 @@ bool VulkanRuntimeFrameCoordinator::HasPreparedVideoGuiOutput() const noexcept
 }
 
 std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+VulkanRuntimeFrameCoordinator::ObserveCompletedQueuedVideoGui(
+    const CRenderManager& renderManager,
+    uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) const noexcept
+{
+  if (!m_pqOutput || !m_gui || !m_video || !m_composition || m_pendingVideo ||
+      !m_preparedVideoGui || !HasPreparedVideoGuiOutput() || m_preparationDescriptor ||
+      !outputTransformGeneration || !realizationGeneration)
+    return std::nullopt;
+
+  const auto& prepared = *m_preparedVideoGui;
+  const auto& completed = *prepared.completed;
+  const auto& ticket = prepared.snapshot.workTicket;
+  const auto& executor = m_composition->PreparationExecutor();
+  if (executor.State() != VulkanCompositionFrameStatus::SUCCESS ||
+      executor.HasPendingCompletionToken() || executor.HasOutputLease() ||
+      executor.HasCompletedResult() || executor.HasGuiLease() || executor.HasVideoReadLease() ||
+      completed.workTicket != std::optional{ticket} ||
+      completed.videoSourceIdentity != std::optional{ticket.source} ||
+      completed.fieldOutputOperation != prepared.snapshot.fieldOutputOperation ||
+      completed.executionContext != m_composition->ExecutionContext() ||
+      completed.lease.Identity() != completed.view.identity ||
+      prepared.input.outputTransformGeneration != outputTransformGeneration ||
+      prepared.input.realizationGeneration != realizationGeneration ||
+      m_gui->Targets().PoolGeneration() != prepared.guiContent.target.poolGeneration ||
+      m_gui->Targets().ExecutionContext() != prepared.guiContent.target.executionContext ||
+      completed.guiContentIdentity != std::optional{prepared.guiContent})
+    return std::nullopt;
+
+  // Pool ownership must agree with the completed result; do not poll or infer
+  // completion from the absence of an executor token.
+  const auto slot = m_composition->Targets().ObserveSlot(completed.view.identity.slot);
+  if (!slot || slot->identity != completed.view.identity || !slot->targetValid ||
+      slot->state != VulkanCompositionTargetSlotState::COMPLETE || !slot->producerComplete ||
+      slot->producerCompletion != completed.producerCompletion || slot->dependentReadReserved ||
+      slot->dependentReadSubmitted)
+    return std::nullopt;
+
+  // Geometry and the queued role are revalidated under the existing scheduler
+  // locks. A selected, revoked or superseded ticket requires the normal consumer.
+  if (renderManager.GetVideoPresentationWorkTicketState(ticket) !=
+          KODI::VIDEO::VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(prepared.snapshot, true))
+    return std::nullopt;
+  return ticket;
+}
+
+bool VulkanRuntimeFrameCoordinator::HasOnlyRetainedQueuedVideoGuiOwnership(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  const auto* prepared = PreparedVideoGuiOutput();
+  if (!m_composition || !prepared || prepared->workTicket != std::optional{ticket} ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || m_compositionTarget ||
+      m_pendingCompositionTarget || m_compositionDescriptor || m_preparationDescriptor ||
+      m_composition->Publication().Current())
+    return false;
+  const auto& executor = m_composition->Executor();
+  const auto& preparation = m_composition->PreparationExecutor();
+  if ((executor.State() != VulkanCompositionFrameStatus::SUCCESS &&
+       executor.State() != VulkanCompositionFrameStatus::COMPLETE) ||
+      executor.HasPendingCompletionToken() || executor.HasOutputLease() ||
+      executor.HasCompletedResult() || executor.HasGuiLease() || executor.HasVideoReadLease() ||
+      preparation.State() != VulkanCompositionFrameStatus::SUCCESS ||
+      preparation.HasPendingCompletionToken() || preparation.HasOutputLease() ||
+      preparation.HasCompletedResult() || preparation.HasGuiLease() ||
+      preparation.HasVideoReadLease())
+    return false;
+
+  const auto& targets = m_composition->Targets();
+  const auto& retained = prepared->view.identity;
+  if (retained.slot >= targets.SlotCount())
+    return false;
+  for (std::size_t index = 0; index < targets.SlotCount(); ++index)
+  {
+    const auto slot = targets.ObserveSlot(index);
+    if (!slot || !slot->targetValid || slot->dependentReadReserved ||
+        slot->dependentReadSubmitted)
+      return false;
+    if (index == retained.slot)
+    {
+      if (slot->identity != retained || slot->state != VulkanCompositionTargetSlotState::COMPLETE ||
+          !slot->producerComplete || slot->producerCompletion != prepared->producerCompletion)
+        return false;
+    }
+    else if (slot->state != VulkanCompositionTargetSlotState::FREE)
+      return false;
+  }
+  return true;
+}
+
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
 VulkanRuntimeFrameCoordinator::QueuedVideoGuiWorkTicket() const noexcept
 {
   return m_preparedVideoGui
@@ -757,10 +848,15 @@ bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
 }
 
 bool VulkanRuntimeFrameCoordinator::HasCurrentVideoGuiComposition(
-    const VulkanRuntimeFrameInput& input) const noexcept
+    const VulkanRuntimeFrameInput& input,
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& retainedQueued) const noexcept
 {
+  // Default callers still require exclusive current composition. The owner wait
+  // caller may supply only its separately qualified completed retained ticket.
   if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui ||
-      m_pendingVideo || m_preparedVideoGui || !m_lastVideoGuiTransaction ||
+      m_pendingVideo || QueuedVideoGuiWorkTicket() != retainedQueued ||
+      (retainedQueued && !HasOnlyRetainedQueuedVideoGuiOwnership(*retainedQueued)) ||
+      !m_lastVideoGuiTransaction ||
       m_lastAcceptedCompositionMode != VulkanCompositionMode::VIDEO_GUI ||
       input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoExpected ||
       !input.videoFrame || !input.videoFrame->IsValid() || !input.videoFrame->workTicket ||
@@ -770,7 +866,7 @@ bool VulkanRuntimeFrameCoordinator::HasCurrentVideoGuiComposition(
   const auto& frame = *input.videoFrame;
   const auto& previous = *m_lastVideoGuiTransaction;
   const auto gui = m_gui->Targets().CurrentContentIdentity();
-  return gui && gui->target.poolGeneration == previous.guiTarget.poolGeneration &&
+  return (!retainedQueued || retainedQueued->source != frame.source) && gui && gui->target.poolGeneration == previous.guiTarget.poolGeneration &&
          gui->target.slot == previous.guiTarget.slot &&
          gui->target.executionContext == previous.guiTarget.executionContext &&
          gui->target.targetGeneration == previous.guiTarget.targetGeneration &&

@@ -20090,6 +20090,11 @@ TEST(TestRenderManagerSchedulerBoundary, OwnerProducerWaitRequiresExactSubmitted
             Step::UNQUALIFIED);
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared, true, queued.handle),
             Step::SELECTION_READY);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared, false, queued.handle),
+            Step::SELECTION_READY)
+      << "RETAINED_COMPLETED_HEAD_MUST_QUALIFY_WITHOUT_SDR_RESTRICTION";
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared, false, tail.handle),
+            Step::UNQUALIFIED);
   clock.SetTimelineGeneration(2);
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, true, queued.handle),
             Step::UNQUALIFIED);

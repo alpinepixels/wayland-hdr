@@ -380,7 +380,9 @@ public:
   //! been composed. Unlike a failed refresh-admission predicate, this proves an
   //! exact completed baseline; it does not prove native presentation.
   [[nodiscard]] bool HasCurrentVideoGuiComposition(
-      const VulkanRuntimeFrameInput& input) const noexcept;
+      const VulkanRuntimeFrameInput& input,
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& retainedQueued =
+          std::nullopt) const noexcept;
   //! A GUI-content change is not a new decoded video input. This separate, read-only
   //! gate recognizes a refresh of the *same* exact current video target/ticket when the
   //! coordinator is idle and new immutable GUI content is available. The runtime owner
@@ -536,6 +538,16 @@ public:
       const KODI::VIDEO::PresentationTargetIdentity& target) noexcept;
 
   [[nodiscard]] bool HasPreparedVideoGuiOutput() const noexcept;
+  //! Owner-local scheduling observation: the exact retained composition is physically
+  //! complete, still queued and authoritative. It conveys no adoption or release right.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  ObserveCompletedQueuedVideoGui(const CRenderManager& renderManager,
+                                uint64_t outputTransformGeneration,
+                                uint64_t realizationGeneration) const noexcept;
+  //! Given the qualified retained ticket, prove that composition ownership consists
+  //! solely of that completed lease. All other lifecycle ownership queries are unchanged.
+  [[nodiscard]] bool HasOnlyRetainedQueuedVideoGuiOwnership(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   [[nodiscard]] const VulkanCompletedCompositionTarget* PreparedVideoGuiOutput() const noexcept
   {
     return HasPreparedVideoGuiOutput() ? &*m_preparedVideoGui->completed : nullptr;
