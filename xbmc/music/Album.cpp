@@ -478,9 +478,8 @@ bool CAlbum::Load(const TiXmlElement *album, bool append, bool prioritise)
   // Support old style <year></year> for backwards compatibility
   if (strReleaseDate.empty())
   {
-    int year;
-    XMLUtils::GetInt(album, "year", year);
-    if (year > 0)
+    int year{0};
+    if (XMLUtils::GetInt(album, "year", year) && year > 0)
       strReleaseDate = StringUtils::Format("{:04}", year);
   }
   XMLUtils::GetString(album, "originalreleasedate", strOrigReleaseDate);

@@ -92,3 +92,52 @@ TEST(TestMusicInfoTag, AlbumNfoVersionZero)
   EXPECT_EQ(123, album.iVotes);
   CheckNfoVersion(album, "album");
 }
+
+
+TEST(TestMusicInfoTag, AlbumLegacyReleaseYear)
+{
+  struct TestCase
+  {
+    const char* metadata;
+    const char* expected;
+  };
+
+  const TestCase cases[] = {
+      {"", ""},
+      {"<releasedate></releasedate>", ""},
+      {"<year></year>", ""},
+      {"<year>0</year>", ""},
+      {"<year>-1</year>", ""},
+      {"<year>2001</year>", "2001"},
+      {"<releasedate></releasedate><year>2001</year>", "2001"},
+      {"<releasedate>2024-03-15</releasedate><year>2001</year>",
+       "2024-03-15"},
+  };
+
+  for (const auto& entry : cases)
+  {
+    SCOPED_TRACE(entry.metadata);
+
+    CXBMCTinyXML input;
+    const std::string document =
+        std::string("<album><title>Test album</title>") +
+        entry.metadata + "</album>";
+
+    input.Parse(document);
+
+    ASSERT_NE(nullptr, input.RootElement());
+
+    CAlbum album;
+    ASSERT_TRUE(album.Load(input.RootElement()));
+
+    EXPECT_EQ(entry.expected, album.strReleaseDate);
+
+    CXBMCTinyXML saved;
+    ASSERT_TRUE(album.Save(&saved, "album", "/music/"));
+
+    CAlbum reloaded;
+    ASSERT_TRUE(reloaded.Load(saved.RootElement()));
+
+    EXPECT_EQ(entry.expected, reloaded.strReleaseDate);
+  }
+}
