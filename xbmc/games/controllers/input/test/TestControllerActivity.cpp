@@ -8,6 +8,17 @@
 
 #include "games/controllers/input/ControllerActivity.h"
 
+#include "ServiceBroker.h"
+#include "games/agents/input/AgentController.h"
+#include "games/controllers/ControllerManager.h"
+#include "input/InputManager.h"
+#include "interfaces/AnnouncementManager.h"
+#include "peripherals/Peripherals.h"
+#include "peripherals/bus/PeripheralBus.h"
+#include "peripherals/devices/Peripheral.h"
+
+#include <memory>
+
 #include <chrono>
 #include <thread>
 
@@ -111,4 +122,143 @@ TEST(TestControllerActivity, MultiplePointers)
   // Finally exceed the timeout so all pointer activity expires.
   std::this_thread::sleep_for(150ms);
   EXPECT_FLOAT_EQ(activity.GetActivation(), 0.0f);
+}
+
+
+namespace
+{
+class ScopedPeripheralAnnouncements
+{
+public:
+  ScopedPeripheralAnnouncements()
+    : m_previous(CServiceBroker::GetAnnouncementManager())
+  {
+    if (!m_previous)
+      CServiceBroker::RegisterAnnouncementManager(
+          std::make_shared<ANNOUNCEMENT::CAnnouncementManager>());
+  }
+
+  ~ScopedPeripheralAnnouncements()
+  {
+    if (!m_previous)
+      CServiceBroker::UnregisterAnnouncementManager();
+  }
+
+private:
+  std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> m_previous;
+};
+
+class RetirementProbeBus final : public PERIPHERALS::CPeripheralBus
+{
+public:
+  explicit RetirementProbeBus(PERIPHERALS::CPeripherals& manager)
+    : CPeripheralBus("RetirementProbeBus", manager,
+                     PERIPHERALS::PERIPHERAL_BUS_APPLICATION)
+  {
+    m_bNeedsPolling = false;
+  }
+
+  void Attach(const PERIPHERALS::PeripheralPtr& peripheral)
+  {
+    m_peripherals.push_back(peripheral);
+  }
+
+protected:
+  bool PerformDeviceScan(PERIPHERALS::PeripheralScanResults&) override
+  {
+    return true;
+  }
+};
+
+class RetirementProbePeripheral final : public PERIPHERALS::CPeripheral
+{
+public:
+  RetirementProbePeripheral(
+      PERIPHERALS::CPeripherals& manager,
+      const PERIPHERALS::PeripheralScanResult& result,
+      PERIPHERALS::CPeripheralBus* bus,
+      int& destroyed,
+      int& removed)
+    : CPeripheral(manager, result, bus),
+      m_destroyed(destroyed),
+      m_removed(removed)
+  {
+    m_strSettingsFile =
+        "special://temp/peripheral-retirement-test.xml";
+  }
+
+  ~RetirementProbePeripheral() override
+  {
+    ++m_destroyed;
+  }
+
+  void AttachController()
+  {
+    m_controllerInput =
+        std::make_unique<CAgentController>(shared_from_this());
+
+    m_controllerInput->Initialize();
+  }
+
+  void OnDeviceRemoved() override
+  {
+    ++m_removed;
+    CPeripheral::OnDeviceRemoved();
+  }
+
+private:
+  int& m_destroyed;
+  int& m_removed;
+};
+} // namespace
+
+TEST(TestControllerActivity, BusRetirementBreaksControllerOwnershipCycle)
+{
+  ScopedPeripheralAnnouncements announcements;
+  CInputManager inputManager;
+  CControllerManager controllers(CServiceBroker::GetAddonMgr());
+  PERIPHERALS::CPeripherals manager(inputManager, controllers);
+
+  RetirementProbeBus bus(manager);
+
+  int destroyed = 0;
+  int physicallyRemoved = 0;
+
+  PERIPHERALS::PeripheralScanResult result(
+      PERIPHERALS::PERIPHERAL_BUS_APPLICATION);
+
+  result.m_strLocation = "retirement-probe";
+  result.m_strDeviceName = "Retirement probe";
+
+  auto device = std::make_shared<RetirementProbePeripheral>(
+      manager, result, &bus, destroyed, physicallyRemoved);
+
+  device->AttachController();
+
+  std::weak_ptr<RetirementProbePeripheral> witness = device;
+
+  bus.Attach(device);
+  device.reset();
+
+  EXPECT_FALSE(witness.expired());
+  EXPECT_EQ(bus.GetNumberOfPeripherals(), 1u);
+  EXPECT_EQ(destroyed, 0);
+
+  bus.Clear();
+
+  EXPECT_EQ(bus.GetNumberOfPeripherals(), 0u);
+  EXPECT_TRUE(witness.expired());
+  EXPECT_EQ(destroyed, 1);
+
+  // Terminal retirement must not falsely report physical
+  // removal (which has device-specific side effects).
+  EXPECT_EQ(physicallyRemoved, 0);
+
+  // Clean up the deliberately constructed cycle if this
+  // regression is run against an uncorrected implementation.
+  if (auto retained = witness.lock())
+    retained->OnDeviceRemoved();
+
+  bus.Clear();
+  EXPECT_EQ(destroyed, 1);
 }

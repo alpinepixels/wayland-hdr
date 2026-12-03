@@ -90,11 +90,7 @@ CPeripheral::CPeripheral(CPeripherals& manager,
 
 CPeripheral::~CPeripheral(void)
 {
-  if (m_controllerInput)
-  {
-    m_controllerInput->Deinitialize();
-    m_controllerInput.reset();
-  }
+  RetireControllerInput();
 
   PersistSettings(true);
 
@@ -105,11 +101,17 @@ CPeripheral::~CPeripheral(void)
 
 void CPeripheral::OnDeviceRemoved(void)
 {
-  if (m_controllerInput)
-  {
-    m_controllerInput->Deinitialize();
-    m_controllerInput.reset();
-  }
+  RetireControllerInput();
+}
+
+void CPeripheral::RetireControllerInput()
+{
+  // The controller destructor unregisters its input
+  // handlers and releases its reference to this device.
+  m_controllerInput.reset();
+
+  for (const auto& subDevice : m_subDevices)
+    subDevice->RetireControllerInput();
 }
 
 bool CPeripheral::operator==(const CPeripheral& right) const

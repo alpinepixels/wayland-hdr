@@ -22,8 +22,14 @@ namespace XBMCAddon
   void LanguageHook::SetLanguageHook(LanguageHook* languageHook)
   {
     XBMC_TRACE;
-    languageHook->Acquire();
+    if (languageHook)
+      languageHook->Acquire();
+
+    LanguageHook* previous = addonLanguageHookTls;
     addonLanguageHookTls = languageHook;
+
+    if (previous)
+      previous->Release();
   }
 
   LanguageHook* LanguageHook::GetLanguageHook()

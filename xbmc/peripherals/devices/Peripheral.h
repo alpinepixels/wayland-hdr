@@ -167,6 +167,12 @@ public:
   virtual void OnDeviceRemoved(void);
 
   /*!
+   * Break controller ownership cycles before releasing
+   * the peripheral, without reporting physical removal.
+   */
+  void RetireControllerInput();
+
+  /*!
    * @brief Get all subdevices if this device is multifunctional.
    * @param subDevices The subdevices.
    */

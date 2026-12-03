@@ -69,9 +69,17 @@ void CPeripheralBus::Clear(void)
     StopThread(true);
   }
 
-  std::unique_lock lock(m_critSection);
+  PeripheralVector retiringPeripherals;
 
-  m_peripherals.clear();
+  {
+    std::unique_lock lock(m_critSection);
+    retiringPeripherals.swap(m_peripherals);
+  }
+
+  // Break controller ownership cycles outside the bus
+  // lock while the devices are still independently owned.
+  for (const auto& peripheral : retiringPeripherals)
+    peripheral->RetireControllerInput();
 }
 
 void CPeripheralBus::UnregisterRemovedDevices(const PeripheralScanResults& results)

@@ -332,6 +332,95 @@ private:
   int& m_executed;
 };
 
+class ScopedHookProbe final : public PythonLanguageHook
+{
+public:
+  ScopedHookProbe(PyInterpreterState* identity, int& retired)
+    : PythonLanguageHook(identity), m_retired(retired)
+  {
+  }
+
+  ~ScopedHookProbe() override
+  {
+    ++m_retired;
+  }
+
+private:
+  int& m_retired;
+};
+
+TEST(TestAsyncCallbackRetirement, NestedLanguageHookScopesRestoreAndRetire)
+{
+  using XBMCAddon::LanguageHook;
+
+  ASSERT_EQ(LanguageHook::GetLanguageHook(), nullptr);
+
+  int firstIdentity = 0;
+  int secondIdentity = 0;
+  int firstRetired = 0;
+  int secondRetired = 0;
+
+  AddonClass::Ref<ScopedHookProbe> first(
+      new ScopedHookProbe(
+          reinterpret_cast<PyInterpreterState*>(&firstIdentity),
+          firstRetired));
+
+  AddonClass::Ref<ScopedHookProbe> second(
+      new ScopedHookProbe(
+          reinterpret_cast<PyInterpreterState*>(&secondIdentity),
+          secondRetired));
+
+  // Replacement must release the previous slot reference,
+  // even if the incoming pointer equals the old pointer.
+  LanguageHook::SetLanguageHook(first.get());
+  LanguageHook::SetLanguageHook(first.get());
+  LanguageHook::SetLanguageHook(second.get());
+  LanguageHook::ClearLanguageHook();
+
+  EXPECT_EQ(LanguageHook::GetLanguageHook(), nullptr);
+
+  {
+    SetLanguageHookGuard outer(first.get());
+    EXPECT_EQ(LanguageHook::GetLanguageHook(), first.get());
+
+    {
+      SetLanguageHookGuard same(first.get());
+      EXPECT_EQ(LanguageHook::GetLanguageHook(), first.get());
+    }
+
+    EXPECT_EQ(LanguageHook::GetLanguageHook(), first.get());
+
+    {
+      SetLanguageHookGuard inner(second.get());
+      EXPECT_EQ(LanguageHook::GetLanguageHook(), second.get());
+
+      // Native AddonClass construction deliberately
+      // consumes the active hook from the TLS slot.
+      AddonClass::Ref<AddonClass> object(new AddonClass);
+
+      EXPECT_EQ(object->GetLanguageHook(), second.get());
+      EXPECT_EQ(LanguageHook::GetLanguageHook(), nullptr);
+    }
+
+    EXPECT_EQ(LanguageHook::GetLanguageHook(), first.get());
+
+    {
+      SetLanguageHookGuard empty(nullptr);
+      EXPECT_EQ(LanguageHook::GetLanguageHook(), nullptr);
+    }
+
+    EXPECT_EQ(LanguageHook::GetLanguageHook(), first.get());
+  }
+
+  EXPECT_EQ(LanguageHook::GetLanguageHook(), nullptr);
+
+  first.reset();
+  second.reset();
+
+  EXPECT_EQ(firstRetired, 1);
+  EXPECT_EQ(secondRetired, 1);
+}
+
 TEST(TestAsyncCallbackRetirement, RegisteredTargetPinSurvivesRemoval)
 {
   int identity = 0;

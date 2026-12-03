@@ -143,8 +143,22 @@ namespace XBMCAddon
   class SetLanguageHookGuard
   {
   public:
-    inline explicit SetLanguageHookGuard(LanguageHook* languageHook) { LanguageHook::SetLanguageHook(languageHook); }
-    inline ~SetLanguageHookGuard() { LanguageHook::ClearLanguageHook(); }
+    explicit SetLanguageHookGuard(LanguageHook* languageHook)
+      : m_previous(LanguageHook::GetLanguageHook())
+    {
+      LanguageHook::SetLanguageHook(languageHook);
+    }
+
+    ~SetLanguageHookGuard()
+    {
+      LanguageHook::SetLanguageHook(m_previous.get());
+    }
+
+    SetLanguageHookGuard(const SetLanguageHookGuard&) = delete;
+    SetLanguageHookGuard& operator=(const SetLanguageHookGuard&) = delete;
+
+  private:
+    AddonClass::Ref<LanguageHook> m_previous;
   };
 
 }
