@@ -4632,6 +4632,10 @@ bool CApplication::Stop(int exitCode)
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   appPlayer->ClosePlaybackAdmission();
 
+  // Retire any playback-start wait before stopping its
+  // producer. Shutdown cancellation is not AV readiness.
+  m_playerEvent.Set();
+
   CLog::Log(LOGINFO, "Stopping the application...");
   m_deferredStartupVideoPlayback = false;
 

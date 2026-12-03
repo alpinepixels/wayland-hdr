@@ -529,6 +529,11 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
     case GUI_MSG_PLAYBACK_STARTED:
     {
+      // Playback may have been admitted before shutdown,
+      // with its GUI notification delivered afterwards.
+      if (!m_app.IsPlaybackAdmissionOpen())
+        return true;
+
 #ifdef TARGET_DARWIN_EMBEDDED
       // @TODO move this away to platform code
       CDarwinUtils::SetScheduling(m_app.GetComponent<CApplicationPlayer>()->IsPlayingVideo());
@@ -578,6 +583,11 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
       CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPlay",
                                                          m_app.CurrentFileItemPtr(), param);
+
+      // Do not establish a new wait after terminal playback
+      // admission has closed during notification handling.
+      if (!m_app.IsPlaybackAdmissionOpen())
+        return true;
 
       // we don't want a busy dialog when switching channels
       const auto appPlayer = m_app.GetComponent<CApplicationPlayer>();

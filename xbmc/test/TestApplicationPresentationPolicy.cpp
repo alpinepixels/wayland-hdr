@@ -7,6 +7,9 @@
 #include "FileItemList.h"
 #include "application/Application.h"
 #include "application/ApplicationPlayer.h"
+#include "application/ApplicationMessageHandling.h"
+#include "GUIUserMessages.h"
+#include "guilib/GUIMessage.h"
 #include "application/ApplicationPresentationPolicy.h"
 #include "messaging/ApplicationMessenger.h"
 #include "application/ApplicationRenderWaitPolicy.h"
@@ -501,6 +504,22 @@ TEST(TestApplicationPresentationPolicy, ShutdownClosesPlaybackWithoutStoppingOwn
   EXPECT_FALSE(application.PlayMedia(
       item, "", KODI::PLAYLIST::Id::TYPE_NONE));
   EXPECT_FALSE(player->QueueNextFile(item));
+
+  // A playback-start notification may already have been
+  // queued before admission closed. Consume it without
+  // publishing a new item, accessing retired services or
+  // establishing a new playback-start wait.
+  CApplicationMessageHandling handler(application);
+
+  auto staleItem =
+      std::make_shared<CFileItem>("/video/stale-start.mkv", false);
+
+  CGUIMessage staleStart(GUI_MSG_PLAYBACK_STARTED, 0, 0,
+                         0, 0, staleItem);
+
+  EXPECT_TRUE(handler.OnMessage(staleStart));
+  EXPECT_FALSE(application.IsPlaybackAdmissionOpen());
+  EXPECT_FALSE(application.IsStopping());
 
   player->ClosePlaybackAdmission();
 
