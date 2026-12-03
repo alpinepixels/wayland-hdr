@@ -396,6 +396,23 @@ public:
   [[nodiscard]] KODI::VIDEO::VideoSettingsPlaybackState
   GetVideoSettingsPlaybackState() const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationInfo GetVideoPresentationInfo() const;
+
+  // Exact CURRENT slot facts for owner admission and pacing. This is an
+  // observation, not a work-ticket validation or a presentation authorization.
+  // Full colour, geometry and output joins remain in GetVideoPresentationInfo.
+  struct CurrentPresentationTransport
+  {
+    bool valid{false};
+    VideoPictureIdentity identity;
+    RenderFrameHandle handle;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+    KODI::VIDEO::VideoFieldProcessingRequirement fieldRequirement;
+    std::optional<KODI::VIDEO::VideoFieldExecutionSample> selectedFieldSample;
+    std::optional<KODI::VIDEO::VideoPresentationPermit> presentationPermit;
+
+    [[nodiscard]] bool IsCurrent() const noexcept { return valid; }
+  };
+  [[nodiscard]] CurrentPresentationTransport ObserveCurrentPresentationTransport() const;
   // Owner-local scheduling witness from an accepted EARLY decision. The native
   // owner observes and commits the exact witness only after runtime qualification;
   // ordinary media servicing preserves a committed witness until it is due or stale.

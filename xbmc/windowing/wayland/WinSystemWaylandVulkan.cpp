@@ -3776,7 +3776,7 @@ bool CWinSystemWaylandVulkan::IsOwnerPendingSdrReleaseCurrent() const noexcept
       *geometry->drawableGeneration != target.active->identity.drawable ||
       !runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady())
     return false;
-  const auto current = m_renderManager->GetVideoPresentationInfo();
+  const auto current = m_renderManager->ObserveCurrentPresentationTransport();
   return current.IsCurrent() && current.identity == held.ticket.source &&
          current.workTicket == std::optional{held.ticket} &&
          m_renderManager->ValidateVideoPresentationWorkTicket(held.ticket) &&
@@ -3794,7 +3794,7 @@ bool CWinSystemWaylandVulkan::AdmitOwnerPendingSdrRelease()
       IsOwnerPresentationReleaseCurrent() ||
       m_selectionPreparationNs.load(std::memory_order_acquire) <= 0)
     return false;
-  const auto current = m_renderManager->GetVideoPresentationInfo();
+  const auto current = m_renderManager->ObserveCurrentPresentationTransport();
   if (!current.IsCurrent() || !current.workTicket || current.identity != m_latchWindowTarget->source ||
       !m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket))
     return false;
@@ -4834,7 +4834,7 @@ bool CWinSystemWaylandVulkan::ReconcileOwnerPresentationWaitAfterFeedback(
     if (!m_pendingNativePresentationFeedback.empty())
       return false;
   }
-  const auto current = m_renderManager->GetVideoPresentationInfo();
+  const auto current = m_renderManager->ObserveCurrentPresentationTransport();
   auto* const runtime = RuntimeBundle();
   const auto targets = GetPresentationTargetAuthority().Snapshot();
   if (!current.IsCurrent() || current.workTicket != m_submittedCallbackFeedback->ticket ||
@@ -4909,7 +4909,7 @@ CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
     return refuse("target_or_latch");
 
   const auto ticket = runtime->PresentedVideoWorkTicket();
-  const auto current = m_renderManager->GetVideoPresentationInfo();
+  const auto current = m_renderManager->ObserveCurrentPresentationTransport();
   if (!ticket || !current.IsCurrent() || current.workTicket != ticket ||
       current.fieldRequirement.sourceScan.scan != KODI::VIDEO::VideoSourceScanType::PROGRESSIVE ||
       current.fieldRequirement.executionScan.scan != KODI::VIDEO::VideoSourceScanType::PROGRESSIVE ||
@@ -10935,7 +10935,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
     // pending geometry/recipe change. Those have their own lifecycle consumer.
     if (!ordinarySdrRuntimeCurrent())
       return false;
-    const auto currentVideo = m_renderManager->GetVideoPresentationInfo();
+    const auto currentVideo = m_renderManager->ObserveCurrentPresentationTransport();
     if (!currentVideo.IsCurrent() || !currentVideo.workTicket ||
         !m_renderManager->ValidateVideoPresentationWorkTicket(*currentVideo.workTicket))
       return false;
@@ -10954,7 +10954,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
       // replaced publication, invalid ticket or superseded target current.
       if (!ordinarySdrRuntimeCurrent() || !m_renderManager)
         return false;
-      const auto current = m_renderManager->GetVideoPresentationInfo();
+      const auto current = m_renderManager->ObserveCurrentPresentationTransport();
       return current.IsCurrent() && current.identity == exactSdrOutput->source &&
              current.workTicket == exactSdrTicket &&
              m_renderManager->ValidateVideoPresentationWorkTicket(*exactSdrTicket) &&
@@ -11423,7 +11423,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerVideoComposition(bool selectedContinu
   if (const auto* graph = runtime->PqPresentationGraph();
       graph && (graph->ReadyOutput() || graph->ActivePermit() || graph->IsWaitingForPresentRelease()))
     return false;
-  const auto current = m_renderManager->GetVideoPresentationInfo();
+  const auto current = m_renderManager->ObserveCurrentPresentationTransport();
   if (!current.IsCurrent() || !current.workTicket || current.selectedFieldSample ||
       current.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB ||
       !m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket) ||

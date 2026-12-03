@@ -1282,6 +1282,19 @@ CRenderManager::GetVideoSettingsPlaybackState() const
   return state;
 }
 
+CRenderManager::CurrentPresentationTransport CRenderManager::ObserveCurrentPresentationTransport() const
+{
+  std::unique_lock lock(m_presentlock);
+  const auto* frame = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  if (!frame || !frame->identity.IsPresentationAdmissible() || !frame->handle.HasGeneration())
+    return {};
+
+  // Copy only transport facts while the slot is protected. Never retain a
+  // borrowed slot or infer that its ticket or permit remains valid after unlock.
+  return {true, frame->identity, frame->handle, frame->workTicket, frame->fieldRequirement,
+          frame->selectedFieldSample, frame->presentationPermit};
+}
+
 KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() const
 {
   using namespace KODI::VIDEO;

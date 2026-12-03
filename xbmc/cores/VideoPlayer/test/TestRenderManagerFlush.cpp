@@ -6578,6 +6578,66 @@ TEST(TestRenderManagerPresentationInfo, CopiesCurrentTransportAndJoinsPublishedC
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
 }
 
+TEST(TestRenderManagerPresentationInfo, CurrentTransportMatchesExactSlotAndPermitAcrossReplacement)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+
+  EXPECT_FALSE(manager.ObserveCurrentPresentationTransport().IsCurrent());
+  auto frame = Access::MakeFrame(1, 41);
+  const auto ticket = Access::AttachIssueTicket(manager, frame, 1);
+  ASSERT_TRUE(ticket.IsValid());
+  Access::SetCurrent(manager, frame);
+
+  const auto beforePermit = manager.ObserveCurrentPresentationTransport();
+  ASSERT_TRUE(beforePermit.IsCurrent());
+  EXPECT_EQ(beforePermit.workTicket, std::optional{ticket});
+  EXPECT_FALSE(beforePermit.presentationPermit);
+
+  const auto output = Access::ExactIssueOutput(ticket, 1, 0);
+  ASSERT_TRUE(output.IsValid());
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 1001);
+  ASSERT_TRUE(permit);
+  const auto full = manager.GetVideoPresentationInfo();
+  const auto observed = manager.ObserveCurrentPresentationTransport();
+  ASSERT_TRUE(full.IsCurrent());
+  ASSERT_TRUE(observed.IsCurrent());
+  EXPECT_EQ(observed.identity, full.identity);
+  EXPECT_EQ(observed.handle, full.handle);
+  EXPECT_EQ(observed.workTicket, full.workTicket);
+  EXPECT_EQ(observed.fieldRequirement.sourceScan.scan, full.fieldRequirement.sourceScan.scan);
+  EXPECT_EQ(observed.fieldRequirement.executionScan.scan, full.fieldRequirement.executionScan.scan);
+  EXPECT_EQ(observed.fieldRequirement.deinterlace, full.fieldRequirement.deinterlace);
+  EXPECT_EQ(observed.selectedFieldSample.has_value(), full.selectedFieldSample.has_value());
+  ASSERT_TRUE(observed.presentationPermit);
+  EXPECT_EQ(observed.presentationPermit, full.presentationPermit);
+  EXPECT_EQ(observed.presentationPermit->feedbackId, permit->feedbackId);
+  EXPECT_EQ(observed.presentationPermit->workTicket, ticket);
+
+  // The retained value is not a borrowed slot, and observing it grants no
+  // authority over the replacement frame or the retired slot generation.
+  auto replacement = Access::MakeFrame(1, 42);
+  Access::SetCurrent(manager, replacement);
+  const auto next = manager.ObserveCurrentPresentationTransport();
+  ASSERT_TRUE(next.IsCurrent());
+  EXPECT_EQ(next.identity, replacement.identity);
+  EXPECT_EQ(next.handle, replacement.handle);
+  EXPECT_FALSE(next.workTicket);
+  EXPECT_FALSE(next.presentationPermit);
+  EXPECT_EQ(observed.workTicket, std::optional{ticket});
+  Access::AliasCurrentTo(manager, frame.handle);
+  EXPECT_FALSE(manager.ObserveCurrentPresentationTransport().IsCurrent());
+  EXPECT_FALSE(manager.GetVideoPresentationInfo().IsCurrent());
+  Access::AliasCurrentTo(manager, replacement.handle);
+  Access::SetSlotPresentCurrent(manager, replacement.handle, false);
+  EXPECT_FALSE(manager.ObserveCurrentPresentationTransport().IsCurrent());
+  EXPECT_FALSE(manager.GetVideoPresentationInfo().IsCurrent());
+}
+
 TEST(TestRenderManagerPresentationInfo, MismatchedColorGenerationRemainsUnknown)
 {
   CDVDClock clock;
@@ -18739,6 +18799,11 @@ TEST(TestRenderManagerSchedulerBoundary, BobOutputAuthorityTracksSelectedFieldOp
   const auto firstSelection = manager.GetVideoPresentationInfo();
   ASSERT_TRUE(firstSelection.selectedFieldSample);
   EXPECT_EQ(firstSelection.selectedFieldSample->identity.ordinal, 0);
+  const auto firstTransport = manager.ObserveCurrentPresentationTransport();
+  ASSERT_TRUE(firstTransport.IsCurrent());
+  ASSERT_TRUE(firstTransport.selectedFieldSample);
+  EXPECT_EQ(firstTransport.selectedFieldSample->identity.ordinal, 0);
+  EXPECT_EQ(firstTransport.fieldRequirement.deinterlace, VideoScanDeinterlaceIntent::RENDER_BOB);
   const auto firstOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
       ticket, 1, static_cast<uint64_t>(frame.handle.index), field0);
   const auto wrongFirstOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
@@ -18752,6 +18817,11 @@ TEST(TestRenderManagerSchedulerBoundary, BobOutputAuthorityTracksSelectedFieldOp
   const auto secondSelection = manager.GetVideoPresentationInfo();
   ASSERT_TRUE(secondSelection.selectedFieldSample);
   EXPECT_EQ(secondSelection.selectedFieldSample->identity.ordinal, 1);
+  const auto secondTransport = manager.ObserveCurrentPresentationTransport();
+  ASSERT_TRUE(secondTransport.selectedFieldSample);
+  EXPECT_EQ(secondTransport.selectedFieldSample->identity.ordinal, 1);
+  EXPECT_EQ(firstTransport.selectedFieldSample->identity.ordinal, 0);
+  EXPECT_EQ(secondTransport.workTicket, std::optional{ticket});
   const auto secondOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
       ticket, 3, static_cast<uint64_t>(frame.handle.index), field1);
   const auto wrongSecondOutput = CTestRenderManagerFlushAccess::ExactIssueOutput(
