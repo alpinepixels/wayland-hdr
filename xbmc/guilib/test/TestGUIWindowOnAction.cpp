@@ -1533,6 +1533,106 @@ TEST(TestGUIWindowTransition, QualifiedGuiDepthIsPreparedOnlyForActualRendering)
   manager.AfterRender();
 }
 
+TEST(TestGUIWindowTransition, FullscreenPublicationRebuildsDepthWithoutProcessing)
+{
+  class CDepthWinSystem : public CTestWinSystem
+  {
+  public:
+    CDepthWinSystem()
+    {
+      static_cast<CTestRenderSystem*>(GetRenderSystem())->backend = RenderBackend::VULKAN;
+    }
+    const std::string GetName() override { return "wayland-vulkan"; }
+    int GetBufferAge() override { return 0; }
+  };
+
+  class CDepthWindow : public CTestAnimatedWindow
+  {
+  public:
+    CDepthWindow() : CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO) {}
+    void AssignDepth() override
+    {
+      layer = CServiceBroker::GetWinSystem()->GetGfxContext().GetDepth();
+    }
+    void ClearBackground() override {}
+    void DoRender() override
+    {
+      normalized = CServiceBroker::GetWinSystem()->GetGfxContext().GetNormalizedDepth(layer);
+    }
+    uint32_t layer{0};
+    float normalized{0.0f};
+  };
+
+  class CDepthDialog : public CGUIDialog
+  {
+  public:
+    CDepthDialog() : CGUIDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO, "") {}
+    void SetRunning(bool running) { m_active = running; }
+    void AssignDepth() override
+    {
+      layer = CServiceBroker::GetWinSystem()->GetGfxContext().GetDepth();
+    }
+    void DoRender() override
+    {
+      normalized = CServiceBroker::GetWinSystem()->GetGfxContext().GetNormalizedDepth(layer);
+    }
+    uint32_t layer{0};
+    float normalized{0.0f};
+  };
+
+  CDepthWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  settings->m_guiSmartRedraw = false;
+  settings->m_guiVisualizeDirtyRegions = false;
+  settings->m_guiFrontToBackRendering = false;
+  struct CRegisteredWindowCleanup
+  {
+    CGUIWindowManager& manager;
+    ~CRegisteredWindowCleanup()
+    {
+      manager.RemoveDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+      manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+      manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+    }
+  } cleanup{manager};
+
+  auto* window = new CDepthWindow();
+  auto* dialog = new CDepthDialog();
+  ASSERT_TRUE(manager.Add(window));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  dialog->SetRunning(true);
+  manager.RegisterDialog(dialog);
+  for (unsigned int time = 1; time <= 4; ++time)
+  {
+    manager.Process(time);
+    ASSERT_TRUE(manager.Render());
+    manager.AfterRender();
+  }
+  ASSERT_TRUE(manager.HasStableVideoOsd());
+  ASSERT_TRUE(window->CanRetainGuiOnlyControl());
+  ASSERT_TRUE(dialog->CanRetainGuiOnlyControl());
+  // No further Process call: emulate two independent subtitle / overlay
+  // publications after AfterRender resets the context's allocated depth range.
+  for (unsigned int publication = 0; publication < 2; ++publication)
+  {
+    manager.RequestGuiPublication();
+    ASSERT_TRUE(manager.Render());
+    EXPECT_EQ(window->layer, 2u);
+    EXPECT_EQ(dialog->layer, 4u);
+    EXPECT_NEAR(window->normalized, -1.0f / 3.0f, 1e-6f);
+    EXPECT_NEAR(dialog->normalized, 1.0f / 3.0f, 1e-6f);
+    manager.AfterRender();
+  }
+  dialog->SetRunning(false);
+}
+
 static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 {
   class CZeroAgeWinSystem : public CTestWinSystem

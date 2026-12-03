@@ -1719,13 +1719,25 @@ bool CGUIWindowManager::CanDeferRenderDepth(const CGUIWindow* window) const
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
   if (settings->m_guiSmartRedraw || settings->m_guiVisualizeDirtyRegions || !window ||
-      window->IsCustom() || window->IsDialog() || !window->SupportsGuiOnlyRetention() ||
-      !window->HasProcessed())
+      window->IsCustom() || window->IsDialog() || !window->HasProcessed())
+    return false;
+
+  const bool fullscreen = window->GetID() == WINDOW_FULLSCREEN_VIDEO;
+  if (fullscreen)
+  {
+    // Native fullscreen can publish a new GUI image (e.g. a subtitle change)
+    // without another Process traversal. Depth must belong to that publication,
+    // not the previous traversal whose range AfterRender has already reset.
+    if (!HasStableVideoOsd(true))
+      return false;
+  }
+  else if (!window->SupportsGuiOnlyRetention())
     return false;
 
   for (const auto& dialog : m_activeDialogs)
   {
-    if (dialog->IsDialogRunning())
+    if (dialog->IsDialogRunning() &&
+        (!fullscreen || !dialog->CanRetainGuiOnlyControl()))
       return false;
   }
 
@@ -2184,14 +2196,24 @@ bool CGUIWindowManager::Render()
   bool hasRendered = false;
   const auto renderPreparedPass = [&]()
   {
-    if (!hasRendered && m_renderDepthDeferred)
+    if (!hasRendered &&
+        (m_renderDepthDeferred ||
+         (GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
+          CServiceBroker::GetWinSystem()->GetName() == "wayland-vulkan")))
     {
-      // Use the current window/dialog order and a fresh depth range. A retained
-      // or refused pass must not consume layers for a future reconstruction.
       auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
       std::unique_lock depthLock(context);
-      context.ResetDepth();
-      AssignRenderDepth(GetWindow(GetActiveWindow()));
+      auto* const window = GetWindow(GetActiveWindow());
+      // A fullscreen publication may be admitted after the last traversal's
+      // eager depth assignment has already been consumed. Requalify this scope
+      // at the actual draw, rather than relying solely on a traversal flag.
+      if (m_renderDepthDeferred ||
+          (window && window->GetID() == WINDOW_FULLSCREEN_VIDEO &&
+           CanDeferRenderDepth(window)))
+      {
+        context.ResetDepth();
+        AssignRenderDepth(window);
+      }
     }
     RenderPass();
   };
