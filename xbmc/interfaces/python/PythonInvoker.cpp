@@ -174,257 +174,290 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
       if (m_mainThreadState == nullptr)
       {
         CLog::LogF(LOGERROR, "({}, {}) PyThreadState_New failed", GetId(), m_sourceFile);
+        setState(InvokerStateFailed);
         return false;
       }
 
       PyEval_RestoreThread(m_mainThreadState);
       l_threadState = Py_NewInterpreter();
-      PyEval_ReleaseThread(l_threadState);
-      if (l_threadState == NULL)
+
+      if (!l_threadState)
       {
-        CLog::Log(LOGERROR, "CPythonInvoker({}, {}): FAILED to get thread m_threadState!", GetId(),
-                  m_sourceFile);
-        PyEval_RestoreThread(m_mainThreadState);
+        // Interpreter creation failed; the calling state is
+        // restored by CPython. Do not acquire the GIL again.
+        PyThreadState_Swap(m_mainThreadState);
+        PyErr_Clear();
+
         PyThreadState_Clear(m_mainThreadState);
         PyThreadState_DeleteCurrent();
         m_mainThreadState = nullptr;
+
+        setState(InvokerStateFailed);
+
+        CLog::Log(LOGERROR, "CPythonInvoker({}, {}): FAILED to create interpreter",
+                  GetId(), m_sourceFile);
         return false;
       }
+
+      // A successful Py_NewInterpreter leaves its new
+      // thread state attached to this execution owner.
       newInterp = true;
     }
     else
+    {
       l_threadState = m_threadState;
+      PyEval_RestoreThread(l_threadState);
+    }
   }
 
-  // get the GIL
-  PyEval_RestoreThread(l_threadState);
-  if (newInterp)
+  // Every exit from this execution scope releases the GIL.
+  // This guard detaches the state; final retirement owns
+  // destruction of the interpreter.
+  const auto detach = [](PyThreadState* state)
   {
-    m_languageHook = new XBMCAddon::Python::PythonLanguageHook(l_threadState->interp);
-    m_languageHook->RegisterMe();
+    PyEval_ReleaseThread(state);
+  };
 
-    onInitialization();
-    setState(InvokerStateInitialized);
+  std::unique_ptr<PyThreadState, decltype(detach)> gil(l_threadState);
+  InvokerState stateToSet = InvokerStateFailed;
 
-    if (realFilename == m_sourceFile)
-      CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): the source file to load is \"{}\"", GetId(),
-                m_sourceFile, m_sourceFile);
-    else
-      CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): the source file to load is \"{}\" (\"{}\")",
-                GetId(), m_sourceFile, m_sourceFile, realFilename);
-
-    // get path from script file name and add python path's
-    // this is used for python so it will search modules from script path first
-    pythonPath.emplace(scriptDir);
-
-    // add all addon module dependencies to path
-    if (m_addon)
+  try
+  {
+    if (newInterp)
     {
-      std::set<std::string> paths;
-      getAddonModuleDeps(m_addon, paths);
-      for (const auto& it : paths)
-        pythonPath.emplace(it);
-    }
-    else
-    { // for backwards compatibility.
-      // we don't have any addon so just add all addon modules installed
-      CLog::Log(
-          LOGWARNING,
-          "CPythonInvoker({}): Script invoked without an addon. Adding all addon "
-          "modules installed to python path as fallback. This behaviour will be removed in future "
-          "version.",
-          GetId());
-      ADDON::VECADDONS addons;
-      CServiceBroker::GetAddonMgr().GetAddons(addons, ADDON::AddonType::SCRIPT_MODULE);
-      for (unsigned int i = 0; i < addons.size(); ++i)
-        pythonPath.emplace(CSpecialProtocol::TranslatePath(addons[i]->LibPath()));
-    }
-
-    PyObject* sysPath = PySys_GetObject("path");
-
-    std::for_each(pythonPath.crbegin(), pythonPath.crend(),
-                  [&sysPath](const auto& path)
-                  {
-                    PyObject* pyPath = PyUnicode_FromString(path.c_str());
-                    PyList_Insert(sysPath, 0, pyPath);
-
-                    Py_DECREF(pyPath);
-                  });
-
-    CLog::Log(LOGDEBUG, "CPythonInvoker({}): full python path:", GetId());
-
-    Py_ssize_t pathListSize = PyList_Size(sysPath);
-
-    for (Py_ssize_t index = 0; index < pathListSize; index++)
-    {
-      if (index == 0 && !pythonPath.empty())
-        CLog::Log(LOGDEBUG, "CPythonInvoker({}):   custom python path:", GetId());
-
-      if (index == static_cast<ssize_t>(pythonPath.size()))
-        CLog::Log(LOGDEBUG, "CPythonInvoker({}):   default python path:", GetId());
-
-      PyObject* pyPath = PyList_GetItem(sysPath, index);
-      CLog::Log(LOGDEBUG, "CPythonInvoker({}):     {}", GetId(), PyUnicode_AsUTF8(pyPath));
-    }
-
-    { // set the m_threadState to this new interp
-      std::unique_lock lockMe(m_critical);
-      m_threadState = l_threadState;
-    }
-  }
-  else
-    // swap in my thread m_threadState
-    PyThreadState_Swap(m_threadState);
-
-  PyObject* sysArgv = PyList_New(0);
-
-  if (arguments.empty())
-    arguments.emplace_back(L"");
-
-  CLog::Log(LOGDEBUG, "CPythonInvoker({}): adding args:", GetId());
-
-  for (const auto& arg : arguments)
-  {
-    PyObject* pyArg = PyUnicode_FromWideChar(arg.c_str(), arg.length());
-    PyList_Append(sysArgv, pyArg);
-    CLog::Log(LOGDEBUG, "CPythonInvoker({}):  {}", GetId(), PyUnicode_AsUTF8(pyArg));
-
-    Py_DECREF(pyArg);
-  }
-
-  PySys_SetObject("argv", sysArgv);
-  Py_DECREF(sysArgv);
-
-  CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): entering source directory {}", GetId(), m_sourceFile,
-            scriptDir);
-  PyObject* module = PyImport_AddModule("__main__");
-  PyObject* moduleDict = PyModule_GetDict(module);
-
-  // we need to check if we was asked to abort before we had inited
-  bool stopping = false;
-  {
-    GilSafeSingleLock lock(m_critical);
-    stopping = m_stop;
-  }
-
-  bool failed = false;
-  std::string exceptionType, exceptionValue, exceptionTraceback;
-  if (!stopping)
-  {
-    try
-    {
-      // run script from file
-      // We need to have python open the file because on Windows the DLL that python
-      //  is linked against may not be the DLL that xbmc is linked against so
-      //  passing a FILE* to python from an fopen has the potential to crash.
-
-      PyObject* pyRealFilename = Py_BuildValue("s", realFilename.c_str());
-#if PY_VERSION_HEX >= 0x030e0000
-      FILE* fp = Py_fopen(pyRealFilename, "rb");
-#else
-      FILE* fp = _Py_fopen_obj(pyRealFilename, "rb");
-#endif
-      Py_DECREF(pyRealFilename);
-
-      if (fp != NULL)
       {
-        PyObject* f = PyUnicode_FromString(realFilename.c_str());
-        PyDict_SetItemString(moduleDict, "__file__", f);
+        std::unique_lock lock(m_critical);
+        m_threadState = l_threadState;
+      }
 
-        onPythonModuleInitialization(moduleDict);
+      m_languageHook = new XBMCAddon::Python::PythonLanguageHook(l_threadState->interp);
+      m_languageHook->RegisterMe();
 
-        Py_DECREF(f);
+      onInitialization();
+      setState(InvokerStateInitialized);
 
-        bool admitted = false;
-        {
-          GilSafeSingleLock lock(m_critical);
-          if (!m_stop && !m_stopAdmissionClosed)
-          {
-            setState(InvokerStateRunning);
-            admitted = true;
-          }
-        }
+      if (realFilename == m_sourceFile)
+        CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): the source file to load is \"{}\"", GetId(),
+                  m_sourceFile, m_sourceFile);
+      else
+        CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): the source file to load is \"{}\" (\"{}\")",
+                  GetId(), m_sourceFile, m_sourceFile, realFilename);
 
-        if (admitted)
-        {
-          XBMCAddon::Python::PyContext pycontext;
-          executeScript(fp, realFilename, moduleDict);
-        }
-        else
-        {
-          // executeScript normally consumes the file handle.
-          // No script execution was admitted in this case.
-          fclose(fp);
-        }
+      // get path from script file name and add python path's
+      // this is used for python so it will search modules from script path first
+      pythonPath.emplace(scriptDir);
+
+      // add all addon module dependencies to path
+      if (m_addon)
+      {
+        std::set<std::string> paths;
+        getAddonModuleDeps(m_addon, paths);
+        for (const auto& it : paths)
+          pythonPath.emplace(it);
       }
       else
-        CLog::Log(LOGERROR, "CPythonInvoker({}, {}): {} not found!", GetId(), m_sourceFile,
-                  m_sourceFile);
-    }
-    catch (const XbmcCommons::Exception& e)
-    {
-      setState(InvokerStateFailed);
-      e.LogThrowMessage();
-      failed = true;
-    }
-    catch (...)
-    {
-      setState(InvokerStateFailed);
-      CLog::Log(LOGERROR, "CPythonInvoker({}, {}): failure in script", GetId(), m_sourceFile);
-      failed = true;
-    }
-  }
+      { // for backwards compatibility.
+        // we don't have any addon so just add all addon modules installed
+        CLog::Log(
+            LOGWARNING,
+            "CPythonInvoker({}): Script invoked without an addon. Adding all addon "
+            "modules installed to python path as fallback. This behaviour will be removed in future "
+            "version.",
+            GetId());
+        ADDON::VECADDONS addons;
+        CServiceBroker::GetAddonMgr().GetAddons(addons, ADDON::AddonType::SCRIPT_MODULE);
+        for (unsigned int i = 0; i < addons.size(); ++i)
+          pythonPath.emplace(CSpecialProtocol::TranslatePath(addons[i]->LibPath()));
+      }
 
-  InvokerState stateToSet;
-  if (!failed && !PyErr_Occurred())
-  {
-    CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): script successfully run in {}ms", GetId(),
-              m_sourceFile,
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - startTime)
-                  .count());
-    stateToSet = InvokerStateScriptDone;
-    onSuccess();
+      PyObject* sysPath = PySys_GetObject("path");
+
+      std::for_each(pythonPath.crbegin(), pythonPath.crend(),
+                    [&sysPath](const auto& path)
+                    {
+                      PyObject* pyPath = PyUnicode_FromString(path.c_str());
+                      PyList_Insert(sysPath, 0, pyPath);
+
+                      Py_DECREF(pyPath);
+                    });
+
+      CLog::Log(LOGDEBUG, "CPythonInvoker({}): full python path:", GetId());
+
+      Py_ssize_t pathListSize = PyList_Size(sysPath);
+
+      for (Py_ssize_t index = 0; index < pathListSize; index++)
+      {
+        if (index == 0 && !pythonPath.empty())
+          CLog::Log(LOGDEBUG, "CPythonInvoker({}):   custom python path:", GetId());
+
+        if (index == static_cast<ssize_t>(pythonPath.size()))
+          CLog::Log(LOGDEBUG, "CPythonInvoker({}):   default python path:", GetId());
+
+        PyObject* pyPath = PyList_GetItem(sysPath, index);
+        CLog::Log(LOGDEBUG, "CPythonInvoker({}):     {}", GetId(), PyUnicode_AsUTF8(pyPath));
+      }
+
+    }
+
+    PyObject* sysArgv = PyList_New(0);
+
+    if (arguments.empty())
+      arguments.emplace_back(L"");
+
+    CLog::Log(LOGDEBUG, "CPythonInvoker({}): adding args:", GetId());
+
+    for (const auto& arg : arguments)
+    {
+      PyObject* pyArg = PyUnicode_FromWideChar(arg.c_str(), arg.length());
+      PyList_Append(sysArgv, pyArg);
+      CLog::Log(LOGDEBUG, "CPythonInvoker({}):  {}", GetId(), PyUnicode_AsUTF8(pyArg));
+
+      Py_DECREF(pyArg);
+    }
+
+    PySys_SetObject("argv", sysArgv);
+    Py_DECREF(sysArgv);
+
+    CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): entering source directory {}", GetId(), m_sourceFile,
+              scriptDir);
+    PyObject* module = PyImport_AddModule("__main__");
+    PyObject* moduleDict = PyModule_GetDict(module);
+
+    // we need to check if we was asked to abort before we had inited
+    bool stopping = false;
+    {
+      GilSafeSingleLock lock(m_critical);
+      stopping = m_stop;
+    }
+
+    bool failed = false;
+    std::string exceptionType, exceptionValue, exceptionTraceback;
+    if (!stopping)
+    {
+      try
+      {
+        // run script from file
+        // We need to have python open the file because on Windows the DLL that python
+        //  is linked against may not be the DLL that xbmc is linked against so
+        //  passing a FILE* to python from an fopen has the potential to crash.
+
+        PyObject* pyRealFilename = Py_BuildValue("s", realFilename.c_str());
+  #if PY_VERSION_HEX >= 0x030e0000
+        FILE* fp = Py_fopen(pyRealFilename, "rb");
+  #else
+        FILE* fp = _Py_fopen_obj(pyRealFilename, "rb");
+  #endif
+        Py_DECREF(pyRealFilename);
+
+        if (fp != NULL)
+        {
+          PyObject* f = PyUnicode_FromString(realFilename.c_str());
+          PyDict_SetItemString(moduleDict, "__file__", f);
+
+          onPythonModuleInitialization(moduleDict);
+
+          Py_DECREF(f);
+
+          bool admitted = false;
+          {
+            GilSafeSingleLock lock(m_critical);
+            if (!m_stop && !m_stopAdmissionClosed)
+            {
+              setState(InvokerStateRunning);
+              admitted = true;
+            }
+          }
+
+          if (admitted)
+          {
+            XBMCAddon::Python::PyContext pycontext;
+            executeScript(fp, realFilename, moduleDict);
+          }
+          else
+          {
+            // executeScript normally consumes the file handle.
+            // No script execution was admitted in this case.
+            fclose(fp);
+          }
+        }
+        else
+          CLog::Log(LOGERROR, "CPythonInvoker({}, {}): {} not found!", GetId(), m_sourceFile,
+                    m_sourceFile);
+      }
+      catch (const XbmcCommons::Exception& e)
+      {
+        e.LogThrowMessage();
+        failed = true;
+      }
+      catch (...)
+      {
+        CLog::Log(LOGERROR, "CPythonInvoker({}, {}): failure in script", GetId(), m_sourceFile);
+        failed = true;
+      }
+    }
+
+    if (!failed && !PyErr_Occurred())
+    {
+      CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): script successfully run in {}ms", GetId(),
+                m_sourceFile,
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - startTime)
+                    .count());
+      stateToSet = InvokerStateScriptDone;
+      onSuccess();
+    }
+    else if (PyErr_ExceptionMatches(PyExc_SystemExit))
+    {
+      CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): script aborted after {}ms", GetId(), m_sourceFile,
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - startTime)
+                    .count());
+      stateToSet = InvokerStateFailed;
+      onAbort();
+    }
+    else
+    {
+      stateToSet = InvokerStateFailed;
+
+      // if it failed with an exception we already logged the details
+      if (!failed)
+      {
+        PythonBindings::PythonToCppException* e = NULL;
+        if (PythonBindings::PythonToCppException::ParsePythonException(exceptionType, exceptionValue,
+                                                                       exceptionTraceback))
+          e = new PythonBindings::PythonToCppException(exceptionType, exceptionValue,
+                                                       exceptionTraceback);
+        else
+          e = new PythonBindings::PythonToCppException();
+
+        e->LogThrowMessage();
+        delete e;
+      }
+
+      onError(exceptionType, exceptionValue, exceptionTraceback);
+    }
   }
-  else if (PyErr_ExceptionMatches(PyExc_SystemExit))
+  catch (...)
   {
-    CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): script aborted after {}ms", GetId(), m_sourceFile,
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - startTime)
-                  .count());
+    // Initialization and error-reporting callbacks can
+    // also throw. Keep the published interpreter under
+    // the same execution and retirement ownership.
     stateToSet = InvokerStateFailed;
-    onAbort();
+
+    CLog::Log(LOGERROR,
+              "CPythonInvoker({}, {}): exceptional script execution",
+              GetId(), m_sourceFile);
   }
-  else
-  {
-    stateToSet = InvokerStateFailed;
 
-    // if it failed with an exception we already logged the details
-    if (!failed)
-    {
-      PythonBindings::PythonToCppException* e = NULL;
-      if (PythonBindings::PythonToCppException::ParsePythonException(exceptionType, exceptionValue,
-                                                                     exceptionTraceback))
-        e = new PythonBindings::PythonToCppException(exceptionType, exceptionValue,
-                                                     exceptionTraceback);
-      else
-        e = new PythonBindings::PythonToCppException();
-
-      e->LogThrowMessage();
-      delete e;
-    }
-
-    onError(exceptionType, exceptionValue, exceptionTraceback);
-  }
+  // A pending Python exception must not prevent the
+  // thread join or callback cleanup machinery from running.
+  if (stateToSet == InvokerStateFailed)
+    PyErr_Clear();
 
   std::unique_lock lock(m_critical);
-  // no need to do anything else because the script has already stopped
-  if (failed)
-  {
-    setState(stateToSet);
-    return true;
-  }
 
+  // Failed execution is not proof that script-owned
+  // threads or queued callbacks have retired.
   if (m_threadState)
   {
     // Wait on the threads themselves: each sub-thread state below belongs to a
@@ -459,11 +492,16 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
     }
   }
 
-  // pending calls must be cleared out
-  XBMCAddon::RetardedAsyncCallbackHandler::clearPendingCalls(m_threadState);
+  // Callback reference destruction can enter other systems.
+  // The execution owner retains interpreter lifetime, so
+  // this cleanup does not require the invoker mutex.
+  lock.unlock();
 
-  assert(m_threadState != nullptr);
-  PyEval_ReleaseThread(m_threadState);
+  XBMCAddon::RetardedAsyncCallbackHandler::clearPendingCalls(l_threadState);
+
+  // Publish execution completion only after detaching the
+  // Python state and relinquishing the GIL.
+  gil.reset();
 
   setState(stateToSet);
 
@@ -842,11 +880,14 @@ void CPythonInvoker::onExecutionDone()
     PyEval_RestoreThread(retiringState);
     timedStep("acquire-gil");
 
-    m_languageHook->CloseCallbackAdmission();
-    timedStep("close-callback-admission");
+    if (m_languageHook.isNotNull())
+    {
+      m_languageHook->CloseCallbackAdmission();
+      timedStep("close-callback-admission");
 
-    onDeinitialization();
-    timedStep("deinitialization");
+      onDeinitialization();
+      timedStep("deinitialization");
+    }
 
     // Clear any lingering Python error state early, so it cannot affect
     // the garbage collection or module dictionary clearing below.
@@ -879,14 +920,16 @@ void CPythonInvoker::onExecutionDone()
     // If objects remain, log them. The language hook is still registered,
     // so destructor callbacks during cleanup unregister from this hook,
     // avoiding false positives.
-    if (m_languageHook->HasRegisteredAddonClasses())
+    if (m_languageHook.isNotNull() &&
+        m_languageHook->HasRegisteredAddonClasses())
       CLog::Log(LOGWARNING,
                 "CPythonInvoker({}, {}): the python script \"{}\" has left several "
                 "classes in memory that we couldn't clean up. The classes include: {}",
                 GetId(), m_sourceFile, m_sourceFile, getListOfAddonClassesAsString(m_languageHook));
 
-    // Unregister the language hook
-    m_languageHook->UnregisterMe();
+    // An initialization failure may precede hook creation.
+    if (m_languageHook.isNotNull())
+      m_languageHook->UnregisterMe();
 
     PyThreadState_Swap(m_mainThreadState);
     PyThreadState_Clear(m_mainThreadState);

@@ -18,7 +18,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <future>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -69,6 +72,30 @@ public:
   static void MarkScriptDone(CPythonInvoker& invoker)
   {
     invoker.setState(InvokerStateScriptDone);
+  }
+
+  static void InstallExecution(
+      CPythonInvoker& invoker,
+      PyThreadState* parent,
+      PyThreadState* sub,
+      XBMCAddon::Python::PythonLanguageHook* hook)
+  {
+    std::unique_lock lock(invoker.m_critical);
+    invoker.m_mainThreadState = parent;
+    invoker.m_threadState = sub;
+    invoker.m_languageHook = hook;
+  }
+
+  static bool ExecutePrepared(
+      CPythonInvoker& invoker, const std::string& script)
+  {
+    std::vector<std::wstring> args;
+    return invoker.execute(script, args);
+  }
+
+  static void Retire(CPythonInvoker& invoker)
+  {
+    invoker.onExecutionDone();
   }
 
   static void Clear(CPythonInvoker& invoker)
@@ -667,6 +694,123 @@ TEST_F(TestPythonBindings, StopRetirementWaitsForAdmittedTemporaryState)
   CTestPythonInvokerAccess::Clear(invoker);
 
   EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
+}
+
+
+TEST_F(TestPythonBindings, ExceptionalExecutionSettlesBeforeInterpreterRetirement)
+{
+  ASSERT_TRUE(s_pythonUp);
+  ASSERT_TRUE(s_mainImportOk);
+
+  class ThrowingInvoker final : public CAddonPythonInvoker
+  {
+  public:
+    ThrowingInvoker() : CAddonPythonInvoker(nullptr) {}
+
+  protected:
+    void executeScript(FILE* fp,
+                       const std::string&,
+                       PyObject*) override
+    {
+      // This controlled override consumes the file instead
+      // of passing ownership to PyRun_FileExFlags.
+      fclose(fp);
+
+      // Leave actual script-owned thread work outstanding.
+      EXPECT_TRUE(RunPy(
+          "import threading, time\n"
+          "completed = False\n"
+          "def worker():\n"
+          "    global completed\n"
+          "    time.sleep(0.03)\n"
+          "    completed = True\n"
+          "threading.Thread(target=worker).start()\n"));
+
+      throw std::runtime_error("controlled execution failure");
+    }
+
+    void onError(const std::string&,
+                 const std::string&,
+                 const std::string&) override
+    {
+      // The regression runs without a GUI. Also verify that
+      // a second exception during reporting converges on
+      // ordinary interpreter settlement.
+      throw std::runtime_error("controlled reporting failure");
+    }
+  };
+
+  const std::string path = CSpecialProtocol::TranslatePath(
+      "special://temp/python-exception-retirement.py");
+
+  {
+    std::ofstream file(path);
+    ASSERT_TRUE(file.good());
+    file << "pass\n";
+  }
+
+  PyThreadState* main = PyThreadState_Get();
+
+  PyThreadState* parent = PyThreadState_New(main->interp);
+  ASSERT_NE(parent, nullptr);
+
+  PyThreadState_Swap(parent);
+
+  PyThreadState* sub = Py_NewInterpreter();
+  ASSERT_NE(sub, nullptr);
+
+  using XBMCAddon::AddonClass;
+  using XBMCAddon::Python::PythonLanguageHook;
+
+  AddonClass::Ref<PythonLanguageHook> hook(
+      new PythonLanguageHook(sub->interp));
+
+  hook->RegisterMe();
+
+  ThrowingInvoker invoker;
+
+  CTestPythonInvokerAccess::InstallExecution(
+      invoker, parent, sub, hook.get());
+
+  // Match the normal execution owner's entry contract.
+  PyEval_SaveThread();
+
+  EXPECT_TRUE(
+      CTestPythonInvokerAccess::ExecutePrepared(invoker, path));
+
+  EXPECT_EQ(invoker.GetState(), InvokerStateFailed);
+  EXPECT_FALSE(invoker.IsReusable());
+
+  // If exceptional execution retained the GIL, this
+  // acquisition would fail or hang. The CTest timeout
+  // bounds that failure in the isolated test process.
+  PyEval_RestoreThread(sub);
+
+  EXPECT_TRUE(RunPy("assert completed is True\n"));
+
+  EXPECT_EQ(
+      PyInterpreterState_ThreadHead(sub->interp), sub);
+
+  EXPECT_EQ(PyThreadState_Next(sub), nullptr);
+
+  PyEval_SaveThread();
+
+  // Use the real production interpreter retirement path.
+  CTestPythonInvokerAccess::Retire(invoker);
+
+  EXPECT_FALSE(hook->IsCallbackAdmissionOpen());
+
+  EXPECT_EQ(
+      CTestPythonInvokerAccess::ActiveOperations(invoker), 0u);
+
+  // Retirement consumed the temporary parent state and
+  // released the GIL. The original main state is intact.
+  PyEval_RestoreThread(main);
+
+  EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
+
+  hook.reset();
+  std::remove(path.c_str());
 }
 
 TEST_F(TestPythonBindings, SharedTypesImmutable)
