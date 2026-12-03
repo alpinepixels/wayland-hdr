@@ -21,9 +21,12 @@ namespace XBMCAddon
      *  that specifically checks to see if we're in an OK thread state
      *  based on Python specifics.
      */
+    class PythonLanguageHook;
+
     class PythonCallbackHandler : public RetardedAsyncCallbackHandler
     {
       PyThreadState* objectThreadState;
+      AddonClass::Ref<PythonLanguageHook> m_owner;
     public:
 
       /**
@@ -32,7 +35,11 @@ namespace XBMCAddon
        *  store off the PyThreadState to later verify that we're
        *  handling callbacks in the appropriate thread.
        */
-      PythonCallbackHandler();
+      explicit PythonCallbackHandler(PythonLanguageHook* owner);
+      ~PythonCallbackHandler() override;
+
+      bool IsCallbackAdmissionOpen() const override;
+      bool BelongsToCallbackOwner(const void* owner) const override;
       AddonClass::Ref<AddonClass> AcquireCallbackTarget(AddonClass* obj) override;
       bool shouldRemoveCallback(AddonClass* obj, void* threadState) override;
     };

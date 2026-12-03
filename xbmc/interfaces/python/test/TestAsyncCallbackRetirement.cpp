@@ -250,22 +250,32 @@ using XBMCAddon::Python::PythonLanguageHook;
 class RegistryProbeHandler final : public RetardedAsyncCallbackHandler
 {
 public:
-  explicit RegistryProbeHandler(PythonLanguageHook& hook) : m_hook(hook)
+  explicit RegistryProbeHandler(PythonLanguageHook& hook) : m_hook(&hook)
   {
   }
 
   AddonClass::Ref<AddonClass> AcquireCallbackTarget(AddonClass* obj) override
   {
-    return m_hook.AcquireRegisteredCallbackTarget(obj, this);
+    return m_hook->AcquireRegisteredCallbackTarget(obj, this);
+  }
+
+  bool IsCallbackAdmissionOpen() const override
+  {
+    return m_hook->IsCallbackAdmissionOpen();
+  }
+
+  bool BelongsToCallbackOwner(const void* owner) const override
+  {
+    return owner == m_hook.get();
   }
 
   bool shouldRemoveCallback(AddonClass*, void* data) override
   {
-    return data == &m_hook;
+    return data == m_hook.get();
   }
 
 private:
-  PythonLanguageHook& m_hook;
+  AddonClass::Ref<PythonLanguageHook> m_hook;
 };
 
 class RegistryProbeHook final : public PythonLanguageHook
@@ -489,6 +499,275 @@ TEST(TestAsyncCallbackRetirement, RegistryTraversalDuringConcurrentRetirement)
 
   EXPECT_FALSE(
       PythonLanguageHook::IsAddonClassInstanceRegistered(target.get()));
+}
+
+
+struct AdmissionCounts
+{
+  std::atomic<int> retired{0};
+  std::atomic<int> executed{0};
+};
+
+class AdmissionProbeCallback final : public Callback
+{
+public:
+  AdmissionProbeCallback(AddonClass* target, AdmissionCounts& counts)
+    : Callback(target), m_counts(counts)
+  {
+  }
+
+  ~AdmissionProbeCallback() override
+  {
+    ++m_counts.retired;
+  }
+
+  void executeCallback() override
+  {
+    ++m_counts.executed;
+  }
+
+private:
+  AdmissionCounts& m_counts;
+};
+
+AddonClass::Ref<RegistryProbeTarget> MakeRegistryTarget(
+    RegistryProbeHook& hook, int& retired)
+{
+  SetLanguageHookGuard guard(&hook);
+  return AddonClass::Ref<RegistryProbeTarget>(
+      new RegistryProbeTarget(retired));
+}
+
+TEST(TestAsyncCallbackRetirement, RetirementRejectsLateCallbacksAndPreservesCleanup)
+{
+  int identity = 0;
+  int retired = 0;
+  int lateRetired = 0;
+  AdmissionCounts counts;
+
+  AddonClass::Ref<RegistryProbeHook> hook(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&identity)));
+
+  hook->RegisterMe();
+
+  auto target = MakeRegistryTarget(*hook.get(), retired);
+  hook->RegisterAddonClassInstance(target.get());
+
+  EXPECT_TRUE(hook->IsCallbackAdmissionOpen());
+
+  // Positive dispatch control.
+  target->invokeCallback(
+      new AdmissionProbeCallback(target.get(), counts));
+
+  RetardedAsyncCallbackHandler::makePendingCalls();
+
+  EXPECT_EQ(counts.executed.load(), 1);
+  EXPECT_EQ(counts.retired.load(), 1);
+
+  // Pending work must retire without executing.
+  target->invokeCallback(
+      new AdmissionProbeCallback(target.get(), counts));
+
+  hook->CloseCallbackAdmission();
+
+  EXPECT_FALSE(hook->IsCallbackAdmissionOpen());
+  EXPECT_EQ(counts.executed.load(), 1);
+  EXPECT_EQ(counts.retired.load(), 2);
+
+  // Admission closure must not unregister the language hook
+  // or interfere with its existing object ownership.
+  EXPECT_EQ(
+      PythonLanguageHook::GetIfExists(
+          reinterpret_cast<PyInterpreterState*>(&identity)).get(),
+      hook.get());
+
+  EXPECT_TRUE(
+      hook->HasRegisteredAddonClassInstance(target.get()));
+
+  EXPECT_TRUE(
+      hook->AcquireRegisteredCallbackTarget(
+          target.get(), target->Handler()).isNull());
+
+  // Late publication must immediately release its message.
+  target->invokeCallback(
+      new AdmissionProbeCallback(target.get(), counts));
+
+  EXPECT_EQ(counts.retired.load(), 3);
+
+  // Finalizer-created objects must still be able to register
+  // and unregister, but cannot establish callback eligibility.
+  auto late = MakeRegistryTarget(*hook.get(), lateRetired);
+  hook->RegisterAddonClassInstance(late.get());
+
+  EXPECT_TRUE(
+      hook->HasRegisteredAddonClassInstance(late.get()));
+
+  late->invokeCallback(
+      new AdmissionProbeCallback(late.get(), counts));
+
+  EXPECT_EQ(counts.retired.load(), 4);
+
+  hook->UnregisterAddonClassInstance(late.get());
+  late.reset();
+
+  EXPECT_EQ(lateRetired, 1);
+
+  // Repeated retirement cannot reopen admission.
+  hook->CloseCallbackAdmission();
+  RetardedAsyncCallbackHandler::makePendingCalls();
+
+  EXPECT_FALSE(hook->IsCallbackAdmissionOpen());
+  EXPECT_EQ(counts.executed.load(), 1);
+  EXPECT_EQ(counts.retired.load(), 4);
+
+  hook->UnregisterAddonClassInstance(target.get());
+  target.reset();
+
+  EXPECT_EQ(retired, 1);
+
+  hook->UnregisterMe();
+}
+
+TEST(TestAsyncCallbackRetirement, RetirementIsScopedToHookIdentity)
+{
+  int identity = 0;
+  int retiredA = 0;
+  int retiredB = 0;
+
+  AdmissionCounts countsA;
+  AdmissionCounts countsB;
+
+  // Both hooks deliberately carry the same opaque interpreter
+  // address. Retirement must use hook identity, not that address.
+  AddonClass::Ref<RegistryProbeHook> hookA(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&identity)));
+
+  AddonClass::Ref<RegistryProbeHook> hookB(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&identity)));
+
+  auto targetA = MakeRegistryTarget(*hookA.get(), retiredA);
+  auto targetB = MakeRegistryTarget(*hookB.get(), retiredB);
+
+  hookA->RegisterAddonClassInstance(targetA.get());
+  hookB->RegisterAddonClassInstance(targetB.get());
+
+  targetA->invokeCallback(
+      new AdmissionProbeCallback(targetA.get(), countsA));
+
+  targetB->invokeCallback(
+      new AdmissionProbeCallback(targetB.get(), countsB));
+
+  hookA->CloseCallbackAdmission();
+
+  EXPECT_EQ(countsA.retired.load(), 1);
+  EXPECT_EQ(countsB.retired.load(), 0);
+
+  EXPECT_FALSE(hookA->IsCallbackAdmissionOpen());
+  EXPECT_TRUE(hookB->IsCallbackAdmissionOpen());
+
+  RetardedAsyncCallbackHandler::makePendingCalls();
+
+  EXPECT_EQ(countsA.executed.load(), 0);
+  EXPECT_EQ(countsB.executed.load(), 1);
+  EXPECT_EQ(countsB.retired.load(), 1);
+
+  targetA->invokeCallback(
+      new AdmissionProbeCallback(targetA.get(), countsA));
+
+  targetB->invokeCallback(
+      new AdmissionProbeCallback(targetB.get(), countsB));
+
+  RetardedAsyncCallbackHandler::makePendingCalls();
+
+  EXPECT_EQ(countsA.retired.load(), 2);
+  EXPECT_EQ(countsA.executed.load(), 0);
+  EXPECT_EQ(countsB.retired.load(), 2);
+  EXPECT_EQ(countsB.executed.load(), 2);
+
+  hookA->CloseCallbackAdmission();
+  hookB->CloseCallbackAdmission();
+
+  hookA->UnregisterAddonClassInstance(targetA.get());
+  hookB->UnregisterAddonClassInstance(targetB.get());
+
+  targetA.reset();
+  targetB.reset();
+
+  EXPECT_EQ(retiredA, 1);
+  EXPECT_EQ(retiredB, 1);
+}
+
+TEST(TestAsyncCallbackRetirement, ConcurrentPublicationSettlesAtRetirement)
+{
+  int identity = 0;
+  int retired = 0;
+  AdmissionCounts counts;
+
+  AddonClass::Ref<RegistryProbeHook> hook(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&identity)));
+
+  auto target = MakeRegistryTarget(*hook.get(), retired);
+  hook->RegisterAddonClassInstance(target.get());
+
+  std::barrier<> ready(2);
+  std::barrier<> closed(2);
+
+  constexpr int before = 64;
+  constexpr int racing = 2048;
+  constexpr int after = 64;
+  constexpr int total = before + racing + after;
+
+  std::thread publisher([&]
+  {
+    for (int i = 0; i < before; ++i)
+      target->invokeCallback(
+          new AdmissionProbeCallback(target.get(), counts));
+
+    ready.arrive_and_wait();
+
+    for (int i = 0; i < racing; ++i)
+      target->invokeCallback(
+          new AdmissionProbeCallback(target.get(), counts));
+
+    closed.arrive_and_wait();
+
+    for (int i = 0; i < after; ++i)
+      target->invokeCallback(
+          new AdmissionProbeCallback(target.get(), counts));
+  });
+
+  // At least 'before' publications are pending when retirement
+  // begins. The middle batch races with admission closure.
+  ready.arrive_and_wait();
+
+  hook->CloseCallbackAdmission();
+
+  // The final batch is guaranteed to occur after closure.
+  closed.arrive_and_wait();
+
+  publisher.join();
+
+  EXPECT_FALSE(hook->IsCallbackAdmissionOpen());
+
+  // Verify settlement BEFORE any additional cleanup.
+  EXPECT_EQ(counts.retired.load(), total);
+  EXPECT_EQ(counts.executed.load(), 0);
+
+  RetardedAsyncCallbackHandler::makePendingCalls();
+
+  EXPECT_EQ(counts.retired.load(), total);
+  EXPECT_EQ(counts.executed.load(), 0);
+
+  hook->CloseCallbackAdmission();
+  hook->UnregisterAddonClassInstance(target.get());
+
+  target.reset();
+
+  EXPECT_EQ(retired, 1);
 }
 
 #if GTEST_HAS_DEATH_TEST && defined(TARGET_LINUX)

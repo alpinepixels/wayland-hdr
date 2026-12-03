@@ -38,8 +38,18 @@ namespace XBMCAddon
   void RetardedAsyncCallbackHandler::invokeCallback(Callback* cb)
   {
     XBMC_TRACE;
-    std::unique_lock lock(critSection);
-    g_callQueue.push_back(new AsyncCallbackMessage(cb,this));
+    // Retain incoming ownership before checking admission.
+    // Rejection and insertion failure must release the callback
+    // outside the queue's critical section.
+    AddonClass::Ref<Callback> pending(cb);
+    if (pending.isNull())
+      return;
+
+    {
+      std::unique_lock lock(critSection);
+      if (IsCallbackAdmissionOpen())
+        g_callQueue.push_back(new AsyncCallbackMessage(pending.get(), this));
+    }
   }
 
   // Queued messages own their handler references.
@@ -58,6 +68,12 @@ namespace XBMCAddon
 
       // Selection must acquire target ownership while the
       // language-specific registration protection is held.
+      if (!p->handler->IsCallbackAdmissionOpen())
+      {
+        ++iter;
+        continue;
+      }
+
       auto ref = p->handler->AcquireCallbackTarget(p->cb->getObject());
       if (ref.isNotNull())
       {
@@ -81,7 +97,8 @@ namespace XBMCAddon
                     (long)(p->cb.get()));
 #endif
           std::unique_lock lock2(*ref.get());
-          if (!ref->isDeallocating())
+          if (!ref->isDeallocating() &&
+              p->handler->IsCallbackAdmissionOpen())
           {
             try
             {
@@ -114,7 +131,8 @@ namespace XBMCAddon
     }
   }
 
-  void RetardedAsyncCallbackHandler::clearPendingCalls(void* userData)
+  template<typename Predicate>
+  static void RemovePendingCalls(Predicate matches)
   {
     XBMC_TRACE;
 
@@ -127,12 +145,12 @@ namespace XBMCAddon
     {
       AddonClass::Ref<AsyncCallbackMessage> p(*iter);
 
-      if(p->handler->shouldRemoveCallback(p->cb->getObject(),userData))
+      if (matches(*p.get()))
       {
 #ifdef ENABLE_XBMC_TRACE_API
         CLog::Log(LOGDEBUG,
-                  "{}NEWADDON removing callback 0x{:x} for PyThreadState 0x{:x} from queue",
-                  _tg.getSpaces(), (long)(p->cb.get()), (long)userData);
+                  "{}NEWADDON removing callback 0x{:x} from queue",
+                  _tg.getSpaces(), (long)(p->cb.get()));
 #endif
         retired.push_back(p);
         iter = g_callQueue.erase(iter);
@@ -143,6 +161,25 @@ namespace XBMCAddon
 
     lock.unlock();
     retired.clear();
+  }
+
+  void RetardedAsyncCallbackHandler::clearPendingCalls(void* userData)
+  {
+    RemovePendingCalls(
+        [userData](const AsyncCallbackMessage& message)
+        {
+          return message.handler->shouldRemoveCallback(
+              message.cb->getObject(), userData);
+        });
+  }
+
+  void RetardedAsyncCallbackHandler::ClearPendingCallsForOwner(const void* owner)
+  {
+    RemovePendingCalls(
+        [owner](const AsyncCallbackMessage& message)
+        {
+          return message.handler->BelongsToCallbackOwner(owner);
+        });
   }
 }
 

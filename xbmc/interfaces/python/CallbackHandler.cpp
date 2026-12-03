@@ -20,10 +20,23 @@ namespace XBMCAddon
      *  store off the PyThreadState to later verify that we're
      *  handling callbacks in the appropriate thread.
      */
-    PythonCallbackHandler::PythonCallbackHandler()
+    PythonCallbackHandler::PythonCallbackHandler(PythonLanguageHook* owner)
+      : m_owner(owner)
     {
       XBMC_TRACE;
       objectThreadState = PyThreadState_Get();
+    }
+
+    PythonCallbackHandler::~PythonCallbackHandler() = default;
+
+    bool PythonCallbackHandler::IsCallbackAdmissionOpen() const
+    {
+      return m_owner.isNotNull() && m_owner->IsCallbackAdmissionOpen();
+    }
+
+    bool PythonCallbackHandler::BelongsToCallbackOwner(const void* owner) const
+    {
+      return m_owner.get() == owner;
     }
 
     /**
@@ -34,15 +47,18 @@ namespace XBMCAddon
         AddonClass* obj)
     {
       XBMC_TRACE;
+      if (!IsCallbackAdmissionOpen())
+        return {};
+
       PyThreadState* state = PyThreadState_Get();
       if (objectThreadState != state)
         return {};
 
       const auto hook = PythonLanguageHook::GetIfExists(state->interp);
-      if (hook.isNull())
+      if (hook.get() != m_owner.get())
         return {};
 
-      return hook->AcquireRegisteredCallbackTarget(obj, this);
+      return m_owner->AcquireRegisteredCallbackTarget(obj, this);
     }
 
     /**

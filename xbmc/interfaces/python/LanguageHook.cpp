@@ -65,6 +65,17 @@ namespace XBMCAddon
       }
     }
 
+    void PythonLanguageHook::CloseCallbackAdmission()
+    {
+      XBMC_TRACE;
+
+      // Close first, then synchronize with queue insertion and
+      // detach every pending message belonging to this hook.
+      // No registered-object lock is held during queue cleanup.
+      m_callbackAdmissionOpen.store(false);
+      RetardedAsyncCallbackHandler::ClearPendingCallsForOwner(this);
+    }
+
     void PythonLanguageHook::UnregisterMe()
     {
       XBMC_TRACE;
@@ -130,7 +141,7 @@ namespace XBMCAddon
     XBMCAddon::CallbackHandler* PythonLanguageHook::GetCallbackHandler()
     {
       XBMC_TRACE;
-      return new PythonCallbackHandler();
+      return new PythonCallbackHandler(this);
     }
 
     String PythonLanguageHook::GetAddonId()
@@ -253,7 +264,8 @@ namespace XBMCAddon
 
       // The raw address is used only as a lookup key until the
       // registry's existing strong ownership is established.
-      if (!obj || !handler || !currentObjects.contains(obj))
+      if (!IsCallbackAdmissionOpen() ||
+          !obj || !handler || !currentObjects.contains(obj))
         return {};
 
       if (obj->GetLanguageHook() != this)

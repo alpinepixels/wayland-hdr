@@ -11,6 +11,7 @@
 #include "interfaces/legacy/LanguageHook.h"
 #include "threads/Event.h"
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <set>
@@ -33,6 +34,7 @@ namespace XBMCAddon
       PyInterpreterState* m_interp;
       CCriticalSection crit;
       std::set<AddonClass*> currentObjects;
+      std::atomic<bool> m_callbackAdmissionOpen{true};
 
       // This constructor is only used to instantiate the global LanguageHook
       inline PythonLanguageHook() : m_interp(NULL)  {  }
@@ -88,6 +90,15 @@ namespace XBMCAddon
       // You should hold the lock on the LanguageHook itself if you're
       // going to do anything with the set that gets returned.
       inline std::set<AddonClass*>& GetRegisteredAddonClasses() { return currentObjects; }
+
+      bool IsCallbackAdmissionOpen() const
+      {
+        return m_callbackAdmissionOpen.load();
+      }
+
+      // Permanent for this language hook's lifetime.
+      // Does not retire its registered-object collection.
+      void CloseCallbackAdmission();
 
       void UnregisterMe();
       void RegisterMe();

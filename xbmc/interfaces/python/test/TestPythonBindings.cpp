@@ -11,6 +11,8 @@
 
 #include "filesystem/SpecialProtocol.h"
 #include "interfaces/python/AddonPythonInvoker.h"
+#include "interfaces/legacy/AddonCallback.h"
+#include "interfaces/python/LanguageHook.h"
 
 #include <gtest/gtest.h>
 
@@ -283,6 +285,136 @@ assert xbmcgui.ListItem('main', '', '', True).getLabel() == 'main'
 }
 
 // shared types must take process-wide method-cache tags; Player.__init__ consults the metatype first, so base and metatype count too (xbmc/xbmc#29309)
+
+TEST_F(TestPythonBindings, CallbackAdmissionClosesBeforeInterpreterDestruction)
+{
+  ASSERT_TRUE(s_pythonUp);
+  ASSERT_TRUE(s_mainImportOk);
+
+  using XBMCAddon::AddonClass;
+  using XBMCAddon::AddonCallback;
+  using XBMCAddon::Callback;
+  using XBMCAddon::SetLanguageHookGuard;
+  using XBMCAddon::Python::PythonLanguageHook;
+
+  class Target final : public AddonCallback
+  {
+  public:
+    Target() = default;
+  };
+
+  struct Counts
+  {
+    int retired{0};
+    int executed{0};
+  };
+
+  class CallbackProbe final : public Callback
+  {
+  public:
+    CallbackProbe(AddonClass* obj, Counts& counts)
+      : Callback(obj), m_counts(counts)
+    {
+    }
+
+    ~CallbackProbe() override
+    {
+      ++m_counts.retired;
+    }
+
+    void executeCallback() override
+    {
+      ++m_counts.executed;
+    }
+
+  private:
+    Counts& m_counts;
+  };
+
+  Counts counts;
+
+  PyThreadState* mainState = PyThreadState_Get();
+
+  PyThreadState* sub = Py_NewInterpreter();
+  ASSERT_NE(sub, nullptr);
+
+  AddonClass::Ref<PythonLanguageHook> hook(
+      new PythonLanguageHook(sub->interp));
+
+  hook->RegisterMe();
+
+  AddonClass::Ref<Target> target;
+
+  {
+    SetLanguageHookGuard guard(hook.get());
+    target = new Target;
+  }
+
+  hook->RegisterAddonClassInstance(target.get());
+
+  // Use the actual Python callback handler and current
+  // CPython thread state, not the controlled registry fixture.
+  target->invokeCallback(
+      new CallbackProbe(target.get(), counts));
+
+  hook->MakePendingCalls();
+
+  EXPECT_EQ(counts.executed, 1);
+  EXPECT_EQ(counts.retired, 1);
+
+  target->invokeCallback(
+      new CallbackProbe(target.get(), counts));
+
+  hook->CloseCallbackAdmission();
+
+  EXPECT_EQ(counts.executed, 1);
+  EXPECT_EQ(counts.retired, 2);
+
+  EXPECT_EQ(
+      PythonLanguageHook::GetIfExists(sub->interp).get(),
+      hook.get());
+
+  EXPECT_TRUE(
+      hook->HasRegisteredAddonClassInstance(target.get()));
+
+  target->invokeCallback(
+      new CallbackProbe(target.get(), counts));
+
+  EXPECT_EQ(counts.retired, 3);
+
+  hook->MakePendingCalls();
+
+  EXPECT_EQ(counts.executed, 1);
+
+  // Registered-object cleanup remains legal while closed.
+  hook->UnregisterAddonClassInstance(target.get());
+
+  EXPECT_FALSE(
+      hook->HasRegisteredAddonClassInstance(target.get()));
+
+  // Keep the closed hook registered across interpreter
+  // destruction, matching the production teardown sequence.
+  Py_EndInterpreter(sub);
+
+  hook->UnregisterMe();
+
+  PyThreadState_Swap(mainState);
+
+  // The native target deliberately outlives the interpreter.
+  // Its handler must reject late publication without touching
+  // the destroyed CPython thread state.
+  target->invokeCallback(
+      new CallbackProbe(target.get(), counts));
+
+  EXPECT_EQ(counts.retired, 4);
+  EXPECT_EQ(counts.executed, 1);
+
+  target.reset();
+  hook.reset();
+
+  EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
+}
+
 TEST_F(TestPythonBindings, SharedTypesImmutable)
 {
 #if PY_VERSION_HEX < 0x030A0000

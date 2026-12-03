@@ -50,6 +50,13 @@ namespace XBMCAddon
     void invokeCallback(Callback* cb) override;
     static void makePendingCalls();
     static void clearPendingCalls(void* userData);
+    static void ClearPendingCallsForOwner(const void* owner);
+
+    virtual bool IsCallbackAdmissionOpen() const { return true; }
+    virtual bool BelongsToCallbackOwner(const void* owner) const
+    {
+      return false;
+    }
 
     // Return an owned target only when callback execution is
     // permitted in the current language execution context.

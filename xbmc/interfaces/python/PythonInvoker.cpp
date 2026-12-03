@@ -732,6 +732,9 @@ void CPythonInvoker::onExecutionDone()
     PyEval_RestoreThread(m_threadState);
     timedStep("acquire-gil");
 
+    m_languageHook->CloseCallbackAdmission();
+    timedStep("close-callback-admission");
+
     onDeinitialization();
     timedStep("deinitialization");
 
@@ -795,6 +798,9 @@ void CPythonInvoker::onExecutionDone()
 
 void CPythonInvoker::onExecutionFailed()
 {
+  if (m_languageHook.isNotNull())
+    m_languageHook->CloseCallbackAdmission();
+
   PyEval_SaveThread();
 
   setState(InvokerStateFailed);
