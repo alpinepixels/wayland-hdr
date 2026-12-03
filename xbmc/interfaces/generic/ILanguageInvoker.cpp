@@ -87,8 +87,10 @@ void ILanguageInvoker::onExecutionFinalized()
 
 void ILanguageInvoker::setState(InvokerState state)
 {
-  if (state <= m_state)
-    return;
+  auto current = m_state.load();
 
-  m_state = state;
+  while (current < state &&
+         !m_state.compare_exchange_weak(current, state))
+  {
+  }
 }

@@ -143,7 +143,10 @@ bool CPythonInvoker::execute(const std::string& script, const std::vector<std::s
 bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring>& arguments)
 {
   // copy the code/script into a local string buffer
-  m_sourceFile = script;
+  {
+    std::unique_lock lock(m_critical);
+    m_sourceFile = script;
+  }
   std::set<std::string> pythonPath;
 
   CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): start processing", GetId(), m_sourceFile);
@@ -330,10 +333,28 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
         onPythonModuleInitialization(moduleDict);
 
         Py_DECREF(f);
-        setState(InvokerStateRunning);
-        XBMCAddon::Python::PyContext
-            pycontext; // this is a guard class that marks this callstack as being in a python context
-        executeScript(fp, realFilename, moduleDict);
+
+        bool admitted = false;
+        {
+          GilSafeSingleLock lock(m_critical);
+          if (!m_stop && !m_stopAdmissionClosed)
+          {
+            setState(InvokerStateRunning);
+            admitted = true;
+          }
+        }
+
+        if (admitted)
+        {
+          XBMCAddon::Python::PyContext pycontext;
+          executeScript(fp, realFilename, moduleDict);
+        }
+        else
+        {
+          // executeScript normally consumes the file handle.
+          // No script execution was admitted in this case.
+          fclose(fp);
+        }
       }
       else
         CLog::Log(LOGERROR, "CPythonInvoker({}, {}): {} not found!", GetId(), m_sourceFile,
@@ -478,34 +499,103 @@ FILE* CPythonInvoker::PyFile_AsFileWithMode(PyObject* py_file, const char* mode)
   return f;
 }
 
+bool CPythonInvoker::RunStopAction(
+    std::unique_lock<CCriticalSection>& lock,
+    bool notification,
+    const std::function<void(PyThreadState*)>& action)
+{
+  assert(lock.owns_lock());
+
+  if (!m_threadState || m_stopAdmissionClosed)
+    return true;
+
+  // Interpreter destruction cannot begin while the mutex
+  // protects acquisition of this temporary thread state.
+  PyThreadState* ts = PyThreadState_New(m_threadState->interp);
+  if (!ts)
+  {
+    CLog::LogF(LOGERROR, "({}, {}) PyThreadState_New failed", GetId(), m_sourceFile);
+    return false;
+  }
+
+  ++m_stopThreadStates;
+
+  if (notification)
+    setState(InvokerStateStopping);
+
+  // Never acquire the GIL while holding the invoker mutex.
+  lock.unlock();
+
+  PyEval_RestoreThread(ts);
+
+  const auto retire = [this](PyThreadState* state)
+  {
+    PyThreadState_Clear(state);
+    PyThreadState_DeleteCurrent();
+
+    // DeleteCurrent releases the GIL. The lifetime operation
+    // is complete only after the Python thread state is gone.
+    std::unique_lock guard(m_critical);
+    assert(m_stopThreadStates > 0);
+    --m_stopThreadStates;
+    m_stopThreadStatesChanged.notify_all();
+  };
+
+  std::unique_ptr<PyThreadState, decltype(retire)> ownedState(ts, retire);
+
+  // Scoped retirement also handles C++ exceptions from
+  // notification or escalation.
+  action(ts);
+
+  return true;
+}
+
+bool CPythonInvoker::NotifyStop(
+    std::unique_lock<CCriticalSection>& lock,
+    const std::string& sourceFile)
+{
+  return RunStopAction(
+      lock, true,
+      [this, sourceFile](PyThreadState*)
+      {
+        if (m_addon)
+        {
+          CLog::Log(LOGDEBUG,
+                    "CPythonInvoker({}, {}): trigger Monitor abort request",
+                    GetId(), sourceFile);
+          AbortNotification();
+        }
+      });
+}
+
+void CPythonInvoker::CloseStopAdmission(
+    std::unique_lock<CCriticalSection>& lock)
+{
+  assert(lock.owns_lock());
+
+  m_stopAdmissionClosed = true;
+  m_stopThreadStatesChanged.notify_all();
+
+  // A notification may still be waiting to acquire the GIL.
+  // The retirement owner must hold neither the GIL nor the
+  // invoker mutex while waiting for that operation to settle.
+  m_stopThreadStatesChanged.wait(
+      lock, [this] { return m_stopThreadStates == 0; });
+}
+
 void CPythonInvoker::requestStop()
 {
   std::unique_lock lock(m_critical);
-  if (m_threadState == nullptr || !IsRunning())
+
+  if (m_stopAdmissionClosed || GetState() >= InvokerStateScriptDone)
     return;
 
-  // The same abort notification stop() sends, without waiting. The state moves to Stopping,
-  // so a following stop() skips a second notification and only observes completion.
+  // Preserve stop intent even if initialization has not yet
+  // published an interpreter or admitted script execution.
   m_stop = true;
-  setState(InvokerStateStopping);
-  lock.unlock();
 
-  PyThreadState* ts = PyThreadState_New(m_threadState->interp);
-  if (ts == nullptr)
-  {
-    CLog::LogF(LOGERROR, "({}, {}) PyThreadState_New failed", GetId(), m_sourceFile);
-    return;
-  }
-
-  PyEval_RestoreThread(ts);
-  if (m_addon)
-  {
-    CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): trigger Monitor abort request", GetId(),
-              m_sourceFile);
-    AbortNotification();
-  }
-  PyThreadState_Clear(ts);
-  PyThreadState_DeleteCurrent();
+  if (m_threadState && IsRunning())
+    NotifyStop(lock, m_sourceFile);
 }
 
 void CPythonInvoker::JoinScriptThreads()
@@ -593,127 +683,110 @@ void CPythonInvoker::JoinScriptThreads()
 
 bool CPythonInvoker::stop(bool abort)
 {
-  KODI::APPLICATION::ApplicationProcessTrace operation(
-      KODI::APPLICATION::ProcessOperation::PYTHON_INVOKER_STOP, static_cast<uint64_t>(GetId()),
-      static_cast<uint64_t>(abort), m_sourceFile);
   std::unique_lock lock(m_critical);
+  const std::string sourceFile = m_sourceFile;
+
+  KODI::APPLICATION::ApplicationProcessTrace operation(
+      KODI::APPLICATION::ProcessOperation::PYTHON_INVOKER_STOP,
+      static_cast<uint64_t>(GetId()),
+      static_cast<uint64_t>(abort), sourceFile);
+
   m_stop = true;
 
   if (!IsRunning() && !m_threadState)
   {
-    operation.SetResult(1); // already stopped before this request
+    operation.SetResult(1);
     return false;
   }
 
-  if (m_threadState != NULL)
+  if (!m_threadState)
+    return true;
+
+  if (IsRunning() && !m_stopAdmissionClosed)
   {
-    if (IsRunning())
-    {
-      setState(InvokerStateStopping);
-      lock.unlock();
-
-      PyThreadState* ts = PyThreadState_New(m_threadState->interp);
-      if (ts == nullptr)
-      {
-        CLog::LogF(LOGERROR, "({}, {}) PyThreadState_New failed", GetId(), m_sourceFile);
-        return false;
-      }
-
-      PyEval_RestoreThread(ts);
-
-      //tell xbmc.Monitor to call onAbortRequested()
-      if (m_addon)
-      {
-        CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): trigger Monitor abort request", GetId(),
-                  m_sourceFile);
-        AbortNotification();
-      }
-
-      PyThreadState_Clear(ts);
-      PyThreadState_DeleteCurrent();
-    }
-    else
-      //Release the lock while waiting for threads to finish
-      lock.unlock();
-
-    XbmcThreads::EndTime<> timeout(PYTHON_SCRIPT_TIMEOUT);
-    while (!m_stoppedEvent.Wait(15ms))
-    {
-      if (timeout.IsTimePast())
-      {
-        CLog::Log(LOGERROR,
-                  "CPythonInvoker({}, {}): script didn't stop in {} seconds - let's kill it",
-                  GetId(), m_sourceFile,
-                  std::chrono::duration_cast<std::chrono::seconds>(PYTHON_SCRIPT_TIMEOUT).count());
-        break;
-      }
-
-      // We can't empty-spin in the main thread and expect scripts to be able to
-      // dismantle themselves. Python dialogs aren't normal XBMC dialogs, they rely
-      // on TMSG_GUI_PYTHON_DIALOG messages, so pump the message loop.
-      if (CServiceBroker::GetAppMessenger()->IsProcessThread())
-      {
-        CServiceBroker::GetAppMessenger()->ProcessMessages();
-      }
-    }
-
-    operation.SetResult(timeout.IsTimePast() ? 2 : 1); // timeout or stopped-event observed
-
-    lock.lock();
-
-    setState(InvokerStateExecutionDone);
-
-    // Useful for add-on performance metrics
-    if (!timeout.IsTimePast())
-      CLog::Log(LOGDEBUG, "CPythonInvoker({}, {}): script termination took {}ms", GetId(),
-                m_sourceFile, (PYTHON_SCRIPT_TIMEOUT - timeout.GetTimeLeft()).count());
-
-    // Since we released the m_critical it's possible that the state is cleaned up
-    // so we need to recheck for m_threadState == NULL
-    if (m_threadState != NULL)
-    {
-      PyThreadState* ts = PyThreadState_New(m_threadState->interp);
-      if (ts == nullptr)
-      {
-        CLog::LogF(LOGERROR, "({}, {}) PyThreadState_New failed", GetId(), m_sourceFile);
-        return false;
-      }
-
-      {
-        // grabbing the PyLock while holding the m_critical is asking for a deadlock
-        CSingleExit ex2(m_critical);
-        PyEval_RestoreThread(ts);
-      }
-
-      PyThreadState* state = PyInterpreterState_ThreadHead(m_threadState->interp);
-      while (state)
-      {
-        // Raise a SystemExit exception in python threads
-        Py_XDECREF(state->async_exc);
-        state->async_exc = PyExc_SystemExit;
-        Py_XINCREF(state->async_exc);
-        state = PyThreadState_Next(state);
-      }
-
-      // If a dialog entered its doModal(), we need to wake it to see the exception
-      pulseGlobalEvent();
-
-      PyThreadState_Clear(ts);
-      PyThreadState_DeleteCurrent();
-    }
-    lock.unlock();
-
-    setState(InvokerStateFailed);
+    if (!NotifyStop(lock, sourceFile))
+      return false;
   }
 
-  return true;
+  if (lock.owns_lock())
+    lock.unlock();
+
+  XbmcThreads::EndTime<> timeout(PYTHON_SCRIPT_TIMEOUT);
+  bool stopped = false;
+
+  while (!(stopped = m_stoppedEvent.Wait(15ms)))
+  {
+    if (timeout.IsTimePast())
+    {
+      CLog::Log(LOGERROR,
+                "CPythonInvoker({}, {}): script didn't stop in {} seconds - let's kill it",
+                GetId(), sourceFile,
+                std::chrono::duration_cast<std::chrono::seconds>(PYTHON_SCRIPT_TIMEOUT).count());
+      break;
+    }
+
+    // Python dialogs depend on application message processing.
+    if (CServiceBroker::GetAppMessenger()->IsProcessThread())
+      CServiceBroker::GetAppMessenger()->ProcessMessages();
+  }
+
+  operation.SetResult(stopped ? 1 : 2);
+
+  if (stopped)
+  {
+    CLog::Log(LOGDEBUG,
+              "CPythonInvoker({}, {}): script termination took {}ms",
+              GetId(), sourceFile,
+              (PYTHON_SCRIPT_TIMEOUT - timeout.GetTimeLeft()).count());
+    return true;
+  }
+
+  lock.lock();
+
+  // A timeout does not grant authority to access an interpreter
+  // whose retirement has already closed stop admission.
+  if (!m_threadState || m_stopAdmissionClosed)
+    return true;
+
+  return RunStopAction(
+      lock, false,
+      [this](PyThreadState* temporary)
+      {
+        // Use the admitted temporary thread state's interpreter,
+        // never an unprotected read of m_threadState.
+        PyThreadState* state =
+            PyInterpreterState_ThreadHead(temporary->interp);
+
+        while (state)
+        {
+          if (state != temporary)
+          {
+            Py_XDECREF(state->async_exc);
+            state->async_exc = PyExc_SystemExit;
+            Py_XINCREF(state->async_exc);
+          }
+
+          state = PyThreadState_Next(state);
+        }
+
+        // Wake Python dialogs to observe their exception.
+        pulseGlobalEvent();
+
+        setState(InvokerStateFailed);
+      });
 }
 
 // Always called from Invoker thread
 void CPythonInvoker::onExecutionDone()
 {
   std::unique_lock lock(m_critical);
-  if (m_threadState != NULL)
+
+  CloseStopAdmission(lock);
+
+  PyThreadState* retiringState = m_threadState;
+  lock.unlock();
+
+  if (retiringState)
   {
     CLog::Log(LOGDEBUG, "{}({}, {})", __FUNCTION__, GetId(), m_sourceFile);
 
@@ -729,7 +802,7 @@ void CPythonInvoker::onExecutionDone()
       stepStart = now;
     };
 
-    PyEval_RestoreThread(m_threadState);
+    PyEval_RestoreThread(retiringState);
     timedStep("acquire-gil");
 
     m_languageHook->CloseCallbackAdmission();
@@ -763,7 +836,7 @@ void CPythonInvoker::onExecutionDone()
     // the previous GC, to avoid debug asserts inside Py_EndInterpreter.
     PyErr_Clear();
 
-    Py_EndInterpreter(m_threadState);
+    Py_EndInterpreter(retiringState);
     timedStep("end-interpreter");
 
     // If objects remain, log them. The language hook is still registered,
@@ -783,21 +856,29 @@ void CPythonInvoker::onExecutionDone()
     PyThreadState_DeleteCurrent();
     m_mainThreadState = nullptr;
 
-    // set stopped event - this allows ::stop to run and kill remaining threads
-    // this event has to be fired without holding m_critical
-    // also the GIL (PyEval_AcquireLock) must not be held
-    // if not obeyed there is still no deadlock because ::stop waits with timeout (smart one!)
-    m_stoppedEvent.Set();
-
-    m_threadState = nullptr;
-
-    setState(InvokerStateExecutionDone);
   }
+
+  // Publish final interpreter retirement before notifying
+  // observers. Neither m_critical nor the GIL is held while
+  // publishing completion to the invocation handler.
+  lock.lock();
+  m_threadState = nullptr;
+  setState(InvokerStateExecutionDone);
+  lock.unlock();
+
+  m_stoppedEvent.Set();
+
   ILanguageInvoker::onExecutionDone();
 }
 
 void CPythonInvoker::onExecutionFailed()
 {
+  {
+    std::unique_lock lock(m_critical);
+    m_stopAdmissionClosed = true;
+    m_stopThreadStatesChanged.notify_all();
+  }
+
   if (m_languageHook.isNotNull())
     m_languageHook->CloseCallbackAdmission();
 
@@ -807,8 +888,13 @@ void CPythonInvoker::onExecutionFailed()
   CLog::Log(LOGERROR, "CPythonInvoker({}, {}): abnormally terminating python thread", GetId(),
             m_sourceFile);
 
-  std::unique_lock lock(m_critical);
-  m_threadState = NULL;
+  {
+    std::unique_lock lock(m_critical);
+    CloseStopAdmission(lock);
+    m_threadState = nullptr;
+  }
+
+  m_stoppedEvent.Set();
 
   ILanguageInvoker::onExecutionFailed();
 }

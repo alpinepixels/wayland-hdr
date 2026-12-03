@@ -16,7 +16,56 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <string>
+#include <thread>
+
+class CTestPythonInvokerAccess
+{
+public:
+  static void Install(CPythonInvoker& invoker, PyThreadState* state)
+  {
+    std::unique_lock lock(invoker.m_critical);
+    invoker.m_threadState = state;
+    invoker.setState(InvokerStateRunning);
+  }
+
+  static bool Run(CPythonInvoker& invoker,
+                  const std::function<void(PyThreadState*)>& action)
+  {
+    std::unique_lock lock(invoker.m_critical);
+    return invoker.RunStopAction(lock, false, action);
+  }
+
+  static void Close(CPythonInvoker& invoker)
+  {
+    std::unique_lock lock(invoker.m_critical);
+    invoker.CloseStopAdmission(lock);
+  }
+
+  static bool WaitForClosure(CPythonInvoker& invoker)
+  {
+    std::unique_lock lock(invoker.m_critical);
+
+    return invoker.m_stopThreadStatesChanged.wait_for(
+        lock, std::chrono::seconds(5),
+        [&invoker] { return invoker.m_stopAdmissionClosed; });
+  }
+
+  static std::size_t ActiveOperations(CPythonInvoker& invoker)
+  {
+    std::unique_lock lock(invoker.m_critical);
+    return invoker.m_stopThreadStates;
+  }
+
+  static void Clear(CPythonInvoker& invoker)
+  {
+    std::unique_lock lock(invoker.m_critical);
+    invoker.m_threadState = nullptr;
+  }
+};
 
 namespace
 {
@@ -411,6 +460,162 @@ TEST_F(TestPythonBindings, CallbackAdmissionClosesBeforeInterpreterDestruction)
 
   target.reset();
   hook.reset();
+
+  EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
+}
+
+
+TEST_F(TestPythonBindings, StopRequestRecordsIntentAndRetiresTemporaryState)
+{
+  ASSERT_TRUE(s_pythonUp);
+  ASSERT_TRUE(s_mainImportOk);
+
+  // A request arriving before interpreter publication must
+  // retain stop intent for the later script admission check.
+  CAddonPythonInvoker early(nullptr);
+
+  early.RequestStop();
+  EXPECT_TRUE(early.IsStopping());
+
+  CAddonPythonInvoker invoker(nullptr);
+
+  PyThreadState* mainState = PyThreadState_Get();
+  PyThreadState* sub = Py_NewInterpreter();
+
+  ASSERT_NE(sub, nullptr);
+
+  CTestPythonInvokerAccess::Install(invoker, sub);
+
+  // External stop callers begin without the GIL.
+  PyEval_SaveThread();
+
+  std::thread requester([&]
+  {
+    invoker.RequestStop();
+    invoker.RequestStop();
+  });
+
+  requester.join();
+
+  EXPECT_TRUE(invoker.IsStopping());
+  EXPECT_EQ(invoker.GetState(), InvokerStateStopping);
+
+  EXPECT_EQ(
+      CTestPythonInvokerAccess::ActiveOperations(invoker), 0u);
+
+  CTestPythonInvokerAccess::Close(invoker);
+
+  bool lateRan = false;
+
+  EXPECT_TRUE(CTestPythonInvokerAccess::Run(
+      invoker, [&](PyThreadState*) { lateRan = true; }));
+
+  EXPECT_FALSE(lateRan);
+
+  PyEval_RestoreThread(sub);
+  Py_EndInterpreter(sub);
+  PyThreadState_Swap(mainState);
+
+  CTestPythonInvokerAccess::Clear(invoker);
+
+  EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
+}
+
+TEST_F(TestPythonBindings, StopRetirementWaitsForAdmittedTemporaryState)
+{
+  ASSERT_TRUE(s_pythonUp);
+  ASSERT_TRUE(s_mainImportOk);
+
+  CAddonPythonInvoker invoker(nullptr);
+
+  PyThreadState* mainState = PyThreadState_Get();
+  PyThreadState* sub = Py_NewInterpreter();
+
+  ASSERT_NE(sub, nullptr);
+
+  CTestPythonInvokerAccess::Install(invoker, sub);
+
+  std::promise<void> entered;
+  std::promise<void> release;
+
+  auto enteredFuture = entered.get_future();
+  auto releaseFuture = release.get_future();
+
+  std::atomic<bool> operationSucceeded{false};
+  std::atomic<bool> retirementReturned{false};
+
+  PyEval_SaveThread();
+
+  std::thread notifier([&]
+  {
+    operationSucceeded.store(
+        CTestPythonInvokerAccess::Run(
+            invoker,
+            [&](PyThreadState*)
+            {
+              // Keep the actual temporary Python state alive,
+              // but allow the retirement caller to run.
+              PyThreadState* saved = PyEval_SaveThread();
+
+              entered.set_value();
+              releaseFuture.wait();
+
+              PyEval_RestoreThread(saved);
+            }));
+  });
+
+  const bool operationEntered =
+      enteredFuture.wait_for(std::chrono::seconds(5)) ==
+      std::future_status::ready;
+
+  EXPECT_TRUE(operationEntered);
+
+  std::thread retirement([&]
+  {
+    CTestPythonInvokerAccess::Close(invoker);
+    retirementReturned.store(true);
+  });
+
+  const bool admissionClosed =
+      CTestPythonInvokerAccess::WaitForClosure(invoker);
+
+  EXPECT_TRUE(admissionClosed);
+
+  if (operationEntered && admissionClosed)
+  {
+    // Retirement cannot complete while the admitted stop
+    // operation still owns its temporary Python state.
+    EXPECT_FALSE(retirementReturned.load());
+
+    EXPECT_EQ(
+        CTestPythonInvokerAccess::ActiveOperations(invoker), 1u);
+
+    bool lateRan = false;
+
+    EXPECT_TRUE(CTestPythonInvokerAccess::Run(
+        invoker, [&](PyThreadState*) { lateRan = true; }));
+
+    EXPECT_FALSE(lateRan);
+  }
+
+  // Unconditionally release and join both worker threads,
+  // including when a preceding expectation failed.
+  release.set_value();
+
+  notifier.join();
+  retirement.join();
+
+  EXPECT_TRUE(operationSucceeded.load());
+  EXPECT_TRUE(retirementReturned.load());
+
+  EXPECT_EQ(
+      CTestPythonInvokerAccess::ActiveOperations(invoker), 0u);
+
+  PyEval_RestoreThread(sub);
+  Py_EndInterpreter(sub);
+  PyThreadState_Swap(mainState);
+
+  CTestPythonInvokerAccess::Clear(invoker);
 
   EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
 }

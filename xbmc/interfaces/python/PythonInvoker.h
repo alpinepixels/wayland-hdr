@@ -14,6 +14,12 @@
 #include "threads/CriticalSection.h"
 #include "threads/Event.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <functional>
+#include <mutex>
+
 #include <map>
 #include <string>
 #include <vector>
@@ -57,6 +63,22 @@ protected:
   CCriticalSection m_critical;
 
 private:
+  friend class CTestPythonInvokerAccess;
+
+  // The caller owns m_critical. Successful admission releases
+  // the supplied lock before acquiring the GIL. A rejected
+  // operation leaves the lock owned by the caller.
+  bool RunStopAction(
+      std::unique_lock<CCriticalSection>& lock,
+      bool notification,
+      const std::function<void(PyThreadState*)>& action);
+
+  bool NotifyStop(std::unique_lock<CCriticalSection>& lock,
+                  const std::string& sourceFile);
+
+  // Must be called without the GIL. Waiting releases m_critical.
+  void CloseStopAdmission(std::unique_lock<CCriticalSection>& lock);
+
   // Join the threading.Thread objects behind the script's sub-thread states, so the wait below
   // ends with each thread's own completion. Must be called with the GIL held; join() releases
   // it while it waits.
@@ -67,8 +89,15 @@ private:
 
   PyThreadState* m_threadState;
   PyThreadState* m_mainThreadState{nullptr};
-  bool m_stop = false;
-  CEvent m_stoppedEvent;
+  std::atomic<bool> m_stop{false};
+
+  bool m_stopAdmissionClosed{false};
+  std::size_t m_stopThreadStates{0};
+  std::condition_variable_any m_stopThreadStatesChanged;
+
+  // Final interpreter completion is persistent, including for
+  // concurrent stop observers.
+  CEvent m_stoppedEvent{true};
 
   XBMCAddon::AddonClass::Ref<XBMCAddon::Python::PythonLanguageHook> m_languageHook;
 

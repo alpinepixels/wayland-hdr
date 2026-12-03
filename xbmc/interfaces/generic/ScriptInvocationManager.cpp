@@ -352,6 +352,8 @@ bool CScriptInvocationManager::Stop(int scriptId, bool wait /* = false */)
   if (invokerThread == nullptr)
     return false;
 
+  lock.unlock();
+
   KODI::APPLICATION::ApplicationProcessTrace operation(
       KODI::APPLICATION::ProcessOperation::SCRIPT_INVOCATION_STOP, static_cast<uint64_t>(scriptId),
       static_cast<uint64_t>(wait));
@@ -366,18 +368,31 @@ void CScriptInvocationManager::RequestStop(int scriptId)
     return;
 
   std::unique_lock lock(m_critSection);
-  if (auto invokerThread = getInvokerThread(scriptId).thread)
+  auto invokerThread = getInvokerThread(scriptId).thread;
+  lock.unlock();
+
+  if (invokerThread)
     invokerThread->RequestStop();
 }
 
 void CScriptInvocationManager::StopRunningScripts(bool wait /* = false */)
 {
-  std::ranges::for_each(m_scripts,
-                        [wait, this](auto& script)
-                        {
-                          if (!script.second.done)
-                            Stop(script.second.script, wait);
-                        });
+  std::vector<int> scripts;
+
+  {
+    std::unique_lock lock(m_critSection);
+
+    for (const auto& [id, script] : m_scripts)
+    {
+      if (!script.done)
+        scripts.push_back(id);
+    }
+  }
+
+  // Do not traverse the mutable registry or retain its lock
+  // while calling into script termination.
+  for (const int id : scripts)
+    Stop(id, wait);
 }
 
 bool CScriptInvocationManager::Stop(const std::string& scriptPath, bool wait /* = false */)
@@ -390,7 +405,10 @@ bool CScriptInvocationManager::Stop(const std::string& scriptPath, bool wait /* 
   if (script == m_scriptPaths.end())
     return false;
 
-  return Stop(script->second, wait);
+  const int id = script->second;
+  lock.unlock();
+
+  return Stop(id, wait);
 }
 
 bool CScriptInvocationManager::IsRunning(int scriptId) const
