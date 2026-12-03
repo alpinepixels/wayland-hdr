@@ -150,7 +150,61 @@ TEST_F(TestPythonBindings, ImportModules)
 {
   if (!s_pythonUp)
     GTEST_SKIP() << "python runtime not initialized";
-  EXPECT_TRUE(s_mainImportOk);
+  ASSERT_TRUE(s_mainImportOk);
+
+  using OwnedObject = CPythonInvoker::PyObjectPtr;
+
+  OwnedObject dictionary(PyDict_New());
+  ASSERT_NE(dictionary.get(), nullptr);
+
+  // Exercise the production invoker metadata ownership
+  // pattern for cached and ordinarily allocated integers.
+  for (long id : {0L, 1L, 42L, 256L, 1000000L})
+  {
+    SCOPED_TRACE(id);
+
+    {
+      OwnedObject value(PyLong_FromLong(id));
+      ASSERT_NE(value.get(), nullptr);
+
+      ASSERT_EQ(
+          PyDict_SetItemString(dictionary.get(),
+                               "__xbmcinvokerid__", value.get()),
+          0);
+    }
+
+    PyObject* stored =
+        PyDict_GetItemString(dictionary.get(), "__xbmcinvokerid__");
+
+    ASSERT_NE(stored, nullptr);
+    EXPECT_EQ(PyLong_AsLong(stored), id);
+  }
+
+  // An ordinary object can have multiple independent owners.
+  OwnedObject shared(PyList_New(0));
+  ASSERT_NE(shared.get(), nullptr);
+
+  ASSERT_EQ(
+      PyDict_SetItemString(dictionary.get(), "shared", shared.get()),
+      0);
+
+  const auto originalCount = Py_REFCNT(shared.get());
+
+  {
+    Py_INCREF(shared.get());
+    OwnedObject additionalOwner(shared.get());
+    EXPECT_EQ(Py_REFCNT(shared.get()), originalCount + 1);
+  }
+
+  EXPECT_EQ(Py_REFCNT(shared.get()), originalCount);
+
+  ASSERT_EQ(PyDict_DelItemString(dictionary.get(), "shared"), 0);
+
+  EXPECT_EQ(Py_REFCNT(shared.get()), originalCount - 1);
+
+  // A standalone owned reference must also be releasable.
+  OwnedObject standalone(PyList_New(0));
+  ASSERT_NE(standalone.get(), nullptr);
 }
 
 // there is no window system in this environment, so every object a test calls methods on must be offscreen

@@ -1068,6 +1068,8 @@ void CPythonInvoker::getAddonModuleDeps(const ADDON::AddonPtr& addon, std::set<s
 
 void CPythonInvoker::PyObjectDeleter::operator()(PyObject* p) const
 {
-  assert(Py_REFCNT(p) == 2);
+  // Release only the reference owned by PyObjectPtr.
+  // Other owners and immortal objects may have arbitrary
+  // reference counts.
   Py_DECREF(p);
 }
